@@ -138,6 +138,8 @@ impl Extension for Tasks {
                 workflow::reconcile(&host).await?;
                 // A merge recorded before the restart ends its task now, also one whose end the restart cut off.
                 merged::reconcile().await?;
+                // A task that entered `todo` just before a restart, before its start was queued, queues now.
+                lifecycle::queue_unqueued(&*host).await?;
                 // Requested starts that waited across, or were cut off by, a Gateway restart try again once; admission decides
                 // whether they wait on.
                 lifecycle::resume_waiting(&host, None, lifecycle::Claim::Try).await?;
@@ -259,6 +261,7 @@ impl Extension for Tasks {
 
     fn services(&self, services: &mut Registrar) {
         services.instance(queue::Queues::default());
+        services.instance(lifecycle::Starts::default());
         services.instance(wake::WakeState::default());
         services.instance(park::ParkState::default());
         services.instance_as::<dyn orbit_extension::task_groups::TaskGroups>(std::sync::Arc::new(
@@ -333,9 +336,10 @@ impl Extension for Tasks {
         })
     }
 
-    /// Waits until every wake of a macOS host's task VM queue sent so far has been drained.
+    /// Waits until every queued `todo` start has begun and every wake of a task queue sent so far has been drained.
     fn background_settled(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {
+            lifecycle::starts_settled().await;
             wake::settled().await;
             queue::settled().await;
             park::settled().await;
@@ -900,6 +904,81 @@ mod tests {
         assert!(store::drop_slot(c).await.unwrap());
         assert_eq!(store::position(c).await.unwrap(), None);
         assert_eq!(store::take_next("nick", 2, &[], now).await.unwrap(), None);
+    }
+
+    /// A top-level task in `status`, ready at `ready_at` (seconds after `t0`).
+    async fn ready_task(status: &str, ready_at: Option<i64>, t0: chrono::DateTime<Utc>) -> i64 {
+        store::insert(
+            &store::New {
+                project_id: 1,
+                parent: None,
+                title: "t",
+                brief: "b",
+                status,
+                deliverables: None,
+                issue: None,
+                pr_mode: None,
+                runner: None,
+                mode: None,
+                ready_at: ready_at.map(|s| t0 + chrono::Duration::seconds(s)),
+            },
+            t0,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[laravel::test(app = app)]
+    async fn the_gateway_start_sweeps_unqueued_todo_tasks_oldest_ready_first(_app: Application) {
+        laravel::db::default_connection()
+            .unwrap()
+            .query("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')")
+            .statement()
+            .await
+            .unwrap();
+        let t0 = Utc::now();
+        // Ready later, but a lower id.
+        let late = ready_task("todo", Some(20), t0).await;
+        let early = ready_task("todo", Some(10), t0).await;
+        // The same ready time as `early`: the id breaks the tie.
+        let tie = ready_task("todo", Some(10), t0).await;
+        let queued = ready_task("todo", Some(0), t0).await;
+        store::reserve_instance(queued, "task-queued")
+            .await
+            .unwrap();
+        store::request_start(queued, t0).await.unwrap();
+        let flagged = ready_task("todo", Some(0), t0).await;
+        store::flag(flagged, AttentionReason::StartFailed, None, t0)
+            .await
+            .unwrap();
+        // A reservation whose request ended for good, without a flag, queues again.
+        let ended = ready_task("todo", Some(30), t0).await;
+        store::reserve_instance(ended, "task-ended").await.unwrap();
+        ready_task("backlog", None, t0).await;
+        // A todo subtask belongs to its task's start.
+        store::sql("UPDATE tasks SET status = 'todo' WHERE id = ?1")
+            .unwrap()
+            .bind(task(Some((late, 1))).await)
+            .statement()
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store::unqueued_todo().await.unwrap(),
+            vec![early, tie, late, ended]
+        );
+        // Queued starts resume oldest ready first too.
+        for id in [late, early] {
+            store::reserve_instance(id, &format!("task-{id}"))
+                .await
+                .unwrap();
+            store::request_start(id, t0).await.unwrap();
+        }
+        assert_eq!(
+            store::requested_starts(None).await.unwrap(),
+            vec![queued, early, late]
+        );
+        assert_eq!(store::unqueued_todo().await.unwrap(), vec![tie, ended]);
     }
 
     #[laravel::test(app = app)]

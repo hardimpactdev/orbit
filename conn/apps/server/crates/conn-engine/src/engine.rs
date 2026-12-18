@@ -2931,16 +2931,17 @@ impl Engine for SqliteEngine {
         })
     }
 
-    fn thread_folder_bound(&self, thread_id: &str) -> BoxFuture<'_, Result<bool, String>> {
+    fn thread_folder(&self, thread_id: &str) -> BoxFuture<'_, Result<Option<String>, String>> {
         let id = thread_id.to_owned();
         Box::pin(async move {
-            self.inner
-                .read(move |store| {
-                    Ok(store
-                        .thread_record(&id)?
-                        .is_some_and(|t| crate::directory::is_bound(&t)))
-                })
-                .await
+            let thread = self
+                .inner
+                .read(move |store| store.thread_record(&id))
+                .await?;
+            match thread {
+                Some(thread) => crate::directory::bound_folder(&thread).await,
+                None => Ok(None),
+            }
         })
     }
 

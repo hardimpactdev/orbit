@@ -24,6 +24,7 @@ mod background_wait;
 mod calls;
 mod checkpoint;
 pub mod citations;
+mod claude_admission;
 mod clock;
 pub mod cold_pack;
 mod commands;
@@ -706,10 +707,12 @@ pub trait Engine: Send + Sync {
         unsupported("orchestration.getThreadProjection")
     }
 
-    /// Whether the thread's stored row binds it to its own folder ([`directory::is_bound`]),
-    /// valid or not. Consumers that do not serve bound threads refuse them with it.
-    fn thread_folder_bound(&self, _thread_id: &str) -> BoxFuture<'_, Result<bool, String>> {
-        Box::pin(std::future::ready(Ok(false)))
+    /// The canonical folder the thread's stored row binds it to, checked on disk
+    /// ([`directory::bound_folder`]); `None` for an unbound or unknown thread. A malformed
+    /// binding or a missing or retargeted folder is an `Err`: the caller refuses the use and
+    /// never falls back to a worktree or the project root.
+    fn thread_folder(&self, _thread_id: &str) -> BoxFuture<'_, Result<Option<String>, String>> {
+        Box::pin(std::future::ready(Ok(None)))
     }
 
     /// [`Engine::dispatch`] of a `thread.create` whose thread starts bound to `folder`, as a

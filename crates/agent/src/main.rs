@@ -22,6 +22,8 @@ mod executor;
 mod github_credentials;
 #[cfg(any(test, target_os = "linux"))]
 mod host_maintenance;
+#[cfg(target_os = "linux")]
+mod hub_switch;
 #[cfg(unix)]
 mod journal;
 #[cfg(target_os = "macos")]
@@ -108,11 +110,8 @@ impl Config {
         let opt_str = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
         let prefix = var("ORBIT_NAME_PREFIX", DEFAULT_NAME_PREFIX);
         let nats_url = var("ORBIT_NATS_URL", "nats://127.0.0.1:4222");
-        let nats_port = nats_url
-            .parse::<async_nats::ServerAddr>()
-            .ok()
-            .and_then(|addr| std::num::NonZeroU16::new(addr.port()))
-            .context("ORBIT_NATS_URL must name a valid NATS server address")?;
+        let nats_port =
+            nats_port(&nats_url).context("ORBIT_NATS_URL must name a valid NATS server address")?;
         let firewall_ports = transport_ports(std::env::var("ORBIT_FIREWALL_PORTS"))?;
         Ok(Self {
             roles: executor::roles::Settings {
@@ -160,6 +159,14 @@ impl Config {
         })
     }
 
+    /// Connects to `url` instead of `ORBIT_NATS_URL`: the broker of an active staged hub switch.
+    fn use_nats_url(&mut self, url: String) -> anyhow::Result<()> {
+        self.roles.agent_nats_port =
+            nats_port(&url).context("the hub switch must name a valid NATS server address")?;
+        self.nats_url = url;
+        Ok(())
+    }
+
     fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             is_subject_token(&self.node),
@@ -185,6 +192,13 @@ impl Config {
         );
         Ok(())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn nats_port(url: &str) -> Option<std::num::NonZeroU16> {
+    url.parse::<async_nats::ServerAddr>()
+        .ok()
+        .and_then(|addr| std::num::NonZeroU16::new(addr.port()))
 }
 
 #[cfg(target_os = "linux")]
@@ -389,8 +403,27 @@ where
 
 #[cfg(target_os = "linux")]
 async fn serve() -> anyhow::Result<()> {
-    let config = Config::from_env()?;
+    let mut config = Config::from_env()?;
     config.validate()?;
+    // An active staged hub switch decides the broker over ORBIT_NATS_URL until it is confirmed or rolled back.
+    let switch_store = hub_switch::Store::in_state_dir(&config.roles.state);
+    let hub_switch_active = match hub_switch::startup(&switch_store, &config.nats_url, Utc::now()) {
+        Ok(start) => {
+            let active = start.active.is_some();
+            if active {
+                tracing::info!(nats = %start.nats_url, "an active hub switch decides the NATS broker");
+            }
+            config.use_nats_url(start.nats_url)?;
+            active
+        }
+        Err(err) => {
+            tracing::error!(
+                err = format!("{err:#}"),
+                "ignore the unreadable hub switch state; ORBIT_NATS_URL decides"
+            );
+            false
+        }
+    };
     let started_at: DateTime<Utc> = Utc::now();
     let agent_env = std::path::PathBuf::from(format!("{}/agent.env", config.roles.etc()));
     if executor::role::seed_role_settings_if_missing(&config.roles, &agent_env, |key| {
@@ -422,8 +455,20 @@ async fn serve() -> anyhow::Result<()> {
         _ = &mut shutdown => return Ok(()),
         result = boot_connect(&config.roles, executor::firewall::restore, || {
             connect_nats(&config, connection, Duration::from_secs(10))
-        }) => result?,
+        }) => match result {
+            Ok(client) => client,
+            Err(err) => {
+                // The switched broker cannot be reached: roll back locally, so the restart uses the prior one.
+                if hub_switch_active {
+                    hub_switch::Stager::new(switch_store.clone(), hub_switch::BrokerTarget::default())
+                        .broker_unreachable()
+                        .context("roll back the hub switch")?;
+                }
+                return Err(err);
+            }
+        },
     };
+    let hub_switch_watch = tokio::spawn(hub_switch::watch(switch_store, Duration::from_secs(15)));
     tracing::info!(
         node = %config.node,
         nats = %config.nats_url,
@@ -622,6 +667,7 @@ async fn serve() -> anyhow::Result<()> {
         res = github => res.map_err(anyhow::Error::from).and_then(|res| res),
         res = reports => res.map_err(anyhow::Error::from).and_then(|res| res),
         res = host_reports => res.map_err(anyhow::Error::from).and_then(|res| res),
+        res = hub_switch_watch => res.map_err(anyhow::Error::from).and_then(|res| res),
         _ = &mut shutdown => Ok(()),
     };
     let _ = deferred_shutdown_tx.send(true);

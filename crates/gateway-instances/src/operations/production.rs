@@ -189,7 +189,7 @@ async fn clone_phases(state: &AppState, id: i64) -> JobResult {
 
 /// The Routes a release checks and switches: the Instance's active ones, as Caddy serves them. A Route that failed,
 /// is pending, or is being removed serves nothing, so the node neither probes nor switches for it.
-async fn release_routes(i: &Instance) -> Result<Vec<Value>, JobError> {
+pub(crate) async fn release_routes(i: &Instance) -> Result<Vec<Value>, JobError> {
     let routes: Vec<Value> = published(rdb::for_instance(i.id).await.map_err(db_err)?, &[])
         .into_iter()
         .map(|r| json!({"domain": r.domain, "publication": r.publication}))

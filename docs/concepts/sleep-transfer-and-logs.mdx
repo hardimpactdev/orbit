@@ -68,6 +68,8 @@ A transfer moves a development Instance's container, with everything in it, to a
 
 If the move fails before the Route switches, the source container starts again at its recorded address, Orbit waits until it serves, and the export is dropped. An export is at most 16 GiB, and an export that is never imported is deleted after a day. Snapshots, such as a default Instance's seed snapshots, do not move.
 
+A single-node production Instance moves the same way between `app-prod` nodes, with its live release, its shared volume and its Processes and Schedules drained first. See [`instance:transfer`](/api/instance/transfer#production-instances).
+
 ## Logs
 
 Orbit reads two kinds of log on a node, with one rule for every line: each line is cut to 8 KiB and passes through secret redaction, which replaces credentials, tokens, `Authorization` headers, PEM blocks, and values of secret-named keys with `[REDACTED]`.

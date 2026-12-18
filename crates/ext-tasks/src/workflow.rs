@@ -14,7 +14,7 @@ use orbit_extension::{
     task_merge::{FeedbackAdmission, GitHubFeedback},
 };
 use orbit_proto::{
-    conn::{Event, LineDiff, Observation, ReceiptFile, Usage},
+    conn::{Event, LineDiff, Observation, ReceiptFile, ThreadActivity, Usage},
     instance_check::{Checked, Commit, MergeRound},
     rpc::{self, TaskReceipt},
 };
@@ -439,7 +439,7 @@ fn push_buffered(buffered: &mut Vec<BufferedObservation>, observation: &Observat
 
 /// Snapshot of Conn thread metrics used to tell whether an accepted turn is still actively
 /// progressing or has silently stalled.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct TurnProgress {
     turns: u64,
     turns_without_usage: u64,
@@ -450,23 +450,88 @@ struct TurnProgress {
     line_diff_files: u64,
     line_diff_additions: u64,
     line_diff_deletions: u64,
+    /// Live thread activity, when the agent and Conn reported it. Rows stored before it existed
+    /// have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    activity: Option<ActivityProgress>,
+}
+
+/// The part of Conn's live thread activity that grows while a run works, also before the run
+/// finishes and reports its usage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ActivityProgress {
+    #[serde(default)]
+    run_count: u64,
+    #[serde(default)]
+    item_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    updated_at: Option<String>,
+    /// Conn's last answer on whether the delegated work is settled, kept across failed waits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    work_settled: Option<bool>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    live_run: bool,
+}
+
+impl ActivityProgress {
+    fn from_activity(activity: &ThreadActivity, previous: Option<&Self>) -> Self {
+        Self {
+            run_count: activity.run_count,
+            item_count: activity.item_count,
+            updated_at: activity.updated_at.clone(),
+            work_settled: activity
+                .work_settled
+                .or(previous.and_then(|p| p.work_settled)),
+            live_run: activity.live_run(),
+        }
+    }
+
+    /// Whether Conn last reported a live run or delegated work it still waits for.
+    fn busy(&self) -> bool {
+        self.live_run || self.work_settled == Some(false)
+    }
+
+    /// Whether the thread gained runs or items, or changed, since `earlier`.
+    fn advanced_since(&self, earlier: &Self) -> bool {
+        self.run_count > earlier.run_count
+            || self.item_count > earlier.item_count
+            || matches!(
+                (&self.updated_at, &earlier.updated_at),
+                (Some(now), Some(then)) if now != then
+            )
+    }
 }
 
 impl TurnProgress {
     fn from_metrics(usage: Option<&Usage>, line_diff: Option<&LineDiff>) -> Option<Self> {
+        Self::from_probe(usage, line_diff, None, None)
+    }
+
+    /// A probe's snapshot. A source the probe could not read keeps its `previous` values instead
+    /// of reading as zero, so a failed read is neither progress nor a settled thread.
+    fn from_probe(
+        usage: Option<&Usage>,
+        line_diff: Option<&LineDiff>,
+        activity: Option<&ThreadActivity>,
+        previous: Option<&Self>,
+    ) -> Option<Self> {
         if usage.is_none() && line_diff.is_none() {
             return None;
         }
+        let prev = previous.cloned().unwrap_or_default();
         Some(Self {
-            turns: usage.map_or(0, |u| u.totals.turns),
-            turns_without_usage: usage.map_or(0, |u| u.turns_without_usage),
-            input_tokens: usage.map_or(0, |u| u.totals.input_tokens),
-            output_tokens: usage.map_or(0, |u| u.totals.output_tokens),
-            reasoning_tokens: usage.map_or(0, |u| u.totals.reasoning_tokens),
-            line_diff_turns: line_diff.map_or(0, |d| d.turns),
-            line_diff_files: line_diff.map_or(0, |d| d.files),
-            line_diff_additions: line_diff.map_or(0, |d| d.additions),
-            line_diff_deletions: line_diff.map_or(0, |d| d.deletions),
+            turns: usage.map_or(prev.turns, |u| u.totals.turns),
+            turns_without_usage: usage.map_or(prev.turns_without_usage, |u| u.turns_without_usage),
+            input_tokens: usage.map_or(prev.input_tokens, |u| u.totals.input_tokens),
+            output_tokens: usage.map_or(prev.output_tokens, |u| u.totals.output_tokens),
+            reasoning_tokens: usage.map_or(prev.reasoning_tokens, |u| u.totals.reasoning_tokens),
+            line_diff_turns: line_diff.map_or(prev.line_diff_turns, |d| d.turns),
+            line_diff_files: line_diff.map_or(prev.line_diff_files, |d| d.files),
+            line_diff_additions: line_diff.map_or(prev.line_diff_additions, |d| d.additions),
+            line_diff_deletions: line_diff.map_or(prev.line_diff_deletions, |d| d.deletions),
+            activity: activity
+                .map(|a| ActivityProgress::from_activity(a, prev.activity.as_ref()))
+                .or(prev.activity),
         })
     }
 
@@ -481,9 +546,16 @@ impl TurnProgress {
             || self.line_diff_files > 0
     }
 
-    /// Whether observable token, completed-turn, or diff metrics advanced relative to `earlier`.
+    /// Whether observable token, completed-turn, diff, or live run/item metrics advanced relative
+    /// to `earlier`. Live activity counts only when both snapshots have it, so a probe that once
+    /// misses it never reads as progress.
     fn advanced_since(&self, earlier: &Self) -> bool {
-        self.turns > earlier.turns
+        let activity = matches!(
+            (&self.activity, &earlier.activity),
+            (Some(now), Some(then)) if now.advanced_since(then)
+        );
+        activity
+            || self.turns > earlier.turns
             || self.input_tokens > earlier.input_tokens
             || self.output_tokens > earlier.output_tokens
             || self.reasoning_tokens > earlier.reasoning_tokens
@@ -1194,7 +1266,7 @@ pub(crate) async fn start(
 pub(crate) async fn resume(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     if let Some(pending) = pending_check(task).await? {
         check::start(host, task, pending).await
-    } else if should_publish(task).await? {
+    } else if should_publish(task).await? || publication_retry(&tasks::find(task).await?).await? {
         publish::release(host, task).await
     } else if let Some(round) = store::workflow(task)
         .await?
@@ -2420,6 +2492,19 @@ pub(crate) async fn should_publish(task: i64) -> HostResult<bool> {
         || publish::mode(&tasks::find(task).await?).await? == publish::Mode::PrWhenDone)
 }
 
+/// Whether a wake or start retries the task's failed publication: a `publish_failed` approval outside a conflict
+/// round, whose own retry is `task:resolve-conflicts`.
+pub(crate) async fn publication_retry(task: &Row) -> HostResult<bool> {
+    if task.attention.as_ref().map(|attention| attention.reason)
+        != Some(AttentionReason::PublishFailed)
+    {
+        return Ok(false);
+    }
+    Ok(store::workflow(task.id).await?.is_some_and(|workflow| {
+        matches!(workflow.step, Step::Approved(_)) && workflow.merge_round.is_none()
+    }))
+}
+
 pub(crate) async fn approved_review(task: i64) -> HostResult<Option<ReviewedPullRequest>> {
     let Some(Workflow {
         work,
@@ -2748,7 +2833,7 @@ async fn recovery(task: i64, workflow: &Workflow, group: &Row) -> HostResult<Rec
                 if workflow.merge_round.is_some() {
                     PUBLISH_CONFLICT_RETRY
                 } else {
-                    "Task publication did not finish. Use task:complete to retry it."
+                    "Task publication did not finish. Use task:wake to retry it."
                 },
             )
         }
@@ -2853,6 +2938,7 @@ enum TurnProbe {
     Active {
         usage: Option<Usage>,
         line_diff: Option<LineDiff>,
+        activity: Option<Box<ThreadActivity>>,
     },
 }
 
@@ -2925,11 +3011,16 @@ pub(crate) async fn reconcile_active_turn(
             TaskTurnStatus::Active {
                 mut usage,
                 line_diff,
+                activity,
             } => {
                 if let Some(usage) = &mut usage {
                     crate::pricing::estimate_missing(usage, now).await?;
                 }
-                TurnProbe::Active { usage, line_diff }
+                TurnProbe::Active {
+                    usage,
+                    line_diff,
+                    activity,
+                }
             }
             TaskTurnStatus::Unknown | _ => return Ok(false),
         },
@@ -3024,20 +3115,33 @@ pub(crate) async fn reconcile_active_turn(
             fail_active_turn(task, agent_id, &diagnostic).await?;
             Ok(true)
         }
-        TurnProbe::Active { usage, line_diff } => {
+        TurnProbe::Active {
+            usage,
+            line_diff,
+            activity,
+        } => {
             let agent = store::agent(agent_id).await?;
             let agent_metrics_before =
                 TurnProgress::from_metrics(agent.usage.as_ref(), agent.line_diff.as_ref());
             if usage.is_some() || line_diff.is_some() {
                 store::save_metrics(agent_id, usage.as_ref(), line_diff.as_ref()).await?;
             }
-            let fresh = TurnProgress::from_metrics(usage.as_ref(), line_diff.as_ref());
+            let fresh = TurnProgress::from_probe(
+                usage.as_ref(),
+                line_diff.as_ref(),
+                activity.as_deref(),
+                stored_progress.as_ref().or(agent_metrics_before.as_ref()),
+            );
             evaluate_turn_progress(
                 &TurnStallContext {
                     task,
                     agent_id,
                     run_id: &run_id,
                     ended,
+                    busy: fresh
+                        .as_ref()
+                        .and_then(|f| f.activity.as_ref())
+                        .is_some_and(ActivityProgress::busy),
                     accepted_at,
                     last_progress_at,
                     ended_at,
@@ -3058,6 +3162,8 @@ struct TurnStallContext<'a> {
     agent_id: i64,
     run_id: &'a str,
     ended: bool,
+    /// Conn reports a live run or delegated work it still waits for: a missing settle is expected.
+    busy: bool,
     accepted_at: Option<DateTime<Utc>>,
     last_progress_at: Option<DateTime<Utc>>,
     ended_at: Option<DateTime<Utc>>,
@@ -3106,14 +3212,35 @@ async fn evaluate_turn_progress(
         return Ok(false);
     }
 
+    // Progress first: continuation runs after `TurnFinished`, a long single run that adds
+    // items, or any other observable change keeps the turn alive, ended or not.
+    let previous = ctx.stored_progress.or(ctx.agent_metrics_before);
+    let progressed = match (&fresh, previous) {
+        (Some(current), Some(prev)) => current.advanced_since(prev),
+        (Some(current), None) => current.has_token_progress(),
+        (None, _) => false,
+    };
+    if progressed {
+        save_progress(ctx, fresh, Some(ctx.now)).await?;
+        return Ok(false);
+    }
+
+    let since = ctx.last_progress_at.or(ctx.accepted_at).unwrap_or(ctx.now);
+    let elapsed = ctx.now.signed_duration_since(since);
+    let current = fresh.as_ref().or(previous);
+
     if ctx.ended {
-        let ended_since = ctx
-            .ended_at
-            .or(ctx.last_progress_at)
-            .or(ctx.accepted_at)
-            .unwrap_or(ctx.now);
+        // Bounded from the later of the end and the last progress, never from a stale first end.
+        let ended_since = match (ctx.ended_at, ctx.last_progress_at) {
+            (Some(ended_at), Some(last)) => Some(ended_at.max(last)),
+            (ended_at, last) => ended_at.or(last),
+        }
+        .or(ctx.accepted_at)
+        .unwrap_or(ctx.now);
         let settle_elapsed = ctx.now.signed_duration_since(ended_since);
-        if settle_elapsed >= SETTLE_STALL {
+        // A live run or delegated work Conn still waits for explains the missing settle; only
+        // the inactivity bound applies to it.
+        if !ctx.busy && settle_elapsed >= SETTLE_STALL {
             let message = format!(
                 "The agent turn finished in Conn but never settled after {}m (run {}). Use task:start to retry.",
                 settle_elapsed.num_minutes().max(1),
@@ -3128,39 +3255,13 @@ async fn evaluate_turn_progress(
             fail_active_turn(ctx.task, ctx.agent_id, &message).await?;
             return Ok(true);
         }
+        if ctx.busy && elapsed >= INACTIVITY_STALL {
+            return flag_inactive(ctx, current, elapsed).await;
+        }
+        save_progress(ctx, fresh, None).await?;
         return Ok(false);
     }
 
-    let previous = ctx.stored_progress.or(ctx.agent_metrics_before);
-    let progressed = match (&fresh, previous) {
-        (Some(current), Some(prev)) => current.advanced_since(prev),
-        (Some(current), None) => current.has_token_progress(),
-        (None, _) => false,
-    };
-    if progressed {
-        tasks::transaction(async {
-            if let Some(mut workflow) = store::workflow(ctx.task).await?
-                && let Step::Agent(active) = &mut workflow.step
-                && let Turn::Accepted {
-                    last_progress_at: stored_last,
-                    progress: stored,
-                    ..
-                } = &mut active.turn
-            {
-                *stored_last = Some(ctx.now);
-                *stored = fresh.map(Box::new);
-                store::save(ctx.task, &workflow).await?;
-            }
-            Ok(())
-        })
-        .await?;
-        return Ok(false);
-    }
-
-    let since = ctx.last_progress_at.or(ctx.accepted_at).unwrap_or(ctx.now);
-    let elapsed = ctx.now.signed_duration_since(since);
-
-    let current = fresh.as_ref().or(previous);
     let zero_progress = match (current, ctx.baseline_progress) {
         (Some(curr), Some(base)) => !curr.advanced_since(base),
         (Some(curr), None) => !curr.has_token_progress(),
@@ -3186,42 +3287,81 @@ async fn evaluate_turn_progress(
         return Ok(true);
     }
     if !zero_progress && elapsed >= INACTIVITY_STALL {
-        let turns = current.map_or(0, |c| c.turns);
-        let out = current.map_or(0, |c| c.output_tokens);
-        let message = format!(
-            "The agent turn stalled with no further progress for {}m (turns={turns}, output_tokens={out}, run {}). Use task:start to retry.",
-            elapsed.num_minutes().max(1),
-            ctx.run_id,
-        );
-        tracing::warn!(
-            task = ctx.task,
-            run_id = ctx.run_id,
-            minutes = elapsed.num_minutes(),
-            turns,
-            output_tokens = out,
-            "Flagging inactive stalled agent turn"
-        );
-        fail_active_turn(ctx.task, ctx.agent_id, &message).await?;
-        return Ok(true);
+        return flag_inactive(ctx, current, elapsed).await;
     }
 
-    if fresh.is_some() && ctx.stored_progress != fresh.as_ref() {
-        tasks::transaction(async {
-            if let Some(mut workflow) = store::workflow(ctx.task).await?
-                && let Step::Agent(active) = &mut workflow.step
-                && let Turn::Accepted {
-                    progress: stored, ..
-                } = &mut active.turn
-                && let Some(snapshot) = fresh
-            {
-                *stored = Some(Box::new(snapshot));
-                store::save(ctx.task, &workflow).await?;
-            }
-            Ok(())
-        })
-        .await?;
-    }
+    save_progress(ctx, fresh, None).await?;
     Ok(false)
+}
+
+/// Flags a turn that made progress once but none for [`INACTIVITY_STALL`].
+async fn flag_inactive(
+    ctx: &TurnStallContext<'_>,
+    current: Option<&TurnProgress>,
+    elapsed: TimeDelta,
+) -> HostResult<bool> {
+    let turns = current.map_or(0, |c| c.turns);
+    let out = current.map_or(0, |c| c.output_tokens);
+    let message = format!(
+        "The agent turn stalled with no further progress for {}m (turns={turns}, output_tokens={out}, run {}). Use task:start to retry.",
+        elapsed.num_minutes().max(1),
+        ctx.run_id,
+    );
+    tracing::warn!(
+        task = ctx.task,
+        run_id = ctx.run_id,
+        minutes = elapsed.num_minutes(),
+        turns,
+        output_tokens = out,
+        "Flagging inactive stalled agent turn"
+    );
+    fail_active_turn(ctx.task, ctx.agent_id, &message).await?;
+    Ok(true)
+}
+
+/// Stores the latest metrics snapshot, and `progress_at` as the time of progress when it is set. A baseline taken
+/// before live activity was known gets the first activity seen, so later activity counts against
+/// it. A thread without metrics at acceptance has an empty baseline.
+async fn save_progress(
+    ctx: &TurnStallContext<'_>,
+    fresh: Option<TurnProgress>,
+    progress_at: Option<DateTime<Utc>>,
+) -> HostResult<()> {
+    let Some(snapshot) = fresh else {
+        return Ok(());
+    };
+    let fill_baseline = snapshot.activity.is_some()
+        && ctx
+            .baseline_progress
+            .is_none_or(|base| base.activity.is_none());
+    if progress_at.is_none() && !fill_baseline && ctx.stored_progress == Some(&snapshot) {
+        return Ok(());
+    }
+    tasks::transaction(async {
+        if let Some(mut workflow) = store::workflow(ctx.task).await?
+            && let Step::Agent(active) = &mut workflow.step
+            && let Turn::Accepted {
+                last_progress_at: stored_last,
+                baseline_progress: stored_baseline,
+                progress: stored,
+                ..
+            } = &mut active.turn
+        {
+            if progress_at.is_some() {
+                *stored_last = progress_at;
+            }
+            if snapshot.activity.is_some() {
+                let base = stored_baseline.get_or_insert_with(Box::default);
+                if base.activity.is_none() {
+                    base.activity.clone_from(&snapshot.activity);
+                }
+            }
+            *stored = Some(Box::new(snapshot));
+            store::save(ctx.task, &workflow).await?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
@@ -3252,7 +3392,17 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
             continue;
         };
         let group = tasks::find(task).await?;
-        match recovery(task, &workflow, &group).await? {
+        let recovery = recovery(task, &workflow, &group).await?;
+        // A publication step that no longer runs holds nothing: it ended without clearing, or a restart cut it off.
+        if let Some(id) = workflow.publish_operation
+            && !host
+                .operation(id)
+                .await?
+                .is_some_and(|op| op.status == OperationStatus::Running)
+        {
+            record_publish(task, None).await?;
+        }
+        match recovery {
             Recovery::None => {
                 if matches!(
                     &workflow.step,
@@ -3296,6 +3446,11 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
                         .await?
                         .is_some_and(|op| op.status == OperationStatus::Running)
                 {
+                    continue;
+                }
+                // An automatic publication a restart cut off runs again; a failure flags `publish_failed` as before.
+                if reason == AttentionReason::PublishFailed && should_publish(task).await? {
+                    publish::schedule(Arc::clone(host), task);
                     continue;
                 }
                 crate::flag_attention(task, reason, Some(message)).await?;

@@ -278,7 +278,7 @@ class _GHValue:
 
 _GH_EXPR_PART = re.compile(
     r"'[^']*'"
-    r"|\b(?:needs\.[\w-]+\.(?:outputs\.[\w-]+|result)|steps\.[\w-]+\.outputs\.[\w-]+|github\.[\w.]+|vars\.\w+|runner\.\w+|env\.\w+|inputs\.\w+|matrix\.\w+)\b"
+    r"|\b(?:needs\.[\w-]+\.(?:outputs\.[\w-]+|result)|steps\.[\w-]+\.outputs\.[\w-]+|github\.[\w.]+|vars\.\w+|runner\.\w+|env\.\w+|inputs\.\w+|matrix\.[\w.]+)\b"
     r"|&&|\|\||!(?!=)"
 )
 
@@ -307,6 +307,8 @@ def eval_github_expression(expression, context):
         {"__builtins__": {}},
         {
             "_GHValue": _GHValue,
+            "true": True,
+            "false": False,
             "always": lambda: True,
             "endsWith": lambda value, suffix: str(value).lower().endswith(str(suffix).lower()),
             "startsWith": lambda value, prefix: str(value).lower().startswith(str(prefix).lower()),
@@ -455,11 +457,14 @@ class WorkflowTests(unittest.TestCase):
         test_packages = rust["Nextest and doctests"]
         for value, runs in (("true", True), ("false", False), ("", False)):
             self.assertEqual(evaluate(nightly_clippy["if"], {"needs.plan.outputs.core_yaml_nightly": value}), runs)
-            self.assertEqual(evaluate(nightly_tests["if"], {"needs.plan.outputs.core_yaml_nightly": value}), runs)
+        for value, runs in ((True, True), (False, False)):
+            self.assertEqual(bool(eval_github_expression(nightly_tests["if"], {"matrix.shard.nightly": value})), runs)
         for value, runs in (("orbit-agent", True), ("", False)):
             self.assertEqual(evaluate(clippy_packages["if"], {"needs.plan.outputs.packages": value}), runs)
-            self.assertEqual(evaluate(test_packages["if"], {"needs.plan.outputs.packages": value}), runs)
+            self.assertEqual(bool(eval_github_expression(test_packages["if"], {"matrix.shard.packages": value})), runs)
         self.assertEqual(self.ci["jobs"]["plan"]["outputs"]["core_yaml_nightly"], "${{ steps.plan.outputs.core_yaml_nightly }}")
+        self.assertEqual(self.ci["jobs"]["plan"]["outputs"]["rust_shards"], "${{ steps.plan.outputs.rust_shards }}")
+        self.assertEqual(self.ci["jobs"]["plan"]["outputs"]["nats_shards"], "${{ steps.plan.outputs.nats_shards }}")
         # A selected macos-ipc or tooling job that is missing, skipped, cancelled or failed fails both
         # verdicts, for pull requests and merge groups alike; only success passes.
         for selected in (["macos-ipc"], ["tooling"], ["rust"]):
@@ -622,6 +627,7 @@ class WorkflowTests(unittest.TestCase):
             ("conn-ios-checks.yml", "checks"),
             ("conn-server-checks.yml", "checks"),
             ("conn-checks.yml", "panels"),
+            ("conn-checks.yml", "api-negative"),
             ("conn-checks.yml", "docs"),
             ("conn-checks.yml", "checks"),
             ("apple-signing-inputs.yml", "attest-station"),
@@ -2650,6 +2656,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("contracts/test_check_boundaries.py", steps["Boundary check unit tests"]["run"])
         self.assertIn("contracts", jobs["checks"]["needs"])
         self.assertIn('require "$CONTRACTS" "$WANT_CONTRACTS"', jobs["checks"]["steps"][0]["run"])
+        self.assertIn("api-negative", jobs["checks"]["needs"])
+        self.assertIn('require "$API_NEGATIVE" "$WANT_API_NEGATIVE"', jobs["checks"]["steps"][0]["run"])
+        self.assertEqual(jobs["api-negative"]["runs-on"], "ubuntu-24.04")
+        self.assertEqual(jobs["api-negative"]["if"], "inputs.gateway_api")
+        self.assertIn("--only-routes", api["Gateway API negative proof (exported route catalogue)"]["run"])
+        api_neg = {step.get("name"): step for step in jobs["api-negative"]["steps"]}
+        self.assertIn("--skip-routes", api_neg["Gateway API negative proofs (real callers and previous consumers)"]["run"])
         # Every pin a step installs exists, and every folder a step names is real.
         for folder in (".", "conn", "conn/apps/server", "contracts", "conn/apps/gpui"):
             self.assertTrue((ROOT / folder / "rust-toolchain.toml").exists(), folder)
@@ -4197,7 +4210,7 @@ class WorkflowTests(unittest.TestCase):
 STATION_WORKFLOW = WORKFLOWS / "station-linux.yml"
 STATION_BUILD = WORKFLOWS / "station-linux-build.yml"
 SIGNING_RS = ROOT / "crates/gateway-projects/src/github/release/signing.rs"
-PINNED_ACTION = re.compile(r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$")
+PINNED_ACTION = re.compile(r"^[\w.-]+/[\w.-]+(?:/[\w.-]+)?@[0-9a-f]{40}$")
 
 
 def main_push_workflows():

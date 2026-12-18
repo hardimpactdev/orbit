@@ -70,9 +70,9 @@ async fn resolve_conflicts_refuses_unsafe_rounds_on_request_and_event_without_st
         let cases: [(Change, &str); 10] = [
             (|g| g.pulls.get_mut(&61).unwrap()["mergeable"] = Value::Null, "tasks.mergeability_unknown"),
             (|g| g.pulls.get_mut(&61).unwrap()["mergeable"] = json!(true), "tasks.no_conflict"),
-            // An answer computed for an older base, or a target that moved since, is no answer.
-            (|g| g.pulls.get_mut(&61).unwrap()["base"]["sha"] = json!(WRONG_CHECK), "tasks.mergeability_unknown"),
-            (|g| g.tip = Some(MOVED), "tasks.mergeability_unknown"),
+            // A clean answer computed for an older base, or for a target that moved since, is no answer.
+            (|g| { let pull = g.pulls.get_mut(&61).unwrap(); pull["mergeable"] = json!(true); pull["base"]["sha"] = json!(WRONG_CHECK); }, "tasks.mergeability_unknown"),
+            (|g| { g.pulls.get_mut(&61).unwrap()["mergeable"] = json!(true); g.tip = Some(MOVED); }, "tasks.mergeability_unknown"),
             (|g| g.pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(MOVED), "tasks.publication_moved"),
             (|g| g.pulls.get_mut(&61).unwrap()["base"]["ref"] = json!("release"), "tasks.publication_moved"),
             (|g| g.pulls.get_mut(&61).unwrap()["draft"] = json!(true), "tasks.not_published"),
@@ -155,7 +155,14 @@ async fn resolve_conflicts_wakes_a_sleeping_task_instance_then_fetches_the_base_
             patch_project(&s, json!({"auto_merge": "off"})).await.0,
             StatusCode::OK
         );
-        github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
+        {
+            // GitHub found the conflict against a recorded base the target has since moved past: the round still
+            // starts, pinned to the live tip `BASE`.
+            let mut github = github.lock().unwrap();
+            let pull = github.pulls.get_mut(&61).unwrap();
+            pull["mergeable"] = json!(false);
+            pull["base"]["sha"] = json!(WRONG_CHECK);
+        }
         instances::set_power(instance, instances::power::ASLEEP, Utc::now())
             .await
             .unwrap();
@@ -203,6 +210,7 @@ async fn resolve_conflicts_wakes_a_sleeping_task_instance_then_fetches_the_base_
             ]
         );
         assert_eq!(operations("tasks.wake").await.len(), 1);
+        assert_eq!(fetches()[0]["base"], BASE);
         assert_eq!(
             instances::get(instance).await.unwrap().unwrap().power,
             instances::power::AWAKE
@@ -394,6 +402,10 @@ async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_c
         assert_eq!(exports(), 2, "the retry ran the export again");
 
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(MOVED);
+        // A publication step a restart cut off is still recorded: once the branch has the approved commit it holds
+        // nothing, so the next request is not refused `tasks.repair_held`.
+        db::sql("UPDATE task_workflows SET state = json_set(state, '$.publish_operation', ?2) WHERE task_id = ?1")
+            .unwrap().bind(task).bind(uuid::Uuid::now_v7().to_string()).statement().await.unwrap();
         let (status, body) = call(&s, Method::POST, &path(task), None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let done = settled(&app, body["data"]["id"].as_str().unwrap().parse().unwrap(), task).await;

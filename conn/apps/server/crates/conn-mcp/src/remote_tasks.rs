@@ -1122,6 +1122,19 @@ pub(crate) async fn delegate(
             )
         })?;
     let target = args.get("target").cloned().unwrap_or(Value::Null);
+    // A parent bound to its own folder has no checkout the other side could match, and its
+    // folder is a path on this host. Its task goes only to a project the caller names there,
+    // never to a project matched or defaulted for it.
+    if conn_engine::directory::is_bound(thread)
+        && target["projectId"]
+            .as_str()
+            .is_none_or(|id| id.trim().is_empty())
+    {
+        return Err(fail(
+            "target_required",
+            "This thread works in its own folder, which a linked environment cannot use. Pass target.projectId; conn_project_list with this environmentId lists the projects there.",
+        ));
+    }
     // A worktree there would branch from a commit this checkout has and the other may not.
     if args.get("isolation").and_then(Value::as_str) == Some("worktree") {
         return Err(fail(

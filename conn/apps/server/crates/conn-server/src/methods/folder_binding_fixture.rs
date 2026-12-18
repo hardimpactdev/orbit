@@ -1,5 +1,5 @@
-//! A real engine holding one thread bound to its own folder (`folderPath`), for the refusal
-//! tests of the consumers that do not serve bound threads yet (terminals, Files, definitions).
+//! A real engine holding one thread bound to its own folder (`folderPath`), for the terminal,
+//! Files and definitions binding tests.
 
 use std::{path::PathBuf, sync::Arc};
 

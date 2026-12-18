@@ -2,8 +2,9 @@
 //! their JSON. The HTTP routes and the MCP tools both call these.
 //!
 //! A task is prepared in `backlog`, freely. It moves to `todo` only under the todo brief contract ([`crate::brief`]):
-//! with deliverables of its own, or with two or more subtasks that each have deliverables. Once it has left `backlog`,
-//! its title and brief are fixed, and only a subtask that has not started (`todo`) still changes.
+//! with deliverables of its own, or with two or more subtasks that each have deliverables. Entering `todo` queues the
+//! task's start in the same transaction ([`lifecycle::enter_todo`]). Once it has left `backlog`, its title and brief are
+//! fixed, and only a subtask that has not started (`todo`) still changes.
 
 use chrono::{DateTime, Utc};
 use orbit_extension::{
@@ -723,7 +724,7 @@ pub(crate) async fn create_ready(
     .await
 }
 
-// The caller owns the transaction that admits the task, its subtasks and the live event.
+// The caller owns the transaction that admits the task, its subtasks, its queued start and the live event.
 async fn create_group(group: NewTaskGroup) -> Result<i64, Refusal> {
     let NewTaskGroup {
         project_id,
@@ -797,6 +798,9 @@ async fn create_group(group: NewTaskGroup) -> Result<i64, Refusal> {
             now,
         )
         .await?;
+    }
+    if status == TaskStatus::Todo {
+        lifecycle::enter_todo(&find(id).await?).await?;
     }
     publish(CREATED, id).await?;
     Ok(id)
@@ -1185,6 +1189,9 @@ async fn update_task(mut task: Row, c: Changes) -> Result<Value, Refusal> {
         }
     }
     store::save(&task, now).await?;
+    if current == TaskStatus::Backlog && status_of(&task)? == TaskStatus::Todo {
+        lifecycle::enter_todo(&task).await?;
+    }
     show(task.id).await
 }
 

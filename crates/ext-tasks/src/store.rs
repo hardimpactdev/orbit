@@ -711,7 +711,8 @@ pub(crate) async fn end_request(task: i64) -> Result<bool> {
         > 0)
 }
 
-/// The `todo` tasks with a requested start that has not gone through or failed for good, of one Project or of all. A
+/// The `todo` tasks with a requested start that has not gone through or failed for good, of one Project or of all,
+/// oldest ready first. A
 /// macOS start that still queues for a slot and a Linux start waiting in the Linux capacity FIFO queue are excluded:
 /// their dedicated queues drain them in FIFO order ([`crate::queue`]).
 pub(crate) async fn requested_starts(project: Option<i64>) -> Result<Vec<i64>> {
@@ -721,9 +722,25 @@ pub(crate) async fn requested_starts(project: Option<i64>) -> Result<Vec<i64>> {
                 (b.host IS NULL AND (b.waiting_code IS NULL OR b.waiting_code != ?2))
                 OR b.slot_taken_at IS NOT NULL
             )
-         ORDER BY b.task_id")?
+         ORDER BY t.ready_at, b.task_id")?
     .bind(project)
     .bind(orbit_extension::INSTANCE_TASK_CAPACITY_REACHED)
+    .select()
+    .await?
+    .iter()
+    .map(|r| r.try_get(0).map_err(Error::from))
+    .collect()
+}
+
+/// The top-level `todo` tasks whose start is not queued, oldest ready first (`ready_at`, then id): no requested start
+/// and no Instance. A flagged task waits for its operator's `task:start`.
+pub(crate) async fn unqueued_todo() -> Result<Vec<i64>> {
+    sql(
+        "SELECT t.id FROM tasks t LEFT JOIN task_instances b ON b.task_id = t.id
+         WHERE t.parent_id IS NULL AND t.status = 'todo' AND t.attention_reason IS NULL
+            AND b.instance_id IS NULL AND b.start_requested_at IS NULL
+         ORDER BY t.ready_at, t.id",
+    )?
     .select()
     .await?
     .iter()

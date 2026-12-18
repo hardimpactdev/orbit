@@ -1,6 +1,6 @@
 //! macOS NATS RPC responder (`orbit_proto::rpc::serve`) and JetStream order consumer.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -160,6 +160,72 @@ impl MacRpcHandler {
     }
 }
 
+/// Converts a per-manager isolated [`host::FullToolScan`] into a [`ToolScanReply`], marking any
+/// absent or failed/timed-out manager as [`ScanState::NotObserved`] while preserving healthy ones.
+fn tool_scan_reply_from(scan: host::FullToolScan) -> ToolScanReply {
+    let observed: HashSet<&str> = scan.observed_managers.iter().map(String::as_str).collect();
+    let mut by_manager: BTreeMap<&str, Vec<&host::ToolItem>> = BTreeMap::new();
+    for item in &scan.items {
+        by_manager.entry(item.manager()).or_default().push(item);
+    }
+
+    let mut managers = Vec::with_capacity(10);
+    for (name, scope, include_display_name) in [
+        ("brew", "homebrew", false),
+        ("brew-cask", "homebrew", false),
+        ("mas", "appstore", true),
+        ("composer", "composer", false),
+        ("bun", "bun", false),
+        ("vp", "vp", false),
+        ("uv", "uv", false),
+        ("cargo", "cargo", false),
+        ("pnpm", "pnpm", false),
+        ("npm", "npm", false),
+    ] {
+        if observed.contains(name) {
+            let mut items = by_manager.remove(name).unwrap_or_default();
+            if !include_display_name {
+                items.sort_by(|a, b| a.package_key().cmp(b.package_key()));
+            }
+            let packages: Vec<Value> = items
+                .into_iter()
+                .map(|item| {
+                    if include_display_name {
+                        json!({
+                            "name": item.package_key(),
+                            "display_name": item.name,
+                            "version": item.current,
+                        })
+                    } else {
+                        json!({
+                            "name": item.package_key(),
+                            "version": item.current,
+                        })
+                    }
+                })
+                .collect();
+            let mut facts = Map::new();
+            facts.insert("scope".into(), json!(scope));
+            facts.insert("packages".into(), Value::Array(packages));
+            managers.push(ManagerScan {
+                manager: name.into(),
+                scan_state: ScanState::Complete,
+                facts,
+            });
+        } else {
+            let mut facts = Map::new();
+            facts.insert("scope".into(), Value::Null);
+            facts.insert("packages".into(), Value::Array(Vec::new()));
+            managers.push(ManagerScan {
+                manager: name.into(),
+                scan_state: ScanState::NotObserved,
+                facts,
+            });
+        }
+    }
+    ToolScanReply { managers }
+}
+
 impl rpc::Handler for MacRpcHandler {
     fn node_doctor(&self, _: rpc::NodeDoctor) -> Result<NodeState, String> {
         Ok(self.ctx.build_node_state())
@@ -173,109 +239,9 @@ impl rpc::Handler for MacRpcHandler {
             );
         }
         let user = self.ctx.primary_user.as_deref();
-        let brew = host::scan_brew_tools(user, host::ScanMode::LocalOnly)
+        let scan = host::scan_all_tools(user, host::ScanMode::LocalOnly)
             .map_err(|err| format!("tool.scan_failed: {err}"))?;
-        let mas = host::scan_mas_tools(user, host::ScanMode::LocalOnly).unwrap_or(None);
-        let composer = host::scan_composer_tools(user, host::ScanMode::LocalOnly).unwrap_or(None);
-        let bun = host::scan_bun_tools(user, host::ScanMode::LocalOnly).unwrap_or(None);
-        let vp = host::scan_vp_tools(user, host::ScanMode::LocalOnly).unwrap_or(None);
-        let uv = host::scan_uv_tools(user, host::ScanMode::LocalOnly).unwrap_or(None);
-        let cargo = host::scan_cargo_tools(user, host::ScanMode::LocalOnly).unwrap_or(None);
-        let pnpm = host::scan_pnpm_tools(user, host::ScanMode::LocalOnly).unwrap_or(None);
-        let npm = host::scan_npm_tools(user, host::ScanMode::LocalOnly).unwrap_or(None);
-        let by_brew = host::tools_for_node_state(&brew);
-
-        let mut managers = Vec::with_capacity(10);
-        for name in ["brew", "brew-cask"] {
-            let packages: Vec<Value> = by_brew
-                .get(name)
-                .into_iter()
-                .flat_map(|pkgs| pkgs.iter())
-                .map(|(pkg, ver)| json!({"name": pkg, "version": ver}))
-                .collect();
-            let mut facts = Map::new();
-            facts.insert("scope".into(), json!("homebrew"));
-            facts.insert("packages".into(), Value::Array(packages));
-            managers.push(ManagerScan {
-                manager: name.into(),
-                scan_state: ScanState::Complete,
-                facts,
-            });
-        }
-        match mas {
-            Some(items) => {
-                let packages: Vec<Value> = items
-                    .into_iter()
-                    .map(|item| {
-                        json!({
-                            "name": item.package_key(),
-                            "display_name": item.name,
-                            "version": item.current,
-                        })
-                    })
-                    .collect();
-                let mut facts = Map::new();
-                facts.insert("scope".into(), json!("appstore"));
-                facts.insert("packages".into(), Value::Array(packages));
-                managers.push(ManagerScan {
-                    manager: "mas".into(),
-                    scan_state: ScanState::Complete,
-                    facts,
-                });
-            }
-            None => {
-                let mut facts = Map::new();
-                facts.insert("scope".into(), Value::Null);
-                facts.insert("packages".into(), Value::Array(Vec::new()));
-                managers.push(ManagerScan {
-                    manager: "mas".into(),
-                    scan_state: ScanState::NotObserved,
-                    facts,
-                });
-            }
-        }
-        for (name, scope, scanned) in [
-            ("composer", "composer", composer),
-            ("bun", "bun", bun),
-            ("vp", "vp", vp),
-            ("uv", "uv", uv),
-            ("cargo", "cargo", cargo),
-            ("pnpm", "pnpm", pnpm),
-            ("npm", "npm", npm),
-        ] {
-            match scanned {
-                Some(items) => {
-                    let packages: Vec<Value> = items
-                        .into_iter()
-                        .map(|item| {
-                            json!({
-                                "name": item.package_key(),
-                                "version": item.current,
-                            })
-                        })
-                        .collect();
-                    let mut facts = Map::new();
-                    facts.insert("scope".into(), json!(scope));
-                    facts.insert("packages".into(), Value::Array(packages));
-                    managers.push(ManagerScan {
-                        manager: name.into(),
-                        scan_state: ScanState::Complete,
-                        facts,
-                    });
-                }
-                None => {
-                    let mut facts = Map::new();
-                    facts.insert("scope".into(), Value::Null);
-                    facts.insert("packages".into(), Value::Array(Vec::new()));
-                    managers.push(ManagerScan {
-                        manager: name.into(),
-                        scan_state: ScanState::NotObserved,
-                        facts,
-                    });
-                }
-            }
-        }
-        Ok(ToolScanReply { managers })
+        Ok(tool_scan_reply_from(scan))
     }
 
     async fn task_turn(&self, call: rpc::TaskTurn) -> Result<rpc::TaskTurnReply, String> {
@@ -2070,6 +2036,62 @@ mod tests {
         assert_eq!(
             in_flight.cancel(&journal, cancel("op.sign.2")).unwrap(),
             rpc::CancelOrderReply::Recovering
+        );
+    }
+
+    #[test]
+    fn tool_scan_reply_marks_unobserved_brew_as_not_observed_while_keeping_healthy_managers() {
+        let scan = host::FullToolScan {
+            items: vec![
+                host::ToolItem {
+                    name: "Bear".into(),
+                    kind: "mas".into(),
+                    package: Some("1091189122".into()),
+                    current: "2.3.0".into(),
+                    latest: "2.3.0".into(),
+                    outdated: false,
+                    needs_quit: false,
+                },
+                host::ToolItem {
+                    name: "typescript".into(),
+                    kind: "bun".into(),
+                    package: None,
+                    current: "5.7.0".into(),
+                    latest: "5.7.0".into(),
+                    outdated: false,
+                    needs_quit: false,
+                },
+            ],
+            observed_managers: vec!["mas".into(), "bun".into()],
+            tool_updates: BTreeMap::new(),
+        };
+
+        let reply = tool_scan_reply_from(scan);
+        assert_eq!(reply.managers.len(), 10);
+
+        let by_name: HashMap<&str, &ManagerScan> = reply
+            .managers
+            .iter()
+            .map(|m| (m.manager.as_str(), m))
+            .collect();
+        for failed in ["brew", "brew-cask", "composer", "npm"] {
+            assert_eq!(by_name[failed].scan_state, ScanState::NotObserved);
+            assert_eq!(by_name[failed].facts["scope"], Value::Null);
+            assert_eq!(by_name[failed].facts["packages"], json!([]));
+        }
+
+        assert_eq!(by_name["mas"].scan_state, ScanState::Complete);
+        assert_eq!(by_name["mas"].facts["scope"], json!("appstore"));
+        assert_eq!(
+            by_name["mas"].facts["packages"],
+            json!([{"name": "1091189122", "display_name": "Bear", "version": "2.3.0"}])
+        );
+
+        assert_eq!(by_name["bun"].scan_state, ScanState::Complete);
+        assert_eq!(by_name["bun"].facts["scope"], json!("bun"));
+        assert_eq!(
+            by_name["bun"].facts["packages"],
+            json!([{"name": "typescript", "version": "5.7.0"}])
         );
     }
 }

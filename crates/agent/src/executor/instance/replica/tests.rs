@@ -131,6 +131,7 @@ fn retaken_or_missing_half_does_not_match() {
 
 fn test_ticket(plan: &Plan, part: Part) -> Ticket {
     Ticket {
+        inner_transfer: None,
         plan: plan.clone(),
         part,
         operation: format!("/1.0/operations/{}", Uuid::new_v4()),
@@ -527,6 +528,7 @@ fn migrate(store: &Store, src: &str, part: Part, target: &Plan) {
     .unwrap();
     plan.port = port;
     let ticket = Ticket {
+        inner_transfer: None,
         plan: plan.clone(),
         operation: operation.clone(),
         part,
@@ -648,4 +650,255 @@ fn a_relay_thread_releases_protection_on_panic_and_never_removes_another_session
         "a stopped relay kept the swap protection"
     );
     assert!(std::net::TcpListener::bind((ip, port)).is_ok());
+}
+
+#[test]
+fn sealed_ticket_and_pull_must_agree_on_the_inner_protocol() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ctx = crate::executor::tests::ctx();
+    ctx.roles.state = dir.path().display().to_string();
+    let key = crate::credentials::seal_key(&dir.path().join("seal.key")).unwrap();
+    let mut ticket = test_ticket(&plan(), Part::Inner);
+    let mode = Some(InnerTransfer::ZfsRefresh);
+    ticket.inner_transfer = mode;
+    let mut offer = Offer {
+        inner_transfer: mode,
+        operation: ticket.operation.clone(),
+        sealed: seal::seal(&key.public(), &serde_json::to_vec(&ticket).unwrap()).unwrap(),
+    };
+    assert!(Ticket::open_refresh(&ctx, &offer).is_ok());
+    assert!(
+        ticket
+            .source(&ticket.plan, Part::Inner, &offer.operation)
+            .is_err()
+    );
+    offer.inner_transfer = None;
+    assert!(Ticket::open_refresh(&ctx, &offer).is_err());
+    ticket.inner_transfer = None;
+    offer.inner_transfer = mode;
+    offer.sealed = seal::seal(&key.public(), &serde_json::to_vec(&ticket).unwrap()).unwrap();
+    assert!(Ticket::open_refresh(&ctx, &offer).is_err());
+}
+
+fn stage_store(fake: &orbit_incus::fake::Fake) -> Store {
+    Store {
+        local: Local::at(&fake.socket()),
+        pool: "pool".into(),
+        project: "nested".into(),
+    }
+}
+
+fn volume_path(name: &str) -> String {
+    format!("/1.0/storage-pools/pool/volumes/custom/{name}?project=nested")
+}
+
+fn put_receive(fake: &orbit_incus::fake::Fake, body: &Value, snapshots: &[(&str, u8)]) {
+    let mut meta = body.clone();
+    meta["used_by"] = json!([]);
+    let name = body["name"].as_str().unwrap();
+    fake.insert(&volume_path(name), meta);
+    for &(snapshot, day) in snapshots {
+        fake.insert(
+            &volume_path(&format!("{name}/snapshots/{snapshot}")),
+            json!({"name":snapshot,"created_at":format!("2026-01-{day:02}T00:00:00Z")}),
+        );
+    }
+}
+
+#[test]
+fn source_restores_only_the_requested_seed_and_keeps_one_ancestor_on_retake() {
+    let fake = orbit_incus::fake::Fake::new();
+    let store = stage_store(&fake);
+    let p = plan();
+    let stage = Stage::new(&store, &p, Side::Source).unwrap();
+    let mut other = p.clone();
+    other.destination = "other".into();
+    assert_ne!(
+        stage.name,
+        Stage::new(&store, &other, Side::Source).unwrap().name
+    );
+    let path = volume_path(&stage.name);
+    let snapshots = || {
+        store
+            .local
+            .volume_snapshot_list("nested", "pool", &stage.name, deadline(5))
+            .unwrap()
+    };
+    for refresh in [false, true] {
+        stage
+            .copy_local(|body| {
+                assert_eq!(body["source"]["refresh"], refresh);
+                assert_eq!(body["source"]["volume_only"], false);
+                if refresh {
+                    assert_eq!(snapshots(), ["seed-fffffff"]);
+                    assert_eq!(
+                        fake.doc(&path).unwrap()["config"]["user.orbit.replica_incomplete"],
+                        "true"
+                    );
+                }
+                put_receive(
+                    &fake,
+                    body,
+                    &[
+                        ("seed-1111111", 1),
+                        ("seed-fffffff", 2),
+                        (&p.snapshot, 3),
+                        ("seed-2222222", 4),
+                        ("next-3333333", 5),
+                        ("prev-4444444", 6),
+                        ("other", 7),
+                    ],
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(snapshots(), ["seed-abc1234", "seed-fffffff"]);
+        assert!(
+            fake.doc(&path).unwrap()["config"]
+                .get("user.orbit.replica_incomplete")
+                .is_none()
+        );
+    }
+    assert_eq!(
+        fake.calls()
+            .iter()
+            .filter(|c| c.method == "PUT"
+                && c.target == path
+                && c.body == json!({"restore":p.snapshot}))
+            .count(),
+        2
+    );
+    let mut attempts = Vec::new();
+    stage
+        .copy_local(|body| {
+            attempts.push(body["source"]["refresh"].clone());
+            if attempts.len() == 1 {
+                return Err(orbit_incus::Failure {
+                    code: "incus.guid_mismatch",
+                    detail: String::new(),
+                });
+            }
+            assert!(fake.doc(&path).is_none());
+            put_receive(&fake, body, &[(&p.snapshot, 3)]);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(attempts, [true, false]);
+    assert!(
+        stage.copy_local(|_| Ok(())).is_err(),
+        "missing requested seed must never be offered"
+    );
+}
+
+#[test]
+fn destination_reuses_numeric_size_replaces_bad_bases_and_clones_only_the_seed() {
+    let fake = orbit_incus::fake::Fake::new();
+    let store = stage_store(&fake);
+    let mut p = plan();
+    let path = volume_path("inner-stage-1");
+    for scenario in ["missing", "normalized", "incompatible", "incomplete"] {
+        p.generation = Uuid::new_v4();
+        let stage = Stage::new(&store, &p, Side::Destination).unwrap();
+        if let Some(mut meta) = fake.doc(&path) {
+            let config = &mut meta["config"];
+            match scenario {
+                "normalized" => {
+                    config["size"] = json!(
+                        orbit_incus::parse_size_bytes(config["size"].as_str().unwrap())
+                            .unwrap()
+                            .to_string()
+                    )
+                }
+                "incompatible" => config["size"] = json!("1MiB"),
+                "incomplete" => config["user.orbit.replica_incomplete"] = json!("true"),
+                _ => panic!("unexpected base"),
+            }
+            fake.insert(&path, meta);
+        }
+        stage
+            .receive(|_, body| {
+                let refresh = scenario == "normalized";
+                assert_eq!(body["source"]["refresh"], refresh);
+                assert_eq!(body["config"]["user.orbit.replica_incomplete"], "true");
+                assert_eq!(fake.doc(&path).is_some(), refresh);
+                if refresh {
+                    assert!(
+                        fake.doc(&volume_path(&format!(
+                            "{}/snapshots/{}",
+                            stage.name, p.snapshot
+                        )))
+                        .is_none()
+                    );
+                    assert_eq!(
+                        fake.doc(&path).unwrap()["config"]["user.orbit.replica_incomplete"],
+                        "true"
+                    );
+                }
+                put_receive(&fake, body, &[(&p.snapshot, 3)]);
+                Ok(())
+            })
+            .unwrap();
+        let name = replica::volume(p.generation);
+        let clone = fake.doc(&volume_path(&name)).unwrap();
+        assert_eq!(clone["source"]["name"], "inner-stage-1/seed-abc1234");
+        assert_eq!(clone["source"]["volume_only"], true);
+        assert_eq!(clone["config"][MARK], p.generation.to_string());
+        assert!(clone["config"].get("user.orbit.replica_stage").is_none());
+        assert!(
+            store
+                .local
+                .volume_snapshot_list("nested", "pool", &name, deadline(5))
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let stage = Stage::new(&store, &p, Side::Destination).unwrap();
+    assert!(stage.receive(|_, _| Err(invalid())).is_err());
+    assert_eq!(
+        fake.doc(&path).unwrap()["config"]["user.orbit.replica_incomplete"],
+        "true"
+    );
+    stage.remove().unwrap();
+    stage.remove().unwrap();
+    assert!(fake.doc(&path).is_none());
+}
+
+#[test]
+fn foreign_attached_or_uncertain_stages_are_never_changed_or_removed() {
+    let fake = orbit_incus::fake::Fake::new();
+    let store = stage_store(&fake);
+    let p = plan();
+    let stage = Stage::new(&store, &p, Side::Destination).unwrap();
+    let path = volume_path(&stage.name);
+    let mut base = Value::Null;
+    stage
+        .receive(|_, body| {
+            base = body.clone();
+            Err(invalid())
+        })
+        .unwrap_err();
+    for (owner, used) in [
+        (json!("foreign"), json!([])),
+        (Value::Null, json!([])),
+        (
+            base["config"]["user.orbit.replica_stage"].clone(),
+            json!(["busy"]),
+        ),
+        (
+            base["config"]["user.orbit.replica_stage"].clone(),
+            Value::Null,
+        ),
+    ] {
+        let mut meta = base.clone();
+        meta["config"]["user.orbit.replica_stage"] = owner;
+        meta["used_by"] = used;
+        fake.insert(&path, meta);
+        assert!(
+            stage
+                .receive(|_, _| panic!("must refuse before receive"))
+                .is_err()
+        );
+        assert!(stage.remove().is_err());
+    }
+    assert!(fake.calls().iter().all(|c| c.method == "GET"));
 }

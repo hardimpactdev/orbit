@@ -1,0 +1,32 @@
+{
+    "name": "orbit-proof/php-bridge-symfony-app",
+    "description": "Minimal Symfony application for the PHP Data Bridge HTTP proof. No WebProfiler or toolbar packages.",
+    "type": "project",
+    "license": "proprietary",
+    "require": {
+        "php": "^8.4",
+        "symfony/dependency-injection": "8.2.1",
+        "symfony/framework-bundle": "8.2.1",
+        "symfony/http-foundation": "8.2.1",
+        "symfony/http-kernel": "8.2.1",
+        "symfony/routing": "8.2.1"
+    },
+    "autoload": {
+        "psr-4": {
+            "App\\": "src/"
+        }
+    },
+    "config": {
+        "optimize-autoloader": true,
+        "sort-packages": true,
+        "allow-plugins": {
+        },
+        "policy": {
+            "advisories": {
+                "ignore": ["symfony/http-foundation", "symfony/http-kernel", "symfony/routing"]
+            }
+        }
+    },
+    "minimum-stability": "stable",
+    "prefer-stable": true
+}
