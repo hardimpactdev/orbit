@@ -364,23 +364,47 @@ pub fn startup(store: &Store, bootstrap: &str, now: DateTime<Utc>) -> anyhow::Re
     })
 }
 
-/// While a switch is active, checks its authorization every `period` and at its deadline. Ends with an error when it
-/// rolled back, so the daemon restarts on the prior endpoints; never ends while no switch is active.
+/// Checks the persisted switch every `period`, and an active one also at its deadline, so a switch that becomes
+/// active while the daemon runs is enforced too. Ends with an error only when a switch rolled back, so the daemon
+/// restarts on the prior endpoints. An unreadable or inconsistent state file is logged and checked again on the next
+/// period, as at start: it never ends the watch, which would take the node off the order channel.
 pub async fn watch(store: Store, period: std::time::Duration) -> anyhow::Result<()> {
     let mut stager = Stager::new(store, BrokerTarget::default());
+    let mut last_error = None;
+    let mut report = |result: anyhow::Result<()>| match result {
+        Ok(()) => last_error = None,
+        Err(err) => {
+            let err = format!("{err:#}");
+            if last_error.as_ref() != Some(&err) {
+                tracing::error!(%err, "check the hub switch state; checking again");
+                last_error = Some(err);
+            }
+        }
+    };
     loop {
-        let Some(state) = stager.store.load()?.filter(HubSwitchState::is_active) else {
-            return std::future::pending().await;
+        let wait = match stager.store.load() {
+            Ok(state) => {
+                report(Ok(()));
+                state
+                    .filter(HubSwitchState::is_active)
+                    .map_or(period, |state| {
+                        let until = (state.prepare.deadline - Utc::now()).to_std();
+                        until.unwrap_or_default().min(period)
+                    })
+            }
+            Err(err) => {
+                report(Err(err));
+                period
+            }
         };
-        let until = (state.prepare.deadline - Utc::now())
-            .to_std()
-            .unwrap_or_default();
-        tokio::time::sleep(until.min(period)).await;
-        if let Some(outcome) = stager.enforce(Utc::now())? {
-            anyhow::bail!(
+        tokio::time::sleep(wait).await;
+        match stager.enforce(Utc::now()) {
+            Ok(Some(outcome)) => anyhow::bail!(
                 "the hub switch rolled back; restart on the prior NATS broker {}",
                 outcome.effective.nats_url
-            );
+            ),
+            Ok(None) => report(Ok(())),
+            Err(err) => report(Err(err)),
         }
     }
 }
@@ -943,5 +967,45 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hub_switch_watch_survives_an_unreadable_state() {
+        let fx = Fixture::new();
+        for content in [&b"{"[..], br#"{"version": 2}"#] {
+            std::fs::write(fx.store.path(), content).unwrap();
+            assert!(startup(&fx.store, PRIOR, at(0)).is_err());
+            let watch = watch(fx.store.clone(), std::time::Duration::from_secs(1));
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(60), watch)
+                    .await
+                    .is_err(),
+                "the watch must keep running on an unreadable state"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn hub_switch_watch_enforces_a_switch_activated_later() {
+        let fx = Fixture::new();
+        let watch = tokio::spawn(watch(
+            fx.store.clone(),
+            std::time::Duration::from_millis(50),
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let now = Utc::now();
+        let late = HubSwitchPrepare {
+            deadline: now + Duration::milliseconds(500),
+            ..prepare()
+        };
+        let mut stager = fx.stager();
+        stager.prepare(late, &prior(), now).unwrap();
+        stager.switch(&step(), now).unwrap();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), watch)
+            .await
+            .expect("the watch ends at the deadline")
+            .unwrap();
+        assert!(ended.unwrap_err().to_string().contains("rolled back"));
+        assert_eq!(fx.phase(), Some(HubSwitchPhase::RolledBack));
     }
 }
