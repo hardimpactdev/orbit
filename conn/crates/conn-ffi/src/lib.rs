@@ -29,7 +29,10 @@ pub use crate::open_thread::{
 mod orbit;
 mod orbit_panels;
 mod outbox;
-pub use crate::orbit_panels::FfiOrbitPanel;
+pub use crate::orbit_panels::{
+    FfiOrbitPanel, FfiPanelBridgeError, FfiPanelBridgeHeader, FfiPanelBridgeRequest,
+    FfiPanelBridgeResponse,
+};
 pub use crate::outbox::{FfiOutboxRow, FfiOutboxState};
 mod phone_tasks;
 mod questions;
