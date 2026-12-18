@@ -107,6 +107,9 @@ pub enum SplitCutoverPhase {
     ActivateCandidate,
     /// Restore the previous live worker's quiesced work and tear down the aborted candidate.
     AbortCandidate,
+    /// Restore, once, the work a transfer's journaled [`Self::QuiescePrevious`] stopped on the retained live worker
+    /// while its web release moved to another node.
+    RestoreQuiesced,
 }
 
 /// Measurements the Gateway needs before it reserves capacity for a deploy. All fields are bytes.

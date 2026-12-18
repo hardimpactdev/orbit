@@ -44,9 +44,8 @@ id's, or in `unserved_calls` when no operationId exists): client, source line, k
 - `test-only`: code only tests run. It is never counted as a shipped or unserved live call.
 
 A historical GAP call's `retirement` carries the owner and calling file from `inventory.json` and
-the reason from `operations.txt`. `classified_non_calls` keeps the callers' non-calls (the
-test-only `list_panels` helper, panel bridge grants,
-fixtures, transports); `panel_bridge` names the grants that let an `api.send` panel forward
+the reason from `operations.txt`. `classified_non_calls` keeps the callers' non-calls (panel
+bridge grants, fixtures, transports); `panel_bridge` names the grants that let an `api.send` panel forward
 any `/api/v1` request.
 
 The callers' `commander` decisions take part in the join. A Commander request that Hub does not
@@ -123,11 +122,12 @@ that `conn-orbit`'s 18 allowlist arms permit also has a shipped call, so none co
 alone. 2 more are declared only (`conn-environment-unregister`, `operation-cancel`: generated in
 `conn-gateway-api`, no call site). The other 275 have no in-tree client. Swamp exercises all of
 them, and operators' HTTP and MCP clients and panels reach them, so their use is unknown, not
-absent. 3 calls reach no served operation:
+absent. 2 calls reach no served operation:
 
-- 2 deferred: the iPhone's PUT and DELETE `me/push-device`, kept for the push phase;
-- 1 test-only: `GET /api/v1/conn/panels`, which only `list_panels`' tests run and the allowlist
-  refuses.
+- 2 deferred: the iPhone's PUT and DELETE `me/push-device`, kept for the push phase.
+
+3L removed the test-only `GET /api/v1/conn/panels` helper (`list_panels`), which only its own
+tests ran and the allowlist refused.
 
 2D-3 removed managed mode (`managed/gateway.rs`, which posted the four `conn-managed-*` ids and
 `managed/attention`) and the inactive native attention sender (`attention.rs`). 2D-7 removed the

@@ -446,7 +446,7 @@ class RealTree(unittest.TestCase):
         k = inventory["counts"]["callers"]
         self.assertEqual((k["shipped_ids"], k["conn_ids"], k["orbit_ids"], k["orbit_local_ids"], k["test_only_ids"],
                           k["allowlist_arms"]), (51, 47, 4, 2, 0, 37))
-        self.assertEqual(k["unserved"], {"retirement-candidate": 0, "deferred": 2, "repair": 0, "test-only": 1})
+        self.assertEqual(k["unserved"], {"retirement-candidate": 0, "deferred": 2, "repair": 0, "test-only": 0})
         self.assertEqual(k["unserved_historical_gap"], 0)
         self.assertIsNone(k["non_calls"].get("inactive"))
         ops = {o["id"]: o for o in inventory["operations"]}
@@ -464,8 +464,8 @@ class RealTree(unittest.TestCase):
         for o in ops.values():
             if o["use"]["in_tree"] == "none":
                 self.assertTrue(o["use"]["outside_tree"], o["id"])
-        panels = [c for c in inventory["unserved_calls"] if c["path"] == "/api/v1/conn/panels"]
-        self.assertEqual([(c["status"], c["use"]) for c in panels], [("test-only", "test-only")])
+        # 3L removed conn-orbit's test-only GET /api/v1/conn/panels helper.
+        self.assertEqual([c for c in inventory["unserved_calls"] if c["path"] == "/api/v1/conn/panels"], [])
         push = [c for c in inventory["unserved_calls"] if c["path"] == "/api/v1/conn/me/push-device"]
         self.assertEqual([(c["status"], c["retirement"]["owner"]) for c in push], [("deferred", "Conn iPhone")])
         self.assertEqual([c for c in inventory["unserved_calls"] if "/conn/managed/" in (c["path"] or "")], [])

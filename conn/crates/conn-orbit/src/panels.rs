@@ -1,18 +1,14 @@
-//! Dynamic Orbit-hosted web panel discovery (`GET /api/v1/conn/panels`).
+//! Orbit-hosted web panel descriptors synced through a Conn profile's `panels` section.
 //!
-//! Allows Conn clients to discover Orbit-hosted chromeless web panels dynamically without
-//! hardcoding URLs or tool schemas in `ConnApp`. Older Orbit Gateways that do not expose
-//! `/api/v1/conn/panels` (`404` / `501`) degrade silently to an empty list.
+//! Lets Conn clients load Orbit-hosted chromeless web panels without hardcoding URLs or tool
+//! schemas in `ConnApp`. A panel is desktop-only unless its row opts in to `mobile` and names the
+//! numeric `orbitProjectId` of its source Orbit Project.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use url::Host;
-
-use super::gateway::{GatewayError, GatewayRequest, GatewayTransport, OrbitGateway};
-use super::profile::{ProfileError, ProfileResult};
 
 fn is_loopback_host(host: Option<Host<&str>>) -> bool {
     match host {
@@ -86,8 +82,7 @@ pub struct OrbitPanelTool {
     pub input_schema: Value,
 }
 
-/// Descriptor for one dynamic web panel synced via a Conn profile (`panels` section) or
-/// advertised by Orbit Gateway (`GET /api/v1/conn/panels`).
+/// Descriptor for one dynamic web panel synced via a Conn profile (`panels` section).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrbitPanelDescriptor {
@@ -111,6 +106,14 @@ pub struct OrbitPanelDescriptor {
         skip_serializing_if = "Option::is_none"
     )]
     pub orbit_project: Option<String>,
+    /// Numeric ID of the source Orbit Project. The Gateway checks it names the same Project as
+    /// `orbit_project`; a panel needs it before it can be offered on mobile.
+    #[serde(
+        default,
+        alias = "orbit_project_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub orbit_project_id: Option<i64>,
     #[serde(default, alias = "needs_project")]
     pub needs_project: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -128,10 +131,19 @@ pub struct OrbitPanelDescriptor {
 impl OrbitPanelDescriptor {
     /// Returns `true` when this panel should be offered on `platform`.
     ///
-    /// An empty `platforms` list means the panel is available on all platforms (desktop and mobile).
+    /// Mobile is an opt-in: a missing, empty or unrecognized `platforms` list means desktop-only.
+    /// A panel is offered on mobile only when it lists `mobile` and carries a numeric
+    /// `orbit_project_id`, so legacy slug-only rows never reach the phone.
     #[must_use]
     pub fn supports_platform(&self, platform: OrbitPanelPlatform) -> bool {
-        self.platforms.is_empty() || self.platforms.contains(&platform)
+        match platform {
+            OrbitPanelPlatform::Desktop => {
+                self.platforms.is_empty() || self.platforms.contains(&platform)
+            }
+            OrbitPanelPlatform::Mobile => {
+                self.platforms.contains(&platform) && self.orbit_project_id.is_some()
+            }
+        }
     }
 
     /// Returns the active URL to load for this panel (`preview_url` when set and non-empty, else
@@ -156,92 +168,7 @@ impl OrbitPanelDescriptor {
     }
 }
 
-/// Client for reading dynamic Conn web panels from Orbit Gateway (`GET /api/v1/conn/panels`).
-#[derive(Clone)]
-pub struct OrbitPanelsClient {
-    transport: Arc<dyn GatewayTransport>,
-}
-
-const _: () = {
-    const fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<OrbitPanelsClient>();
-};
-
-impl std::fmt::Debug for OrbitPanelsClient {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("OrbitPanelsClient").finish_non_exhaustive()
-    }
-}
-
-impl OrbitPanelsClient {
-    /// Builds a panels client backed by the live [`OrbitGateway`].
-    ///
-    /// # Errors
-    /// Returns [`GatewayError`] if the underlying HTTP client cannot be constructed.
-    pub fn live() -> Result<Self, GatewayError> {
-        Ok(Self::new(Arc::new(OrbitGateway::new()?)))
-    }
-
-    /// Builds a panels client backed by an arbitrary [`GatewayTransport`] (live or mock).
-    #[must_use]
-    pub fn new(transport: Arc<dyn GatewayTransport>) -> Self {
-        Self { transport }
-    }
-
-    /// Lists dynamic web panels advertised by Orbit (`GET /api/v1/conn/panels`).
-    ///
-    /// Treats `404` and `501` as an empty list so older Orbit Gateways without this endpoint
-    /// continue working silently with zero errors.
-    ///
-    /// # Errors
-    /// Returns [`ProfileError::Unreachable`] on network failures, [`ProfileError::Gateway`] on
-    /// other non-2xx HTTP statuses, or [`ProfileError::InvalidResponse`] if the response body is
-    /// not a recognized panels envelope.
-    pub async fn list_panels(&self) -> ProfileResult<Vec<OrbitPanelDescriptor>> {
-        let request = GatewayRequest::get("/panels");
-        let path = request.path.clone();
-        let response = self
-            .transport
-            .send(request)
-            .await
-            .map_err(|err| ProfileError::Unreachable(err.to_string()))?;
-
-        if matches!(response.status, 404 | 501) {
-            return Ok(Vec::new());
-        }
-
-        let parsed: Option<Value> = serde_json::from_str(&response.body).ok();
-        if !(200..300).contains(&response.status) {
-            let err_obj = parsed
-                .as_ref()
-                .and_then(Value::as_object)
-                .and_then(|o| o.get("error"))
-                .and_then(Value::as_object);
-            let code = err_obj
-                .and_then(|e| e.get("code"))
-                .and_then(Value::as_str)
-                .unwrap_or("gateway.request_failed")
-                .to_owned();
-            let message = err_obj
-                .and_then(|e| e.get("message"))
-                .and_then(Value::as_str)
-                .map_or_else(
-                    || format!("The Orbit Gateway answered {}.", response.status),
-                    ToOwned::to_owned,
-                );
-            return Err(ProfileError::Gateway {
-                code,
-                message,
-                status: response.status,
-            });
-        }
-
-        let json = parsed.ok_or_else(|| ProfileError::InvalidResponse { path: path.clone() })?;
-        decode_panels(&json).ok_or(ProfileError::InvalidResponse { path })
-    }
-}
-
-/// Leniently decodes a Gateway panels response envelope.
+/// Leniently decodes a list of panel rows.
 ///
 /// Accepts:
 /// - `{ "panels": [ ... ] }`
@@ -270,6 +197,11 @@ pub fn decode_panels(json: &Value) -> Option<Vec<OrbitPanelDescriptor>> {
 fn optional_text(value: Option<&Value>) -> Option<String> {
     let trimmed = value?.as_str()?.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// A valid `orbitProjectId`: a JSON integer of at least 1.
+fn decode_project_id(value: Option<&Value>) -> Option<i64> {
+    value?.as_i64().filter(|id| *id >= 1)
 }
 
 fn decode_platforms(value: Option<&Value>) -> Vec<OrbitPanelPlatform> {
@@ -317,6 +249,10 @@ pub(crate) fn decode_panel(value: &Value) -> Option<OrbitPanelDescriptor> {
     let url = optional_text(obj.get("url"))?;
     let preview_url = optional_text(obj.get("previewUrl").or_else(|| obj.get("preview_url")));
     let orbit_project = optional_text(obj.get("orbitProject").or_else(|| obj.get("orbit_project")));
+    let orbit_project_id = decode_project_id(
+        obj.get("orbitProjectId")
+            .or_else(|| obj.get("orbit_project_id")),
+    );
     let icon = optional_text(obj.get("icon"));
     let needs_project = obj
         .get("needsProject")
@@ -339,6 +275,7 @@ pub(crate) fn decode_panel(value: &Value) -> Option<OrbitPanelDescriptor> {
         url,
         preview_url,
         orbit_project,
+        orbit_project_id,
         needs_project,
         platforms,
         capabilities,
@@ -379,6 +316,9 @@ pub fn panel_to_wire(panel: &OrbitPanelDescriptor) -> Value {
             "orbitProject".to_owned(),
             Value::String(orbit_project.to_owned()),
         );
+    }
+    if let Some(id) = panel.orbit_project_id.filter(|id| *id >= 1) {
+        obj.insert("orbitProjectId".to_owned(), Value::from(id));
     }
     if let Some(icon) = panel
         .icon
@@ -480,203 +420,89 @@ fn decode_tool(value: &Value) -> Option<OrbitPanelTool> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use serde_json::json;
 
     use super::*;
-    use crate::gateway::{BoxFuture, GatewayMethod, GatewayResponse};
 
-    struct MockGateway {
-        handler:
-            Mutex<Box<dyn FnMut(GatewayRequest) -> Result<GatewayResponse, GatewayError> + Send>>,
-    }
-
-    impl MockGateway {
-        fn new(
-            f: impl FnMut(GatewayRequest) -> Result<GatewayResponse, GatewayError> + Send + 'static,
-        ) -> Arc<Self> {
-            Arc::new(Self {
-                handler: Mutex::new(Box::new(f)),
-            })
+    fn panel(extra: &Value) -> OrbitPanelDescriptor {
+        let mut row = json!({ "id": "tasks", "name": "Tasks", "url": "https://tasks.orbit" });
+        for (key, value) in extra.as_object().expect("object") {
+            row[key] = value.clone();
         }
+        decode_panel(&row).expect("decoded panel")
     }
 
-    impl GatewayTransport for MockGateway {
-        fn send(
-            &self,
-            request: GatewayRequest,
-        ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
-            let res = (self.handler.lock().expect("mock gateway lock poisoned"))(request);
-            Box::pin(async move { res })
+    fn platforms(panel: &OrbitPanelDescriptor) -> (bool, bool) {
+        (
+            panel.supports_platform(OrbitPanelPlatform::Desktop),
+            panel.supports_platform(OrbitPanelPlatform::Mobile),
+        )
+    }
+
+    #[test]
+    fn empty_platforms_stay_desktop_only_and_require_mobile_opt_in() {
+        // Missing, empty and unknown platform lists are desktop-only, even with a project ID.
+        for extra in [
+            json!({}),
+            json!({ "platforms": [] }),
+            json!({ "platforms": ["tablet", 3] }),
+            json!({ "orbitProjectId": 7 }),
+            json!({ "orbitProjectId": 7, "platforms": [] }),
+            json!({ "orbitProjectId": 7, "platforms": ["watch"] }),
+        ] {
+            assert_eq!(platforms(&panel(&extra)), (true, false), "{extra}");
         }
-    }
 
-    #[tokio::test]
-    async fn lists_panels_from_conn_panels_endpoint() {
-        let body = json!({
-            "panels": [
-                {
-                    "id": "orbit",
-                    "name": "Orbit",
-                    "icon": "server",
-                    "url": "https://orbit.test",
-                    "needsProject": false,
-                    "tools": [
-                        {
-                            "name": "orbit_navigate",
-                            "description": "Navigate to a route inside Orbit",
-                            "inputSchema": {
-                                "type": "object",
-                                "properties": { "path": { "type": "string" } },
-                                "required": ["path"]
-                            }
-                        }
-                    ]
-                },
-                {
-                    "id": "horizon",
-                    "name": "Horizon",
-                    "icon": "activity",
-                    "url": "https://horizon.orbit",
-                    "needs_project": true,
-                    "tools": []
-                }
-            ]
-        })
-        .to_string();
+        // A legacy slug-only row never reaches the phone, even when it lists `mobile`.
+        let legacy = panel(&json!({ "orbitProject": "orbit", "platforms": ["desktop", "mobile"] }));
+        assert_eq!(legacy.orbit_project_id, None);
+        assert_eq!(platforms(&legacy), (true, false));
 
-        let transport = MockGateway::new(move |req| {
-            assert_eq!(req.method, GatewayMethod::Get);
-            assert!(!req.root, "panels endpoint lives under /api/v1/conn");
-            assert_eq!(req.path, "/panels");
-            assert!(req.query.is_empty());
-            Ok(GatewayResponse {
-                status: 200,
-                body: body.clone(),
-            })
-        });
-
-        let client = OrbitPanelsClient::new(transport);
-        let panels = client.list_panels().await.expect("list_panels");
-        assert_eq!(panels.len(), 2);
-
-        assert_eq!(panels[0].id, "orbit");
-        assert_eq!(panels[0].name, "Orbit");
-        assert_eq!(panels[0].icon.as_deref(), Some("server"));
-        assert_eq!(panels[0].url, "https://orbit.test");
-        assert!(!panels[0].needs_project);
-        assert_eq!(panels[0].tools.len(), 1);
-        assert_eq!(panels[0].tools[0].name, "orbit_navigate");
-        assert_eq!(
-            panels[0].tools[0].description,
-            "Navigate to a route inside Orbit"
-        );
-        assert_eq!(panels[0].tools[0].input_schema["type"], "object");
-
-        assert_eq!(panels[1].id, "horizon");
-        assert!(panels[1].needs_project);
-        assert!(panels[1].tools.is_empty());
-    }
-
-    #[tokio::test]
-    async fn treats_404_and_501_as_empty_list_for_older_gateways() {
-        for status in [404, 501] {
-            let transport = MockGateway::new(move |_| {
-                Ok(GatewayResponse {
-                    status,
-                    body: json!({
-                        "error": { "code": "http.not_found", "message": "Route not found." }
-                    })
-                    .to_string(),
-                })
-            });
-            let client = OrbitPanelsClient::new(transport);
-            let panels = client
-                .list_panels()
-                .await
-                .expect("404/501 should degrade cleanly to empty list");
-            assert!(panels.is_empty(), "status {status} should return empty vec");
+        // Non-numeric or non-positive IDs do not count.
+        for id in [json!("7"), json!(0), json!(-3), json!(7.5)] {
+            let row = panel(&json!({ "orbitProjectId": id, "platforms": ["mobile"] }));
+            assert_eq!(row.orbit_project_id, None, "{id}");
+            assert_eq!(platforms(&row), (false, false), "{id}");
         }
+
+        // Explicit opt-in plus a numeric source Project ID.
+        let both = panel(&json!({
+            "orbitProject": "orbit", "orbitProjectId": 7, "platforms": ["desktop", "mobile"]
+        }));
+        assert_eq!(both.orbit_project_id, Some(7));
+        assert_eq!(platforms(&both), (true, true));
+        let phone = panel(&json!({ "orbit_project_id": 7, "platforms": ["Mobile"] }));
+        assert_eq!(platforms(&phone), (false, true));
+
+        // The ID survives the wire and serde round trips.
+        let wire = panel_to_wire(&both);
+        assert_eq!(wire["orbitProjectId"], 7);
+        assert_eq!(wire["platforms"], json!(["desktop", "mobile"]));
+        assert_eq!(decode_panel(&wire).as_ref(), Some(&both));
+        let serde: OrbitPanelDescriptor =
+            serde_json::from_value(serde_json::to_value(&both).unwrap()).unwrap();
+        assert_eq!(serde, both);
+        assert!(panel_to_wire(&legacy).get("orbitProjectId").is_none());
     }
 
-    #[tokio::test]
-    async fn skips_malformed_rows_and_accepts_data_envelopes() {
-        let body = json!({
-            "data": {
-                "panels": [
-                    { "id": "valid", "name": "Valid", "url": "https://valid.orbit" },
-                    { "id": "", "name": "Blank ID", "url": "https://a.orbit" },
-                    { "id": "missing-url", "name": "No URL" },
-                    { "id": "missing-name", "url": "https://b.orbit" }
-                ]
-            }
-        })
-        .to_string();
-
-        let transport = MockGateway::new(move |_| {
-            Ok(GatewayResponse {
-                status: 200,
-                body: body.clone(),
-            })
-        });
-        let panels = OrbitPanelsClient::new(transport)
-            .list_panels()
-            .await
-            .expect("list_panels");
-        assert_eq!(panels.len(), 1);
-        assert_eq!(panels[0].id, "valid");
-        assert_eq!(panels[0].url, "https://valid.orbit");
-        assert_eq!(panels[0].icon, None);
-        assert!(!panels[0].needs_project);
-    }
-
-    #[tokio::test]
-    async fn reports_gateway_invalid_and_transport_errors() {
-        let err_transport = MockGateway::new(|_| {
-            Ok(GatewayResponse {
-                status: 403,
-                body: json!({
-                    "error": { "code": "peer.identity_unknown", "message": "Not an Orbit Node." }
-                })
-                .to_string(),
-            })
-        });
-        let err = OrbitPanelsClient::new(err_transport)
-            .list_panels()
-            .await
-            .expect_err("expected gateway error");
-        assert_eq!(
-            err,
-            ProfileError::Gateway {
-                code: "peer.identity_unknown".to_owned(),
-                message: "Not an Orbit Node.".to_owned(),
-                status: 403,
-            }
-        );
-
-        let bad_body = MockGateway::new(|_| {
-            Ok(GatewayResponse {
-                status: 200,
-                body: json!({ "unexpected": true }).to_string(),
-            })
-        });
-        let err = OrbitPanelsClient::new(bad_body)
-            .list_panels()
-            .await
-            .expect_err("expected invalid response");
-        assert_eq!(
-            err,
-            ProfileError::InvalidResponse {
-                path: "/panels".to_owned()
-            }
-        );
-
-        let down = MockGateway::new(|_| Err(GatewayError::Timeout));
-        let err = OrbitPanelsClient::new(down)
-            .list_panels()
-            .await
-            .expect_err("expected unreachable");
-        assert!(matches!(err, ProfileError::Unreachable(_)));
+    #[test]
+    fn decode_panels_skips_malformed_rows_and_accepts_envelopes() {
+        let rows = json!([
+            { "id": "valid", "name": "Valid", "url": "https://valid.orbit" },
+            { "id": "", "name": "Blank ID", "url": "https://a.orbit" },
+            { "id": "missing-url", "name": "No URL" },
+            { "id": "missing-name", "url": "https://b.orbit" }
+        ]);
+        for envelope in [
+            json!({ "panels": rows }),
+            json!({ "data": { "panels": rows } }),
+            json!({ "data": rows }),
+            rows,
+        ] {
+            let panels = decode_panels(&envelope).expect("panels");
+            assert_eq!(panels.len(), 1);
+            assert_eq!(panels[0].id, "valid");
+        }
+        assert!(decode_panels(&json!({ "unexpected": true })).is_none());
     }
 }

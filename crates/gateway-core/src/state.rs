@@ -1,5 +1,5 @@
 use crate::{
-    access, api, app, bootstrap, bus, converge, firewall, locks, logs, nats_auth, nats_config,
+    access, api, app, bootstrap, bus, converge, db, firewall, locks, logs, nats_auth, nats_config,
     operations, presence, realtime, release_alerts, scaleset_macos,
 };
 use anyhow::Context;
@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct Config {
-    pub nats_url: String,
+    /// The NATS broker the Hub dials and agents are told to dial.
+    pub broker: EffectiveBroker,
     pub subject_prefix: String,
     pub db_path: String,
     pub listen: String,
@@ -100,14 +101,18 @@ impl Config {
             std::env::var("ORBIT_SERVING_ADDRESS").ok(),
             wireguard_network,
         )?;
-        let nats_url = var("ORBIT_NATS_URL", "nats://127.0.0.1:4222");
         let subject_prefix = var("ORBIT_SUBJECT_PREFIX", orbit_proto::DEFAULT_SUBJECT_PREFIX);
         let prefix = var("ORBIT_NAME_PREFIX", orbit_proto::DEFAULT_NAME_PREFIX);
         let wireguard_interface = std::env::var("ORBIT_WIREGUARD_INTERFACE")
             .ok()
             .filter(|v| !v.is_empty());
         let listen = var("ORBIT_LISTEN", "127.0.0.1:8080");
-        let agent_nats_url = var("ORBIT_AGENT_NATS_URL", &nats_url);
+        let db_path = var("ORBIT_DB", "orbit.db");
+        let broker = EffectiveBroker::resolve(
+            std::path::Path::new(&db_path),
+            std::env::var("ORBIT_NATS_URL").ok(),
+            std::env::var("ORBIT_AGENT_NATS_URL").ok(),
+        )?;
         let realtime_url = nats_config::realtime_url()?.map(String::from);
         let wireguard_port = match std::env::var("ORBIT_WIREGUARD_PORT") {
             Ok(port) => port
@@ -116,10 +121,9 @@ impl Config {
             Err(std::env::VarError::NotPresent) => firewall::DEFAULT_WIREGUARD_PORT,
             Err(_) => anyhow::bail!("ORBIT_WIREGUARD_PORT must be a port from 1 to 65535"),
         };
-        let firewall_ports = firewall::GatewayPorts::from_config(
+        let firewall_ports = firewall::GatewayPorts::for_broker(
             &listen,
-            &nats_url,
-            &agent_nats_url,
+            &broker,
             realtime_url.as_deref(),
             wireguard_port,
         )?;
@@ -130,16 +134,16 @@ impl Config {
             .context("ORBIT_GATEWAY_RELEASE_KEEP must be an integer of at least 2")?;
         Ok(Self {
             bootstrap: bootstrap::Settings {
-                agent_nats_url,
+                agent_nats_url: broker.agent_url().to_owned(),
                 firewall_ports: firewall_ports.transport(),
                 subject_prefix: subject_prefix.clone(),
                 key_dir: var("ORBIT_SSH_KEY_DIR", &format!("/etc/{prefix}/ssh")).into(),
                 wireguard_interface,
                 prefix,
             },
-            nats_url,
+            broker,
             subject_prefix,
-            db_path: var("ORBIT_DB", "orbit.db"),
+            db_path,
             listen,
             wireguard_network,
             trusted_proxies,
@@ -207,6 +211,87 @@ impl Config {
     }
 }
 
+/// The Hub's NATS dial URL when neither a stored record nor `ORBIT_NATS_URL` names one.
+pub const DEFAULT_NATS_URL: &str = "nats://127.0.0.1:4222";
+
+/// Where the NATS broker settings came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrokerSource {
+    /// The Hub's stored record (`db::broker`).
+    Stored,
+    /// `ORBIT_NATS_URL` and `ORBIT_AGENT_NATS_URL`, or their defaults.
+    Env,
+}
+
+/// The NATS broker every Hub subsystem uses: the Gateway's own connection, Linux Technician bootstrap, node
+/// enrollment and the transport firewall ports. It is resolved once, before the Gateway connects, from the stored
+/// record when there is one and from the environment otherwise. It holds addresses only; `ORBIT_REALTIME_URL` stays
+/// apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveBroker {
+    owner: db::broker::BrokerOwner,
+    hub_url: String,
+    agent_url: String,
+    source: BrokerSource,
+}
+
+impl EffectiveBroker {
+    /// Reads the stored record from the database at `db_path` read-only, before migrations, and falls back to the
+    /// environment values when the file, its table or the row is missing.
+    ///
+    /// # Errors
+    /// Fails when the database cannot be read or holds an invalid record.
+    pub fn resolve(
+        db_path: &std::path::Path,
+        env_hub_url: Option<String>,
+        env_agent_url: Option<String>,
+    ) -> anyhow::Result<Self> {
+        Ok(match db::broker::read_stored(db_path)? {
+            Some(stored) => Self::from_stored(&stored),
+            None => Self::from_env_values(env_hub_url, env_agent_url),
+        })
+    }
+
+    /// The broker `ORBIT_NATS_URL` and `ORBIT_AGENT_NATS_URL` describe: agents dial the Hub's URL unless told
+    /// otherwise, and the Hub's host owns the broker.
+    pub fn from_env_values(hub_url: Option<String>, agent_url: Option<String>) -> Self {
+        let hub_url = hub_url.unwrap_or_else(|| DEFAULT_NATS_URL.to_owned());
+        Self {
+            owner: db::broker::BrokerOwner::Hub,
+            agent_url: agent_url.unwrap_or_else(|| hub_url.clone()),
+            hub_url,
+            source: BrokerSource::Env,
+        }
+    }
+
+    pub fn from_stored(stored: &db::broker::BrokerSettings) -> Self {
+        Self {
+            owner: stored.owner(),
+            hub_url: stored.hub_url().to_owned(),
+            agent_url: stored.agent_url().to_owned(),
+            source: BrokerSource::Stored,
+        }
+    }
+
+    pub fn owner(&self) -> db::broker::BrokerOwner {
+        self.owner
+    }
+
+    /// The URL the Gateway dials.
+    pub fn hub_url(&self) -> &str {
+        &self.hub_url
+    }
+
+    /// The URL agents dial: written into bootstrapped nodes' `agent.env` and returned by enrollment.
+    pub fn agent_url(&self) -> &str {
+        &self.agent_url
+    }
+
+    pub fn source(&self) -> BrokerSource {
+        self.source
+    }
+}
+
 pub const DEFAULT_GITHUB_API: &str = "https://api.github.com";
 
 /// Orbit's wait for the other change of an Instance's Processes.
@@ -223,8 +308,8 @@ pub struct AppState {
         Arc<tokio::sync::Mutex<std::collections::HashMap<u64, chrono::DateTime<chrono::Utc>>>>,
     /// The orders and receipts streams.
     pub bus: Arc<bus::Bus>,
-    /// The NATS URL agents connect to (`ORBIT_AGENT_NATS_URL`).
-    pub agent_nats_url: Arc<str>,
+    /// The NATS broker this Gateway resolved at startup; agents are told its agent URL.
+    pub broker: Arc<EffectiveBroker>,
     /// The NATS subject prefix shared with every agent.
     pub subject_prefix: Arc<str>,
     /// The agent file and unit name prefix.
@@ -287,9 +372,9 @@ impl AppState {
         let nats_keys = nats_auth::Keys::from_seed(&config.nats_seed)?;
         let nats = async_nats::ConnectOptions::with_nkey(nats_keys.gateway_seed())
             .name("orbit-gateway")
-            .connect(&config.nats_url)
+            .connect(config.broker.hub_url())
             .await
-            .with_context(|| format!("connect to NATS at {}", config.nats_url))?;
+            .with_context(|| format!("connect to NATS at {}", config.broker.hub_url()))?;
         let ssh = bootstrap::SshBootstrap::new(config.bootstrap.clone())
             .await
             .map_err(anyhow::Error::msg)
@@ -301,7 +386,7 @@ impl AppState {
             nats_keys: Arc::new(nats_keys),
             bus: Arc::new(bus::Bus::new(nats.clone(), &config.subject_prefix)),
             nats,
-            agent_nats_url: config.bootstrap.agent_nats_url.as_str().into(),
+            broker: Arc::new(config.broker.clone()),
             subject_prefix: config.subject_prefix.as_str().into(),
             name_prefix: config.bootstrap.prefix.as_str().into(),
             serving_node: config.serving.as_ref().map(|s| s.node.as_str().into()),
@@ -357,7 +442,7 @@ impl AppState {
                 orbit_proto::DEFAULT_SUBJECT_PREFIX,
             )),
             nats,
-            agent_nats_url: "nats://127.0.0.1:4222".into(),
+            broker: Arc::new(EffectiveBroker::from_env_values(None, None)),
             subject_prefix: orbit_proto::DEFAULT_SUBJECT_PREFIX.into(),
             name_prefix: orbit_proto::DEFAULT_NAME_PREFIX.into(),
             serving_node: Some(crate::testing::SERVING_NODE.into()),
@@ -424,7 +509,6 @@ pub struct Hooks {
     pub converge_runtimes: Option<ConvergeRuntimes>,
 }
 
-use crate::db;
 use futures::future::BoxFuture;
 use operations::{JobError, JobResult};
 
@@ -586,5 +670,99 @@ mod serving_tests {
                 "{address}: {err}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod broker_tests {
+    use super::*;
+    use crate::db::broker::{BrokerOwner, CREATE_TABLE};
+
+    fn database(dir: &tempfile::TempDir, statements: &[&str]) -> std::path::PathBuf {
+        let path = dir.path().join("orbit.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        for statement in statements {
+            conn.execute_batch(statement).unwrap();
+        }
+        path
+    }
+
+    fn env(hub: Option<&str>, agent: Option<&str>) -> (Option<String>, Option<String>) {
+        (hub.map(Into::into), agent.map(Into::into))
+    }
+
+    #[test]
+    fn env_only_deployments_resolve_as_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let unmigrated = database(&dir, &["CREATE TABLE nodes (name TEXT)"]);
+        let migrated_dir = tempfile::tempdir().unwrap();
+        let migrated = database(&migrated_dir, &[CREATE_TABLE]);
+        for path in [dir.path().join("fresh.db"), unmigrated, migrated] {
+            for ((hub, agent), want_hub, want_agent) in [
+                (env(None, None), DEFAULT_NATS_URL, DEFAULT_NATS_URL),
+                (
+                    env(Some("nats://127.0.0.1:4252"), None),
+                    "nats://127.0.0.1:4252",
+                    "nats://127.0.0.1:4252",
+                ),
+                (
+                    env(Some("nats://127.0.0.1:4252"), Some("nats://10.8.0.1:4252")),
+                    "nats://127.0.0.1:4252",
+                    "nats://10.8.0.1:4252",
+                ),
+            ] {
+                let broker = EffectiveBroker::resolve(&path, hub, agent).unwrap();
+                assert_eq!(broker.source(), BrokerSource::Env, "{}", path.display());
+                assert_eq!(broker.owner(), BrokerOwner::Hub);
+                assert_eq!(broker.hub_url(), want_hub);
+                assert_eq!(broker.agent_url(), want_agent);
+            }
+        }
+        assert!(
+            !dir.path().join("fresh.db").exists(),
+            "resolving creates no database"
+        );
+    }
+
+    #[test]
+    fn a_stored_record_overrides_the_env_for_every_subsystem() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = database(
+            &dir,
+            &[
+                CREATE_TABLE,
+                "INSERT INTO hub_broker_settings VALUES
+                 (1, 'external', 'nats://127.0.0.1:4322', 'nats://10.8.0.1:4323', '2026-12-18 12:00:00+00:00')",
+            ],
+        );
+        let (hub, agent) = env(Some("nats://127.0.0.1:4222"), Some("nats://10.8.0.1:4222"));
+        let broker = EffectiveBroker::resolve(&path, hub, agent).unwrap();
+        assert_eq!(broker.source(), BrokerSource::Stored);
+        assert_eq!(broker.owner(), BrokerOwner::External);
+        assert_eq!(broker.hub_url(), "nats://127.0.0.1:4322");
+        assert_eq!(broker.agent_url(), "nats://10.8.0.1:4323");
+
+        let ports = firewall::GatewayPorts::for_broker("127.0.0.1:8080", &broker, None, 51820)
+            .unwrap()
+            .transport();
+        assert_eq!(ports.nats.get(), 4322);
+        assert_eq!(ports.agent_nats.get(), 4323);
+    }
+
+    #[test]
+    fn an_invalid_stored_record_refuses_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = database(
+            &dir,
+            &[
+                CREATE_TABLE,
+                "INSERT INTO hub_broker_settings VALUES (1, 'hub', 'nats://127.0.0.1:4222', 'udp://x:1', '')",
+            ],
+        );
+        let err = EffectiveBroker::resolve(&path, None, None).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("agent_url must be a nats"),
+            "{err:#}"
+        );
     }
 }

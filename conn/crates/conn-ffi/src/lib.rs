@@ -22,7 +22,9 @@ mod model_picker;
 pub use mcp_app::{FfiMcpToolInfo, ThreadMcpApp};
 mod offline;
 mod orbit;
+mod orbit_panels;
 mod outbox;
+pub use crate::orbit_panels::FfiOrbitPanel;
 pub use crate::outbox::{FfiOutboxRow, FfiOutboxState};
 mod phone_tasks;
 mod questions;
@@ -163,6 +165,7 @@ const _: () = {
     assert_send_sync::<FfiOrbitEnvironment>();
     assert_send_sync::<FfiOrbitBoundProfile>();
     assert_send_sync::<FfiOrbitProject>();
+    assert_send_sync::<FfiOrbitPanel>();
     assert_send_sync::<FfiOrbitReservation>();
     assert_send_sync::<FfiOrbitProjectTarget>();
     assert_send_sync::<FfiStartedOrbitThread>();

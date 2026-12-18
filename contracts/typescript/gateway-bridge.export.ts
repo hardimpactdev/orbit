@@ -4,7 +4,7 @@
 /** The exported document and its sha256, as on disk when this file was written. */
 export const source = {
   "document": "docs/openapi.json",
-  "sha256": "21f5f268e47a3ea342df8f78571f0b6160c6d26f4f4a72cdc3a4500f2c741f61",
+  "sha256": "bed7587674df259cd529295eb178f69966614616fb1493617bd4bfbafe34bc6c",
   "openapi": "3.1.0",
   "version": "0.1.0"
 } as const;

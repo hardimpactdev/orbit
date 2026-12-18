@@ -21,9 +21,9 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::UnixStream,
-    sync::oneshot,
+    sync::{Notify, oneshot},
 };
-use tokio_websockets::{ClientBuilder, Message, WebSocketStream};
+use tokio_websockets::{ClientBuilder, Error, Message, WebSocketStream};
 use uuid::Uuid;
 
 struct Session {
@@ -428,24 +428,114 @@ async fn proxy(
 ) {
     let (to_source, from_source) = source.split();
     let (to_target, from_target) = target.split();
+    let closing = Notify::new();
+    let transfer = async {
+        tokio::try_join!(
+            forward(from_source, to_target, &closing),
+            forward(from_target, to_source, &closing),
+        )
+    };
+    tokio::pin!(transfer);
+    // Bound the entire close handshake, including writes to a stalled peer.
     tokio::select! {
-        _ = forward(from_source, to_target) => {},
-        _ = forward(from_target, to_source) => {},
+        _ = &mut transfer => {},
+        _ = closing.notified() => {
+            let _ = tokio::time::timeout(Duration::from_secs(5), transfer).await;
+        }
     }
 }
 
 async fn forward(
-    mut from: impl Stream<Item = Result<Message, tokio_websockets::Error>> + Unpin,
-    mut to: impl Sink<Message> + Unpin,
-) {
-    // WebSocket ping and pong are hop-local. A close or I/O error drops the
-    // pair so Incus can settle the operation on the other channel.
-    while let Some(Ok(message)) = from.next().await {
-        if message.is_close() {
-            break;
+    mut from: impl Stream<Item = Result<Message, Error>> + Unpin,
+    mut to: impl Sink<Message, Error = Error> + Unpin,
+    closing: &Notify,
+) -> Result<(), Error> {
+    loop {
+        let message = from.next().await.transpose()?;
+        let eof = message.is_none();
+        let message = message.unwrap_or_else(|| Message::close(None, ""));
+        let close = message.is_close();
+        if close {
+            closing.notify_one();
+        } else if !message.is_binary() && !message.is_text() {
+            continue; // Ping and pong are hop-local.
         }
-        if (message.is_binary() || message.is_text()) && to.send(message).await.is_err() {
-            break;
+        // After peer Close, tokio-websockets queues its own acknowledgement and
+        // rejects writes. Still read the other peer's in-flight frames to completion.
+        match to.send(message).await {
+            Ok(()) | Err(Error::AlreadyClosed) => {}
+            Err(e) => return Err(e),
+        }
+        if close {
+            if !eof {
+                // Poll once more to flush the queued acknowledgement.
+                from.next().await.transpose()?;
+            }
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::DuplexStream;
+    use tokio_websockets::ServerBuilder;
+
+    type Socket = WebSocketStream<DuplexStream>;
+
+    fn pair() -> (Socket, Socket) {
+        let (client, server) = tokio::io::duplex(64);
+        (
+            ClientBuilder::new().take_over(client),
+            ServerBuilder::new().serve(server),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clean_eof_still_delivers_the_reverse_completion() {
+        let (a, mut source) = pair();
+        let (b, mut target) = pair();
+        target.get_mut().shutdown().await.unwrap();
+        let mut relay = Box::pin(proxy(a, b));
+        assert!(futures::poll!(&mut relay).is_pending());
+        let relay = tokio::spawn(relay);
+        source
+            .send(Message::binary(b"done".as_slice()))
+            .await
+            .unwrap();
+        assert_eq!(
+            &**target.next().await.unwrap().unwrap().as_payload(),
+            b"done"
+        );
+        assert!(source.next().await.unwrap().unwrap().is_close());
+        source.flush().await.unwrap();
+        assert!(target.next().await.unwrap().unwrap().is_close());
+        relay.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn control_close_drains_source_completion_and_bounds_a_stalled_peer() {
+        for stalled in [false, true] {
+            let (a, mut source) = pair();
+            let (b, mut target) = pair();
+            let relay = tokio::spawn(proxy(a, b));
+            target.send(Message::close(None, "")).await.unwrap();
+            assert!(target.next().await.unwrap().unwrap().is_close());
+            let start = tokio::time::Instant::now();
+            if !stalled {
+                // Larger than the duplex buffer, so the proxy must keep reading.
+                source.send(Message::binary(vec![1; 256])).await.unwrap();
+            }
+            assert!(source.next().await.unwrap().unwrap().is_close());
+            if !stalled {
+                source.flush().await.unwrap();
+            }
+            relay.await.unwrap();
+            assert_eq!(
+                start.elapsed(),
+                Duration::from_secs(if stalled { 5 } else { 0 })
+            );
         }
     }
 }

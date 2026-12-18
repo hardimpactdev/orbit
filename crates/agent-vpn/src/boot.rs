@@ -25,6 +25,9 @@ pub fn up(host: &Host) -> Result<Value, String> {
             host.config().display()
         )
     })?;
+    if stored.listen_port.is_some() && host.fence().exists() {
+        return Err(super::hub::FENCED.into());
+    }
     let private_key = host::private_key(host).map_err(String::from)?;
     let desired = Desired::from_stored(host, &stored, host.resolve_attempts)
         .map_err(|error| format!("wireguard.peer_endpoint_unresolved: {error}"))?;

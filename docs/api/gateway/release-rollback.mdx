@@ -7,6 +7,8 @@ description: "Roll back the Gateway to a previous recorded release."
 
 Roll back the native Rust Gateway binary to a previous release record.
 
+A rollback changes only the binary and keeps the current database. To recover the Hub's data on a new host, [restore a Hub backup](/guides/restore-a-hub) instead.
+
 ```bash
 curl -s -X POST "$GATEWAY/api/v1/gateway/releases/1/rollback"
 ```
