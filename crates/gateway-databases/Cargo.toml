@@ -23,4 +23,8 @@ uuid.workspace = true
 [dev-dependencies]
 orbit-gateway-test-support = { path = "../gateway-test-support" }
 
+[features]
+# Short retry delays for the Hub's own tests that run a server transfer.
+test-fixtures = []
+
 [lints]

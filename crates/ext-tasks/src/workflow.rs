@@ -1322,6 +1322,49 @@ pub(crate) async fn begin_merge_round(
     changed(task).await
 }
 
+/// Pins the conflict round to `base` and rewrites its pending implementer turn's prompt to match, under `request_id`, in
+/// the caller's transaction and under the task lock. Only for a round whose base was never fetched, so the turn never
+/// reached Conn.
+pub(crate) async fn repin_merge_round(
+    task: i64,
+    base: Commit,
+    request_id: Uuid,
+) -> HostResult<MergeRound> {
+    let mut workflow = store::workflow(task)
+        .await?
+        .ok_or_else(|| store::invalid_record("missing conflict round workflow"))?;
+    let (
+        Some(round),
+        Step::Agent(ActiveAgent {
+            turn:
+                Turn::Pending {
+                    request_id: id,
+                    prompt: Some(prompt),
+                    ..
+                },
+            ..
+        }),
+    ) = (workflow.merge_round.as_mut(), &mut workflow.step)
+    else {
+        return Err(store::invalid_record(
+            "conflict round without a pending turn",
+        ));
+    };
+    // Only the full base SHA is swapped, as a prompt saved under an earlier instruction template still names it.
+    if !prompt.contains(round.base.as_str()) {
+        return Err(store::invalid_record(
+            "conflict round prompt without its base",
+        ));
+    }
+    *prompt = prompt.replace(round.base.as_str(), base.as_str());
+    round.base = base;
+    *id = request_id;
+    let round = round.clone();
+    store::save(task, &workflow).await?;
+    changed(task).await?;
+    Ok(round)
+}
+
 /// Fetches a conflict round's pinned base into the task Instance, once, then sends its pending implementer turn. Called
 /// with the task lock. Returns Conn's answer as [`dispatch_inner`] does; a failed fetch flags `turn_failed`.
 pub(crate) async fn start_merge_round(

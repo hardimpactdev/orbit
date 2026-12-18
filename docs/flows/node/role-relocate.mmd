@@ -11,13 +11,16 @@ sequenceDiagram
   else app-dev Instance cannot move
     G-->>C: 409 or 429 with no Operation
     Note over G: Copy on a third Node, nested fleet, enabled replica, awake task copy, busy Instance, or no task slots
+  else database server cannot move
+    G-->>C: 409 or 422 with no Operation
+    Note over G: Inactive or busy server, offline Node, no private destination address, port in use, or busy Instance
   else other refusal
     G-->>C: 403, 404, 409, or 422
   else admitted
     G-->>C: 202 Accepted with Operation ID
-    opt app-dev continues a relocation that failed after its cutover
-      Note over G,T: Destination keeps app-dev and the moved Instances
-      G->>G: Skip to moving the Instances still on the source
+    opt app-dev or database continues a relocation that failed after its cutover
+      Note over G,T: Destination keeps the role and what moved
+      G->>G: Skip to finishing a switched server and moving what is still on the source
     end
     G->>T: Install role with destination settings
     alt websocket
@@ -32,6 +35,8 @@ sequenceDiagram
       T->>T: Bind services to the Instance bridge
       G->>T: Publish Mailpit
       T-->>G: Role ready, no Instance moved yet
+    else database
+      T-->>G: Role ready, no server moved yet
     end
     alt destination ready
       G->>G: Activate destination and transfer Route ownership
@@ -57,6 +62,27 @@ sequenceDiagram
           end
         end
         G->>S: Withdraw Mailpit
+      end
+      opt database
+        Note over G: New database servers and transfers into or out of either Node are refused with 409 operation.target_busy
+        loop each database server in slug order
+          G->>S: Stop the server and export its data volume
+          G->>T: Import the verified archive and start the server
+          alt server runs on the destination
+            G->>G: Switch the server to the destination
+            G->>G: Point attached Instances at the new address
+            G->>S: Remove the stopped container and volume
+          else fails before the server switches
+            G->>T: Remove the import
+            G->>S: Start the server again on its volume
+            G-->>C: Operation fails role.relocate_incomplete
+            Note over T: Destination keeps database and moved servers, a new request continues
+          else fails after the server switches
+            G->>G: Keep the server on the destination
+            G-->>C: Operation fails role.relocate_incomplete
+            Note over T: A new request finishes it without a new export
+          end
+        end
       end
       G->>S: Remove role
       S-->>G: Removal result
