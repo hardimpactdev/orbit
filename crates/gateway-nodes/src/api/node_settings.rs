@@ -16,7 +16,7 @@
 //! `SetNodeWireGuardKeyAction`, `RelocateNodeRoleRequest` and `NodeRoleRelocateInput::prepare`. Left out with their
 //! features: `reboot_hold`, `primary_agent`, `apps`, `nested_fleet`, `instance_host` and `ci`.
 
-use std::net::Ipv4Addr;
+use std::{net::Ipv4Addr, time::Duration};
 
 use axum::{Extension, Json, body::Bytes, extract::Path, http::StatusCode};
 use laravel::{container::Inject, http::middleware::Timeout};
@@ -760,7 +760,9 @@ async fn update_node(
         crate::vpn::refresh(state).await;
     }
     let resolver_converge = match resolver {
-        Some((_, proof)) => Some(converge_resolver(state, &current, &renamed, proof).await?),
+        Some((next, proof)) => {
+            Some(converge_resolver(state, &current, &renamed, next, proof).await?)
+        }
         None => None,
     };
     let n = find_node(&renamed).await?;
@@ -862,44 +864,97 @@ async fn check_resolver(
     Ok(proof)
 }
 
-/// Sends the node its new resolver. A `lan_ip` resolver (`proof`) counts only when the node applied it and its check
-/// resolved the `dns` node's name there; otherwise the previous resolver is written back, the node re-converged to it and
-/// the change refused. Any other change stays written: a node that missed it gets it at its next converge.
+/// How long a `lan_ip` resolver has to prove itself on the node, well inside the route's own limit
+/// ([`access::REVOKE_ROUTE_TIMEOUT`]) so the caller hears the outcome and a dropped request never decides it.
+#[cfg(not(test))]
+const RESOLVER_PROOF_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(test)]
+const RESOLVER_PROOF_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Sends the node its new resolver. The send, the proof and any rollback run in a task of their own, so a caller that
+/// gives up, or a request the route's limit drops, never leaves an unproven resolver behind.
+///
+/// A `lan_ip` resolver (`proof`) counts only when the node applied it and its check resolved the `dns` node's name
+/// there within [`RESOLVER_PROOF_TIMEOUT`]. Otherwise the previous resolver is written back at once, unless a later
+/// change replaced it, and the change is refused; the node gets its previous resolver once the order already sent has
+/// finished, so the restore always comes after it. Any other change stays written, and a node that missed it gets it
+/// at its next converge.
 async fn converge_resolver(
     state: &AppState,
     current: &db::Node,
     node: &str,
+    next: Option<Ipv4Addr>,
     proof: bool,
 ) -> ApiResult<Value> {
-    let outcome = crate::vpn::converge_resolver(state, node).await;
-    if !proof {
-        return Ok(outcome.unwrap_or_else(|e| json!({"error": e.message()})));
-    }
-    let failure = match &outcome {
-        Ok(out) if out.get("skipped").is_none() && out["dns"]["checked"] == true => {
-            return Ok(outcome.expect("matched Ok"));
-        }
-        Ok(out) => format!(
-            "the node did not apply it ({})",
-            out.get("skipped").unwrap_or(&Value::Null)
-        ),
-        Err(e) => e.message().to_owned(),
-    };
     let previous = current
         .dns_server_override
         .as_deref()
         .and_then(|ip| ip.parse::<Ipv4Addr>().ok());
-    sdb::set_dns_server_override(node, previous).await?;
-    if let Err(error) = crate::vpn::converge_resolver(state, node).await {
-        tracing::warn!(%node, error = %error.message(), "restoring the node's previous resolver failed");
-    }
-    Err(ApiError::new(
-        StatusCode::BAD_GATEWAY,
-        "node.dns_server_override_unreachable",
-        format!(
-            "Node {node} could not resolve private names at its new resolver, which was undone: {failure}"
-        ),
-    ))
+    let (state, node) = (state.clone(), node.to_owned());
+    let converge = laravel::task::spawn({
+        let (state, node) = (state.clone(), node.clone());
+        async move { crate::vpn::converge_resolver(&state, &node).await }
+    });
+    let decided = laravel::task::spawn(async move {
+        if !proof {
+            return Ok(
+                match tokio::time::timeout(RESOLVER_PROOF_TIMEOUT, converge).await {
+                    Ok(Ok(Ok(out))) => out,
+                    Ok(Ok(Err(e))) => json!({"error": e.message()}),
+                    Ok(Err(e)) => json!({"error": e.to_string()}),
+                    Err(_) => {
+                        json!({"pending": "The node has not answered yet; it gets the resolver when it does or at its next converge."})
+                    }
+                },
+            );
+        }
+        let mut converge = converge;
+        let mut in_flight = false;
+        let failure = match tokio::time::timeout(RESOLVER_PROOF_TIMEOUT, &mut converge).await {
+            Ok(Ok(Ok(out))) if out.get("skipped").is_none() && out["dns"]["checked"] == true => {
+                return Ok(out);
+            }
+            Ok(Ok(Ok(out))) => format!(
+                "the node did not apply it ({})",
+                out.get("skipped").unwrap_or(&Value::Null)
+            ),
+            Ok(Ok(Err(e))) => e.message().to_owned(),
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => {
+                in_flight = true;
+                format!(
+                    "the node gave no proof within {} seconds",
+                    RESOLVER_PROOF_TIMEOUT.as_secs_f32()
+                )
+            }
+        };
+        if sdb::restore_dns_server_override(&node, next, previous).await? {
+            let (state, node) = (state.clone(), node.clone());
+            laravel::task::spawn(async move {
+                // The order in flight holds the node's peer claim until it finishes; the restore follows it.
+                if in_flight {
+                    let _ = converge.await;
+                }
+                if let Err(error) = crate::vpn::converge_resolver(&state, &node).await {
+                    tracing::warn!(%node, error = %error.message(), "restoring the node's previous resolver failed");
+                }
+            });
+        }
+        Err(ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "node.dns_server_override_unreachable",
+            format!(
+                "Node {node} could not resolve private names at its new resolver, which was undone: {failure}"
+            ),
+        ))
+    });
+    decided.await.map_err(|e| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            format!("the resolver change task failed: {e}"),
+        )
+    })?
 }
 
 fn check_platform_change(node: &db::Node) -> ApiResult<()> {

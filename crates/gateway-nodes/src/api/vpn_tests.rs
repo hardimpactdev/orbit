@@ -354,6 +354,21 @@ async fn patch_node(
     .await
 }
 
+/// The orders sent after the first `before`, once there are `count` of them: a restore is sent in the background.
+async fn runs_after(agent: &Agent, before: usize, count: usize) -> Vec<crate::bus::fake::Run> {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let runs = agent.runs();
+            if runs.len() >= before + count {
+                break runs[before..].to_vec();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the orders arrive")
+}
+
 fn stored_override(node: &db::Node) -> Option<&str> {
     node.dns_server_override.as_deref()
 }
@@ -490,7 +505,7 @@ async fn a_resolver_override_must_be_an_address_the_dns_node_proves_it_serves(ap
         stored_override(&db::get_node("shark").await.unwrap().unwrap()),
         None
     );
-    let sent = agent.runs()[before..].to_vec();
+    let sent = runs_after(agent, before, 2).await;
     assert_eq!(sent.len(), 2, "{sent:?}");
     assert!(sent.iter().all(|r| r.node == "shark"));
     assert_eq!(sent[0].params["dns"]["server"], "192.168.6.1");
@@ -558,4 +573,47 @@ async fn no_or_several_dns_nodes_refuse_a_resolver_instead_of_using_the_hub(app:
         .await
         .unwrap_err();
     assert_eq!(error.code(), "dns.owner_ambiguous");
+}
+
+#[laravel::test(app = resolver_agent)]
+async fn an_unanswered_lan_resolver_is_undone_and_the_restore_follows_the_order_in_flight(
+    app: Application,
+) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    resolver_fleet(&s).await;
+    agent.hold_kind(action::NODE_WIREGUARD_CONVERGE);
+    let before = agent.runs().len();
+
+    // The node takes the order but gives no proof in time: the request is refused and nothing unproven stays stored.
+    let (status, reply) =
+        patch_node(&s, "beast", json!({"dns_server_override": "192.168.6.1"})).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(
+        reply["error"]["code"],
+        "node.dns_server_override_unreachable"
+    );
+    assert_eq!(
+        stored_override(&db::get_node("beast").await.unwrap().unwrap()),
+        None
+    );
+    let sent = agent.runs()[before..].to_vec();
+    assert_eq!(
+        sent.len(),
+        1,
+        "the restore waits for the order in flight: {sent:?}"
+    );
+    assert_eq!(sent[0].params["dns"]["server"], "192.168.6.1");
+
+    // Once the node answers that order, it gets its previous resolver after it.
+    s.bus.release_held();
+    let restore = runs_after(agent, before, 2).await[1].clone();
+    assert_eq!(restore.node, "beast");
+    assert_eq!(restore.kind, action::NODE_WIREGUARD_CONVERGE);
+    assert_eq!(restore.params["dns"]["server"], "10.44.0.1");
+    assert!(restore.params["dns"].get("check").is_none());
+    assert_eq!(
+        stored_override(&db::get_node("beast").await.unwrap().unwrap()),
+        None
+    );
 }

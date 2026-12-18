@@ -60,6 +60,27 @@ pub async fn set_dns_server_override(
     realtime::updated(Record::Node(node)).await
 }
 
+/// Writes `previous` back as the node's resolver override only while `expected` is still stored, so undoing an unproven
+/// change never overwrites a later one. Answers whether it did.
+pub async fn restore_dns_server_override(
+    node: &str,
+    expected: Option<std::net::Ipv4Addr>,
+    previous: Option<std::net::Ipv4Addr>,
+) -> Result<bool> {
+    let n = sql(
+        "UPDATE nodes SET dns_server_override = ?3 WHERE name = ?1 AND dns_server_override IS ?2",
+    )?
+    .bind(node)
+    .bind(expected.map(|ip| ip.to_string()))
+    .bind(previous.map(|ip| ip.to_string()))
+    .update()
+    .await?;
+    if n > 0 {
+        realtime::updated(Record::Node(node)).await?;
+    }
+    Ok(n > 0)
+}
+
 /// The nodes whose resolver override is `address`, by name.
 pub async fn nodes_resolving_at(address: std::net::Ipv4Addr) -> Result<Vec<String>> {
     sql("SELECT name FROM nodes WHERE dns_server_override = ?1 ORDER BY name")?

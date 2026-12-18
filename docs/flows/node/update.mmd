@@ -66,11 +66,14 @@ sequenceDiagram
       %%> - a `lan_ip` resolver carries a check: the node resolves the `dns` node's name `<dns node>.<vpn domain>` at the new resolver on its WireGuard link, and a public name off the link
       N-->>B: Publish receipt<br/>public key · dns.checked
       B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts
+      %%> - the send, the proof and any rollback run in a Gateway task of their own: a caller that disconnects, or a request the route's 120 s limit ends, never leaves an unproven resolver stored
       alt lan_ip resolver unproven
         %% path: resolver-unreachable
         GW->>B: Restore the previous resolver<br/>node.wireguard_converge
         %%> What it does:
-        %%> - writes the previous `dns_server_override` back and sends the node its previous peer input, so split DNS never stays on a resolver that does not answer
+        %%> - a `lan_ip` resolver is unproven when the node's check fails, the node does not apply it, or no receipt arrives within 60 s
+        %%> - writes the previous `dns_server_override` back at once, unless a later change already replaced it, so no later converge resends the unproven resolver
+        %%> - sends the node its previous peer input after the order already in flight finishes: that order holds the node's peer claim, so the restore always comes after it and split DNS never stays on a resolver that does not answer
         GW--xC: 502 node.dns_server_override_unreachable
         %%> Result:
         %%> - the stored resolver is the previous one; the other changes in the request stay saved
