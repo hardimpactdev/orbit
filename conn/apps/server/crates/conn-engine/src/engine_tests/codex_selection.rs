@@ -135,7 +135,14 @@ impl Station {
     async fn send(&self, command: Value) -> Result<bool, String> {
         match self.engine.inner().dispatch_value(command).await {
             Ok((_, replayed)) => Ok(replayed),
-            Err(DispatchError::Rejected(m) | DispatchError::ThreadArchived(m)) => Err(m),
+            Err(
+                DispatchError::Rejected(m)
+                | DispatchError::ThreadArchived(m)
+                | DispatchError::SelectionRefused(crate::commands::SelectionRefusal {
+                    message: m,
+                    ..
+                }),
+            ) => Err(m),
             Err(DispatchError::Internal(m) | DispatchError::StoreBusy(m)) => {
                 panic!("internal: {m}")
             }
@@ -629,11 +636,66 @@ fn codex_selection_refusal_is_bounded() {
     let mut long = selection(CODEX, None);
     long["options"] =
         json!([{"id": "reasoningEffort", "value": format!("x\n{}", "€".repeat(400))}]);
-    let refusal = crate::commands::check_selection(&listing, &long).unwrap_err();
+    let refusal = crate::commands::check_selection(&listing, &long)
+        .unwrap_err()
+        .message;
     assert!(refusal.len() <= 512, "{}", refusal.len());
     assert!(!refusal.chars().any(char::is_control), "{refusal}");
     assert!(
         refusal.contains(CODEX) && refusal.contains(MODEL),
         "{refusal}"
     );
+}
+
+/// The public dispatch and launch name the hook's refusal in their error's `cause`, with the
+/// refused part, so `/mcp` can word it without checking the selection again. Any other refusal
+/// has no such cause.
+#[tokio::test(flavor = "current_thread")]
+async fn codex_selection_refusal_names_its_cause() {
+    let s = Station::new("cause");
+    let mut c = create("t-cause", "cause-1");
+    c["modelSelection"] = selection(CODEX, effort("xhigh"));
+    let error = match s.engine.dispatch(from_json(c).unwrap()).await {
+        Err(EngineError::Rejected(error)) => conn_contract::to_json(&error),
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    assert_eq!(
+        error["cause"],
+        json!({"_tag": crate::SELECTION_REFUSED_ERROR, "refusal": "effort"}),
+        "{error}"
+    );
+    assert_names(
+        error["message"].as_str().unwrap(),
+        CODEX,
+        "xhigh",
+        "low, medium, high",
+    );
+
+    let mut launch = launch_input("cause-launch", "t-cause-launch", PROMPT);
+    launch["modelSelection"] = selection(WORK, effort("high"));
+    let error = match s.engine.launch_thread(launch).await {
+        Err(EngineError::Rejected(error)) => error,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    assert_eq!(error["_tag"], "OrchestrationV2ThreadLaunchError");
+    assert_eq!(
+        error["cause"],
+        json!({"_tag": crate::SELECTION_REFUSED_ERROR, "refusal": "effort"}),
+        "{error}"
+    );
+    assert_names(
+        error["message"].as_str().unwrap(),
+        WORK,
+        "high",
+        "low, medium",
+    );
+
+    // A refusal for another reason carries no selection cause.
+    let mut other = launch_input("cause-other", "t-cause-other", PROMPT);
+    other["projectId"] = json!("no-such-project");
+    let error = match s.engine.launch_thread(other).await {
+        Err(EngineError::Rejected(error)) => error,
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    assert!(error.get("cause").is_none(), "{error}");
 }

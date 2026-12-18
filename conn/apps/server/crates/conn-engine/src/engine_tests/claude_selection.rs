@@ -176,7 +176,14 @@ impl Station {
     async fn send(&self, command: Value) -> Result<bool, String> {
         match self.engine.inner().dispatch_value(command).await {
             Ok((_, replayed)) => Ok(replayed),
-            Err(DispatchError::Rejected(m) | DispatchError::ThreadArchived(m)) => Err(m),
+            Err(
+                DispatchError::Rejected(m)
+                | DispatchError::ThreadArchived(m)
+                | DispatchError::SelectionRefused(crate::commands::SelectionRefusal {
+                    message: m,
+                    ..
+                }),
+            ) => Err(m),
             Err(DispatchError::Internal(m) | DispatchError::StoreBusy(m)) => {
                 panic!("internal: {m}")
             }
@@ -756,9 +763,9 @@ async fn claude_selection_controls_are_left_alone() {
     );
 }
 
-/// Parity with MCP's Claude refusals and #324's public refusal shape. MCP's own launch and
-/// configure checks (`conn-mcp` `claude_effort_refusal`, `update_required_refusal`) start
-/// with the sentence the hook gives, so a caller reads the same refusal from either layer.
+/// Parity with MCP's Claude refusals and #324's public refusal shape. Since 2E-23 MCP words
+/// the hook's own refusal: its launch and configure texts start with the sentence the hook
+/// gives, then add the tool's hints.
 /// The public `dispatch` error of a Claude refusal has the same fields as a Codex one.
 #[tokio::test(flavor = "current_thread")]
 async fn claude_selection_matches_mcp_refusals() {
@@ -850,9 +857,26 @@ fn claude_selection_refusal_is_bounded() {
         selection(&long, MODEL, effort("max")),
         selection(&long, &long, None),
     ] {
-        let refusal = crate::commands::check_selection(&[entry.clone()], &target).unwrap_err();
+        let refusal = crate::commands::check_selection(&[entry.clone()], &target)
+            .unwrap_err()
+            .message;
         assert!(refusal.len() <= 512, "{}", refusal.len());
         assert!(!refusal.chars().any(char::is_control), "{refusal}");
         assert!(refusal.contains("Claude instance x "), "{refusal}");
+    }
+}
+
+/// A model that needs a newer Claude Code is a refused model; an unlisted ranked effort is a
+/// refused effort.
+#[test]
+fn claude_selection_refusal_kinds() {
+    use crate::SelectionRefusalKind::{Effort, Model};
+    let listing = full_listing();
+    for (target, kind) in [
+        (selection(CLAUDE, NEXT, effort("high")), Model),
+        (selection(WORK, MODEL, effort("high")), Effort),
+    ] {
+        let refusal = crate::commands::check_selection(&listing, &target).unwrap_err();
+        assert_eq!(refusal.kind, kind, "{target}: {}", refusal.message);
     }
 }

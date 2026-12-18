@@ -21,7 +21,7 @@
 
 use serde_json::Value;
 
-use super::{refusal_name, selection_refusal};
+use super::{SelectionRefusal, SelectionRefusalKind, refusal_name};
 
 /// The driver ID of Grok CLI's provider instances.
 pub(super) const GROK: &str = "grok";
@@ -38,7 +38,7 @@ pub(super) fn check_acp_selection(
     instance: &str,
     model: &str,
     selection: &Value,
-) -> Result<(), String> {
+) -> Result<(), SelectionRefusal> {
     let provider = match entry["driver"].as_str() {
         Some(ANTIGRAVITY) => "Antigravity",
         _ => "Grok",
@@ -55,12 +55,15 @@ pub(super) fn check_acp_selection(
             return Ok(());
         }
         let slugs: Vec<&str> = models.iter().filter_map(|m| m["slug"].as_str()).collect();
-        return Err(selection_refusal(&format!(
-            "Model {} is not listed on {provider} instance {}. Choose one of: {}.",
-            refusal_name(model),
-            refusal_name(instance),
-            choices(&slugs),
-        )));
+        return Err(SelectionRefusal::new(
+            SelectionRefusalKind::Model,
+            &format!(
+                "Model {} is not listed on {provider} instance {}. Choose one of: {}.",
+                refusal_name(model),
+                refusal_name(instance),
+                choices(&slugs),
+            ),
+        ));
     };
     let Some(descriptors) = listed["capabilities"]["optionDescriptors"]
         .as_array()
@@ -76,28 +79,43 @@ pub(super) fn check_acp_selection(
         if value.is_null() || value.as_str().is_some_and(|v| v.trim().is_empty()) {
             continue;
         }
-        let refuse = |shown: &str, allowed: &[&str]| {
-            Err(selection_refusal(&format!(
-                "Model {} on {provider} instance {} does not support {} \"{}\". Choose one of: {}.",
-                refusal_name(model),
-                refusal_name(instance),
-                refusal_name(id),
-                refusal_name(shown),
-                choices(allowed),
-            )))
+        let refuse = |kind, shown: &str, allowed: &[&str]| {
+            Err(SelectionRefusal::new(
+                kind,
+                &format!(
+                    "Model {} on {provider} instance {} does not support {} \"{}\". Choose one of: {}.",
+                    refusal_name(model),
+                    refusal_name(instance),
+                    refusal_name(id),
+                    refusal_name(shown),
+                    choices(allowed),
+                ),
+            ))
         };
         let Some(descriptor) = descriptors.iter().find(|d| d["id"] == id) else {
             let ids: Vec<&str> = descriptors
                 .iter()
                 .filter_map(|d| d["id"].as_str())
                 .collect();
-            return Err(selection_refusal(&format!(
-                "Model {} on {provider} instance {} does not support option {}. Choose one of: {}.",
-                refusal_name(model),
-                refusal_name(instance),
-                refusal_name(id),
-                choices(&ids),
-            )));
+            return Err(SelectionRefusal::new(
+                SelectionRefusalKind::Option,
+                &format!(
+                    "Model {} on {provider} instance {} does not support option {}. Choose one of: {}.",
+                    refusal_name(model),
+                    refusal_name(instance),
+                    refusal_name(id),
+                    choices(&ids),
+                ),
+            ));
+        };
+        // The model's reasoning select is its effort, as `/mcp` picks it for a task's neutral
+        // effort: the `reasoning` role, else Grok's `reasoningEffort`. Any other is an option.
+        let kind = if descriptor["role"] == "reasoning"
+            || (provider == "Grok" && id == "reasoningEffort")
+        {
+            SelectionRefusalKind::Effort
+        } else {
+            SelectionRefusalKind::Option
         };
         match descriptor["type"].as_str() {
             Some("select") => {
@@ -108,12 +126,16 @@ pub(super) fn check_acp_selection(
                 }
                 match value.as_str() {
                     Some(v) if allowed.contains(&v) => {}
-                    Some(v) => return refuse(v, &allowed),
-                    None => return refuse(&value.to_string(), &allowed),
+                    Some(v) => return refuse(kind, v, &allowed),
+                    None => return refuse(kind, &value.to_string(), &allowed),
                 }
             }
             Some("boolean") if !value.is_boolean() => {
-                return refuse(value.as_str().unwrap_or("non-boolean"), &["true", "false"]);
+                return refuse(
+                    kind,
+                    value.as_str().unwrap_or("non-boolean"),
+                    &["true", "false"],
+                );
             }
             _ => {}
         }
