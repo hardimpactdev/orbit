@@ -946,63 +946,34 @@ fn map_thread_summary(
     }
 }
 
-/// Port of desktop's `resolve_listed_row_status` (`sidebar/row_status.rs`): the thread's own
-/// request or a child's, its goal, a failure, a wait, its work or an unseen completion.
+/// The row's badge: `conn-state`'s shared [`row_attention`] ladder, fed what the thread's
+/// subagents, side chats and delegated tasks ask of the user (`shell.subagent_request`).
+///
+/// [`row_attention`]: conn_state::sidebar_rows::row_attention
 fn listed_row_status(shell: &ShellState, thread: &ThreadShell) -> Option<FfiRowStatus> {
-    use conn_contract::OrchestrationV2PendingRuntimeRequestSummaryKind as Kind;
-    use conn_contract::OrchestrationV2ShellThreadStatus as Status;
-    use conn_state::PendingSubagentRequest as Child;
-    let child = shell.subagent_request(&thread.id);
-    let own = thread.pending_runtime_request.as_ref().map(|r| r.kind);
-    if child == Some(Child::Approval)
-        || own.is_some_and(|kind| !matches!(kind, Kind::UserInput | Kind::AuthRefresh))
-    {
-        return Some(FfiRowStatus::Approval);
-    }
-    if child == Some(Child::UserInput) || own == Some(Kind::UserInput) {
-        return Some(FfiRowStatus::Question);
-    }
-    if let Some(goal) = goal_status(thread) {
-        return Some(goal);
-    }
-    if conn_state::sidebar_rows::parks_at_idle(thread) {
-        return Some(FfiRowStatus::Waiting);
-    }
-    if thread.status == Status::Failed {
-        return Some(FfiRowStatus::Failed);
-    }
-    if thread.status == Status::Waiting
-        || thread.blocked_on_thread_wait == Some(true) && thread.status == Status::Running
-    {
-        return Some(FfiRowStatus::Waiting);
-    }
-    if conn_state::thread_details::shell_thread_live(thread) {
-        return Some(FfiRowStatus::Working);
-    }
-    has_unseen_completion(thread).then_some(FfiRowStatus::Done)
+    conn_state::sidebar_rows::row_attention(thread, shell.subagent_request(&thread.id))
+        .map(FfiRowStatus::from)
 }
 
-/// The goal's state on the row (desktop `goal_badge`): `None` without a goal with an objective,
-/// and for a met goal once the thread was seen.
-fn goal_status(thread: &ThreadShell) -> Option<FfiRowStatus> {
-    use conn_contract::OrchestrationV2ProviderGoalStatus as Goal;
-    use conn_contract::OrchestrationV2ShellThreadStatus as Status;
-    let goal = thread
-        .goal
-        .as_ref()
-        .and_then(Option::as_ref)
-        .filter(|goal| !goal.objective.trim().is_empty())?;
-    Some(match goal.status {
-        Goal::Active if conn_state::thread_details::shell_thread_live(thread) => {
-            FfiRowStatus::GoalChecking
+impl From<conn_state::sidebar_rows::RowAttention> for FfiRowStatus {
+    fn from(attention: conn_state::sidebar_rows::RowAttention) -> Self {
+        use conn_state::sidebar_rows::{GoalState as Goal, RowAttention as Row};
+        match attention {
+            Row::Approval => Self::Approval,
+            Row::Question => Self::Question,
+            Row::Goal(Goal::Checking) => Self::GoalChecking,
+            Row::Goal(Goal::Active) => Self::GoalActive,
+            Row::Goal(Goal::Paused) => Self::GoalPaused,
+            Row::Goal(Goal::Limited) => Self::GoalLimited,
+            Row::Goal(Goal::Met) => Self::GoalMet,
+            Row::Goal(Goal::Blocked) => Self::GoalBlocked,
+            Row::Goal(Goal::RunFailed) => Self::GoalRunFailed,
+            Row::Failed => Self::Failed,
+            Row::Waiting => Self::Waiting,
+            Row::Working => Self::Working,
+            Row::Done => Self::Done,
         }
-        Goal::Active if thread.status == Status::Failed => FfiRowStatus::GoalRunFailed,
-        Goal::Active => FfiRowStatus::GoalActive,
-        Goal::Paused => FfiRowStatus::GoalPaused,
-        Goal::Blocked => FfiRowStatus::GoalBlocked,
-        Goal::UsageLimited | Goal::BudgetLimited => FfiRowStatus::GoalLimited,
-        Goal::Complete => return has_unseen_completion(thread).then_some(FfiRowStatus::GoalMet),
-    })
+    }
 }
 
 /// The threads whose record the thread list needs in memory (desktop `sidebar_agent_parents`):
@@ -3517,6 +3488,124 @@ mod tests {
             Some(FfiRowStatus::Working),
             "running priority still beats Done when timestamps are unread"
         );
+    }
+
+    /// `conn-state`'s shared attention and goal replay, read through the iPhone's row badge.
+    const ATTENTION_FIXTURE: &str =
+        include_str!("../../conn-state/tests/fixtures/sidebar_attention_goal.json");
+
+    fn ffi_row_name(status: Option<FfiRowStatus>) -> Option<&'static str> {
+        Some(match status? {
+            FfiRowStatus::Approval => "approval",
+            FfiRowStatus::Question => "question",
+            FfiRowStatus::GoalChecking => "goal_checking",
+            FfiRowStatus::GoalActive => "goal_active",
+            FfiRowStatus::GoalPaused => "goal_paused",
+            FfiRowStatus::GoalLimited => "goal_limited",
+            FfiRowStatus::GoalMet => "goal_met",
+            FfiRowStatus::GoalBlocked => "goal_blocked",
+            FfiRowStatus::GoalRunFailed => "goal_run_failed",
+            FfiRowStatus::Failed => "failed",
+            FfiRowStatus::Waiting => "waiting",
+            FfiRowStatus::Working => "working",
+            FfiRowStatus::Done => "done",
+        })
+    }
+
+    fn attention_snapshot(
+        seq: u64,
+        threads: Vec<serde_json::Value>,
+    ) -> OrchestrationV2ShellStreamItem {
+        serde_json::from_value(json!({
+            "kind": "snapshot",
+            "snapshot": {
+                "schemaVersion": 1,
+                "snapshotSequence": seq,
+                "projects": [{
+                    "id": "p-attention",
+                    "title": "Conn",
+                    "workspaceRoot": "/tmp/conn",
+                    "defaultModelSelection": null,
+                    "scripts": [],
+                    "createdAt": "2026-11-20T00:00:00Z",
+                    "updatedAt": "2026-11-20T00:00:00Z",
+                    "archivedAt": null
+                }],
+                "threads": threads,
+                "archivedThreads": []
+            }
+        }))
+        .unwrap_or_else(|e| panic!("attention snapshot {seq} does not decode: {e}"))
+    }
+
+    /// A child of the fixture's thread that asks `kind` of the user: a running subagent for an
+    /// approval, a side chat for a question (a subagent's plain question goes to its coordinator).
+    fn asking_child(base: &serde_json::Value, kind: &str) -> serde_json::Value {
+        let mut child = base.clone();
+        child["id"] = json!("t-attention-child");
+        child["title"] = json!("Asking child");
+        child["status"] = json!("running");
+        child["activeRunId"] = json!("run-child");
+        child["pendingRuntimeRequest"] = json!({
+            "id": "req-child", "kind": kind,
+            "createdAt": "2026-11-21T00:54:00.000Z", "blocking": true
+        });
+        child["lineage"] = if kind == "user_input" {
+            json!({ "rootThreadId": "t-attention", "parentThreadId": "t-attention",
+                    "relationshipToParent": null, "sideChat": true })
+        } else {
+            json!({ "rootThreadId": "t-attention", "parentThreadId": "t-attention",
+                    "relationshipToParent": "subagent" })
+        };
+        child
+    }
+
+    #[test]
+    fn row_status_replays_the_shared_attention_and_goal_fixture_through_the_shell() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(ATTENTION_FIXTURE).expect("fixture is JSON");
+        let cases = fixture["cases"].as_array().expect("fixture has cases");
+        assert!(cases.len() >= 40, "the fixture covers the whole ladder");
+        let mut shell = ShellState::default();
+        for (idx, case) in cases.iter().enumerate() {
+            let name = case["name"].as_str().expect("case name");
+            let mut thread = fixture["base"].clone();
+            for (key, patch) in case["thread"].as_object().expect("thread patch") {
+                thread[key] = patch.clone();
+            }
+            let mut threads = vec![thread.clone()];
+            if let Some(kind) = case["child"].as_str() {
+                let wire = match kind {
+                    "approval" => "permission",
+                    "user_input" => "user_input",
+                    other => panic!("{name}: unknown child request {other}"),
+                };
+                threads.push(asking_child(&fixture["base"], wire));
+            }
+            // Each case replaces the whole shell, as a reconnect snapshot does.
+            shell.apply(attention_snapshot(idx as u64 + 1, threads));
+            let expected_child = match case["child"].as_str() {
+                Some("approval") => Some(conn_state::PendingSubagentRequest::Approval),
+                Some(_) => Some(conn_state::PendingSubagentRequest::UserInput),
+                None => None,
+            };
+            assert_eq!(
+                shell.subagent_request("t-attention"),
+                expected_child,
+                "case {name}: the shell rolls the child's request up"
+            );
+            let snap = build_shell_snapshot(&shell, |_| None);
+            let row = snap
+                .threads
+                .iter()
+                .find(|t| t.id == "t-attention")
+                .unwrap_or_else(|| panic!("case {name}: row missing"));
+            assert_eq!(
+                ffi_row_name(row.row_status),
+                case["expect"].as_str(),
+                "case {name}"
+            );
+        }
     }
 
     #[test]

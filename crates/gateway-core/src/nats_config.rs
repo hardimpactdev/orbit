@@ -1,15 +1,22 @@
-//! Renders the `nats-config` include and issues the NATS WebSocket server's Fleet Root CA leaf.
+//! Renders the `nats-config` include and issues the NATS WebSocket server's Fleet Root CA leaf, for the Hub's own
+//! broker and, as an [`orbit_proto::nats::BrokerConfig`] in a sealed order, for the node that holds the `nats` role.
 
-use std::{io::Write, net::SocketAddr, os::unix::fs::PermissionsExt, path::Path};
+use std::{
+    io::Write,
+    net::{IpAddr, SocketAddr},
+    os::unix::fs::PermissionsExt,
+    path::Path,
+};
 
 use anyhow::Context as _;
+use orbit_proto::nats;
 use reqwest::Url;
 
-use crate::{access::WireGuardNetwork, app, nats_auth::Keys, pki};
+use crate::{AppState, access::WireGuardNetwork, app, db, nats_auth::Keys, pki};
 
 #[cfg(test)]
 #[path = "nats_config_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 pub fn realtime_url() -> anyhow::Result<Option<Url>> {
     match std::env::var("ORBIT_REALTIME_URL") {
@@ -101,13 +108,52 @@ fn render(
     file.as_file().sync_all()?;
     file.persist(path).context("install NATS WebSocket PEM")?;
 
-    let pem = serde_json::to_string(pem)?;
-    let listen = serde_json::to_string(listen)?;
-    Ok(format!(
-        "{}\n# NATS WebSockets under the Orbit Fleet Root CA.\n\
-         websocket {{\n  listen: {listen}\n  tls {{ cert_file: {pem}, key_file: {pem} }}\n}}\n",
-        keys.server_config(),
-    ))
+    Ok(nats::with_websocket(&keys.authorization(), listen, pem))
+}
+
+/// The broker configuration the Hub prepares for `node`, the node that holds the `nats` role: the public keys from
+/// `ORBIT_NATS_SEED`, the client listener on the node's WireGuard address, and, with a realtime URL, a WebSocket leaf
+/// the Fleet Root CA signs here. The seed and the CA key stay on the Hub; the leaf's key travels only in the sealed
+/// order. `None` when the node has no WireGuard address yet, so it has nowhere to listen.
+pub async fn broker_config(
+    state: &AppState,
+    node: &db::Node,
+) -> Result<Option<nats::BrokerConfig>, String> {
+    let Some(address) = node
+        .wireguard_ip
+        .as_deref()
+        .and_then(|ip| ip.parse::<IpAddr>().ok())
+    else {
+        tracing::warn!(node = %node.name, "the nats role's broker config waits for a WireGuard address");
+        return Ok(None);
+    };
+    let transport = state.firewall_ports.transport();
+    let websocket = match state.realtime_url.as_deref() {
+        None => None,
+        Some(url) => {
+            let url = parse_url(url)
+                .map_err(|e| e.to_string())?
+                .ok_or("ORBIT_REALTIME_URL is empty")?;
+            let host = url.host_str().ok_or("missing NATS WebSocket host")?;
+            let port = url.port_or_known_default().expect("validated wss URL");
+            let root = pki::root().await.map_err(|e| e.to_string())?;
+            let (certificate, key) =
+                pki::issue_server(&root, host.trim_matches(['[', ']']), chrono::Utc::now())
+                    .map_err(|e| format!("issue the NATS WebSocket leaf: {e}"))?;
+            Some(nats::Websocket {
+                listen: SocketAddr::new(address, port),
+                certificate,
+                key: key.into(),
+            })
+        }
+    };
+    Ok(Some(nats::BrokerConfig {
+        listen: SocketAddr::new(address, transport.nats.get()),
+        store_dir: nats::STORE_DIR.to_owned(),
+        authorization: state.nats_keys.authorization(),
+        websocket,
+        server: nats::ServerBinary::pinned(),
+    }))
 }
 
 #[cfg(any(test, feature = "test-fixtures"))]

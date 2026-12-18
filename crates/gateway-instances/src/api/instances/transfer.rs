@@ -71,7 +71,20 @@ async fn start(
 ) -> ApiResult<Response> {
     let Json(body) = body?;
     let (plan, op) = transaction(async || {
-        if find(&id).await?.is_production() {
+        // A server this Instance attaches is moving (`database:server:transfer`), which holds the Instance until its
+        // `.env` points at the new node. This holds for development and production Instances alike.
+        let i = find(&id).await?;
+        if let Some(slug) = crate::db::databases::transferring_servers_of(i.id)
+            .await?
+            .into_iter()
+            .next()
+        {
+            return Err(ApiError::conflict(
+                "database.server_busy",
+                format!("database server {slug}, attached to the Instance, is transferring"),
+            ));
+        }
+        if i.is_production() {
             let plan = production(&state, &id, &body.node).await?;
             let op = operations::record(&plan.source, transfer::TRANSFER, plan.input()).await?;
             return Ok((plan, op));

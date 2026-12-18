@@ -8,6 +8,8 @@
 //! - `GET /conn/environments/{environment}/session` (`conn:environment:session`): reads or mints the calling node's
 //!   held bearer session for either an Instance's Conn Server or a host Node's Conn Server. The caller needs a direct
 //!   access grant to the serving node (or is the serving node itself).
+//! - `/conn/environments/{environment}/thread-filings`: the environment's General-thread filings
+//!   ([`super::conn_thread_filings`]). Unregistering a host Node's Conn Server drops its filings.
 
 use std::net::SocketAddr;
 
@@ -49,6 +51,7 @@ pub fn routes(route: &mut super::Api<'_>) {
     route.defined(&session_op::OPERATION, session);
     // The answer carries a bearer token no transcript may hold.
     route.http_only(session_op::OPERATION.name);
+    super::conn_thread_filings::routes(route);
 }
 
 #[derive(Deserialize)]
@@ -364,6 +367,7 @@ async fn unregister(
                 .map(|row| row.id)
                 .collect();
             cdb::delete_node_held(&ids).await?;
+            db::thread_filings::delete_environment(&env.environment_id).await?;
             Ok(cdb::delete_node_env(&env.node, &env.environment_id).await?)
         })
         .await?;
@@ -391,6 +395,7 @@ async fn unregister(
                 "A Conn session was issued during the unregistration. Repeat the request.",
             ));
         }
+        db::thread_filings::delete_environment(&env.environment_id).await?;
         Ok(cdb::delete_node_env(&env.node, &env.environment_id).await?)
     })
     .await?;

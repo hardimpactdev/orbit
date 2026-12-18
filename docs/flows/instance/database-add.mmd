@@ -26,7 +26,7 @@ sequenceDiagram
   %%> Guards:
   %%> - WireGuard peer identity and node access (`403`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target and input, `409 operation.idempotency_conflict` on mismatch), and valid `prefix` / JSON body (`422 validation.failed`)
   %%> - Instance exists (`404`), is `active` on an online node (`409 env.owner_unavailable`), and has no running lifecycle (`instance.create`, `instance.deploy`, `instance.destroy`, `instance.clone`, `instance.rollback`) or attach Operation (`409 instance.lifecycle_busy`)
-  %%> - database exists (`404`), is `active` (`409 operation.target_busy`), and its server records a reachable bridge or private address (`422 database.network_unavailable`)
+  %%> - database exists (`404`), is `active` (`409 operation.target_busy`), its server is not moving to another node (`409 database.server_busy`), and its server records a reachable bridge or private address (`422 database.network_unavailable`)
   %%> - refuses key changes when `replace` is `false` (`409 database.environment_conflict`)
   alt already attached with matching stored values
     G-->>C: 200 OK<br/>changed: false · database.attachment_unchanged

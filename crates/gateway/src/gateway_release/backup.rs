@@ -47,7 +47,7 @@ fn laravel_error(err: laravel::Error) -> anyhow::Error {
     anyhow::anyhow!("{err}")
 }
 
-pub(super) async fn vacuum(destination: &Path) -> Result<()> {
+pub(crate) async fn vacuum(destination: &Path) -> Result<()> {
     let path = destination.to_str().context("invalid backup path")?;
     crate::db::sql("VACUUM INTO ?1")
         .map_err(laravel_error)?

@@ -352,6 +352,13 @@ async fn prune_s3_artifact(
 ) {
     let key_str = artifact_key.as_str();
     let list_prefix = format!("{key_str}/");
+    // Hub backups share the bucket and keep their own `latest` / `previous` rotation.
+    if crate::hub_backup::is_hub_backup_key(&list_prefix) {
+        errors.push(format!(
+            "refusing to prune {list_prefix}: reserved for Hub backups"
+        ));
+        return;
+    }
     let listed = match s3.list_objects_v2(&list_prefix).await {
         Ok(objs) => objs,
         Err(err) => {
@@ -367,6 +374,9 @@ async fn prune_s3_artifact(
 
     let mut by_revision: BTreeMap<String, Vec<ListedObject>> = BTreeMap::new();
     for obj in listed {
+        if crate::hub_backup::is_hub_backup_key(&obj.key) {
+            continue;
+        }
         if let Some(revision) = artifact_key.revision_from_object_key(&obj.key) {
             by_revision.entry(revision).or_default().push(obj);
         }

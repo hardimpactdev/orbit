@@ -40,6 +40,7 @@ pub mod macos_signing;
 pub mod maintenance;
 pub mod managed;
 pub mod metrics;
+pub mod nats;
 pub mod nested_fleet;
 pub mod object;
 pub mod pki;
@@ -336,6 +337,10 @@ pub mod database_limits {
     pub const VALKEY_IO: Duration = Duration::from_secs(5);
     /// An import's hard limit from the load's start, its rollback and recount included.
     pub const IMPORT_LOAD: Duration = Duration::from_secs(3600);
+    /// The longest a database server transfer's archive, upload, download or restore of one data volume may take.
+    pub const SERVER_TRANSFER: Duration = Duration::from_secs(3600);
+    /// The largest data volume archive a database server transfer moves.
+    pub const SERVER_TRANSFER_BYTES: u64 = 64 << 30;
 }
 
 /// How long ingress waits for public HTTPS and DNS cache expiry before it gives up.
@@ -401,6 +406,25 @@ pub mod action {
     pub const DATABASE_USER_CREATE: &str = "database_user.create";
     /// Params `{"driver", "slug"}`. Removes the server container; its data volume stays.
     pub const DATABASE_SERVER_DESTROY: &str = "database_server.destroy";
+    /// Params `{"driver", "slug", "transfer", "bucket"}`. Takes the server off the node's active servers file, stops its
+    /// container (the cold write boundary for every engine) and writes the archive of the stopped data volume
+    /// `<prefix>-<slug>-data` into this node's out-bucket `bucket` as object `transfer`. The container and the volume
+    /// stay. Answers `{transfer, sha256, bytes}`.
+    pub const DATABASE_SERVER_TRANSFER_EXPORT: &str = "database_server.transfer_export";
+    /// Params: [`DATABASE_SERVER_CREATE`]'s and `{"transfer", "sha256", "bytes"}`. Refuses when the node already holds
+    /// the server's container or volume (`database.server_transfer_destination_exists`), reads object `transfer`
+    /// through the Gateway's object relay, checks its SHA-256 and size (`database.server_transfer_archive_mismatch`),
+    /// restores the data volume and runs the server as [`DATABASE_SERVER_CREATE`] does: started, admin login and
+    /// version verified, recorded active. A failed import removes what it made. Answers as [`DATABASE_SERVER_CREATE`].
+    pub const DATABASE_SERVER_TRANSFER_IMPORT: &str = "database_server.transfer_import";
+    /// Params `{"driver", "slug"}`. Removes the server's container by its inspected Docker id and its data volume, and
+    /// takes it off the node's active servers file: the source after the ownership switch. For a destination's failed
+    /// import the params also carry `{"transfer"}`, and the node removes only what that transfer's import made (its
+    /// claim or receipt names the transfer); anything else stays and the answer has `"removed": false`.
+    pub const DATABASE_SERVER_TRANSFER_RETIRE: &str = "database_server.transfer_retire";
+    /// Params: [`DATABASE_SERVER_CREATE`]'s and `{"transfer"}`. Starts the exported source server again on its untouched
+    /// volume, verifies its admin login and version, and records it active. Answers as [`DATABASE_SERVER_CREATE`].
+    pub const DATABASE_SERVER_TRANSFER_RESTORE: &str = "database_server.transfer_restore";
     /// Params `{"slug", "address", "port", "password"}`. Closes a Valkey server's default user to require its password.
     /// Params `{"import", "driver", "address", "port", "database", "username", "password", "dump": {"bucket", "name",
     /// "size", "sha256"}}`. Loads a PostgreSQL or MySQL dump from the node's in-bucket into an empty database, as its
@@ -667,6 +691,10 @@ pub mod action {
         DATABASE_DESTROY,
         DATABASE_USER_CREATE,
         DATABASE_SERVER_DESTROY,
+        DATABASE_SERVER_TRANSFER_EXPORT,
+        DATABASE_SERVER_TRANSFER_IMPORT,
+        DATABASE_SERVER_TRANSFER_RETIRE,
+        DATABASE_SERVER_TRANSFER_RESTORE,
         DATABASE_IMPORT,
         DATABASE_WRITE,
         WEBSOCKET_LISTENER,

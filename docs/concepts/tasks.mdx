@@ -27,13 +27,12 @@ Every task follows one lifecycle. [`task:update`](/api/task/update) moves a task
 | --- | --- |
 | `agent_question`, `approval` | An agent asks a question or asks for approval. Answer it in Conn. |
 | `missing_receipt`, `turn_failed` | An agent turn failed, its work settled twice (once after a nudge) without a valid receipt (the message says why, with the receipt's ID), or the Conn Server refused to report when the work settles (the message has Conn's text). Retry with `task:start`. |
-| `check_failed` | The Project check failed after three repairs in a row. A delivery that names the commit the reviewer last rejected counts as a failed check; after such a failure, `task:start` gives the implementer one new turn with the refusal and the reviewer's last findings instead of checking the same commit again. |
+| `check_failed` | The Project check failed after three repairs in a row, or CI on the open pull request stayed red after three fixup rounds (the message names the failing checks). A delivery that names the commit the reviewer last rejected counts as a failed check; after such a failure, `task:start` gives the implementer one new turn with the refusal and the reviewer's last findings instead of checking the same commit again. |
 | `start_failed` | The automatic start of a task that entered `todo`, or an automatic resume of a waiting start, failed. Start the task again with `task:start`. |
 | `publish_failed` | The approved commit could not be published. Retrying it with `task:start` is being built; until then `task:complete` publishes it and ends the task. A merge of the pull request ends the task and clears the flag. |
 | `wake_failed` | The task instance was asleep and could not be woken for the step that needed it (the message has the wake's error). The step waits; `task:start` requests the wake again, and the wake's end resumes the step. |
 | `review_limit` | The reviewer requested changes three times on the same piece of work. The implementer's next turn is held with the reviewer's last findings, shown in the message. `task:start` sends it for one more round. |
 | `review_blocked` | The reviewer could not verify the candidate commit because its task instance lacks a capability or environment it needs, such as the Gateway API, a Swamp `proof-verify` run, a macOS runtime or network access. The message names the candidate, the missing capability, the reason and the evidence that would verify it. The task stays `reviewing` and the review of the same commit is held. `task:start` sends it, with the operator's optional `evidence` for that commit. See [blocked reviews](#a-blocked-review-waits-for-the-same-commit). |
-| `ci_failed` | CI stayed red after three fixup rounds in a row on the open pull request. |
 | `cleanup_failed` | The pull request merged, but the teardown did not finish. Retry with `task:complete`; the Gateway also retries at its next start. |
 | `pull_request_merged` | The pull request merged while the task was still `running` or `reviewing`. Its agents keep working and nothing more is published; the task ends by itself once their round is approved. End it sooner with `task:complete`, or `task:cancel`. |
 
@@ -88,7 +87,7 @@ The tasks extension reacts to every GitHub event on its own open pull requests, 
 
 - **Trusted review feedback**: a `changes_requested` review or a `/fix` comment from an account on the repository's trusted list.
 - **A confirmed merge conflict with the default branch**: only GitHub's explicit `mergeable: false` on the published, approved head starts a conflict round, whether or not `auto_merge` is on. See [Resolve merge conflicts](#resolve-merge-conflicts).
-- **Red CI on the published head.** After three red CI rounds in a row, the task needs attention with reason `ci_failed` instead of starting a fourth.
+- **Red CI on the published head**: once every GitHub Actions run and commit status on the head has finished and one failed, a fixup round gets the failing check names, once per head. After three red CI rounds, the next red head flags `check_failed` instead of starting a fourth.
 
 In a round the task shows `running` while the implementer fixes the work and the Project check runs, then `reviewing` while the reviewer reviews the new commit. When the Gateway has pushed the approved commit to the same pull request, the task returns to `waiting_for_review`. The pull request stays open throughout.
 
@@ -129,7 +128,7 @@ A request with the same `request_id`, task and `instance_id` returns the Operati
 <div className="flow-at" data-chart="task/wake"></div>
 
 <Note>
-Parts of this lifecycle are being built: one tasks extension that owns every pull request reaction (today these run through the separate [Factory](/concepts/factory) extension), publishing every approved task at once, fixup rounds for red CI, cancelling it when the pull request closes without merging, closing the pull request on `task:cancel`, retrying a publication with `task:start`, and removing the unused `failed` status. Until then, an approved task can wait in `waiting_for_review` without a pull request, and `task:complete` opens the pull request and removes the Instance in one step. Trusted feedback rounds and conflict rounds also need the Factory extension on; conflict rounds do not need its `auto_merge` setting.
+Parts of this lifecycle are being built: one tasks extension that owns every pull request reaction (today these run through the separate [Factory](/concepts/factory) extension), publishing every approved task at once, cancelling it when the pull request closes without merging, closing the pull request on `task:cancel`, retrying a publication with `task:start`, and removing the unused `failed` status. Until then, an approved task can wait in `waiting_for_review` without a pull request, and `task:complete` opens the pull request and removes the Instance in one step. Trusted feedback rounds and conflict rounds also need the Factory extension on; conflict rounds do not need its `auto_merge` setting.
 </Note>
 
 ## Trust boundary and zero-credential containers

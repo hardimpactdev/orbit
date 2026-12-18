@@ -352,22 +352,29 @@ async fn connect_nats(
 ) -> anyhow::Result<async_nats::Client> {
     // The node's own nkey; its NATS user may receive replies only under its own inbox prefix.
     let seed = credentials::nats_seed(&config.nats_credentials)?;
+    let refresh = std::sync::Arc::new(orbit_ai_forwarder::PermissionRefresh::default());
     let options = async_nats::ConnectOptions::with_nkey(seed)
         .custom_inbox_prefix(subject::inbox(&config.node))
         .name(format!("orbit-agent {}", config.node))
-        .event_callback(move |event| {
-            let connection = connection.clone();
-            async move {
-                orbit_ai_forwarder::track_connection(&connection, &event);
+        .event_callback({
+            let refresh = std::sync::Arc::clone(&refresh);
+            move |event| {
+                let (connection, refresh) = (connection.clone(), std::sync::Arc::clone(&refresh));
+                async move {
+                    orbit_ai_forwarder::track_connection(&connection, &event);
+                    refresh.on_event(&event);
+                }
             }
         });
-    initial_nats_connect(
+    let client = initial_nats_connect(
         || options.clone().connect(&config.nats_url),
         budget,
         Duration::from_millis(100),
     )
     .await
-    .with_context(|| format!("connect to NATS at {}", config.nats_url))
+    .with_context(|| format!("connect to NATS at {}", config.nats_url))?;
+    refresh.attach(&client);
+    Ok(client)
 }
 
 #[cfg(target_os = "linux")]
