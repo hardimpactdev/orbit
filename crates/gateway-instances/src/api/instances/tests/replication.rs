@@ -1727,3 +1727,48 @@ async fn replication_replacing_the_default_retires_only_the_old_pair(app: Applic
         .unwrap();
     assert!(!replicas::stage_retired(&active.plan).await.unwrap());
 }
+
+/// While an app-dev relocation empties `dev`, a new Instance there is refused and a task copy waits instead of landing
+/// on it; once the relocation ends, `dev` takes both again.
+#[laravel::test(app = replica_app)]
+async fn an_app_dev_relocation_freezes_new_placements_on_its_nodes(app: Application) {
+    use orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED;
+
+    let s = state(&app).await;
+    let (default_id, _) = fixture(&s).await;
+    let project = idb::get(default_id).await.unwrap().unwrap().project_id;
+    set_task_settings("dev", Some(true), Some(2)).await;
+    set_task_settings("remote", Some(false), None).await;
+    let relocation = crate::operations::record(
+        "elsewhere",
+        "node.role_relocate",
+        json!({"role": "app-dev", "from": "dev"}),
+    )
+    .await
+    .unwrap();
+
+    let (st, body) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "feat"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "operation.target_busy");
+    let err = super::super::clone_restricted(&s, restricted(project, "task-frozen"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, INSTANCE_TASK_CAPACITY_REACHED);
+
+    db::sql("DELETE FROM operations WHERE id = ?1")
+        .unwrap()
+        .bind(relocation.id.to_string())
+        .statement()
+        .await
+        .unwrap();
+    let (st, body) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "feat"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+}

@@ -3290,6 +3290,68 @@
         }
       }
     },
+    "/api/v1/project-destinations/resolve": {
+      "get": {
+        "operationId": "project-destination-resolve",
+        "summary": "Resolve an environment path to its Project",
+        "tags": [
+          "Projects"
+        ],
+        "description": "Returns the Project and Instance that own a path in an Orbit Instance's Conn environment, when the caller may read that Instance now (grants to its node and to its worker node when it has one, or Gateway authority). The Gateway reads the one Instance whose Conn environment has exactly this `environment_id`, checks access before it looks at `path`, and requires the Instance to be `active`. Repeated `/` collapse and a trailing `/` drops; `.`, `..` and symbolic links are never resolved. The path matches when it is `/srv/workspace` or lies under `/srv/workspace/`. A Conn environment on a linked Node or host checkout never matches. A sleeping Instance answers and stays asleep. No Project or record is created, and there is no node contact, Operation or cache. No match, an unsafe path, an unknown environment and no access all answer the same `404`. Activity never keeps `environment_id` or `path`.",
+        "parameters": [
+          {
+            "name": "environment_id",
+            "in": "query",
+            "required": true,
+            "description": "The Conn environment ID of an Orbit Instance, as `conn.environment_id` on `instance:show` reports it. Not empty, at most 255 characters. Sent once.",
+            "schema": {
+              "type": "string"
+            },
+            "example": "env-01HZX3"
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": true,
+            "description": "An absolute path in that environment, such as `/srv/workspace/app/Models`. Not empty, at most 4096 characters. Sent once. A relative path, a `.` or `..` segment, a NUL byte or a path outside `/srv/workspace` answers `404`, not `422`.",
+            "schema": {
+              "type": "string"
+            },
+            "example": "/srv/workspace/app/Models"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The Project and Instance that own the path.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ProjectDestination"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        },
+        "x-orbit-http-only": false
+      }
+    },
     "/api/v1/projects": {
       "get": {
         "operationId": "project-list",
@@ -13822,7 +13884,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Moves `websocket` or `ingress` to `{node}`. Hub (`gateway`) stays on its serving host: a request to relocate it is refused with `422 validation.failed`, even with `force: true`, before any Operation is recorded. Orbit prepares and activates the destination before retiring the source. Ingress checks that HTTPS for every public DNS address reaches the destination for one full observed DNS TTL. If the one-hour watch expires before it confirms the cutover, Orbit leaves the source active and reports `ingress.dns_unchanged` in the Operation.",
+        "description": "Moves `websocket`, `ingress` or `app-dev` to `{node}`. Hub (`gateway`) stays on its serving host: a request to relocate it is refused with `422 validation.failed`, even with `force: true`, before any Operation is recorded. Orbit prepares and activates the destination before retiring the source. Ingress checks that HTTPS for every public DNS address reaches the destination for one full observed DNS TTL. If the one-hour watch expires before it confirms the cutover, Orbit leaves the source active and reports `ingress.dns_unchanged` in the Operation. `app-dev` moves every development Instance the source owns, and no production Instance. It refuses before anything changes when an Instance cannot move. The destination takes `app-dev` before any Instance moves. Then the Instances move one at a time, feature copies first and each default after its copies. A default moves only with all of its copies. When an Instance fails to move, its own move is undone if the failure came before that Instance switched over. Otherwise its move goes forward. The Operation then fails as `role.relocate_incomplete`, and its `result` names `moved_instance_ids`, `remaining_instance_ids`, `failed_instance_id` and `failed_error`. The destination keeps `app-dev` and every moved Instance. A new request for the same source and destination continues that relocation: it moves the remaining Instances and retires the source, without adding the role again. While an `app-dev` relocation runs, a new development Instance, task copy or incoming Instance transfer on either node is refused with `409 operation.target_busy`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -13835,7 +13897,8 @@
               "type": "string",
               "enum": [
                 "websocket",
-                "ingress"
+                "ingress",
+                "app-dev"
               ]
             }
           },
@@ -13885,7 +13948,17 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "`{node}` already has the role (`role.exists`), another Operation holds either node or changes the Routes or attachments involved (`operation.target_busy`), `Idempotency-Key` belongs to another `node.role_relocate` request (`operation.idempotency_conflict`), or moving ingress would leave source Routes or its Cluster Router without Caddy (`node.has_routes` or `node.has_cluster`).",
+            "description": "`{node}` already has the role (`role.exists`) and the request does not continue an `app-dev` relocation that failed after the destination took the role, another Operation holds either node or changes the Routes, attachments or Instances involved, an `app-dev` relocation already runs on either node, or an awake task copy runs a task's work (`operation.target_busy`), `Idempotency-Key` belongs to another `node.role_relocate` request (`operation.idempotency_conflict`), or moving ingress would leave source Routes or its Cluster Router without Caddy (`node.has_routes` or `node.has_cluster`). For `app-dev`: a default has a copy on a third node (`instance.default_has_copies`), an Instance has a nested-fleet inner volume (`instance.nested_fleet_transfer_unsupported`), an Instance seeds an enabled replica (`instance.transfer_replica_active`), an Instance is not active (`instance.lifecycle_conflict`), the destination is not opted in to host Linux task Instances for a sleeping task copy (`instance.no_eligible_task_node`), stored environment configuration is missing (`env.configuration_missing`), or an attached WebSocket app has no active listener (`websocket.runtime_unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "For `app-dev`: the destination's `task_slots` cannot hold the sleeping task copies the source owns (`instance.task_capacity_reached`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -30864,6 +30937,37 @@
           }
         },
         "description": "The Instance that serves an exact host name, as `instance:resolve` answers it: its ID and nothing else."
+      },
+      "ProjectDestination": {
+        "type": "object",
+        "required": [
+          "project_id",
+          "project_slug",
+          "instance_id",
+          "effective_root"
+        ],
+        "properties": {
+          "project_id": {
+            "type": "integer",
+            "description": "Numeric ID of the Instance's Project."
+          },
+          "project_slug": {
+            "type": "string",
+            "description": "The Project's slug."
+          },
+          "instance_id": {
+            "type": "integer",
+            "description": "Numeric ID of the active Instance that holds the Conn environment."
+          },
+          "effective_root": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The Instance's root, else the Project's root: a path relative to `/srv/workspace`, or null when neither sets one."
+          }
+        },
+        "description": "The Project and Instance that own a path in an Orbit Instance's Conn environment, as `project:destination:resolve` answers it."
       },
       "GitHubToken": {
         "type": "object",

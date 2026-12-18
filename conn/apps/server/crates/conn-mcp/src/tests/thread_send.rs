@@ -567,8 +567,8 @@ async fn first_queued_send_keeps_other_selections() {
     );
 }
 
-/// A child that another environment's `delegate_task` opened here keeps its own admission:
-/// its first queued send starts even when its saved effort is no longer offered.
+/// A child that another environment's `delegate_task` opened here meets the engine's admission
+/// with the dispatch's own refusal, not a first send's: its saved effort is no longer offered.
 #[tokio::test(flavor = "current_thread")]
 async fn first_queued_send_leaves_delegated_children() {
     let s = station(
@@ -602,9 +602,20 @@ async fn first_queued_send_leaves_delegated_children() {
         from
     );
     *s.claude.lock().unwrap() = vec![claude_model("ranked", Some(&["medium"]))];
-    let sent = c.ok("conn_thread_send", first_send(&thread, "child")).await;
-    completed(&mut c, &thread, &sent["runId"]).await;
-    assert_eq!(s.work(&thread).await.starts, 1);
+    assert_engine_refusal(&mut c, &first_send(&thread, "child")).await;
+    assert_eq!(s.work(&thread).await.starts, 0);
+}
+
+/// Asserts the engine's admission hook refused `send` with the dispatch's own refusal: an
+/// `orchestration_error` that names the refused effort, without a first send's retry wording
+/// or `task_refusal`.
+async fn assert_engine_refusal(c: &mut Client<'_>, send: &Value) {
+    let failure = send_failure(c, send).await.expect("refused");
+    assert_eq!(failure["code"], "orchestration_error", "{failure}");
+    let message = failure["message"].as_str().unwrap_or_default();
+    assert!(message.contains("\"high\""), "{failure}");
+    assert!(!message.contains("same clientRequestId"), "{failure}");
+    assert!(failure.get("task_refusal").is_none(), "{failure}");
 }
 
 /// Orbit opens a Codex thread at `high` and sends its first prompt later. Between the two the
@@ -767,9 +778,9 @@ async fn first_queued_send_rechecks_codex_effort() {
     );
 }
 
-/// Only a first queued send of a saved Codex effort the listed model no longer offers stops.
-/// Other Codex selections, other modes, maintenance commands, a fresh context, a delegated
-/// child and a later turn start as before.
+/// A first queued send words a refused Codex effort for a task; other Codex selections and a
+/// later turn start as before. The engine refuses the stale effort for other modes,
+/// maintenance commands and a fresh context too, with the dispatch's own refusal.
 #[tokio::test(flavor = "current_thread")]
 async fn first_queued_send_keeps_other_codex_selections() {
     let all = ["low", "medium", "high"];
@@ -824,12 +835,6 @@ async fn first_queued_send_keeps_other_codex_selections() {
         ("boolean-descriptor", codex("boolean", high()), json!({})),
         ("empty-descriptor", codex("empty", high()), json!({})),
         ("unlisted-model", codex("unlisted", high()), json!({})),
-        ("auto", codex("ranked", high()), json!({"mode": "auto"})),
-        (
-            "fresh",
-            codex("ranked", high()),
-            json!({"freshContext": true}),
-        ),
         (
             "claude",
             json!({"instanceId": CLAUDE, "model": "claude-model", "options": high()}),
@@ -842,6 +847,8 @@ async fn first_queued_send_keeps_other_codex_selections() {
     }
     let compact = idle_launch(&mut c, "compact", codex("ranked", high())).await;
     let logout = idle_launch(&mut c, "logout", codex("ranked", high())).await;
+    let auto = idle_launch(&mut c, "auto", codex("ranked", high())).await;
+    let fresh = idle_launch(&mut c, "fresh", codex("ranked", high())).await;
     // A later turn: the thread's first run went out while `high` was offered.
     let later = c
         .ok(
@@ -872,20 +879,19 @@ async fn first_queued_send_keeps_other_codex_selections() {
         let p = projection(&s.f, thread).await;
         assert_eq!(p["runs"].as_array().unwrap().len(), 1, "{key}");
     }
-    // Maintenance commands, trimmed and in any case, skip the check.
-    for (thread, text) in [(&compact, " /Compact "), (&logout, "/LOGOUT")] {
-        let reply = c
-            .request(
-                "tools/call",
-                json!({"name": "conn_thread_send", "arguments": {"threadId": thread,
-                    "message": text, "mode": "queue", "clientRequestId": text}}),
-            )
-            .await;
-        let shown = reply.to_string();
-        assert!(
-            !shown.contains("does not support reasoningEffort"),
-            "{text}: {shown}"
-        );
+    // Other modes, a fresh context and maintenance commands (trimmed and in any case) are not
+    // a first queued send: the engine's refusal of the stale effort keeps the dispatch's shape.
+    for (thread, send) in [
+        (&auto, json!({"mode": "auto"})),
+        (&fresh, json!({"freshContext": true})),
+        (&compact, json!({"message": " /Compact "})),
+        (&logout, json!({"message": "/LOGOUT"})),
+    ] {
+        let mut args = first_send(thread, &send.to_string());
+        for (k, v) in send.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        assert_engine_refusal(&mut c, &args).await;
     }
     let sent = c
         .ok("conn_thread_send", first_send(&later_thread, "later-2"))
@@ -900,8 +906,8 @@ async fn first_queued_send_keeps_other_codex_selections() {
     );
 }
 
-/// A Codex child that another environment's `delegate_task` opened here keeps its own
-/// admission: its first queued send starts even when its saved effort is no longer offered.
+/// A Codex child that another environment's `delegate_task` opened here meets the engine's
+/// admission with the dispatch's own refusal: its saved effort is no longer offered.
 #[tokio::test(flavor = "current_thread")]
 async fn first_queued_send_leaves_delegated_codex_children() {
     let s = station(
@@ -931,9 +937,8 @@ async fn first_queued_send_leaves_delegated_codex_children() {
         .await;
     let thread = child["threadId"].as_str().unwrap().to_owned();
     *s.codex.lock().unwrap() = vec![codex_model("ranked", &["medium"])];
-    let sent = c.ok("conn_thread_send", first_send(&thread, "child")).await;
-    completed(&mut c, &thread, &sent["runId"]).await;
-    assert_eq!(s.work_on(&thread, &[CODEX_PROVIDER]).await.starts, 1);
+    assert_engine_refusal(&mut c, &first_send(&thread, "child")).await;
+    assert_eq!(s.work_on(&thread, &[CODEX_PROVIDER]).await.starts, 0);
 }
 
 /// The model IDs `orchestrator_capabilities` offers on `instance`.
@@ -1149,7 +1154,7 @@ async fn first_queued_send_upgrade_controls() {
         (
             "overlay-unsupported-effort",
             claude("overlay-effort", high()),
-            Some("no longer offers effort \"high\""),
+            Some("does not support effort \"high\""),
         ),
     ];
     let mut threads = Vec::new();

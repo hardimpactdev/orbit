@@ -33,7 +33,7 @@ pub mod directory;
 mod dirty_watch;
 mod effect_worker;
 mod usage;
-pub use commands::{completed_without_result, provider_stop_reason_id};
+pub use commands::{SelectionRefusalKind, completed_without_result, provider_stop_reason_id};
 mod engine;
 mod feedback;
 mod guard;
@@ -491,6 +491,11 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// The `_tag` a refused dispatch's `cause` carries when the thread was archived before the
 /// send was admitted: T3's `ThreadManagementThreadArchivedError`.
 pub const THREAD_ARCHIVED_ERROR: &str = "ThreadManagementThreadArchivedError";
+
+/// The `_tag` a refused dispatch's or launch's `cause` carries when the provider admission hook
+/// refused its model selection. `cause.refusal` names the refused part
+/// ([`SelectionRefusalKind::tag`]): `model`, `effort` or `option`.
+pub const SELECTION_REFUSED_ERROR: &str = "ProviderSelectionRefusedError";
 
 /// `queuedRunsInDeliveryOrder` (`QueuedRunOrder.ts`): queued runs by `queuePosition` (else
 /// ordinal), then ordinal. Delegated completions and other messages each keep that order and

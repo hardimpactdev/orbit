@@ -267,7 +267,11 @@ fn mutate(tx: &mut Tx<'_>, input: &Value) -> ProjectResult<(Value, Vec<Effect>)>
                 match outcome {
                     Ok(more) => effects.extend(more),
                     Err(
-                        CommandError::Rejected(message) | CommandError::ThreadArchived(message),
+                        CommandError::Rejected(message)
+                        | CommandError::ThreadArchived(message)
+                        | CommandError::SelectionRefused(commands::SelectionRefusal {
+                            message, ..
+                        }),
                     ) => {
                         return Err(ProjectFailure::tagged("ProjectOperationError", message));
                     }
