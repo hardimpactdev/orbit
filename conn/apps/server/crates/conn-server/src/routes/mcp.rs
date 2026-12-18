@@ -247,16 +247,8 @@ async fn mcp(
             };
             client.narrowed = limit;
             client.sender_thread = sender_thread_of(&client, &headers);
-            // A peer link waits while Linked environments is off here (stored peer-link sessions
-            // are already refused during authentication). Orbit-held sessions are authorized by
-            // Orbit's grant and do not require that setting.
-            if client.linked && state.deps.peers.as_ref().is_none_or(|p| !p.enabled()) {
-                return json_refusal(
-                    StatusCode::FORBIDDEN,
-                    "linked_environments_off",
-                    "Linked environments is off on this machine. Turn it on in its Settings → Labs.",
-                );
-            }
+            // Stored peer-link sessions never get here: authentication refuses them
+            // (`auth::may_enter`). Orbit-held sessions are authorized by Orbit's grant.
             Caller::Client(client)
         }
         other => other,

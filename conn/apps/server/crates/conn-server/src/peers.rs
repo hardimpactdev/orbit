@@ -65,8 +65,6 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(conn_mcp::TOOL_TIMEOUT_SECS);
 const FILE: &str = "peer-links.json";
 /// How long a listing waits on the Orbit Gateway before it lists stored links alone.
 const ORBIT_LIST_TIMEOUT: Duration = Duration::from_secs(5);
-/// How often a server not yet registered with Orbit checks again.
-const ORBIT_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 
 const STOPPED_ANSWERING: &str = "The linked environment stopped answering.";
 /// Maximum HTTP 403 JSON body inspected for an allow-listed error reason.
@@ -375,11 +373,6 @@ impl PeerLinks {
         })
     }
 
-    /// Whether Orbit serves this server, as last checked.
-    fn orbit_active(&self) -> bool {
-        self.orbit.is_some() && self.orbit_on.load(Ordering::Relaxed)
-    }
-
     /// The Gateway when Orbit serves this server. A server not yet seen as registered checks
     /// its auth store once more (off the runtime thread): registration lands after start.
     async fn orbit_gateway(&self) -> Option<&crate::orbit_link::Gateway> {
@@ -403,20 +396,6 @@ impl PeerLinks {
 
     fn own_id(&self) -> &str {
         self.environment.environment_id()
-    }
-
-    /// Whether the Linked environments beta (Settings → Labs) is on here. Settings decide when
-    /// they name it; otherwise it is on where Orbit serves this server.
-    pub fn enabled(&self) -> bool {
-        match self
-            .environment
-            .settings
-            .raw()
-            .get("linkedEnvironmentsEnabled")
-        {
-            Some(Value::Bool(on)) => *on,
-            _ => self.orbit_active(),
-        }
     }
 
     async fn blocking<T: Send + 'static>(
@@ -1234,20 +1213,6 @@ impl PeerLinks {
                 expired: false,
             }))
     }
-
-    /// Where Orbit may serve this server but has not registered it yet, checks for that now
-    /// and then, so Linked environments turns on once it has. Stored links get no upkeep:
-    /// their tokens are never sent.
-    pub fn start_upkeep(self: &Arc<Self>) {
-        if self.orbit.is_some() && !self.orbit_active() {
-            let links = self.clone();
-            tokio::spawn(async move {
-                while links.orbit_gateway().await.is_none() {
-                    tokio::time::sleep(ORBIT_CHECK_INTERVAL).await;
-                }
-            });
-        }
-    }
 }
 
 /// Why one descriptor request did not answer as a T3 environment.
@@ -1382,7 +1347,6 @@ fn peer_forbidden(response: &HttpResponse, request: PeerRequest) -> Attempt {
             .then(|| serde_json::from_slice::<PeerForbiddenBody>(&response.body).ok())
             .flatten()
             .and_then(|body| match (body.error.as_deref(), body.code.as_deref()) {
-                (Some("linked_environments_off"), None) => Some("linked_environments_off"),
                 (None, Some("insufficient_scope")) => Some("insufficient_scope"),
                 _ => None,
             });
@@ -1546,10 +1510,6 @@ fn write_file(file: &std::path::Path, links: Vec<Row>) -> Result<(), PeerLinkErr
 pub struct McpPeers(pub Arc<PeerLinks>);
 
 impl Peers for McpPeers {
-    fn enabled(&self) -> bool {
-        self.0.enabled()
-    }
-
     fn list(&self) -> BoxFuture<'_, Result<Vec<Value>, String>> {
         Box::pin(async move { self.0.list().await.map_err(|e| e.message) })
     }
@@ -1570,17 +1530,12 @@ mod tests {
     use serde_json::Map;
     use std::collections::HashSet;
 
-    /// Peer links on a fresh state folder with links on, and an engine whose thread has an
+    /// Peer links on a fresh state folder, and an engine whose thread has an
     /// active run (the fake provider's `hang`). Returns the links and that thread's id.
     async fn links_with_a_running_thread(name: &str) -> (Arc<PeerLinks>, String) {
         let dir =
             std::env::temp_dir().join(format!("conn-peers-{name}-{}", conn_support::uuid_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("settings.json"),
-            r#"{"linkedEnvironmentsEnabled":true}"#,
-        )
-        .unwrap();
         let environment = Arc::new(
             Environment::load(&dir, Some("Here".into()), dir.clone(), Default::default()).unwrap(),
         );
@@ -1843,7 +1798,7 @@ mod tests {
             }),
         )
         .await;
-        let peers = links_with_orbit("legacy", None, Some(held_at(&url)));
+        let peers = links_with_orbit("legacy", Some(held_at(&url)));
         let call = |tool: &str| PeerCall {
             environment_id: "environment:peer".into(),
             tool: tool.into(),
@@ -1874,7 +1829,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_forwarded_result_must_match_the_tool() {
         let (url, _) = fake_peer(vec![(200, good_descriptor().to_string())], "{}").await;
-        let peers = links_with_orbit("shape", None, Some(held_at(&url)));
+        let peers = links_with_orbit("shape", Some(held_at(&url)));
         let refused = peers
             .call(PeerCall {
                 environment_id: "environment:peer".into(),
@@ -2065,17 +2020,10 @@ mod tests {
     }
 
     /// Peer links on a fresh state folder, with `settings` when given and `orbit`.
-    fn links_with_orbit(
-        name: &str,
-        settings: Option<&str>,
-        orbit: Option<OrbitAccess>,
-    ) -> Arc<PeerLinks> {
+    fn links_with_orbit(name: &str, orbit: Option<OrbitAccess>) -> Arc<PeerLinks> {
         let dir =
             std::env::temp_dir().join(format!("conn-peers-{name}-{}", conn_support::uuid_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        if let Some(settings) = settings {
-            std::fs::write(dir.join("settings.json"), settings).unwrap();
-        }
         let environment = Arc::new(
             Environment::load(&dir, Some("Here".into()), dir.clone(), Default::default()).unwrap(),
         );
@@ -2191,11 +2139,7 @@ mod tests {
                 ],
             ))
         });
-        let peers = links_with_orbit(
-            "orbit-list",
-            None,
-            Some(OrbitAccess::with_transport(transport)),
-        );
+        let peers = links_with_orbit("orbit-list", Some(OrbitAccess::with_transport(transport)));
         *own.lock().unwrap() = peers.own_id().to_owned();
         let now = now_ms();
         // An expired stored link to the same environment, at an old address.
@@ -2268,7 +2212,6 @@ mod tests {
             });
             let peers = links_with_orbit(
                 "stored-list-held",
-                None,
                 Some(OrbitAccess::with_transport(transport)),
             );
             let expires = if expired {
@@ -2324,7 +2267,6 @@ mod tests {
             });
             let peers = links_with_orbit(
                 "environment-list-held",
-                None,
                 Some(OrbitAccess::with_transport(transport)),
             );
             store_link(&peers, dead_url(), now_ms() + 60_000).await;
@@ -2358,7 +2300,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn listing_preserves_a_stored_link_file() {
         let (url, _) = fake_peer(vec![(200, good_descriptor().to_string())], "{}").await;
-        let peers = links_with_orbit("listing-keeps-file", None, None);
+        let peers = links_with_orbit("listing-keeps-file", None);
         // A stored record whose address answers under another name than the record's.
         store_link(&peers, url, now_ms() + 60_000).await;
         let before = std::fs::read(&peers.file).unwrap();
@@ -2378,7 +2320,7 @@ mod tests {
             "the listing touched the stored secret"
         );
 
-        let empty = links_with_orbit("listing-no-file", None, None);
+        let empty = links_with_orbit("listing-no-file", None);
         assert!(empty.list_links().await.unwrap().is_empty());
         assert!(!empty.file.exists(), "a listing created the file");
     }
@@ -2390,11 +2332,7 @@ mod tests {
         let transport = fake_gateway(Arc::default(), Duration::ZERO, |_| {
             Err("connection refused".into())
         });
-        let peers = links_with_orbit(
-            "orbit-down",
-            None,
-            Some(OrbitAccess::with_transport(transport)),
-        );
+        let peers = links_with_orbit("orbit-down", Some(OrbitAccess::with_transport(transport)));
         store_link(&peers, dead_url(), now_ms() - 1).await;
         assert!(peers.list().await.unwrap().is_empty());
         let stored = peers.list_links().await.unwrap();
@@ -2432,11 +2370,8 @@ mod tests {
                 }
                 Ok((200, held_json(&url, "held-1")))
             });
-            let peers = links_with_orbit(
-                "orbit-call",
-                None,
-                Some(OrbitAccess::with_transport(transport)),
-            );
+            let peers =
+                links_with_orbit("orbit-call", Some(OrbitAccess::with_transport(transport)));
             assert_eq!(peers.call(workflow_stop()).await.unwrap(), json!({}));
             assert_eq!(peers.call(workflow_stop()).await.unwrap(), json!({}));
             let expected: &[&str] = if operation {
@@ -2486,11 +2421,7 @@ mod tests {
         let transport = fake_gateway(Arc::default(), Duration::ZERO, move |_| {
             Ok((200, held_json(&url, "held-1")))
         });
-        let peers = links_with_orbit(
-            "orbit-wrong",
-            None,
-            Some(OrbitAccess::with_transport(transport)),
-        );
+        let peers = links_with_orbit("orbit-wrong", Some(OrbitAccess::with_transport(transport)));
         let refused = peers.call(workflow_stop()).await.unwrap_err();
         assert_eq!(refused.code, "orchestration_error");
         assert!(
@@ -2526,11 +2457,7 @@ mod tests {
                 Ok((200, held_json(&held_url, "held-1")))
             });
             let orbit = (case != "no-orbit").then(|| OrbitAccess::with_transport(transport));
-            let peers = links_with_orbit(
-                "orbit-no-link",
-                Some(r#"{"linkedEnvironmentsEnabled":true}"#),
-                orbit,
-            );
+            let peers = links_with_orbit("orbit-no-link", orbit);
             let now = now_ms();
             let ends = if case == "expired" {
                 now - 1
@@ -2597,11 +2524,7 @@ mod tests {
                     Ok((200, held_json(&url, &token)))
                 },
             );
-            let peers = links_with_orbit(
-                "orbit-401",
-                None,
-                Some(OrbitAccess::with_transport(transport)),
-            );
+            let peers = links_with_orbit("orbit-401", Some(OrbitAccess::with_transport(transport)));
             let answer = peers.call(workflow_stop()).await;
             assert_eq!(session_reads(&asked), 2, "{case}");
             let sent = sent.lock().unwrap().clone();
@@ -2714,7 +2637,6 @@ mod tests {
             });
             let peers = links_with_orbit(
                 "orbit-no-answer",
-                None,
                 Some(OrbitAccess::with_transport(transport)),
             );
             store_link(&peers, url, now_ms() + 60_000).await;
@@ -2745,11 +2667,7 @@ mod tests {
     /// and its `environmentId`, never at Orbit's session tools, which a model cannot call.
     #[tokio::test(flavor = "current_thread")]
     async fn an_unknown_environment_points_at_the_links_tool() {
-        let peers = links_with_orbit(
-            "unknown-env",
-            Some(r#"{"linkedEnvironmentsEnabled":true}"#),
-            None,
-        );
+        let peers = links_with_orbit("unknown-env", None);
         let refused = peers.call(workflow_stop()).await.unwrap_err();
         assert!(
             refused
@@ -2776,11 +2694,7 @@ mod tests {
             let n = reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             Ok((200, held_json(&url, &format!("held-{n}"))))
         });
-        let peers = links_with_orbit(
-            "orbit-again",
-            None,
-            Some(OrbitAccess::with_transport(transport)),
-        );
+        let peers = links_with_orbit("orbit-again", Some(OrbitAccess::with_transport(transport)));
         peers.call(workflow_stop()).await.unwrap();
         // Orbit rotates the session: read 2 hands out held-2, which the environment refuses;
         // read 3 hands out held-3, which it takes.
@@ -2814,7 +2728,6 @@ mod tests {
         });
         let peers = links_with_orbit(
             "orbit-open-ended",
-            None,
             Some(OrbitAccess::with_transport(transport)),
         );
         peers.call(workflow_stop()).await.unwrap();
@@ -2837,11 +2750,7 @@ mod tests {
         let transport = fake_gateway(asked.clone(), Duration::from_millis(200), move |_| {
             Ok((200, held_json(&url, "held-1")))
         });
-        let peers = links_with_orbit(
-            "orbit-once",
-            None,
-            Some(OrbitAccess::with_transport(transport)),
-        );
+        let peers = links_with_orbit("orbit-once", Some(OrbitAccess::with_transport(transport)));
         let mut set = JoinSet::new();
         for _ in 0..8 {
             let peers = peers.clone();
@@ -2895,7 +2804,6 @@ mod tests {
         };
         let peers = links_with_orbit(
             "orbit-overlap",
-            None,
             Some(OrbitAccess::with_transport(transport)),
         );
         let first = {
@@ -2986,7 +2894,6 @@ mod tests {
             });
             let peers = links_with_orbit(
                 "orbit-refusal",
-                None,
                 Some(OrbitAccess::with_transport(transport)),
             );
             let refused = peers.call(workflow_stop()).await.unwrap_err();
@@ -3034,47 +2941,30 @@ mod tests {
         assert!(!format!("{held:?}").contains("held-secret"));
     }
 
-    /// Linked environments is on where Orbit serves this server, unless the settings turn it
-    /// off; a server Orbit does not serve keeps it off unless the settings turn it on. Orbit
-    /// counts once it has registered this server, after start.
+    /// Orbit serves a server configured for it from the start; one not yet configured counts
+    /// once Orbit has registered it, which the Gateway lookup checks on demand.
     #[tokio::test(flavor = "current_thread")]
-    async fn orbit_turns_linked_environments_on_by_default() {
-        let orbit = || {
-            Some(OrbitAccess::with_transport(fake_gateway(
-                Arc::default(),
-                Duration::ZERO,
-                |_| Err("unused".into()),
-            )))
-        };
-        assert!(!links_with_orbit("on-none", None, None).enabled());
+    async fn orbit_counts_once_it_has_registered_this_server() {
+        let unused = || fake_gateway(Arc::default(), Duration::ZERO, |_| Err("unused".into()));
         assert!(
-            links_with_orbit(
-                "on-set",
-                Some(r#"{"linkedEnvironmentsEnabled":true}"#),
-                None
-            )
-            .enabled()
+            links_with_orbit("on-none", None)
+                .orbit_gateway()
+                .await
+                .is_none()
         );
-        assert!(links_with_orbit("on-orbit", None, orbit()).enabled());
         assert!(
-            !links_with_orbit(
-                "on-off",
-                Some(r#"{"linkedEnvironmentsEnabled":false}"#),
-                orbit()
-            )
-            .enabled()
+            links_with_orbit("on-orbit", Some(OrbitAccess::with_transport(unused())))
+                .orbit_gateway()
+                .await
+                .is_some()
         );
         let later = links_with_orbit(
             "on-later",
-            None,
             Some(OrbitAccess {
-                gateway: Gateway::new(fake_gateway(Arc::default(), Duration::ZERO, |_| {
-                    Err("unused".into())
-                })),
+                gateway: Gateway::new(unused()),
                 configured: false,
             }),
         );
-        assert!(!later.enabled());
         assert!(later.orbit_gateway().await.is_none());
         later
             .environment
@@ -3087,7 +2977,6 @@ mod tests {
             })
             .unwrap();
         assert!(later.orbit_gateway().await.is_some());
-        assert!(later.enabled());
     }
 
     /// A transport that answers each path with `answer(path, n)`, `n` counting the reads of
@@ -3144,11 +3033,7 @@ mod tests {
         let transport = fake_gateway(Arc::default(), Duration::ZERO, move |_| {
             Ok((200, held_json(&held_url, "held-1")))
         });
-        let peers = links_with_orbit(
-            "orbit-moved",
-            None,
-            Some(OrbitAccess::with_transport(transport)),
-        );
+        let peers = links_with_orbit("orbit-moved", Some(OrbitAccess::with_transport(transport)));
         assert_eq!(peers.call(workflow_stop()).await.unwrap(), json!({}));
         let before = sent.lock().unwrap().len();
         assert!(before > 0);
@@ -3180,7 +3065,6 @@ mod tests {
         });
         let peers = links_with_orbit(
             "orbit-fail-once",
-            None,
             Some(OrbitAccess::with_transport(transport)),
         );
         let started = std::time::Instant::now();
@@ -3221,7 +3105,6 @@ mod tests {
         );
         let peers = links_with_orbit(
             "orbit-dropped",
-            None,
             Some(OrbitAccess::with_transport(transport)),
         );
         let leader = {
@@ -3264,11 +3147,8 @@ mod tests {
                 }
                 Ok((200, held_json(&held_url, "held-1")))
             });
-            let peers = links_with_orbit(
-                "orbit-agree",
-                None,
-                Some(OrbitAccess::with_transport(transport)),
-            );
+            let peers =
+                links_with_orbit("orbit-agree", Some(OrbitAccess::with_transport(transport)));
             store_link(&peers, url, now_ms() + 60_000).await;
             let mcp = McpPeers(peers.clone());
             let shown = mcp.get(PEER).await.unwrap();
@@ -3306,7 +3186,7 @@ mod tests {
         let transport = fake_gateway(Arc::default(), Duration::ZERO, move |_| {
             Ok((200, held_json(&url, "sekrit-bearer")))
         });
-        let peers = links_with_orbit("echo", None, Some(OrbitAccess::with_transport(transport)));
+        let peers = links_with_orbit("echo", Some(OrbitAccess::with_transport(transport)));
         store_link(&peers, dead_url(), now_ms() + 60_000).await;
         for tool in ["conn_workflow_stop", "conn_thread_read"] {
             let refused = peers
@@ -3361,11 +3241,7 @@ mod tests {
             |_| Duration::ZERO,
             move |_, n| Ok((200, held_json(&url, &format!("held-{}", n + 1)))),
         );
-        let peers = links_with_orbit(
-            "orbit-budget",
-            None,
-            Some(OrbitAccess::with_transport(transport)),
-        );
+        let peers = links_with_orbit("orbit-budget", Some(OrbitAccess::with_transport(transport)));
         let refused = peers.call(workflow_stop()).await.unwrap_err();
         assert_eq!(refused.code, "capability_denied");
         assert!(
@@ -3392,11 +3268,7 @@ mod tests {
         let url = orbit_peer(accepting(&["held-1"]), sent.clone()).await;
         let asked: Asked = Arc::default();
         let transport = fake_gateway(asked.clone(), Duration::ZERO, |_| Err("unused".into()));
-        let peers = links_with_orbit(
-            "orbit-ended",
-            None,
-            Some(OrbitAccess::with_transport(transport)),
-        );
+        let peers = links_with_orbit("orbit-ended", Some(OrbitAccess::with_transport(transport)));
         let ended = Held {
             url: url.clone(),
             token: Secret::new("held-1"),
@@ -3437,7 +3309,6 @@ mod tests {
         });
         let peers = links_with_orbit(
             "orbit-no-token",
-            None,
             Some(OrbitAccess::with_transport(transport)),
         );
         store_link(&peers, dead_url(), now_ms() + 60_000).await;
@@ -3445,7 +3316,7 @@ mod tests {
         let info = McpPeers(peers.clone()).get(PEER).await.unwrap().unwrap();
         assert_eq!(info.access, "full-access");
         // Without Orbit, a stored link, with its token or without, is no way in.
-        let alone = links_with_orbit("no-token-alone", None, None);
+        let alone = links_with_orbit("no-token-alone", None);
         store_link(&alone, dead_url(), now_ms() + 60_000).await;
         assert_eq!(McpPeers(alone.clone()).get(PEER).await.unwrap(), None);
         conn_support::secret_store::remove(&alone.secrets_dir, "peer-link-test").unwrap();
@@ -3466,7 +3337,6 @@ mod tests {
         });
         let peers = links_with_orbit(
             "orbit-list-held",
-            None,
             Some(OrbitAccess::with_transport(transport)),
         );
         store_link(&peers, dead_url(), now_ms() - 1).await;
@@ -3491,7 +3361,6 @@ mod tests {
         });
         let peers = links_with_orbit(
             "orbit-echo-fail",
-            None,
             Some(OrbitAccess::with_transport(transport)),
         );
         store_link(&peers, dead_url(), now_ms() - 1).await;
@@ -3512,11 +3381,7 @@ mod tests {
         let transport = fake_gateway(Arc::default(), Duration::ZERO, move |_| {
             Ok((200, held_json(&url, "sekrit-bearer")))
         });
-        let peers = links_with_orbit(
-            "echo-broken",
-            None,
-            Some(OrbitAccess::with_transport(transport)),
-        );
+        let peers = links_with_orbit("echo-broken", Some(OrbitAccess::with_transport(transport)));
         store_link(&peers, dead_url(), now_ms() + 60_000).await;
         let failed = peers.call(workflow_stop()).await.unwrap_err();
         assert!(!failed.message.contains("sekrit"), "{}", failed.message);
@@ -3545,11 +3410,7 @@ mod tests {
         let transport = fake_gateway(asked.clone(), Duration::ZERO, move |_| {
             Ok((200, held_json_ending(&url, "held-1", now_ms() + 30_000)))
         });
-        let peers = links_with_orbit(
-            "orbit-short",
-            None,
-            Some(OrbitAccess::with_transport(transport)),
-        );
+        let peers = links_with_orbit("orbit-short", Some(OrbitAccess::with_transport(transport)));
         assert_eq!(peers.call(workflow_stop()).await.unwrap(), json!({}));
         assert_eq!(session_reads(&asked), 1);
     }
@@ -3568,7 +3429,6 @@ mod tests {
             });
             let peers = links_with_orbit(
                 "orbit-tokenless",
-                None,
                 Some(OrbitAccess::with_transport(transport)),
             );
             store_link(&peers, dead_url(), now_ms() + 60_000).await;
@@ -3642,7 +3502,8 @@ mod tests {
 
     /// HTTP 403 on both `initialize` and `tools/call` reports only an allow-listed typed reason
     /// or neutral HTTP 403 — never arbitrary bodies, credentials, or misleading Labs advice — and
-    /// does not trigger a second Orbit session read.
+    /// does not trigger a second Orbit session read. An older server's retired
+    /// `linked_environments_off` reason is no longer named.
     #[tokio::test(flavor = "current_thread")]
     async fn remote_http_403_maps_safely_on_initialize_and_call() {
         let oversized = json!({
@@ -3659,7 +3520,7 @@ mod tests {
                     "message": "Turn it on in Settings → Labs. SECRET_BODY held-secret-token"
                 })
                 .to_string(),
-                Some("linked_environments_off"),
+                None,
             ),
             (
                 "insufficient-scope",
@@ -3737,7 +3598,6 @@ mod tests {
                 });
                 let peers = links_with_orbit(
                     &format!("peer-403-{name}"),
-                    None,
                     Some(OrbitAccess::with_transport(transport)),
                 );
                 let err = peers.call(workflow_stop()).await.unwrap_err();
@@ -3751,6 +3611,7 @@ mod tests {
                     "Settings",
                     "Labs",
                     "Turn it on",
+                    "linked_environments_off",
                     "SECRET_BODY",
                     "held-secret-token",
                     "secret:perm",
@@ -3855,7 +3716,6 @@ mod tests {
             );
             let peers = links_with_orbit(
                 &format!("orbit-call-401-{case}"),
-                None,
                 Some(OrbitAccess::with_transport(transport)),
             );
             let answer = peers.call(workflow_stop()).await;

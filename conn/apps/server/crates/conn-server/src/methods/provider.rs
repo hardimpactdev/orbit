@@ -744,8 +744,8 @@ mod tests {
         (deps, dir)
     }
 
-    /// The periodic tick reads the background profile from the stored settings. Orbit's
-    /// settings (`{"linkedEnvironmentsEnabled": true}`) name no profile; the tick panicked on
+    /// The periodic tick reads the background profile from the stored settings. The settings
+    /// Orbit used to write (the retired `{"linkedEnvironmentsEnabled": true}`) name no profile; the tick panicked on
     /// that missing key and, with `panic = "abort"`, stopped the server 5 minutes after start
     /// (found on Beast, at the thaw of a 10-minute container pause).
     #[tokio::test(flavor = "current_thread")]

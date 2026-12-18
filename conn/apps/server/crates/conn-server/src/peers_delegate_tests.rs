@@ -44,11 +44,6 @@ impl Server {
         let dir =
             std::env::temp_dir().join(format!("conn-delegate-{name}-{}", conn_support::uuid_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("settings.json"),
-            r#"{"linkedEnvironmentsEnabled":true}"#,
-        )
-        .unwrap();
         Self::open(dir, label, orbit).await
     }
 
