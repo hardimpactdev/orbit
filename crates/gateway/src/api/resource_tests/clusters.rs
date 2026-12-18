@@ -400,8 +400,21 @@ fn probe_listeners(
 }
 /// Nodes whose Technician predates the direct-client capability: its probe answer omits `direct_client_policy`.
 static LEGACY_TECHNICIANS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
-/// The hub refuses the next DNS answer naming `refused-shop.orbit` at its owner's WireGuard address once.
-static REFUSE_DIRECT_DNS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The hub refuses the next DNS answer naming one of these domains at its owner's WireGuard address, once each.
+static REFUSE_DIRECT_DNS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether the hub refuses `dns` once: it answers a listed domain with its owner's WireGuard address.
+fn refuses_direct_dns(dns: &Value) -> bool {
+    let mut refused = REFUSE_DIRECT_DNS.lock().unwrap();
+    let Some(at) = refused
+        .iter()
+        .position(|domain| dns["records"][*domain] == "10.44.0.11")
+    else {
+        return false;
+    };
+    refused.remove(at);
+    true
+}
 
 /// A Technician's `route.cluster_probe` answer, with the direct-client capability unless it is a legacy one.
 fn probe_report(node: &str, probes: &[Value]) -> Value {
@@ -453,15 +466,9 @@ fn router_agent() -> Application {
                     "test refused DNS",
                 ))
             }
-            action::VPN_CONVERGE
-                if params["dns"]["records"]["refused-shop.orbit"] == "10.44.0.11"
-                    && REFUSE_DIRECT_DNS.swap(false, Ordering::SeqCst) =>
-            {
-                Err(orbit_proto::ActionError::coded(
-                    "vpn.apply_failed",
-                    "test refused DNS",
-                ))
-            }
+            action::VPN_CONVERGE if refuses_direct_dns(&params["dns"]) => Err(
+                orbit_proto::ActionError::coded("vpn.apply_failed", "test refused DNS"),
+            ),
             action::VPN_CONVERGE => Ok(json!({
                 "wireguard": {"public_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="},
                 "dns": {"digest": "a".repeat(64)}
@@ -2164,7 +2171,7 @@ async fn cluster_mode_refuses_legacy_technicians_and_rolls_back_refused_dns(app:
     assert_router_mode(&s, "refused-shop.orbit").await;
 
     // The hub refuses the direct answers: prior DNS, policy and Router selection come back.
-    REFUSE_DIRECT_DNS.store(true, std::sync::atomic::Ordering::SeqCst);
+    REFUSE_DIRECT_DNS.lock().unwrap().push("refused-shop.orbit");
     let refused = mode_set(&s, json!({"mode": "direct"})).await;
     assert_eq!(refused["status"], "failed", "{refused}");
     assert_eq!(refused["error_code"], "vpn.apply_failed");
@@ -2260,4 +2267,98 @@ async fn cluster_mode_never_follows_router_loss(app: Application) {
         zone_answer(&s).await["records"]["lost-shop.orbit"],
         "10.44.0.11"
     );
+}
+
+#[laravel::test(app = router_agent)]
+async fn cluster_mode_retry_proves_and_republishes_before_withdrawing_the_router(app: Application) {
+    use orbit_proto::action;
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    routed_cluster(&s, "retry-shop.orbit").await;
+    activate(&s).await;
+    // A cutover recorded `direct` but stopped before publication, or whose rollback failed: the hub still holds
+    // only the Router's answer and members admit only the Router.
+    clusters::set_routing(
+        1,
+        clusters::Mode::Direct,
+        None,
+        Some("withdrawing"),
+        Some("mrouter"),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert!(db::vpn::direct_answers().await.unwrap().is_empty());
+    assert_eq!(
+        zone_answer(&s).await["records"]["retry-shop.orbit"],
+        "10.44.0.10"
+    );
+
+    // A retry whose publication fails keeps the Router serving and members admitting it.
+    REFUSE_DIRECT_DNS.lock().unwrap().push("retry-shop.orbit");
+    let refused = mode_set(&s, json!({"mode": "direct"})).await;
+    assert_eq!(refused["status"], "failed", "{refused}");
+    assert_eq!(refused["error_code"], "vpn.apply_failed");
+    let cluster = clusters::get(1).await.unwrap().unwrap();
+    assert_eq!(cluster.router_status.as_deref(), Some("withdrawing"));
+    assert_eq!(cluster.retiring_router.as_deref(), Some("mrouter"));
+    assert!(
+        !last_config(&s, "mrouter")["proxies"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let member = last_config(&s, "mmember");
+    assert_eq!(
+        member["member_sources"],
+        json!(["10.44.0.10", "192.168.6.10"])
+    );
+    assert_eq!(member["direct_clients"][0]["domain"], "retry-shop.orbit");
+    // The stored answers stay what the hub serves: the Router's.
+    assert!(db::vpn::direct_answers().await.unwrap().is_empty());
+    assert_eq!(
+        zone_answer(&s).await["records"]["retry-shop.orbit"],
+        "10.44.0.10"
+    );
+
+    // The retry proves every name again, publishes the direct answers, then withdraws the Router.
+    let before = agent.runs().len();
+    let op = mode_set(&s, json!({"mode": "direct"})).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    let runs = &agent.runs()[before..];
+    let accesses: Vec<_> = runs
+        .iter()
+        .filter(|run| run.kind == action::CLUSTER_ROUTER_PROBE)
+        .flat_map(|run| run.params["probes"].as_array().unwrap().clone())
+        .map(|probe| probe["access"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(accesses.contains(&"denied".to_owned()), "{accesses:?}");
+    assert!(accesses.contains(&"allowed".to_owned()), "{accesses:?}");
+    let published = runs
+        .iter()
+        .position(|run| {
+            run.kind == action::VPN_CONVERGE
+                && run.params["dns"]["records"]["retry-shop.orbit"] == "10.44.0.11"
+        })
+        .unwrap();
+    let withdrawn = runs
+        .iter()
+        .position(|run| {
+            run.node == "mrouter"
+                && run.kind == action::CLUSTER_CADDY_CONFIGURE
+                && run.params["config"].is_null()
+        })
+        .unwrap();
+    assert!(published < withdrawn);
+    let cluster = clusters::get(1).await.unwrap().unwrap();
+    assert_eq!(cluster.mode, clusters::Mode::Direct);
+    assert_eq!(cluster.router_status, None);
+    assert_eq!(cluster.retiring_router, None);
+    assert!(db::vpn::cluster_answers().await.unwrap().is_empty());
+    assert_eq!(
+        zone_answer(&s).await["records"]["retry-shop.orbit"],
+        "10.44.0.11"
+    );
+    assert_eq!(last_config(&s, "mmember")["member_sources"], json!([]));
 }

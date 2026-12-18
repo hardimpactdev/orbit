@@ -21,7 +21,7 @@ curl -s -X PUT "$GATEWAY/api/v1/clusters/1/mode" -d '{"mode": "router", "router"
 - **Capability**: Before changing anything, every member's Technician must report the direct-client capability in its probe answer. An older Technician fails the Operation with `cluster.direct_capability_missing`.
 - **Proved names only**: Each name is probed by its owner on port 443 of every address private DNS will publish, trusting only the Fleet Root CA, first with a deny-all policy (expect a refusal) and then with the real policy (expect access). A Cluster TLD has no single owner, so `direct` refuses it (`cluster.direct_tld_ambiguous`). Private DNS never publishes an unproved direct answer.
 - **Staged cutover**: The current path keeps serving until the new one is proved and published, then Orbit waits the private DNS TTL before withdrawing the old path.
-- **Failure recovery**: A failure before publication restores the stored DNS answers, member policies and routing. If cleanup fails after publication, run the same request again.
+- **Failure recovery**: A failure before publication restores the stored DNS answers, member policies and routing. If the cutover is interrupted after it recorded `direct` with `router_status: withdrawing`, run the same request again. The retry trusts nothing it staged before. It proves every name again while the retiring Router keeps serving, publishes the proved answers, and only then withdraws the Router.
 - **While direct**: Deactivation, membership, Router and private Route changes return `cluster.direct_mode_active`. Switch back to `router` first.
 
 ## Flow

@@ -1129,13 +1129,7 @@ pub async fn mode_job(state: AppState, id: i64, target: Target) -> JobResult {
 async fn to_direct(state: &AppState, plan: &Plan) -> JobResult {
     let c = &plan.cluster;
     if c.mode == Mode::Direct {
-        // Retry of a published cutover whose cleanup failed: the Router is still retiring.
-        let retiring = c
-            .retiring_router
-            .as_deref()
-            .map(|r| plan.node(r))
-            .transpose()?;
-        return cancel::settling(finish_direct(state, plan, retiring, Value::Null)).await;
+        return retry_direct(state, plan).await;
     }
     if c.tld.is_some() {
         return Err(JobError::coded(
@@ -1161,7 +1155,7 @@ async fn to_direct(state: &AppState, plan: &Plan) -> JobResult {
     record_routing(c, Mode::Router, Some(&router.name), Some("staging"), None).await?;
     let clients = plan.direct_sources();
     let staged = async {
-        stage_direct(state, plan, router, &clients).await?;
+        stage_direct(state, plan, Some(router), &clients, true, true).await?;
         cancel::wait(std::future::ready(Ok(()))).await
     }
     .await;
@@ -1202,36 +1196,106 @@ async fn to_direct(state: &AppState, plan: &Plan) -> JobResult {
     .await
 }
 
-/// Stages direct access in two proved steps, the Router serving throughout: an empty (deny-all) policy each owner
-/// must enforce against its own direct request, then the real policy each owner must admit on every published address.
+/// Stages direct access in proved steps while `router` (when there is one) keeps serving. With `prove_deny`, first
+/// an empty (deny-all) policy each owner must enforce against its own direct request; then the real policy each owner
+/// must admit on every published address. A Router that owns no name is reconfigured best-effort when
+/// `router_required` is false, so a dead retiring Router cannot wedge a retry.
 async fn stage_direct(
     state: &AppState,
     plan: &Plan,
-    router: &Node,
+    router: Option<&Node>,
     clients: &[String],
+    prove_deny: bool,
+    router_required: bool,
 ) -> Result<(), JobError> {
     let owners = plan.owners();
-    // The Router admits the whole WireGuard network on its own sites, so it proves only the allowed decision.
-    let members: Vec<_> = owners
-        .iter()
-        .copied()
-        .filter(|o| *o != router.name)
-        .collect();
-    for owner in &members {
+    let is_router = |owner: &str| router.is_some_and(|r| r.name == owner);
+    if prove_deny {
+        // The Router admits the whole WireGuard network on its own sites, so it proves only the allowed decision.
+        for owner in owners.iter().copied().filter(|o| !is_router(o)) {
+            configure(
+                state,
+                plan.cluster.id,
+                owner,
+                member_config(plan, owner, router, Some(&[]))?,
+            )
+            .await?;
+            probe_capable(state, owner, &plan.direct_probes(owner, Access::Denied)?).await?;
+        }
+    }
+    for owner in owners.iter().copied().filter(|o| !is_router(o)) {
         configure(
             state,
             plan.cluster.id,
             owner,
-            member_config(plan, owner, Some(router), Some(&[]))?,
+            member_config(plan, owner, router, Some(clients))?,
         )
         .await?;
-        probe_capable(state, owner, &plan.direct_probes(owner, Access::Denied)?).await?;
     }
-    configure_owners(state, plan, Some(router), Some(clients)).await?;
+    if let Some(router) = router {
+        let config = member_config(plan, &router.name, Some(router), Some(clients))?;
+        if router_required || plan.routes_on(&router.name) {
+            configure(state, plan.cluster.id, &router.name, config).await?;
+        } else if let Err(error) = configure(state, plan.cluster.id, &router.name, config).await {
+            tracing::warn!(cluster = plan.cluster.id, node = %router.name, %error,
+                "the retiring Cluster Router kept its configuration");
+        }
+    }
     for owner in &owners {
         probe_capable(state, owner, &plan.direct_probes(owner, Access::Allowed)?).await?;
     }
     Ok(())
+}
+
+/// Retries a `router -> direct` cutover recorded as `direct` with `router_status: withdrawing`. Nothing about what
+/// the hub serves or what the members admit is trusted: the retry proves capability and every name again (with the
+/// deny check unless the hub already holds exactly these direct answers, which members must keep admitting), keeps
+/// the retiring Router serving, publishes the proved answers, and only then withdraws the Router. A failure before
+/// publication leaves members admitting both the Router and direct clients, so whichever answer the hub serves
+/// works, and the same request retries again.
+async fn retry_direct(state: &AppState, plan: &Plan) -> JobResult {
+    let c = &plan.cluster;
+    let retiring = c
+        .retiring_router
+        .as_deref()
+        .map(|r| plan.node(r))
+        .transpose()?;
+    if plan.uses_dns() {
+        vpn::cluster_dns_ready().await?;
+    }
+    for node in plan.nodes.keys() {
+        probe_capable(state, node, &[]).await?;
+    }
+    let answer = plan.direct_answer()?;
+    vpn::validate_direct_dns(&answer)?;
+    let stored = vpn::cluster_dns_stored(c.id).await?;
+    let serving_direct = stored.0.is_none() && stored.1.as_ref() == Some(&answer);
+    let clients = plan.direct_sources();
+    let staged = async {
+        stage_direct(state, plan, retiring, &clients, !serving_direct, false).await?;
+        cancel::wait(std::future::ready(Ok(()))).await
+    }
+    .await;
+    staged?;
+    cancel::settling(async {
+        let dns = if plan.uses_dns() {
+            match vpn::cluster_dns_direct(state, &answer).await {
+                Ok(dns) => dns,
+                // The hub kept its prior answers: store them again, so a later retry never mistakes the refused
+                // direct answers for served ones.
+                Err(error) => {
+                    let restored = vpn::cluster_dns_restore(state, c.id, &stored)
+                        .await
+                        .map(|_| ());
+                    return Err(restored_with(error, restored));
+                }
+            }
+        } else {
+            Value::Null
+        };
+        finish_direct(state, plan, retiring, dns).await
+    })
+    .await
 }
 
 /// Puts back Router-only access and the Router selection after a rejected `router -> direct` cutover.

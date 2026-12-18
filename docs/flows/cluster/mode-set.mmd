@@ -73,7 +73,7 @@ sequenceDiagram
             %%> Result:
             %%> - `mode`, `dns` (the hub's answer), and `withdrawn`
             %%> Retry:
-            %%> - if cleanup fails after publication, the Cluster stays in `direct` mode with `router_status: withdrawing`; run the same request again
+            %%> - if publication, rollback or cleanup is interrupted, the Cluster stays in `direct` mode with `router_status: withdrawing`; run the same request again: it proves capability and every name again (the deny check too unless the hub already serves exactly these direct answers) with the retiring Router still serving, publishes the proved answers, and only then withdraws the Router; a refused publication stores the hub's prior answers again
           end
         end
       end
