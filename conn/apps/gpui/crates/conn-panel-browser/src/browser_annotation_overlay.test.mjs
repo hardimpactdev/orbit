@@ -140,6 +140,9 @@ before(async () => {
   chrome = spawn(
     chromePath,
     [
+      // A Linux container has no user namespaces for Chrome's sandbox (an Orbit Instance turns them
+      // off). The browser only loads this file's own fixture from 127.0.0.1.
+      ...(process.platform === "linux" ? ["--no-sandbox"] : []),
       "--headless=new",
       "--remote-debugging-port=0",
       `--user-data-dir=${profile}`,

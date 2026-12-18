@@ -907,6 +907,8 @@ fn layout(php: &[(&str, &str)], bun: &[(&str, &str)]) -> Layout {
         grok: "2.0.21".into(),
         conn_server: None,
         nats_server: Some("2.15.2".into()),
+        actionlint: Some("1.7.12".into()),
+        chrome_headless_shell: Some("157.0.8103.78".into()),
         vp_home_id: "11111111111a".into(),
         view: "aaaaaaaaaaa1".into(),
         cache_files: BTreeSet::new(),
@@ -960,6 +962,10 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
             "nats-server/2.15.2",
             "nats-server/2.15.1",
             "nats-server/2.14.0",
+            "actionlint/1.7.12",
+            "actionlint/1.7.11",
+            "chrome-headless-shell/157.0.8103.78",
+            "chrome-headless-shell/156.0.7999.10",
             "vite-plus/11111111111a",
             "vite-plus/22222222222b",
             "vite-plus/33333333333c",
@@ -986,6 +992,8 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
         ("agy/current", "1.5.30"),
         ("grok/current", "2.0.21"),
         ("nats-server/current", "2.15.2"),
+        ("actionlint/current", "1.7.12"),
+        ("chrome-headless-shell/current", "157.0.8103.78"),
         ("vite-plus-home", "vite-plus/11111111111a"),
         ("current", "aaaaaaaaaaa1"),
     ] {
@@ -1061,6 +1069,10 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
         "nats-server/2.15.2",
         "nats-server/current",
         "nats-server/2.15.1",
+        "actionlint/1.7.12",
+        "actionlint/current",
+        "chrome-headless-shell/157.0.8103.78",
+        "chrome-headless-shell/current",
         "vite-plus/11111111111a",
         "vite-plus/22222222222b",
         "aaaaaaaaaaa1",
@@ -1089,6 +1101,8 @@ fn prune_keeps_served_and_used_minors_and_removes_the_rest_without_following_lin
         "agy/1.5.10",
         "grok/2.0.19",
         "nats-server/2.14.0",
+        "actionlint/1.7.11",
+        "chrome-headless-shell/156.0.7999.10",
         "vite-plus/33333333333c",
         "ccccccccccc3",
     ] {
@@ -2745,4 +2759,279 @@ fn nats_server_unpacks_once_and_refuses_another_version() {
         assert!(!release("2.15.3").exists(), "{name} publishes nothing");
         assert!(!root.join("nats-server/.2.15.3.stage").exists());
     }
+}
+
+/// `app-dev` fetches the pinned `actionlint` ([`ACTIONLINT`], the release CI's tooling job lints with) into the parts
+/// cache, unpacks it, then links `actionlint/current` and `bin/actionlint`, which the task check finds on the `PATH`;
+/// `app-prod` installs none of it.
+#[test]
+fn only_app_dev_installs_the_pinned_actionlint_for_task_checks() {
+    let s = settings("orbit");
+    let archive = format!("/var/cache/orbit/runtime-parts/{}", ACTIONLINT.sha256);
+    let steps = install_dev(&s);
+    let at = |wanted: &dyn Fn(&Step) -> bool| steps.iter().position(wanted);
+    let fetch = at(&|st| {
+        matches!(st, Step::Fetch { url, sha256, dest }
+            if url == ACTIONLINT.url && sha256 == ACTIONLINT.sha256 && *dest == archive)
+    })
+    .expect("app-dev fetches the pinned actionlint");
+    let unpack = at(&|st| {
+        *st == Step::RuntimeTool(Tool::Actionlint {
+            root: "/opt/orbit-runtime".into(),
+            version: ACTIONLINT_VERSION.into(),
+            archive: archive.clone(),
+        })
+    })
+    .expect("app-dev unpacks the pinned actionlint");
+    let current = at(&|st| matches!(st, Step::Link { path, .. } if path == "/opt/orbit-runtime/actionlint/current"))
+        .unwrap();
+    assert!(fetch < unpack && unpack < current);
+    let links = links(&steps);
+    assert_eq!(
+        links["/opt/orbit-runtime/actionlint/current"],
+        ACTIONLINT_VERSION
+    );
+    assert_eq!(
+        links["/opt/orbit-runtime/bin/actionlint"],
+        "../actionlint/current/actionlint"
+    );
+    let Some(Step::RuntimePrune { keep, .. }) = steps.last() else {
+        panic!("the plan ends with the prune");
+    };
+    assert_eq!(keep.actionlint.as_deref(), Some(ACTIONLINT_VERSION));
+    assert!(keep.cache_files.contains(ACTIONLINT.sha256));
+
+    let prod = install(&s);
+    assert!(!prod.iter().any(
+        |st| matches!(st, Step::Fetch { url, .. } if url == ACTIONLINT.url)
+            || matches!(st, Step::RuntimeTool(Tool::Actionlint { .. }))
+            || matches!(st, Step::Link { path, .. } if path.contains("actionlint"))
+    ));
+    assert_eq!(Layout::of(&NodeRuntimes::default()).actionlint, None);
+}
+
+/// The runtime's `actionlint` is the one CI's tooling job installs: the same release and archive digest.
+#[test]
+fn the_runtime_actionlint_is_the_one_ci_lints_with() {
+    let ci = include_str!("../../../../../../.github/workflows/ci.yml");
+    let archive = format!("actionlint_{ACTIONLINT_VERSION}_linux_amd64.tar.gz");
+    assert!(
+        ci.contains(&format!("archive={archive}\n")),
+        "ci.yml installs another actionlint"
+    );
+    assert!(ci.contains(&format!("/download/v{ACTIONLINT_VERSION}/$archive")));
+    assert!(ci.contains(&format!("{}  $archive", ACTIONLINT.sha256)));
+    assert!(
+        ACTIONLINT
+            .url
+            .ends_with(&format!("/download/v{ACTIONLINT_VERSION}/{archive}"))
+    );
+}
+
+/// The `actionlint` release unpacks as it is (no top folder), proves its version in a scratch home and publishes once;
+/// an archive that holds another version, or no executable, publishes nothing.
+#[test]
+fn actionlint_unpacks_once_and_refuses_another_version() {
+    let _serial = stub_runs();
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let root = dir.join("opt/orbit-runtime");
+    let archive = |name: &str, line: &str, executable: bool| {
+        let src = dir.join(format!("{name}.src"));
+        let binary = src.join("actionlint");
+        write_exec(
+            &binary,
+            &format!(
+                "#!/bin/sh\n[ \"$1\" = --version ] || exit 6\n[ \"$HOME\" != \"{}\" ] || exit 5\nprintf '%s\\ninstalled by downloading from release page\\n' '{line}'\n",
+                std::env::var("HOME").unwrap_or_default()
+            ),
+        );
+        if !executable {
+            fs::set_permissions(&binary, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        fs::write(src.join("LICENSE.txt"), "license").unwrap();
+        let path = dir.join(name);
+        // As the release lays it out: its files at the archive's top, with no folder above them.
+        assert!(
+            Command::new("tar")
+                .arg("-czf")
+                .arg(&path)
+                .arg("-C")
+                .arg(&src)
+                .args(["actionlint", "LICENSE.txt"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        path
+    };
+    let tool = |version: &str, archive: &Path| Tool::Actionlint {
+        root: root.to_str().unwrap().to_owned(),
+        version: version.to_owned(),
+        archive: archive.to_str().unwrap().to_owned(),
+    };
+    let release = |version: &str| root.join("actionlint").join(version);
+
+    let good = archive("good.tgz", "1.7.12", true);
+    assert_eq!(install_tool(&tool("1.7.12", &good)), Ok(true));
+    assert_eq!(names(&release("1.7.12")), ["LICENSE.txt", "actionlint"]);
+    assert_eq!(mode(&release("1.7.12").join("actionlint")), 0o755);
+    assert!(!root.join("actionlint/.1.7.12.stage").exists());
+    // A complete release is not unpacked again.
+    assert_eq!(install_tool(&tool("1.7.12", &good)), Ok(false));
+
+    for (name, line, executable, why) in [
+        ("wrong.tgz", "1.7.11", true, "holds 1.7.11"),
+        ("plain.tgz", "1.7.13", false, "no executable actionlint"),
+    ] {
+        let bad = archive(name, line, executable);
+        let error = install_tool(&tool("1.7.13", &bad)).unwrap_err();
+        assert!(error.contains(why), "{name}: {error}");
+        assert!(!release("1.7.13").exists(), "{name} publishes nothing");
+        assert!(!root.join("actionlint/.1.7.13.stage").exists());
+    }
+}
+
+/// `app-dev` fetches the pinned `chrome-headless-shell` ([`CHROME_HEADLESS_SHELL`]) into the parts cache, unpacks it,
+/// then links `chrome-headless-shell/current`, which `CONN_OVERLAY_TEST_CHROME` names; nothing in `bin` links to it,
+/// since it runs from its own folder. `app-prod` installs none of it.
+#[test]
+fn only_app_dev_installs_the_pinned_chrome_headless_shell_for_overlay_tests() {
+    let s = settings("orbit");
+    let archive = format!(
+        "/var/cache/orbit/runtime-parts/{}",
+        CHROME_HEADLESS_SHELL.sha256
+    );
+    let steps = install_dev(&s);
+    let at = |wanted: &dyn Fn(&Step) -> bool| steps.iter().position(wanted);
+    let fetch = at(&|st| {
+        matches!(st, Step::Fetch { url, sha256, dest }
+            if url == CHROME_HEADLESS_SHELL.url && sha256 == CHROME_HEADLESS_SHELL.sha256 && *dest == archive)
+    })
+    .expect("app-dev fetches the pinned chrome-headless-shell");
+    let unpack = at(&|st| {
+        *st == Step::RuntimeTool(Tool::ChromeHeadlessShell {
+            root: "/opt/orbit-runtime".into(),
+            version: CHROME_HEADLESS_SHELL_VERSION.into(),
+            archive: archive.clone(),
+        })
+    })
+    .expect("app-dev unpacks the pinned chrome-headless-shell");
+    let current = at(&|st| matches!(st, Step::Link { path, .. } if path == "/opt/orbit-runtime/chrome-headless-shell/current"))
+        .unwrap();
+    assert!(fetch < unpack && unpack < current);
+    let links = links(&steps);
+    assert_eq!(
+        links["/opt/orbit-runtime/chrome-headless-shell/current"],
+        CHROME_HEADLESS_SHELL_VERSION
+    );
+    assert!(
+        !links
+            .keys()
+            .any(|path| path.starts_with("/opt/orbit-runtime/bin/chrome"))
+    );
+    assert_eq!(
+        chrome_headless_shell(&root(&s)),
+        "/opt/orbit-runtime/chrome-headless-shell/current/chrome-headless-shell"
+    );
+    let Some(Step::RuntimePrune { keep, .. }) = steps.last() else {
+        panic!("the plan ends with the prune");
+    };
+    assert_eq!(
+        keep.chrome_headless_shell.as_deref(),
+        Some(CHROME_HEADLESS_SHELL_VERSION)
+    );
+    assert!(keep.cache_files.contains(CHROME_HEADLESS_SHELL.sha256));
+
+    let prod = install(&s);
+    assert!(!prod.iter().any(
+        |st| matches!(st, Step::Fetch { url, .. } if url == CHROME_HEADLESS_SHELL.url)
+            || matches!(st, Step::RuntimeTool(Tool::ChromeHeadlessShell { .. }))
+            || matches!(st, Step::Link { path, .. } if path.contains("chrome"))
+    ));
+    assert_eq!(
+        Layout::of(&NodeRuntimes::default()).chrome_headless_shell,
+        None
+    );
+}
+
+/// The runtime's `chrome-headless-shell` is the release Conn Server's preview browser pins: the same version, archive
+/// and digest.
+#[test]
+fn the_runtime_chrome_headless_shell_is_the_one_conn_preview_pins() {
+    let pin: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../../conn/apps/server/crates/conn-preview/chrome.json"
+    ))
+    .unwrap();
+    assert_eq!(pin["version"], CHROME_HEADLESS_SHELL_VERSION);
+    assert_eq!(pin["platform"], "linux64");
+    assert_eq!(pin["url"], CHROME_HEADLESS_SHELL.url);
+    assert_eq!(pin["sha256"], CHROME_HEADLESS_SHELL.sha256);
+}
+
+/// The `chrome-headless-shell` release unpacks without its top folder, keeps its libraries and resources beside the
+/// binary and publishes once, without running it; an archive whose binary is no x86-64 ELF executable publishes
+/// nothing.
+#[test]
+fn chrome_headless_shell_unpacks_once_and_refuses_a_binary_that_is_no_elf() {
+    use std::io::Write as _;
+    use zip::write::SimpleFileOptions;
+
+    let dir = tempfile::tempdir().unwrap();
+    let dir = dir.path();
+    let root = dir.join("opt/orbit-runtime");
+    let mut elf = b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0\x02\0".to_vec();
+    elf.extend_from_slice(&62u16.to_le_bytes());
+    let archive = |name: &str, binary: &[u8]| {
+        let path = dir.join(name);
+        let mut writer = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        for (entry, body, mode) in [
+            ("chrome-headless-shell", binary, 0o755),
+            ("libEGL.so", b"lib".as_slice(), 0o644),
+            ("locales/en-US.pak", b"pak".as_slice(), 0o644),
+        ] {
+            writer
+                .start_file(
+                    format!("chrome-headless-shell-linux64/{entry}"),
+                    SimpleFileOptions::default().unix_permissions(mode),
+                )
+                .unwrap();
+            writer.write_all(body).unwrap();
+        }
+        writer.finish().unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    let tool = |version: &str, archive: String| Tool::ChromeHeadlessShell {
+        root: root.to_string_lossy().into_owned(),
+        version: version.into(),
+        archive,
+    };
+    let good = archive("good.zip", &elf);
+    assert_eq!(install_tool(&tool("157.0.8103.78", good.clone())), Ok(true));
+    let installed = root.join("chrome-headless-shell/157.0.8103.78");
+    assert_eq!(
+        fs::read(installed.join("chrome-headless-shell")).unwrap(),
+        elf
+    );
+    let mode = fs::metadata(installed.join("chrome-headless-shell"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o111, 0o111);
+    assert_eq!(fs::read(installed.join("libEGL.so")).unwrap(), b"lib");
+    assert_eq!(
+        fs::read(installed.join("locales/en-US.pak")).unwrap(),
+        b"pak"
+    );
+    assert_eq!(install_tool(&tool("157.0.8103.78", good)), Ok(false));
+
+    let script = archive("script.zip", b"#!/bin/sh\necho 157.0.8103.79\n");
+    let error = install_tool(&tool("157.0.8103.79", script)).unwrap_err();
+    assert!(error.contains("no executable x86-64"), "{error}");
+    assert!(!root.join("chrome-headless-shell/157.0.8103.79").exists());
+    assert!(
+        !root
+            .join("chrome-headless-shell/.157.0.8103.79.stage")
+            .exists()
+    );
 }

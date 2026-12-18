@@ -344,3 +344,99 @@ fn never_writes_through_an_existing_path() {
     assert!(extract_one(&archive, is_bun, &out, 1024).is_err());
     assert_eq!(fs::read(&victim).unwrap(), b"keep");
 }
+
+/// Unpacks `bytes` (written to a scratch archive) under `top` into a new empty `out`.
+fn run_tree(bytes: &[u8], max: u64) -> (io::Result<()>, Scratch) {
+    let dir = Scratch::new();
+    let archive = dir.path().join("a.zip");
+    fs::write(&archive, bytes).unwrap();
+    fs::create_dir(dir.path().join("out")).unwrap();
+    let result = extract_tree_under(&archive, "shell-linux64", &dir.path().join("out"), max);
+    (result, dir)
+}
+
+#[test]
+fn unpacks_the_tree_under_its_top_folder_with_its_modes() {
+    let bytes = zip(&[
+        Item {
+            mode: 0o040_755,
+            ..file("shell-linux64/", b"")
+        },
+        file("shell-linux64/shell", b"elf"),
+        Item {
+            mode: 0o104_644,
+            ..file("shell-linux64/icudtl.dat", b"data")
+        },
+        Item {
+            deflate: false,
+            ..file("shell-linux64/locales/en-US.pak", b"pak")
+        },
+    ]);
+    let (result, dir) = run_tree(&bytes, 10);
+    result.unwrap();
+    let out = dir.path().join("out");
+    let mode = |name: &str| fs::metadata(out.join(name)).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(fs::read(out.join("shell")).unwrap(), b"elf");
+    assert_eq!(mode("shell"), 0o755);
+    assert_eq!(fs::read(out.join("icudtl.dat")).unwrap(), b"data");
+    assert_eq!(mode("icudtl.dat"), 0o644, "the setuid bit is dropped");
+    assert_eq!(fs::read(out.join("locales/en-US.pak")).unwrap(), b"pak");
+    assert_eq!(mode("locales"), 0o755);
+}
+
+#[test]
+fn refuses_a_tree_outside_its_top_folder_a_link_or_past_the_bound() {
+    let refused = |bytes: Vec<u8>, max: u64, why: &str, expect: &str| {
+        let error = run_tree(&bytes, max).0.expect_err(why).to_string();
+        assert!(error.contains(expect), "{why}: {error}");
+    };
+    let good = || file("shell-linux64/shell", b"elf");
+    refused(
+        zip(&[good(), file("other/shell", b"x")]),
+        1024,
+        "another top folder",
+        "is outside shell-linux64",
+    );
+    refused(
+        zip(&[good(), file("shell-linux64/../x", b"x")]),
+        1024,
+        "an escaping entry",
+        "leaves the folder",
+    );
+    refused(
+        zip(&[
+            good(),
+            Item {
+                mode: 0o120_777,
+                ..file("shell-linux64/lib.so", b"/etc/passwd")
+            },
+        ]),
+        1024,
+        "a link",
+        "is a link",
+    );
+    refused(
+        zip(&[
+            good(),
+            Item {
+                mode: 0o010_644,
+                ..file("shell-linux64/fifo", b"")
+            },
+        ]),
+        1024,
+        "a FIFO",
+        "not a regular file or folder",
+    );
+    refused(
+        zip(&[good(), file("shell-linux64", b"x")]),
+        1024,
+        "a file named as the top folder",
+        "not a regular file or folder",
+    );
+    refused(
+        zip(&[good(), file("shell-linux64/more", b"elf")]),
+        5,
+        "files past the bound in all",
+        "unpacks to more than 5 bytes",
+    );
+}

@@ -281,7 +281,10 @@ fn primary_auth_rejection_evicts_stale_bearer_and_repairs_once(cx: &mut TestAppC
     let _installed = Installed::new(env, &gateway);
 
     let (_window, app) = mount_app(cx);
-    // Intentionally leave self.orbit.fleet empty to also cover cold-launch 401 before fleet sync.
+    // Intentionally leave self.orbit.fleet empty to also cover a 401 before fleet sync. A saved
+    // bearer alone never opens a connection (`connect_orbit_target` asks the Hub first), so the
+    // stale connection stands for a session the Hub confirmed earlier and the server has since
+    // revoked: it may re-pair once.
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.orbit.sessions.record_bearer(
@@ -290,7 +293,16 @@ fn primary_auth_rejection_evicts_stale_bearer_and_repairs_once(cx: &mut TestAppC
                 "Primary Node".to_owned(),
                 "stale-legacy-bearer".to_owned(),
             );
-            app.connect_orbit_target(env.to_owned(), cx);
+            app.connect_to_server_config(
+                ServerConfig {
+                    http_base_url: url.clone(),
+                    credential: Credential::Bearer("stale-legacy-bearer".to_owned()),
+                },
+                Some(env.to_owned()),
+                Some("Primary Node".to_owned()),
+                true,
+                cx,
+            );
         });
     });
 

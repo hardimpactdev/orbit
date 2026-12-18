@@ -638,6 +638,10 @@ pub mod action {
     /// Params [`super::hub_switch::HubRetirement`]. On the fenced former hub: deletes the hub interface, file,
     /// forwarding and boot unit, verified gone, and leaves the private DNS zone and its server as they are.
     pub const VPN_HUB_RETIRE: &str = "vpn.hub_retire";
+    /// Params [`super::hub_switch::HubRetirement`]. On a hub: changes nothing and answers `{"interface", "listen_port",
+    /// "peers": [{"public_key", "last_handshake", "rx_bytes", "tx_bytes"}]}` as the kernel runs it now, the latest
+    /// handshake in Unix seconds or null. A hub relocation reads it to prove fresh handshakes with every peer.
+    pub const VPN_HUB_HANDSHAKES: &str = "vpn.hub_handshakes";
     /// Params [`super::hub_switch::BrokerPassiveInstall`]. On a broker handoff's destination: installs the pinned
     /// `nats-server`, its unit and its validated config with the source's `server_name`, and leaves
     /// `nats-server.service` stopped until the populated store is imported and verified.
@@ -807,6 +811,7 @@ pub mod action {
         HUB_SWITCH_ROLLBACK,
         VPN_HUB_FENCE,
         VPN_HUB_RETIRE,
+        VPN_HUB_HANDSHAKES,
         BROKER_PASSIVE_INSTALL,
         BROKER_HANDOFF_STAGE,
         BROKER_SOURCE_FENCE,

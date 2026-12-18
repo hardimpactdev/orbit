@@ -404,11 +404,17 @@ fn test_nats_server(dirs: &str) -> String {
     format!("{shared_bin}/nats-server")
 }
 
+/// The variable that names the browser the annotation overlay browser tests run (`monorepo/check.py`,
+/// `conn/apps/gpui/crates/conn-panel-browser/run-overlay-browser-tests.sh`).
+const OVERLAY_TEST_CHROME_ENV: &str = "CONN_OVERLAY_TEST_CHROME";
+
 /// The runtime environment files written for systemd units and login shells inside a container. `dirs` is the runtime
 /// folder's part of its `PATH` ([`runtime_dirs`]). Only a `development` container's login profile names each runtime
 /// folder once ([`shell_path_prepend`]); a production one keeps its plain prepend, so its image stays as it was. A
 /// `development` container's units and login shells also get [`TEST_NATS_SERVER_ENV`] naming the runtime folder's
-/// pinned `nats-server` ([`test_nats_server`]), so its live NATS tests run there as they do in CI.
+/// pinned `nats-server` ([`test_nats_server`]) and [`OVERLAY_TEST_CHROME_ENV`] naming its pinned
+/// `chrome-headless-shell` ([`runtime::chrome_headless_shell`]), so its live NATS tests and overlay browser tests run
+/// there as they do in CI.
 fn runtime_env_files(
     prefix: &str,
     dirs: &str,
@@ -420,9 +426,14 @@ fn runtime_env_files(
     let mut systemd_env = environment(vp_home, proxy, pkg_cache);
     let mut shell_env = environment(vp_home, proxy, false);
     if development {
-        let nats = (TEST_NATS_SERVER_ENV, test_nats_server(dirs));
-        systemd_env.push(nats.clone());
-        shell_env.push(nats);
+        let chrome = runtime::chrome_headless_shell(&runtime::root_for(prefix));
+        for test_env in [
+            (TEST_NATS_SERVER_ENV, test_nats_server(dirs)),
+            (OVERLAY_TEST_CHROME_ENV, chrome),
+        ] {
+            systemd_env.push(test_env.clone());
+            shell_env.push(test_env);
+        }
     }
     let path = format!("{dirs}:{SYSTEM_PATH}");
     let path = path.as_str();
@@ -518,9 +529,33 @@ const IMAGE_PACKAGES: [&str; 8] = [
 /// The small command-line tools a development Instance image adds for the people and agents working in it. `pkgconf`
 /// provides `pkg-config`; `fd-find` names its command `fdfind`, which [`FD_LINK`] also makes `fd`. `python3` runs the
 /// task instance's `orbit-receipt`, which needs only Python 3.9's standard library: the image names it rather than
-/// relying on the stock Ubuntu image to carry it.
-const DEV_PACKAGES: [&str; 7] = [
-    "jq", "ripgrep", "fd-find", "make", "pkgconf", "file", "python3",
+/// relying on the stock Ubuntu image to carry it. `musl-tools` provides `musl-gcc`, which Conn Server's x86_64 musl
+/// production build links with in a task check (`monorepo/check.py`), as CI's does. The rest are what the runtime
+/// folder's pinned `chrome-headless-shell` (`CONN_OVERLAY_TEST_CHROME`) needs for the annotation overlay browser tests:
+/// the libraries it links that a stock image lacks, and `fonts-liberation`, without which it has no font and aborts as
+/// soon as a page lays out a form field.
+const DEV_PACKAGES: [&str; 21] = [
+    "jq",
+    "ripgrep",
+    "fd-find",
+    "make",
+    "pkgconf",
+    "file",
+    "python3",
+    "musl-tools",
+    "libnss3",
+    "libnspr4",
+    "libatk1.0-0t64",
+    "libatk-bridge2.0-0t64",
+    "libatspi2.0-0t64",
+    "libxcomposite1",
+    "libxdamage1",
+    "libxfixes3",
+    "libxrandr2",
+    "libgbm1",
+    "libxkbcommon0",
+    "libasound2t64",
+    "fonts-liberation",
 ];
 
 /// `fd` for `fd-find`'s `fdfind`, as upstream names it.
@@ -3914,6 +3949,38 @@ mod tests {
             assert_eq!(String::from_utf8(out.stdout).unwrap(), nats);
             for (_, text) in runtime_env_files("orbit", &dirs, "/vp", None, false, false) {
                 assert!(!text.contains(TEST_NATS_SERVER_ENV), "{text}");
+            }
+        }
+    }
+
+    /// A development container's units and login shells name the runtime folder's pinned `chrome-headless-shell` for the
+    /// overlay browser tests, whatever runtime it records; a production container gets no such variable.
+    #[test]
+    fn development_containers_name_the_runtime_chrome_headless_shell_for_overlay_tests() {
+        let s = settings("orbit");
+        let chrome = "/opt/orbit-runtime/chrome-headless-shell/current/chrome-headless-shell";
+        let selected = Runtime::Selected(Selection {
+            php: Some("8.5".into()),
+            bun: None,
+        });
+        for rt in [Runtime::Legacy, selected] {
+            let dirs = runtime_dirs(&s, &rt).join(":");
+            let [(_, systemd), (_, profile)] =
+                runtime_env_files("orbit", &dirs, "/vp", None, false, true);
+            let assignment = format!(" CONN_OVERLAY_TEST_CHROME={chrome}");
+            assert!(systemd.contains(&assignment), "{systemd}");
+            assert!(profile.contains(&assignment), "{profile}");
+            let out = std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    &format!("{profile}printf %s \"$CONN_OVERLAY_TEST_CHROME\""),
+                ])
+                .env_clear()
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), chrome);
+            for (_, text) in runtime_env_files("orbit", &dirs, "/vp", None, false, false) {
+                assert!(!text.contains(OVERLAY_TEST_CHROME_ENV), "{text}");
             }
         }
     }

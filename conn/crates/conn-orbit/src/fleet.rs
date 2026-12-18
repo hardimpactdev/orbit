@@ -496,94 +496,53 @@ impl OrbitPairingTicket {
     }
 }
 
-/// Outcome of checking whether a cached bearer token is still accepted by a `conn-server`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum BearerCheckOutcome {
-    /// The server accepted the bearer token (or does not expose `/api/auth/session`).
-    Valid,
-    /// The server explicitly rejected the bearer token (401/403 or `authenticated: false`).
-    Rejected,
-    /// The server could not be reached or answered 5xx; keep the cached token for retry.
-    Unreachable,
+/// A connection the Hub confirmed: the held session it holds for one environment, read just now.
+///
+/// Only [`OrbitFleetClient::resolve_environment_connect_for`] builds one, from a held session the
+/// Gateway confirmed for the requested environment. A saved session, a cached bearer or an old
+/// link cannot become one, so a client that connects only with a plan never reuses a bearer the
+/// Hub did not confirm.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EnvironmentConnectPlan {
+    environment_id: String,
+    server_url: url::Url,
+    bearer: String,
 }
 
-/// Resolved connection plan for an Orbit `conn-server` target (steps 2–4 of the Orbit flow).
-#[derive(Clone, PartialEq, Eq)]
-pub enum EnvironmentConnectPlan {
-    /// Reuse the caller's cached bearer token against `server_url`.
-    ReuseBearer { server_url: String, bearer: String },
-    /// Exchange a freshly minted single-use pairing code against `server_url`.
-    PairWithCode {
-        server_url: String,
-        pairing_code: String,
-        expires_at: String,
-    },
+impl EnvironmentConnectPlan {
+    /// The environment the Hub confirmed.
+    #[must_use]
+    pub fn environment_id(&self) -> &str {
+        &self.environment_id
+    }
+
+    /// The confirmed Conn Server origin.
+    #[must_use]
+    pub fn server_url(&self) -> &url::Url {
+        &self.server_url
+    }
+
+    /// The held session's bearer for [`Self::server_url`].
+    #[must_use]
+    pub fn bearer(&self) -> &str {
+        &self.bearer
+    }
+
+    /// The server URL and bearer, to open the connection with.
+    #[must_use]
+    pub fn into_parts(self) -> (url::Url, String) {
+        (self.server_url, self.bearer)
+    }
 }
 
 impl std::fmt::Debug for EnvironmentConnectPlan {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::ReuseBearer { server_url, .. } => f
-                .debug_struct("ReuseBearer")
-                .field("server_url", server_url)
-                .field("bearer", &"<redacted>")
-                .finish(),
-            Self::PairWithCode {
-                server_url,
-                expires_at,
-                ..
-            } => f
-                .debug_struct("PairWithCode")
-                .field("server_url", server_url)
-                .field("pairing_code", &"<redacted>")
-                .field("expires_at", expires_at)
-                .finish(),
-        }
+        f.debug_struct("EnvironmentConnectPlan")
+            .field("environment_id", &self.environment_id)
+            .field("server_url", &self.server_url.as_str())
+            .field("bearer", &"<redacted>")
+            .finish()
     }
-}
-
-/// Probes `GET {server_url}/api/auth/session` with `Authorization: Bearer {bearer}` to distinguish
-/// a revoked/expired cached bearer from a valid session or transient network failure.
-pub async fn check_bearer_session(server_url: &str, bearer: &str) -> BearerCheckOutcome {
-    let Ok(base) = url::Url::parse(server_url.trim()) else {
-        return BearerCheckOutcome::Unreachable;
-    };
-    let Ok(session_url) = base.join("api/auth/session") else {
-        return BearerCheckOutcome::Unreachable;
-    };
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    else {
-        return BearerCheckOutcome::Unreachable;
-    };
-    let Ok(response) = client
-        .get(session_url)
-        .header(reqwest::header::ACCEPT, "application/json")
-        .bearer_auth(bearer)
-        .send()
-        .await
-    else {
-        return BearerCheckOutcome::Unreachable;
-    };
-    let status = response.status().as_u16();
-    if status == 401 || status == 403 {
-        return BearerCheckOutcome::Rejected;
-    }
-    if (200..300).contains(&status) {
-        if let Ok(body) = response.text().await
-            && let Ok(parsed) = serde_json::from_str::<Value>(&body)
-            && parsed.get("authenticated").and_then(Value::as_bool) == Some(false)
-        {
-            return BearerCheckOutcome::Rejected;
-        }
-        return BearerCheckOutcome::Valid;
-    }
-    if status == 404 {
-        return BearerCheckOutcome::Valid;
-    }
-    BearerCheckOutcome::Unreachable
 }
 
 /// Client for Orbit Node & Instance discovery, pairing, and waking.
@@ -726,62 +685,47 @@ impl OrbitFleetClient {
         Ok(())
     }
 
-    /// Reuses a saved bearer when the Conn Server accepts it, or reads its held session.
-    pub async fn resolve_environment_connect<F, Fut>(
+    /// The connection plan for `server_id`, once the Hub confirms its held session.
+    ///
+    /// This is the one rule for every saved Orbit remote session on Mac and iPhone: a new
+    /// connection opens only with the held session the Gateway confirms now for this environment
+    /// (`GET /api/v1/conn/environments/{id}/session`, following a `202` hold Operation and
+    /// `409 conn.session_pending`). Any other end (a refusal, a missing environment, an
+    /// unavailable Gateway, a malformed or unknown answer, another environment's session) is an
+    /// error, and no saved bearer stands in for it.
+    pub async fn resolve_environment_connect(
         &self,
         server_id: &str,
-        cached_bearer: Option<&str>,
-        verify_bearer: F,
-    ) -> ProfileResult<EnvironmentConnectPlan>
-    where
-        F: FnOnce(String, String) -> Fut,
-        Fut: Future<Output = BearerCheckOutcome>,
-    {
-        self.resolve_environment_connect_for(
-            HeldSessionRequest::new(server_id),
-            cached_bearer,
-            verify_bearer,
-        )
-        .await
+    ) -> ProfileResult<EnvironmentConnectPlan> {
+        self.resolve_environment_connect_for(HeldSessionRequest::new(server_id))
+            .await
     }
 
     /// [`Self::resolve_environment_connect`] for a held-session read the caller describes: the
-    /// Instance it expects (filled from the fleet when this lists it) and a shorter limit.
-    pub async fn resolve_environment_connect_for<F, Fut>(
+    /// Instance it expects and a shorter limit.
+    pub async fn resolve_environment_connect_for(
         &self,
-        mut request: HeldSessionRequest,
-        cached_bearer: Option<&str>,
-        verify_bearer: F,
+        request: HeldSessionRequest,
+    ) -> ProfileResult<EnvironmentConnectPlan> {
+        self.resolve_environment_connect_until(request, std::future::pending())
+            .await
+    }
+
+    /// [`Self::resolve_environment_connect_for`] that ends without a plan once `cancel`
+    /// completes.
+    pub async fn resolve_environment_connect_until<C>(
+        &self,
+        request: HeldSessionRequest,
+        cancel: C,
     ) -> ProfileResult<EnvironmentConnectPlan>
     where
-        F: FnOnce(String, String) -> Fut,
-        Fut: Future<Output = BearerCheckOutcome>,
+        C: Future<Output = ()>,
     {
-        let server_id = request.environment_id.clone();
-        if let Some(bearer) = cached_bearer.map(str::trim).filter(|s| !s.is_empty()) {
-            let fleet = self.list_fleet(None).await?;
-            if let Some(target) = fleet.find_by_server_id(&server_id) {
-                if request.instance_id.is_none() {
-                    request.instance_id = target.instance_id();
-                }
-                if verify_bearer(target.url.clone(), bearer.to_owned()).await
-                    != BearerCheckOutcome::Rejected
-                {
-                    return Ok(EnvironmentConnectPlan::ReuseBearer {
-                        server_url: target.url.clone(),
-                        bearer: bearer.to_owned(),
-                    });
-                }
-            }
-        }
         let session = self
-            .read_held_session(&request)
+            .read_held_session_until(&request, cancel)
             .await
             .map_err(ProfileError::from)?;
-        Ok(EnvironmentConnectPlan::ReuseBearer {
-            server_url: session.url.to_string(),
-            bearer: session.access_token,
-        })
+        confirmed_plan(&request, session)
     }
 
     /// Reads unpushed git work directly from the Instance's Conn Server using the held session.
@@ -827,6 +771,26 @@ impl OrbitFleetClient {
         }
         Err(invalid("/api/orbit/work"))
     }
+}
+
+/// The plan for a held session read for `request`. The shared read already refuses another
+/// environment's session; this repeats the check where the plan is built.
+fn confirmed_plan(
+    request: &HeldSessionRequest,
+    session: OrbitHeldSession,
+) -> ProfileResult<EnvironmentConnectPlan> {
+    if session.environment_id != request.environment_id {
+        return Err(ProfileError::Gateway {
+            code: "conn.session_mismatch".to_owned(),
+            message: "The Hub confirmed a session for another environment.".to_owned(),
+            status: 200,
+        });
+    }
+    Ok(EnvironmentConnectPlan {
+        environment_id: session.environment_id,
+        server_url: session.url,
+        bearer: session.access_token,
+    })
 }
 
 /// A bearer session held by Omega for a single Conn environment.

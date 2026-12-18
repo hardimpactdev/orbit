@@ -1290,33 +1290,16 @@ impl ConnSession {
                 environment_id,
                 wake,
             } => {
-                let saved =
-                    saved.filter(|s| s.orbit_server_id.as_deref() == Some(environment_id.as_str()));
                 if wake {
-                    self.run_link(id, environment_id, saved, listener).await;
+                    self.run_link(id, environment_id).await;
                 } else {
-                    let cached = saved.as_ref().map(|session| session.bearer.clone());
+                    // A saved Orbit session reconnects only with the held session the Hub
+                    // confirms now; its saved bearer never opens a connection, also when the Hub
+                    // no longer lists the environment.
                     let result = self
                         .orbit
-                        .connect_environment(environment_id.clone(), cached, listener.clone())
+                        .connect_environment_for(environment_id.clone(), instance_id, listener)
                         .await;
-                    let result = match (result, saved) {
-                        (
-                            Err(FfiError::Orbit {
-                                reason: crate::types::FfiOrbitErrorReason::NotFound,
-                                ..
-                            }),
-                            Some(saved),
-                        ) if !saved.is_orbit_instance() => ConnCore::start(
-                            saved.server_url,
-                            FfiCredential::Bearer {
-                                token: saved.bearer,
-                            },
-                            listener,
-                            Some(environment_id.clone()),
-                        ),
-                        (result, _) => result,
-                    };
                     match result {
                         Ok(core) => {
                             let url = core.server_url();
@@ -1361,13 +1344,7 @@ impl ConnSession {
     }
 
     /// Finds the link's environment in the fleet, wakes it if it sleeps, then connects.
-    async fn run_link(
-        &self,
-        id: u64,
-        environment_id: String,
-        saved: Option<FfiSavedSession>,
-        listener: Arc<dyn CoreListener>,
-    ) {
+    async fn run_link(&self, id: u64, environment_id: String) {
         let fail = |err: &FfiError| match orbit_connect_failure(
             err,
             FfiOrbitConnectFailure::PairingRefused,
@@ -1395,22 +1372,7 @@ impl ConnSession {
             }
         };
         let Some(target) = fleet.into_iter().find(|t| t.server_id == environment_id) else {
-            if let Some(saved) = saved.filter(|saved| !saved.is_orbit_instance()) {
-                match ConnCore::start(
-                    saved.server_url,
-                    FfiCredential::Bearer {
-                        token: saved.bearer,
-                    },
-                    listener,
-                    Some(environment_id.clone()),
-                ) {
-                    Ok(core) => {
-                        self.attach_core(id, core.clone(), core.server_url(), Some(environment_id))
-                    }
-                    Err(err) => self.step(|m| m.start_failed(id, err.to_string(), None)),
-                }
-                return;
-            }
+            // The Hub no longer lists it: a saved bearer is no grant.
             self.step(|m| {
                 m.start_failed(
                     id,
@@ -1435,7 +1397,6 @@ impl ConnSession {
             return;
         }
         let listener = self.listener_for(id, target.instance_id);
-        let mut cached = saved.map(|session| session.bearer);
         let mut last = None;
         for _ in 0..LINK_TRIES {
             if !self.is_current(id) {
@@ -1446,7 +1407,6 @@ impl ConnSession {
                 .connect_environment_for(
                     environment_id.clone(),
                     target.instance_id,
-                    cached.take(),
                     Arc::clone(&listener),
                 )
                 .await
@@ -3821,6 +3781,81 @@ mod tests {
             recorder.saves.lock().expect("saves").is_empty(),
             "A's saved session is left as it is"
         );
+    }
+
+    /// A Gateway that lists no environment and has no held session for any.
+    fn gateway_without_environments() -> Arc<MockGateway> {
+        MockGateway::new(|req| match req.path.as_str() {
+            "/nodes" | "/instances" | "/projects" => Ok(GatewayResponse {
+                status: 200,
+                body: json!({"data":[]}).to_string(),
+            }),
+            path if path.starts_with("/environments/") => {
+                crate::orbit::tests::gateway_error(404, "conn.environment_not_found")
+            }
+            other => panic!("unexpected route: {other}"),
+        })
+    }
+
+    #[test]
+    fn a_restored_environment_the_hub_cannot_find_opens_nothing() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test tokio rt");
+        let (url, saw_bearer) = rt.block_on(server_named("env-b"));
+        let recorder = Arc::new(Recorder::default());
+        let cache = tempfile::tempdir().expect("cache dir");
+        let session = ConnSession::with_orbit(
+            OrbitCore::with_transport(gateway_without_environments()).expect("orbit"),
+            Some(cache.path().join("thread-cache")),
+            recorder.clone(),
+        );
+        // A saved Orbit session for B, at B's address, with its old bearer.
+        session.restore(Some(saved(&url, Some("env-b"), Some("env-b"))));
+        assert!(
+            recorder.wait_for(|s| matches!(s.phase, FfiSessionPhase::Failed { .. })),
+            "a 404 from the Hub ends the restore as failed"
+        );
+        assert!(
+            !saw_bearer.load(std::sync::atomic::Ordering::SeqCst),
+            "the saved bearer never reached B"
+        );
+        assert!(session.core().is_none(), "no connection was opened");
+    }
+
+    #[test]
+    fn a_linked_environment_missing_from_the_fleet_opens_nothing() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("test tokio rt");
+        let (url, saw_bearer) = rt.block_on(server_named("env-b"));
+        let recorder = Arc::new(Recorder::default());
+        let cache = tempfile::tempdir().expect("cache dir");
+        let session = ConnSession::with_orbit(
+            OrbitCore::with_transport(gateway_without_environments()).expect("orbit"),
+            Some(cache.path().join("thread-cache")),
+            recorder.clone(),
+        );
+        session.restore(Some(saved(&url, Some("env-b"), Some("env-b"))));
+        assert!(recorder.wait_for(|s| matches!(s.phase, FfiSessionPhase::Failed { .. })));
+        // Following a link to B, which the Hub no longer lists, keeps the saved bearer home.
+        session.connect_environment("env-b".to_owned());
+        assert!(
+            recorder.wait_for(|s| matches!(
+                &s.phase,
+                FfiSessionPhase::Failed { message, .. } if message.contains("doesn't list")
+            )),
+            "the link fails because Orbit doesn't list B"
+        );
+        assert!(
+            !saw_bearer.load(std::sync::atomic::Ordering::SeqCst),
+            "the saved bearer never reached B"
+        );
+        assert!(session.core().is_none(), "no connection was opened");
     }
 
     #[test]
