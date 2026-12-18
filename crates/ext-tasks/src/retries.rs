@@ -424,8 +424,12 @@ async fn verdict(task: &Row, kind: RetryKind) -> HostResult<Verdict> {
                 && binding.is_none_or(|binding| binding.instance_id.is_none())
         }
         RetryKind::Wake => {
-            // A wake that runs now settles the step; its own end clears or records the retry.
-            if store::wake_operation(task.id).await?.is_some() {
+            // A wake that runs now, or waits for a node task slot, settles the step; its own end clears or records the
+            // retry. As a requested start does, it spends nothing while it waits: `claim` counted the queued wake once,
+            // and `record` never counts.
+            if store::wake_operation(task.id).await?.is_some()
+                || store::wake_requested(task.id).await?
+            {
                 return Ok(Verdict::Wait);
             }
             reason == Some(AttentionReason::WakeFailed) || workflow::publication_retry(task).await?
@@ -480,10 +484,6 @@ pub(crate) async fn run(
     }
     if retry.attempts >= policy.max_attempts {
         return exhausted(&task, retry).await;
-    }
-    // A wake that waits for a node task slot spends nothing; its slot's release runs it.
-    if retry.kind == RetryKind::Wake && store::wake_requested(id).await? {
-        return Ok(());
     }
     // Claimed before the attempt, so a failure that records again or another tick never runs it twice.
     if !claim(retry, now).await? {
@@ -703,6 +703,22 @@ pub(crate) async fn probe_unknown(
         )
         .await?;
         workflow::changed(task).await
+    })
+    .await
+}
+
+/// The active turn of `task` settled after its node answered: the probe count goes, and so does a `node_offline` flag.
+pub(crate) async fn turn_settled(task: i64) -> HostResult<()> {
+    tasks::transaction(async {
+        delete(task, RetryKind::Probe).await?;
+        let offline = store::get(task).await?.is_some_and(|row| {
+            row.attention
+                .is_some_and(|attention| attention.reason == AttentionReason::NodeOffline)
+        });
+        if offline && store::clear(task, Utc::now()).await? {
+            workflow::changed(task).await?;
+        }
+        Ok(())
     })
     .await
 }

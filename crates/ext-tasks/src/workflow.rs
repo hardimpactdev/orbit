@@ -3358,16 +3358,12 @@ pub(crate) async fn reconcile_active_turn(
             .task_turn_status(instance_id, environment_id, thread_id, &coords.run_id)
             .await?
         {
-            TaskTurnStatus::Failed { message } => {
-                crate::retries::probe_answered(task, probed, crate::retries::Running::No).await?;
-                TurnProbe::Failed(message)
-            }
+            TaskTurnStatus::Failed { message } => TurnProbe::Failed(message),
             TaskTurnStatus::Active {
                 mut usage,
                 line_diff,
                 activity,
             } => {
-                crate::retries::probe_answered(task, probed, crate::retries::Running::Yes).await?;
                 if let Some(usage) = &mut usage {
                     crate::pricing::estimate_missing(usage, now).await?;
                 }
@@ -3393,6 +3389,8 @@ pub(crate) async fn reconcile_active_turn(
         && !activity.live_run()
         && Box::pin(settle_missed(host, task, &coords, activity.work_settled)).await?
     {
+        // The node answered and the turn settled: `observe` keeps no probe count, so it goes here.
+        crate::retries::turn_settled(task).await?;
         return Ok(true);
     }
 
@@ -3429,6 +3427,15 @@ pub(crate) async fn reconcile_active_turn(
     };
     if active.id != coords.agent_id || run_id != &coords.run_id || !requests.is_empty() {
         return Ok(false);
+    }
+    // The node answered about this very turn, under the task lock: its probe count goes.
+    let running = match &probe {
+        TurnProbe::Active { .. } => Some(crate::retries::Running::Yes),
+        TurnProbe::Failed(_) => Some(crate::retries::Running::No),
+        TurnProbe::MissingInstance | TurnProbe::MissingThreadRef => None,
+    };
+    if let Some(running) = running {
+        crate::retries::probe_answered(task, probed, running).await?;
     }
     let agent_id = active.id;
     let run_id = run_id.clone();

@@ -678,13 +678,24 @@ async fn a_deferred_wake_spends_nothing_and_a_spent_budget_ends_it(_app: Applica
     assert_eq!(retry(group.id, RetryKind::Wake).await.unwrap().attempts, 0);
     assert!(tasks_store::wake_requested(group.id).await.unwrap());
 
-    // Spent: the waiting wake goes with the retry, so a freed slot cannot start a new budget.
-    tasks_store::sql("UPDATE task_retries SET attempts = 3 WHERE task_id = ?1")
+    // The last attempt's wake still waits for its slot: the budget is not spent while it waits.
+    let budget = RetryKind::Wake.policy().max_attempts;
+    tasks_store::sql("UPDATE task_retries SET attempts = ?2 WHERE task_id = ?1")
         .unwrap()
         .bind(group.id)
+        .bind(i64::from(budget))
         .statement()
         .await
         .unwrap();
+    retries::tick_at(&host, later()).await.unwrap();
+    assert_eq!(
+        retry(group.id, RetryKind::Wake).await.unwrap().attempts,
+        budget
+    );
+    assert!(tasks_store::wake_requested(group.id).await.unwrap());
+
+    // The wake ended and failed, as its end clears the request: the spent budget leaves the flag for task:start.
+    tasks_store::clear_wake(group.id).await.unwrap();
     retries::tick_at(&host, later()).await.unwrap();
     assert_eq!(rows(group.id).await, 0);
     assert!(!tasks_store::wake_requested(group.id).await.unwrap());
@@ -785,4 +796,29 @@ async fn a_restart_keeps_the_backoff_of_a_check_start_retry(_app: Application) {
     reconcile(&host).await.unwrap();
     assert_eq!(fake.check_operations().len(), 1);
     assert!(retry(group.id, RetryKind::CheckStart).await.is_none());
+}
+
+#[laravel::test(app = app)]
+async fn a_probe_answer_while_another_step_holds_the_task_keeps_the_count(_app: Application) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start(&host, group.id, None).await.unwrap();
+    *fake.turn_status.lock().unwrap() = Some(TaskTurnStatus::Unknown);
+    reconcile_active_turn(&host, group.id, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(retry(group.id, RetryKind::Probe).await.unwrap().attempts, 1);
+
+    *fake.turn_status.lock().unwrap() = Some(TaskTurnStatus::Failed {
+        message: "The run failed.".into(),
+    });
+    fake.busy.lock().unwrap().push(group.id.to_string());
+    assert!(
+        !reconcile_active_turn(&host, group.id, Utc::now())
+            .await
+            .unwrap()
+    );
+    assert_eq!(retry(group.id, RetryKind::Probe).await.unwrap().attempts, 1);
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
 }
