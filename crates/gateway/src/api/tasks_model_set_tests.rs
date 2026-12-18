@@ -510,6 +510,7 @@ async fn started(app: &Application, s: &TestState, project: i64, task: &Value) -
     let instance = copy(project, task.as_i64().unwrap()).await;
     let (status, reply) = begin(app, s, task, None).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    super::task_settled(app, task).await;
     instance
 }
 
