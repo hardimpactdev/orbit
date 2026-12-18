@@ -8,9 +8,11 @@
 //! - `composer/<version>/composer.phar`, `phpactor/<version>/phpactor.phar`, `vp/<version>/vp`,
 //!   `claude/<version>/claude`, `codex/<version>/bin/codex` (the Codex package), `agy/<version>/agy`,
 //!   `grok/<version>/grok`, each with `current`
+//! - on `app-dev` only, `nats-server/<version>/nats-server` with `current`, the pinned `nats-server` release
+//!   ([`orbit_proto::nats::ServerBinary::pinned`]) for development Instances' live NATS tests, never run as a broker
 //! - `vite-plus/<vp-home-id>`, the read-only Vite+ home, and `vite-plus-home -> vite-plus/<vp-home-id>`
 //! - `bin/{agy,claude,codex,composer,grok,node,npm,npx,vp}` and, when the node serves the default Bun minor,
-//!   `bin/{bun,bunx}`
+//!   `bin/{bun,bunx}`, and on `app-dev` `bin/nats-server`
 //! - `<view>/` (12 hex characters) holding the links the folder's earlier layout offered: `php/<minor>` for every served
 //!   PHP minor, `bin`, `composer`, `phpactor`, `node/node-v<node>-linux-x64`, `vite-plus/vp` and `vite-plus-home`; and
 //!   `current -> <view>`, so a unit or script that still names `/opt/<prefix>-runtime/current/...` keeps working.
@@ -33,6 +35,7 @@ use std::path::{Component, Path};
 use std::time::{Duration, Instant};
 
 use orbit_host::System;
+use orbit_proto::nats::ServerBinary;
 use orbit_proto::runtimes::NodeRuntimes;
 use serde::Deserialize;
 use serde_json::Value;
@@ -204,6 +207,8 @@ pub struct Layout {
     pub grok: String,
     /// The Station (`conn-server`) release ID installed on `app-dev` nodes (`None` on `app-prod`).
     pub conn_server: Option<String>,
+    /// The `nats-server` release development Instances' live NATS tests run, on `app-dev` nodes (`None` on `app-prod`).
+    pub nats_server: Option<String>,
     pub vp_home_id: String,
     pub view: String,
     /// The SHA-256 of every download the layout builds from, kept in the parts cache.
@@ -248,19 +253,23 @@ impl Layout {
             agy: pins::AGY_VERSION.to_owned(),
             grok: pins::GROK_VERSION.to_owned(),
             conn_server: None,
+            nats_server: None,
             vp_home_id: vite_plus_home_id(),
             view: view(php.iter().map(|m| m.minor), pins::NODE_VERSION),
             cache_files,
         }
     }
 
-    /// The `app-dev` layout serving `runtimes` plus the active Station (`station`'s archive digest folder when pinned,
-    /// else the embedded `pins::CONN_SERVER` fallback that keeps existing Instances running).
+    /// The `app-dev` layout serving `runtimes` plus the pinned `nats-server` and the active Station (`station`'s archive
+    /// digest folder when pinned, else the embedded `pins::CONN_SERVER` fallback that keeps existing Instances running).
     pub fn of_dev(
         runtimes: &NodeRuntimes,
         station: Option<&orbit_proto::station::StationIdentity>,
     ) -> Self {
         let mut layout = Self::of(runtimes);
+        let nats = ServerBinary::pinned();
+        layout.nats_server = Some(nats.version);
+        layout.cache_files.insert(nats.sha256);
         match station {
             Some(identity) => {
                 layout.conn_server = Some(identity.sha256.clone());
@@ -470,6 +479,22 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
         link(format!("{root}/current"), layout.view.clone()),
     ]);
     if flavor == Flavor::Development {
+        let nats = ServerBinary::pinned();
+        let archive = cached(s, &nats.sha256);
+        steps.extend([
+            Step::Fetch {
+                url: nats.url,
+                sha256: nats.sha256,
+                dest: archive.clone(),
+            },
+            Step::RuntimeTool(Tool::NatsServer {
+                root: root.clone(),
+                version: nats.version.clone(),
+                archive,
+            }),
+            link(format!("{root}/nats-server/current"), nats.version),
+            link(bin("nats-server"), "../nats-server/current/nats-server"),
+        ]);
         match &s.station {
             // Keyed by the verified archive digest: two builds that share a version never share a folder.
             Some(identity) => {
@@ -624,7 +649,7 @@ pub fn uninstall_cache(s: &Settings) -> Vec<Step> {
 }
 
 /// The tool folders whose entries are named by version.
-const TOOL_DIRS: [&str; 11] = [
+const TOOL_DIRS: [&str; 12] = [
     "php",
     "bun",
     "node",
@@ -635,6 +660,7 @@ const TOOL_DIRS: [&str; 11] = [
     "codex",
     "agy",
     "grok",
+    "nats-server",
     "conn-server",
 ];
 
@@ -1035,6 +1061,7 @@ fn prune_runtime_tree(root: &Path, keep: &Layout, refs: &RuntimeRefs) -> bool {
     // On a co-located app-prod host where `keep.conn_server` is `None`, `prune_tool` still
     // preserves `conn-server/current` (and its target) plus every running process ref in `/proc`.
     let conn_server_desired = keep.conn_server.as_deref().map(single).unwrap_or_default();
+    let nats_server_desired = keep.nats_server.as_deref().map(single).unwrap_or_default();
     for (tool, desired, extra) in [
         ("php", keep.php.clone(), &none),
         ("bun", keep.bun.clone(), &none),
@@ -1046,6 +1073,7 @@ fn prune_runtime_tree(root: &Path, keep: &Layout, refs: &RuntimeRefs) -> bool {
         ("codex", single(&keep.codex), &none),
         ("agy", single(&keep.agy), &none),
         ("grok", single(&keep.grok), &none),
+        ("nats-server", nats_server_desired, &none),
         (station::DIR_NAME, conn_server_desired, &none),
     ] {
         changed |= prune_tool(&root.join(tool), tool, &desired, &refs.tool(tool), extra);

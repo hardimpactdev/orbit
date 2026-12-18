@@ -394,9 +394,21 @@ fn shell_path_prepend(dirs: &str) -> String {
     )
 }
 
+/// The variable that names the `nats-server` binary the live NATS tests start (`monorepo/check.py`, CI).
+const TEST_NATS_SERVER_ENV: &str = "ORBIT_TEST_NATS_SERVER";
+
+/// The runtime folder's pinned `nats-server` in a container whose runtime part of the `PATH` is `dirs`: inside its
+/// shared programs, the last of `dirs` ([`Runtime::dirs`]), which `runtime::install_dev` links it into.
+fn test_nats_server(dirs: &str) -> String {
+    let shared_bin = dirs.rsplit(':').next().unwrap_or(dirs);
+    format!("{shared_bin}/nats-server")
+}
+
 /// The runtime environment files written for systemd units and login shells inside a container. `dirs` is the runtime
 /// folder's part of its `PATH` ([`runtime_dirs`]). Only a `development` container's login profile names each runtime
-/// folder once ([`shell_path_prepend`]); a production one keeps its plain prepend, so its image stays as it was.
+/// folder once ([`shell_path_prepend`]); a production one keeps its plain prepend, so its image stays as it was. A
+/// `development` container's units and login shells also get [`TEST_NATS_SERVER_ENV`] naming the runtime folder's
+/// pinned `nats-server` ([`test_nats_server`]), so its live NATS tests run there as they do in CI.
 fn runtime_env_files(
     prefix: &str,
     dirs: &str,
@@ -405,8 +417,13 @@ fn runtime_env_files(
     pkg_cache: bool,
     development: bool,
 ) -> [(String, String); 2] {
-    let systemd_env = environment(vp_home, proxy, pkg_cache);
-    let shell_env = environment(vp_home, proxy, false);
+    let mut systemd_env = environment(vp_home, proxy, pkg_cache);
+    let mut shell_env = environment(vp_home, proxy, false);
+    if development {
+        let nats = (TEST_NATS_SERVER_ENV, test_nats_server(dirs));
+        systemd_env.push(nats.clone());
+        shell_env.push(nats);
+    }
     let path = format!("{dirs}:{SYSTEM_PATH}");
     let path = path.as_str();
     let profile = if development {
@@ -3831,6 +3848,43 @@ mod tests {
         );
         // An empty PATH leaves no trailing empty entry, which would mean the working folder.
         assert_eq!(login("", 1), dirs);
+    }
+
+    /// A development container's units and login shells name the runtime folder's pinned `nats-server` for the live
+    /// NATS tests, inside the shared programs its runtime records; a production container gets no such variable.
+    #[test]
+    fn development_containers_name_the_runtime_nats_server_for_live_tests() {
+        let s = settings("orbit");
+        let selected = Runtime::Selected(Selection {
+            php: Some("8.5".into()),
+            bun: None,
+        });
+        for (rt, nats) in [
+            (
+                Runtime::Legacy,
+                "/opt/orbit-runtime/current/bin/nats-server",
+            ),
+            (selected, "/opt/orbit-runtime/bin/nats-server"),
+        ] {
+            let dirs = runtime_dirs(&s, &rt).join(":");
+            let [(_, systemd), (_, profile)] =
+                runtime_env_files("orbit", &dirs, "/vp", None, false, true);
+            let assignment = format!(" ORBIT_TEST_NATS_SERVER={nats}");
+            assert!(systemd.contains(&assignment), "{systemd}");
+            assert!(profile.contains(&assignment), "{profile}");
+            let out = std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    &format!("{profile}printf %s \"$ORBIT_TEST_NATS_SERVER\""),
+                ])
+                .env_clear()
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), nats);
+            for (_, text) in runtime_env_files("orbit", &dirs, "/vp", None, false, false) {
+                assert!(!text.contains(TEST_NATS_SERVER_ENV), "{text}");
+            }
+        }
     }
 
     const PRODUCTION_IDENTITY: &str =
