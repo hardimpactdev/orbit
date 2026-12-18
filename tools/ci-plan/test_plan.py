@@ -318,6 +318,50 @@ class PlannerTests(unittest.TestCase):
         res_other = plan(self.workspace, None, sel_other.orbit_paths, bool(sel_other.full))
         self.assertEqual((res_other.packages, res_other.releases), ([], []))
 
+    def dns_workspace(self, folder):
+        """The real shape: orbit-vpn-zone reaches the Gateway, the agent and orbit-dns, which links nothing else."""
+        from unittest.mock import patch
+        with patch.dict(NAMES, {"orbit-dns": "crates/dns", "orbit-vpn-zone": "crates/vpn-zone"}), \
+                patch.dict(EDGES, {
+                    "orbit-dns": [("orbit-vpn-zone", None)],
+                    "orbit-agent": EDGES["orbit-agent"] + [("orbit-vpn-zone", None)],
+                    "orbit-gateway": EDGES["orbit-gateway"] + [("orbit-vpn-zone", None)],
+                }):
+            return self.make_workspace(self.root / folder)
+
+    def test_orbit_dns_releases_on_its_own_and_with_the_shared_zone(self):
+        workspace = self.dns_workspace("dns")
+        for path, releases in (
+            ("crates/dns/src/server.rs", ["orbit-dns"]),
+            ("crates/vpn-zone/src/lib.rs", ["orbit-gateway", "orbit-agent", "orbit-dns"]),
+            ("crates/agent/src/main.rs", ["orbit-agent"]),
+            ("crates/gateway/src/main.rs", ["orbit-gateway"]),
+            ("crates/dns/tests/standalone.rs", []),
+        ):
+            with self.subTest(path=path):
+                result = plan(workspace, None, {path})
+                out = result.outputs()
+                self.assertEqual(result.releases, releases)
+                self.assertEqual(out["dns_changed"], "orbit-dns" in releases)
+                self.assertEqual(out["agent_changed"], "orbit-agent" in releases)
+                self.assertEqual(out["gateway_changed"], "orbit-gateway" in releases)
+                self.assertNotIn("orbit-dns", out["nats_packages"].split())
+                if path.startswith("crates/dns/"):
+                    self.assertEqual(result.packages, ["orbit-dns"])
+                    self.assertFalse(out["macos_agent"])
+                    self.assertEqual(out["nats_packages"], "")
+                    self.assertEqual([s["id"] for s in rust_shards(result.packages, [], False)], ["crates"])
+
+    def test_the_change_that_introduces_a_binary_compares_nothing_with_base(self):
+        base = self.make_workspace(self.root / "base")
+        current = self.dns_workspace("head-dns")
+        changed = {"Cargo.lock", "crates/dns/Cargo.toml", "crates/dns/src/main.rs", "crates/vpn-zone/Cargo.toml"}
+        result = plan(current, base, changed)
+        self.assertIn("orbit-dns", result.releases)
+        self.assertTrue(result.outputs()["dns_changed"])
+        # And the change that removes it: the base has it, the current tree does not.
+        self.assertNotIn("orbit-dns", plan(base, current, {"Cargo.lock"}).releases)
+
     def test_diff_reports_both_rename_paths_and_deletions(self):
         repo = self.root / "repo"
         repo.mkdir()
