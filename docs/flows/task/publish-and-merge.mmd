@@ -4,7 +4,7 @@ sequenceDiagram
   %% not built yet: every final approval publishes at once; today only a task in `pr_when_done` mode (`pr_mode`, the Project's `task_pr_mode`, or `ORBIT_TASKS_PR_MODE`) publishes here, and the default `review_before_pr` waits for `task:complete`, which publishes and destroys the Instance in one Operation
   %% internal: trusted GitHub feedback and merge rounds act only on a published pull request; `task:request-changes` on a published approval starts the same fixup round as trusted feedback (see `task/request-changes`), while its correction of a held approval before publication never sets `feedback_base` or `merge_round`
   %% not built yet: folding the `factory` extension into `tasks`: one `tasks` extension owns every reaction to its own open pull requests (merged, closed without merging, red CI, trusted feedback and merge conflicts), and `auto_merge` and `maintenance` stay separate per-Project settings of that extension; today these GitHub events reach the task through Factory's merge queue (`TaskMergeQueue`), so trusted feedback, merge rounds and `merged_at` need the `factory` extension on, and merge rounds also need `auto_merge`
-  %% not built yet: red CI reactions, at most three red CI fixup rounds in a row before `needs_attention` with the new reason `ci_failed`; today the webhook passes only green check conclusions (`success`, `neutral`, `skipped`) and `status` `success`, and a red head simply never merges
+  %% internal: red CI is read on any signed check event for a published head, green or red, so a failed run that ends before a passing one still counts; a round is recorded as the fix-up source `checks:<head>` in `task_feedback_fixups`, which also counts the task's red CI rounds
   %% not built yet: cancellation on close; today `pull_request` `closed` is passed on only when merged
   %% not built yet: finding a merge whose webhook never arrived by reading GitHub when `tasks.pr_merge` or `tasks.dependency_merge` ends and at Gateway start, and matching a merged pull request by the task's branch when no publication was recorded; built: the merged webhook ends the task whoever merged it and whatever its merged head, with or without Factory (`crates/ext-tasks/src/merged.rs`), and Gateway start ends every open task whose merge is already recorded
   %% not built yet: the pushed commit becomes the publication's commit as soon as `tasks.publish` succeeds, and `tasks.pr_ready` waits for GitHub's pull request head to show it before it refuses `tasks.pull_request_head_mismatch`; today the publication is recorded only after all three steps succeed (`crates/ext-tasks/src/publish.rs:158`), so a round whose push landed but whose `tasks.pr_ready` read an older head keeps the earlier commit as the record and flags `publish_failed`
@@ -100,19 +100,22 @@ sequenceDiagram
       %%> - one round per task, pull request, head and base: a racing event or a repeated request finds the saved round
       G->>I: Fetch the pinned base and wake the implementer<br/>original Instance · same conversation · see task/resolve-conflicts
     else red CI on the published head
-      GH-)G: Check suite or run completed red<br/>failure · timed_out · cancelled
+      GH-)G: A check on the published head completed<br/>check_run · check_suite · status
       %%> Checks:
-      %%> - the red check ran on this task's published head; a fixup round that pushes a head whose CI turns green ends the run of red rounds
-      alt fewer than three red rounds in a row
-        G->>D: Record the red round<br/>failing checks · head commit
-      else third red round in a row
-        G->>D: Flag needs_attention<br/>ci_failed · Instance kept
+      %%> - every GitHub Actions run and commit status on the published head has finished and at least one failed; while one still runs, a later event decides, whichever run ends last
+      %%> - the task is `mode: automated` and `waiting_for_review` with no `needs_attention` flag, the pull request is open on the task's branch with the published head, and GitHub does not report it `mergeable: false`, which a conflict round handles
+      %%> - one round per head: a redelivery or a later event on the same head changes nothing; a check of no trusted account is needed
+      %%> - a queued pull request leaves the merge queue before the round is recorded; when GitHub cannot be read or refuses, nothing is recorded and a later event on the head retries
+      alt fewer than three red CI rounds on the task
+        G->>D: Append a fixup subtask<br/>Fix red CI · failing check names · head commit
+      else three red CI rounds already ran
+        G->>D: Flag needs_attention<br/>check_failed · Instance kept
         %%> What it does:
         %%> - no more rounds start; the operator reads the checks, then answers in Conn, retries, or cancels the task
         %%> - the task now only waits, so its Instance parks (see `task/park-and-wake`)
       end
     end
-    opt a fixup round started<br/>every branch except the third red round
+    opt a fixup round started<br/>every branch except the flagged red head
       G-)I: Wake a sleeping task instance first<br/>tasks.wake · no task lock held · see task/park-and-wake
       %%> What it does:
       %%> - a task instance that is awake needs no wake; for a sleeping one the round records a wake request and returns, so the task lock goes at once; the wake runs as its own Operation and its end sends the round's turn

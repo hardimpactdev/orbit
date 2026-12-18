@@ -80,7 +80,7 @@ pub enum TaskPublicationMatch {
 }
 
 /// A GitHub record that can request a fix-up on an Orbit task pull request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FeedbackSource {
     /// A submitted pull request review.
@@ -89,15 +89,21 @@ pub enum FeedbackSource {
     ReviewComment(u64),
     /// A comment in the pull request conversation.
     ConversationComment(u64),
+    /// Red CI on a published head: at most one round per head.
+    Checks(Commit),
 }
 
 impl FeedbackSource {
+    /// The key prefix of [`Self::Checks`].
+    pub const CHECKS: &'static str = "checks:";
+
     /// A stable identity with distinct namespaces for GitHub's record types.
-    pub fn key(self) -> String {
+    pub fn key(&self) -> String {
         match self {
             Self::Review(id) => format!("review:{id}"),
             Self::ReviewComment(id) => format!("review_comment:{id}"),
             Self::ConversationComment(id) => format!("issue_comment:{id}"),
+            Self::Checks(head) => format!("{}{}", Self::CHECKS, head.as_str()),
         }
     }
 }

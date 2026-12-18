@@ -1,15 +1,20 @@
 //! What a sidebar thread row says about its thread, as Conn derives it (`SidebarThreadRow.tsx`,
-//! `presentThreadShell` in `packages/client-runtime/src/state/models.ts`): whether background
-//! work parks the thread at idle, whether its latest completion is unseen, the time the row
-//! shows, and its linked-issue badge. Plain data in and out, so the iPhone app can share it.
+//! `presentThreadShell` in `packages/client-runtime/src/state/models.ts`): what it asks of the
+//! user and its goal's state ([`row_attention`]), whether background work parks the thread at
+//! idle, whether its latest completion is unseen, the time the row shows, and its linked-issue
+//! badge. Plain data in and out, so desktop and the iPhone app share one rule; each client keeps
+//! only its own labels, glyphs and colours.
 
 use conn_contract::{
     OrchestrationV2PendingBackgroundTask as BackgroundTask,
+    OrchestrationV2PendingRuntimeRequestSummaryKind as RequestKind,
+    OrchestrationV2ProviderGoal as Goal, OrchestrationV2ProviderGoalStatus as GoalWire,
     OrchestrationV2ShellThreadStatus as Status,
 };
 
-use crate::ThreadShell;
 use crate::thread::parse_iso8601_epoch_ms;
+use crate::thread_details::shell_thread_live;
+use crate::{PendingSubagentRequest, ThreadShell};
 
 /// `backgroundWorkHoldsCompletion`: a subagent or background task holds the thread; a command or
 /// monitor does so only when the agent marks it awaited (it is as often a dev server).
@@ -56,6 +61,112 @@ pub fn has_unseen_completion(thread: &ThreadShell) -> bool {
         return false;
     };
     parse_iso8601_epoch_ms(visited).is_none_or(|v| completed > v)
+}
+
+/// What a sidebar row shows over its mark, highest priority first (Nick, 2026-12-06):
+/// what the user owes (an approval, then a question), the goal's state, then a failure, the
+/// waits, work and an unseen completion. A lost connection is no property of the thread; each
+/// client puts it first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RowAttention {
+    /// The thread or a child waits on the user's approval.
+    Approval,
+    /// The thread or a child asks the user a question.
+    Question,
+    /// The thread pursues a `/goal`: the goal's state wins over the run's.
+    Goal(GoalState),
+    Failed,
+    Waiting,
+    Working,
+    /// Completed after the last visit.
+    Done,
+}
+
+/// A `/goal`'s state as its row shows it (`goalBadge`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GoalState {
+    /// A run works toward the goal.
+    Checking,
+    /// Set, with no run working on it.
+    Active,
+    Paused,
+    /// The provider stopped on its usage or token budget.
+    Limited,
+    /// Met, and not seen since: it goes once the thread is opened, like an unread Done.
+    Met,
+    Blocked,
+    /// The goal's run failed.
+    RunFailed,
+}
+
+/// `resolveSidebarThreadStatus` plus the goal's state and the unseen-completion Done.
+///
+/// `child` is what a subagent, side chat or delegated task asks of the user
+/// (`pendingSubagentRequest`, [`crate::ShellState::subagent_request`]); it counts as the
+/// thread's own request. An approval, the thread's own or a child's, shows before any question.
+/// An auth refresh asks nothing of the user and draws no attention.
+#[must_use]
+pub fn row_attention(
+    thread: &ThreadShell,
+    child: Option<PendingSubagentRequest>,
+) -> Option<RowAttention> {
+    let own = thread.pending_runtime_request.as_ref().map(|r| r.kind);
+    if child == Some(PendingSubagentRequest::Approval)
+        || own
+            .is_some_and(|kind| !matches!(kind, RequestKind::UserInput | RequestKind::AuthRefresh))
+    {
+        return Some(RowAttention::Approval);
+    }
+    if child == Some(PendingSubagentRequest::UserInput) || own == Some(RequestKind::UserInput) {
+        return Some(RowAttention::Question);
+    }
+    if let Some(goal) = goal_state(thread) {
+        return Some(RowAttention::Goal(goal));
+    }
+    // Work the agent waits on parks the thread at `idle`, which reads as Waiting whatever its run
+    // says (`shellRuntime` `parkAtIdle`).
+    if parks_at_idle(thread) {
+        return Some(RowAttention::Waiting);
+    }
+    if thread.status == Status::Failed {
+        return Some(RowAttention::Failed);
+    }
+    if thread.status == Status::Waiting
+        || thread.blocked_on_thread_wait == Some(true) && thread.status == Status::Running
+    {
+        return Some(RowAttention::Waiting);
+    }
+    if shell_thread_live(thread) {
+        return Some(RowAttention::Working);
+    }
+    has_unseen_completion(thread).then_some(RowAttention::Done)
+}
+
+/// The goal's state on the row, as the strip above the composer reads it: `None` without a goal,
+/// for a cleared one, and for a met goal once the thread was seen.
+#[must_use]
+pub fn goal_state(thread: &ThreadShell) -> Option<GoalState> {
+    let goal = thread_goal(thread)?;
+    Some(match goal.status {
+        GoalWire::Active if shell_thread_live(thread) => GoalState::Checking,
+        GoalWire::Active if thread.status == Status::Failed => GoalState::RunFailed,
+        GoalWire::Active => GoalState::Active,
+        GoalWire::Paused => GoalState::Paused,
+        GoalWire::Blocked => GoalState::Blocked,
+        GoalWire::UsageLimited | GoalWire::BudgetLimited => GoalState::Limited,
+        // A met goal is news until the thread is opened, then the row goes quiet.
+        GoalWire::Complete => return has_unseen_completion(thread).then_some(GoalState::Met),
+    })
+}
+
+/// The thread's `/goal`, when it has one with an objective.
+#[must_use]
+pub fn thread_goal(thread: &ThreadShell) -> Option<&Goal> {
+    thread
+        .goal
+        .as_ref()
+        .and_then(Option::as_ref)
+        .filter(|goal| !goal.objective.trim().is_empty())
 }
 
 fn terminal(status: Status) -> bool {
@@ -149,6 +260,80 @@ mod tests {
 
     use super::*;
     use crate::test_threads::thread;
+
+    /// The attention and goal replay every client runs: `conn-ffi` and desktop's `conn-app`
+    /// include the same file and map their own badges onto the same names.
+    const ATTENTION_FIXTURE: &str = include_str!("../tests/fixtures/sidebar_attention_goal.json");
+
+    fn attention_name(attention: Option<RowAttention>) -> Option<&'static str> {
+        Some(match attention? {
+            RowAttention::Approval => "approval",
+            RowAttention::Question => "question",
+            RowAttention::Goal(GoalState::Checking) => "goal_checking",
+            RowAttention::Goal(GoalState::Active) => "goal_active",
+            RowAttention::Goal(GoalState::Paused) => "goal_paused",
+            RowAttention::Goal(GoalState::Limited) => "goal_limited",
+            RowAttention::Goal(GoalState::Met) => "goal_met",
+            RowAttention::Goal(GoalState::Blocked) => "goal_blocked",
+            RowAttention::Goal(GoalState::RunFailed) => "goal_run_failed",
+            RowAttention::Failed => "failed",
+            RowAttention::Waiting => "waiting",
+            RowAttention::Working => "working",
+            RowAttention::Done => "done",
+        })
+    }
+
+    #[test]
+    fn row_attention_replays_the_shared_attention_and_goal_fixture() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(ATTENTION_FIXTURE).expect("fixture is JSON");
+        let cases = fixture["cases"].as_array().expect("fixture has cases");
+        assert!(cases.len() >= 40, "the fixture covers the whole ladder");
+        let mut seen = std::collections::BTreeSet::new();
+        for case in cases {
+            let name = case["name"].as_str().expect("case name");
+            let mut value = fixture["base"].clone();
+            for (key, patch) in case["thread"].as_object().expect("thread patch") {
+                value[key] = patch.clone();
+            }
+            let thread: ThreadShell = conn_contract::from_json(value)
+                .unwrap_or_else(|error| panic!("{name} does not decode: {error}"));
+            let child = match case["child"].as_str() {
+                None => None,
+                Some("approval") => Some(PendingSubagentRequest::Approval),
+                Some("user_input") => Some(PendingSubagentRequest::UserInput),
+                Some(other) => panic!("{name}: unknown child request {other}"),
+            };
+            let actual = attention_name(row_attention(&thread, child));
+            assert_eq!(actual, case["expect"].as_str(), "case {name}");
+            // The goal's state reads the same alone as inside the ladder.
+            if let Some(RowAttention::Goal(goal)) = row_attention(&thread, child) {
+                assert_eq!(goal_state(&thread), Some(goal), "case {name} goal");
+            }
+            seen.insert(actual.unwrap_or("none"));
+        }
+        for expected in [
+            "approval",
+            "question",
+            "goal_checking",
+            "goal_active",
+            "goal_paused",
+            "goal_limited",
+            "goal_met",
+            "goal_blocked",
+            "goal_run_failed",
+            "failed",
+            "waiting",
+            "working",
+            "done",
+            "none",
+        ] {
+            assert!(
+                seen.contains(expected),
+                "the fixture never reaches {expected}"
+            );
+        }
+    }
 
     fn with_tasks(kinds: &[(&str, bool)]) -> ThreadShell {
         let tasks: Vec<_> = kinds

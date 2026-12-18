@@ -50,6 +50,8 @@ struct GitHub {
     failing_ci: bool,
     /// GitHub refuses each dequeue while set.
     dequeue_fails: bool,
+    /// GitHub Actions runs on every head, as `(name, status, conclusion)`, after the fixture's own run.
+    actions: Vec<(&'static str, &'static str, Option<&'static str>)>,
     ci_reads: usize,
     /// The live tip of `main`, when it moved past [`BASE`].
     tip: Option<&'static str>,
@@ -208,12 +210,20 @@ async fn checks(
     headers: HeaderMap,
 ) -> Json<Value> {
     token_auth(&headers);
-    github.lock().unwrap().ci_reads += 1;
+    let mut github = github.lock().unwrap();
+    github.ci_reads += 1;
     assert!(matches!(sha.as_str(), HEAD | MOVED | PENDING | WRONG_CHECK));
     let checked = if sha == WRONG_CHECK { HEAD } else { &sha };
-    Json(json!({"total_count": 1, "check_runs": [
-        {"name": "build", "head_sha": checked, "status": "completed", "conclusion": "success"}
-    ]}))
+    let mut runs = vec![
+        json!({"name": "build", "head_sha": checked, "status": "completed", "conclusion": "success"}),
+    ];
+    runs.extend(github.actions.iter().map(|(name, status, conclusion)| {
+        json!({
+            "name": name, "head_sha": checked, "status": status, "conclusion": conclusion,
+            "app": {"id": 15368, "slug": "github-actions"}
+        })
+    }));
+    Json(json!({"total_count": runs.len(), "check_runs": runs}))
 }
 
 async fn statuses(

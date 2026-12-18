@@ -1,0 +1,82 @@
+sequenceDiagram
+  %% command: database:server:transfer
+  %% kind: database_server.transfer
+  %% deviation: cold Docker volume export/import through the nodes' own JetStream object store buckets (source out-bucket, Gateway copy, destination in-bucket read through the Gateway relay) moves PostgreSQL, MySQL, and Valkey servers in one path; no per-engine SQL dump
+  %% deviation: whole-action orders over NATS JetStream (database_server.transfer_export, database_server.transfer_import, instance.connection_environment, database_server.transfer_retire, database_server.transfer_restore) with journaled receipts
+  %% not built yet: hot replication transfer and whole database role relocation
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane S icon=database pill=source tone=amber
+  %% lane D icon=database pill=destination tone=purple
+  %% lane I icon=server pill=instances tone=green
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant S as Source node<br/>orbit-agent · Docker
+  participant D as Destination node<br/>orbit-agent · Docker
+  participant I as Instance nodes<br/>orbit-agent · Incus
+  C->>GW: database:server:transfer<br/>POST /api/v1/database-servers/{server}/transfer {node}
+  %%> Request:
+  %%> - `POST /api/v1/database-servers/{server}/transfer` with `{node}`, and optional `Idempotency-Key` header
+  Note over GW: Preflight and admit<br/>server active · both nodes online database · attached Instances settled
+  %%> Requirements:
+  %%> - WireGuard peer identity and node access (`403`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target and input, `409 operation.idempotency_conflict` on mismatch), valid `{node}` (`422 validation.failed`)
+  %%> - server exists (`404 not_found`) and is `active` (`409 database.server_inactive`), and no other Operation owns it (`409 operation.target_busy`)
+  %%> - destination is not the server's node (`409 database.same_node`); both nodes hold an active `database` role (`409 database.node_role_missing`) and are online (`409 database.node_offline`); the destination has a private IPv4 `host` (`422 validation.failed`) and does not publish the server's port yet (`409 database.server_port_in_use`)
+  %%> - no Instance attached to the server has a running Operation (`409 instance.lifecycle_busy`)
+  alt refused
+    GW--xC: Error reply<br/>403 · 404 · 409 · 422
+  else admitted
+    Note over GW: One transaction<br/>claim the server · mark it transferring · record its previous status
+    %%> While the server is `transferring`, `instance:transfer` refuses every Instance attached to it (`409 database.server_busy`), and other Operations on the server get `409 operation.target_busy`.
+    GW-->>C: 202 Accepted<br/>database_server.transfer Operation · poll_after_seconds
+    GW->>S: database_server.transfer_export order<br/>orbit.agent.{source}.orders · <op>.database-server.transfer-export.0
+    %%> What it does:
+    %%> - drops the slug from the node's active servers file, so a reboot does not start the server again
+    %%> - stops the server's container: the cold stop is the write boundary for PostgreSQL, MySQL, and Valkey alike (downtime starts)
+    %%> - archives the stopped data volume `<prefix>-<slug>-data` into its out-bucket `orbit-out-{source}`, publish only; the volume itself stays untouched
+    S-->>GW: Receipt · sha256 · bytes
+    Note over GW: Copy the archive<br/>check its metadata, size and digest · copy to orbit-in-{dest} · record the copy · drop the source copy
+    GW->>D: database_server.transfer_import order<br/>orbit.agent.{dest}.orders · <op>.database-server.transfer-import.0
+    %%> What it does:
+    %%> - refuses when a container or volume for the slug already exists on the destination (`database.server_transfer_destination_exists`)
+    %%> - reads the archive from `orbit-in-{dest}` through the Gateway's object relay (`orbit.agent.{dest}.object`) and verifies SHA-256 and byte length (`database.server_transfer_archive_mismatch`)
+    %%> - restores `<prefix>-<slug>-data`, pulls the pinned image, starts the permanent container on the destination's private address and Instance bridge, and verifies the admin login and engine version
+    %%> - adds the slug to the destination's active servers file
+    %%> - when a step fails, removes the container and the volume this import made
+    D-->>GW: Receipt · address · bridge address · version
+    Note over GW: Ownership switch<br/>one transaction: server node and addresses to destination · previous status back · record forward.switch
+    %%> From the switch on, the destination serves the server and takes writes: the transfer never removes it and never goes back to the source.
+    %%> Each step after the switch records itself and is tried again with fresh order ids.
+    loop each attached Instance
+      GW->>I: instance.connection_environment order<br/>orbit.agent.{node}.orders · <op>.instance.connection-environment.instance-<id>
+      %%> What it does:
+      %%> - re-renders the Instance's `.env` keys and its container network ACL for the server's new address, clears the config cache, and reloads active units
+      I-->>GW: Receipt
+    end
+    GW->>S: database_server.transfer_retire order<br/><op>.database-server.transfer-retire.0
+    %%> What it does:
+    %%> - removes the stopped container by its inspected Docker ID and the source volume `<prefix>-<slug>-data`, so a later server with the same slug on the source starts empty
+    S-->>GW: Receipt
+    alt every step succeeded
+      Note over GW: Operation succeeded
+    else a step before the switch failed
+      Note over GW: Nothing moved<br/>drop the archive from both buckets
+      opt the import made a container or volume
+        GW->>D: database_server.transfer_retire order<br/><op>.database-server.transfer-retire.rollback
+      end
+      GW->>S: database_server.transfer_restore order<br/><op>.database-server.transfer-restore.0
+      %%> What it does:
+      %%> - starts the source container on its untouched volume, verifies the admin login and engine version, and adds the slug back to the active servers file
+      S-->>GW: Receipt
+      Note over GW: Operation failed<br/>server back to its previous status on source
+    else a step after the switch kept failing
+      Note over GW: Operation failed<br/>database.server_transfer_incomplete · runs on destination · source stays stopped
+    else only retiring the source failed
+      Note over GW: Operation failed<br/>database.server_transfer_cleanup_failed · runs on destination
+    end
+    loop poll_after_seconds (2–15 s) until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+      GW-->>C: status + result
+    end
+  end

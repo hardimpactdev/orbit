@@ -1,0 +1,705 @@
+{
+  "description": "Sidebar row attention and goal badge replay shared by conn-state (sidebar_rows), conn-ffi (FfiRowStatus) and conn-app (RowStatus). Each case shallow-merges `thread` over `base`; `child` is the pending subagent request (approval, user_input or null); `expect` is the row's attention, or null for no badge.",
+  "base": {
+    "createdBy": "user",
+    "creationSource": "web",
+    "id": "t-attention",
+    "projectId": "p-attention",
+    "title": "Attention replay",
+    "providerInstanceId": "claudeAgent",
+    "modelSelection": {
+      "instanceId": "claudeAgent",
+      "model": "claude-haiku-5-5"
+    },
+    "runtimeMode": "full-access",
+    "interactionMode": "default",
+    "branch": null,
+    "worktreePath": null,
+    "lineage": {
+      "rootThreadId": "t-attention",
+      "parentThreadId": null,
+      "relationshipToParent": null
+    },
+    "forkedFrom": null,
+    "activeProviderThreadId": null,
+    "latestRunId": "run-1",
+    "activeRunId": null,
+    "status": "idle",
+    "pendingRuntimeRequest": null,
+    "latestVisibleMessage": null,
+    "latestUserMessageAt": null,
+    "hasActionableProposedPlan": false,
+    "itemCount": 0,
+    "visibleItemCount": 0,
+    "createdAt": "2026-11-21T00:00:00.000Z",
+    "updatedAt": "2026-11-21T00:00:00.000Z",
+    "archivedAt": null,
+    "settledOverride": null,
+    "settledAt": null,
+    "deletedAt": null
+  },
+  "cases": [
+    {
+      "name": "quiet_idle",
+      "thread": {},
+      "child": null,
+      "expect": null
+    },
+    {
+      "name": "own_approval",
+      "thread": {
+        "status": "running",
+        "pendingRuntimeRequest": {
+          "id": "req-1",
+          "kind": "permission",
+          "createdAt": "2026-11-21T00:54:00.000Z",
+          "blocking": true
+        }
+      },
+      "child": null,
+      "expect": "approval"
+    },
+    {
+      "name": "own_command_approval",
+      "thread": {
+        "status": "running",
+        "pendingRuntimeRequest": {
+          "id": "req-1",
+          "kind": "command",
+          "createdAt": "2026-11-21T00:54:00.000Z",
+          "blocking": true
+        }
+      },
+      "child": null,
+      "expect": "approval"
+    },
+    {
+      "name": "own_mcp_elicitation",
+      "thread": {
+        "status": "running",
+        "pendingRuntimeRequest": {
+          "id": "req-1",
+          "kind": "mcp-elicitation",
+          "createdAt": "2026-11-21T00:54:00.000Z",
+          "blocking": true
+        }
+      },
+      "child": null,
+      "expect": "approval"
+    },
+    {
+      "name": "own_question",
+      "thread": {
+        "status": "running",
+        "pendingRuntimeRequest": {
+          "id": "req-1",
+          "kind": "user_input",
+          "createdAt": "2026-11-21T00:54:00.000Z",
+          "blocking": true
+        }
+      },
+      "child": null,
+      "expect": "question"
+    },
+    {
+      "name": "child_approval",
+      "thread": {
+        "status": "running"
+      },
+      "child": "approval",
+      "expect": "approval"
+    },
+    {
+      "name": "child_question",
+      "thread": {
+        "status": "running"
+      },
+      "child": "user_input",
+      "expect": "question"
+    },
+    {
+      "name": "own_approval_before_child_question",
+      "thread": {
+        "status": "running",
+        "pendingRuntimeRequest": {
+          "id": "req-1",
+          "kind": "permission",
+          "createdAt": "2026-11-21T00:54:00.000Z",
+          "blocking": true
+        }
+      },
+      "child": "user_input",
+      "expect": "approval"
+    },
+    {
+      "name": "child_approval_before_own_question",
+      "thread": {
+        "status": "running",
+        "pendingRuntimeRequest": {
+          "id": "req-1",
+          "kind": "user_input",
+          "createdAt": "2026-11-21T00:54:00.000Z",
+          "blocking": true
+        }
+      },
+      "child": "approval",
+      "expect": "approval"
+    },
+    {
+      "name": "own_question_once_child_approval_answered",
+      "thread": {
+        "status": "running",
+        "pendingRuntimeRequest": {
+          "id": "req-1",
+          "kind": "user_input",
+          "createdAt": "2026-11-21T00:54:00.000Z",
+          "blocking": true
+        }
+      },
+      "child": null,
+      "expect": "question"
+    },
+    {
+      "name": "child_question_once_own_approval_answered",
+      "thread": {
+        "status": "running"
+      },
+      "child": "user_input",
+      "expect": "question"
+    },
+    {
+      "name": "auth_refresh_excluded_while_running",
+      "thread": {
+        "status": "running",
+        "pendingRuntimeRequest": {
+          "id": "req-1",
+          "kind": "auth_refresh",
+          "createdAt": "2026-11-21T00:54:00.000Z",
+          "blocking": true
+        }
+      },
+      "child": null,
+      "expect": "working"
+    },
+    {
+      "name": "auth_refresh_excluded_at_idle",
+      "thread": {
+        "pendingRuntimeRequest": {
+          "id": "req-1",
+          "kind": "auth_refresh",
+          "createdAt": "2026-11-21T00:54:00.000Z",
+          "blocking": true
+        }
+      },
+      "child": null,
+      "expect": null
+    },
+    {
+      "name": "auth_refresh_excluded_before_child_question",
+      "thread": {
+        "status": "running",
+        "pendingRuntimeRequest": {
+          "id": "req-1",
+          "kind": "auth_refresh",
+          "createdAt": "2026-11-21T00:54:00.000Z",
+          "blocking": true
+        }
+      },
+      "child": "user_input",
+      "expect": "question"
+    },
+    {
+      "name": "auth_refresh_excluded_under_goal",
+      "thread": {
+        "status": "running",
+        "pendingRuntimeRequest": {
+          "id": "req-1",
+          "kind": "auth_refresh",
+          "createdAt": "2026-11-21T00:54:00.000Z",
+          "blocking": true
+        },
+        "goal": {
+          "objective": "Ship the sidebar goal badge",
+          "status": "blocked"
+        }
+      },
+      "child": null,
+      "expect": "goal_blocked"
+    },
+    {
+      "name": "own_approval_beats_goal",
+      "thread": {
+        "status": "running",
+        "pendingRuntimeRequest": {
+          "id": "req-1",
+          "kind": "permission",
+          "createdAt": "2026-11-21T00:54:00.000Z",
+          "blocking": true
+        },
+        "goal": {
+          "objective": "Ship the sidebar goal badge",
+          "status": "blocked"
+        }
+      },
+      "child": null,
+      "expect": "approval"
+    },
+    {
+      "name": "own_question_beats_goal",
+      "thread": {
+        "status": "running",
+        "pendingRuntimeRequest": {
+          "id": "req-1",
+          "kind": "user_input",
+          "createdAt": "2026-11-21T00:54:00.000Z",
+          "blocking": true
+        },
+        "goal": {
+          "objective": "Ship the sidebar goal badge",
+          "status": "blocked"
+        }
+      },
+      "child": null,
+      "expect": "question"
+    },
+    {
+      "name": "child_approval_beats_goal",
+      "thread": {
+        "status": "running",
+        "goal": {
+          "objective": "Ship the sidebar goal badge",
+          "status": "active"
+        }
+      },
+      "child": "approval",
+      "expect": "approval"
+    },
+    {
+      "name": "child_question_beats_goal",
+      "thread": {
+        "status": "running",
+        "goal": {
+          "objective": "Ship the sidebar goal badge",
+          "status": "active"
+        }
+      },
+      "child": "user_input",
+      "expect": "question"
+    },
+    {
+      "name": "failed",
+      "thread": {
+        "status": "failed"
+      },
+      "child": null,
+      "expect": "failed"
+    },
+    {
+      "name": "failed_with_held_work_stays_failed",
+      "thread": {
+        "status": "failed",
+        "pendingBackgroundTasks": [
+          {
+            "kind": "subagent",
+            "taskId": "s"
+          }
+        ]
+      },
+      "child": null,
+      "expect": "failed"
+    },
+    {
+      "name": "server_wait",
+      "thread": {
+        "status": "waiting"
+      },
+      "child": null,
+      "expect": "waiting"
+    },
+    {
+      "name": "thread_wait",
+      "thread": {
+        "status": "running",
+        "blockedOnThreadWait": true
+      },
+      "child": null,
+      "expect": "waiting"
+    },
+    {
+      "name": "thread_wait_ignored_when_not_running",
+      "thread": {
+        "status": "idle",
+        "blockedOnThreadWait": true
+      },
+      "child": null,
+      "expect": null
+    },
+    {
+      "name": "working",
+      "thread": {
+        "status": "running"
+      },
+      "child": null,
+      "expect": "working"
+    },
+    {
+      "name": "working_beats_unseen_completion",
+      "thread": {
+        "status": "running",
+        "latestRunCompletedAt": "2026-11-21T02:00:00.000Z",
+        "lastVisitedAt": "2026-11-21T01:00:00.000Z"
+      },
+      "child": null,
+      "expect": "working"
+    },
+    {
+      "name": "parked_at_idle_by_subagent",
+      "thread": {
+        "status": "completed",
+        "latestRunCompletedAt": "2026-11-21T02:00:00.000Z",
+        "lastVisitedAt": "2026-11-21T03:00:00.000Z",
+        "pendingBackgroundTasks": [
+          {
+            "kind": "subagent",
+            "taskId": "s"
+          }
+        ]
+      },
+      "child": null,
+      "expect": "waiting"
+    },
+    {
+      "name": "parked_at_idle_by_background_task",
+      "thread": {
+        "status": "completed",
+        "latestRunCompletedAt": "2026-11-21T02:00:00.000Z",
+        "lastVisitedAt": "2026-11-21T03:00:00.000Z",
+        "pendingBackgroundTasks": [
+          {
+            "kind": "background_task",
+            "taskId": "b"
+          }
+        ]
+      },
+      "child": null,
+      "expect": "waiting"
+    },
+    {
+      "name": "unawaited_command_holds_nothing",
+      "thread": {
+        "status": "completed",
+        "latestRunCompletedAt": "2026-11-21T02:00:00.000Z",
+        "lastVisitedAt": "2026-11-21T03:00:00.000Z",
+        "pendingBackgroundTasks": [
+          {
+            "kind": "command",
+            "taskId": "c"
+          }
+        ]
+      },
+      "child": null,
+      "expect": null
+    },
+    {
+      "name": "awaited_command_parks_at_idle",
+      "thread": {
+        "status": "completed",
+        "latestRunCompletedAt": "2026-11-21T02:00:00.000Z",
+        "lastVisitedAt": "2026-11-21T03:00:00.000Z",
+        "pendingBackgroundTasks": [
+          {
+            "kind": "command",
+            "taskId": "c",
+            "awaited": true
+          }
+        ]
+      },
+      "child": null,
+      "expect": "waiting"
+    },
+    {
+      "name": "parked_beats_unseen_completion",
+      "thread": {
+        "status": "completed",
+        "latestRunCompletedAt": "2026-11-21T02:00:00.000Z",
+        "lastVisitedAt": "2026-11-21T01:00:00.000Z",
+        "pendingBackgroundTasks": [
+          {
+            "kind": "subagent",
+            "taskId": "s"
+          }
+        ]
+      },
+      "child": null,
+      "expect": "waiting"
+    },
+    {
+      "name": "completion_unseen_is_done",
+      "thread": {
+        "status": "completed",
+        "latestRunCompletedAt": "2026-11-21T02:00:00.000Z",
+        "lastVisitedAt": "2026-11-21T01:00:00.000Z"
+      },
+      "child": null,
+      "expect": "done"
+    },
+    {
+      "name": "completion_seen_is_quiet",
+      "thread": {
+        "status": "completed",
+        "latestRunCompletedAt": "2026-11-21T02:00:00.000Z",
+        "lastVisitedAt": "2026-11-21T03:00:00.000Z"
+      },
+      "child": null,
+      "expect": null
+    },
+    {
+      "name": "completion_unvisited_is_quiet",
+      "thread": {
+        "status": "completed",
+        "latestRunCompletedAt": "2026-11-21T02:00:00.000Z",
+        "lastVisitedAt": null
+      },
+      "child": null,
+      "expect": null
+    },
+    {
+      "name": "goal_active_running_checks",
+      "thread": {
+        "status": "running",
+        "goal": {
+          "objective": "Ship the sidebar goal badge",
+          "status": "active"
+        }
+      },
+      "child": null,
+      "expect": "goal_checking"
+    },
+    {
+      "name": "goal_active_parked_checks",
+      "thread": {
+        "status": "completed",
+        "latestRunCompletedAt": "2026-11-21T02:00:00.000Z",
+        "lastVisitedAt": "2026-11-21T03:00:00.000Z",
+        "goal": {
+          "objective": "Ship the sidebar goal badge",
+          "status": "active"
+        },
+        "pendingBackgroundTasks": [
+          {
+            "kind": "subagent",
+            "taskId": "s"
+          }
+        ]
+      },
+      "child": null,
+      "expect": "goal_checking"
+    },
+    {
+      "name": "goal_active_idle_is_set",
+      "thread": {
+        "status": "completed",
+        "latestRunCompletedAt": "2026-11-21T02:00:00.000Z",
+        "lastVisitedAt": "2026-11-21T03:00:00.000Z",
+        "goal": {
+          "objective": "Ship the sidebar goal badge",
+          "status": "active"
+        }
+      },
+      "child": null,
+      "expect": "goal_active"
+    },
+    {
+      "name": "goal_active_failed_run",
+      "thread": {
+        "status": "failed",
+        "goal": {
+          "objective": "Ship the sidebar goal badge",
+          "status": "active"
+        }
+      },
+      "child": null,
+      "expect": "goal_run_failed"
+    },
+    {
+      "name": "goal_paused",
+      "thread": {
+        "status": "running",
+        "goal": {
+          "objective": "Ship the sidebar goal badge",
+          "status": "paused"
+        }
+      },
+      "child": null,
+      "expect": "goal_paused"
+    },
+    {
+      "name": "goal_paused_after_failure",
+      "thread": {
+        "status": "failed",
+        "goal": {
+          "objective": "Ship the sidebar goal badge",
+          "status": "paused"
+        }
+      },
+      "child": null,
+      "expect": "goal_paused"
+    },
+    {
+      "name": "goal_usage_limited",
+      "thread": {
+        "status": "running",
+        "goal": {
+          "objective": "Ship the sidebar goal badge",
+          "status": "usage_limited"
+        }
+      },
+      "child": null,
+      "expect": "goal_limited"
+    },
+    {
+      "name": "goal_budget_limited",
+      "thread": {
+        "status": "running",
+        "goal": {
+          "objective": "Ship the sidebar goal badge",
+          "status": "budget_limited"
+        }
+      },
+      "child": null,
+      "expect": "goal_limited"
+    },
+    {
+      "name": "goal_blocked",
+      "thread": {
+        "status": "running",
+        "goal": {
+          "objective": "Ship the sidebar goal badge",
+          "status": "blocked"
+        }
+      },
+      "child": null,
+      "expect": "goal_blocked"
+    },
+    {
+      "name": "goal_blocked_beats_failure",
+      "thread": {
+        "status": "failed",
+        "goal": {
+          "objective": "Ship the sidebar goal badge",
+          "status": "blocked"
+        }
+      },
+      "child": null,
+      "expect": "goal_blocked"
+    },
+    {
+      "name": "goal_beats_server_wait",
+      "thread": {
+        "status": "waiting",
+        "goal": {
+          "objective": "Ship the sidebar goal badge",
+          "status": "paused"
+        }
+      },
+      "child": null,
+      "expect": "goal_paused"
+    },
+    {
+      "name": "goal_beats_thread_wait",
+      "thread": {
+        "status": "running",
+        "blockedOnThreadWait": true,
+        "goal": {
+          "objective": "Ship the sidebar goal badge",
+          "status": "blocked"
+        }
+      },
+      "child": null,
+      "expect": "goal_blocked"
+    },
+    {
+      "name": "goal_beats_parked_work",
+      "thread": {
+        "status": "completed",
+        "latestRunCompletedAt": "2026-11-21T02:00:00.000Z",
+        "lastVisitedAt": "2026-11-21T03:00:00.000Z",
+        "goal": {
+          "objective": "Ship the sidebar goal badge",
+          "status": "blocked"
+        },
+        "pendingBackgroundTasks": [
+          {
+            "kind": "subagent",
+            "taskId": "s"
+          }
+        ]
+      },
+      "child": null,
+      "expect": "goal_blocked"
+    },
+    {
+      "name": "goal_met_unseen",
+      "thread": {
+        "status": "completed",
+        "latestRunCompletedAt": "2026-11-21T02:00:00.000Z",
+        "lastVisitedAt": "2026-11-21T01:00:00.000Z",
+        "goal": {
+          "objective": "Ship the sidebar goal badge",
+          "status": "complete"
+        }
+      },
+      "child": null,
+      "expect": "goal_met"
+    },
+    {
+      "name": "goal_met_seen_is_quiet",
+      "thread": {
+        "status": "completed",
+        "latestRunCompletedAt": "2026-11-21T02:00:00.000Z",
+        "lastVisitedAt": "2026-11-21T03:00:00.000Z",
+        "goal": {
+          "objective": "Ship the sidebar goal badge",
+          "status": "complete"
+        }
+      },
+      "child": null,
+      "expect": null
+    },
+    {
+      "name": "goal_met_new_run_is_work",
+      "thread": {
+        "status": "running",
+        "latestRunCompletedAt": "2026-11-21T02:00:00.000Z",
+        "lastVisitedAt": "2026-11-21T03:00:00.000Z",
+        "goal": {
+          "objective": "Ship the sidebar goal badge",
+          "status": "complete"
+        }
+      },
+      "child": null,
+      "expect": "working"
+    },
+    {
+      "name": "goal_blank_objective_is_cleared",
+      "thread": {
+        "status": "running",
+        "goal": {
+          "objective": "   ",
+          "status": "active"
+        }
+      },
+      "child": null,
+      "expect": "working"
+    },
+    {
+      "name": "goal_null_is_cleared",
+      "thread": {
+        "status": "running",
+        "goal": null
+      },
+      "child": null,
+      "expect": "working"
+    }
+  ]
+}

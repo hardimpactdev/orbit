@@ -1,0 +1,589 @@
+# Swamp proof cases for the `database` family: `database:server:transfer`.
+# POST /api/v1/database-servers/{slug}/transfer moves one database server, cold, with its data volume, to another
+# database node, rebinds every attached Instance, and retires the source.
+#
+# The end-to-end cases run in the `database-pair` batch, where app-dev and app-prod both hold the `database` role.
+# Container and volume names are matched by suffix (`<prefix>-db-<slug>`, `<prefix>-<slug>-data`) so the cases never
+# assume the node's container prefix.
+command: database:server:transfer
+chart: database/server-transfer
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unknown-server-and-bad-body-refused
+    batch: standing-fixture
+    covers: [refused, not-found, validation]
+    summary: Transferring an unknown server returns 404 not_found; a missing or unknown destination node returns 422 validation.failed. No Operation starts.
+    act:
+      - api:
+          method: POST
+          path: database-servers/no-such-server/transfer
+          body: {node: app-prod}
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: POST
+          path: database-servers/app-dev-pg/transfer
+          body: {}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: database-servers/app-dev-pg/transfer
+          body: {node: no-such-node}
+          expect: {status: 422, code: validation.failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: same-node-and-non-database-destination-refused
+    batch: standing-fixture
+    covers: [refused, conflict]
+    summary: Transferring a server to its own node returns 409 database.same_node; to app-prod (no database role) returns 409 database.node_role_missing. The server stays active where it is.
+    act:
+      - api:
+          method: POST
+          path: database-servers/app-dev-pg/transfer
+          body: {node: app-dev}
+          expect: {status: 409, code: database.same_node, request: none}
+      - api:
+          method: POST
+          path: database-servers/app-dev-pg/transfer
+          body: {node: app-prod}
+          expect: {status: 409, code: database.node_role_missing, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+      - api:
+          method: GET
+          path: database-servers/app-dev-pg
+          expect:
+            status: 200
+            json:
+              - {path: data.node, equals: app-dev}
+              - {path: data.status, equals: active}
+
+  - id: populated-postgres-server-moves-with-its-data-and-instance
+    batch: database-pair
+    exclusive: true
+    covers: [main, succeeded, populated-volume, data-integrity, app-binding, single-owner, pgsql]
+    timeout: 1800
+    summary: >-
+      Transferring a populated PostgreSQL server with an attached Instance from app-dev to app-prod keeps every row
+      (same count and digest), moves the server record and its database to app-prod, points the Instance's DB_HOST at
+      app-prod's address and lets the Instance reach it, and leaves no container or data volume for the slug on app-dev.
+    setup:
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-xfer-pg, node: app-dev, port: 15432}
+          operation_seconds: 300
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: proof-xfer-db, server: proof-xfer-pg}
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - project_fixture: {as: proj, type: laravel-package}
+      - instance_fixture: {as: inst, project: "${proj.slug}", name: default}
+      - api:
+          method: PUT
+          path: "instances/${inst.id}/database-connections/proof-xfer-db"
+          body: {}
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - node_sh:
+          on: app-dev
+          cmd: docker ps --filter status=running --format '{{.Names}}' | grep -x -- '.*-db-proof-xfer-pg'
+          save_stdout: pg_container
+      - node_sh:
+          on: app-dev
+          cmd: docker volume ls -q | grep -x -- '.*-proof-xfer-pg-data'
+          save_stdout: pg_volume
+      # Populate the server, then record its row count and content digest as the continuity baseline.
+      - node_sh:
+          on: app-dev
+          cmd: docker exec -i --user postgres "${pg_container}" psql -X -U postgres -v ON_ERROR_STOP=1 -q
+          stdin: |
+            CREATE TABLE proof_transfer (id integer PRIMARY KEY, payload text NOT NULL);
+            INSERT INTO proof_transfer SELECT i, md5(i::text) FROM generate_series(1, 20000) AS i;
+      - node_sh:
+          on: app-dev
+          cmd: >-
+            docker exec --user postgres "${pg_container}" psql -X -U postgres -tAc
+            "SELECT count(*) || ':' || md5(string_agg(id || '=' || payload, ',' ORDER BY id)) FROM proof_transfer"
+          contains: ["20000:"]
+          save_stdout: pg_digest
+      - api:
+          method: GET
+          path: database-servers/proof-xfer-pg
+          save: {data.address: source_address}
+          expect:
+            status: 200
+            json:
+              - {path: data.node, equals: app-dev}
+              - {path: data.status, equals: active}
+              - {path: data.address, not_null: true}
+      - node_sh:
+          on: app-dev
+          cmd: incus exec --project orbit-instances "${inst.container}" -- grep -E '^DB_HOST=' /srv/workspace/.env
+          save_stdout: env_before
+    act:
+      - api:
+          method: POST
+          path: database-servers/proof-xfer-pg/transfer
+          body: {node: app-prod}
+          operation_seconds: 900
+          save: {operation.result.address: new_address}
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: database_server.transfer}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.source, equals: app-dev}
+              - {path: result.destination, equals: app-prod}
+              - {path: result.instances, equals: 1}
+              - {path: result.address, not_null: true}
+    expect:
+      # Single owner in the Gateway: the server record and its database name app-prod and the new address.
+      - api:
+          method: GET
+          path: database-servers/proof-xfer-pg
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.node, equals: app-prod}
+              - {path: data.status, equals: active}
+              - {path: data.address, equals: "${new_address}"}
+              - {path: data.address, not_equals: "${source_address}"}
+      - api:
+          method: GET
+          path: database-connections/proof-xfer-db
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.server, equals: proof-xfer-pg}
+              - {path: data.node, equals: app-prod}
+      - sqlite_facts:
+          query: "SELECT node, status FROM database_servers WHERE slug = 'proof-xfer-pg'"
+          expect:
+            - {path: count, equals: 1}
+            - {path: rows.0.node, equals: app-prod}
+            - {path: rows.0.status, equals: active}
+      # Data continuity: the destination serves the same rows from the moved volume.
+      - node_sh:
+          on: app-prod
+          cmd: |
+            set -e
+            c=$(docker ps --filter status=running --format '{{.Names}}' | grep -x -- '.*-db-proof-xfer-pg')
+            docker volume ls -q | grep -x -- '.*-proof-xfer-pg-data' >/dev/null
+            docker exec --user postgres "$c" psql -X -U postgres -tAc "SELECT count(*) || ':' || md5(string_agg(id || '=' || payload, ',' ORDER BY id)) FROM proof_transfer"
+          contains: ["${pg_digest}"]
+      # Single owner on the nodes: app-dev keeps neither the container nor the data volume of the slug.
+      - node_sh:
+          on: app-dev
+          cmd: |
+            set -e
+            names=$(docker ps -a --format '{{.Names}}')
+            vols=$(docker volume ls -q)
+            if printf '%s\n' "$names" | grep -qx -- '.*-db-proof-xfer-pg'; then echo source-container-left; exit 1; fi
+            if printf '%s\n' "$vols" | grep -qx -- '.*-proof-xfer-pg-data'; then echo source-volume-left; exit 1; fi
+            echo source-retired
+          contains: [source-retired]
+      # Application binding: the Instance's .env names the new address and its container reaches the server there.
+      - node_sh:
+          on: app-dev
+          cmd: incus exec --project orbit-instances "${inst.container}" -- grep -E '^DB_HOST=' /srv/workspace/.env
+          contains: ["${new_address}"]
+          lacks: ["${env_before}"]
+      - node_sh:
+          on: app-dev
+          cmd: incus exec --project orbit-instances "${inst.container}" -- bash -c 'timeout 10 bash -c "</dev/tcp/$0/15432" && echo reachable' "${new_address}"
+          contains: [reachable]
+
+  - id: valkey-and-mysql-volumes-move-on-the-same-path
+    batch: database-pair
+    exclusive: true
+    variants:
+      - {name: valkey, driver: redis, slug: proof-xfer-kv, port: 16379, data_dir: /data}
+      - {name: mysql, driver: mysql, slug: proof-xfer-my, port: 13306, data_dir: /var/lib/mysql}
+    covers: [succeeded, populated-volume, data-integrity, single-owner, shared-cold-path]
+    timeout: 1500
+    summary: >-
+      A Valkey or MySQL server moves through the same cold container-plus-volume path: a file written into its data
+      volume arrives byte for byte on app-prod, the destination server runs, and app-dev keeps no container or volume.
+    setup:
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: "${slug}", node: app-dev, driver: "${driver}", port: "${port}"}
+          operation_seconds: 300
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - node_sh:
+          on: app-dev
+          cmd: |
+            set -e
+            c=$(docker ps --filter status=running --format '{{.Names}}' | grep -x -- '.*-db-${slug}')
+            head -c 65536 /dev/urandom | docker exec -i "$c" sh -c 'cat > ${data_dir}/proof-transfer-marker'
+            docker exec "$c" sha256sum ${data_dir}/proof-transfer-marker
+          save_stdout: marker_digest
+    act:
+      - api:
+          method: POST
+          path: "database-servers/${slug}/transfer"
+          body: {node: app-prod}
+          operation_seconds: 900
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.destination, equals: app-prod}
+              - {path: result.instances, equals: 0}
+    expect:
+      - api:
+          method: GET
+          path: "database-servers/${slug}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.node, equals: app-prod}
+              - {path: data.driver, equals: "${driver}"}
+              - {path: data.status, equals: active}
+      - node_sh:
+          on: app-prod
+          cmd: |
+            set -e
+            c=$(docker ps --filter status=running --format '{{.Names}}' | grep -x -- '.*-db-${slug}')
+            docker exec "$c" sha256sum ${data_dir}/proof-transfer-marker
+          contains: ["${marker_digest}"]
+      - node_sh:
+          on: app-dev
+          cmd: |
+            set -e
+            names=$(docker ps -a --format '{{.Names}}')
+            vols=$(docker volume ls -q)
+            if printf '%s\n' "$names" | grep -qx -- '.*-db-${slug}'; then echo source-container-left; exit 1; fi
+            if printf '%s\n' "$vols" | grep -qx -- '.*-${slug}-data'; then echo source-volume-left; exit 1; fi
+            echo source-retired
+          contains: [source-retired]
+
+  - id: failed-import-restores-the-source-and-keeps-the-destination-volume
+    batch: database-pair
+    exclusive: true
+    covers: [rollback, failed, data-integrity, single-owner, app-binding]
+    timeout: 2400
+    summary: >-
+      When app-prod already holds a volume with the server's name, the import is refused
+      (database.server_transfer_destination_exists) and the Operation fails. The server comes back active on app-dev
+      with every row, the Instance's .env is untouched, app-prod keeps its own volume and runs no container for the
+      slug. Once that volume is gone, the same server transfers cleanly.
+    setup:
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-xfer-rb, node: app-dev, port: 15433}
+          operation_seconds: 300
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: proof-xfer-rb-db, server: proof-xfer-rb}
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - project_fixture: {as: proj, type: laravel-package}
+      - instance_fixture: {as: inst, project: "${proj.slug}", name: default}
+      - api:
+          method: PUT
+          path: "instances/${inst.id}/database-connections/proof-xfer-rb-db"
+          body: {}
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - node_sh:
+          on: app-dev
+          cmd: docker volume ls -q | grep -x -- '.*-proof-xfer-rb-data'
+          save_stdout: rb_volume
+      - node_sh:
+          on: app-dev
+          cmd: |
+            set -e
+            c=$(docker ps --filter status=running --format '{{.Names}}' | grep -x -- '.*-db-proof-xfer-rb')
+            printf '%s\n' \
+              'CREATE TABLE proof_transfer (id integer PRIMARY KEY, payload text NOT NULL);' \
+              'INSERT INTO proof_transfer SELECT i, md5(i::text) FROM generate_series(1, 5000) AS i;' |
+              docker exec -i --user postgres "$c" psql -X -U postgres -v ON_ERROR_STOP=1 -q
+            docker exec --user postgres "$c" psql -X -U postgres -tAc "SELECT count(*) || ':' || md5(string_agg(id || '=' || payload, ',' ORDER BY id)) FROM proof_transfer"
+          contains: ["5000:"]
+          save_stdout: rb_digest
+      - api:
+          method: GET
+          path: database-servers/proof-xfer-rb
+          save: {data.address: rb_address}
+          expect:
+            status: 200
+            json:
+              - {path: data.node, equals: app-dev}
+              - {path: data.status, equals: active}
+      - node_sh:
+          on: app-dev
+          cmd: incus exec --project orbit-instances "${inst.container}" -- grep -E '^DB_HOST=' /srv/workspace/.env
+          save_stdout: rb_env_before
+      # A volume the transfer did not make, under the name the import would restore into.
+      - node_sh:
+          on: app-prod
+          cmd: docker volume create --label proof.planted=1 "${rb_volume}"
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: database-servers/proof-xfer-rb/transfer
+              body: {node: app-prod}
+              operation_seconds: 900
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: failed}
+                  - {path: error_code, equals: database.server_transfer_destination_exists}
+        expect:
+          - api:
+              method: GET
+              path: database-servers/proof-xfer-rb
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.node, equals: app-dev}
+                  - {path: data.status, equals: active}
+                  - {path: data.address, equals: "${rb_address}"}
+          # The source runs again on its untouched volume with every row.
+          - node_sh:
+              on: app-dev
+              cmd: |
+                set -e
+                c=$(docker ps --filter status=running --format '{{.Names}}' | grep -x -- '.*-db-proof-xfer-rb')
+                docker exec --user postgres "$c" psql -X -U postgres -tAc "SELECT count(*) || ':' || md5(string_agg(id || '=' || payload, ',' ORDER BY id)) FROM proof_transfer"
+              contains: ["${rb_digest}"]
+          # The destination keeps the volume it held before and runs nothing for the slug.
+          - node_sh:
+              on: app-prod
+              cmd: |
+                set -e
+                docker volume inspect -f '{{index .Labels "proof.planted"}}' "${rb_volume}"
+                if docker ps -a --format '{{.Names}}' | grep -qx -- '.*-db-proof-xfer-rb'; then echo destination-container-left; exit 1; fi
+                echo destination-clean
+              contains: ["1", destination-clean]
+          - node_sh:
+              on: app-dev
+              cmd: incus exec --project orbit-instances "${inst.container}" -- grep -E '^DB_HOST=' /srv/workspace/.env
+              contains: ["${rb_env_before}"]
+      - act:
+          - node_sh:
+              on: app-prod
+              cmd: docker volume rm "${rb_volume}"
+          - api:
+              method: POST
+              path: database-servers/proof-xfer-rb/transfer
+              body: {node: app-prod}
+              operation_seconds: 900
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.destination, equals: app-prod}
+                  - {path: result.instances, equals: 1}
+        expect:
+          - api:
+              method: GET
+              path: database-servers/proof-xfer-rb
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.node, equals: app-prod}
+                  - {path: data.status, equals: active}
+          - node_sh:
+              on: app-prod
+              cmd: |
+                set -e
+                c=$(docker ps --filter status=running --format '{{.Names}}' | grep -x -- '.*-db-proof-xfer-rb')
+                docker exec --user postgres "$c" psql -X -U postgres -tAc "SELECT count(*) || ':' || md5(string_agg(id || '=' || payload, ',' ORDER BY id)) FROM proof_transfer"
+              contains: ["${rb_digest}"]
+          - node_sh:
+              on: app-dev
+              cmd: |
+                set -e
+                names=$(docker ps -a --format '{{.Names}}')
+                vols=$(docker volume ls -q)
+                if printf '%s\n' "$names" | grep -qx -- '.*-db-proof-xfer-rb'; then echo source-container-left; exit 1; fi
+                if printf '%s\n' "$vols" | grep -qx -- '.*-proof-xfer-rb-data'; then echo source-volume-left; exit 1; fi
+                echo source-retired
+              contains: [source-retired]
+
+  - id: transfer-and-instance-operations-refuse-each-other
+    batch: database-pair
+    exclusive: true
+    covers: [refused, conflict, overlap, busy]
+    timeout: 2400
+    summary: >-
+      A transfer is refused with 409 instance.lifecycle_busy while an attached Instance runs an Operation. While the
+      server transfers it shows `transferring`; instance:transfer of the attached Instance and instance:database:add of
+      another database on the server return 409 database.server_busy, and a second transfer returns 409
+      database.server_inactive, all without an Operation. The held transfer then finishes on app-prod.
+    setup:
+      - api:
+          method: POST
+          path: database-servers
+          body: {slug: proof-xfer-busy, node: app-dev, port: 15434}
+          operation_seconds: 300
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: proof-xfer-busy-db, server: proof-xfer-busy}
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: database-connections
+          body: {slug: proof-xfer-busy-db2, server: proof-xfer-busy}
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - project_fixture: {as: proj, type: laravel-package}
+      - instance_fixture: {as: inst, project: "${proj.slug}", name: default}
+      - project_fixture: {as: other_proj, type: laravel-package}
+      - instance_fixture: {as: other, project: "${other_proj.slug}", name: default}
+      - api:
+          method: PUT
+          path: "instances/${inst.id}/database-connections/proof-xfer-busy-db"
+          body: {}
+          operation_seconds: 180
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+    stages:
+      # Forward: an attached Instance's running Operation (a sleep held by the paused agent) blocks the transfer.
+      - act:
+          - agent_pause: {on: app-dev, paused: true}
+          - api:
+              method: POST
+              path: "instances/${inst.id}/sleep"
+              save: {data.id: sleep_op}
+              expect: {status: 202}
+          - api:
+              method: POST
+              path: database-servers/proof-xfer-busy/transfer
+              body: {node: app-prod}
+              expect: {status: 409, code: instance.lifecycle_busy, request: none}
+          - agent_pause: {on: app-dev, paused: false}
+        expect:
+          - api:
+              method: GET
+              path: "operations/${sleep_op}"
+              until_seconds: 300
+              expect:
+                status: 200
+                json:
+                  - {path: data.status, equals: succeeded}
+          - api:
+              method: GET
+              path: database-servers/proof-xfer-busy
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.node, equals: app-dev}
+                  - {path: data.status, equals: active}
+      # Reverse: with the destination's agent paused the transfer holds at the import, and the Instance side refuses.
+      - act:
+          - api:
+              method: POST
+              path: "instances/${inst.id}/wake"
+              operation_seconds: 300
+              expect:
+                status: 202
+                operation: [{path: status, equals: succeeded}]
+          - agent_pause: {on: app-prod, paused: true}
+          - api:
+              method: POST
+              path: database-servers/proof-xfer-busy/transfer
+              body: {node: app-prod}
+              save: {data.id: xfer_op}
+              expect:
+                status: 202
+                json:
+                  - {path: data.kind, equals: database_server.transfer}
+          - api:
+              method: GET
+              path: database-servers/proof-xfer-busy
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: transferring}
+          - api:
+              method: POST
+              path: "instances/${inst.id}/transfer"
+              body: {node: app-dev}
+              expect: {status: 409, code: database.server_busy, request: none}
+          - api:
+              method: PUT
+              path: "instances/${other.id}/database-connections/proof-xfer-busy-db2"
+              body: {}
+              expect: {status: 409, code: database.server_busy, request: none}
+          - api:
+              method: POST
+              path: database-servers/proof-xfer-busy/transfer
+              body: {node: app-prod}
+              expect: {status: 409, code: database.server_inactive, request: none}
+          - agent_pause: {on: app-prod, paused: false}
+        expect:
+          - api:
+              method: GET
+              path: "operations/${xfer_op}"
+              until_seconds: 900
+              expect:
+                status: 200
+                json:
+                  - {path: data.status, equals: succeeded}
+          - api:
+              method: GET
+              path: database-servers/proof-xfer-busy
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.node, equals: app-prod}
+                  - {path: data.status, equals: active}
+          - node_sh:
+              on: app-dev
+              cmd: |
+                set -e
+                names=$(docker ps -a --format '{{.Names}}')
+                vols=$(docker volume ls -q)
+                if printf '%s\n' "$names" | grep -qx -- '.*-db-proof-xfer-busy'; then echo source-container-left; exit 1; fi
+                if printf '%s\n' "$vols" | grep -qx -- '.*-proof-xfer-busy-data'; then echo source-volume-left; exit 1; fi
+                echo source-retired
+              contains: [source-retired]
