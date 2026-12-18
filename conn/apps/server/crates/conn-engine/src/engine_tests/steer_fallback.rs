@@ -2374,10 +2374,11 @@ async fn drop_waits_for_steer_fallback_after_final_ownership_check() {
 #[tokio::test(flavor = "current_thread")]
 async fn promote_to_steer_while_target_is_preparing_sets_steer_when_ready_and_promotes_first() {
     let db = TempDb::new("promote-preparing-steer-when-ready");
-    let (engine, _provider) = open_with(&db, FakeProvider::new("claudeAgent"));
+    // Hold the effect worker deterministically so `run:t1:1` cannot start its provider turn
+    // before `c3`, `c4`, and `promote-preparing` are dispatched.
+    let engine = open_held(&db);
     dispatch(&engine, create("t1", "c1")).await;
 
-    // All commands land before the turn's start effect runs, so `run:t1:1` is still `starting`.
     dispatch(&engine, message("t1", "c2", "hang")).await;
     dispatch(
         &engine,

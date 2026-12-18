@@ -466,6 +466,7 @@
               "api/task/finish",
               "api/task/cancel",
               "api/task/complete",
+              "api/task/archive",
               "api/task/request-changes",
               "api/task/resolve-conflicts",
               "api/task/wake",

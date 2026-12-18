@@ -23228,6 +23228,74 @@
         }
       }
     },
+    "/api/v1/tasks/{task}/archive": {
+      "parameters": [
+        {
+          "name": "task",
+          "in": "path",
+          "required": true,
+          "description": "The top-level task ID.",
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      ],
+      "post": {
+        "operationId": "task-archive",
+        "summary": "Archive an ended task",
+        "tags": [
+          "Tasks"
+        ],
+        "description": "Archives a `completed`, `failed` or `cancelled` task: in one transaction under the task lock, records `archived_at` and permanently deletes the task's temporary, redacted conversation history (the message content and tool activity of every recorded conversation of every agent, subtask and attempt, and every child thread captured under them). The task record, agent and conversation metadata, usage and costs, line diffs, delivery and review receipts, findings, Gateway checks, pull request and retained revision remain. This cannot be undone. Orbit never archives a task by itself. Repeating it returns the same archived task: `archived_at` keeps its first value and no event is sent. Once archived, the Gateway refuses every new conversation export for the task. One `task.updated` event, naming the task only, follows the commit. Not the same as `task:destroy`.",
+        "responses": {
+          "200": {
+            "description": "The archived task, as `task:show` returns it, with `archived_at` set.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Task"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The extension is off (`extension.disabled`), another task step holds the task (`extension.busy`), the record is a subtask (`tasks.subtask_lifecycle`), or the task has not ended (`tasks.not_archivable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid task ID (`validation_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/tasks/{task}/request-changes": {
       "parameters": [
         {
@@ -34261,7 +34329,8 @@
           "subtasks",
           "todo_readiness",
           "ready_at",
-          "start_waiting"
+          "start_waiting",
+          "archived_at"
         ],
         "properties": {
           "id": {
@@ -34464,6 +34533,14 @@
           "evidence": {
             "$ref": "#/components/schemas/TaskEvidence",
             "description": "Only on `task:show` (`GET /api/v1/tasks/{task}`) and its MCP tool, never on `task:list` rows."
+          },
+          "archived_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When `task:archive` deleted the task's temporary conversation history; `null` until then. Orbit never archives a task by itself."
           },
           "hub": {
             "type": "object",

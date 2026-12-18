@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
 };
 
@@ -168,11 +168,11 @@ fn is_internal_checkpoint_path(path: &Path) -> bool {
 struct CleanState {
     ref_name: String,
     head_fp: Vec<u8>,
+    generation: u64,
 }
 
 struct WatchedWorkspace {
     _watcher: RecommendedWatcher,
-    dirty: Arc<AtomicBool>,
     generation: Arc<AtomicU64>,
     clean: Option<CleanState>,
     last_used: u64,
@@ -236,13 +236,12 @@ impl WorkspaceDirtyTracker {
         {
             state.workspaces.remove(&oldest);
         }
-        let (watcher, dirty, generation) = built;
+        let (watcher, generation) = built;
         let token = generation.load(Ordering::Acquire);
         state.workspaces.insert(
             root,
             WatchedWorkspace {
                 _watcher: watcher,
-                dirty,
                 generation,
                 clean: None,
                 last_used: tick,
@@ -251,11 +250,9 @@ impl WorkspaceDirtyTracker {
         Some(token)
     }
 
-    fn build_watcher(root: &Path) -> Option<(RecommendedWatcher, Arc<AtomicBool>, Arc<AtomicU64>)> {
+    fn build_watcher(root: &Path) -> Option<(RecommendedWatcher, Arc<AtomicU64>)> {
         let git_dir = resolve_git_dir(root)?;
-        let dirty = Arc::new(AtomicBool::new(true));
         let generation = Arc::new(AtomicU64::new(1));
-        let dirty_cb = Arc::clone(&dirty);
         let gen_cb = Arc::clone(&generation);
         let mut watcher = RecommendedWatcher::new(
             move |res: Result<Event, notify::Error>| {
@@ -273,7 +270,6 @@ impl WorkspaceDirtyTracker {
                     Err(_) => true,
                 };
                 if mark_dirty {
-                    dirty_cb.store(true, Ordering::Release);
                     gen_cb.fetch_add(1, Ordering::AcqRel);
                 }
             },
@@ -301,7 +297,7 @@ impl WorkspaceDirtyTracker {
                 let _ = watcher.watch(&git_dir, RecursiveMode::NonRecursive);
             }
         }
-        Some((watcher, dirty, generation))
+        Some((watcher, generation))
     }
 
     /// Marks `cwd` clean at `ref_name` iff no filesystem event occurred since `gen_before`.
@@ -319,15 +315,14 @@ impl WorkspaceDirtyTracker {
         };
         if entry.generation.load(Ordering::Acquire) != gen_before {
             // Files changed while git capture was running; stay conservatively dirty.
-            entry.dirty.store(true, Ordering::Release);
             entry.clean = None;
             return;
         }
         entry.clean = Some(CleanState {
             ref_name: ref_name.to_owned(),
             head_fp,
+            generation: gen_before,
         });
-        entry.dirty.store(false, Ordering::Release);
     }
 
     /// Marks `cwd` explicitly dirty (e.g. after rollback or external mutation).
@@ -335,7 +330,6 @@ impl WorkspaceDirtyTracker {
         let root = Self::canonical(cwd);
         let mut state = lock(&self.state);
         if let Some(entry) = state.workspaces.get_mut(&root) {
-            entry.dirty.store(true, Ordering::Release);
             entry.generation.fetch_add(1, Ordering::AcqRel);
             entry.clean = None;
         }
@@ -348,7 +342,7 @@ impl WorkspaceDirtyTracker {
             return false;
         }
         let root = Self::canonical(cwd);
-        let expected_fp = {
+        let (expected_fp, generation, clean_gen) = {
             let mut state = lock(&self.state);
             state.tick = state.tick.wrapping_add(1);
             let tick = state.tick;
@@ -356,17 +350,28 @@ impl WorkspaceDirtyTracker {
                 return false;
             };
             entry.last_used = tick;
-            if entry.dirty.load(Ordering::Acquire) {
-                return false;
-            }
             match &entry.clean {
-                Some(clean) if clean.ref_name == expected_ref => clean.head_fp.clone(),
+                Some(clean)
+                    if clean.ref_name == expected_ref
+                        && entry.generation.load(Ordering::Acquire) == clean.generation =>
+                {
+                    (
+                        clean.head_fp.clone(),
+                        Arc::clone(&entry.generation),
+                        clean.generation,
+                    )
+                }
                 _ => return false,
             }
         };
-        // Fast non-subprocess verification of `.git/HEAD` + branch ref bytes.
+        // Fast non-subprocess verification of `.git/HEAD` + branch ref bytes, plus a post-I/O
+        // generation check so an edit arriving during fingerprint read cannot pass as clean.
         match read_head_fingerprint(&root) {
-            Some(current_fp) if current_fp == expected_fp => true,
+            Some(current_fp)
+                if current_fp == expected_fp && generation.load(Ordering::Acquire) == clean_gen =>
+            {
+                true
+            }
             _ => {
                 self.mark_dirty(&root);
                 false
@@ -435,13 +440,36 @@ mod tests {
         }
         assert!(saw_dirty, "file edit must invalidate clean state");
 
-        // Re-record clean, then perform an external git commit -> immediate HEAD mismatch.
-        let token2 = tracker.begin_capture(&root).await;
-        tracker.record_clean(&root, "refs/t3/ordinal/2", token2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn git_commit_invalidates_clean_state_immediately_via_head_fingerprint() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "conn-dirty-watch-head-{}-{stamp}",
+            std::process::id(),
+        ));
+        init_git_repo(&root);
+        let tracker = WorkspaceDirtyTracker::default();
+
+        let token = tracker.begin_capture(&root).await;
+        assert!(token.is_some());
+        tracker.record_clean(&root, "refs/t3/ordinal/2", token);
         assert!(tracker.baseline_is_clean(&root, "refs/t3/ordinal/2"));
 
         let status = Command::new("git")
-            .args(["-c", "commit.gpgsign=false", "commit", "-aqm", "second"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-qm",
+                "second",
+            ])
             .current_dir(&root)
             .env("GIT_AUTHOR_NAME", "test")
             .env("GIT_AUTHOR_EMAIL", "test@local")
@@ -453,6 +481,46 @@ mod tests {
         assert!(
             !tracker.baseline_is_clean(&root, "refs/t3/ordinal/2"),
             "external git commit must invalidate clean state immediately via HEAD fingerprint"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn generation_bump_invalidates_recorded_clean_state_without_lost_update() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "conn-dirty-watch-gen-{}-{stamp}",
+            std::process::id(),
+        ));
+        init_git_repo(&root);
+        let tracker = WorkspaceDirtyTracker::default();
+
+        let token = tracker.begin_capture(&root).await;
+        assert!(token.is_some());
+        tracker.record_clean(&root, "refs/t3/ordinal/1", token);
+        assert!(tracker.baseline_is_clean(&root, "refs/t3/ordinal/1"));
+
+        // Simulate a watcher callback bumping generation concurrently with or after record_clean.
+        let canon = WorkspaceDirtyTracker::canonical(&root);
+        let gen_arc = {
+            let state = lock(&tracker.state);
+            Arc::clone(&state.workspaces[&canon].generation)
+        };
+        gen_arc.fetch_add(1, Ordering::AcqRel);
+        assert!(
+            !tracker.baseline_is_clean(&root, "refs/t3/ordinal/1"),
+            "generation mismatch must always invalidate clean state"
+        );
+
+        // Stale capture token cannot overwrite the bumped generation back to clean.
+        tracker.record_clean(&root, "refs/t3/ordinal/1", token);
+        assert!(
+            !tracker.baseline_is_clean(&root, "refs/t3/ordinal/1"),
+            "stale capture token must be rejected after generation bump"
         );
 
         let _ = std::fs::remove_dir_all(&root);

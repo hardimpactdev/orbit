@@ -42,6 +42,13 @@ impl Session {
             .header("mcp-protocol-version", MCP_VERSION)
     }
 
+    /// A `GET` of the Orbit route `path` (from `/api/orbit/`), with this session's token.
+    pub(super) fn orbit_get(&self, http: &Client, path: &str) -> RequestBuilder {
+        http.get(format!("{}/api/orbit/{path}", self.origin))
+            .bearer_auth(self.token.as_str())
+            .header("accept", "application/json")
+    }
+
     pub(super) async fn events(
         &self,
         http: &Client,
