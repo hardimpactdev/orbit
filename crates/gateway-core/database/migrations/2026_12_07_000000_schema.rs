@@ -852,6 +852,43 @@ async fn ensure_clusters(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     ] {
         tx.query(statement).statement().await?;
     }
+    ensure_cluster_routing_mode(tx).await
+}
+
+/// The explicit Cluster routing mode (`2026_12_18_120000_cluster_routing_mode`), also for a database whose Cluster
+/// records this schema just created. Existing Clusters read as `router`.
+pub(crate) async fn ensure_cluster_routing_mode(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    let has_clusters = tx
+        .query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'clusters'")
+        .scalar::<i64>()
+        .await?
+        .is_some();
+    if !has_clusters {
+        return Ok(());
+    }
+    let has_mode = tx
+        .query("SELECT 1 FROM pragma_table_info('clusters') WHERE name = 'routing_mode'")
+        .scalar::<i64>()
+        .await?
+        .is_some();
+    if !has_mode {
+        tx.query(
+            "ALTER TABLE clusters ADD COLUMN routing_mode TEXT NOT NULL DEFAULT 'router'
+                CHECK (routing_mode IN ('router', 'direct'))",
+        )
+        .statement()
+        .await?;
+    }
+    tx.query(
+        "CREATE TABLE IF NOT EXISTS vpn_cluster_direct_answers (
+            cluster_id  INTEGER PRIMARY KEY REFERENCES clusters (id) ON DELETE CASCADE,
+            names       TEXT NOT NULL,
+            lan_members TEXT NOT NULL,
+            updated_at  TEXT NOT NULL
+        )",
+    )
+    .statement()
+    .await?;
     Ok(())
 }
 

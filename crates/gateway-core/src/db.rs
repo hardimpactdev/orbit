@@ -527,7 +527,8 @@ pub async fn get_role(node: &str, role: &str) -> Result<Option<Role>> {
 /// Another node holding `role`, ordered by name, or `None` when no other node holds it.
 /// Counts every non-`failed` role (including `active`, in-flight `pending`, and `removing`) and
 /// any role on a node that has checked in (`Node::has_checked_in`), so a `failed` role left by a
-/// failed enrollment on a node that never checked in does not block the fleet.
+/// failed enrollment on a node that never checked in does not block the fleet. `nats` counts every
+/// row: the `node_roles_single_nats` index ([`broker::NATS_SINGLETON_INDEX`]) keeps one at most.
 pub async fn other_role_holder(role: &str, exclude_node: &str) -> Result<Option<String>> {
     sql("SELECT r.node
          FROM node_roles r
@@ -538,6 +539,7 @@ pub async fn other_role_holder(role: &str, exclude_node: &str) -> Result<Option<
              r.status != 'failed'
              OR n.seal_key IS NOT NULL
              OR n.version IS NOT NULL
+             OR r.role = 'nats'
            )
          ORDER BY r.node
          LIMIT 1")?

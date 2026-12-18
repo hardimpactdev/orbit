@@ -409,7 +409,7 @@ class InterfaceTests(unittest.TestCase):
     def test_package_roles_follow_the_agents_role_table(self):
         every, mapped = rp.package_roles(fx.REPOSITORY, BASE)
         self.assertEqual(mapped["caddy"], CADDY_ROLES)
-        self.assertEqual(every, ["app-dev", "app-prod", "database", "gateway", "ingress", "nats", "vpn", "websocket"])
+        self.assertEqual(every, ["app-dev", "app-prod", "database", "dns", "gateway", "ingress", "nats", "vpn", "websocket"])
 
     def test_the_cli_prints_the_preview_and_refuses_with_status_1(self):
         script = Path(rp.__file__).resolve()

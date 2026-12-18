@@ -165,12 +165,12 @@ async fn desired(
     let mut imported_peers = store::peers().await?;
     let routes = store::private_routes().await?;
     let clusters = db::clusters::list().await?;
-    let routed_members: BTreeSet<_> = clusters
-        .iter()
-        .filter(|cluster| cluster.state == db::clusters::State::Active && cluster.router.is_some())
-        .flat_map(|cluster| &cluster.nodes)
-        .collect();
+    // A member of an active Cluster answers its private names only through the Cluster's stored answers: its Router's,
+    // or the proved direct answers `cluster:mode:set` recorded. Without either (no Router, a failed or forcibly
+    // cleared one), its Routes publish nothing rather than an unproved direct route.
+    let routed_members = cluster_members(&clusters);
     let answers = store::cluster_answers().await?;
+    let direct = store::direct_answers().await?;
     let dns = zone::build(&zone::Facts {
         domain: settings.domain.clone(),
         nodes: nodes
@@ -195,6 +195,7 @@ async fn desired(
             .map(|r| (r.domain.clone(), r.node.clone()))
             .collect(),
         clusters: answers,
+        direct,
         clustered_nodes: clusters
             .iter()
             .flat_map(|c| c.nodes.iter().cloned())
@@ -236,6 +237,15 @@ async fn desired(
         zone: dns,
         domains,
     })
+}
+
+/// The members of active Clusters, whose private Routes only a stored Cluster answer may publish.
+fn cluster_members(clusters: &[db::clusters::Cluster]) -> BTreeSet<&String> {
+    clusters
+        .iter()
+        .filter(|cluster| cluster.state == db::clusters::State::Active)
+        .flat_map(|cluster| &cluster.nodes)
+        .collect()
 }
 
 async fn peer_policy(hub: &Hub) -> Result<PeerPolicy, JobError> {
@@ -715,15 +725,31 @@ pub async fn cluster_dns_ready() -> Result<(), JobError> {
 }
 
 pub(crate) fn validate_cluster_dns(answer: &zone::ClusterAnswer) -> Result<(), JobError> {
-    if answer
-        .tld
-        .iter()
-        .chain(&answer.names)
-        .any(|n| !zone::valid_name(n.strip_prefix("*.").unwrap_or(n)))
-    {
+    validate_names(answer.tld.iter().chain(&answer.names))
+}
+
+fn validate_names<'a>(mut names: impl Iterator<Item = &'a String>) -> Result<(), JobError> {
+    if names.any(|n| !zone::valid_name(n.strip_prefix("*.").unwrap_or(n))) {
         return Err(JobError::coded(
             "cluster.dns_invalid",
             "The Cluster has an invalid DNS name.",
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a direct answer with an invalid or doubly owned name: each name needs exactly one identifiable owner.
+pub(crate) fn validate_direct_dns(answer: &zone::DirectAnswer) -> Result<(), JobError> {
+    validate_names(answer.names.iter().map(|n| &n.name))?;
+    let mut seen = BTreeSet::new();
+    if answer
+        .names
+        .iter()
+        .any(|n| !seen.insert(zone::normalize(&n.name)))
+    {
+        return Err(JobError::coded(
+            "cluster.direct_owner_ambiguous",
+            "Two members claim the same private name.",
         ));
     }
     Ok(())
@@ -741,9 +767,73 @@ pub async fn cluster_dns_switch(state: &AppState, answer: &zone::ClusterAnswer) 
     validate_cluster_dns(answer)?;
     let _claim = claim(state).await;
     cluster_dns_ready().await?;
-    store::set_cluster_answer(answer, Utc::now())
+    let now = Utc::now();
+    db::transaction(async |_| {
+        // The Router's answer replaces any direct answers in the same snapshot.
+        store::delete_direct_answer(answer.cluster_id).await?;
+        store::set_cluster_answer(answer, now).await
+    })
+    .await
+    .map_err(db_err)?;
+    publish_claimed(state, Push::Changed).await
+}
+
+/// Publishes a Cluster's proved direct answers in place of its Router's, in one hub update. Call only after every
+/// name passed its probes: this is the only writer of direct answers.
+pub async fn cluster_dns_direct(state: &AppState, answer: &zone::DirectAnswer) -> JobResult {
+    validate_direct_dns(answer)?;
+    let _claim = claim(state).await;
+    cluster_dns_ready().await?;
+    let now = Utc::now();
+    db::transaction(async |_| {
+        store::delete_cluster_answer(answer.cluster_id).await?;
+        store::set_direct_answer(answer, now).await
+    })
+    .await
+    .map_err(db_err)?;
+    publish_claimed(state, Push::Changed).await
+}
+
+/// A Cluster's stored answers: its Router's, and its proved direct ones.
+pub type StoredAnswers = (Option<zone::ClusterAnswer>, Option<zone::DirectAnswer>);
+
+pub async fn cluster_dns_stored(cluster: i64) -> Result<StoredAnswers, JobError> {
+    let router = store::cluster_answers()
         .await
-        .map_err(db_err)?;
+        .map_err(db_err)?
+        .into_iter()
+        .find(|a| a.cluster_id == cluster);
+    let direct = store::direct_answers()
+        .await
+        .map_err(db_err)?
+        .into_iter()
+        .find(|a| a.cluster_id == cluster);
+    Ok((router, direct))
+}
+
+/// Restores a Cluster's stored answers exactly and republishes them: the rollback of a rejected cutover.
+pub async fn cluster_dns_restore(
+    state: &AppState,
+    cluster: i64,
+    answers: &StoredAnswers,
+) -> JobResult {
+    let _claim = claim(state).await;
+    cluster_dns_ready().await?;
+    let now = Utc::now();
+    db::transaction(async |_| {
+        match &answers.0 {
+            Some(answer) => store::set_cluster_answer(answer, now).await?,
+            None => {
+                store::delete_cluster_answer(cluster).await?;
+            }
+        }
+        match &answers.1 {
+            Some(answer) => store::set_direct_answer(answer, now).await,
+            None => store::delete_direct_answer(cluster).await.map(|_| ()),
+        }
+    })
+    .await
+    .map_err(db_err)?;
     publish_claimed(state, Push::Changed).await
 }
 
@@ -751,9 +841,12 @@ pub async fn cluster_dns_switch(state: &AppState, answer: &zone::ClusterAnswer) 
 pub async fn cluster_dns_withdraw(state: &AppState, cluster: i64) -> JobResult {
     let _claim = claim(state).await;
     cluster_dns_ready().await?;
-    store::delete_cluster_answer(cluster)
-        .await
-        .map_err(db_err)?;
+    db::transaction(async |_| {
+        store::delete_cluster_answer(cluster).await?;
+        store::delete_direct_answer(cluster).await
+    })
+    .await
+    .map_err(db_err)?;
     publish_claimed(state, Push::Changed).await
 }
 
@@ -776,3 +869,6 @@ pub fn address_matches_network(address: HubAddress) -> bool {
     network.matches_vpn_subnet(address.subnet)
         && network.address(&address.address.to_string()) == Some(IpAddr::V4(address.address))
 }
+
+#[cfg(test)]
+mod tests;

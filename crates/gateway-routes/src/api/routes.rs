@@ -333,6 +333,15 @@ pub async fn guard_private_routing(node: &str) -> ApiResult<bool> {
                 "The Cluster is changing.",
             ));
         }
+        if cluster.state == db::clusters::State::Active
+            && cluster.mode == db::clusters::Mode::Direct
+        {
+            // Direct answers publish only names proved at cutover: a new or changed name needs Router mode first.
+            return Err(ApiError::conflict(
+                "cluster.direct_mode_active",
+                "The Cluster serves its private names directly. Switch it to Router mode with cluster:mode:set first.",
+            ));
+        }
         if cluster.state == db::clusters::State::Active && cluster.active_router().is_none() {
             return Err(ApiError::conflict(
                 "route.router_required",

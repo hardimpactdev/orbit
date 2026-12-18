@@ -270,7 +270,7 @@ async fn hub_state(
     if readiness.is_some_and(|r| r.ready) {
         hub.available_actions.push(TaskAction::MoveToTodo);
     }
-    if lifecycle::check_start(task, instance).is_ok()
+    if lifecycle::check_start(task, instance).await.is_ok()
         && (instance.is_some()
             || match runner {
                 Some(runner) => runner::admit(host, runner, task.project_id).await.is_ok(),

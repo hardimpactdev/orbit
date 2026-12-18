@@ -1,0 +1,109 @@
+sequenceDiagram
+  %% command: cluster:mode:set
+  %% kind: cluster.mode_set
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane R icon=server pill=router tone=green
+  %% lane M icon=server pill=members tone=amber
+  %% lane V icon=server pill=dns tone=purple
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant R as Router<br/>orbit-agent · Caddy
+  participant M as Members<br/>orbit-agent · Caddy
+  participant V as VPN hub<br/>private DNS
+  C->>GW: cluster:mode:set<br/>PUT /api/v1/clusters/{cluster}/mode
+  %%> Request:
+  %%> - `PUT /api/v1/clusters/{cluster}/mode` with `{"mode": "direct"}`, or `{"mode": "router", "router": "<node>"}` to leave direct mode
+  %%> - MCP: `tools/call cluster-mode-set`
+  Note over GW: Authenticate and check the explicit mode<br/>active Cluster · settled routing · members online
+  %%> Requirements:
+  %%> - WireGuard peer identity and Gateway access (`403`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409` on mismatch)
+  %%> - `mode` is `router` or `direct`; `router` names the Router and `direct` takes none (`422 validation.failed`)
+  %%> - the Cluster exists (`404 not_found`) and is active (`409 cluster.inactive`)
+  %%> - `direct`: the Cluster has no TLD, a catch-all no single member owns (`409 cluster.direct_tld_ambiguous`), and every member is online (`409 node.unreachable`)
+  %%> - `router`: the node is a managed Linux member with a WireGuard IPv4 address (`409 cluster.router_node_invalid`) and is online (`409 node.unreachable`)
+  %%> - no unfinished Router or mode change other than this one's own retry (`409 cluster.router_transition_conflict`), no member Operation or removal (`409`), and no private Route publication in progress (`409 cluster.router_busy`)
+  %%> - a missing, failed or cleared Router never selects `direct`: only this request does
+  alt refused
+    GW--xC: Error reply<br/>403 · 404 · 409 · 422
+    %%> Failure:
+    %%> - starts no Operation and changes no node or DNS answer
+  else already in the requested mode
+    GW-->>C: 200 OK<br/>meta.skipped: cluster.mode_unchanged
+  else admitted
+    Note over GW: Start Operation<br/>cluster.mode_set · status: running
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    alt router to direct
+      GW->>M: Capability probe on every member<br/>cluster.router_probe · direct_client_policy
+      alt a Technician lacks the capability
+        M--xGW: no direct_client_policy
+        Note over GW: Refuse by capability<br/>nothing changed · failed
+        %%> Failure:
+        %%> - fails with `cluster.direct_capability_missing` before any member changes; a Technician is judged by its reported capability, never its version
+      else every member is capable
+        Note over GW: Record staging<br/>Router mode and DNS stay selected
+        GW->>M: Stage a deny-all direct policy<br/>cluster.caddy_configure · Router still allowed
+        GW->>M: Probe each name from its owner<br/>port 443 · Fleet Root CA · expect denied
+        GW->>M: Stage the direct-client policy<br/>WireGuard network · member LANs · Router still allowed
+        GW->>R: Add the policy to the Router's own names<br/>proxies kept
+        GW->>M: Probe each name on every published address<br/>port 443 · Fleet Root CA · expect allowed
+        %%> What it does:
+        %%> - every probe opens TLS to `<owner WireGuard>:443` and `<owner LAN>:443`, sends the name as SNI, trusts only the Fleet Root CA, and checks the HTTP access decision with a spoofed `X-Forwarded-For`
+        %%> - a wildcard Route probes a representative name under its one owner
+        alt a probe fails
+          M--xGW: route.probe_failed
+          Note over GW: Restore Router-only access<br/>Router mode and DNS kept · failed
+          %%> Failure:
+          %%> - restores member access to the Router alone and keeps the Router selection and DNS answers
+        else every name is proved
+          Note over GW: Record direct<br/>router_status: withdrawing · retiring: Router
+          GW->>V: Publish proved per-name answers<br/>name → owner WireGuard · LAN
+          alt the hub refuses or times out
+            V--xGW: vpn.apply_failed
+            Note over GW: Restore stored DNS and Router access<br/>Router mode kept · failed
+            %%> Failure:
+            %%> - restores the stored Router answers, member access to the Router alone and the Router selection
+          else DNS acknowledged
+            V-->>GW: applied
+            Note over GW: Wait for cached answers to expire<br/>DNS TTL + 1 s
+            GW->>M: Remove Router trust<br/>direct-client policy only
+            GW->>R: Withdraw the Router's proxies<br/>best-effort unless it owns names
+            Note over GW: Record direct<br/>router: none · succeeded
+            %%> Result:
+            %%> - `mode`, `dns` (the hub's answer), and `withdrawn`
+            %%> Retry:
+            %%> - if publication, rollback or cleanup is interrupted, the Cluster stays in `direct` mode with `router_status: withdrawing`; run the same request again: it proves capability and every name again (the deny check too unless the hub already serves exactly these direct answers) with the retiring Router still serving, publishes the proved answers, and only then withdraws the Router; a refused publication stores the hub's prior answers again
+          end
+        end
+      end
+    else direct to router
+      GW->>R: cluster.router_prepare<br/>Fleet Root CA · leaf certificates
+      Note over GW: Record staging<br/>direct mode and DNS stay selected
+      GW->>M: Allow the Router beside direct clients<br/>cluster.caddy_configure · member_sources
+      GW->>R: Load Cluster sites<br/>cluster.caddy_configure on admin.sock
+      GW->>R: cluster.router_probe<br/>listeners on 443 · member upstreams
+      alt a probe fails
+        R--xGW: route.probe_failed
+        Note over GW: Restore direct-only access<br/>direct mode and DNS kept · failed
+      else every probe passes
+        Note over GW: Record Router<br/>router_status: activating
+        GW->>V: Publish the Router's answers<br/>Cluster names → Router WireGuard · LAN
+        alt the hub refuses or times out
+          V--xGW: vpn.apply_failed
+          Note over GW: Restore stored DNS and direct access<br/>direct mode kept · failed
+        else DNS acknowledged
+          V-->>GW: applied
+          Note over GW: Wait for cached answers to expire<br/>DNS TTL + 1 s
+          GW->>M: Remove direct access<br/>member_sources: Router only
+          Note over GW: Record Router<br/>router_status: active · succeeded
+          %%> Retry:
+          %%> - if cleanup fails after publication, the Cluster stays in `router` mode with `router_status: activating`; run the same request again, or recover with a forced `cluster:router:unset`, which never selects `direct`
+        end
+      end
+    end
+    loop poll after poll_after_seconds until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+      GW-->>C: status + result
+    end
+  end

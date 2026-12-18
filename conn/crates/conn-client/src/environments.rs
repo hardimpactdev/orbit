@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::{ClientEvent, Connection, ServerConfig};
+use crate::{ClientEvent, Connection, ServerConfig, StartOptions};
 
 /// Capacity of the shared, bounded [`EnvironmentEvent`] channel.
 const ENVIRONMENT_EVENT_CHANNEL_CAPACITY: usize = 2048;
@@ -84,9 +84,18 @@ impl EnvironmentSet {
     /// Connects to `target` with the shell and server-config streams subscribed. A connection the
     /// set already holds for that environment is closed and replaced (a renewed credential).
     pub fn connect(&mut self, target: EnvironmentTarget) -> Connection {
+        self.connect_with_options(target, StartOptions::default())
+    }
+
+    /// [`Self::connect`] with [`StartOptions`].
+    pub fn connect_with_options(
+        &mut self,
+        target: EnvironmentTarget,
+        options: StartOptions,
+    ) -> Connection {
         self.disconnect(&target.environment_id);
         let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
-        let (connection, events) = Connection::start(target.config, &self.rt);
+        let (connection, events) = Connection::start_with_options(target.config, &self.rt, options);
         connection.subscribe_shell_with_idle_subagents();
         connection.subscribe_server_config();
         let forwarder = self.rt.spawn(forward(

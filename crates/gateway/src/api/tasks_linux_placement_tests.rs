@@ -910,6 +910,8 @@ async fn linux_task_event_driven_wakeups_on_destroy_sleep_replica_settings_onlin
         .await
         .expect("destroy commit woke t_destroy");
     assert_eq!(c_destroy.node, "beast");
+    let created = wait_create_for(&s, c_destroy.id).await;
+    assert_eq!(created["status"], "succeeded", "{created}");
 
     // Wakeup 2: Sleep commit (`awake -> asleep` via agent power notice).
     let t_sleep = todo_task(&s, project).await;
@@ -924,11 +926,20 @@ async fn linux_task_event_driven_wakeups_on_destroy_sleep_replica_settings_onlin
         observed_at: Utc::now() + chrono::Duration::seconds(5),
     })
     .unwrap();
+    // The create's record says `succeeded` before its end releases the copy's lock (after commit), and a power
+    // notice for a held copy answers `ok: false` for the node to send it again.
     assert!(
-        orbit_gateway_core::power_notices::answer(&s, "beast", &notice)
-            .await
-            .ok
+        crate::operations::instances::wait_until_free(
+            &s,
+            c_destroy.id,
+            &crate::operations::instances::busy_kinds(),
+            std::time::Duration::from_secs(10),
+        )
+        .await,
+        "an Operation still holds the copy"
     );
+    let resp = orbit_gateway_core::power_notices::answer(&s, "beast", &notice).await;
+    assert!(resp.ok, "{resp:?}");
     settle_linux_wakeups().await;
     let c_sleep = task_copy(project, &t_sleep)
         .await
@@ -990,6 +1001,9 @@ async fn linux_task_event_driven_wakeups_on_destroy_sleep_replica_settings_onlin
         .await
         .expect("node online transition woke t_online");
     assert_eq!(c_online.node, "sabre");
+    // A create still running would mark the copy awake again after the SQL below.
+    let created = wait_create_for(&s, c_online.id).await;
+    assert_eq!(created["status"], "succeeded", "{created}");
 
     // Wakeup 6: Gateway restart recovery (`reconcile_runtime`).
     // Insert a persisted Linux FIFO waiting task directly (simulating a wait that survived restart
