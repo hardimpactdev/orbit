@@ -49,9 +49,34 @@ class PlannerTests(unittest.TestCase):
 
 class DeploymentTests(unittest.TestCase):
     def setUp(self):
-        self.api = self.enterContext(patch.object(gate.github, "api", return_value={"id": 42}))
+        self.recent_runs = []
+        self.sha_runs = {}
+        self.release_responses = None
+        self.api_paths = []
+
+        def fake_api(path):
+            self.api_paths.append(path)
+            if path == "releases/tags/builds-main":
+                if self.release_responses is not None:
+                    result = self.release_responses.pop(0)
+                    if isinstance(result, BaseException):
+                        raise result
+                    return result
+                return {"id": 42}
+            if path == "actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100":
+                if callable(self.recent_runs):
+                    return {"workflow_runs": self.recent_runs()}
+                return {"workflow_runs": list(self.recent_runs)}
+            if path.startswith("actions/workflows/ci.yml/runs?head_sha="):
+                sha = path.split("head_sha=", 1)[1].split("&", 1)[0]
+                runs = self.sha_runs.get(sha, [])
+                if callable(runs):
+                    runs = runs()
+                return {"workflow_runs": list(runs)}
+            raise AssertionError(f"unexpected api path: {path}")
+
+        self.api = self.enterContext(patch.object(gate.github, "api", side_effect=fake_api))
         self.assets = self.enterContext(patch.object(gate.github, "assets"))
-        self.pages = self.enterContext(patch.object(gate.github, "pages", return_value=[]))
         self.sleep = self.enterContext(patch.object(gate.time, "sleep"))
         self.plan = self.enterContext(patch.object(gate, "releases", side_effect=lambda sha:
                                                     [GATEWAY] if sha == OLD else []))
@@ -66,7 +91,7 @@ class DeploymentTests(unittest.TestCase):
         self.api.assert_not_called()
 
     def test_transient_server_error_during_poll(self):
-        self.pages.return_value = [{"workflow_runs": [{"head_sha": PARENT}]}]
+        self.recent_runs = [{"head_sha": PARENT, "status": "in_progress"}]
         error = subprocess.CalledProcessError(1, "gh", stderr="gh: Bad Gateway (HTTP 502)")
         self.assets.side_effect = [OLD_PAIRS, error, OLD_PAIRS + pair(GATEWAY, PARENT)]
         gate.wait_for_builds(CHAIN)
@@ -75,22 +100,45 @@ class DeploymentTests(unittest.TestCase):
     def test_parent_upload_in_two_parts(self):
         gateway = pair(GATEWAY, PARENT)
         self.assets.side_effect = [OLD_PAIRS, OLD_PAIRS + gateway[:1], OLD_PAIRS + gateway]
-        run = {"workflow_runs": [{"head_sha": PARENT}]}
-        self.pages.side_effect = [[{"workflow_runs": []}, run], [], [], [run]]
+        self.recent_runs = [{"head_sha": PARENT, "status": "in_progress"}]
         gate.wait_for_builds(CHAIN)
         self.assertEqual(self.sleep.call_args_list, [call(15), call(15)])
-        for status, query in zip(("queued", "in_progress"), self.pages.call_args_list):
-            self.assertIn(f"ci.yml/runs?branch=main&event=push&status={status}&", query.args[0])
+        run_queries = [p for p in self.api_paths if "ci.yml/runs" in p]
+        self.assertTrue(run_queries)
+        for query in run_queries:
+            self.assertNotIn("status=", query)
+
+    def test_non_queued_non_in_progress_status_still_waits(self):
+        self.recent_runs = [{"head_sha": PARENT, "status": "waiting"}]
+        self.assets.side_effect = [OLD_PAIRS, OLD_PAIRS + pair(GATEWAY, PARENT)]
+        gate.wait_for_builds(CHAIN)
+        self.sleep.assert_called_once_with(15)
+
+    def test_active_parent_omitted_from_branch_listing_recovered_by_head_sha(self):
+        # Simulates run 50342560083: branch listing omits or lags behind the active parent run,
+        # while the direct head_sha lookup still observes it in_progress.
+        self.recent_runs = []
+        self.sha_runs = {PARENT: [{"head_sha": PARENT, "status": "in_progress"}]}
+        self.assets.side_effect = [OLD_PAIRS, OLD_PAIRS + pair(GATEWAY, PARENT)]
+        gate.wait_for_builds(CHAIN)
+        self.sleep.assert_called_once_with(15)
+        self.assertIn(f"actions/workflows/ci.yml/runs?head_sha={PARENT}&event=push&per_page=100", self.api_paths)
 
     def test_new_build_and_unchanged_ancestor(self):
         self.assets.return_value = pair(GATEWAY, HEAD) + pair(AGENT, OLD)
         gate.wait_for_builds(CHAIN)
         self.plan.assert_called_once_with(OLD)
-        self.pages.assert_not_called()
+        self.assertFalse([p for p in self.api_paths if "ci.yml/runs" in p])
 
     def test_failed_parent_and_unrelated_runs(self):
         self.assets.return_value = OLD_PAIRS
-        self.pages.return_value = [{"workflow_runs": [{"head_sha": s} for s in (HEAD, OLD, "side")]}]
+        self.recent_runs = [
+            {"head_sha": PARENT, "status": "completed", "conclusion": "failure"},
+            {"head_sha": HEAD, "status": "in_progress"},
+            {"head_sha": OLD, "status": "in_progress"},
+            {"head_sha": "side", "status": "in_progress"},
+        ]
+        self.sha_runs = {PARENT: [{"head_sha": PARENT, "status": "completed", "conclusion": "failure"}]}
         with self.assertRaisesRegex(SystemExit, f"orbit-gateway.*{PARENT}.*{OLD}"):
             gate.wait_for_builds(CHAIN)
         self.sleep.assert_not_called()
@@ -101,15 +149,15 @@ class DeploymentTests(unittest.TestCase):
         self.sleep.assert_not_called()
 
     def test_first_publication(self):
-        self.api.side_effect = [subprocess.CalledProcessError(1, "gh", stderr="(HTTP 404)"), {"id": 42}]
-        self.pages.return_value = [{"workflow_runs": [{"head_sha": PARENT}]}]
+        self.release_responses = [subprocess.CalledProcessError(1, "gh", stderr="(HTTP 404)"), {"id": 42}]
+        self.recent_runs = [{"head_sha": PARENT, "status": "queued"}]
         self.assets.return_value = pair(GATEWAY, PARENT) + pair(AGENT, PARENT)
         gate.wait_for_builds(CHAIN)
         self.sleep.assert_called_once_with(15)
 
     def test_timeout(self):
         self.assets.return_value = OLD_PAIRS
-        self.pages.return_value = [{"workflow_runs": [{"head_sha": PARENT}]}]
+        self.recent_runs = [{"head_sha": PARENT, "status": "in_progress"}]
         with patch.object(gate.time, "monotonic", side_effect=[0, 899, 900]):
             with self.assertRaisesRegex(SystemExit, "timed out.*orbit-gateway"):
                 gate.wait_for_builds(CHAIN)
