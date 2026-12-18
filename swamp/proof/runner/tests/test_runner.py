@@ -952,7 +952,7 @@ class BusySwapRetryFixtureTest(unittest.TestCase):
         names = set()
         for family, file in (('gateway', 'release-automation-busy-swap'), ('node', 'converge-busy-swap'),
                              ('gateway', 'release-automation'), ('node', 'converge'),
-                             ('task', 'resolve-conflicts')):
+                             ('task', 'resolve-conflicts'), ('instance', 'transfer')):
             loaded = spec_module.load(PROOF_ROOT / family / f'{file}.cases.yaml', PROOF_ROOT / 'batches.yaml')
             for case in loaded.cases:
                 self.assertFalse({s.name for s in spec_module.case_steps(case)} & unbuilt, case.id)

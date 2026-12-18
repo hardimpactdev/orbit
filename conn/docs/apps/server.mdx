@@ -50,7 +50,7 @@ The default state directory matches `~/.t3` (override with `--state-dir <path>`)
 ├── app.sqlite          # Feature models owned by laravel-rust (scheduled tasks, annotations, etc.)
 ├── auth.json           # Paired client sessions, bearer tokens, WebSocket tickets
 ├── settings.json       # Sparse user/server overrides (secrets redacted on wire)
-├── peer-links.json     # Retired manual peer links, kept and ignored for authorization (Orbit sessions stay in memory only)
+├── peer-links.json     # Retired manual peer links from older versions, never read (Orbit sessions stay in memory only)
 └── attachments/        # Uploaded images and files referenced by thread turns
 ```
 

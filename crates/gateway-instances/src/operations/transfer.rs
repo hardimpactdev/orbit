@@ -22,11 +22,32 @@
 //! to the source: each remaining step records itself and is tried again with fresh order ids; when every attempt fails,
 //! the transfer fails as `instance.transfer_incomplete` and leaves the Instance on the destination.
 //!
+//! A single-node production Instance (no `worker_node`) moves with the same orders, each with `"flavor": "production"`:
+//!
+//! 1. `instance.transfer_export` drains the live release on the source (its Schedule timers, then its Processes; its
+//!    upstream answers 503) and exports the live release container, `instance-<id>-shared` and the release state as
+//!    one object of at most 16 GiB. The source keeps all of it.
+//! 2. `instance.transfer_import` carries what the destination renders: its `.env` and access for the destination node,
+//!    the Routes, Processes and Schedules, the recorded live commit and artifact. The destination checks readiness, then
+//!    points its upstream at the release and starts the work, so no `instance.connection_environment` or
+//!    `instance.wake` follows.
+//! 3. Cutover also records the release on the destination: its container and address, `live`, no `old`, the artifact.
+//! 4. After cutover the Routes converge as for a development Instance, then `instance.destroy` removes the source's
+//!    release containers, shared volume and folder.
+//!
+//! A failure before cutover destroys what the destination made and runs `instance.transfer_restore` on the source,
+//! which starts the live release again at its recorded address, checks readiness, points the upstream back and restarts
+//! the drained work.
+//!
 //! The Conn ports stay held (`conn_port_reservations`) until the transfer settles: the destination's from admission
 //! until cutover, the source's from cutover until its old container is gone or the rollback finished. Every forward
 //! step, the rollback start, and every rollback step are recorded in `operation_steps` with distinct step keys
 //! (`forward.*`, `rollback.*`), so a Gateway restart mid-rollback always finishes the rollback and a restart after
 //! cutover always goes forward.
+//!
+//! Every step key and order step goes through the job's step scope ([`super::in_step_scope`]): an `app-dev` role
+//! relocation runs one transfer per Instance in turn, each in its own scope, so their steps, order ids and order counts
+//! never meet.
 
 use crate::operations::JobError;
 
@@ -36,7 +57,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     JobResult, attach, conn, current_operation, db_err, instances, load_step, power, record_step,
-    require_online, send_step,
+    require_online, scoped_step, send_step,
 };
 use crate::{
     AppState,
@@ -47,6 +68,9 @@ use crate::{
 };
 
 pub use orbit_gateway_core::operations::kinds::INSTANCE_TRANSFER as TRANSFER;
+
+/// The `flavor` of a production Instance's transfer orders and Operation input.
+const PRODUCTION_FLAVOR: &str = "production";
 
 // Operation step keys recorded in `operation_steps`.
 const STEP_EXPORT: &str = "forward.export";
@@ -89,9 +113,27 @@ pub struct Plan {
     /// without a Conn Server.
     pub conn_from: Option<u16>,
     pub conn_to: Option<u16>,
+    /// The live release a production Instance moves with; none for a development Instance. Its `container` and `address`
+    /// are the live release's.
+    pub production: Option<Production>,
+}
+
+/// What admission recorded of a production Instance's live release: the export must carry it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Production {
+    pub commit: String,
+    pub artifact: String,
 }
 
 impl Plan {
+    /// The `flavor` the node's transfer orders take, added to `params` for a production Instance.
+    fn flavored(&self, mut params: Value) -> Value {
+        if self.production.is_some() {
+            params["flavor"] = json!(PRODUCTION_FLAVOR);
+        }
+        params
+    }
+
     async fn lock_routes<'a>(
         &'a self,
         state: &'a AppState,
@@ -107,11 +149,20 @@ impl Plan {
 
     /// The Operation input: the plan without secrets.
     pub fn input(&self) -> Value {
-        json!({
+        let input = json!({
             "instance_id": self.instance_id, "source": self.source, "destination": self.destination,
             "transfer": self.transfer, "container": self.container, "address": self.address,
             "conn_from": self.conn_from, "conn_to": self.conn_to,
-        })
+        });
+        match &self.production {
+            Some(p) => {
+                let mut input = self.flavored(input);
+                input["commit"] = json!(p.commit);
+                input["artifact"] = json!(p.artifact);
+                input
+            }
+            None => input,
+        }
     }
 
     pub fn from_input(input: &Value) -> Option<Self> {
@@ -125,6 +176,14 @@ impl Plan {
             address: s("address")?,
             conn_from: port(&input["conn_from"])?,
             conn_to: port(&input["conn_to"])?,
+            production: match input["flavor"].as_str() {
+                None => None,
+                Some(PRODUCTION_FLAVOR) => Some(Production {
+                    commit: s("commit")?,
+                    artifact: s("artifact")?,
+                }),
+                Some(_) => return None,
+            },
         })
     }
 }
@@ -307,8 +366,8 @@ async fn before_cutover<'a>(
                 &plan.source,
                 action::INSTANCE_TRANSFER_EXPORT,
                 "export",
-                json!({"instance_id": id, "transfer": plan.transfer,
-                    "bucket": orbit_proto::object::out_bucket(&state.subject_prefix, &plan.source)}),
+                plan.flavored(json!({"instance_id": id, "transfer": plan.transfer,
+                    "bucket": orbit_proto::object::out_bucket(&state.subject_prefix, &plan.source)})),
             )
             .await?;
             record_step(STEP_EXPORT, &out).await?;
@@ -337,6 +396,12 @@ async fn before_cutover<'a>(
         .map_err(|e| JobError::coded("instance.transfer_send_failed", format_args!("{e}")))?;
         record_step(STEP_COPY, &json!({})).await?;
     }
+    // `.env` and network access (ACL and `/etc/hosts`) rendered for the destination node
+    // (`php:NativeInstanceTransferIntent.php:33-52`): a production import installs them, a development Instance takes
+    // them after its import.
+    let (dest_env, dest_access) = attach::for_node(&i, &plan.destination, &state.domain_suffix)
+        .await
+        .map_err(attach::NodeRenderError::into_op_error)?;
     let imported = match load_step(STEP_IMPORT).await? {
         Some(done) => done,
         None => {
@@ -353,7 +418,19 @@ async fn before_cutover<'a>(
             let mut import = json!({"instance_id": id, "transfer": plan.transfer,
                 "sha256": exported["sha256"], "bytes": exported["bytes"]});
             let web = super::instances::web(&i, &p);
-            if !web.is_null() {
+            if let Some(release) = &plan.production {
+                import = plan.flavored(import);
+                production_import(
+                    &mut import,
+                    &i,
+                    &p,
+                    release,
+                    web,
+                    &dest_env,
+                    dest_access.clone(),
+                )
+                .await?;
+            } else if !web.is_null() {
                 import["web"] = web;
             }
             if let Some(port) = plan.conn_to {
@@ -381,11 +458,14 @@ async fn before_cutover<'a>(
         }
     };
     let (container, address) = imported_container(&imported)?;
-    // Re-render `.env` and network access (ACL and `/etc/hosts`) for the destination node
-    // (`php:NativeInstanceTransferIntent.php:33-52`) before waking and cutting over traffic.
-    let (dest_env, dest_access) = attach::for_node(&i, &plan.destination, &state.domain_suffix)
-        .await
-        .map_err(attach::NodeRenderError::into_op_error)?;
+    if plan.production.is_some() {
+        // The import installed the destination's `.env` and access and checked readiness before it pointed the
+        // upstream at the release.
+        let cluster = plan.lock_routes(state).await?;
+        move_records(plan, &container, &address, &dest_env).await?;
+        return Ok(cluster);
+    }
+    // Re-render `.env` and network access for the destination node before waking and cutting over traffic.
     if load_step(STEP_ENVIRONMENT).await?.is_none() {
         let set: Vec<Value> = dest_env
             .iter()
@@ -432,6 +512,49 @@ async fn before_cutover<'a>(
     let cluster = plan.lock_routes(state).await?;
     move_records(plan, &container, &address, &dest_env).await?;
     Ok(cluster)
+}
+
+/// The rest of a production `instance.transfer_import`: what the destination installs and checks before its release
+/// serves. `environment` holds the rendered `.env`: a secret, sealed in the order and never recorded.
+async fn production_import(
+    import: &mut Value,
+    i: &Instance,
+    p: &crate::db::projects::Project,
+    release: &Production,
+    web: Value,
+    environment: &Map<String, Value>,
+    access: Value,
+) -> Result<(), JobError> {
+    if web.is_null() {
+        return Err(JobError::coded(
+            "deployment.not_ready",
+            "a production Instance serves web pages",
+        ));
+    }
+    // The Instance's Processes as they are recorded: the destination installs them and starts the running ones.
+    let processes: Vec<_> =
+        db::processes::list_processes(&db::processes::Owner::Instance(i.id), None, usize::MAX >> 1)
+            .await
+            .map_err(db_err)?
+            .into_iter()
+            .filter(|p| p.status != "removing")
+            .collect();
+    let fields = json!({
+        "commit": release.commit,
+        "artifact": release.artifact,
+        "application": instances::application(i, p),
+        "web": web,
+        "routes": super::production::release_routes(i).await?,
+        "health_path": orbit_proto::production::HEALTH_PATH,
+        "environment": instances::render_env(environment),
+        "processes": super::processes::instance_params(&processes),
+        "schedules": super::schedules::release_definitions(i, p).await?,
+        "access": access,
+    });
+    if let (Some(import), Value::Object(fields)) = (import.as_object_mut(), fields) {
+        import.extend(fields);
+    }
+    Ok(())
 }
 
 /// The container and address the import answered.
@@ -550,14 +673,14 @@ async fn finish_move(
         &plan.source,
         action::INSTANCE_DESTROY,
         "cleanup",
-        json!({"instance_id": id}),
+        plan.flavored(json!({"instance_id": id})),
     ))
     .await
     .map_err(|e| {
         StepError::Cleanup(JobError::coded(
             "instance.transfer_cleanup_failed",
             format_args!(
-                "the Instance runs on {}, but its old container on {} stays: {e}",
+                "the Instance runs on {}, but its old container or release on {} stays: {e}",
                 plan.destination, plan.source
             ),
         ))
@@ -569,14 +692,20 @@ async fn finish_move(
     release_ports(plan.instance_id)
         .await
         .map_err(|error| StepError::Cleanup(error.into()))?;
-    Ok(json!({
+    let mut out = json!({
         "instance_id": plan.instance_id,
         "source": plan.source,
         "destination": plan.destination,
         "container": container,
         "address": address,
         "bytes": exported["bytes"],
-    }))
+    });
+    if let Some(release) = &plan.production {
+        out["flavor"] = json!(PRODUCTION_FLAVOR);
+        out["live"] = json!(release.commit);
+        out["artifact"] = json!(release.artifact);
+    }
+    Ok(out)
 }
 
 async fn release_port(instance_id: i64, node: &str, port: u16) -> Result<(), String> {
@@ -609,6 +738,21 @@ async fn move_records(
     let moved = db::transaction(async |_| {
         idb::move_to(plan.instance_id, &plan.destination, container, address, now).await?;
         idb::set_environment(plan.instance_id, environment, now).await?;
+        // Only the live release moved: the destination keeps no `old` until its next deploy.
+        if let Some(release) = &plan.production {
+            idb::set_release(
+                plan.instance_id,
+                &idb::Release {
+                    container: Some(container),
+                    address: Some(address),
+                    live: Some(&release.commit),
+                    old: None,
+                    artifact: Some(&release.artifact),
+                },
+                now,
+            )
+            .await?;
+        }
         let revocations = match conn_target {
             Some((ref host, port)) => {
                 cdb::relocate(plan.instance_id, &plan.destination, host, port, now)
@@ -623,12 +767,13 @@ async fn move_records(
             None => Vec::new(),
         };
         if let Some(op) = current_operation() {
-            db::put_operation_step(op, STEP_MOVE_INSTANCE, &json!({}), now).await?;
+            let step = |key| scoped_step(key);
+            db::put_operation_step(op, &step(STEP_MOVE_INSTANCE), &json!({}), now).await?;
             if conn_target.is_some() {
-                db::put_operation_step(op, STEP_CONN_REVOCATIONS, &json!(&revocations), now)
-                    .await?;
+                let revocations = json!(&revocations);
+                db::put_operation_step(op, &step(STEP_CONN_REVOCATIONS), &revocations, now).await?;
             }
-            db::put_operation_step(op, STEP_CUTOVER, &json!({}), now).await?;
+            db::put_operation_step(op, &step(STEP_CUTOVER), &json!({}), now).await?;
         }
         Ok(())
     })
@@ -723,7 +868,7 @@ async fn roll_back(
             &plan.destination,
             action::INSTANCE_DESTROY,
             "rollback-destroy",
-            json!({"instance_id": plan.instance_id}),
+            plan.flavored(json!({"instance_id": plan.instance_id})),
         )
         .await?;
         record_step(STEP_ROLLBACK_DESTROY, &json!({})).await?;
@@ -735,13 +880,22 @@ async fn roll_back(
         release_port(plan.instance_id, &plan.destination, port).await?;
     }
     if load_step(STEP_ROLLBACK_RESTORE).await?.is_none() {
+        // The export dropped the source NIC's reservation: the restore reserves the recorded address again.
+        let mut restore = json!({"instance_id": plan.instance_id, "transfer": plan.transfer, "address": plan.address});
+        if plan.production.is_some() {
+            // The source's live release serves again: readiness, the upstream, then the work its drain stopped.
+            let (i, p) = instances::load(plan.instance_id).await?;
+            restore = plan.flavored(restore);
+            restore["application"] = json!(instances::application(&i, &p));
+            restore["routes"] = json!(super::production::release_routes(&i).await?);
+            restore["health_path"] = json!(orbit_proto::production::HEALTH_PATH);
+        }
         send_step(
             state,
             &plan.source,
             action::INSTANCE_TRANSFER_RESTORE,
             "rollback-restore",
-            // The export dropped the source NIC's reservation: the restore reserves the recorded address again.
-            json!({"instance_id": plan.instance_id, "transfer": plan.transfer, "address": plan.address}),
+            restore,
         )
         .await?;
         record_step(STEP_ROLLBACK_RESTORE, &json!({})).await?;
@@ -762,7 +916,8 @@ async fn roll_back(
     // container runs again, also when the Instance slept before the transfer: the wake writes its instance.env before
     // it releases visitors, then the Instance records what it is now.
     let i = load(plan.instance_id).await?;
-    if load_step(STEP_ROLLBACK_WAKE).await?.is_none() {
+    // A production restore checked readiness and pointed the upstream back itself.
+    if plan.production.is_none() && load_step(STEP_ROLLBACK_WAKE).await?.is_none() {
         let params = power::wake_params(
             &i,
             &state.domain_suffix,
@@ -808,8 +963,30 @@ mod tests {
             address: "10.253.0.20".into(),
             conn_from: Some(3800),
             conn_to: Some(3801),
+            production: None,
         };
         assert_eq!(Plan::from_input(&plan.input()), Some(plan.clone()));
+        assert!(plan.input().get("flavor").is_none());
+        let production = Plan {
+            conn_from: None,
+            conn_to: None,
+            production: Some(Production {
+                commit: "1".repeat(40),
+                artifact: format!("sha256:{}", "a".repeat(64)),
+            }),
+            ..plan.clone()
+        };
+        assert_eq!(production.input()["flavor"], "production");
+        assert_eq!(
+            Plan::from_input(&production.input()),
+            Some(production.clone())
+        );
+        let mut unknown = production.input();
+        unknown["flavor"] = json!("staging");
+        assert_eq!(Plan::from_input(&unknown), None);
+        let mut partial = production.input();
+        partial["artifact"] = Value::Null;
+        assert_eq!(Plan::from_input(&partial), None);
         let without = Plan {
             conn_from: None,
             conn_to: None,

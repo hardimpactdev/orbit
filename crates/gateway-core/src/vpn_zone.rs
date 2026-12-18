@@ -1,12 +1,18 @@
 //! The complete private DNS zone built from Gateway records.
 //!
 //! Explicit Routes take precedence over a parent Cluster suffix. Platform names take precedence over other records.
+//! `gateway.orbit` is reserved for the Gateway's serving host (`ORBIT_SERVING_NODE`): no role, Route, import or node
+//! name can claim it.
 //! The zone omits records and overrides already covered by the same answer from the most specific suffix.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::net::Ipv4Addr;
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr};
 
 use serde::Serialize;
+
+use orbit_vpn_zone::suffix_of;
+/// The zone's shape, names and lookup, shared with the hub's agent (`orbit-agent-vpn`).
+pub use orbit_vpn_zone::{Zone, normalize, valid_name};
 
 /// A role of a node with its status.
 pub type RoleStatus = (String, String);
@@ -39,6 +45,14 @@ pub struct Imported {
     pub requester: String,
 }
 
+/// The Gateway's serving host (`ORBIT_SERVING_NODE`), the only answer for [`GATEWAY_NAME`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Serving {
+    pub node: String,
+    /// `ORBIT_SERVING_ADDRESS`. When absent, the serving node's own VPN address answers.
+    pub address: Option<Ipv4Addr>,
+}
+
 /// Everything the zone is built from.
 #[derive(Debug, Clone, Default)]
 pub struct Facts {
@@ -52,20 +66,15 @@ pub struct Facts {
     pub clusters: Vec<ClusterAnswer>,
     pub clustered_nodes: BTreeSet<String>,
     pub imported: Vec<Imported>,
+    /// The serving host. Without one the zone has no [`GATEWAY_NAME`].
+    pub serving: Option<Serving>,
 }
 
-/// The `dns` part of `vpn.converge`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
-pub struct Zone {
-    pub records: BTreeMap<String, Ipv4Addr>,
-    pub suffixes: BTreeMap<String, Ipv4Addr>,
-    pub requesters: BTreeMap<Ipv4Addr, String>,
-    pub overrides: BTreeMap<String, BTreeMap<String, Ipv4Addr>>,
-}
+/// The Gateway's private name (Orbit's `ReservedPrivateHostname`), answered only by the serving host.
+pub const GATEWAY_NAME: &str = "gateway.orbit";
 
-/// The platform names and the role whose node answers each (Orbit's `ReservedPrivateHostname`, `WebSocketHostname`).
-pub const PLATFORM_NAMES: &[(&str, &str)] =
-    &[("gateway.orbit", "gateway"), ("reverb.orbit", "websocket")];
+/// The role-derived platform names and the role whose node answers each (Orbit's `WebSocketHostname`).
+pub const PLATFORM_NAMES: &[(&str, &str)] = &[("reverb.orbit", "websocket")];
 
 /// The zone entry managed by a Node role.
 pub fn role_answer<'a>(node: &'a str, role: &str) -> Option<(&'static str, &'a str)> {
@@ -77,25 +86,7 @@ pub fn role_answer<'a>(node: &'a str, role: &str) -> Option<(&'static str, &'a s
     }
 }
 
-/// Lowercase, without the final dot.
-pub fn normalize(name: &str) -> String {
-    name.trim_end_matches('.').to_ascii_lowercase()
-}
-
-/// A DNS name the agent accepts (`net::valid_domain`): 1 to 253 bytes of lowercase labels of letters, digits and inner
-/// hyphens, each 1 to 63 bytes.
-pub fn valid_name(name: &str) -> bool {
-    (1..=253).contains(&name.len())
-        && name.split('.').all(|label| {
-            (1..=63).contains(&label.len())
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        })
-}
-
+/// The `dns` part of `vpn.converge`. Requesters are the IPv4 WireGuard addresses of nodes and hub peers.
 pub fn build(facts: &Facts) -> Zone {
     let mut zone = Zone::default();
     let address_of = |node: &str| {
@@ -107,11 +98,13 @@ pub fn build(facts: &Facts) -> Zone {
     };
     for n in &facts.nodes {
         if let Some(a) = n.address {
-            zone.requesters.insert(a, n.name.clone());
+            zone.requesters.insert(IpAddr::V4(a), n.name.clone());
         }
     }
     for (name, a) in &facts.peers {
-        zone.requesters.entry(*a).or_insert_with(|| name.clone());
+        zone.requesters
+            .entry(IpAddr::V4(*a))
+            .or_insert_with(|| name.clone());
     }
 
     for i in &facts.imported {
@@ -220,6 +213,18 @@ pub fn build(facts: &Facts) -> Zone {
             zone.records.insert((*name).into(), a);
         }
     }
+    // Only the serving host answers the Gateway's name, even without a role or an agent.
+    zone.records.remove(GATEWAY_NAME);
+    for answers in zone.overrides.values_mut() {
+        answers.remove(GATEWAY_NAME);
+    }
+    if let Some(a) = facts
+        .serving
+        .as_ref()
+        .and_then(|s| s.address.or_else(|| address_of(&s.node)))
+    {
+        zone.records.insert(GATEWAY_NAME.into(), a);
+    }
 
     // The agent refuses an override for a node it cannot recognise.
     let requesters: BTreeSet<_> = zone.requesters.values().collect();
@@ -231,17 +236,6 @@ pub fn build(facts: &Facts) -> Zone {
         answers.retain(|name, _| valid_name(name));
     }
     without_answered(zone)
-}
-
-/// The most specific suffix that is `name` or one of its parents.
-fn suffix_of<'a>(suffixes: &'a BTreeMap<String, Ipv4Addr>, name: &str) -> Option<&'a str> {
-    let mut candidate = name;
-    loop {
-        if let Some((key, _)) = suffixes.get_key_value(candidate) {
-            return Some(key);
-        }
-        candidate = candidate.split_once('.')?.1;
-    }
 }
 
 /// Leaves out a record every requester already gets from its suffix, then an override its requester already gets
@@ -288,6 +282,8 @@ fn without_answered(mut zone: Zone) -> Zone {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
 
     fn ip(s: &str) -> Ipv4Addr {
@@ -332,6 +328,10 @@ mod tests {
             clusters: vec![],
             clustered_nodes: BTreeSet::new(),
             imported: vec![],
+            serving: Some(Serving {
+                node: "gw".into(),
+                address: None,
+            }),
         }
     }
 
@@ -348,7 +348,7 @@ mod tests {
         assert!(!z.records.contains_key("fresh.orbit"));
         assert!(!z.records.contains_key("gone.alt"));
         // Every node and hub peer with an address is a requester.
-        assert_eq!(z.requesters[&ip("10.44.0.9")], "prod-1");
+        assert_eq!(z.requesters[&IpAddr::V4(ip("10.44.0.9"))], "prod-1");
         assert_eq!(z.requesters.len(), 5);
         assert_eq!(z.suffixes["dev"], ip("10.44.0.3"));
         assert!(z.overrides.is_empty());
@@ -454,8 +454,14 @@ mod tests {
     #[test]
     fn later_sources_win_and_an_active_platform_holder_beats_a_pending_one() {
         let mut f = facts();
+        // Neither a pending nor an active `gateway` role takes `gateway.orbit` from the serving host.
         f.nodes
             .push(node("gw2", "10.44.0.7", &[("gateway", "pending")]));
+        f.nodes
+            .push(node("gw3", "10.44.0.8", &[("gateway", "active")]));
+        // An active websocket holder still beats a pending one for `reverb.orbit`.
+        f.nodes
+            .push(node("ws2", "10.44.0.6", &[("websocket", "pending")]));
         f.imported.push(Imported {
             kind: "record".into(),
             name: "shop.alt".into(),
@@ -472,23 +478,131 @@ mod tests {
         assert_eq!(z.records["shop.alt"], ip("10.44.0.3"));
         assert_eq!(z.records["legacy.example"], ip("10.44.0.99"));
         assert_eq!(z.records["gateway.orbit"], ip("10.44.0.2"));
+        assert_eq!(z.records["reverb.orbit"], ip("10.44.0.3"));
+
+        // Without an active holder, the pending websocket node answers `reverb.orbit`; a pending `gateway` role
+        // still answers nothing once the serving host is gone.
+        f.nodes.retain(|n| n.name != "dev");
+        f.serving = None;
+        let z = build(&f);
+        assert_eq!(z.records["reverb.orbit"], ip("10.44.0.6"));
+        assert!(!z.records.contains_key("gateway.orbit"));
+    }
+
+    #[test]
+    fn the_serving_host_answers_gateway_orbit_without_a_role_from_its_configured_address() {
+        let serving = |address: Option<&str>| {
+            build(&Facts {
+                domain: "orbit".into(),
+                nodes: vec![
+                    node("hub", "10.44.0.10", &[]),
+                    node("old-gw", "10.44.0.11", &[("gateway", "active")]),
+                ],
+                imported: vec![
+                    Imported {
+                        kind: "record".into(),
+                        name: "gateway.orbit".into(),
+                        address: ip("10.44.0.99"),
+                        requester: String::new(),
+                    },
+                    Imported {
+                        kind: "record".into(),
+                        name: "gateway.orbit".into(),
+                        address: ip("10.44.0.98"),
+                        requester: "old-gw".into(),
+                    },
+                ],
+                serving: Some(Serving {
+                    node: "hub".into(),
+                    address: address.map(ip),
+                }),
+                ..Facts::default()
+            })
+        };
+        // A roleless serving node answers from its VPN address.
+        let z = serving(None);
+        assert_eq!(z.records["gateway.orbit"], ip("10.44.0.10"));
+        assert!(z.overrides.is_empty());
+        // An agentless serving host, with no node record, answers from `ORBIT_SERVING_ADDRESS`.
+        let mut f = Facts {
+            domain: "orbit".into(),
+            nodes: vec![node("old-gw", "10.44.0.11", &[("gateway", "active")])],
+            serving: Some(Serving {
+                node: "hub".into(),
+                address: Some(ip("10.44.0.12")),
+            }),
+            ..Facts::default()
+        };
+        assert_eq!(build(&f).records["gateway.orbit"], ip("10.44.0.12"));
+        assert_eq!(
+            serving(Some("10.44.0.12")).records["gateway.orbit"],
+            ip("10.44.0.12")
+        );
+        // A serving host with no address answers nothing, and no role fills in.
+        f.serving = Some(Serving {
+            node: "hub".into(),
+            address: None,
+        });
+        assert!(!build(&f).records.contains_key("gateway.orbit"));
     }
 
     #[test]
     fn names_are_checked_as_the_agent_checks_them() {
+        // The Gateway's checks are the agent's own (`orbit_vpn_zone`), so a built zone always passes its validation.
+        for name in [
+            "shop.alt",
+            "_acme.example",
+            "-a.example",
+            "Shop.alt",
+            "a..b",
+            "",
+        ] {
+            assert_eq!(
+                valid_name(name),
+                orbit_vpn_zone::valid_name(name),
+                "{name:?}"
+            );
+            assert_eq!(
+                valid_name(name),
+                orbit_vpn_zone::valid_domain(name),
+                "{name:?}"
+            );
+        }
         assert!(valid_name("shop.alt"));
         assert!(!valid_name("_acme.example"));
-        assert!(!valid_name("-a.example"));
         assert!(!valid_name("Shop.alt"));
-        assert!(!valid_name("a..b"));
-        assert!(!valid_name(""));
         assert_eq!(normalize("Docs.Example.COM."), "docs.example.com");
+        assert_eq!(
+            normalize("Docs.Example.COM."),
+            orbit_vpn_zone::normalize("Docs.Example.COM.")
+        );
+    }
+
+    #[test]
+    fn the_built_zone_serializes_as_before_and_passes_the_agents_validation() {
+        // Captured from `build` before the zone moved to `orbit-vpn-zone` (91abb4f2): IPv4 requesters, same bytes.
+        let mut f = facts();
+        f.clusters.push(ClusterAnswer {
+            cluster_id: 3,
+            tld: Some("test".into()),
+            names: vec!["shop.example.net".into()],
+            router_address: ip("10.44.0.4"),
+            router_lan: Some(ip("192.168.6.20")),
+            lan_members: vec!["member".into()],
+        });
+        let z = build(&f);
+        assert_eq!(
+            serde_json::to_string(&z).unwrap(),
+            r#"{"records":{"dev.orbit":"10.44.0.3","docs.example.com":"10.44.0.3","gateway.orbit":"10.44.0.2","gw.orbit":"10.44.0.2","member.orbit":"10.44.0.5","reverb.orbit":"10.44.0.3","router.orbit":"10.44.0.4","shop.alt":"10.44.0.3","shop.example.net":"10.44.0.4"},"suffixes":{"dev":"10.44.0.3","member":"10.44.0.5","router":"10.44.0.4","test":"10.44.0.4"},"requesters":{"10.44.0.2":"gw","10.44.0.3":"dev","10.44.0.4":"router","10.44.0.5":"member","10.44.0.9":"prod-1"},"overrides":{"member":{"shop.example.net":"192.168.6.20","test":"192.168.6.20"}}}"#
+        );
+        assert!(z.validate().is_ok());
+        assert!(z.requesters.keys().all(IpAddr::is_ipv4));
     }
 
     #[test]
     fn ordinary_host_named_gateway_cannot_be_mistaken_for_a_role_derived_answer() {
-        // Negative control: an ordinary role-less host literally named `gateway` under domain `orbit`
-        // produces `gateway.orbit` solely from its ordinary `<node>.<domain>` record.
+        // An ordinary role-less host literally named `gateway` under domain `orbit` cannot claim `gateway.orbit`:
+        // without a serving host the name is absent.
         let masked = build(&Facts {
             domain: "orbit".into(),
             nodes: vec![
@@ -498,12 +612,12 @@ mod tests {
             ],
             ..Facts::default()
         });
-        assert_eq!(masked.records["gateway.orbit"], ip("10.44.0.7"));
+        assert!(!masked.records.contains_key("gateway.orbit"));
+        assert_eq!(masked.records["vpn.orbit"], ip("10.44.0.1"));
         assert_eq!(masked.records["reverb.orbit"], ip("10.44.0.20"));
 
-        // With a distinct domain (`mesh`) and distinct host name, ordinary host answers (`<node>.mesh`)
-        // stay separate from role-derived platform answers (`reverb.orbit`, `gateway.orbit`), and an
-        // ordinary role-less host emits no role-derived `gateway.orbit`.
+        // With a distinct domain (`mesh`), ordinary host answers (`<node>.mesh`) stay separate from the platform
+        // answers (`reverb.orbit`, `gateway.orbit`), and only the roleless serving host answers `gateway.orbit`.
         let split = build(&Facts {
             domain: "mesh".into(),
             nodes: vec![
@@ -521,6 +635,10 @@ mod tests {
                 router_lan: Some(ip("192.168.6.20")),
                 lan_members: vec!["beast".into(), "unregistered".into()],
             }],
+            serving: Some(Serving {
+                node: "control-host".into(),
+                address: None,
+            }),
             ..Facts::default()
         });
         assert_eq!(split.records["gateway.mesh"], ip("10.44.0.7"));
@@ -529,7 +647,7 @@ mod tests {
         assert_eq!(split.records["services.mesh"], ip("10.44.0.20"));
         assert_eq!(split.records["beast.mesh"], ip("10.44.0.5"));
         assert_eq!(split.records["reverb.orbit"], ip("10.44.0.20"));
-        assert!(!split.records.contains_key("gateway.orbit"));
+        assert_eq!(split.records["gateway.orbit"], ip("10.44.0.8"));
         assert_eq!(split.suffixes["lab"], ip("10.44.0.20"));
         assert_eq!(split.records["app.internal"], ip("10.44.0.20"));
         assert_eq!(
@@ -542,17 +660,37 @@ mod tests {
         assert_eq!(split.overrides.len(), 1);
         assert!(!split.overrides.contains_key("unregistered"));
 
-        // When an explicit active `gateway` role exists, its role-derived `gateway.orbit` overrides
-        // even a colliding ordinary host record named `gateway` on domain `orbit`.
-        let explicit_role = build(&Facts {
+        // An active `gateway` role confers no `gateway.orbit`: the serving host answers it, even over a colliding
+        // ordinary host record named `gateway` on domain `orbit`.
+        let facts = |serving: Option<&str>| Facts {
             domain: "orbit".into(),
             nodes: vec![
                 node("gateway", "10.44.0.7", &[]),
                 node("control", "10.44.0.9", &[("gateway", "active")]),
+                node("hub", "10.44.0.10", &[]),
             ],
+            serving: serving.map(|node| Serving {
+                node: node.into(),
+                address: None,
+            }),
             ..Facts::default()
-        });
-        assert_eq!(explicit_role.records["control.orbit"], ip("10.44.0.9"));
-        assert_eq!(explicit_role.records["gateway.orbit"], ip("10.44.0.9"));
+        };
+        let role_only = build(&facts(None));
+        assert_eq!(role_only.records["control.orbit"], ip("10.44.0.9"));
+        assert!(!role_only.records.contains_key("gateway.orbit"));
+        assert_eq!(
+            build(&facts(Some("hub"))).records["gateway.orbit"],
+            ip("10.44.0.10")
+        );
+    }
+
+    #[test]
+    fn only_websocket_roles_carry_a_role_answer() {
+        assert_eq!(role_answer("hub", "gateway"), None);
+        assert_eq!(
+            role_answer("hub", "websocket"),
+            Some(("record", "reverb.orbit"))
+        );
+        assert_eq!(role_answer("hub", "app-dev"), Some(("suffix", "hub")));
     }
 }

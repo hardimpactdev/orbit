@@ -203,14 +203,15 @@ export function TaskDetailView(props: TaskDetailViewProps) {
 
 function DetailBody(props: TaskDetailViewProps & { detail: TaskDetail; subtask: Subtask | null }) {
   const { detail: task, subtask, navigation } = props;
-  const tab: TasksDetailTab = subtask && navigation.tab === "subtasks" ? "brief" : navigation.tab;
+  const showSubtasks = !subtask && task.subtasks.length > 0;
+  const tab: TasksDetailTab = !showSubtasks && navigation.tab === "subtasks" ? "brief" : navigation.tab;
   const agents = agentsFor(task, subtask?.id ?? null);
   const agentsCount = agents.current.length + agents.earlier.length;
   const titleText = subtask?.title ?? task.title;
 
   let tabBody: ReactNode;
   if (tab === "agents") tabBody = <AgentsList {...props} task={task} subtask={subtask} agents={agents} />;
-  else if (tab === "subtasks" && !subtask) tabBody = <SubtasksList {...props} task={task} />;
+  else if (tab === "subtasks" && showSubtasks) tabBody = <SubtasksList {...props} task={task} />;
   else tabBody = <Brief task={task} subtask={subtask} onOpenLink={props.onOpenPullRequest} />;
 
   return (
@@ -340,10 +341,11 @@ function TaskTabs({
   agentsCount: number;
   onSelect: (tab: TasksDetailTab) => void;
 }) {
+  const showSubtasks = !isSubtask && task.subtasks.length > 0;
   const done = task.subtasks.filter((s) => s.status === "completed").length;
   const tabs: Array<{ id: TasksDetailTab; label: string; count: string | null }> = [
     { id: "brief", label: "Brief", count: null },
-    ...(isSubtask ? [] : [{ id: "subtasks" as const, label: "Subtasks", count: `${done}/${task.subtasks.length}` }]),
+    ...(showSubtasks ? [{ id: "subtasks" as const, label: "Subtasks", count: `${done}/${task.subtasks.length}` }] : []),
     { id: "agents", label: "Agents", count: String(agentsCount) },
   ];
   return (

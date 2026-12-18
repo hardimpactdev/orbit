@@ -4,11 +4,21 @@ sequenceDiagram
   participant T as Destination Node
   participant S as Source Node
   C->>G: POST /api/v1/nodes/{node}/roles/{role}/relocate
-  G->>G: Validate and hold both Nodes
-  alt refused
+  G->>G: Check the role can move, then validate and hold both Nodes
+  alt role is gateway (Hub), even with force
+    G-->>C: 422 validation.failed with no Operation
+    Note over G: Hub stays on its serving host
+  else app-dev Instance cannot move
+    G-->>C: 409 or 429 with no Operation
+    Note over G: Copy on a third Node, nested fleet, enabled replica, awake task copy, busy Instance, or no task slots
+  else other refusal
     G-->>C: 403, 404, 409, or 422
   else admitted
     G-->>C: 202 Accepted with Operation ID
+    opt app-dev continues a relocation that failed after its cutover
+      Note over G,T: Destination keeps app-dev and the moved Instances
+      G->>G: Skip to moving the Instances still on the source
+    end
     G->>T: Install role with destination settings
     alt websocket
       T->>T: Load Reverb registry and configure listener
@@ -18,11 +28,35 @@ sequenceDiagram
       T->>T: Stage public proxy Routes in Caddy
       T->>T: Verify public HTTPS reaches this Node
       T-->>G: Routes ready
+    else app-dev
+      T->>T: Bind services to the Instance bridge
+      G->>T: Publish Mailpit
+      T-->>G: Role ready, no Instance moved yet
     end
     alt destination ready
       G->>G: Activate destination and transfer Route ownership
       opt ingress
         G->>S: Withdraw the transferred Routes
+      end
+      opt app-dev
+        Note over G: New Instances, task copies and transfers on either Node are refused with 409 operation.target_busy
+        loop each development Instance, feature copies first and defaults last
+          G->>S: Export the Instance
+          G->>T: Import, render its environment and wake it
+          alt Instance serves on the destination
+            G->>G: Move the Instance records to the destination
+            G->>S: Destroy the old container
+          else fails before the Instance switches
+            G->>T: Destroy the import
+            G->>S: Restore and wake the Instance
+            G-->>C: Operation fails role.relocate_incomplete
+            Note over T: Destination keeps app-dev and moved Instances, a new request continues
+          else fails after the Instance switches
+            G->>G: Keep the Instance on the destination
+            G-->>C: Operation fails role.relocate_incomplete
+          end
+        end
+        G->>S: Withdraw Mailpit
       end
       G->>S: Remove role
       S-->>G: Removal result

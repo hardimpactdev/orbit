@@ -1229,7 +1229,7 @@ mod tests {
     #[test]
     fn patches_merge_deeply_and_replace_what_typescript_replaces() {
         let stored = json!({
-            "linkedEnvironmentsEnabled": true,
+            "guestSharingEnabled": true,
             "storageCleanup": { "worktreeAfterDays": 3, "worktreeOnMerge": true },
             "defaultModelSelection": { "instanceId": "codex", "model": "a", "options": [{ "id": "x", "value": 1 }] },
         });
@@ -1241,7 +1241,7 @@ mod tests {
                 "enableAgentBrowserAccess": false,
             }),
         );
-        assert_eq!(next["linkedEnvironmentsEnabled"], true);
+        assert_eq!(next["guestSharingEnabled"], true);
         assert_eq!(
             next["storageCleanup"],
             json!({ "worktreeAfterDays": 5, "worktreeOnMerge": true })
@@ -2048,7 +2048,7 @@ mod tests {
         fs::write(dir.join("settings.json"), file.to_string()).unwrap();
         let store = SettingsStore::open(dir.join("settings.json"));
         store
-            .update(json!({ "linkedEnvironmentsEnabled": true }), None)
+            .update(json!({ "guestSharingEnabled": true }), None)
             .unwrap();
         let disk = on_disk(&dir);
         assert_eq!(
@@ -2135,7 +2135,7 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
-        // What Orbit writes before the first start.
+        // What Orbit writes before the first start: the retired Labs setting, kept as it is.
         fs::write(&path, "{\"linkedEnvironmentsEnabled\":true}\n").unwrap();
         let store = SettingsStore::open(path.clone());
         let mut revision = store.subscribe();
@@ -2150,6 +2150,36 @@ mod tests {
         assert_eq!(saved["enableAgentBrowserAccess"], false);
         assert_eq!(SettingsStore::open(path).raw(), store.raw());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The retired Labs setting `linkedEnvironmentsEnabled`, on or off, in an older file still
+    /// loads and saves: the key is unknown now and kept as it is. A client can no longer set it.
+    #[test]
+    fn a_stale_linked_environments_setting_still_loads() {
+        for stale in [true, false] {
+            let dir = temp_state();
+            let path = dir.join("settings.json");
+            fs::write(
+                &path,
+                json!({ "linkedEnvironmentsEnabled": stale, "guestSharingEnabled": true })
+                    .to_string(),
+            )
+            .unwrap();
+            let store = SettingsStore::open(path.clone());
+            assert!(!store.needs_reload(), "{stale}");
+            assert_eq!(store.raw()["guestSharingEnabled"], true, "{stale}");
+            assert_eq!(store.raw()["linkedEnvironmentsEnabled"], stale);
+            store
+                .update(
+                    json!({ "linkedEnvironmentsEnabled": !stale, "enableAgentBrowserAccess": false }),
+                    None,
+                )
+                .unwrap();
+            let disk = on_disk(&dir);
+            assert_eq!(disk["linkedEnvironmentsEnabled"], stale);
+            assert_eq!(disk["enableAgentBrowserAccess"], false);
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     /// `serverSettings.test.ts`, "leaves settings.json with $label untouched and disables

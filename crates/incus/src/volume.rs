@@ -448,6 +448,34 @@ impl Local {
             .change("POST", &path, Some(&body), None)
     }
 
+    /// Restores the custom volume to its named snapshot without mounting it.
+    ///
+    /// # Errors
+    /// Returns an error for invalid names or if Incus refuses or cannot finish the restore.
+    pub fn volume_restore(
+        &self,
+        project: &str,
+        pool: &str,
+        volume: &str,
+        snapshot: &str,
+        tag: &str,
+        deadline: Instant,
+    ) -> Result<(), Failure> {
+        resources(&[project, pool, volume, snapshot])?;
+        let path = format!(
+            "/1.0/storage-pools/{}/volumes/custom/{}?project={}",
+            encoded(pool),
+            encoded(volume),
+            encoded(project)
+        );
+        self.server.until(deadline).change(
+            "PUT",
+            &path,
+            Some(&json!({"restore":snapshot})),
+            Some(tag),
+        )
+    }
+
     /// Lists snapshot names of custom volume `volume` in `pool` and `project`.
     ///
     /// # Errors

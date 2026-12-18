@@ -110,6 +110,50 @@ describe("subtask and timestamp decoding", () => {
     );
   });
 
+  test("hides the Subtasks tab when a task has no subtasks and falls back to Brief", () => {
+    const noSubtasks: TaskDetail = {
+      ...(row(2) as unknown as TaskDetail),
+      brief: "Solo task brief.",
+      subtasks: [],
+      agents: [
+        {
+          id: 206,
+          role: "implementer",
+          current: true,
+          provider: "claudeAgent",
+          model: "claude-opus-5-5",
+          state: "working",
+          conn: { environment_id: "env-1", thread_id: "thread-1" },
+        },
+      ],
+    };
+    const props: TaskDetailViewProps = {
+      navigation: { taskId: 2, subtaskId: null, tab: "subtasks" },
+      detail: noSubtasks,
+      error: null,
+      listTitle: null,
+      liveStatus: "live",
+      notice: null,
+      expandedSubtasks: new Set(),
+      onBack: () => {},
+      onRetry: () => {},
+      onOpenSubtask: () => {},
+      onSetTab: () => {},
+      onToggleSubtask: () => {},
+      onOpenPullRequest: () => {},
+      onOpenAgent: () => {},
+    };
+    const html = renderToStaticMarkup(<TaskDetailView {...props} />);
+    expect(html).not.toContain(">Subtasks");
+    expect(html).toContain(">Brief");
+    expect(html).toContain(">Agents");
+    expect(html).toContain("Solo task brief.");
+
+    const agentsHtml = renderToStaticMarkup(<TaskDetailView {...props} navigation={{ ...props.navigation, tab: "agents" }} />);
+    expect(agentsHtml).toContain("claude-opus-5-5");
+    expect(agentsHtml).not.toContain("No agent has started.");
+  });
+
   test("rows with a non-string timestamp are off the contract; null or absent timestamps are fine", () => {
     const page = decodeTasksPage({
       data: [

@@ -660,6 +660,26 @@ pub async fn role_relocation_running(role: &str, node: Option<&str>) -> Result<b
     .unwrap_or(false))
 }
 
+/// The latest relocation of `role` from `source` to `target`, in any status.
+pub async fn last_role_relocation(
+    source: &str,
+    target: &str,
+    role: &str,
+) -> Result<Option<Operation>> {
+    sql("SELECT rowid, id, node, kind, params, status, result, error, created_at, finished_at, error_code
+         FROM operations WHERE kind = 'node.role_relocate' AND node = ?1
+           AND json_extract(params, '$.from') = ?2 AND json_extract(params, '$.role') = ?3
+         ORDER BY rowid DESC LIMIT 1")?
+    .bind(target)
+    .bind(source)
+    .bind(role)
+    .select_one()
+    .await?
+    .as_ref()
+    .map(|r| operation_row(r).map(|(_, op)| op))
+    .transpose()
+}
+
 /// Marks a role whose removal failed after the agent may have changed the host as `failed` and
 /// drops its routing record (`websocket_nodes` for `websocket`) in one transaction (ported from
 /// Orbit's `NodeRoleRemovalProjection`).

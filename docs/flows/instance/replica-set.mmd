@@ -34,16 +34,36 @@ sequenceDiagram
       %%> Use the route-selected private address for this transfer only. A recorded destination address must match. Neither Node changes Cluster settings.
       T->>T: Check free pool space and nested memory against host RAM
       %%> Require 40 GiB plus the inner volume alongside retained generations. For a nested replica use the smaller of the Project memory request and the destination's applied nested_memory_cap_gib, or the request alone when unset. Refuse missing RAM, a limit at or above host RAM or insufficient space (instance.replica_capacity). Refuse address conflicts. A stale settings report blocks admission (instance.nested_fleet_unavailable).
+      opt Nested default
+        T-->>G: Report ZFS support for this transfer when requested
+      end
       N->>S: Identify the container snapshot and its attached inner snapshot when nested
       G->>D: Record generation, source and destination for cleanup before allocating storage
       G->>S: Hold the source against deployment while cloning both halves locally
       S->>S: Release the hold, scrub and snapshot the stopped staging pair
       loop Container and, for nested defaults, inner volume
-        G->>S: Offer the exact Incus snapshot via sealed order
+        alt Inner volume and destination offers ZFS refresh
+          G->>D: Track both persistent stages before allocation
+          G->>S: Request a refresh for this destination and seed
+          alt Source supports ZFS refresh and volume geometry matches
+            S->>S: Refresh a private stage locally without holding up deployment
+            %%> On either Node refuse foreign or attached stages. Replace incomplete or incompatible owned stages and remove any snapshot with the requested name before refresh. On a local GUID mismatch recreate once from scratch.
+            S->>S: Keep only the requested seed and at most one earlier seed, restore to the requested seed and check again
+            S-->>G: Seal the whole stage offer with its transfer mode
+          else Snapshot transfer
+            S-->>G: Seal only the selected snapshot
+          end
+        else Container or snapshot-only peer
+          G->>S: Offer the exact Incus snapshot via sealed order
+        end
         S-->>G: Pinned server certificate and single-use secrets sealed to destination
-        G->>T: Pull into a new stopped generation via sealed order
-        S->>T: One-use TLS relay for this destination and snapshot only
+        G->>T: Pull with the sealed transfer mode
+        S->>T: One-use TLS relay for this destination and offer only
         %%> Check the LAN route on both Nodes. Strip identity and credentials on a stopped source copy. No shared mounts, running source or destructive receive.
+        opt Inner volume refresh
+          T->>T: Receive into the private ZFS base marked incomplete
+          T->>T: Check the requested seed, clear the marker and clone that named snapshot into a generation without history
+        end
         G->>S: Await migration and remove any temporary firewall grant
         %%> Each offer binds a free LAN port temporarily, never the Incus daemon. Close admission after the websocket handshakes or timeout. Remove only this grant, including after agent restart.
       end
@@ -68,6 +88,11 @@ sequenceDiagram
       end
       G->>D: After completion or Gateway restart, recover tracked work for terminal Operations
       G->>S: Revoke access and remove only the owned staging pair
+      opt Disabled or source removed and no open transfer for the pair
+        G->>S: Remove the unused owned source stage for this destination
+        G->>T: Remove the unused owned destination base
+        G->>D: Forget each side only after its stage removal receipt
+      end
       opt Unpublished, retired, disabled or source removed
         G->>T: After seed holds end, check ownership and recorded identities before deleting each remaining half
         G->>D: Forget only acknowledged cleanup and retry failures

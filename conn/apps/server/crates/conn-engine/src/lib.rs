@@ -24,6 +24,7 @@ mod background_wait;
 mod calls;
 mod checkpoint;
 pub mod citations;
+mod claude_admission;
 mod clock;
 pub mod cold_pack;
 mod commands;
@@ -32,7 +33,7 @@ pub mod directory;
 mod dirty_watch;
 mod effect_worker;
 mod usage;
-pub use commands::{completed_without_result, provider_stop_reason_id};
+pub use commands::{SelectionRefusalKind, completed_without_result, provider_stop_reason_id};
 mod engine;
 mod feedback;
 mod guard;
@@ -491,6 +492,11 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// send was admitted: T3's `ThreadManagementThreadArchivedError`.
 pub const THREAD_ARCHIVED_ERROR: &str = "ThreadManagementThreadArchivedError";
 
+/// The `_tag` a refused dispatch's or launch's `cause` carries when the provider admission hook
+/// refused its model selection. `cause.refusal` names the refused part
+/// ([`SelectionRefusalKind::tag`]): `model`, `effort` or `option`.
+pub const SELECTION_REFUSED_ERROR: &str = "ProviderSelectionRefusedError";
+
 /// `queuedRunsInDeliveryOrder` (`QueuedRunOrder.ts`): queued runs by `queuePosition` (else
 /// ordinal), then ordinal. Delegated completions and other messages each keep that order and
 /// interleave by `requestedAt`, a completion first on a tie, so neither holds the other back.
@@ -706,10 +712,12 @@ pub trait Engine: Send + Sync {
         unsupported("orchestration.getThreadProjection")
     }
 
-    /// Whether the thread's stored row binds it to its own folder ([`directory::is_bound`]),
-    /// valid or not. Consumers that do not serve bound threads refuse them with it.
-    fn thread_folder_bound(&self, _thread_id: &str) -> BoxFuture<'_, Result<bool, String>> {
-        Box::pin(std::future::ready(Ok(false)))
+    /// The canonical folder the thread's stored row binds it to, checked on disk
+    /// ([`directory::bound_folder`]); `None` for an unbound or unknown thread. A malformed
+    /// binding or a missing or retargeted folder is an `Err`: the caller refuses the use and
+    /// never falls back to a worktree or the project root.
+    fn thread_folder(&self, _thread_id: &str) -> BoxFuture<'_, Result<Option<String>, String>> {
+        Box::pin(std::future::ready(Ok(None)))
     }
 
     /// [`Engine::dispatch`] of a `thread.create` whose thread starts bound to `folder`, as a

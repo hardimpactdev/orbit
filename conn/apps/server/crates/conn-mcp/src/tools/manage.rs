@@ -6,7 +6,10 @@ use std::{collections::HashSet, sync::Arc, time::Duration};
 use conn_contract::from_json;
 use serde_json::{Value, json};
 
-use super::{Args, Cx, ToolError, ToolResult, fail, has_active_run, str_arg, threads, u64_arg};
+use super::{
+    Args, Cx, SelectionRefused, ToolError, ToolResult, fail, has_active_run, str_arg, threads,
+    u64_arg,
+};
 use crate::{McpService, view};
 
 /// `readThread`: the target (`threadId`, else the caller's own thread) and its projection.
@@ -369,21 +372,19 @@ pub(super) async fn configure(cx: &Cx<'_>, args: &Args) -> ToolResult {
         threads::resolve_task_selection(cx, &mut selection)?;
     }
     let (id, projection) = read_thread(cx, args).await?;
-    if before_first_prompt(&projection) {
-        check_idle_effort(threads::check_codex_effort(cx, &selection))?;
-        check_idle_effort(threads::check_claude_ranked_effort(cx, &selection))?;
-    }
     let kind = if projection["thread"]["providerInstanceId"] == selection["instanceId"] {
         "thread.model-selection.set"
     } else {
         "provider.switch"
     };
+    // The engine's provider admission hook checks the new selection against the listing.
     let sequence = cx
-        .dispatch(json!({
+        .dispatch_selection(json!({
             "type": kind, "threadId": id, "commandId": new_command_id(),
             "modelSelection": selection,
         }))
-        .await?;
+        .await?
+        .map_err(|refused| configure_refusal(&refused, before_first_prompt(&projection)))?;
     Ok(json!({ "sequence": sequence }))
 }
 
@@ -399,19 +400,23 @@ fn before_first_prompt(projection: &Value) -> bool {
         && empty("providerSessions")
 }
 
-/// A launch effort check's refusal for a caller's new selection on an idle thread, Codex or
-/// Claude (a ranked effort only). The selection's instance is checked, so a switch to another
-/// instance is too. A refusal comes before dispatch, so the saved selection stays as it was.
-fn check_idle_effort(checked: Result<(), ToolError>) -> Result<(), ToolError> {
-    checked.map_err(|error| match error {
-        ToolError::Failure { code, message } => fail(
-            code,
-            format!(
-                "{message} The thread keeps its saved selection, unchanged; call conn_thread_configure again with a listed effort."
-            ),
+/// The engine's refusal of a new selection. An idle thread's refused effort is an
+/// `invalid_request` that says the saved selection stays: without a session the engine applies
+/// the change at the next turn without asking the provider, so this is the only check it meets
+/// before its first prompt. The selection's instance is checked, so a switch to another
+/// instance is too. Any other refusal keeps the dispatch's own `orchestration_error`. None
+/// carries `task_refusal`.
+fn configure_refusal(refused: &SelectionRefused, idle: bool) -> ToolError {
+    let text = &refused.message;
+    if !idle || refused.kind != conn_engine::SelectionRefusalKind::Effort {
+        return fail("orchestration_error", text.clone());
+    }
+    refused.failure(
+        format!(
+            "{text} orchestrator_capabilities lists each model's current options. The thread keeps its saved selection, unchanged; call conn_thread_configure again with a listed effort."
         ),
-        other => other,
-    })
+        false,
+    )
 }
 
 /// `conn_thread_transfer` (`toolkits/thread/handlers.ts`): `status` reads the thread's context

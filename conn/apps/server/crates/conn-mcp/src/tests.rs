@@ -131,7 +131,13 @@ fn build_fixture(
         workspace_root: ROOT.into(),
     }];
     config.providers = providers;
-    config.host = host.or_else(|| Some(Arc::new(threads_handoff::FilesHost(files.clone()))));
+    // The engine's provider admission hook reads the same listing `/mcp` lists, as both read
+    // the server's provider snapshot in a running server.
+    let inner = host.unwrap_or_else(|| Arc::new(threads_handoff::FilesHost(files.clone())));
+    config.host = Some(Arc::new(ListingHost {
+        inner,
+        listed: listed.clone(),
+    }));
     let engine = Arc::new(SqliteEngine::open(config).unwrap());
     let panels = feature_ports::FakePanelsPort::default();
     let test_logins = feature_ports::FakeTestLoginsPort::default();
@@ -177,6 +183,145 @@ fn build_fixture(
         test_logins: Some(test_logins),
         annotations: None,
         sqlite: engine,
+    }
+}
+
+/// A test's engine host that answers the provider listing with the fixture's own, so the
+/// engine's admission hook and `/mcp` read one listing. Every other call goes to `inner`.
+struct ListingHost {
+    inner: Arc<dyn conn_engine::EngineHost>,
+    listed: Arc<dyn Fn() -> Vec<Value> + Send + Sync>,
+}
+
+impl conn_engine::EngineHost for ListingHost {
+    fn agent_tools(&self, session: conn_engine::AgentSession) -> Option<conn_engine::AgentTools> {
+        self.inner.agent_tools(session)
+    }
+    fn agent_tools_fit(&self, session: &conn_engine::AgentSession, key: &str) -> bool {
+        self.inner.agent_tools_fit(session, key)
+    }
+    fn session_closed(&self, key: &str) {
+        self.inner.session_closed(key);
+    }
+    fn session_released(&self) {
+        self.inner.session_released();
+    }
+    fn has_listening_agent_server(&self, thread_id: &str) -> conn_engine::BoxFuture<'_, bool> {
+        self.inner.has_listening_agent_server(thread_id)
+    }
+    fn provider_host(
+        &self,
+        session: conn_engine::AgentSession,
+    ) -> Option<conn_provider::HostHandle> {
+        self.inner.provider_host(session)
+    }
+    fn provider_instance_enabled(&self, project_id: Option<&str>, instance_id: &str) -> bool {
+        self.inner
+            .provider_instance_enabled(project_id, instance_id)
+    }
+    fn provider_listing(&self) -> Option<Vec<Value>> {
+        Some((self.listed)())
+    }
+    fn queue_instance_enabled(&self, project_id: Option<&str>, instance_id: &str) -> bool {
+        self.inner.queue_instance_enabled(project_id, instance_id)
+    }
+    fn refresh_settings(&self) -> conn_engine::BoxFuture<'_, ()> {
+        self.inner.refresh_settings()
+    }
+    fn usage_limit_preferences(&self) -> (bool, bool) {
+        self.inner.usage_limit_preferences()
+    }
+    fn response_streaming_mode(
+        &self,
+        project_id: Option<&str>,
+    ) -> conn_engine::ResponseStreamingMode {
+        self.inner.response_streaming_mode(project_id)
+    }
+    fn claim_attachments(
+        &self,
+        thread_id: String,
+        attachments: Value,
+    ) -> conn_engine::BoxFuture<'_, Result<Value, String>> {
+        self.inner.claim_attachments(thread_id, attachments)
+    }
+    fn release_attachments(&self, attachments: Value) -> conn_engine::BoxFuture<'_, ()> {
+        self.inner.release_attachments(attachments)
+    }
+    fn check_retained_attachments(
+        &self,
+        attachments: Value,
+    ) -> conn_engine::BoxFuture<'_, Result<(), String>> {
+        self.inner.check_retained_attachments(attachments)
+    }
+    fn attachment_references(
+        &self,
+        attachments: Value,
+    ) -> conn_engine::BoxFuture<'_, Result<Vec<String>, String>> {
+        self.inner.attachment_references(attachments)
+    }
+    fn check_attachment_limits(
+        &self,
+        attachments: Value,
+    ) -> conn_engine::BoxFuture<'_, Result<(), String>> {
+        self.inner.check_attachment_limits(attachments)
+    }
+    fn delete_attachments(&self, ids: Vec<String>) -> conn_engine::BoxFuture<'_, ()> {
+        self.inner.delete_attachments(ids)
+    }
+    fn snapshot_mcp_app(
+        &self,
+        thread: String,
+        source: conn_provider::mcp_apps::Source,
+        contents: Value,
+    ) -> conn_engine::BoxFuture<'_, Result<Option<Value>, String>> {
+        self.inner.snapshot_mcp_app(thread, source, contents)
+    }
+    fn provision_worktree(
+        &self,
+        request: conn_engine::WorktreeRequest,
+    ) -> conn_engine::BoxFuture<'_, Result<conn_engine::ProvisionedWorktree, String>> {
+        self.inner.provision_worktree(request)
+    }
+    fn launch_committed(&self, thread_id: &str) {
+        self.inner.launch_committed(thread_id);
+    }
+    fn discard_worktree(
+        &self,
+        thread_id: String,
+        project_root: String,
+        worktree: conn_engine::ProvisionedWorktree,
+        refused: Option<String>,
+    ) -> conn_engine::BoxFuture<'_, Result<(), String>> {
+        self.inner
+            .discard_worktree(thread_id, project_root, worktree, refused)
+    }
+    fn cancel_preparation(&self, thread_id: &str) {
+        self.inner.cancel_preparation(thread_id);
+    }
+    fn restore_worktree(
+        &self,
+        worktree: conn_engine::ThreadWorktree,
+    ) -> conn_engine::BoxFuture<'_, bool> {
+        self.inner.restore_worktree(worktree)
+    }
+    fn current_branch(&self, cwd: &str) -> conn_engine::BoxFuture<'_, Option<String>> {
+        self.inner.current_branch(cwd)
+    }
+    fn cleanup_html_attachments(
+        &self,
+        ids: Vec<(String, String)>,
+    ) -> conn_engine::BoxFuture<'_, ()> {
+        self.inner.cleanup_html_attachments(ids)
+    }
+    fn thread_closed(
+        &self,
+        thread_id: &str,
+        reason: conn_engine::ThreadClose,
+    ) -> conn_engine::BoxFuture<'_, Result<(), String>> {
+        self.inner.thread_closed(thread_id, reason)
+    }
+    fn remote_task_changed(&self, thread_id: &str, task_id: &str) {
+        self.inner.remote_task_changed(thread_id, task_id);
     }
 }
 
@@ -8457,11 +8602,8 @@ async fn preview_run_end_to_end_flows_and_guards() {
     }
 }
 
-/// The panel path tools read no workspace for a thread bound to its own folder: Files reveal,
-/// Files selection and definitions are refused before any desktop or project-root work.
-#[tokio::test(flavor = "current_thread")]
-async fn folder_binding_panel_paths_refuse_a_bound_thread() {
-    let f = fixture("folder-binding-panels");
+/// A thread of `f` bound to `<dir>/bound` (created), as a full-access agent sees it.
+async fn bound_thread(f: &Fixture) -> (String, PathBuf) {
     let mut swamp = Client::open(&f.service, client(true)).await;
     let thread = launch_as_swamp(&mut swamp, "Bound", "hang", "full-access", "default").await;
     let folder = f.dir.join("bound");
@@ -8470,30 +8612,166 @@ async fn folder_binding_panel_paths_refuse_a_bound_thread() {
         .seed_thread_fields(&thread, json!({"folderPath": folder}))
         .await
         .unwrap();
+    (thread, folder)
+}
+
+/// Moves the bound `folder` away and puts a link to `target` in its place: the binding now
+/// resolves to another path.
+fn retarget(folder: &std::path::Path, target: &std::path::Path) {
+    std::fs::rename(folder, folder.with_file_name("bound-moved")).unwrap();
+    std::fs::create_dir_all(target).unwrap();
+    std::os::unix::fs::symlink(target, folder).unwrap();
+}
+
+/// A tool call refused with `code`, naming the bound folder and `why`, never the project root.
+async fn assert_folder_refusal(
+    agent: &mut Client<'_>,
+    tool: &str,
+    args: Value,
+    code: &str,
+    why: &str,
+    folder: &std::path::Path,
+) {
+    let reply = agent
+        .request("tools/call", json!({"name":tool,"arguments":args}))
+        .await;
+    assert_eq!(reply["result"]["isError"], true, "{tool}: {reply}");
+    let text = error_text(&reply);
+    assert!(text.contains(code), "{tool}: {text}");
+    assert!(text.contains(why), "{tool}: {text}");
+    if code == "folder_unavailable" {
+        assert!(text.contains(folder.to_str().unwrap()), "{tool}: {text}");
+    }
+    assert!(!text.contains(ROOT), "{tool}: {text}");
+}
+
+/// Files selection and reveal serve a thread bound to its own folder: the desktop is asked
+/// for the thread's selection, and a reveal names a file inside the folder, never one only
+/// the project root holds or a link out of the folder. Once the folder is retargeted or
+/// missing, both are refused with the folder's error before any desktop is asked.
+#[tokio::test(flavor = "current_thread")]
+async fn folder_binding_panel_paths_bind_to_thread_folder() {
+    let f = fixture("folder-binding-panels");
+    let (thread, folder) = bound_thread(&f).await;
+    std::fs::write(folder.join("example.php"), "<?php\necho 1;\n").unwrap();
+    std::fs::write(f.dir.join("outside.php"), "<?php\n").unwrap();
+    std::os::unix::fs::symlink(f.dir.join("outside.php"), folder.join("escape.php")).unwrap();
     let broker = f.panels.as_ref().unwrap();
     let mut files = broker
         .subscribe_for(0, Some(thread.clone()), false)
         .unwrap();
     let mut agent = Client::open(&f.service, agent_of(&f, &thread)).await;
-    for (tool, args) in [
-        ("files_selection", json!({})),
-        (
+
+    let (result, ()) = tokio::join!(agent.ok("files_selection", json!({})), async {
+        let request = files.recv().await.unwrap();
+        assert_eq!(request.thread_id, thread);
+        assert_eq!(
+            request.files_action,
+            Some(conn_contract::source::FilesAction::Selection)
+        );
+        broker.respond_from(0,from_json(json!({"requestId":request.request_id,"ok":true,"selection":{"path":"example.php","startLine":2,"endLine":2,"text":"echo 1;"}})).unwrap());
+    });
+    assert_eq!(result["selection"]["path"], "example.php", "{result}");
+    let reveal = |path: &str| json!({"path":path,"startLine":2,"endLine":2,"excerpt":"echo 1;"});
+    let (result, ()) = tokio::join!(agent.ok("files_reveal", reveal("example.php")), async {
+        let request = files.recv().await.unwrap();
+        assert_eq!(request.thread_id, thread);
+        let Some(conn_contract::source::FilesAction::Reveal { path, .. }) = &request.files_action
+        else {
+            panic!("a reveal: {request:?}");
+        };
+        assert_eq!(path, "example.php");
+        broker.respond_from(
+            0,
+            from_json(json!({"requestId":request.request_id,"ok":true,"deviceName":"GPUI"}))
+                .unwrap(),
+        );
+    });
+    assert_eq!(result["shownOn"], "GPUI");
+    for path in ["only-in-project.php", "escape.php"] {
+        assert_folder_refusal(
+            &mut agent,
             "files_reveal",
-            json!({"path":"example.php","startLine":1,"endLine":1,"excerpt":"x"}),
-        ),
-        (
-            "files_definition",
-            json!({"path":"example.php","line":1,"column":1}),
-        ),
-    ] {
-        let reply = agent
-            .request("tools/call", json!({"name":tool,"arguments":args}))
-            .await;
-        assert_eq!(reply["result"]["isError"], true, "{tool}: {reply}");
-        let text = error_text(&reply);
-        assert!(text.contains("own folder"), "{tool}: {text}");
-        assert!(!text.contains(ROOT), "{tool}: {text}");
+            reveal(path),
+            "invalid_path",
+            "inside this thread's folder",
+            &folder,
+        )
+        .await;
     }
     assert!(files.try_recv().is_err(), "no desktop was asked");
+
+    for (why, change) in [("another path", true), ("no longer exists", false)] {
+        if change {
+            retarget(&folder, &f.dir.join("elsewhere"));
+            std::fs::write(f.dir.join("elsewhere/example.php"), "<?php\necho 1;\n").unwrap();
+        } else {
+            std::fs::remove_file(&folder).unwrap();
+        }
+        for (tool, args) in [
+            ("files_selection", json!({})),
+            ("files_reveal", reveal("example.php")),
+        ] {
+            assert_folder_refusal(&mut agent, tool, args, "folder_unavailable", why, &folder).await;
+        }
+        assert!(files.try_recv().is_err(), "no desktop was asked");
+    }
+    assert!(!folder.exists(), "nothing recreated the folder");
+    f.service.config.engine.shutdown().await;
+}
+
+/// `files_definition` reads a bound thread's own folder: a file there is read (its line is
+/// checked), a file only the project root could hold is unavailable. Once the folder is
+/// retargeted or missing, the lookup is refused with the folder's error and never reads the
+/// worktree or the project root.
+#[tokio::test(flavor = "current_thread")]
+async fn folder_binding_definitions_bind_to_thread_folder() {
+    let f = fixture("folder-binding-definitions");
+    let (thread, folder) = bound_thread(&f).await;
+    std::fs::write(folder.join("example.php"), "<?php\n").unwrap();
+    let mut agent = Client::open(&f.service, agent_of(&f, &thread)).await;
+    let query = |path: &str| json!({"path":path,"line":5,"column":1});
+    // The folder's one-line file is read: line 5 is past its end. No language server starts.
+    assert_folder_refusal(
+        &mut agent,
+        "files_definition",
+        query("example.php"),
+        "definition_unavailable",
+        "outside the file",
+        &folder,
+    )
+    .await;
+    assert_folder_refusal(
+        &mut agent,
+        "files_definition",
+        query("only-in-project.php"),
+        "definition_unavailable",
+        "Source file is unavailable",
+        &folder,
+    )
+    .await;
+
+    retarget(&folder, &f.dir.join("elsewhere"));
+    std::fs::write(f.dir.join("elsewhere/example.php"), "<?php\n").unwrap();
+    assert_folder_refusal(
+        &mut agent,
+        "files_definition",
+        query("example.php"),
+        "folder_unavailable",
+        "another path",
+        &folder,
+    )
+    .await;
+    std::fs::remove_file(&folder).unwrap();
+    assert_folder_refusal(
+        &mut agent,
+        "files_definition",
+        query("example.php"),
+        "folder_unavailable",
+        "no longer exists",
+        &folder,
+    )
+    .await;
+    assert!(!folder.exists(), "nothing recreated the folder");
     f.service.config.engine.shutdown().await;
 }

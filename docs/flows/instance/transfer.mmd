@@ -6,6 +6,8 @@ sequenceDiagram
   %% deviation: Incus container export/import through the nodes' own JetStream object store buckets (source out-bucket, Gateway copy, destination in-bucket read through the Gateway relay) replaces Swamp, pinned SSH, host-checkout tar/worktree checks, .env vault push, and setup-step reruns — the container carries its checkout, .env, Processes, and dependencies
   %% deviation: Whole-action orders over NATS JetStream (instance.transfer_export, instance.transfer_import, instance.wake, route.caddy_converge, instance.destroy, instance.transfer_restore) replace Swamp child workflows and CSR signing
   %% deviation: Accepts Idempotency-Key via HTTP header (409 operation.idempotency_conflict on mismatch)
+  %% deviation: production Instances move between app-prod nodes with the same orders (flavor production), carrying the live release container, the instance-{id}-shared volume and the release state in one export; old, preparation and built snapshots stay behind
+  %% deviation: split worker_node production Instances are refused (instance.transfer_split_unsupported) until their transfer is built
   %% not built yet: --name destination rename and --sqlite-source-path on transfer
   %% not built yet: pause and re-register Instance Schedules across transfer
   %% not built yet: signed orders
@@ -23,11 +25,17 @@ sequenceDiagram
   %%> - `POST /api/v1/instances/{instance}/transfer` with `{node}`, and optional `Idempotency-Key` header
   %%> Not built yet:
   %%> - `--name` and `--sqlite-source-path`
-  Note over GW: Preflight and admit<br/>both nodes online app-dev · distinct · settled
+  Note over GW: Preflight and admit<br/>both nodes online · same role as the Instance · distinct · settled
   %%> Requirements:
   %%> - WireGuard peer identity and node access (`403`), valid `Idempotency-Key` if sent (`422 validation.failed`; replay `202` on same target and input, `409 operation.idempotency_conflict` on mismatch), valid `{node}` (`422 validation.failed`)
-  %%> - distinct nodes (`409 instance.same_node`), each with an active `app-dev` role (`409 instance.node_not_app_dev`) and online (`409 instance.node_inactive`)
+  %%> - distinct nodes (`409 instance.same_node`), both online (`409 instance.node_inactive`), stored environment configuration (`409 env.configuration_missing`), and every attached database server and WebSocket app reachable from the destination (`422 database.network_unavailable`, `409 websocket.runtime_unavailable`)
+  %%> Development Instance:
+  %%> - each node with an active `app-dev` role (`409 instance.node_not_app_dev`)
   %%> - `active` Instance with a container (`409 instance.lifecycle_conflict`), no lifecycle Operation (`409 instance.lifecycle_busy`), no copies when it is a default or a default a promotion replaced (`409 instance.default_has_copies`), not nested, whose inner volume an export does not carry (`409 instance.nested_fleet_transfer_unsupported`), and, if Conn is attached, a destination with a private IPv4 host (`422 validation.failed`) and a free Conn Server port there (`409 conn.port_unavailable`), which admission holds until the transfer settles
+  %%> Production Instance:
+  %%> - single-node: no `worker_node` (`409 instance.transfer_split_unsupported`)
+  %%> - each node with an active `app-prod` role (`409 instance.host_unavailable`), and no production Instance of the same Project on the destination (`409 instance.production_exists`)
+  %%> - `active` with a `live` release (`409 instance.lifecycle_conflict`), and no deploy (running or queued), rollback, other lifecycle Operation, or Process or Schedule Operation on it (`409 instance.lifecycle_busy`)
   alt refused
     GW--xC: Error reply<br/>403 · 404 · 409 · 422
   else admitted
@@ -36,58 +44,109 @@ sequenceDiagram
       Note over GW: Pause Schedule triggers<br/>hold source and destination Route writes
     end
     GW-->>C: 202 Accepted<br/>instance.transfer Operation · poll_after_seconds
-    GW->>S: instance.transfer_export order<br/>orbit.agent.{source}.orders · <op>.instance.transfer-export.0
-    %%> What it does:
-    %%> - wakes a frozen container through the power path (power lock, memory restore, swap limits closed, marker removed), stops it (downtime starts), discards power state
-    %%> - drops the address `eth0` reserves on the source's bridge: Incus refuses to import a NIC that reserves an address outside the destination's subnet or one in use there
-    %%> - exports container (`incus export --instance-only --compression zstd`, at most 16 GiB) into its out-bucket `orbit-out-{source}`, publish only
-    S-->>GW: Receipt · sha256 · bytes
-    Note over GW: Copy the export<br/>check its metadata, size and digest · copy to orbit-in-{dest} · record the copy · then drop the source copy
-    %%> A restart between the copy and its record finds the source copy again, and keeps a destination copy whose size and digest match.
-    GW->>D: instance.transfer_import order<br/>orbit.agent.{dest}.orders · <op>.instance.transfer-import.0
-    %%> What it does:
-    %%> - reads the export from `orbit-in-{dest}` through the Gateway's object relay (`orbit.agent.{dest}.object`), verifies SHA-256 and byte length, ensures the Instance's ACL, and imports the container
-    %%> - before the first start, writes the destination's bridge gateway and Mailpit port into the egress proxy files (`90-<prefix>-runtime.conf`, `90-<prefix>-runtime.sh`, apt `90<prefix>-egress`), FrankenPHP's `trusted_proxies` and `@node_https` (from `web`), and the mail proxy services
-    %%> - starts it through the power path and reserves the address the destination's bridge gives it
-    %%> - when the import or a later step fails, removes the container and the ACL this import made
-    %%> - once started, writes an import receipt (transfer, container, address) before it drops its claim: a redelivered order answers that container and address again
-    D-->>GW: Receipt · container · address
-    GW->>D: instance.wake order<br/><op>.instance.wake.0 · wait up to 120 s
-    D-->>GW: Receipt · ready
-    Note over GW: Cutover<br/>one transaction: Instance · Processes · Routes · Conn record to destination · record forward.cutover
-    %%> From cutover on, the destination may serve visits and take writes: the transfer never destroys it and never goes back to the source.
-    %%> Each step after cutover records itself and is tried again with fresh order ids (5 attempts).
-    GW->>D: route.caddy_converge<br/><op>.route.caddy-converge.0 · publish on destination
-    D-->>GW: Receipt
-    GW->>S: route.caddy_converge<br/><op>.route.caddy-converge.1 · withdraw on source
-    S-->>GW: Receipt
-    opt Conn attached
-      GW->>D: conn.session_revoke · instance.transfer_publish_conn orders
-      D-->>GW: Receipts
-    end
-    GW->>S: instance.destroy order<br/><op>.instance.destroy.0 · retire old container
-    S-->>GW: Receipt
-    alt every step succeeded
-      Note over GW: Operation succeeded
-      %% not built yet: re-register Instance Schedules on destination
-      opt Re-register Schedules (not built yet)
-        Note over GW: Restore Schedule triggers on destination
-      end
-    else a step before cutover failed
-      Note over GW: Nothing moved<br/>let go of the held Conn ports
-      opt the import made a container
-        GW->>D: instance.destroy order
-      end
-      GW->>S: instance.transfer_restore order<br/><op>.instance.transfer-restore.0 · wake or start source container
+    alt development Instance
+      GW->>S: instance.transfer_export order<br/>orbit.agent.{source}.orders · <op>.instance.transfer-export.0
       %%> What it does:
-      %%> - wakes a frozen source or boots a stopped one through the power path, reserving its recorded `address` before a boot (`instance.address_changed` when it comes up with another)
-      GW->>S: instance.wake order<br/><op>.instance.wake.rollback-wake · dev_env · wait until source serves
-      Note over GW: Record power: awake
-      Note over GW: Operation failed<br/>Instance stays on source
-    else a step after cutover kept failing
-      Note over GW: Operation failed<br/>instance.transfer_incomplete · runs on destination · source stays stopped
-    else only cleanup failed
-      Note over GW: Operation failed<br/>instance.transfer_cleanup_failed · runs on destination
+      %%> - wakes a frozen container through the power path (power lock, memory restore, swap limits closed, marker removed), stops it (downtime starts), discards power state
+      %%> - drops the address `eth0` reserves on the source's bridge: Incus refuses to import a NIC that reserves an address outside the destination's subnet or one in use there
+      %%> - exports container (`incus export --instance-only --compression zstd`, at most 16 GiB) into its out-bucket `orbit-out-{source}`, publish only
+      S-->>GW: Receipt · sha256 · bytes
+      Note over GW: Copy the export<br/>check its metadata, size and digest · copy to orbit-in-{dest} · record the copy · then drop the source copy
+      %%> A restart between the copy and its record finds the source copy again, and keeps a destination copy whose size and digest match.
+      GW->>D: instance.transfer_import order<br/>orbit.agent.{dest}.orders · <op>.instance.transfer-import.0
+      %%> What it does:
+      %%> - reads the export from `orbit-in-{dest}` through the Gateway's object relay (`orbit.agent.{dest}.object`), verifies SHA-256 and byte length, ensures the Instance's ACL, and imports the container
+      %%> - before the first start, writes the destination's bridge gateway and Mailpit port into the egress proxy files (`90-<prefix>-runtime.conf`, `90-<prefix>-runtime.sh`, apt `90<prefix>-egress`), FrankenPHP's `trusted_proxies` and `@node_https` (from `web`), and the mail proxy services
+      %%> - starts it through the power path and reserves the address the destination's bridge gives it
+      %%> - when the import or a later step fails, removes the container and the ACL this import made
+      %%> - once started, writes an import receipt (transfer, container, address) before it drops its claim: a redelivered order answers that container and address again
+      D-->>GW: Receipt · container · address
+      GW->>D: instance.wake order<br/><op>.instance.wake.0 · wait up to 120 s
+      D-->>GW: Receipt · ready
+      Note over GW: Cutover<br/>one transaction: Instance · Processes · Routes · Conn record to destination · record forward.cutover
+      %%> From cutover on, the destination may serve visits and take writes: the transfer never destroys it and never goes back to the source.
+      %%> Each step after cutover records itself and is tried again with fresh order ids (5 attempts).
+      GW->>D: route.caddy_converge<br/><op>.route.caddy-converge.0 · publish on destination
+      D-->>GW: Receipt
+      GW->>S: route.caddy_converge<br/><op>.route.caddy-converge.1 · withdraw on source
+      S-->>GW: Receipt
+      opt Conn attached
+        GW->>D: conn.session_revoke · instance.transfer_publish_conn orders
+        D-->>GW: Receipts
+      end
+      GW->>S: instance.destroy order<br/><op>.instance.destroy.0 · retire old container
+      S-->>GW: Receipt
+      alt every step succeeded
+        Note over GW: Operation succeeded
+        %% not built yet: re-register Instance Schedules on destination
+        opt Re-register Schedules (not built yet)
+          Note over GW: Restore Schedule triggers on destination
+        end
+      else a step before cutover failed
+        Note over GW: Nothing moved<br/>let go of the held Conn ports
+        opt the import made a container
+          GW->>D: instance.destroy order
+        end
+        GW->>S: instance.transfer_restore order<br/><op>.instance.transfer-restore.0 · wake or start source container
+        %%> What it does:
+        %%> - wakes a frozen source or boots a stopped one through the power path, reserving its recorded `address` before a boot (`instance.address_changed` when it comes up with another)
+        GW->>S: instance.wake order<br/><op>.instance.wake.rollback-wake · dev_env · wait until source serves
+        Note over GW: Record power: awake
+        Note over GW: Operation failed<br/>Instance stays on source
+      else a step after cutover kept failing
+        Note over GW: Operation failed<br/>instance.transfer_incomplete · runs on destination · source stays stopped
+      else only cleanup failed
+        Note over GW: Operation failed<br/>instance.transfer_cleanup_failed · runs on destination
+      end
+    else production Instance (single-node)
+      GW->>S: instance.transfer_export order (flavor: production)<br/>orbit.agent.{source}.orders · <op>.instance.transfer-export.0
+      %%> What it does:
+      %%> - drains the `live` release: disables its Schedule timers, waits for running Schedule runs to end, and stops its Processes
+      %%> - points the Instance's `upstream` at no release, so its public Routes answer `503` and no visit wakes it (downtime starts), then wakes a sleeping `live` through the power path, stops it, and clears its `boot.autostart`
+      %%> - exports into its out-bucket `orbit-out-{source}`, as one object of at most 16 GiB (`instance.transfer_too_large`): the `live` release container, the shared volume `instance-{id}-shared`, and the release state (`live` link, `.release/inventory.json`, the live release's `.release/<container>.json`)
+      %%> - leaves every source container and the shared volume in place; `old`, `prepare-instance-{id}`, `built-*` snapshots, and the bare mirror do not move
+      S-->>GW: Receipt · sha256 · bytes
+      Note over GW: Copy the export<br/>check its metadata, size and digest · copy to orbit-in-{dest} · record the copy · then drop the source copy
+      GW->>D: instance.transfer_import order (flavor: production)<br/>orbit.agent.{dest}.orders · <op>.instance.transfer-import.0
+      %%> What it does:
+      %%> - reads the export through the Gateway's object relay, verifies SHA-256 and byte length (`instance.transfer_archive_mismatch`), and refuses a shared volume, Instance folder, or release container it did not make (`instance.transfer_destination_exists`)
+      %%> - imports `instance-{id}-shared` into the releases pool and the `live` release container into `orbit-releases`, writes `/var/lib/orbit/production/{id}/` with the `live` link, `.release/inventory.json` (with no `old`), and `.release/<container>.json`, and verifies the release's artifact digest against it
+      %%> - writes the `.env` rendered for the destination node, installs the production Process units and Schedule timers disabled, starts the release, and reserves the address the destination's bridge gives it
+      %%> - checks readiness: `HEAD` equals the live commit, FrankenPHP runs without PCOV or PHP Data Bridge, and `/up` or `/` answers three consecutive exact `200`s within 60 s (`deployment.not_ready`)
+      %%> - writes the `upstream` to the release, then starts its running Processes, enables its Schedule timers, and sets `boot.autostart=true`
+      %%> - when the import or a later step fails, removes the container, the shared volume, and the folder this import made; a redelivered order after it finished answers the same container and address again
+      D-->>GW: Receipt · container · address · artifact
+      Note over GW: Cutover<br/>one transaction: Instance · release · Processes · Routes to destination · record forward.cutover
+      %%> The Instance records the destination's `container`, `address`, and `release` (`live`, no `old`, `artifact`).
+      %%> From cutover on, the destination may serve visits and take writes: the transfer never destroys it and never goes back to the source.
+      %%> Each step after cutover records itself and is tried again with fresh order ids (5 attempts).
+      GW->>D: route.caddy_converge<br/><op>.route.caddy-converge.0 · publish on destination
+      %%> What it does:
+      %%> - publishes the Instance's public Routes on the destination's Caddy, which serves the live release from its `upstream`; public DNS is not changed
+      D-->>GW: Receipt
+      GW->>S: route.caddy_converge<br/><op>.route.caddy-converge.1 · withdraw on source
+      S-->>GW: Receipt
+      GW->>S: instance.destroy order (flavor: production)<br/><op>.instance.destroy.0 · retire source release state
+      %%> What it does:
+      %%> - deletes the source's release containers, preparation, shared volume, bare mirror, and Instance folder
+      S-->>GW: Receipt
+      alt every step succeeded
+        Note over GW: Operation succeeded<br/>no old release until the next deploy
+      else a step before cutover failed
+        Note over GW: Nothing moved<br/>rollback steps recorded · a restart resumes the rollback
+        opt the import made a container or volume
+          GW->>D: instance.destroy order (flavor: production)<br/><op>.instance.destroy.0
+        end
+        GW->>S: instance.transfer_restore order (flavor: production)<br/><op>.instance.transfer-restore.0 · restart the source live release
+        %%> What it does:
+        %%> - starts the source `live` release at its recorded `address` (`instance.address_changed` when it comes up with another), checks readiness as the import does, points the `upstream` back at it, then starts its running Processes, enables its Schedule timers, and sets `boot.autostart=true`
+        S-->>GW: Receipt · ready
+        Note over GW: Operation failed<br/>Instance stays on source
+      else a step after cutover kept failing
+        Note over GW: Operation failed<br/>instance.transfer_incomplete · runs on destination · source stays stopped
+      else only cleanup failed
+        Note over GW: Operation failed<br/>instance.transfer_cleanup_failed · runs on destination
+      end
     end
     loop poll_after_seconds (2–15 s) until terminal
       C->>GW: operation:show<br/>GET /api/v1/operations/{id}

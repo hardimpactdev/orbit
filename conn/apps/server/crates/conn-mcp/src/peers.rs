@@ -18,7 +18,7 @@ use crate::{Caller, ClientCaller};
 /// The tools that run in a linked environment when `environmentId` names one.
 const LINKED_TARGETS: &str = include_str!("linked-targets.txt");
 
-/// The tools hidden while Linked environments is off (`hiddenWhileLinksOff`).
+/// The tools hidden where this server reaches no other environment (`hiddenWhileLinksOff`).
 const LINKS_HIDDEN: &str = include_str!("links-hidden.txt");
 
 pub(crate) fn takes_linked_environment(tool: &str) -> bool {
@@ -57,12 +57,9 @@ pub(crate) fn failure_code(code: &str) -> &'static str {
         .unwrap_or("orchestration_error")
 }
 
-/// `linkedEnvironmentsOff` in `PeerForwarding.ts`.
-pub(crate) const LINKED_ENVIRONMENTS_OFF: &str = "Linked environments is off on this machine. To reach an Orbit instance or an external machine the user explicitly requests, enable Linked environments in Settings → Labs; then list them with `conn_environment_links`.";
-
-/// `LINKED_ENVIRONMENTS_OFF` in `PeerLinks.ts`.
-pub const LINKS_OFF_HERE: &str =
-    "Linked environments is off on this machine. Turn it on in Settings → Labs.";
+/// Why a call for another environment fails where this server has no peer links at all (an
+/// inert copy). Orbit manages access between environments.
+pub(crate) const NO_LINKED_ENVIRONMENTS: &str = "This server reaches no other environment: Orbit manages access between environments, and this copy of the server does not use it.";
 
 /// The scope a native bearer session needs for a link or settings tool, as the matching RPC
 /// methods require (`peerLinks.*`, `server.updateSettings`).
@@ -135,8 +132,6 @@ pub struct LinkInfo {
 
 /// The server's peer links, as `/mcp` uses them.
 pub trait Peers: Send + Sync {
-    /// Whether the Linked environments beta (Settings → Labs) is on here.
-    fn enabled(&self) -> bool;
     /// `PeerLinkSummary` entries, each probed.
     fn list(&self) -> BoxFuture<'_, Result<Vec<Value>, String>>;
     fn get(&self, environment_id: &str) -> BoxFuture<'_, Result<Option<LinkInfo>, String>>;
@@ -325,11 +320,8 @@ impl Cx<'_> {
     /// `McpToolAccess.routed` and `PeerForwarding.call`: runs `tool` in `target`.
     pub(crate) async fn forward(&self, tool: &str, mut args: Args, target: String) -> ToolResult {
         let Some(peers) = self.peers() else {
-            return Err(fail("capability_denied", LINKED_ENVIRONMENTS_OFF));
+            return Err(fail("capability_denied", NO_LINKED_ENVIRONMENTS));
         };
-        if !peers.enabled() {
-            return Err(fail("capability_denied", LINKED_ENVIRONMENTS_OFF));
-        }
         self.remote_check(tool, &args).await?;
         let (limits, sender) = self.forwarding_caller().await?;
         // The peer refuses a mode above the link's access too, but as "broader than parent
@@ -365,6 +357,11 @@ impl Cx<'_> {
                 "A launch in a linked environment cannot carry attachments yet.",
             ));
         }
+        // A launch bound to a folder goes only to a peer that says it can bind one there. Each
+        // call asks again, so a retry after the peer changed sees its answer now.
+        if binds_folder(tool, &args) {
+            folder_launch_supported(peers, &target, &limits, sender.as_ref()).await?;
+        }
         // Every caller here reaches the peer as the one link session, so a retry key is
         // scoped to its caller before it leaves.
         scope_request(&mut args, tool, &self.caller.namespace());
@@ -382,6 +379,66 @@ impl Cx<'_> {
             .await
             .map_err(peer_failure)
     }
+}
+
+/// The flag in a peer's `orchestrator_capabilities` features that says it binds a launch to an
+/// existing folder on its own host. A peer without it, or with any value but `true`, cannot.
+pub(crate) const EXISTING_FOLDER_LAUNCH: &str = "existingFolderLaunch";
+
+/// Whether a launch carries a folder binding: an `existing_folder` strategy, or a folder path
+/// anywhere a launch could name one. A peer that ignored the binding would start the thread
+/// in its default checkout instead.
+fn binds_folder(tool: &str, args: &Args) -> bool {
+    if !matches!(
+        tool,
+        "conn_thread_launch" | crate::remote_tasks::DELEGATE_LAUNCH
+    ) {
+        return false;
+    }
+    let names_path = |value: Option<&Value>| value.is_some_and(|path| !path.is_null());
+    let strategy = args.get("workspaceStrategy");
+    names_path(args.get("folderPath"))
+        || strategy.and_then(|s| s.get("type")) == Some(&json!("existing_folder"))
+        || names_path(strategy.and_then(|s| s.get("folderPath")))
+}
+
+/// Asks `target` whether it binds a launch to an existing folder. Nothing else is sent before
+/// it says yes. The path itself is never checked here: it names a folder on that host, which
+/// resolves and checks it, even when a folder here has the same path.
+async fn folder_launch_supported(
+    peers: &dyn Peers,
+    target: &str,
+    limits: &crate::tools::Limits,
+    sender: Option<&PeerSender>,
+) -> Result<(), ToolError> {
+    let capabilities = peers
+        .call(PeerCall {
+            environment_id: target.to_owned(),
+            tool: "orchestrator_capabilities".to_owned(),
+            arguments: Map::new(),
+            limits: PeerLimits {
+                runtime_mode: limits.runtime_mode.clone(),
+                interaction_mode: limits.interaction_mode.clone(),
+            },
+            sender: sender.cloned(),
+        })
+        .await
+        .map_err(peer_failure)?;
+    if capabilities["features"][EXISTING_FOLDER_LAUNCH] == true {
+        return Ok(());
+    }
+    let label = peers
+        .get(target)
+        .await
+        .ok()
+        .flatten()
+        .map_or_else(|| target.to_owned(), |link| link.label);
+    Err(fail(
+        "capability_denied",
+        format!(
+            "{label} runs a Conn version that cannot launch a thread in an existing folder, so nothing was started there. Update Conn on {label}, or launch there without an existing_folder workspaceStrategy."
+        ),
+    ))
 }
 
 /// `scopedRequestId` and `waitForThread`'s cap: every caller here reaches the peer as the one
@@ -407,8 +464,8 @@ pub(crate) fn scope_request(args: &mut Args, tool: &str, namespace: &str) {
 /// `conn_environment_links` (`PeerForwarding.links`).
 pub(crate) async fn links(cx: &Cx<'_>) -> ToolResult {
     cx.forwarding_caller().await?;
-    let Some(peers) = cx.peers().filter(|p| p.enabled()) else {
-        return Err(fail("capability_denied", LINKED_ENVIRONMENTS_OFF));
+    let Some(peers) = cx.peers() else {
+        return Err(fail("capability_denied", NO_LINKED_ENVIRONMENTS));
     };
     let listed = peers
         .list()

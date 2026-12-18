@@ -21,7 +21,7 @@ import {
   readTaskList,
   unreachableError,
 } from "@/lib/loading";
-import { hydrateTaskWorkspaces } from "@/lib/omega";
+import { decodeTaskAgents, hydrateTaskWorkspaces, mergeTaskDetailAgents } from "@/lib/omega";
 import { buildTasksTools } from "@/lib/tools";
 import type {
   BoardSettings,
@@ -188,8 +188,14 @@ export function App() {
       if (effect.showError) setDetailError(error);
     };
     let res: GatewayAnswer;
+    let agentsRes: GatewayAnswer | null = null;
     try {
-      res = await gatewayAnswer(activeBridge, `/tasks/${taskId}`);
+      const [detailAnswer, agentsAnswer] = await Promise.all([
+        gatewayAnswer(activeBridge, `/tasks/${taskId}`),
+        gatewayAnswer(activeBridge, `/tasks/${taskId}/agents`).catch(() => null),
+      ]);
+      res = detailAnswer;
+      agentsRes = agentsAnswer;
     } catch (err) {
       if (!stale()) fail(unreachableError(err));
       return;
@@ -204,9 +210,11 @@ export function App() {
       fail({ message: `The Orbit Gateway sent an unexpected /tasks/${taskId} response.`, status: res.status, code: null });
       return;
     }
-    const [hydrated] = await hydrateTaskWorkspaces([decoded], (path) => gatewayJson(activeBridge, path));
+    const agents = agentsRes && !agentsRes.error && agentsRes.body ? decodeTaskAgents(agentsRes.body) : null;
+    const withAgents = agents ? mergeTaskDetailAgents(decoded, agents) : decoded;
+    const [hydrated] = await hydrateTaskWorkspaces([withAgents], (path) => gatewayJson(activeBridge, path));
     if (stale()) return;
-    setDetail(hydrated ?? decoded);
+    setDetail(hydrated ?? withAgents);
     setDetailError(null);
   }, []);
 
@@ -325,7 +333,11 @@ export function App() {
         if (selected !== null && (taskId === undefined || taskId === selected)) void loadTaskDetail(selected, true);
       }
     });
-    const listPoll = setInterval(() => void loadTasks(true), LIST_POLL_MS);
+    const listPoll = setInterval(() => {
+      void loadTasks(true);
+      const selected = stateRef.current.selectedTaskId;
+      if (selected !== null) void loadTaskDetail(selected, true);
+    }, LIST_POLL_MS);
     const insightsPoll = setInterval(() => void loadInsights(stateRef.current.settings.insightPeriod), INSIGHTS_POLL_MS);
     return () => {
       stopSse();

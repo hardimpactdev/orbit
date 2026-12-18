@@ -39,9 +39,9 @@ const MAX_CLIENT_ID_LENGTH: usize = 10_240;
 const DEFAULT_CLIENT_NAME: &str = "MCP client";
 /// `MCP_PEER_LINK_SOFTWARE_ID`.
 pub const MCP_PEER_LINK_SOFTWARE_ID: &str = "t3code-peer-link";
-/// `PEER_LINKS_OFF_DESCRIPTION`: the answer to every peer-link registration.
-pub const PEER_LINKS_OFF_DESCRIPTION: &str =
-    "Linked environments is off on that machine. Turn it on in its Settings → Labs.";
+/// The answer to every peer-link registration: pairing is retired, and Orbit grants access.
+pub const PEER_LINK_RETIRED_DESCRIPTION: &str =
+    "Peer-link pairing is retired. Access between environments is managed through Orbit.";
 /// The page error for a `pairing-code` decision from a client registered as a peer link.
 const PEER_LINK_SIGN_IN_REFUSED: &str =
     "Peer-link sign-in is not offered. Register an outside agent client instead.";
@@ -237,13 +237,13 @@ impl McpOAuth {
     }
 
     /// `register`: checks the metadata and signs it into a client id. A peer-link registration
-    /// (`software_id` [`MCP_PEER_LINK_SOFTWARE_ID`]) is always refused, with the answer a
-    /// machine with Linked environments off gives.
+    /// (`software_id` [`MCP_PEER_LINK_SOFTWARE_ID`]) is always refused: Orbit manages access
+    /// between environments.
     pub fn register(&self, metadata: Registration) -> Result<Client, RegistrationError> {
         if metadata.software_id.as_deref() == Some(MCP_PEER_LINK_SOFTWARE_ID) {
             return Err(RegistrationError {
                 error: "invalid_client_metadata",
-                description: PEER_LINKS_OFF_DESCRIPTION.to_owned(),
+                description: PEER_LINK_RETIRED_DESCRIPTION.to_owned(),
             });
         }
         let raw = metadata.client_name.as_deref().unwrap_or("").trim();
@@ -893,8 +893,10 @@ mod tests {
                 })
                 .unwrap_err();
             assert_eq!(refused.error, "invalid_client_metadata");
-            assert_eq!(refused.description, PEER_LINKS_OFF_DESCRIPTION);
+            assert_eq!(refused.description, PEER_LINK_RETIRED_DESCRIPTION);
         }
+        assert!(PEER_LINK_RETIRED_DESCRIPTION.contains("Orbit"));
+        assert!(!PEER_LINK_RETIRED_DESCRIPTION.contains("Labs"));
         let ordinary = oauth
             .register(Registration {
                 client_name: Some("Outside agent".into()),
