@@ -2,14 +2,19 @@
 //! `apps/desktop/src/ipc/methods/orbitTool.ts`): the Orbit Instance that serves the page, its
 //! processes, logs and dependencies, through the Orbit Gateway.
 //!
-//! Only the calls in [`OrbitCall`] exist, with integer ids and the listed query keys. Reads follow
-//! the page; writes (process actions, log streams) go only to the thread's own Instance, and a
-//! process action also checks that the process belongs to that Instance.
+//! Only the calls in [`OrbitCall`] exist, with integer ids and the listed query keys, and each
+//! goes through the shared Gateway client and its allowlist (`conn_orbit::gateway`). Nothing here
+//! runs on its own: the panel asks only when the user does. Controls load only for the thread's
+//! authorized environment's Instance, and a process action also checks, right before the write,
+//! that the process belongs to that Instance.
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use conn_orbit::client::OrbitTasksClient;
+use conn_orbit::gateway::{GatewayError, GatewayRequest, GatewayTransport, OrbitGateway};
+use conn_orbit::tasks::OrbitEnvironment;
 use serde_json::{Map, Value};
-use url::Url;
 
 pub use conn_orbit::gateway::DEFAULT_ORBIT_GATEWAY_URL;
 
@@ -78,11 +83,12 @@ pub fn has_process_warning(processes: &[OrbitProcess]) -> bool {
         .any(|p| matches!(p.status, ProcessStatus::Crashed | ProcessStatus::Stopped))
 }
 
-/// The Orbit Instance behind the page's domain.
+/// The Orbit Instance behind the page's domain, matched to the thread's authorized environment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrbitPage {
     pub domain: String,
     pub instance_id: i64,
+    /// From the authorized environment; no Node lookup is made for it.
     pub node_name: Option<String>,
 }
 
@@ -428,15 +434,17 @@ pub fn parse_dependencies(value: &Value) -> OrbitDependencies {
 /// How long the Gateway may take to return a process log tail.
 pub const LOG_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_LINES: u32 = 5_000;
+const ACTION_TIMEOUT: Duration = Duration::from_secs(120);
+/// The Gateway serves at most this many log lines per tail.
+const MAX_LINES: u32 = 1_000;
 
-/// Every call the Orbit tool makes (the main process's `ROUTES`).
+/// Every call the Orbit tool makes. Each one goes through the shared Gateway client
+/// (`conn_orbit::gateway`), whose allowlist admits exactly these root calls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OrbitCall {
     Resolve {
         domain: String,
     },
-    Nodes,
     Processes {
         instance_id: i64,
     },
@@ -457,109 +465,72 @@ pub enum OrbitCall {
     },
 }
 
-/// A Gateway request: method, path, query.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OrbitRequest {
-    pub method: &'static str,
-    pub path: String,
-    pub query: Vec<(&'static str, String)>,
-    pub timeout: Duration,
-}
-
-fn valid_domain(domain: &str) -> bool {
-    let bytes = domain.as_bytes();
-    !domain.is_empty()
-        && domain.len() <= 253
-        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
-        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
-        && domain
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+/// A host name `GET /api/v1/instances/resolve` accepts: two or more labels of letters, digits
+/// and `-`, at most 253 characters.
+#[must_use]
+pub fn valid_domain(domain: &str) -> bool {
+    conn_orbit::gateway::is_resolvable_domain(domain)
 }
 
 impl OrbitCall {
-    /// The request, or why the call is refused (bad ids, a domain with odd characters).
+    /// The Gateway request, or why the call is refused (bad ids, a domain that is not a name).
     ///
     /// # Errors
     /// A message when an id is not positive, `lines` is out of range or the domain is not a name.
-    pub fn request(&self) -> Result<OrbitRequest, String> {
+    pub fn request(&self) -> Result<GatewayRequest, String> {
         let id = |value: i64| {
             if value > 0 {
                 Ok(value)
             } else {
-                Err("That Gateway path is not allowed.".to_owned())
+                Err(conn_orbit::gateway::PATH_NOT_ALLOWED.to_owned())
             }
         };
         let lines = |value: u32| {
             if (1..=MAX_LINES).contains(&value) {
                 Ok(value.to_string())
             } else {
-                Err("That Gateway query is not allowed.".to_owned())
+                Err(conn_orbit::gateway::QUERY_NOT_ALLOWED.to_owned())
             }
-        };
-        let request = |method, path: String, query, timeout| OrbitRequest {
-            method,
-            path,
-            query,
-            timeout,
         };
         Ok(match self {
             Self::Resolve { domain } => {
                 if !valid_domain(domain) {
-                    return Err("That Gateway query is not allowed.".to_owned());
+                    return Err(conn_orbit::gateway::QUERY_NOT_ALLOWED.to_owned());
                 }
-                request(
-                    "GET",
-                    "/api/v1/instances/resolve".to_owned(),
-                    vec![("domain", domain.clone())],
-                    DEFAULT_TIMEOUT,
-                )
+                GatewayRequest::get("/instances/resolve")
+                    .at_root()
+                    .with_query("domain", domain.clone())
+                    .with_timeout(DEFAULT_TIMEOUT)
             }
-            Self::Nodes => request(
-                "GET",
-                "/api/v1/nodes".to_owned(),
-                Vec::new(),
-                DEFAULT_TIMEOUT,
-            ),
-            Self::Processes { instance_id } => request(
-                "GET",
-                "/api/v1/processes".to_owned(),
-                vec![
-                    ("target_type", "instance".to_owned()),
-                    ("target_id", id(*instance_id)?.to_string()),
-                ],
-                DEFAULT_TIMEOUT,
-            ),
+            Self::Processes { instance_id } => GatewayRequest::get("/processes")
+                .at_root()
+                .with_query("target_type", "instance")
+                .with_query("target_id", id(*instance_id)?.to_string())
+                .with_timeout(DEFAULT_TIMEOUT),
             Self::ProcessLogs {
                 process_id,
                 lines: n,
-            } => request(
-                "GET",
-                format!("/api/v1/processes/{}/logs", id(*process_id)?),
-                vec![("lines", lines(*n)?)],
-                LOG_TIMEOUT,
-            ),
-            Self::ProcessAction { process_id, action } => request(
-                "POST",
-                format!("/api/v1/processes/{}/{}", id(*process_id)?, action.word()),
-                Vec::new(),
-                Duration::from_secs(120),
-            ),
-            Self::Dependencies { instance_id } => request(
-                "GET",
-                format!("/api/v1/instances/{}/dependencies", id(*instance_id)?),
-                Vec::new(),
-                DEFAULT_TIMEOUT,
-            ),
+            } => GatewayRequest::get(format!("/processes/{}/logs", id(*process_id)?))
+                .at_root()
+                .with_query("lines", lines(*n)?)
+                .with_timeout(LOG_TIMEOUT),
+            Self::ProcessAction { process_id, action } => {
+                GatewayRequest::post(format!("/processes/{}/{}", id(*process_id)?, action.word()))
+                    .at_root()
+                    .with_timeout(ACTION_TIMEOUT)
+            }
+            Self::Dependencies { instance_id } => {
+                GatewayRequest::get(format!("/instances/{}/dependencies", id(*instance_id)?))
+                    .at_root()
+                    .with_timeout(DEFAULT_TIMEOUT)
+            }
             Self::InstanceLogs {
                 instance_id,
                 lines: n,
-            } => request(
-                "GET",
-                format!("/api/v1/instances/{}/logs", id(*instance_id)?),
-                vec![("lines", lines(*n)?)],
-                DEFAULT_TIMEOUT,
-            ),
+            } => GatewayRequest::get(format!("/instances/{}/logs", id(*instance_id)?))
+                .at_root()
+                .with_query("lines", lines(*n)?)
+                .with_timeout(DEFAULT_TIMEOUT),
         })
     }
 
@@ -589,6 +560,22 @@ impl OrbitToolError {
     #[must_use]
     pub fn is_not_found(&self) -> bool {
         matches!(self, Self::Api { status: 404, .. })
+    }
+
+    #[must_use]
+    pub fn is_forbidden(&self) -> bool {
+        matches!(self, Self::Api { status: 403, .. })
+    }
+}
+
+impl From<GatewayError> for OrbitToolError {
+    fn from(error: GatewayError) -> Self {
+        match error {
+            GatewayError::PathNotAllowed
+            | GatewayError::QueryNotAllowed
+            | GatewayError::InvalidRequest(_) => Self::Refused(error.to_string()),
+            GatewayError::Timeout | GatewayError::Network(_) => Self::Network(error.to_string()),
+        }
     }
 }
 
@@ -645,27 +632,111 @@ pub fn check_write(
     Ok(())
 }
 
-/// The Gateway client of the tool. A fresh client per use is cheap; keep one for connection reuse.
-#[derive(Debug, Clone)]
+/// The thread's Orbit environment as the authenticated Hub session lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedEnvironment {
+    pub environment_id: String,
+    /// The container Instance whose server this is; `None` for a self-registered server.
+    pub instance_id: Option<i64>,
+    pub node_name: Option<String>,
+}
+
+impl From<OrbitEnvironment> for AuthorizedEnvironment {
+    fn from(environment: OrbitEnvironment) -> Self {
+        Self {
+            environment_id: environment.environment_id,
+            instance_id: environment.instance_id,
+            node_name: environment.node_name,
+        }
+    }
+}
+
+/// Why the tool shows no Orbit controls for a page. Page diagnostics stay as they are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrbitRefusal {
+    /// The thread runs on no Orbit environment.
+    NoEnvironment,
+    /// The thread's environment is not an Orbit Instance the Hub lists for this session.
+    EnvironmentWithoutInstance,
+    /// Hub serves no Instance this caller may read at this name (404).
+    NotServed,
+    /// Hub refused the lookup (403).
+    Denied,
+    /// The page belongs to another Instance than the thread's environment.
+    Mismatch,
+    /// Hub could not be asked or did not answer cleanly.
+    Unavailable(String),
+}
+
+impl OrbitRefusal {
+    /// One line for the panel.
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self {
+            Self::NoEnvironment => {
+                "This thread runs on no Orbit environment, so Orbit controls stay off.".to_owned()
+            }
+            Self::EnvironmentWithoutInstance => {
+                "This thread's environment is not an Orbit Instance you can control.".to_owned()
+            }
+            Self::NotServed => "No Orbit Instance you can read serves this page.".to_owned(),
+            Self::Denied => "Orbit refused to look this page up.".to_owned(),
+            Self::Mismatch => {
+                "This page belongs to another Orbit Instance than this thread's.".to_owned()
+            }
+            Self::Unavailable(why) => format!("Orbit is not available: {why}"),
+        }
+    }
+}
+
+/// Decides from the resolved Instance and the thread's authorized environment.
+///
+/// # Errors
+/// The [`OrbitRefusal`] that keeps controls off.
+pub fn match_authorized(
+    domain: &str,
+    resolved_instance: i64,
+    environment: &AuthorizedEnvironment,
+) -> Result<OrbitPage, OrbitRefusal> {
+    match environment.instance_id {
+        None => Err(OrbitRefusal::EnvironmentWithoutInstance),
+        Some(own) if own != resolved_instance => Err(OrbitRefusal::Mismatch),
+        Some(own) => Ok(OrbitPage {
+            domain: domain.to_owned(),
+            instance_id: own,
+            node_name: environment.node_name.clone(),
+        }),
+    }
+}
+
+/// The Orbit tool's Gateway client: the shared `conn_orbit` transport, so every call passes the
+/// shared allowlist. Cheap to clone.
+#[derive(Clone)]
 pub struct OrbitToolClient {
-    http: reqwest::Client,
-    base: Url,
+    transport: Arc<dyn GatewayTransport>,
+}
+
+impl std::fmt::Debug for OrbitToolClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OrbitToolClient").finish_non_exhaustive()
+    }
 }
 
 impl OrbitToolClient {
-    /// A client for [`DEFAULT_ORBIT_GATEWAY_URL`]. Redirects are off, so no answer can lead a call
-    /// off the allowlist.
+    /// A client for the live Gateway at [`DEFAULT_ORBIT_GATEWAY_URL`].
     ///
     /// # Errors
-    /// [`OrbitToolError::Network`] when the HTTP client cannot start.
+    /// [`OrbitToolError::Network`] when the shared Gateway client cannot start.
     pub fn new() -> Result<Self, OrbitToolError> {
-        let base = Url::parse(DEFAULT_ORBIT_GATEWAY_URL)
-            .map_err(|e| OrbitToolError::Network(e.to_string()))?;
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| OrbitToolError::Network(e.to_string()))?;
-        Ok(Self { http, base })
+        let gateway =
+            OrbitGateway::new().map_err(|error| OrbitToolError::Network(error.to_string()))?;
+        Ok(Self::with_transport(Arc::new(gateway)))
+    }
+
+    /// A client over any Gateway transport (the offline fakes of tests).
+    #[must_use]
+    pub fn with_transport(transport: Arc<dyn GatewayTransport>) -> Self {
+        Self { transport }
     }
 
     /// Sends one allowed call and returns its `data`.
@@ -674,75 +745,77 @@ impl OrbitToolClient {
     /// Refusals, network failures and the API's errors.
     pub async fn call(&self, call: &OrbitCall) -> Result<Value, OrbitToolError> {
         let request = call.request().map_err(OrbitToolError::Refused)?;
-        let mut url = self
-            .base
-            .join(&request.path)
-            .map_err(|e| OrbitToolError::Network(e.to_string()))?;
-        if !request.query.is_empty() {
-            let mut pairs = url.query_pairs_mut();
-            for (key, value) in &request.query {
-                pairs.append_pair(key, value);
-            }
-        }
-        let method = if request.method == "POST" {
-            reqwest::Method::POST
-        } else {
-            reqwest::Method::GET
-        };
-        let response = self
-            .http
-            .request(method, url)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .timeout(request.timeout)
-            .send()
-            .await
-            .map_err(network_error)?;
-        let status = response.status().as_u16();
-        let body = response.text().await.map_err(network_error)?;
-        decode_response(status, &body)
+        let response = self.transport.send(request).await?;
+        decode_response(response.status, &response.body)
     }
 
-    /// The Instance behind `domain`, none for a domain Orbit does not serve.
+    /// `GET /api/v1/instances/resolve?domain=`: the ID of the Instance that serves `domain`.
+    /// Read-only: Hub wakes nothing to answer.
     ///
     /// # Errors
-    /// Errors other than the Gateway's 404.
-    pub async fn resolve_page(&self, domain: &str) -> Result<Option<OrbitPage>, OrbitToolError> {
-        let resolved = match self
+    /// Refusals, network failures and the API's errors (404, 403).
+    pub async fn resolve_instance(&self, domain: &str) -> Result<i64, OrbitToolError> {
+        let data = self
             .call(&OrbitCall::Resolve {
                 domain: domain.to_owned(),
             })
-            .await
-        {
-            Ok(value) => value,
-            Err(error) if error.is_not_found() => return Ok(None),
-            Err(error) => return Err(error),
-        };
-        let Some(instance_id) = integer(resolved.get("instance_id")) else {
-            return Ok(None);
-        };
-        let node_id = integer(resolved.get("node_id"));
-        let node_name = match node_id {
-            Some(node_id) => self.node_name(node_id).await,
-            None => None,
-        };
-        Ok(Some(OrbitPage {
-            domain: domain.to_owned(),
-            instance_id,
-            node_name,
-        }))
+            .await?;
+        integer(data.get("instance_id"))
+            .filter(|id| *id > 0)
+            .ok_or_else(|| {
+                OrbitToolError::Network("Orbit answered without an Instance ID.".to_owned())
+            })
     }
 
-    async fn node_name(&self, node_id: i64) -> Option<String> {
-        let nodes = self.call(&OrbitCall::Nodes).await.ok()?;
-        nodes.as_array()?.iter().find_map(|node| {
-            (integer(node.get("id")) == Some(node_id))
-                .then(|| {
-                    node.get("name")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned)
-                })
-                .flatten()
-        })
+    /// The thread's environment as the authenticated Hub session lists it.
+    ///
+    /// # Errors
+    /// [`OrbitToolError::Network`] when the session's environment list cannot be read.
+    pub async fn authorized_environment(
+        &self,
+        environment_id: &str,
+    ) -> Result<Option<AuthorizedEnvironment>, OrbitToolError> {
+        let environments = OrbitTasksClient::new(Arc::clone(&self.transport))
+            .environments()
+            .await
+            .map_err(|error| OrbitToolError::Network(error.message))?;
+        Ok(environments
+            .into_iter()
+            .find(|environment| environment.environment_id == environment_id)
+            .map(AuthorizedEnvironment::from))
+    }
+
+    /// The page's Instance, only when it is the thread's authorized environment's Instance.
+    /// Without a bound environment nothing is sent.
+    ///
+    /// # Errors
+    /// The [`OrbitRefusal`] that keeps controls off.
+    pub async fn authorize_page(
+        &self,
+        domain: &str,
+        environment_id: Option<&str>,
+    ) -> Result<OrbitPage, OrbitRefusal> {
+        let Some(environment_id) = environment_id.filter(|id| !id.is_empty()) else {
+            return Err(OrbitRefusal::NoEnvironment);
+        };
+        if !valid_domain(domain) {
+            return Err(OrbitRefusal::NotServed);
+        }
+        let environment = self
+            .authorized_environment(environment_id)
+            .await
+            .map_err(|error| OrbitRefusal::Unavailable(error.to_string()))?
+            .ok_or(OrbitRefusal::EnvironmentWithoutInstance)?;
+        if environment.instance_id.is_none() {
+            return Err(OrbitRefusal::EnvironmentWithoutInstance);
+        }
+        let resolved = match self.resolve_instance(domain).await {
+            Ok(id) => id,
+            Err(error) if error.is_not_found() => return Err(OrbitRefusal::NotServed),
+            Err(error) if error.is_forbidden() => return Err(OrbitRefusal::Denied),
+            Err(error) => return Err(OrbitRefusal::Unavailable(error.to_string())),
+        };
+        match_authorized(domain, resolved, &environment)
     }
 
     /// The processes of an Instance.
@@ -808,7 +881,8 @@ impl OrbitToolClient {
             .to_owned())
     }
 
-    /// Starts, stops or restarts a process of the thread's own Instance.
+    /// Starts, stops or restarts a process of the thread's own Instance. The own Instance's
+    /// process list is read again right before the write, so a process that left it is refused.
     ///
     /// # Errors
     /// [`OrbitToolError::Refused`] by the own-Instance guard, then network and API errors.
@@ -827,14 +901,6 @@ impl OrbitToolClient {
         self.call(&OrbitCall::ProcessAction { process_id, action })
             .await
             .map(|_| ())
-    }
-}
-
-fn network_error(error: reqwest::Error) -> OrbitToolError {
-    if error.is_timeout() {
-        OrbitToolError::Network("The Orbit Gateway did not answer in time.".to_owned())
-    } else {
-        OrbitToolError::Network(error.to_string())
     }
 }
 
@@ -1037,16 +1103,20 @@ mod tests {
 
     #[test]
     fn builds_only_the_allowed_requests_with_integer_ids() {
+        use conn_orbit::gateway::{GatewayMethod, checked_url};
         let resolve = OrbitCall::Resolve {
             domain: "dlf.test".into(),
         }
         .request()
         .expect("allowed");
         assert_eq!(
-            (resolve.method, resolve.path.as_str()),
-            ("GET", "/api/v1/instances/resolve")
+            (resolve.method, resolve.path.as_str(), resolve.root),
+            (GatewayMethod::Get, "/instances/resolve", true)
         );
-        assert_eq!(resolve.query, vec![("domain", "dlf.test".to_owned())]);
+        assert_eq!(
+            resolve.query.get("domain").map(String::as_str),
+            Some("dlf.test")
+        );
         let action = OrbitCall::ProcessAction {
             process_id: 4,
             action: ProcessAction::Restart,
@@ -1055,27 +1125,50 @@ mod tests {
         .expect("allowed");
         assert_eq!(
             (action.method, action.path.as_str()),
-            ("POST", "/api/v1/processes/4/restart")
+            (GatewayMethod::Post, "/processes/4/restart")
         );
-        assert!(
+        // Every call the tool builds passes the shared Gateway allowlist as it is.
+        for call in [
             OrbitCall::Resolve {
-                domain: "../x".into()
-            }
-            .request()
-            .is_err()
-        );
-        assert!(
-            OrbitCall::Resolve {
-                domain: "a b".into()
-            }
-            .request()
-            .is_err()
-        );
+                domain: "dlf.test".into(),
+            },
+            OrbitCall::Processes { instance_id: 27 },
+            OrbitCall::ProcessLogs {
+                process_id: 4,
+                lines: 200,
+            },
+            OrbitCall::ProcessAction {
+                process_id: 4,
+                action: ProcessAction::Start,
+            },
+            OrbitCall::ProcessAction {
+                process_id: 4,
+                action: ProcessAction::Stop,
+            },
+            OrbitCall::Dependencies { instance_id: 27 },
+            OrbitCall::InstanceLogs {
+                instance_id: 27,
+                lines: 200,
+            },
+        ] {
+            let request = call.request().expect("allowed");
+            assert!(checked_url(&request).is_ok(), "{call:?}");
+        }
+        for domain in ["../x", "a b", "", "localhost", "dlf.test:80"] {
+            assert!(
+                OrbitCall::Resolve {
+                    domain: domain.into()
+                }
+                .request()
+                .is_err(),
+                "{domain}"
+            );
+        }
         assert!(OrbitCall::Processes { instance_id: 0 }.request().is_err());
         assert!(
             OrbitCall::ProcessLogs {
                 process_id: 1,
-                lines: 5_001
+                lines: 1_001
             }
             .request()
             .is_err()
@@ -1095,7 +1188,7 @@ mod tests {
             }
             .is_write()
         );
-        assert!(!OrbitCall::Nodes.is_write());
+        assert!(!OrbitCall::Dependencies { instance_id: 1 }.is_write());
     }
 
     #[test]
@@ -1142,5 +1235,338 @@ mod tests {
             decode_response(502, "").expect_err("an error").to_string(),
             "Orbit answered with HTTP 502."
         );
+    }
+
+    // ─── Through the shared Gateway transport ───────────────────────────────
+
+    mod transport {
+        use std::sync::Mutex;
+
+        use conn_orbit::gateway::{
+            BoxFuture, GatewayError, GatewayRequest, GatewayResponse, GatewayTransport, checked_url,
+        };
+        use serde_json::json;
+
+        use super::super::*;
+
+        /// Answers each request by its method and path, and records it. Every request must pass
+        /// the shared allowlist, as the live Gateway client checks.
+        #[derive(Default)]
+        struct Fake {
+            sent: Mutex<Vec<String>>,
+            answers: Vec<(&'static str, Result<(u16, Value), GatewayError>)>,
+        }
+
+        impl Fake {
+            fn answering(
+                answers: Vec<(&'static str, Result<(u16, Value), GatewayError>)>,
+            ) -> Arc<Self> {
+                Arc::new(Self {
+                    sent: Mutex::new(Vec::new()),
+                    answers,
+                })
+            }
+
+            fn sent(&self) -> Vec<String> {
+                self.sent.lock().expect("lock").clone()
+            }
+        }
+
+        impl GatewayTransport for Fake {
+            fn send(
+                &self,
+                request: GatewayRequest,
+            ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+                assert!(
+                    checked_url(&request).is_ok(),
+                    "outside the allowlist: {request:?}"
+                );
+                let method = format!("{:?}", request.method).to_uppercase();
+                let query = request
+                    .query
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("&");
+                let line = if query.is_empty() {
+                    format!("{method} {}", request.path)
+                } else {
+                    format!("{method} {}?{query}", request.path)
+                };
+                self.sent.lock().expect("lock").push(line.clone());
+                let answer = self
+                    .answers
+                    .iter()
+                    .find(|(key, _)| line.starts_with(key))
+                    .map_or_else(
+                        || Ok((404, json!({ "error": { "code": "not_found" } }))),
+                        |(_, answer)| answer.clone(),
+                    );
+                Box::pin(async move {
+                    answer.map(|(status, body)| GatewayResponse {
+                        status,
+                        body: body.to_string(),
+                    })
+                })
+            }
+        }
+
+        fn list(rows: Value) -> Result<(u16, Value), GatewayError> {
+            Ok((
+                200,
+                json!({ "data": rows, "meta": { "next_cursor": null } }),
+            ))
+        }
+
+        /// The session's fleet: environment `env-27` is Instance 27 on `beast`.
+        fn fleet() -> Vec<(&'static str, Result<(u16, Value), GatewayError>)> {
+            vec![
+                ("GET /nodes", list(json!([]))),
+                ("GET /projects", list(json!([{ "id": 1, "name": "DLF" }]))),
+                (
+                    "GET /instances?",
+                    list(json!([{
+                        "id": 27, "name": "dlf", "status": "active", "node": "beast",
+                        "project_id": 1, "project": "dlf", "power": "awake",
+                        "conn": { "environment_id": "env-27", "url": "https://env-27.orbit.test" }
+                    }])),
+                ),
+            ]
+        }
+
+        fn with(
+            mut answers: Vec<(&'static str, Result<(u16, Value), GatewayError>)>,
+            more: Vec<(&'static str, Result<(u16, Value), GatewayError>)>,
+        ) -> Vec<(&'static str, Result<(u16, Value), GatewayError>)> {
+            answers.extend(more);
+            answers
+        }
+
+        fn resolved(id: i64) -> Result<(u16, Value), GatewayError> {
+            Ok((200, json!({ "data": { "instance_id": id } })))
+        }
+
+        fn client(fake: &Arc<Fake>) -> OrbitToolClient {
+            OrbitToolClient::with_transport(Arc::clone(fake) as Arc<dyn GatewayTransport>)
+        }
+
+        fn resolves(sent: &[String]) -> usize {
+            sent.iter()
+                .filter(|l| l.starts_with("GET /instances/resolve"))
+                .count()
+        }
+
+        #[tokio::test]
+        async fn the_authorized_environments_instance_loads_controls() {
+            let fake = Fake::answering(with(
+                fleet(),
+                vec![("GET /instances/resolve", resolved(27))],
+            ));
+            let page = client(&fake)
+                .authorize_page("dlf.test", Some("env-27"))
+                .await;
+            assert_eq!(
+                page,
+                Ok(OrbitPage {
+                    domain: "dlf.test".into(),
+                    instance_id: 27,
+                    node_name: Some("beast".into()),
+                })
+            );
+            let sent = fake.sent();
+            assert!(sent.contains(&"GET /instances/resolve?domain=dlf.test".to_owned()));
+            // No Node enrichment and no wake: only the session's fleet and the lookup.
+            assert!(!sent.iter().any(|l| l.contains("/wake")), "{sent:?}");
+            assert!(!sent.iter().any(|l| l.starts_with("POST")), "{sent:?}");
+            assert_eq!(resolves(&sent), 1);
+        }
+
+        #[tokio::test]
+        async fn an_unbound_thread_sends_nothing() {
+            let fake = Fake::answering(fleet());
+            for environment in [None, Some("")] {
+                assert_eq!(
+                    client(&fake).authorize_page("dlf.test", environment).await,
+                    Err(OrbitRefusal::NoEnvironment)
+                );
+            }
+            assert!(fake.sent().is_empty());
+        }
+
+        #[tokio::test]
+        async fn an_environment_the_session_does_not_list_or_that_is_no_instance_is_refused() {
+            let fake = Fake::answering(with(
+                fleet(),
+                vec![("GET /instances/resolve", resolved(27))],
+            ));
+            assert_eq!(
+                client(&fake)
+                    .authorize_page("dlf.test", Some("env-other"))
+                    .await,
+                Err(OrbitRefusal::EnvironmentWithoutInstance)
+            );
+            assert_eq!(resolves(&fake.sent()), 0, "no lookup without an Instance");
+        }
+
+        #[tokio::test]
+        async fn a_page_of_another_instance_is_refused() {
+            let fake = Fake::answering(with(
+                fleet(),
+                vec![("GET /instances/resolve", resolved(99))],
+            ));
+            assert_eq!(
+                client(&fake)
+                    .authorize_page("dlf.test", Some("env-27"))
+                    .await,
+                Err(OrbitRefusal::Mismatch)
+            );
+        }
+
+        #[tokio::test]
+        async fn denied_and_unknown_lookups_are_refused() {
+            for (status, refusal) in [(404, OrbitRefusal::NotServed), (403, OrbitRefusal::Denied)] {
+                let fake = Fake::answering(with(
+                    fleet(),
+                    vec![(
+                        "GET /instances/resolve",
+                        Ok((status, json!({ "error": { "code": "x", "message": "no" } }))),
+                    )],
+                ));
+                assert_eq!(
+                    client(&fake)
+                        .authorize_page("dlf.test", Some("env-27"))
+                        .await,
+                    Err(refusal)
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn an_unavailable_hub_is_refused_cleanly() {
+            // The lookup fails.
+            for answer in [
+                Err(GatewayError::Timeout),
+                Err(GatewayError::Network("offline".into())),
+                Ok((
+                    500,
+                    json!({ "error": { "code": "internal", "message": "boom" } }),
+                )),
+                Ok((200, json!({ "data": {} }))),
+            ] {
+                let fake = Fake::answering(with(fleet(), vec![("GET /instances/resolve", answer)]));
+                let refusal = client(&fake)
+                    .authorize_page("dlf.test", Some("env-27"))
+                    .await;
+                assert!(
+                    matches!(refusal, Err(OrbitRefusal::Unavailable(_))),
+                    "{refusal:?}"
+                );
+            }
+            // The session's fleet cannot be read: no lookup goes out.
+            let fake = Fake::answering(vec![(
+                "GET /",
+                Err(GatewayError::Network("offline".into())),
+            )]);
+            let refusal = client(&fake)
+                .authorize_page("dlf.test", Some("env-27"))
+                .await;
+            assert!(
+                matches!(refusal, Err(OrbitRefusal::Unavailable(_))),
+                "{refusal:?}"
+            );
+            assert_eq!(resolves(&fake.sent()), 0);
+        }
+
+        #[tokio::test]
+        async fn each_read_is_its_own_call() {
+            let fake = Fake::answering(vec![
+                (
+                    "GET /processes?",
+                    Ok((200, json!({ "data": [{ "id": 4, "name": "vite" }] }))),
+                ),
+                (
+                    "GET /instances/27/dependencies",
+                    Ok((
+                        200,
+                        json!({ "data": { "composer": { "snapshot": { "graph": { "resolutions": [] } } } } }),
+                    )),
+                ),
+                (
+                    "GET /instances/27/logs",
+                    Ok((200, json!({ "data": { "logs": "app" } }))),
+                ),
+                (
+                    "GET /processes/4/logs",
+                    Ok((200, json!({ "data": { "logs": "proc" } }))),
+                ),
+            ]);
+            let tool = client(&fake);
+            assert_eq!(
+                tool.dependencies(27).await.map(|d| d.composer),
+                Ok(Some(Vec::new()))
+            );
+            assert_eq!(fake.sent(), ["GET /instances/27/dependencies"]);
+            assert_eq!(tool.instance_logs(27, 200).await.as_deref(), Ok("app"));
+            assert_eq!(fake.sent()[1], "GET /instances/27/logs?lines=200");
+            assert_eq!(tool.processes(27).await.map(|p| p.len()), Ok(1));
+            assert_eq!(
+                fake.sent()[2],
+                "GET /processes?target_id=27&target_type=instance"
+            );
+            assert_eq!(tool.process_logs(4, 200).await.as_deref(), Ok("proc"));
+            assert_eq!(fake.sent()[3], "GET /processes/4/logs?lines=200");
+        }
+
+        #[tokio::test]
+        async fn a_write_rechecks_the_processes_of_the_own_instance_first() {
+            let answers = || {
+                vec![
+                    (
+                        "GET /processes?",
+                        Ok((200, json!({ "data": [{ "id": 4, "name": "vite" }] }))),
+                    ),
+                    (
+                        "POST /processes/4/restart",
+                        Ok((200, json!({ "data": {} }))),
+                    ),
+                ]
+            };
+            // A process of the own Instance: the list is read again, then the write goes out.
+            let fake = Fake::answering(answers());
+            assert_eq!(
+                client(&fake)
+                    .act(27, Some(27), 4, ProcessAction::Restart)
+                    .await,
+                Ok(())
+            );
+            assert_eq!(
+                fake.sent(),
+                [
+                    "GET /processes?target_id=27&target_type=instance",
+                    "POST /processes/4/restart"
+                ]
+            );
+            // A process that is not (or no longer) in that list: no write.
+            let fake = Fake::answering(answers());
+            assert!(matches!(
+                client(&fake)
+                    .act(27, Some(27), 5, ProcessAction::Stop)
+                    .await,
+                Err(OrbitToolError::Refused(_))
+            ));
+            assert_eq!(
+                fake.sent(),
+                ["GET /processes?target_id=27&target_type=instance"]
+            );
+            // Another Instance, or none: nothing is sent at all.
+            let fake = Fake::answering(answers());
+            for own in [Some(9), None] {
+                assert!(matches!(
+                    client(&fake).act(27, own, 4, ProcessAction::Stop).await,
+                    Err(OrbitToolError::Refused(_))
+                ));
+            }
+            assert!(fake.sent().is_empty());
+        }
     }
 }

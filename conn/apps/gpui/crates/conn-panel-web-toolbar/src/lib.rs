@@ -779,7 +779,9 @@ impl WebToolbar {
             .flex_shrink_0()
             .items_center()
             .gap(px(8.0));
-        if self.orbit.is_ready() {
+        // The idle entry shows for any page Orbit could serve; nothing is asked until the user
+        // loads controls from its panel.
+        if self.orbit.is_eligible() {
             let warned = self.orbit.has_warnings();
             let icon = div()
                 .relative()
