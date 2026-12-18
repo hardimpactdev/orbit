@@ -25,6 +25,7 @@ use orbit_gateway_core::db;
 mod extension_host;
 mod extensions;
 mod gateway_release;
+mod hub_backup;
 use orbit_gateway_core::lan;
 use orbit_gateway_core::locks;
 use orbit_gateway_core::managed;

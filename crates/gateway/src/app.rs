@@ -376,6 +376,8 @@ pub fn serve(
             ));
             crate::node_maintenance::recover_receipts().await?;
             laravel::task::spawn(crate::node_maintenance::schedule((*state).clone()));
+            // Serving process only: hourly encrypted Hub backup to private S3 (a no-op until configured).
+            laravel::task::spawn(crate::hub_backup::schedule());
             // Extension workflows inspect the final status of interrupted Operations.
             for extension in crate::extensions::registry().iter() {
                 crate::extensions::reconcile_runtime(extension.slug()).await;
@@ -1006,6 +1008,7 @@ mod tests {
             "DROP TABLE IF EXISTS macos_app_deliveries".to_owned(),
             "DROP TABLE release_publications".to_owned(),
             "DROP TABLE release_artifact_storage".to_owned(),
+            "DROP TABLE hub_backup_status".to_owned(),
             "DROP TABLE project_previous_defaults".to_owned(),
             "DROP TABLE instance_nested".to_owned(),
             "DROP TABLE project_nested_fleets".to_owned(),
@@ -1071,6 +1074,9 @@ mod tests {
             )"
             .to_owned(),
             "CREATE INDEX capacity_reservations_node ON capacity_reservations (node)".to_owned(),
+            "DROP TRIGGER conn_environments_delete_thread_filings".to_owned(),
+            "DROP TRIGGER conn_environments_reid_thread_filings".to_owned(),
+            "DROP TABLE project_thread_filings".to_owned(),
             "DELETE FROM migrations".to_owned(),
             "DROP TABLE ai_router_guarded_instances".to_owned(),
             "DROP TABLE ai_router_instance_credentials".to_owned(),

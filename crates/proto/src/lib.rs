@@ -40,6 +40,7 @@ pub mod macos_signing;
 pub mod maintenance;
 pub mod managed;
 pub mod metrics;
+pub mod nats;
 pub mod nested_fleet;
 pub mod object;
 pub mod pki;
