@@ -289,13 +289,17 @@ fn the_app_recovers_after_the_primary_server_restarts(cx: &mut TestAppContext) {
     pump_until(
         cx,
         &app,
-        "every kept thread and the open one load",
+        "every kept thread has a stored cursor and the open thread loads",
         |app, seen| {
-            WATCHED.iter().all(|id| !subscribes(seen, 1, id).is_empty()) && entries(app, OPEN) > 0
+            WATCHED.iter().all(|id| {
+                !subscribes(seen, 1, id).is_empty() && app.primary_engine_stored_for_test(id)
+            }) && entries(app, OPEN) > 0
         },
         &mut seen,
         &server,
     );
+    // Flush SQLite so every watched thread's persisted cursor commits before the server restarts.
+    cx.read(|cx| app.read(cx).flush_primary_engine_for_test());
     let before = cx.read(|cx| entries(app.read(cx), OPEN));
 
     // The server restarts: open sessions drop, and new sockets are refused for a while.
@@ -340,8 +344,23 @@ fn the_app_recovers_after_the_primary_server_restarts(cx: &mut TestAppContext) {
         &mut seen,
         &server,
     );
-    // Let the new session's shell reach the engine, which brings its kept set in line.
-    for _ in 0..50 {
+    // Wait for the new session's shell to reach the engine and resubscribe every kept thread,
+    // then pump briefly so any erroneous duplicate refresh would also be observed.
+    pump_until(
+        cx,
+        &app,
+        "every kept thread resubscribes on the new session",
+        |_app, seen| {
+            let max_session = seen.iter().map(|s| s.session).max().unwrap_or(0);
+            max_session > 1
+                && WATCHED
+                    .iter()
+                    .all(|id| !subscribes(seen, max_session, id).is_empty())
+        },
+        &mut seen,
+        &server,
+    );
+    for _ in 0..15 {
         cx.executor().advance_clock(Duration::from_millis(20));
         cx.run_until_parked();
         seen.extend(server.seen.try_iter());
