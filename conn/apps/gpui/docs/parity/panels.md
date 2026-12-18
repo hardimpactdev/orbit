@@ -514,7 +514,7 @@ Matching already: Pierre tree metrics (28 px rows, 5 px radius, 2 px row margin,
 - `[ ]` **In-scope `Worktrees` settings page** (`WorktreesSettings.tsx`, `settingsSearch.ts:259-291,684-696`): `Start from remote` (`newWorktreesStartFromOrigin`), `Submodules` mode, `Worktree location`, and `Worktree cleanup` retention policy. *(Custom branch-naming template UI is `Drop` #12.)*
 
 #### Connections & Orbit (`/settings/connections`) — `docs/scope.md` #1 `Orbit`
-- `[x]` **Active server status card + Direct `conn-server` URL / pairing URL + bearer token connect form** (`ConnectionsSettings.tsx` -> `settings/mod.rs:952-1020,1652-1710`).
+- `[x]` **Active server status card** (`ConnectionsSettings.tsx` -> `conn-settings-ui` `render_connections_page`). **Drift (2B-5):** the direct `conn-server` URL / pairing URL + bearer token form is removed; Desktop connects only to Orbit targets the Hub confirms.
 - `[x]` **Orbit Nodes list (`Connected`/`Connecting…`/`Connect`, `(This Mac)` tag) & Orbit Instances list (`Wake` / `Connect` + `Show/Hide stopped`)** (`OrbitSettings.tsx:394-419` -> `settings/mod.rs:1022-1207`).
 - `[x]` **Orbit Gateway profile binding, Create new profile, Sync now, Sync toggles (`Workspaces`, `Appearance & themes`, `Desktop settings`), Resolve differences (`Use this device` / `Use the profile`), and `Restore previous settings` backup** (`OrbitSettings.tsx:124-391` -> `settings/mod.rs:1209-1565`).
 - `[x]` **Operator local dictation status & API URL configuration** (`settings/mod.rs:1567-1650`, `docs/scope.md` #6 `Orbit`).

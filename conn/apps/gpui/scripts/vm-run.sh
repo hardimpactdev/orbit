@@ -38,11 +38,11 @@ open -n "$APP" ${EXTRA[@]+"${EXTRA[@]}"} \
   --env CONN_WEB_TRACE=1 \
   --env CONN_GPUI_FRAME_LOG=1 \
   --env CONN_GPUI_WINDOW=20,41,1440,900 \
-  --env CONN_GPUI_SERVER=http://127.0.0.1:3891 \
-  --env CONN_GPUI_TOKEN_FILE="$DEV/bearer" \
   --env CONN_GPUI_AUTOMATION="$DEV/automation-port" \
   --env CONN_GPUI_THEME="$THEME" \
   --stdout "$DEV/app.log" --stderr "$DEV/app.log"
 for _ in $(seq 1 100); do [[ -s "$DEV/automation-port" ]] && break; sleep 0.1; done
 pgrep -f "Conn GPUI.app/Contents/MacOS/conn-app" | tail -1 > "$DEV/app.pid"
+# The app has no direct-connect env var: connect the window through the automation hook.
+"$ROOT/scripts/connect-dev-server.sh" "$DEV/automation-port" "http://127.0.0.1:3891" "$DEV/bearer"
 echo "conn-gpui pid $(cat "$DEV/app.pid"), automation port $(cat "$DEV/automation-port" 2>/dev/null)"
