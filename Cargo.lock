@@ -3939,6 +3939,7 @@ dependencies = [
  "time",
  "tokio",
  "tracing",
+ "unicode-segmentation",
  "uuid",
  "zeroize",
 ]

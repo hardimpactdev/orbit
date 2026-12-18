@@ -1365,6 +1365,9 @@ mod tests {
                 "ALTER TABLE projects DROP COLUMN mail",
                 "DROP INDEX routes_mailpit_node",
                 "ALTER TABLE routes DROP COLUMN mailpit",
+                "ALTER TABLE projects DROP COLUMN icon_revision",
+                "ALTER TABLE projects DROP COLUMN icon",
+                "DELETE FROM migrations WHERE migration = '2026_12_18_090000_project_icons'",
                 "UPDATE migrations SET batch = 42 WHERE migration = '2026_12_07_000000_schema'",
             ] {
                 db::sql(statement).unwrap().statement().await.unwrap();
@@ -1373,6 +1376,15 @@ mod tests {
             let mail = db::sql("SELECT mail FROM projects WHERE slug = 'existing'")
                 .unwrap().scalar::<String>().await.unwrap();
             assert_eq!(mail.as_deref(), Some("mailpit"));
+            // A Project from before icons has none, at revision 0.
+            let icon = db::sql(
+                "SELECT icon IS NULL AND icon_revision = 0 FROM projects WHERE slug = 'existing'",
+            )
+            .unwrap()
+            .scalar::<bool>()
+            .await
+            .unwrap();
+            assert_eq!(icon, Some(true));
             let initial = db::sql("SELECT enabled FROM gateway_release_automation WHERE id = 1")
                 .unwrap()
                 .scalar::<i64>()

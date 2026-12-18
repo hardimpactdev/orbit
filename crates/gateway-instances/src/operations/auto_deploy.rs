@@ -1254,6 +1254,8 @@ mod tests {
             mail: orbit_proto::DevelopmentMail::default(),
             php_version: Some("8.5".into()),
             bun_version: None,
+            icon: None,
+            icon_revision: 0,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         };

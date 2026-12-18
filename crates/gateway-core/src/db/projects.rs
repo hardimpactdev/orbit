@@ -5,7 +5,7 @@ use laravel::db::Row;
 use orbit_proto::DevelopmentMail;
 
 use super::{Result, encrypt, json, secret_map, sql, time, ts};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -31,6 +31,10 @@ pub struct Project {
     pub php_version: Option<String>,
     /// The Bun minor the Project's Instances run; `None` when they run no Bun.
     pub bun_version: Option<String>,
+    /// The Project's shared icon, or `None` when it has none.
+    pub icon: Option<ProjectIcon>,
+    /// How many icon changes the Project has accepted, clears included. An icon write names it.
+    pub icon_revision: i64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -57,7 +61,56 @@ fn project_row(r: &Row) -> Result<Project> {
             .map_err(laravel::Error::msg)?,
         php_version: r.try_get(15)?,
         bun_version: r.try_get(16)?,
+        icon: r
+            .try_get::<Option<String>>(17)?
+            .map(|icon| {
+                serde_json::from_str(&icon)
+                    .map_err(|e| laravel::Error::msg(format!("stored project icon: {e}")))
+            })
+            .transpose()?,
+        icon_revision: r.try_get(18)?,
     })
+}
+
+/// A Project icon: Conn's three icon write variants. A favicon stays local to each client.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+pub enum ProjectIcon {
+    Lucide {
+        name: String,
+        color: ProjectIconColor,
+    },
+    Emoji {
+        emoji: String,
+    },
+    Monogram {
+        text: String,
+        color: ProjectIconColor,
+    },
+}
+
+/// The colors a `lucide` or `monogram` icon takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProjectIconColor {
+    Gray,
+    Red,
+    Orange,
+    Amber,
+    Yellow,
+    Lime,
+    Green,
+    Emerald,
+    Teal,
+    Cyan,
+    Sky,
+    Blue,
+    Indigo,
+    Violet,
+    Purple,
+    Fuchsia,
+    Pink,
+    Rose,
 }
 
 /// The fields a create or update writes. The id and timestamps belong to the database.
@@ -102,11 +155,11 @@ impl From<&Project> for ProjectFields {
 
 /// The Project with this id.
 pub async fn get_project_by_id(id: i64) -> Result<Option<Project>> {
-    sql("SELECT id, name, slug, code, type, repository_url, repository_identity, source_access, default_branch, root, node, created_at, updated_at, instructions, mail, php_version, bun_version FROM projects WHERE id = ?1")?.bind(id).select_one().await?.as_ref().map(project_row).transpose()
+    sql("SELECT id, name, slug, code, type, repository_url, repository_identity, source_access, default_branch, root, node, created_at, updated_at, instructions, mail, php_version, bun_version, icon, icon_revision FROM projects WHERE id = ?1")?.bind(id).select_one().await?.as_ref().map(project_row).transpose()
 }
 
 pub async fn get_project(slug: &str) -> Result<Option<Project>> {
-    sql("SELECT id, name, slug, code, type, repository_url, repository_identity, source_access, default_branch, root, node, created_at, updated_at, instructions, mail, php_version, bun_version FROM projects WHERE slug = ?1")?.bind(slug).select_one().await?.as_ref().map(project_row).transpose()
+    sql("SELECT id, name, slug, code, type, repository_url, repository_identity, source_access, default_branch, root, node, created_at, updated_at, instructions, mail, php_version, bun_version, icon, icon_revision FROM projects WHERE slug = ?1")?.bind(slug).select_one().await?.as_ref().map(project_row).transpose()
 }
 
 pub async fn github_app_projects(repository: &str) -> Result<Vec<i64>> {
@@ -150,7 +203,7 @@ pub async fn personal_pr_projects() -> Result<Vec<Project>> {
     sql(
         "SELECT id, name, slug, code, type, repository_url, repository_identity, source_access,
                 default_branch, root, node, created_at, updated_at, instructions, mail,
-                php_version, bun_version
+                php_version, bun_version, icon, icon_revision
          FROM projects
          WHERE pr_actor = 'personal' AND repository_identity LIKE 'github.com/%'
          ORDER BY id",
@@ -278,6 +331,31 @@ pub async fn update_project(id: i64, f: &ProjectFields, now: DateTime<Utc>) -> R
     Ok(get_project(&f.slug).await?.expect("updated project"))
 }
 
+/// Writes the Project's icon when its revision is still `expected`, and moves the revision on.
+/// Returns `false`, writing nothing, when another icon change came first.
+pub async fn set_project_icon(
+    id: i64,
+    expected: i64,
+    icon: Option<&ProjectIcon>,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    let icon = icon
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|e| laravel::Error::msg(format!("serialize project icon: {e}")))?;
+    let changed = sql(
+        "UPDATE projects SET icon = ?3, icon_revision = icon_revision + 1, updated_at = ?4
+         WHERE id = ?1 AND icon_revision = ?2",
+    )?
+    .bind(id)
+    .bind(expected)
+    .bind(icon)
+    .bind(ts(now))
+    .update()
+    .await?;
+    Ok(changed > 0)
+}
+
 /// Projects ordered by name, then id, starting after the `(name, id)` position.
 pub async fn list_projects(
     node: Option<&str>,
@@ -285,7 +363,7 @@ pub async fn list_projects(
     limit: usize,
 ) -> Result<Vec<Project>> {
     let (name, id) = after.unzip();
-    sql("SELECT id, name, slug, code, type, repository_url, repository_identity, source_access, default_branch, root, node, created_at, updated_at, instructions, mail, php_version, bun_version FROM projects
+    sql("SELECT id, name, slug, code, type, repository_url, repository_identity, source_access, default_branch, root, node, created_at, updated_at, instructions, mail, php_version, bun_version, icon, icon_revision FROM projects
          WHERE (?1 IS NULL OR node = ?1)
            AND (?2 IS NULL OR name > ?2 OR (name = ?2 AND id > ?3))
          ORDER BY name, id LIMIT ?4")?.bind(node).bind(name).bind(id).bind(limit as i64).select().await?.iter().map(project_row).collect()
@@ -446,5 +524,58 @@ mod tests {
             .unwrap();
         assert_eq!(page.len(), 1);
         assert_eq!(page[0].slug, "a");
+        assert_eq!((page[0].icon.clone(), page[0].icon_revision), (None, 0));
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn icon_writes_follow_the_revision_and_every_read_carries_them() {
+        let mut f = fields("a", "AAA");
+        f.repository_identity = Some("github.com/acme/a".into());
+        let p = insert_project(&f, Utc::now()).await.unwrap();
+        assert_eq!((p.icon.clone(), p.icon_revision), (None, 0));
+        let icon = ProjectIcon::Monogram {
+            text: "AB".into(),
+            color: ProjectIconColor::Rose,
+        };
+        assert!(
+            set_project_icon(p.id, 0, Some(&icon), Utc::now())
+                .await
+                .unwrap()
+        );
+        // A stale revision writes nothing, and clearing moves the revision on too.
+        assert!(!set_project_icon(p.id, 0, None, Utc::now()).await.unwrap());
+        assert!(set_project_icon(p.id, 1, None, Utc::now()).await.unwrap());
+        assert!(
+            !set_project_icon(p.id, 1, Some(&icon), Utc::now())
+                .await
+                .unwrap()
+        );
+        assert!(
+            set_project_icon(p.id, 2, Some(&icon), Utc::now())
+                .await
+                .unwrap()
+        );
+
+        let stored = get_project("a").await.unwrap().unwrap();
+        assert_eq!((stored.icon.clone(), stored.icon_revision), (Some(icon), 3));
+        assert_eq!(get_project_by_id(p.id).await.unwrap().unwrap(), stored);
+        assert_eq!(
+            list_projects(None, None, 10).await.unwrap(),
+            std::slice::from_ref(&stored)
+        );
+        assert!(
+            set_project_pr_actor(p.id, "personal", stored.updated_at)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            personal_pr_projects().await.unwrap(),
+            std::slice::from_ref(&stored)
+        );
+        // A legacy update leaves the icon and its revision alone.
+        let mut renamed = ProjectFields::from(&stored);
+        renamed.name = "Renamed".into();
+        let updated = update_project(p.id, &renamed, Utc::now()).await.unwrap();
+        assert_eq!((updated.icon, updated.icon_revision), (stored.icon, 3));
     }
 }
