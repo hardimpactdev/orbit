@@ -468,3 +468,50 @@ fn from_std_keeps_the_callers_command_and_bounds_it() {
     assert!(started.elapsed() < Duration::from_secs(3));
     assert_eq!(error.partial().expect("partial").stdout, b"kept");
 }
+
+#[test]
+fn terminate_grace_delivers_sigterm_before_sigkill_and_returns_promptly() {
+    // The child catches SIGTERM, writes a marker, and exits promptly; the run must not wait the full grace period.
+    let started = Instant::now();
+    let mut command = sh(
+        "trap 'printf caught-term; exit 0' TERM; sleep 60 & wait",
+        Duration::from_millis(250),
+    );
+    command.terminate_grace(Duration::from_secs(5));
+    let error = command.run().expect_err("times out");
+    let elapsed = started.elapsed();
+    assert!(error.is_timeout(), "{error:?}");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "waited full grace period despite prompt SIGTERM exit: {elapsed:?}"
+    );
+    let partial = error.partial().expect("partial output");
+    assert_eq!(
+        String::from_utf8_lossy(&partial.stdout),
+        "caught-term",
+        "child should observe SIGTERM before SIGKILL"
+    );
+}
+
+#[test]
+fn terminate_grace_escalates_to_sigkill_for_sigterm_ignoring_group() {
+    // Both child and grandchild ignore SIGTERM; after grace expires, SIGKILL terminates the entire process group.
+    let started = Instant::now();
+    let mut command = sh(
+        "trap '' TERM; (trap '' TERM; sleep 60) & echo $$ $!; wait",
+        Duration::from_millis(250),
+    );
+    command.terminate_grace(Duration::from_millis(200));
+    let error = command.run().expect_err("times out");
+    let elapsed = started.elapsed();
+    assert!(error.is_timeout(), "{error:?}");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "SIGKILL escalation hung: {elapsed:?}"
+    );
+    let ids = pids(&error.partial().expect("partial output").stdout);
+    assert_eq!(ids.len(), 2, "child and grandchild ids: {ids:?}");
+    for pid in ids {
+        assert!(gone(pid), "process {pid} survived SIGKILL escalation");
+    }
+}

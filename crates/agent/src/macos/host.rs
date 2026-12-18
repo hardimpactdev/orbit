@@ -5,8 +5,10 @@ use std::ffi::{CStr, CString};
 use std::mem::MaybeUninit;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -212,20 +214,59 @@ fn command_with_path(
     Ok(cmd)
 }
 
-/// The bound on one tool command: an install, such as `cargo install`, can build for many minutes.
-const TOOL_COMMAND_LIMIT: std::time::Duration = std::time::Duration::from_secs(60 * 60);
-/// The bound on one read-only check, such as an `outdated` or search query.
-const CHECK_COMMAND_LIMIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// The bound on one mutating tool command: an install, such as `cargo install`, can build for many minutes.
+const TOOL_COMMAND_LIMIT: Duration = Duration::from_secs(60 * 60);
+/// The bound on one read-only local tool inventory scan (`brew info --installed`, `mas list`, etc.).
+///
+/// Kept under the 30 s Gateway RPC timeout (`ACTION_TIMEOUT`) and 30 s `NodeState` cadence so a single
+/// wedged manager (for example, a macOS TCC volume prompt) cannot stall `state_loop` or `tool.scan`.
+const SCAN_LOCAL_TIMEOUT: Duration = Duration::from_secs(20);
+/// The bound on one manager's upstream outdated check (`brew outdated`, `mas outdated`, `uv`/`cargo` loop).
+const SCAN_OUTDATED_TIMEOUT: Duration = Duration::from_secs(60);
+/// The bound on fast local host probes (`sw_vers`, `sysctl`, `df`, `vm_stat`, `ps`, `scutil`).
+const HOST_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Short grace period after `SIGTERM` before `SIGKILL` for timed-out scan/probe process groups.
+const SCAN_TERMINATE_GRACE: Duration = Duration::from_secs(1);
 /// The most output kept from one command: `brew info --json=v2 --installed` grows with each package. Past it the command
 /// is killed and fails, so a cut JSON answer is never parsed.
 const COMMAND_OUTPUT_LIMIT: usize = 32 * 1024 * 1024;
 
-/// Runs `cmd` through `orbit-command`: in a process group of its own that is killed whole at `limit`, with capped output.
-fn run_bounded(cmd: Command, limit: std::time::Duration) -> Result<Output, String> {
+/// Process-wide shutdown flag wired to `BoundedCommand::cancel_on` so daemon shutdown (`SIGTERM`)
+/// terminates in-flight subprocess groups promptly instead of orphaning children on exit.
+static SHUTDOWN_CANCEL: LazyLock<Arc<AtomicBool>> =
+    LazyLock::new(|| Arc::new(AtomicBool::new(false)));
+
+/// Signals all running host commands to terminate their process groups promptly on daemon shutdown.
+pub fn cancel_running_commands() {
+    SHUTDOWN_CANCEL.store(true, Ordering::Release);
+}
+
+fn format_timeout_error(limit: Duration) -> String {
+    if limit >= Duration::from_secs(1) {
+        format!("timed out after {}s", limit.as_secs())
+    } else {
+        format!("timed out after {}ms", limit.as_millis())
+    }
+}
+
+/// Runs `cmd` through `orbit-command`: in a process group of its own (`process_group(0)`), sending
+/// `SIGTERM` then `SIGKILL` to `-pgid` and reaping on timeout or shutdown, with capped output.
+fn run_bounded_with(
+    cmd: Command,
+    limit: Duration,
+    deadline: Option<Instant>,
+    terminate_grace: Duration,
+    output_limit: usize,
+) -> Result<Output, String> {
     let mut command = orbit_command::BoundedCommand::from_std(cmd, limit);
     command
-        .output_limit(COMMAND_OUTPUT_LIMIT)
-        .on_overflow(orbit_command::Overflow::Kill);
+        .output_limit(output_limit)
+        .on_overflow(orbit_command::Overflow::Kill)
+        .terminate_grace(terminate_grace)
+        .cancel_on(Arc::clone(&SHUTDOWN_CANCEL));
+    if let Some(deadline) = deadline {
+        command.deadline(deadline);
+    }
     match command.run() {
         Ok(out) => Ok(Output {
             status: out.status,
@@ -233,22 +274,12 @@ fn run_bounded(cmd: Command, limit: std::time::Duration) -> Result<Output, Strin
             stderr: out.stderr,
         }),
         Err(orbit_command::Error::Spawn(e)) => Err(format!("spawn failed: {e}")),
-        Err(orbit_command::Error::TimedOut(_)) => {
-            Err(format!("timed out after {}s", limit.as_secs()))
-        }
+        Err(orbit_command::Error::TimedOut(_)) => Err(format_timeout_error(limit)),
         Err(e) => Err(e.to_string()),
     }
 }
 
-/// Runs `cmd` and returns stdout even when the command exits non-zero (e.g. `outdated` checks).
-fn run_stdout_lossy(cmd: Command) -> String {
-    run_bounded(cmd, CHECK_COMMAND_LIMIT)
-        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-        .unwrap_or_default()
-}
-
-pub fn run_output(cmd: Command) -> Result<String, String> {
-    let out = run_bounded(cmd, TOOL_COMMAND_LIMIT)?;
+fn format_output_result(out: Output) -> Result<String, String> {
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
@@ -263,6 +294,58 @@ pub fn run_output(cmd: Command) -> Result<String, String> {
             Err(format!("exited with status {code}: {stderr}"))
         }
     }
+}
+
+/// Runs a read-only tool scan command with `limit`, process-group isolation, `SIGTERM -> SIGKILL`
+/// cleanup, and capped output.
+fn run_scan_output(cmd: Command, limit: Duration) -> Result<String, String> {
+    format_output_result(run_bounded_with(
+        cmd,
+        limit,
+        None,
+        SCAN_TERMINATE_GRACE,
+        COMMAND_OUTPUT_LIMIT,
+    )?)
+}
+
+/// Runs a read-only tool scan command that may legitimately exit non-zero while still emitting
+/// usable stdout (e.g. `outdated` checks or `npm ls -g` with peer warnings), still failing on spawn
+/// error, timeout, cancellation, or output overflow.
+fn run_scan_allow_nonzero(
+    cmd: Command,
+    limit: Duration,
+    deadline: Option<Instant>,
+) -> Result<Output, String> {
+    run_bounded_with(
+        cmd,
+        limit,
+        deadline,
+        SCAN_TERMINATE_GRACE,
+        COMMAND_OUTPUT_LIMIT,
+    )
+}
+
+/// Runs a fast read-only host probe (`sw_vers`, `sysctl`, `df`, `vm_stat`, `ps`, `scutil`).
+fn run_probe_output(cmd: Command) -> Result<String, String> {
+    format_output_result(run_bounded_with(
+        cmd,
+        HOST_PROBE_TIMEOUT,
+        None,
+        SCAN_TERMINATE_GRACE,
+        COMMAND_OUTPUT_LIMIT,
+    )?)
+}
+
+/// Runs a mutating tool command (install / upgrade / uninstall / service control) with a generous
+/// timeout, process-group isolation, and capped output.
+pub fn run_output(cmd: Command) -> Result<String, String> {
+    format_output_result(run_bounded_with(
+        cmd,
+        TOOL_COMMAND_LIMIT,
+        None,
+        SCAN_TERMINATE_GRACE,
+        COMMAND_OUTPUT_LIMIT,
+    )?)
 }
 
 /// A Homebrew formula, cask or service name: `name` or `user/tap/name`. Each segment starts with
@@ -420,7 +503,7 @@ pub struct ProcessItem {
 pub fn os_version() -> Option<String> {
     let mut cmd = Command::new("sw_vers");
     cmd.arg("-productVersion");
-    run_output(cmd)
+    run_probe_output(cmd)
         .ok()
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
@@ -442,7 +525,7 @@ pub fn host_metrics_summary() -> HostMetricsSummary {
 pub fn system_uptime_secs() -> Option<u64> {
     let mut cmd = Command::new("sysctl");
     cmd.args(["-n", "kern.boottime"]);
-    let raw = run_output(cmd).ok()?;
+    let raw = run_probe_output(cmd).ok()?;
     let boot = parse_boottime(&raw)?;
     let now = Utc::now().timestamp();
     u64::try_from(now.saturating_sub(boot)).ok()
@@ -470,7 +553,7 @@ fn root_disk_usage() -> Option<ByteUsage> {
     };
     let mut cmd = Command::new("df");
     cmd.args(["-k", target]);
-    let out = run_output(cmd).ok()?;
+    let out = run_probe_output(cmd).ok()?;
     parse_df_k(&out)
 }
 
@@ -489,11 +572,11 @@ fn parse_df_k(output: &str) -> Option<ByteUsage> {
 fn mem_usage() -> Option<ByteUsage> {
     let mut total_cmd = Command::new("sysctl");
     total_cmd.args(["-n", "hw.memsize"]);
-    let total: u64 = run_output(total_cmd).ok()?.trim().parse().ok()?;
+    let total: u64 = run_probe_output(total_cmd).ok()?.trim().parse().ok()?;
     if total == 0 {
         return None;
     }
-    let vm = run_output(Command::new("vm_stat")).ok()?;
+    let vm = run_probe_output(Command::new("vm_stat")).ok()?;
     let page_size: u64 = vm
         .lines()
         .next()
@@ -521,13 +604,13 @@ fn mem_usage() -> Option<ByteUsage> {
 fn cpu_usage_pct() -> Option<u8> {
     let mut cores_cmd = Command::new("sysctl");
     cores_cmd.args(["-n", "hw.ncpu"]);
-    let cores: f64 = run_output(cores_cmd).ok()?.trim().parse().ok()?;
+    let cores: f64 = run_probe_output(cores_cmd).ok()?.trim().parse().ok()?;
     if cores <= 0.0 {
         return None;
     }
     let mut ps_cmd = Command::new("ps");
     ps_cmd.args(["-A", "-o", "%cpu"]);
-    let out = run_output(ps_cmd).ok()?;
+    let out = run_probe_output(ps_cmd).ok()?;
     let sum: f64 = out
         .lines()
         .skip(1)
@@ -587,22 +670,89 @@ struct BrewOutdatedEntry {
     current_version: String,
 }
 
+/// Outcome of scanning one package manager's installed packages and optional upstream updates.
+#[derive(Debug, Clone)]
+struct ManagerScanOutcome {
+    items: Vec<ToolItem>,
+    outdated_checked: bool,
+}
+
+fn scan_brew_outcome(
+    primary_user: Option<&str>,
+    mode: ScanMode,
+) -> Result<ManagerScanOutcome, String> {
+    let installed_json = run_scan_output(
+        brew_read_command(primary_user, &["info", "--installed", "--json=v2"])?,
+        SCAN_LOCAL_TIMEOUT,
+    )?;
+    if mode == ScanMode::WithOutdated {
+        match run_scan_output(
+            brew_read_command(primary_user, &["outdated", "--greedy", "--json=v2"])?,
+            SCAN_OUTDATED_TIMEOUT,
+        )
+        .and_then(|outdated_json| parse_brew_tools(&installed_json, &outdated_json))
+        {
+            Ok(items) => {
+                return Ok(ManagerScanOutcome {
+                    items,
+                    outdated_checked: true,
+                });
+            }
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    manager = "brew",
+                    "brew outdated check failed; keeping local inventory"
+                );
+            }
+        }
+    }
+    let items = parse_brew_tools(&installed_json, r#"{"formulae":[],"casks":[]}"#)?;
+    Ok(ManagerScanOutcome {
+        items,
+        outdated_checked: false,
+    })
+}
+
 pub fn scan_brew_tools(
     primary_user: Option<&str>,
     mode: ScanMode,
 ) -> Result<Vec<ToolItem>, String> {
-    let installed_json = run_output(brew_read_command(
-        primary_user,
-        &["info", "--installed", "--json=v2"],
-    )?)?;
-    let outdated_json = match mode {
-        ScanMode::WithOutdated => run_output(brew_read_command(
-            primary_user,
-            &["outdated", "--greedy", "--json=v2"],
-        )?)?,
-        ScanMode::LocalOnly => r#"{"formulae":[],"casks":[]}"#.to_owned(),
+    scan_brew_outcome(primary_user, mode).map(|outcome| outcome.items)
+}
+
+fn scan_mas_outcome(
+    primary_user: Option<&str>,
+    mode: ScanMode,
+) -> Result<Option<ManagerScanOutcome>, String> {
+    if find_program_for_user(primary_user, "mas").is_none() {
+        return Ok(None);
+    }
+    let list_out = run_scan_output(
+        user_command(primary_user, "mas", &["list"])?,
+        SCAN_LOCAL_TIMEOUT,
+    )?;
+    let (outdated_out, outdated_checked) = match mode {
+        ScanMode::WithOutdated => match run_scan_output(
+            user_command(primary_user, "mas", &["outdated"])?,
+            SCAN_OUTDATED_TIMEOUT,
+        ) {
+            Ok(out) => (out, true),
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    manager = "mas",
+                    "mas outdated check failed; keeping local inventory"
+                );
+                (String::new(), false)
+            }
+        },
+        ScanMode::LocalOnly => (String::new(), false),
     };
-    parse_brew_tools(&installed_json, &outdated_json)
+    Ok(Some(ManagerScanOutcome {
+        items: parse_mas_tools(&list_out, &outdated_out),
+        outdated_checked,
+    }))
 }
 
 /// Scans Mac App Store apps via `mas` when installed; returns `Ok(None)` when `mas` is absent.
@@ -610,15 +760,50 @@ pub fn scan_mas_tools(
     primary_user: Option<&str>,
     mode: ScanMode,
 ) -> Result<Option<Vec<ToolItem>>, String> {
-    if find_program_for_user(primary_user, "mas").is_none() {
+    Ok(scan_mas_outcome(primary_user, mode)?.map(|outcome| outcome.items))
+}
+
+fn scan_composer_outcome(
+    primary_user: Option<&str>,
+    mode: ScanMode,
+) -> Result<Option<ManagerScanOutcome>, String> {
+    if find_program_for_user(primary_user, "composer").is_none() {
         return Ok(None);
     }
-    let list_out = run_output(user_command(primary_user, "mas", &["list"])?)?;
-    let outdated_out = match mode {
-        ScanMode::WithOutdated => run_output(user_command(primary_user, "mas", &["outdated"])?)?,
-        ScanMode::LocalOnly => String::new(),
+    let show_json = run_scan_output(
+        user_command(
+            primary_user,
+            "composer",
+            &["global", "show", "--direct", "--format=json"],
+        )?,
+        SCAN_LOCAL_TIMEOUT,
+    )?;
+    let (outdated_json, outdated_checked) = match mode {
+        ScanMode::WithOutdated => match run_scan_allow_nonzero(
+            user_command(
+                primary_user,
+                "composer",
+                &["global", "outdated", "--direct", "--format=json"],
+            )?,
+            SCAN_OUTDATED_TIMEOUT,
+            None,
+        ) {
+            Ok(out) => (String::from_utf8_lossy(&out.stdout).into_owned(), true),
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    manager = "composer",
+                    "composer outdated check failed; keeping local inventory"
+                );
+                (String::new(), false)
+            }
+        },
+        ScanMode::LocalOnly => (String::new(), false),
     };
-    Ok(Some(parse_mas_tools(&list_out, &outdated_out)))
+    Ok(Some(ManagerScanOutcome {
+        items: parse_composer_tools(&show_json, &outdated_json)?,
+        outdated_checked,
+    }))
 }
 
 /// Scans direct global Composer packages when `composer` is installed; returns `Ok(None)` when absent.
@@ -626,23 +811,42 @@ pub fn scan_composer_tools(
     primary_user: Option<&str>,
     mode: ScanMode,
 ) -> Result<Option<Vec<ToolItem>>, String> {
-    if find_program_for_user(primary_user, "composer").is_none() {
+    Ok(scan_composer_outcome(primary_user, mode)?.map(|outcome| outcome.items))
+}
+
+fn scan_bun_outcome(
+    primary_user: Option<&str>,
+    mode: ScanMode,
+) -> Result<Option<ManagerScanOutcome>, String> {
+    if find_program_for_user(primary_user, "bun").is_none() {
         return Ok(None);
     }
-    let show_json = run_output(user_command(
-        primary_user,
-        "composer",
-        &["global", "show", "--direct", "--format=json"],
-    )?)?;
-    let outdated_json = match mode {
-        ScanMode::WithOutdated => run_stdout_lossy(user_command(
-            primary_user,
-            "composer",
-            &["global", "outdated", "--direct", "--format=json"],
-        )?),
-        ScanMode::LocalOnly => String::new(),
+    let list_out = run_scan_output(
+        user_command(primary_user, "bun", &["pm", "ls", "-g"])?,
+        SCAN_LOCAL_TIMEOUT,
+    )?;
+    let (outdated_out, outdated_checked) = match mode {
+        ScanMode::WithOutdated => match run_scan_allow_nonzero(
+            user_command(primary_user, "bun", &["outdated", "-g"])?,
+            SCAN_OUTDATED_TIMEOUT,
+            None,
+        ) {
+            Ok(out) => (String::from_utf8_lossy(&out.stdout).into_owned(), true),
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    manager = "bun",
+                    "bun outdated check failed; keeping local inventory"
+                );
+                (String::new(), false)
+            }
+        },
+        ScanMode::LocalOnly => (String::new(), false),
     };
-    Ok(Some(parse_composer_tools(&show_json, &outdated_json)?))
+    Ok(Some(ManagerScanOutcome {
+        items: parse_bun_tools(&list_out, &outdated_out),
+        outdated_checked,
+    }))
 }
 
 /// Scans direct global Bun packages when `bun` is installed; returns `Ok(None)` when absent.
@@ -650,17 +854,42 @@ pub fn scan_bun_tools(
     primary_user: Option<&str>,
     mode: ScanMode,
 ) -> Result<Option<Vec<ToolItem>>, String> {
-    if find_program_for_user(primary_user, "bun").is_none() {
+    Ok(scan_bun_outcome(primary_user, mode)?.map(|outcome| outcome.items))
+}
+
+fn scan_vp_outcome(
+    primary_user: Option<&str>,
+    mode: ScanMode,
+) -> Result<Option<ManagerScanOutcome>, String> {
+    if find_program_for_user(primary_user, "vp").is_none() {
         return Ok(None);
     }
-    let list_out = run_output(user_command(primary_user, "bun", &["pm", "ls", "-g"])?)?;
-    let outdated_out = match mode {
-        ScanMode::WithOutdated => {
-            run_stdout_lossy(user_command(primary_user, "bun", &["outdated", "-g"])?)
-        }
-        ScanMode::LocalOnly => String::new(),
+    let list_out = run_scan_output(
+        user_command(primary_user, "vp", &["ls", "-g"])?,
+        SCAN_LOCAL_TIMEOUT,
+    )?;
+    let (outdated_out, outdated_checked) = match mode {
+        ScanMode::WithOutdated => match run_scan_allow_nonzero(
+            user_command(primary_user, "vp", &["outdated", "-g"])?,
+            SCAN_OUTDATED_TIMEOUT,
+            None,
+        ) {
+            Ok(out) => (String::from_utf8_lossy(&out.stdout).into_owned(), true),
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    manager = "vp",
+                    "vp outdated check failed; keeping local inventory"
+                );
+                (String::new(), false)
+            }
+        },
+        ScanMode::LocalOnly => (String::new(), false),
     };
-    Ok(Some(parse_bun_tools(&list_out, &outdated_out)))
+    Ok(Some(ManagerScanOutcome {
+        items: parse_vp_tools(&list_out, &outdated_out),
+        outdated_checked,
+    }))
 }
 
 /// Scans global Vite+ (`vp`) packages when `vp` is installed; returns `Ok(None)` when absent.
@@ -668,17 +897,78 @@ pub fn scan_vp_tools(
     primary_user: Option<&str>,
     mode: ScanMode,
 ) -> Result<Option<Vec<ToolItem>>, String> {
-    if find_program_for_user(primary_user, "vp").is_none() {
+    Ok(scan_vp_outcome(primary_user, mode)?.map(|outcome| outcome.items))
+}
+
+fn scan_uv_outcome(
+    primary_user: Option<&str>,
+    mode: ScanMode,
+) -> Result<Option<ManagerScanOutcome>, String> {
+    if find_program_for_user(primary_user, "uv").is_none() {
         return Ok(None);
     }
-    let list_out = run_output(user_command(primary_user, "vp", &["ls", "-g"])?)?;
-    let outdated_out = match mode {
-        ScanMode::WithOutdated => {
-            run_stdout_lossy(user_command(primary_user, "vp", &["outdated", "-g"])?)
+    let list_out = run_scan_output(
+        user_command(primary_user, "uv", &["tool", "list", "--show-paths"])?,
+        SCAN_LOCAL_TIMEOUT,
+    )?;
+    let entries = parse_uv_tool_entries(&list_out);
+    let mut latest_by_norm: BTreeMap<String, String> = BTreeMap::new();
+    let mut outdated_checked = mode == ScanMode::WithOutdated;
+    if mode == ScanMode::WithOutdated {
+        let deadline = Instant::now() + SCAN_OUTDATED_TIMEOUT;
+        for entry in &entries {
+            let Some(venv_dir) = entry.venv_path.as_deref() else {
+                continue;
+            };
+            let python = Path::new(venv_dir).join("bin/python");
+            if !python.exists() {
+                continue;
+            }
+            let Some(py_str) = python.to_str() else {
+                continue;
+            };
+            match run_scan_allow_nonzero(
+                user_command(
+                    primary_user,
+                    "uv",
+                    &[
+                        "pip",
+                        "list",
+                        "--python",
+                        py_str,
+                        "--outdated",
+                        "--format",
+                        "json",
+                    ],
+                )?,
+                SCAN_OUTDATED_TIMEOUT,
+                Some(deadline),
+            ) {
+                Ok(out) => {
+                    let outdated_json = String::from_utf8_lossy(&out.stdout);
+                    if let Some(latest) = parse_uv_outdated_latest(&entry.name, &outdated_json) {
+                        latest_by_norm.insert(normalize_pep503(&entry.name), latest);
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        manager = "uv",
+                        package = %entry.name,
+                        "uv outdated check failed; keeping local inventory"
+                    );
+                    outdated_checked = false;
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                }
+            }
         }
-        ScanMode::LocalOnly => String::new(),
-    };
-    Ok(Some(parse_vp_tools(&list_out, &outdated_out)))
+    }
+    Ok(Some(ManagerScanOutcome {
+        items: build_uv_tools(entries, &latest_by_norm),
+        outdated_checked,
+    }))
 }
 
 /// Scans Python CLI tools installed via `uv tool` when `uv` is installed; returns `Ok(None)` when absent.
@@ -686,47 +976,63 @@ pub fn scan_uv_tools(
     primary_user: Option<&str>,
     mode: ScanMode,
 ) -> Result<Option<Vec<ToolItem>>, String> {
-    if find_program_for_user(primary_user, "uv").is_none() {
+    Ok(scan_uv_outcome(primary_user, mode)?.map(|outcome| outcome.items))
+}
+
+fn scan_cargo_outcome(
+    primary_user: Option<&str>,
+    mode: ScanMode,
+) -> Result<Option<ManagerScanOutcome>, String> {
+    if find_program_for_user(primary_user, "cargo").is_none() {
         return Ok(None);
     }
-    let list_out = run_output(user_command(
-        primary_user,
-        "uv",
-        &["tool", "list", "--show-paths"],
-    )?)?;
-    let entries = parse_uv_tool_entries(&list_out);
-    let mut latest_by_norm: BTreeMap<String, String> = BTreeMap::new();
+    let list_out = run_scan_output(
+        user_command(primary_user, "cargo", &["install", "--list"])?,
+        SCAN_LOCAL_TIMEOUT,
+    )?;
+    let entries = parse_cargo_entries(&list_out);
+    let mut latest_by_crate: BTreeMap<String, String> = BTreeMap::new();
+    let mut outdated_checked = mode == ScanMode::WithOutdated;
     if mode == ScanMode::WithOutdated {
+        let deadline = Instant::now() + SCAN_OUTDATED_TIMEOUT;
         for entry in &entries {
-            let Some(venv_dir) = entry.venv_path.as_deref() else {
-                continue;
-            };
-            let python = std::path::Path::new(venv_dir).join("bin/python");
-            if !python.exists() {
+            if !entry.from_registry {
                 continue;
             }
-            let Some(py_str) = python.to_str() else {
-                continue;
-            };
-            let outdated_json = run_stdout_lossy(user_command(
-                primary_user,
-                "uv",
-                &[
-                    "pip",
-                    "list",
-                    "--python",
-                    py_str,
-                    "--outdated",
-                    "--format",
-                    "json",
-                ],
-            )?);
-            if let Some(latest) = parse_uv_outdated_latest(&entry.name, &outdated_json) {
-                latest_by_norm.insert(normalize_pep503(&entry.name), latest);
+            match run_scan_allow_nonzero(
+                user_command(
+                    primary_user,
+                    "cargo",
+                    &["search", "--limit", "5", &entry.name],
+                )?,
+                SCAN_OUTDATED_TIMEOUT,
+                Some(deadline),
+            ) {
+                Ok(out) => {
+                    let search_out = String::from_utf8_lossy(&out.stdout);
+                    if let Some(latest) = parse_cargo_search_version(&entry.name, &search_out) {
+                        latest_by_crate.insert(entry.name.clone(), latest);
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        manager = "cargo",
+                        package = %entry.name,
+                        "cargo outdated check failed; keeping local inventory"
+                    );
+                    outdated_checked = false;
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                }
             }
         }
     }
-    Ok(Some(build_uv_tools(entries, &latest_by_norm)))
+    Ok(Some(ManagerScanOutcome {
+        items: build_cargo_tools(entries, &latest_by_crate),
+        outdated_checked,
+    }))
 }
 
 /// Scans Rust binaries installed via `cargo install` when `cargo` is installed; returns `Ok(None)` when absent.
@@ -734,28 +1040,46 @@ pub fn scan_cargo_tools(
     primary_user: Option<&str>,
     mode: ScanMode,
 ) -> Result<Option<Vec<ToolItem>>, String> {
-    if find_program_for_user(primary_user, "cargo").is_none() {
+    Ok(scan_cargo_outcome(primary_user, mode)?.map(|outcome| outcome.items))
+}
+
+fn scan_pnpm_outcome(
+    primary_user: Option<&str>,
+    mode: ScanMode,
+) -> Result<Option<ManagerScanOutcome>, String> {
+    if find_program_for_user(primary_user, "pnpm").is_none() {
         return Ok(None);
     }
-    let list_out = run_output(user_command(primary_user, "cargo", &["install", "--list"])?)?;
-    let entries = parse_cargo_entries(&list_out);
-    let mut latest_by_crate: BTreeMap<String, String> = BTreeMap::new();
-    if mode == ScanMode::WithOutdated {
-        for entry in &entries {
-            if !entry.from_registry {
-                continue;
-            }
-            let search_out = run_stdout_lossy(user_command(
+    let list_json = run_scan_output(
+        user_command(primary_user, "pnpm", &["ls", "-g", "--depth=0", "--json"])?,
+        SCAN_LOCAL_TIMEOUT,
+    )?;
+    let (outdated_json, outdated_checked) = match mode {
+        ScanMode::WithOutdated => match run_scan_allow_nonzero(
+            user_command(
                 primary_user,
-                "cargo",
-                &["search", "--limit", "5", &entry.name],
-            )?);
-            if let Some(latest) = parse_cargo_search_version(&entry.name, &search_out) {
-                latest_by_crate.insert(entry.name.clone(), latest);
+                "pnpm",
+                &["outdated", "-g", "--format", "json"],
+            )?,
+            SCAN_OUTDATED_TIMEOUT,
+            None,
+        ) {
+            Ok(out) => (String::from_utf8_lossy(&out.stdout).into_owned(), true),
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    manager = "pnpm",
+                    "pnpm outdated check failed; keeping local inventory"
+                );
+                (String::new(), false)
             }
-        }
-    }
-    Ok(Some(build_cargo_tools(entries, &latest_by_crate)))
+        },
+        ScanMode::LocalOnly => (String::new(), false),
+    };
+    Ok(Some(ManagerScanOutcome {
+        items: parse_pnpm_tools(&list_json, &outdated_json)?,
+        outdated_checked,
+    }))
 }
 
 /// Scans global `pnpm` packages when `pnpm` is installed; returns `Ok(None)` when absent.
@@ -763,23 +1087,60 @@ pub fn scan_pnpm_tools(
     primary_user: Option<&str>,
     mode: ScanMode,
 ) -> Result<Option<Vec<ToolItem>>, String> {
-    if find_program_for_user(primary_user, "pnpm").is_none() {
+    Ok(scan_pnpm_outcome(primary_user, mode)?.map(|outcome| outcome.items))
+}
+
+/// Extracts stdout from `npm ls -g --depth=0 --json`, allowing non-zero exits that still emit JSON
+/// (e.g. peer/extraneous dependency warnings) while failing closed when a non-zero exit emits no output.
+fn extract_npm_list_json(out: Output) -> Result<String, String> {
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    if stdout.trim().is_empty() && !out.status.success() {
+        return format_output_result(out);
+    }
+    Ok(stdout)
+}
+
+fn scan_npm_outcome(
+    primary_user: Option<&str>,
+    mode: ScanMode,
+) -> Result<Option<ManagerScanOutcome>, String> {
+    if find_program_for_user(primary_user, "npm").is_none() {
         return Ok(None);
     }
-    let list_json = run_output(user_command(
-        primary_user,
-        "pnpm",
-        &["ls", "-g", "--depth=0", "--json"],
+    // `npm ls -g` can exit 1 on extraneous/peer warnings while still emitting valid JSON.
+    let list_json = extract_npm_list_json(run_scan_allow_nonzero(
+        user_command(primary_user, "npm", &["ls", "-g", "--depth=0", "--json"])?,
+        SCAN_LOCAL_TIMEOUT,
+        None,
     )?)?;
-    let outdated_json = match mode {
-        ScanMode::WithOutdated => run_stdout_lossy(user_command(
-            primary_user,
-            "pnpm",
-            &["outdated", "-g", "--format", "json"],
-        )?),
-        ScanMode::LocalOnly => String::new(),
+    if list_json.trim().is_empty() {
+        return Ok(Some(ManagerScanOutcome {
+            items: Vec::new(),
+            outdated_checked: mode == ScanMode::WithOutdated,
+        }));
+    }
+    let (outdated_json, outdated_checked) = match mode {
+        ScanMode::WithOutdated => match run_scan_allow_nonzero(
+            user_command(primary_user, "npm", &["outdated", "-g", "--json"])?,
+            SCAN_OUTDATED_TIMEOUT,
+            None,
+        ) {
+            Ok(out) => (String::from_utf8_lossy(&out.stdout).into_owned(), true),
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    manager = "npm",
+                    "npm outdated check failed; keeping local inventory"
+                );
+                (String::new(), false)
+            }
+        },
+        ScanMode::LocalOnly => (String::new(), false),
     };
-    Ok(Some(parse_pnpm_tools(&list_json, &outdated_json)?))
+    Ok(Some(ManagerScanOutcome {
+        items: parse_npm_tools(&list_json, &outdated_json)?,
+        outdated_checked,
+    }))
 }
 
 /// Scans global `npm` packages when `npm` is installed; returns `Ok(None)` when absent.
@@ -787,86 +1148,51 @@ pub fn scan_npm_tools(
     primary_user: Option<&str>,
     mode: ScanMode,
 ) -> Result<Option<Vec<ToolItem>>, String> {
-    if find_program_for_user(primary_user, "npm").is_none() {
-        return Ok(None);
-    }
-    // `npm ls -g` can exit 1 on extraneous/peer warnings while still emitting valid JSON.
-    let list_json = run_stdout_lossy(user_command(
-        primary_user,
-        "npm",
-        &["ls", "-g", "--depth=0", "--json"],
-    )?);
-    if list_json.trim().is_empty() {
-        return Ok(Some(Vec::new()));
-    }
-    let outdated_json = match mode {
-        ScanMode::WithOutdated => run_stdout_lossy(user_command(
-            primary_user,
-            "npm",
-            &["outdated", "-g", "--json"],
-        )?),
-        ScanMode::LocalOnly => String::new(),
-    };
-    Ok(Some(parse_npm_tools(&list_json, &outdated_json)?))
+    Ok(scan_npm_outcome(primary_user, mode)?.map(|outcome| outcome.items))
 }
 
-/// Scans all supported macOS package managers (`brew`, `brew-cask`, `mas`, `composer`, `bun`,
-/// `vp`, `uv`, `cargo`, `pnpm`, `npm`), optionally checking upstream update availability.
-pub fn scan_all_tools(primary_user: Option<&str>, mode: ScanMode) -> Result<FullToolScan, String> {
+/// Combines isolated per-manager scan results into a [`FullToolScan`], omitting any failed or
+/// timed-out manager from `observed_managers` so Hub never treats an unreachable manager as empty.
+fn assemble_tool_scan<const N: usize>(
+    mode: ScanMode,
+    brew: Result<ManagerScanOutcome, String>,
+    optional: [(&str, Result<Option<ManagerScanOutcome>, String>); N],
+) -> FullToolScan {
     let mut scan = FullToolScan::default();
-    match scan_brew_tools(primary_user, mode) {
-        Ok(brew_items) => {
+    match brew {
+        Ok(outcome) => {
             scan.observed_managers.push("brew".into());
             scan.observed_managers.push("brew-cask".into());
-            if mode == ScanMode::WithOutdated {
-                record_manager_updates(&mut scan.tool_updates, "brew", &brew_items);
-                record_manager_updates(&mut scan.tool_updates, "brew-cask", &brew_items);
+            if mode == ScanMode::WithOutdated && outcome.outdated_checked {
+                record_manager_updates(&mut scan.tool_updates, "brew", &outcome.items);
+                record_manager_updates(&mut scan.tool_updates, "brew-cask", &outcome.items);
             }
-            scan.items.extend(brew_items);
+            scan.items.extend(outcome.items);
         }
         Err(err) => {
-            if mode == ScanMode::WithOutdated {
-                // Fall back to local-only Homebrew scan if `brew outdated` failed (for example offline).
-                tracing::warn!(%err, "brew outdated check failed; falling back to local inventory");
-                if let Ok(brew_items) = scan_brew_tools(primary_user, ScanMode::LocalOnly) {
-                    scan.observed_managers.push("brew".into());
-                    scan.observed_managers.push("brew-cask".into());
-                    scan.items.extend(brew_items);
-                }
-            } else {
-                tracing::warn!(%err, "brew scan failed");
-            }
+            tracing::warn!(
+                %err,
+                manager = "brew",
+                "macOS tool scan failed; omitting brew and brew-cask from observed managers"
+            );
         }
     }
-    let optional_scans = [
-        ("mas", scan_mas_tools(primary_user, mode)),
-        ("composer", scan_composer_tools(primary_user, mode)),
-        ("bun", scan_bun_tools(primary_user, mode)),
-        ("vp", scan_vp_tools(primary_user, mode)),
-        ("uv", scan_uv_tools(primary_user, mode)),
-        ("cargo", scan_cargo_tools(primary_user, mode)),
-        ("pnpm", scan_pnpm_tools(primary_user, mode)),
-        ("npm", scan_npm_tools(primary_user, mode)),
-    ];
-    for (manager, result) in optional_scans {
+    for (manager, result) in optional {
         match result {
-            Ok(Some(found)) => {
+            Ok(Some(outcome)) => {
                 scan.observed_managers.push(manager.into());
-                if mode == ScanMode::WithOutdated {
-                    record_manager_updates(&mut scan.tool_updates, manager, &found);
+                if mode == ScanMode::WithOutdated && outcome.outdated_checked {
+                    record_manager_updates(&mut scan.tool_updates, manager, &outcome.items);
                 }
-                scan.items.extend(found);
+                scan.items.extend(outcome.items);
             }
             Ok(None) => {}
             Err(err) => {
-                tracing::warn!(%err, manager, "macOS tool scan failed; skipping");
-                if mode == ScanMode::WithOutdated
-                    && manager == "mas"
-                    && let Ok(Some(local_mas)) = scan_mas_tools(primary_user, ScanMode::LocalOnly)
-                {
-                    scan.observed_managers.push("mas".into());
-                    scan.items.extend(local_mas);
-                }
+                tracing::warn!(
+                    %err,
+                    manager,
+                    "macOS tool scan failed; omitting manager from observed managers"
+                );
             }
         }
     }
@@ -876,7 +1202,28 @@ pub fn scan_all_tools(primary_user: Option<&str>, mode: ScanMode) -> Result<Full
             .cmp(&b.name.to_ascii_lowercase())
             .then_with(|| a.name.cmp(&b.name))
     });
-    Ok(scan)
+    scan
+}
+
+/// Scans all supported macOS package managers (`brew`, `brew-cask`, `mas`, `composer`, `bun`,
+/// `vp`, `uv`, `cargo`, `pnpm`, `npm`), optionally checking upstream update availability.
+///
+/// Each manager runs with bounded timeouts and process-group isolation. A failure or timeout in
+/// one manager logs a warning and omits that manager from [`FullToolScan::observed_managers`]
+/// while still returning all healthy managers.
+pub fn scan_all_tools(primary_user: Option<&str>, mode: ScanMode) -> Result<FullToolScan, String> {
+    let brew = scan_brew_outcome(primary_user, mode);
+    let optional = [
+        ("mas", scan_mas_outcome(primary_user, mode)),
+        ("composer", scan_composer_outcome(primary_user, mode)),
+        ("bun", scan_bun_outcome(primary_user, mode)),
+        ("vp", scan_vp_outcome(primary_user, mode)),
+        ("uv", scan_uv_outcome(primary_user, mode)),
+        ("cargo", scan_cargo_outcome(primary_user, mode)),
+        ("pnpm", scan_pnpm_outcome(primary_user, mode)),
+        ("npm", scan_npm_outcome(primary_user, mode)),
+    ];
+    Ok(assemble_tool_scan(mode, brew, optional))
 }
 
 fn record_manager_updates(
@@ -1668,7 +2015,10 @@ pub fn resolve_managed_process<'a>(
 }
 
 pub fn scan_processes(primary_user: Option<&str>) -> Result<Vec<ProcessItem>, String> {
-    let out = run_output(brew_read_command(primary_user, &["services", "list"])?)?;
+    let out = run_scan_output(
+        brew_read_command(primary_user, &["services", "list"])?,
+        SCAN_LOCAL_TIMEOUT,
+    )?;
     Ok(parse_brew_services(&out))
 }
 
@@ -1962,76 +2312,16 @@ fn finish_vp_install(
     })
 }
 
-/// [`run_output`] that sends `SIGTERM` after `timeout`, then kills the command after
-/// [`TERMINATE_GRACE`].
-fn run_output_timeout(mut cmd: Command, timeout: Duration) -> Result<String, String> {
-    use std::io::Read;
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
-    let drain = |pipe: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut bytes);
-            }
-            bytes
-        })
-    };
-    let stdout = drain(
-        child
-            .stdout
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-    );
-    let stderr = drain(
-        child
-            .stderr
-            .take()
-            .map(|p| Box::new(p) as Box<dyn Read + Send>),
-    );
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() < timeout => {
-                std::thread::sleep(Duration::from_millis(100))
-            }
-            Ok(None) => {
-                if let Ok(pid) = i32::try_from(child.id()) {
-                    // SAFETY: `kill` takes plain integers; `pid` is this command's own child.
-                    unsafe { libc::kill(pid, libc::SIGTERM) };
-                }
-                let grace = Instant::now();
-                while grace.elapsed() < TERMINATE_GRACE {
-                    if matches!(child.try_wait(), Ok(Some(_))) {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                let _ = child.kill();
-                let _ = child.wait();
-                // The pipes may stay open in a grandchild; their readers are left to end on their own.
-                return Err(format!("timed out after {}s", timeout.as_secs()));
-            }
-            Err(e) => return Err(format!("wait failed: {e}")),
-        }
-    };
-    let stdout = stdout.join().unwrap_or_default();
-    let stderr = stderr.join().unwrap_or_default();
-    if status.success() {
-        return Ok(String::from_utf8_lossy(&stdout).into_owned());
-    }
-    let stderr = String::from_utf8_lossy(&stderr).trim().to_owned();
-    let code = status
-        .code()
-        .map_or_else(|| "signal".into(), |c| c.to_string());
-    if stderr.is_empty() {
-        Err(format!("exited with status {code}"))
-    } else {
-        Err(format!("exited with status {code}: {stderr}"))
-    }
+/// [`run_output`] that sends `SIGTERM` to the process group after `timeout`, then `SIGKILL` after
+/// [`TERMINATE_GRACE`], with capped output and zombie-free reaping.
+fn run_output_timeout(cmd: Command, timeout: Duration) -> Result<String, String> {
+    format_output_result(run_bounded_with(
+        cmd,
+        timeout,
+        None,
+        TERMINATE_GRACE,
+        COMMAND_OUTPUT_LIMIT,
+    )?)
 }
 
 /// Upgrades resolved adopted `(manager, package)` pairs individually.
@@ -2405,14 +2695,13 @@ pub fn control_process(
     )?)
 }
 
-/// Finds the IPv4 address of the interface that routes to `gateway.orbit` (e.g. `utun9` -> `10.44.0.6`).
+/// Reads the macOS `LocalHostName` via `scutil`, falling back to `"mac"`.
 pub fn local_hostname() -> String {
-    Command::new("scutil")
-        .args(["--get", "LocalHostName"])
-        .output()
+    let mut cmd = Command::new("scutil");
+    cmd.args(["--get", "LocalHostName"]);
+    run_probe_output(cmd)
         .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "mac".into())
 }
@@ -2767,5 +3056,236 @@ mod tests {
         .unwrap();
         assert_eq!(df.total, 1000 * 1024);
         assert_eq!(df.used, 860 * 1024);
+    }
+
+    /// Waits briefly for a killed PID to disappear from the process table (grandchild reparented to init/launchd).
+    fn wait_pid_gone(pid: libc::pid_t) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            // SAFETY: signal 0 only checks whether the process still exists.
+            let rc = unsafe { libc::kill(pid, 0) };
+            if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn bounded_scan_times_out_and_kills_entire_process_group_including_grandchildren() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pids.txt");
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "trap '' TERM; (trap '' TERM; sleep 60) & printf '%d %d\n' $$ $! > \"$1\"; wait",
+            "sh",
+            pid_file.to_str().unwrap(),
+        ]);
+
+        let started = Instant::now();
+        let err = run_bounded_with(
+            cmd,
+            Duration::from_millis(300),
+            None,
+            Duration::from_millis(150),
+            COMMAND_OUTPUT_LIMIT,
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert!(
+            err.contains("timed out"),
+            "expected timeout error, got {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "timeout + process-group kill took too long: {elapsed:?}"
+        );
+
+        let raw = std::fs::read_to_string(&pid_file).unwrap();
+        let pids: Vec<libc::pid_t> = raw
+            .split_whitespace()
+            .map(|token| token.parse::<libc::pid_t>().unwrap())
+            .collect();
+        assert_eq!(pids.len(), 2, "expected child and grandchild PIDs: {raw:?}");
+        for pid in pids {
+            assert!(
+                wait_pid_gone(pid),
+                "process {pid} leaked or remained zombie after timeout"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_scan_kills_noisy_command_at_output_limit() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "while :; do head -c 16384 /dev/zero; done"]);
+
+        let started = Instant::now();
+        let err = run_bounded_with(
+            cmd,
+            Duration::from_secs(10),
+            None,
+            Duration::from_millis(100),
+            8 * 1024,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("output limit exceeded"),
+            "expected output limit error, got {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "output limit kill took too long"
+        );
+    }
+
+    #[test]
+    fn assemble_tool_scan_isolates_failed_managers_without_false_uninstalls() {
+        let mut hang = Command::new("/bin/sh");
+        hang.args(["-c", "sleep 30"]);
+        let brew_err = run_bounded_with(
+            hang,
+            Duration::from_millis(100),
+            None,
+            Duration::from_millis(50),
+            COMMAND_OUTPUT_LIMIT,
+        )
+        .map(|_| ManagerScanOutcome {
+            items: Vec::new(),
+            outdated_checked: false,
+        });
+        assert!(
+            brew_err
+                .as_ref()
+                .unwrap_err()
+                .contains("timed out after 100ms")
+        );
+
+        let bun_item = ToolItem {
+            name: "typescript".into(),
+            kind: "bun".into(),
+            package: None,
+            current: "5.7.0".into(),
+            latest: "5.8.0".into(),
+            outdated: true,
+            needs_quit: false,
+        };
+        let mas_item = ToolItem {
+            name: "Bear".into(),
+            kind: "mas".into(),
+            package: Some("1091189122".into()),
+            current: "2.3.0".into(),
+            latest: "2.3.0".into(),
+            outdated: false,
+            needs_quit: false,
+        };
+
+        let scan = assemble_tool_scan(
+            ScanMode::WithOutdated,
+            brew_err,
+            [
+                (
+                    "mas",
+                    Ok(Some(ManagerScanOutcome {
+                        items: vec![mas_item.clone()],
+                        outdated_checked: true,
+                    })),
+                ),
+                ("composer", Err("timed out after 20s".into())),
+                (
+                    "bun",
+                    Ok(Some(ManagerScanOutcome {
+                        items: vec![bun_item.clone()],
+                        outdated_checked: true,
+                    })),
+                ),
+                ("uv", Ok(None)),
+            ],
+        );
+
+        // Failed (`brew`, `brew-cask`, `composer`) and absent (`uv`) managers must NOT appear in `observed_managers`.
+        assert_eq!(scan.observed_managers, vec!["mas", "bun"]);
+        assert_eq!(scan.items, vec![mas_item, bun_item]);
+        assert!(!scan.tool_updates.contains_key("brew"));
+        assert!(!scan.tool_updates.contains_key("brew-cask"));
+        assert!(!scan.tool_updates.contains_key("composer"));
+        assert!(scan.tool_updates.contains_key("mas"));
+        assert_eq!(
+            scan.tool_updates["bun"]["typescript"]
+                .available_version
+                .as_deref(),
+            Some("5.8.0")
+        );
+    }
+
+    #[test]
+    fn assemble_tool_scan_keeps_local_inventory_when_outdated_check_fails() {
+        let brew_item = ToolItem {
+            name: "jq".into(),
+            kind: "formula".into(),
+            package: None,
+            current: "1.7.1".into(),
+            latest: "1.7.1".into(),
+            outdated: false,
+            needs_quit: false,
+        };
+        let npm_item = ToolItem {
+            name: "eslint".into(),
+            kind: "npm".into(),
+            package: None,
+            current: "9.0.0".into(),
+            latest: "9.1.0".into(),
+            outdated: true,
+            needs_quit: false,
+        };
+
+        let scan = assemble_tool_scan(
+            ScanMode::WithOutdated,
+            Ok(ManagerScanOutcome {
+                items: vec![brew_item.clone()],
+                outdated_checked: false,
+            }),
+            [(
+                "npm",
+                Ok(Some(ManagerScanOutcome {
+                    items: vec![npm_item.clone()],
+                    outdated_checked: true,
+                })),
+            )],
+        );
+
+        assert_eq!(scan.observed_managers, vec!["brew", "brew-cask", "npm"]);
+        assert_eq!(scan.items, vec![npm_item, brew_item]);
+        // Brew's outdated check failed, so it is omitted from `tool_updates` rather than falsely claiming zero updates.
+        assert!(!scan.tool_updates.contains_key("brew"));
+        assert!(!scan.tool_updates.contains_key("brew-cask"));
+        assert!(scan.tool_updates.contains_key("npm"));
+    }
+
+    #[test]
+    fn extract_npm_list_json_fails_closed_on_nonzero_empty_stdout() {
+        let mut ok_with_json = Command::new("/bin/sh");
+        ok_with_json.args(["-c", "printf '{\"dependencies\":{}}'; exit 1"]);
+        let out = run_scan_allow_nonzero(ok_with_json, Duration::from_secs(5), None).unwrap();
+        assert_eq!(
+            extract_npm_list_json(out).unwrap(),
+            r#"{"dependencies":{}}"#
+        );
+
+        let mut ok_empty = Command::new("/bin/sh");
+        ok_empty.args(["-c", "exit 0"]);
+        let out = run_scan_allow_nonzero(ok_empty, Duration::from_secs(5), None).unwrap();
+        assert_eq!(extract_npm_list_json(out).unwrap(), "");
+
+        let mut broken = Command::new("/bin/sh");
+        broken.args(["-c", "echo 'EACCES' >&2; exit 1"]);
+        let out = run_scan_allow_nonzero(broken, Duration::from_secs(5), None).unwrap();
+        let err = extract_npm_list_json(out).unwrap_err();
+        assert!(err.contains("status 1: EACCES"), "{err}");
     }
 }
