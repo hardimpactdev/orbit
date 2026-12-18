@@ -8,7 +8,7 @@ use orbit_proto::rpc::{
     DatabaseQuery, DatabaseSchema, DatabaseTables, DependencyScan, DockerProcessState,
     FirewallList, Handler, NodeDoctor, ProcessLogs, ProcessLogsReply, QueryRows, ScheduleLogs,
     ScheduleLogsReply, SchemaTables, TableNames, TaskMetrics, TaskMetricsReply, TaskReceipt,
-    TaskTurn, TaskTurnReply, ToolScan, ToolScanReply, WebsocketHealth,
+    TaskTurn, TaskTurnReply, TaskWork, ToolScan, ToolScanReply, WebsocketHealth,
 };
 
 use super::{Context, bus::Running, database, firewall, journal::Journal, processes, schedules};
@@ -39,6 +39,10 @@ impl Handler for Calls {
         call: TaskReceipt,
     ) -> Result<orbit_proto::conn::ReceiptFile, String> {
         self.3.task_receipt(call).await
+    }
+
+    async fn task_work(&self, call: TaskWork) -> Result<orbit_proto::conn::Work, String> {
+        self.3.task_work(call).await
     }
 
     fn docker_process_state(&self, call: DockerProcessState) -> Result<Option<String>, String> {
