@@ -90,9 +90,9 @@ def prove(app, server_bin, directory, outline=False):
         sock.bind(("127.0.0.1", 0))
         port = str(sock.getsockname()[1])
     url = f"http://127.0.0.1:{port}/"
-    env = dict(os.environ, HOME=str(home), CONN_GPUI_SERVER=url, CONN_GPUI_CONFIG_DIR=str(config),
+    env = dict(os.environ, HOME=str(home), CONN_GPUI_CONFIG_DIR=str(config),
                CONN_GPUI_ORBIT_SYNC="0", CONN_GPUI_PERF_LOG="1", CONN_GPUI_AUTOMATION=str(automation),
-               CONN_GPUI_DISABLE_CONTROL_SOCKET="1", CONN_GPUI_TOKEN_FILE=str(token))
+               CONN_GPUI_DISABLE_CONTROL_SOCKET="1")
     state = directory / "state"
     server = [server_bin, "serve", "--host", "127.0.0.1", "--port", port, "--state-dir",
               state, "--sdk-host", "/usr/bin/false", "--no-browser"]
@@ -112,6 +112,7 @@ def prove(app, server_bin, directory, outline=False):
         until(listening, "GPUI automation")
         client = AutomationClient(int(automation.read_text()))
         stack.callback(client.close)
+        client.connect_dev_server(url, token)
         return client
 
     pinned = "thread-parity-pinned"

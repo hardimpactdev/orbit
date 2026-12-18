@@ -14,7 +14,7 @@
 #   shadow Dioxus CLI.
 #
 # Usage:
-#   scripts/dev-hot.sh                                  # live mode: connects to saved Orbit/nick server
+#   scripts/dev-hot.sh                                  # live mode: the saved Orbit target, Hub-confirmed
 #   scripts/dev-hot.sh --sandbox                        # isolated disposable :3891 dev server + automation
 set -euo pipefail
 
@@ -57,23 +57,24 @@ fi
 
 FEATURES="hot-reload"
 if [[ "$SANDBOX" == "1" ]]; then
-  if [[ -z "${CONN_GPUI_SERVER:-}" ]]; then
-    "$ROOT/scripts/dev-server.sh" start >/dev/null
-    BIN_SERVER="$ROOT/target-conn-server/release/conn-server"
-    if [[ ! -s "$DEV/bearer" ]]; then
-      "$BIN_SERVER" auth session issue --state-dir "$DEV/state" --token-only --label conn-gpui \
-        > "$DEV/bearer"
-    fi
-    export CONN_GPUI_SERVER="http://127.0.0.1:$PORT"
-    export CONN_GPUI_TOKEN_FILE="$DEV/bearer"
+  "$ROOT/scripts/dev-server.sh" start >/dev/null
+  BIN_SERVER="$ROOT/target-conn-server/release/conn-server"
+  if [[ ! -s "$DEV/bearer" ]]; then
+    "$BIN_SERVER" auth session issue --state-dir "$DEV/state" --token-only --label conn-gpui \
+      > "$DEV/bearer"
   fi
   export CONN_GPUI_AUTOMATION="${CONN_GPUI_AUTOMATION:-$DEV/automation-port}"
+  # The app has no direct-connect env var. Once dx has started the app, connect its window
+  # to the dev server through the automation hook (waits up to 10 minutes for the first build).
+  rm -f "$CONN_GPUI_AUTOMATION"
+  CONN_DEV_CONNECT_WAIT=6000 "$ROOT/scripts/connect-dev-server.sh" "$CONN_GPUI_AUTOMATION" \
+    "http://127.0.0.1:$PORT" "$DEV/bearer" &
   export CONN_GPUI_ORBIT_SYNC="${CONN_GPUI_ORBIT_SYNC:-0}"
   export CONN_GPUI_THEME="${CONN_GPUI_THEME:-dark-mono}"
   FEATURES="$FEATURES automation"
 else
-  # Live mode: let conn-app auto-connect to the saved Orbit Node / direct server and
-  # adopt the live Orbit profile & theme without overriding env vars.
+  # Live mode: conn-app reconnects the saved Orbit Node once the Hub confirms it and adopts
+  # the live Orbit profile & theme without overriding env vars.
   unset CONN_GPUI_AUTOMATION
 fi
 

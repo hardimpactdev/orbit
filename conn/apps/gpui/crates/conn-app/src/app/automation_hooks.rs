@@ -398,6 +398,41 @@ impl ConnApp {
     /// Connects a saved Orbit session as the primary server through `connect_orbit_target`,
     /// exercising the production late-connect primary startup path after launching with no
     /// startup server.
+    /// Connects to a disposable dev server for a script (`connect-dev-server`). The bearer comes
+    /// from a file so it stays out of the request and the logs. Nothing is saved: the next launch
+    /// connects to nothing until a script asks again.
+    pub(crate) fn automation_connect_dev_server(
+        &mut self,
+        url: &str,
+        token_file: &str,
+        cx: &mut Context<'_, Self>,
+    ) -> Result<(), String> {
+        let http_base_url =
+            url::Url::parse(url.trim()).map_err(|e| format!("Invalid dev server URL: {e}"))?;
+        let bearer = std::fs::read_to_string(token_file)
+            .map_err(|e| format!("Unreadable token_file: {e}"))?
+            .trim()
+            .to_owned();
+        if bearer.is_empty() {
+            return Err("token_file is empty".to_owned());
+        }
+        let label = http_base_url
+            .port()
+            .map(|port| format!("dev server :{port}"))
+            .or_else(|| Some("dev server".to_owned()));
+        self.connect_to_server_config(
+            conn_client::ServerConfig {
+                http_base_url,
+                credential: conn_client::Credential::Bearer(bearer),
+            },
+            None,
+            label,
+            false,
+            cx,
+        );
+        Ok(())
+    }
+
     pub(crate) fn automation_connect_primary(
         &mut self,
         id: &str,

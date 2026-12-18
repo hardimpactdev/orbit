@@ -689,17 +689,6 @@ impl ConnApp {
                     let label = self.server_label.clone().unwrap_or_else(|| sid.to_owned());
                     self.orbit.sessions.record_bearer(sid, url, label, token);
                     self.orbit.persist_sessions();
-                } else if !self.env_pinned_server
-                    && let Some(url) = self.server_url.clone()
-                {
-                    let saved = conn_desktop::server_store::SavedServerConfig::new(
-                        url,
-                        self.server_label.clone(),
-                        token,
-                    );
-                    if let Err(err) = saved.save_default() {
-                        eprintln!("server store: failed to persist bearer: {err}");
-                    }
                 }
             }
             ClientEvent::Shell(item) => {

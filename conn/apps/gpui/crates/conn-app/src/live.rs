@@ -1,13 +1,14 @@
 //! The live `conn-server` connection: a dedicated Tokio runtime (GPUI's main thread has none),
-//! connection settings from the environment, and the theme the app starts with.
+//! how launch starts, and the theme the app starts with.
+//!
+//! Launch never connects to a server on its own. A saved Orbit Node or Instance session waits
+//! for the Hub to confirm it; with none, the window shows the offline demo fixture. Legacy
+//! direct-server state (`server.json`) and the old direct env vars are ignored.
 //!
 //! Environment:
-//! - `CONN_GPUI_SERVER`: server base URL, such as `http://127.0.0.1:3891`. Unset: demo fixture.
-//! - `CONN_GPUI_TOKEN` or `CONN_GPUI_TOKEN_FILE`: a bearer token (`conn-server auth session issue
-//!   --token-only`). Else `CONN_GPUI_PAIRING_URL` (`http://host:port/pair#token=CODE`).
+//! - `CONN_GPUI_DEMO=1`: always run on the offline demo fixture.
 //! - `CONN_GPUI_THEME`: a built-in theme id (default `dark-mono`, Nick's dark theme).
 
-use conn_client::{Credential, ServerConfig};
 use conn_theme::{ThemeDefinition, Tokens};
 pub(crate) use conn_ui::RT;
 
@@ -18,99 +19,49 @@ pub(crate) fn demo_mode_enabled() -> bool {
         .unwrap_or(false)
 }
 
-/// Startup server target resolved from explicit env vars or persisted desktop sessions.
+/// A server a test window connects to as it opens. Launch itself never builds one: the live app
+/// connects only to Orbit targets the Hub confirms.
 pub(crate) struct StartupServer {
-    pub(crate) config: ServerConfig,
+    pub(crate) config: conn_client::ServerConfig,
     pub(crate) label: Option<String>,
     pub(crate) orbit_server_id: Option<String>,
 }
 
-/// Resolves the initial `conn-server` target to connect to on launch:
-/// 1. Explicit env vars (`CONN_GPUI_SERVER` / `CONN_GPUI_PAIRING_URL`) always win.
-/// 2. Unless `CONN_GPUI_DEMO=1`, the most recently used saved direct server (`server.json`).
-///
-/// A saved Orbit Node or Instance session (`orbit-sessions.json`) never connects here: its
-/// bearer is no grant. When it is the most recent, this returns `None` and the first Orbit fetch
-/// reconnects it once the Hub confirms its held session (`ConnApp::finish_orbit_fetch`).
-pub(crate) fn startup_server() -> Option<StartupServer> {
-    if let Some(config) = server_config_from_env() {
-        return Some(StartupServer {
-            config,
-            label: None,
-            orbit_server_id: None,
-        });
-    }
-    if demo_mode_enabled() {
-        return None;
-    }
-
-    let direct = conn_desktop::server_store::SavedServerConfig::load_default().and_then(|saved| {
-        let http_base_url = url::Url::parse(&saved.url).ok()?;
-        Some((
-            saved.updated_at_unix,
-            StartupServer {
-                config: ServerConfig {
-                    http_base_url,
-                    credential: Credential::Bearer(saved.bearer),
-                },
-                label: saved.label,
-                orbit_server_id: None,
-            },
-        ))
-    });
-    newer_than_orbit(direct, saved_orbit_session_at())
+/// How the window starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Launch {
+    /// The offline demo fixture, with no connection.
+    Demo,
+    /// Empty and unconnected until the first Orbit fetch confirms the saved session with the
+    /// Hub (`ConnApp::finish_orbit_fetch`).
+    AwaitOrbit,
 }
 
-/// The saved direct server, unless a saved Orbit session is newer: that one waits for the Hub,
-/// so launch connects to nothing.
-fn newer_than_orbit<T>(direct: Option<(i64, T)>, orbit_at: Option<i64>) -> Option<T> {
-    match (direct, orbit_at) {
-        (Some((direct_at, _)), Some(orbit_at)) if orbit_at > direct_at => None,
-        (direct, _) => direct.map(|(_, server)| server),
+/// How launch starts: `CONN_GPUI_DEMO` wins, else a saved Orbit session waits for the Hub.
+fn launch_for(demo: bool, saved_orbit_session: bool) -> Launch {
+    if !demo && saved_orbit_session {
+        Launch::AwaitOrbit
+    } else {
+        Launch::Demo
     }
 }
 
-/// When the active saved Orbit session was paired, if there is one and Orbit sync runs.
-fn saved_orbit_session_at() -> Option<i64> {
+/// How this launch starts, from `CONN_GPUI_DEMO` and the saved Orbit sessions.
+pub(crate) fn launch() -> Launch {
+    launch_for(demo_mode_enabled(), has_saved_orbit_session())
+}
+
+/// Whether an active saved Orbit session with a bearer exists and Orbit sync runs.
+fn has_saved_orbit_session() -> bool {
     if !crate::orbit_sync::orbit_sync_enabled_by_env() {
-        return None;
+        return false;
     }
     let store = conn_desktop::orbit::OrbitSessionStore::load_default();
-    let session = store.sessions.get(store.active_server_id.as_deref()?)?;
-    (!session.bearer.trim().is_empty()).then_some(session.paired_at_unix)
-}
-
-/// Whether launch waits for the Hub to confirm a saved Orbit session, rather than showing the
-/// demo fixture: the window then starts empty until the Orbit fetch reconnects it.
-pub(crate) fn awaits_orbit_restore() -> bool {
-    !demo_mode_enabled() && server_config_from_env().is_none() && saved_orbit_session_at().is_some()
-}
-
-/// The server to connect to, or `None` to run on the demo fixture.
-pub(crate) fn server_config_from_env() -> Option<ServerConfig> {
-    let token = std::env::var("CONN_GPUI_TOKEN").ok().or_else(|| {
-        std::env::var("CONN_GPUI_TOKEN_FILE")
-            .ok()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-    });
-    if let Some(token) = token.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty()) {
-        let base = std::env::var("CONN_GPUI_SERVER").ok()?;
-        let http_base_url = url::Url::parse(&base).ok()?;
-        return Some(ServerConfig {
-            http_base_url,
-            credential: Credential::Bearer(token),
-        });
-    }
-    let pairing = std::env::var("CONN_GPUI_PAIRING_URL").ok()?;
-    let url = url::Url::parse(&pairing).ok()?;
-    let code = url.fragment()?.strip_prefix("token=")?.to_owned();
-    let mut http_base_url = url;
-    http_base_url.set_path("/");
-    http_base_url.set_fragment(None);
-    Some(ServerConfig {
-        http_base_url,
-        credential: Credential::PairingCode(code),
-    })
+    store
+        .active_server_id
+        .as_deref()
+        .and_then(|id| store.sessions.get(id))
+        .is_some_and(|session| !session.bearer.trim().is_empty())
 }
 
 /// `CONN_GPUI_THEME`: a built-in theme id that overrides the saved choice at launch.
@@ -170,21 +121,22 @@ pub(crate) fn load_theme_file(path: &std::path::Path) -> Result<(ThemeDefinition
 }
 
 #[cfg(test)]
-mod startup_tests {
-    use super::newer_than_orbit;
+mod launch_tests {
+    use super::{Launch, launch_for};
 
     #[test]
-    fn a_newer_saved_orbit_session_connects_nothing_at_launch() {
-        assert_eq!(newer_than_orbit(Some((10, "direct")), Some(20)), None);
-        assert_eq!(newer_than_orbit::<&str>(None, Some(20)), None);
-        assert_eq!(
-            newer_than_orbit(Some((20, "direct")), Some(10)),
-            Some("direct")
-        );
-        assert_eq!(
-            newer_than_orbit(Some((20, "direct")), Some(20)),
-            Some("direct")
-        );
-        assert_eq!(newer_than_orbit(Some((20, "direct")), None), Some("direct"));
+    fn nothing_saved_runs_the_offline_demo_fixture() {
+        assert_eq!(launch_for(false, false), Launch::Demo);
+    }
+
+    #[test]
+    fn demo_mode_runs_offline_even_with_a_saved_orbit_session() {
+        assert_eq!(launch_for(true, true), Launch::Demo);
+        assert_eq!(launch_for(true, false), Launch::Demo);
+    }
+
+    #[test]
+    fn a_saved_orbit_session_waits_for_the_hub() {
+        assert_eq!(launch_for(false, true), Launch::AwaitOrbit);
     }
 }

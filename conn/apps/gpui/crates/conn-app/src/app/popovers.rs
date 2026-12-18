@@ -225,12 +225,6 @@ impl ConnApp {
                         app.sync_orbit_profile(false, cx);
                     }
                 }
-                SettingsEvent::ConnectDirectServer {
-                    raw_url,
-                    bearer_token,
-                } => {
-                    app.connect_direct_server(raw_url.clone(), bearer_token.clone(), cx);
-                }
                 SettingsEvent::Close => {
                     app.settings_modal = None;
                     app.restore_focus(window, cx);
