@@ -272,8 +272,25 @@ pub async fn folder_identity_async(path: String) -> Option<(u64, u64)> {
     .flatten()
 }
 
-/// The refusal for a consumer that does not serve bound threads yet (terminals, Files,
-/// definitions, panels): it never falls back to the project root.
+/// The bound folder `thread` works in, checked on disk; `None` for a thread without a binding.
+/// A malformed binding, or a folder that is gone, unreadable or now resolves to another path
+/// (moved, or replaced by a link), is an `Err` that names the folder: the caller refuses the
+/// use and never falls back to a worktree, the project root, `$HOME` or `/`.
+pub async fn bound_folder(thread: &Value) -> Result<Option<String>, String> {
+    if !is_bound(thread) {
+        return Ok(None);
+    }
+    let ThreadDirectory::Folder(path) = resolve(thread, None)? else {
+        return Err("This thread's folder binding is not valid. \
+             Conn will not start it anywhere else."
+            .to_owned());
+    };
+    verify_folder_async(path.clone()).await?;
+    Ok(Some(path))
+}
+
+/// The refusal for a consumer that does not serve bound threads yet (HTTP Files and
+/// definitions, Phase 2G-7): it never falls back to the project root.
 pub fn unsupported(what: &str) -> String {
     format!(
         "{what} is not available for a thread bound to its own folder yet. \
@@ -333,6 +350,32 @@ mod tests {
         }
         let both = json!({"worktreePath": "/w", "folderPath": "/a"});
         assert!(resolve(&both, None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn bound_folder_checks_the_folder_on_disk() {
+        let sandbox = Sandbox::new("bound");
+        let dir = sandbox.mkdir("folder");
+        let bind = |path: &str| json!({"worktreePath": null, "folderPath": path});
+        assert_eq!(bound_folder(&json!({"worktreePath": "/w"})).await, Ok(None));
+        assert_eq!(bound_folder(&bind(&dir)).await, Ok(Some(dir.clone())));
+        assert!(
+            bound_folder(&json!({"worktreePath": "/w", "folderPath": dir}))
+                .await
+                .is_err()
+        );
+        // Retargeted: moved away, a link to another folder in its place.
+        let other = sandbox.mkdir("other");
+        std::fs::rename(&dir, sandbox.path("moved")).unwrap();
+        std::os::unix::fs::symlink(&other, &dir).unwrap();
+        let retargeted = bound_folder(&bind(&dir)).await.unwrap_err();
+        assert!(retargeted.contains("another path"), "{retargeted}");
+        assert!(retargeted.contains(&dir), "{retargeted}");
+        std::fs::remove_file(&dir).unwrap();
+        let missing = bound_folder(&bind(&dir)).await.unwrap_err();
+        assert!(missing.contains("no longer exists"), "{missing}");
+        assert!(!std::path::Path::new(&dir).exists());
     }
 
     /// A unique temp folder (canonical path), removed when dropped.
