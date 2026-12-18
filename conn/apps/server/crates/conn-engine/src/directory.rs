@@ -289,24 +289,6 @@ pub async fn bound_folder(thread: &Value) -> Result<Option<String>, String> {
     Ok(Some(path))
 }
 
-/// The refusal for a consumer that does not serve bound threads yet (HTTP Files and
-/// definitions, Phase 2G-7): it never falls back to the project root.
-pub fn unsupported(what: &str) -> String {
-    format!(
-        "{what} is not available for a thread bound to its own folder yet. \
-         Conn will not use the project root instead."
-    )
-}
-
-/// `Err` with [`unsupported`] when `thread` carries a folder binding, valid or not.
-pub fn refuse_bound(thread: &Value, what: &str) -> Result<(), String> {
-    if is_bound(thread) {
-        Err(unsupported(what))
-    } else {
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

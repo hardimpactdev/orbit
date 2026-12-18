@@ -429,6 +429,33 @@ because a silent dead socket would otherwise hold its session forever. Proof: se
 `a_suspended_client_stays_connected` (failed with 1001 before), `disconnect_stops_every_stream`,
 `a_dead_peer_is_cleaned_up_on_a_failed_write`, `accepted_sockets_get_keepalive`.
 
+## Station Files and definitions in a thread's folder (Phase 2G-7 Part 1, 2026-12-18)
+
+2G-7 Part 1 resolves Station Files and HTTP definitions in a bound thread's folder. Both use
+`Layout::thread_root` (`conn-server/src/methods/files.rs`). It finds the thread in the live
+shell, or in its projection when the thread is archived. A bound thread goes through the shared
+resolver, `directory::bound_folder`, which checks the folder on disk. An unbound thread keeps its
+worktree or project root. `directory::refuse_bound` and `directory::unsupported` are gone.
+
+- `assets.createUrl` for a thread's workspace, media and tool-output files reads the folder,
+  live or archived. A path out of the folder, or a file only the project root holds, is not
+  served.
+- `projects.writeFile` counts a live bound thread's folder as a known workspace once
+  `verify_folder` passes on it. A path out of the folder is refused. An archived thread's
+  folder is not a known workspace, just as an archived thread's worktree is not.
+- HTTP definitions and PHP warming read the folder, live or archived.
+
+A malformed binding, or a folder that is gone or now resolves to another path, refuses the call
+with the folder's error: a defect in Files and `409` in definitions. Nothing falls back to a
+worktree or the project root. An archived legacy thread now also gets definitions from its
+projection, as Files already did. Launching in an existing folder stays off until 2G-8. Mac
+Commander Files relative links are in 2G-7 Part 2.
+
+Proof: `folder_binding_files_resolve_current_and_archived_threads` and
+`folder_binding_definitions_resolve_a_bound_thread` (conn-server). They replace the old refusal
+tests and cover live and archived reads, an authorized write, a path out of the folder, and a
+retargeted and a missing folder.
+
 ## Station terminals and panel tools in a thread's folder (Phase 2G-6 Part 1, 2026-12-18)
 
 2G-6 Part 1 binds Station terminals and the MCP panel path tools to a bound thread's folder.
@@ -451,9 +478,7 @@ A malformed binding, or a folder that is gone, unreadable or now resolves to ano
 (`folder_unavailable` in `/mcp`). Nothing falls back to a worktree, the project root, `$HOME`
 or `/`, and nothing recreates the folder.
 
-Still refused until 2G-7 (Files and relative links): the HTTP Files methods
-(`conn-server/src/methods/files.rs`, `root_of`) and the HTTP definitions controller
-(`conn-server/src/http/controllers/definitions.rs`). Both keep `directory::refuse_bound`.
+Station Files and HTTP definitions serve bound threads since 2G-7 Part 1 (see its section).
 Launching in an existing folder stays off until 2G-8. The Mac GPUI terminal target and the local
 PTY fallback fix are in 2G-6 Part 2.
 
@@ -656,8 +681,9 @@ the switch off, a folder beside `root` ignored). The passes are the root, worktr
 controls. The review-round-4 regressions fail in behavior on 8d440fc9 (with only the test pause
 point added): the pre-warmed session replacement, the overlapping launch, the child ownership
 check, and both retargeted subagent launches. `tools/check.sh` passes all steps, including
-`cargo deny` and instances-flow. Left: remote checks (2G-5), terminals and Files (2G-6/7) and activation (2G-8); 2G-6 Part 1
-(Station terminals and panel tools) is in its section above. Checkpoints and
+`cargo deny` and instances-flow. Left: remote checks (2G-5), Mac terminals and Files (2G-6/7 Part 2) and activation (2G-8);
+2G-6 Part 1 (Station terminals and panel tools) and 2G-7 Part 1 (Station Files and definitions)
+are in their sections above. Checkpoints and
 cleanup are in the 2G-10 section below. Nothing proves the option on an installed server yet
 (2Z, 2Z-2).
 
@@ -687,14 +713,14 @@ stored path, be a directory, and be readable. A warm session must still run in i
 inaccessible, malformed or retargeted folder fails the turn before any provider session starts.
 So does a binding of another type, a binding beside a managed worktree, or a policy override
 that names another folder. Nothing is created, restored or owned, and nothing falls back to
-the project root. A bound folder takes no checkpoints yet. Files (live and archived) and HTTP
-definitions refuse bound threads until 2G-7. Station terminals and the panel path tools serve
-them since 2G-6 Part 1 (see its section). `thread.create` with
+the project root. A bound folder takes no checkpoints yet. Station terminals and the panel path tools
+serve bound threads since 2G-6 Part 1, and Station Files (live and archived) and HTTP
+definitions since 2G-7 Part 1 (see their sections). `thread.create` with
 `folderPath` is still refused for clients. 2G-3 adds the launch option behind a switch that is
 off (see the section above). Proof:
 `engine_tests::directory_binding` (fails on the base with the provider in the project root and
-the binding lost) and the `folder_binding_` tests in conn-server and conn-mcp. Left: terminals
-and Files (2G-6/7), checkpoints and cleanup (2G-10).
+the binding lost) and the `folder_binding_` tests in conn-server and conn-mcp. Left: Mac terminals
+and Files (2G-6/7 Part 2), checkpoints and cleanup (2G-10).
 
 ## Automatic settlement and idle compaction (2026-11-23)
 
