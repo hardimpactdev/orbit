@@ -9485,6 +9485,278 @@
         "x-orbit-http-only": true
       }
     },
+    "/api/v1/conn/environments/{environment}/thread-filings": {
+      "get": {
+        "operationId": "conn-thread-filing-list",
+        "summary": "List a Conn environment's thread filings",
+        "tags": [
+          "Conn"
+        ],
+        "description": "Returns every General-thread filing in the environment, ordered by thread id, each with its Project's current `{ id, slug }`. Needs the environment, registered by an Instance or a host Node, and the caller being its serving node or holding a direct grant to it (Gateway authority alone does not reach it).",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ConnEnvironmentId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The environment's filings.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ConnThreadFiling"
+                      }
+                    }
+                  }
+                },
+                "examples": {
+                  "filed": {
+                    "summary": "One filed thread",
+                    "value": {
+                      "data": [
+                        {
+                          "environment_id": "env-acme-dev",
+                          "thread_id": "thread-1",
+                          "project": {
+                            "id": 1,
+                            "slug": "acme"
+                          },
+                          "updated_at": "2026-01-01T00:00:00Z"
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (`node_access.required`): the caller is neither the environment's serving node nor holds a direct grant to it, or (filing) lacks access to the destination Project. A missing environment or Project is refused the same way to a caller without Gateway authority.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No Instance or host Node registers the environment (`not_found`), whoever asks.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/conn/environments/{environment}/thread-filings/{thread}": {
+      "put": {
+        "operationId": "conn-thread-filing-put",
+        "summary": "File or move a Conn thread to a Project",
+        "tags": [
+          "Conn"
+        ],
+        "description": "Files the thread under `project_id` in one step, replacing any earlier filing of the same thread in the same environment, and answers the Project's current `{ id, slug }`. Needs the environment, registered by an Instance or a host Node, and the caller being its serving node or holding a direct grant to it (Gateway authority alone does not reach it). Also needs access to the destination Project: Gateway authority, the Project's own node, or a node hosting one of its Instances. The Project the thread leaves is not checked. A filing is a label only: it never changes a Project, an Instance, a thread's working directory, worktree or history, a grant, or a held session.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ConnEnvironmentId"
+          },
+          {
+            "name": "thread",
+            "in": "path",
+            "required": true,
+            "description": "Conn thread identifier, unique only within its environment.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "example": "thread-1"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "project_id"
+                ],
+                "properties": {
+                  "project_id": {
+                    "type": "integer",
+                    "description": "The destination Project's id."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The thread's filing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ConnThreadFiling"
+                    }
+                  }
+                },
+                "examples": {
+                  "filed": {
+                    "summary": "Filed under acme",
+                    "value": {
+                      "data": {
+                        "environment_id": "env-acme-dev",
+                        "thread_id": "thread-1",
+                        "project": {
+                          "id": 1,
+                          "slug": "acme"
+                        },
+                        "updated_at": "2026-01-01T00:00:00Z"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (`node_access.required`): the caller is neither the environment's serving node nor holds a direct grant to it, or (filing) lacks access to the destination Project. A missing environment or Project is refused the same way to a caller without Gateway authority.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No Instance or host Node registers the environment (`not_found`), whoever asks.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed (`validation.failed`), including a Project that does not exist.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "conn-thread-filing-delete",
+        "summary": "Unfile a Conn thread",
+        "tags": [
+          "Conn"
+        ],
+        "description": "Removes the thread's filing in the environment. Repeating it answers `removed: false`. Needs the environment, registered by an Instance or a host Node, and the caller being its serving node or holding a direct grant to it (Gateway authority alone does not reach it). A filing is a label only: it never changes a Project, an Instance, a thread's working directory, worktree or history, a grant, or a held session.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ConnEnvironmentId"
+          },
+          {
+            "name": "thread",
+            "in": "path",
+            "required": true,
+            "description": "Conn thread identifier, unique only within its environment.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "example": "thread-1"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Unfile result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "removed"
+                      ],
+                      "properties": {
+                        "removed": {
+                          "type": "boolean"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (`node_access.required`): the caller is neither the environment's serving node nor holds a direct grant to it, or (filing) lacks access to the destination Project. A missing environment or Project is refused the same way to a caller without Gateway authority.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No Instance or host Node registers the environment (`not_found`), whoever asks.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed (`validation.failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/instances/{instance}/environment/{key}": {
       "put": {
         "operationId": "env-update",
@@ -26496,7 +26768,7 @@
         "name": "environment",
         "in": "path",
         "required": true,
-        "description": "Conn Server environment identifier recorded on an Instance.",
+        "description": "Conn Server environment identifier recorded on an Instance or a host Node.",
         "schema": {
           "type": "string",
           "minLength": 1
@@ -34929,6 +35201,43 @@
           }
         },
         "description": "One self-hosted runner as GitHub lists it."
+      },
+      "ConnThreadFiling": {
+        "type": "object",
+        "description": "The Project a Conn thread is filed under in one environment. `project` is read live by id, so a renamed Project shows its current slug.",
+        "required": [
+          "environment_id",
+          "thread_id",
+          "project",
+          "updated_at"
+        ],
+        "properties": {
+          "environment_id": {
+            "type": "string"
+          },
+          "thread_id": {
+            "type": "string"
+          },
+          "project": {
+            "type": "object",
+            "required": [
+              "id",
+              "slug"
+            ],
+            "properties": {
+              "id": {
+                "type": "integer"
+              },
+              "slug": {
+                "type": "string"
+              }
+            }
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
       }
     }
   }

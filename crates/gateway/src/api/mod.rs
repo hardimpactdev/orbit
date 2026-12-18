@@ -4,6 +4,7 @@ pub(crate) mod activity;
 pub(crate) mod audit;
 pub use orbit_gateway_nodes::api::clusters;
 pub(crate) mod conn;
+pub(crate) mod conn_thread_filings;
 pub(crate) mod converge;
 pub use orbit_gateway_databases::api::databases;
 pub(crate) mod extensions;
@@ -40,6 +41,8 @@ mod conn_client_tests;
 mod conn_profiles_tests;
 #[cfg(test)]
 mod conn_tests;
+#[cfg(test)]
+mod conn_thread_filings_tests;
 #[cfg(test)]
 mod idempotency_tests;
 #[cfg(test)]

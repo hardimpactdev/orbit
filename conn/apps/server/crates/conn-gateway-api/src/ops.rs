@@ -124,7 +124,7 @@ impl crate::GatewayOperation for ConnEnvironmentRegister {
 ///`DELETE /api/v1/conn/environments/{environment}`: Unregister a host Conn Server
 #[derive(Debug, Clone)]
 pub struct ConnEnvironmentUnregister {
-    /// Conn Server environment identifier recorded on an Instance.
+    /// Conn Server environment identifier recorded on an Instance or a host Node.
     pub environment: String,
     pub body: Option<crate::types::ConnEnvironmentUnregisterRequest>,
 }
