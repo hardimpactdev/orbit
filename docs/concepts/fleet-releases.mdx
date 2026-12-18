@@ -17,7 +17,7 @@ For each binary, the Gateway follows the first parent of each commit on `main`, 
 
 ## Canary order
 
-The Gateway orders online managed Linux Nodes by their highest-risk role. Nodes with no roles and `app-dev` Nodes go first, then other non-production roles, then `database`, `websocket`, and `vpn`, then `app-prod`, and finally `ingress`. Node name breaks ties. The first Node that needs an Agent change acts as the canary before the Gateway sends the remaining Agent Tool work.
+The Gateway orders online managed Linux Nodes by their highest-risk role. Nodes with no roles and `app-dev` Nodes go first, then other non-production roles, then `database`, `websocket`, `vpn`, and `nats`, then `app-prod`, and finally `ingress`. Node name breaks ties. The first Node that needs an Agent change acts as the canary before the Gateway sends the remaining Agent Tool work.
 
 Agent pins and the fleet's [converge Operation](/api/node/converge#converge-several-nodes) commit together. A busy target defers the batch until the target is free. Nodes outside the batch keep their pins.
 
