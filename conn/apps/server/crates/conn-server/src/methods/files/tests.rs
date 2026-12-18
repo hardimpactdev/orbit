@@ -576,11 +576,14 @@ async fn file_paths_keep_the_contract_limits() {
     assert!(ok.is_ok(), "{ok:?}");
 }
 
-/// A thread bound to its own folder gets no Files URL, live or archived, and never one
-/// against its project's root; a legacy thread in the same project still does.
+/// A thread bound to its own folder reads its files there, live or archived, and a live
+/// one may write there. A path out of the folder, and a folder that is gone or now resolves
+/// elsewhere, is refused, never served from the project's root.
 #[tokio::test(flavor = "current_thread")]
-async fn folder_binding_files_refuse_current_and_archived_threads() {
+async fn folder_binding_files_resolve_current_and_archived_threads() {
     use crate::methods::folder_binding_fixture::{THREAD, bound};
+    let read_scopes = || with_scopes(&["filesystem:read", "orchestration:read"]);
+    let asset = |thread: &str, path: &str| json!({"resource": {"_tag": "workspace-file", "threadId": thread, "path": path}});
     for archived in [false, true] {
         let b = bound(&format!("files-{archived}"), archived).await;
         // An archived thread leaves the live shell: Files reads its projection instead.
@@ -597,6 +600,17 @@ async fn folder_binding_files_refuse_current_and_archived_threads() {
             .await
             .unwrap();
         assert_eq!(projection["thread"]["archivedAt"].is_null(), !archived);
+        // A file only the folder has, and one only the project has.
+        std::fs::write(
+            std::path::Path::new(&b.folder).join("inside.png"),
+            b"\x89PNG\r\n\x1a\n",
+        )
+        .unwrap();
+        std::fs::write(
+            std::path::Path::new(&b.project).join("outside.png"),
+            b"\x89PNG\r\n\x1a\n",
+        )
+        .unwrap();
         let deps = Deps {
             files: Some(Arc::new(
                 conn_files::Files::open(&b.dir.join("state")).unwrap(),
@@ -606,23 +620,105 @@ async fn folder_binding_files_refuse_current_and_archived_threads() {
         };
         let mut table = MethodTable::new();
         register(&mut table, &deps);
-        let asset = |thread: &str| json!({"resource": {"_tag": "workspace-file", "threadId": thread, "path": "pic.png"}});
-        let refused = call(
+
+        // Reads resolve in the folder.
+        let layout = Layout::load(Some(&b.engine())).await;
+        assert_eq!(
+            layout.thread_root(Some(&b.engine()), THREAD).await,
+            Ok(Some(b.folder.clone())),
+            "archived={archived}"
+        );
+        let served = call(
             &table,
-            with_scopes(&["filesystem:read", "orchestration:read"]),
+            read_scopes(),
             "assets.createUrl",
-            asset(THREAD),
+            asset(THREAD, "inside.png"),
         )
         .await;
-        let Err(Failure::Die(defect)) = &refused else {
-            panic!("archived={archived}: a bound thread is refused: {refused:?}")
-        };
-        let text = defect.to_string();
-        assert!(text.contains("own folder"), "{text}");
+        assert!(served.is_ok(), "archived={archived}: {served:?}");
+        let read = call(
+            &table,
+            with_scopes(&["filesystem:read"]),
+            "projects.readFile",
+            json!({"cwd": b.folder, "relativePath": "hello.txt"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read["contents"], "folder");
+        // No fallback: a file only the project has is not found in the folder.
+        for path in ["outside.png", "../project/pic.png"] {
+            let missed = call(
+                &table,
+                read_scopes(),
+                "assets.createUrl",
+                asset(THREAD, path),
+            )
+            .await;
+            assert!(missed.is_err(), "archived={archived} {path}: {missed:?}");
+        }
+
+        // Writes: a live bound thread's folder is a known workspace; an archived one's is
+        // not, as an archived thread's worktree is not. A path out of the folder is refused.
+        let write = |relative: &str| json!({"cwd": b.folder, "relativePath": relative, "contents": "written"});
+        let wrote = call(
+            &table,
+            with_scopes(&["filesystem:write"]),
+            "projects.writeFile",
+            write("new/note.txt"),
+        )
+        .await;
+        let note = std::path::Path::new(&b.folder).join("new/note.txt");
+        assert_eq!(wrote.is_ok(), !archived, "archived={archived}: {wrote:?}");
+        assert_eq!(note.exists(), !archived);
+        let escaped = call(
+            &table,
+            with_scopes(&["filesystem:write"]),
+            "projects.writeFile",
+            write("../project/escaped.txt"),
+        )
+        .await;
+        assert!(escaped.is_err(), "archived={archived}: {escaped:?}");
         assert!(
-            !text.contains(&b.project) && !text.contains(&b.folder),
-            "{text}"
+            !std::path::Path::new(&b.project)
+                .join("escaped.txt")
+                .exists()
         );
+
+        // A retargeted folder (a link to elsewhere in its place) and a missing one are
+        // refused, never given the project's root.
+        let elsewhere = b.dir.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("pic.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::remove_dir_all(&b.folder).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &b.folder).unwrap();
+        for case in ["retargeted", "missing"] {
+            if case == "missing" {
+                std::fs::remove_file(&b.folder).unwrap();
+            }
+            let refused = call(
+                &table,
+                read_scopes(),
+                "assets.createUrl",
+                asset(THREAD, "pic.png"),
+            )
+            .await;
+            let Err(Failure::Die(defect)) = &refused else {
+                panic!("archived={archived} {case}: refused: {refused:?}")
+            };
+            let text = defect.to_string();
+            assert!(text.contains(&b.folder), "{text}");
+            assert!(!text.contains(&b.project), "{text}");
+            let wrote = call(
+                &table,
+                with_scopes(&["filesystem:write"]),
+                "projects.writeFile",
+                write("late.txt"),
+            )
+            .await;
+            assert!(wrote.is_err(), "archived={archived} {case}: {wrote:?}");
+            assert!(!elsewhere.join("late.txt").exists(), "{case}");
+            assert!(!std::path::Path::new(&b.project).join("late.txt").exists());
+        }
 
         if !archived {
             let command = conn_contract::from_json(json!({
@@ -637,9 +733,9 @@ async fn folder_binding_files_refuse_current_and_archived_threads() {
             b.engine().dispatch(command).await.unwrap();
             let served = call(
                 &table,
-                with_scopes(&["filesystem:read", "orchestration:read"]),
+                read_scopes(),
                 "assets.createUrl",
-                asset("thread-legacy"),
+                asset("thread-legacy", "outside.png"),
             )
             .await;
             assert!(

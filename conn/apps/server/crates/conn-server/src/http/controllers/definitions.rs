@@ -30,16 +30,14 @@ async fn navigation_workspace(
     Ok((files, navigation_root(state.engine.as_ref(), thread).await?))
 }
 
-/// The folder navigation reads for `thread`. A thread bound to its own folder is refused
-/// (`409`), never given its project's root.
+/// The folder navigation reads for `thread`, live or archived: its bound folder, else its
+/// worktree, else its project's root. A bound folder that is malformed, gone or retargeted
+/// is refused (`409`), never replaced by the worktree or the project's root.
 async fn navigation_root(
     engine: Option<&Arc<dyn conn_engine::Engine>>,
     thread: &str,
 ) -> Result<String, Box<Response>> {
-    match Layout::load(engine)
-        .await
-        .thread_root(thread, "Code navigation")
-    {
+    match Layout::load(engine).await.thread_root(engine, thread).await {
         Ok(Some(root)) => Ok(root),
         Ok(None) => Err(Box::new(
             (StatusCode::NOT_FOUND, "Thread workspace is unavailable.").into_response(),
@@ -99,23 +97,40 @@ mod tests {
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
-    /// Definitions and PHP warming read no folder for a bound thread: `409`, never the
-    /// project's root, live or archived.
+    /// Definitions and PHP warming read a bound thread's own folder, live or archived. A
+    /// folder that is gone or now resolves elsewhere is refused (`409`), never replaced by
+    /// the project's root.
     #[tokio::test(flavor = "current_thread")]
-    async fn folder_binding_definitions_refuse_a_bound_thread() {
+    async fn folder_binding_definitions_resolve_a_bound_thread() {
         for archived in [false, true] {
             let b = bound(&format!("definitions-{archived}"), archived).await;
             let engine = b.engine();
-            let Err(response) = navigation_root(Some(&engine), THREAD).await else {
-                panic!("archived={archived}: a bound thread got a navigation root")
-            };
-            let status = response.status();
-            let text = body(*response).await;
-            assert!(
-                status == StatusCode::CONFLICT || (archived && status == StatusCode::NOT_FOUND),
-                "archived={archived}: {status} {text}"
-            );
-            assert!(!text.contains(&b.project), "{text}");
+            match navigation_root(Some(&engine), THREAD).await {
+                Ok(root) => assert_eq!(root, b.folder, "archived={archived}"),
+                Err(response) => panic!(
+                    "archived={archived}: {} {}",
+                    response.status(),
+                    body(*response).await
+                ),
+            }
+
+            let elsewhere = b.dir.join("elsewhere");
+            std::fs::create_dir_all(&elsewhere).unwrap();
+            std::fs::remove_dir_all(&b.folder).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &b.folder).unwrap();
+            for case in ["retargeted", "missing"] {
+                if case == "missing" {
+                    std::fs::remove_file(&b.folder).unwrap();
+                }
+                let Err(response) = navigation_root(Some(&engine), THREAD).await else {
+                    panic!("archived={archived} {case}: a broken folder got a root")
+                };
+                let status = response.status();
+                let text = body(*response).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{case}: {text}");
+                assert!(text.contains(&b.folder), "{text}");
+                assert!(!text.contains(&b.project), "{text}");
+            }
         }
     }
 }
