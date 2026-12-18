@@ -429,6 +429,40 @@ because a silent dead socket would otherwise hold its session forever. Proof: se
 `a_suspended_client_stays_connected` (failed with 1001 before), `disconnect_stops_every_stream`,
 `a_dead_peer_is_cleaned_up_on_a_failed_write`, `accepted_sockets_get_keepalive`.
 
+## Remote launch in an existing folder (Phase 2G-5, 2026-12-17)
+
+A launch bound to a folder goes to a linked environment only when that environment says it can
+bind one. Before `/mcp` forwards a `conn_thread_launch` (or `delegate_task_launch`) that carries
+`existing_folder` or a `folderPath`, it asks the peer for `orchestrator_capabilities` and needs
+`features.existingFolderLaunch: true`. This holds for a top-level launch, one with
+`delegatedFrom`, and one that names no provider. A missing field, any other value, or a failed
+question refuses the launch with `capability_denied`. Nothing else is sent, so the peer makes no
+thread or run. Each attempt asks again, so a retry after the peer was downgraded is refused
+before it is sent. A launch without a folder is forwarded as before, without the question.
+
+This build advertises `existingFolderLaunch: true` from `orchestrator_capabilities`. The field is
+not in the catalog's `required` list. The engine switch `folder_launch` stays off, so this server
+still refuses a folder launch until 2G-8. That is also the answer when support changes between
+the question and the launch: the peer refuses. The path is never resolved or checked on the
+sending side. The destination resolves and checks it on its own host, even when a folder here
+has the same path.
+
+A remote `delegate_task` from a parent bound to its own folder needs `target.projectId`. Without
+it the task is refused with `target_required` before any call to the peer. It never falls back
+to a project matched or defaulted there.
+
+Proof (synthetic, in process, no model): conn-mcp `tests::folder_launch` (5 new). Two servers
+are linked through a bridge peer. One path string names a different temp folder on each side,
+each with its own marker. A supported peer binds its own folder, runs the provider there and
+writes the file there, for all three launch kinds. A missing field, `false`, an unknown
+environment and a downgrade between retries send only the question and make nothing. A path
+missing or locked there, another project's folder there, a conflicting `worktreePath` and the
+switch off there are refused by the peer and make nothing. Base 70958dae: 4 of the 5 new tests
+fail in behavior (the launch is forwarded and the peer makes the thread). The destination
+refusal test passes on base. On base the bound-parent `delegate_task` was also refused, but only
+because the test project has no repository identity, with a different message. Installed
+multi-machine checks stay in 2Z and 2G-8.
+
 ## Launch in an existing folder (Phase 2G-3, 2026-12-17)
 
 A thread can now start in a folder that already exists. `orchestration.launchThread` and the

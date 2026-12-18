@@ -5,7 +5,7 @@
 //! `write <file> <text>` writes into the turn's folder.
 
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -28,6 +28,22 @@ struct Rig {
 }
 
 fn rig(name: &str, on: bool, host: Option<Arc<dyn conn_engine::EngineHost>>) -> Rig {
+    rig_linked(name, on, host, None, "env-test")
+}
+
+/// A [`rig`] that stands for the linked environment `env-peer`.
+fn rig_there(name: &str, on: bool) -> Rig {
+    rig_linked(name, on, None, None, "env-peer")
+}
+
+/// [`rig`] with the server's peer links.
+fn rig_linked(
+    name: &str,
+    on: bool,
+    host: Option<Arc<dyn conn_engine::EngineHost>>,
+    peers: Option<Arc<dyn crate::Peers>>,
+    environment: &str,
+) -> Rig {
     let dir = std::env::temp_dir().join(format!(
         "conn-mcp-folder-launch-{name}-{}",
         std::process::id()
@@ -65,7 +81,7 @@ fn rig(name: &str, on: bool, host: Option<Arc<dyn conn_engine::EngineHost>>) -> 
             terminals: None,
             hub: conn_vcs::VcsHub::default(),
         }),
-        peers: None,
+        peers,
         settings: None,
         pull_requests: None,
         clone_repository: None,
@@ -78,7 +94,7 @@ fn rig(name: &str, on: bool, host: Option<Arc<dyn conn_engine::EngineHost>>) -> 
             ..crate::Features::default()
         },
         engine: engine.clone(),
-        environment_id: "env-test".into(),
+        environment_id: environment.into(),
         label: "Test".into(),
         server_version: "0.0.0".into(),
         platform: json!({"os": "linux", "arch": "x64"}),
@@ -597,4 +613,603 @@ async fn a_subagent_launch_of_a_bound_parent_works_in_its_folder() {
     assert_eq!(thread["folderPath"], json!(xs), "{thread}");
     assert!(thread["worktreePath"].is_null(), "{thread}");
     assert_all_cwd(&policies(&r.provider, 2).await, &xs);
+}
+
+// ---- Remote launches in an existing folder (Phase 2G-5) -----------------------------------
+//
+// Two in-process servers stand for two hosts. One absolute path string, `shared`, names a
+// different folder on each host: it points at `here/` and, only while the destination handles
+// a forwarded call, at that host's folder. Each folder holds its own `marker.txt`.
+
+const NO_FOLDER_LAUNCH: &str = "cannot launch a thread in an existing folder";
+
+/// What a linked peer's `orchestrator_capabilities` says about existing-folder launches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Support {
+    Yes,
+    /// An older build: no `existingFolderLaunch` field at all.
+    Missing,
+    No,
+}
+
+/// Two temp folders behind one path string, removed when dropped.
+struct Hosts {
+    base: PathBuf,
+    shared: PathBuf,
+    here: PathBuf,
+    there: PathBuf,
+}
+
+impl Drop for Hosts {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.base);
+    }
+}
+
+fn two_hosts(name: &str) -> Hosts {
+    let base =
+        std::env::temp_dir().join(format!("conn-mcp-two-hosts-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("here")).unwrap();
+    std::fs::create_dir_all(base.join("there")).unwrap();
+    let base = base.canonicalize().unwrap();
+    let (here, there) = (base.join("here"), base.join("there"));
+    std::fs::write(here.join("marker.txt"), "here\n").unwrap();
+    std::fs::write(there.join("marker.txt"), "there\n").unwrap();
+    let shared = base.join("shared");
+    point(&shared, &here);
+    Hosts {
+        base,
+        shared,
+        here,
+        there,
+    }
+}
+
+fn point(link: &Path, target: &Path) {
+    let _ = std::fs::remove_file(link);
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+/// The server's peer links, with one linked environment `env-peer`: another server in this
+/// process, reached as a full-access link session. Any other id is not linked.
+struct Bridge {
+    there: Arc<McpService>,
+    support: std::sync::Mutex<Support>,
+    shared: PathBuf,
+    here: PathBuf,
+    /// The folder `shared` names on the destination host.
+    target: std::sync::Mutex<PathBuf>,
+    calls: std::sync::Mutex<Vec<(String, Value)>>,
+}
+
+impl Bridge {
+    fn new(there: Arc<McpService>, hosts: &Hosts) -> Arc<Self> {
+        Arc::new(Self {
+            there,
+            support: std::sync::Mutex::new(Support::Yes),
+            shared: hosts.shared.clone(),
+            here: hosts.here.clone(),
+            target: std::sync::Mutex::new(hosts.there.clone()),
+            calls: std::sync::Mutex::default(),
+        })
+    }
+
+    fn set_support(&self, support: Support) {
+        *crate::lock(&self.support) = support;
+    }
+
+    fn tools_since(&self, start: usize) -> Vec<String> {
+        crate::lock(&self.calls)
+            .iter()
+            .skip(start)
+            .map(|(tool, _)| tool.clone())
+            .collect()
+    }
+
+    fn count(&self) -> usize {
+        crate::lock(&self.calls).len()
+    }
+}
+
+fn peer_refusal(error: crate::tools::ToolError) -> crate::PeerFailure {
+    match error {
+        crate::tools::ToolError::Failure { code, message }
+        | crate::tools::ToolError::Refused { code, message, .. } => crate::PeerFailure {
+            code: code.into(),
+            message,
+        },
+        other => crate::PeerFailure {
+            code: "orchestration_error".into(),
+            message: other.to_string(),
+        },
+    }
+}
+
+impl crate::Peers for Bridge {
+    fn enabled(&self) -> bool {
+        true
+    }
+
+    fn list(&self) -> conn_engine::BoxFuture<'_, Result<Vec<Value>, String>> {
+        Box::pin(async { Ok(vec![]) })
+    }
+
+    fn get(
+        &self,
+        environment_id: &str,
+    ) -> conn_engine::BoxFuture<'_, Result<Option<crate::LinkInfo>, String>> {
+        let known = environment_id == "env-peer";
+        Box::pin(async move {
+            Ok(known.then(|| crate::LinkInfo {
+                label: "Peer".into(),
+                access: "full-access".into(),
+                expired: false,
+            }))
+        })
+    }
+
+    fn call(
+        &self,
+        call: crate::PeerCall,
+    ) -> conn_engine::BoxFuture<'_, Result<Value, crate::PeerFailure>> {
+        Box::pin(async move {
+            crate::lock(&self.calls)
+                .push((call.tool.clone(), Value::Object(call.arguments.clone())));
+            if call.environment_id != "env-peer" {
+                return Err(crate::PeerFailure {
+                    code: "orchestration_error".into(),
+                    message: format!("{} is not a linked environment.", call.environment_id),
+                });
+            }
+            let caller = Caller::Client(ClientCaller {
+                session_id: "link-session".into(),
+                max_runtime_mode: Some("full-access"),
+                label: "Here".into(),
+                linked: true,
+                narrowed: None,
+                sender_thread: call.sender.clone(),
+                scopes: None,
+                orbit_held: false,
+            });
+            // On the destination host the shared path names that host's folder.
+            let target = crate::lock(&self.target).clone();
+            point(&self.shared, &target);
+            let answer =
+                crate::tools::call(&self.there, &caller, &call.tool, call.arguments, None).await;
+            point(&self.shared, &self.here);
+            let mut answer = answer.map_err(peer_refusal)?;
+            if call.tool == "orchestrator_capabilities" {
+                let support = *crate::lock(&self.support);
+                match support {
+                    Support::Yes => {}
+                    Support::Missing => {
+                        if let Some(features) = answer["features"].as_object_mut() {
+                            features.remove("existingFolderLaunch");
+                        }
+                    }
+                    Support::No => answer["features"]["existingFolderLaunch"] = json!(false),
+                }
+            }
+            Ok(answer)
+        })
+    }
+}
+
+/// Who forwards a launch and how it names its provider.
+#[derive(Clone, Copy, Debug)]
+enum Launch {
+    /// An agent's own top-level launch with an explicit model.
+    TopLevel,
+    /// Another environment's Orbit held session, which keeps `delegatedFrom`.
+    Delegated,
+    /// An agent's launch that names no provider: the destination's default applies.
+    DefaultProvider,
+}
+
+const LAUNCHES: [Launch; 3] = [Launch::TopLevel, Launch::Delegated, Launch::DefaultProvider];
+
+fn remote_args(environment: &str, launch: Launch, folder: &str, key: &str, message: &str) -> Value {
+    let mut args = json!({
+        "environmentId": environment, "projectId": project_id(), "title": "Remote folder",
+        "clientRequestId": key, "message": message,
+        "workspaceStrategy": {"type": "existing_folder", "folderPath": folder},
+    });
+    if !matches!(launch, Launch::DefaultProvider) {
+        args["modelSelection"] = json!({"instanceId": "claudeAgent", "model": "claude-haiku-5-5"});
+    }
+    if matches!(launch, Launch::Delegated) {
+        args["delegatedFrom"] =
+            json!({"environmentId": "env-test", "threadId": "parent-here", "title": "P"});
+    }
+    args
+}
+
+fn orbit_held() -> Caller {
+    Caller::Client(ClientCaller {
+        session_id: "orbit-held".into(),
+        max_runtime_mode: Some("full-access"),
+        scopes: Some(vec![
+            "orchestration:read".into(),
+            "orchestration:operate".into(),
+        ]),
+        orbit_held: true,
+        ..ClientCaller::default()
+    })
+}
+
+/// The source side: a server linked to `bridge`, with a running agent thread.
+struct Source {
+    r: Rig,
+    agent: Caller,
+}
+
+async fn source(name: &str, bridge: &Arc<Bridge>) -> Source {
+    let peers: Arc<dyn crate::Peers> = bridge.clone();
+    let r = rig_linked(name, false, None, Some(peers), "env-test");
+    let mut swamp = Client::open(&r.f.service, client(true)).await;
+    let parent = launch_as_swamp(&mut swamp, "Parent", "hang", "auto", "default").await;
+    until_provider_turn(&r.f, &parent).await;
+    let agent = agent_of(&r.f, &parent);
+    Source { r, agent }
+}
+
+impl Source {
+    fn caller(&self, launch: Launch) -> Caller {
+        match launch {
+            Launch::Delegated => orbit_held(),
+            Launch::TopLevel | Launch::DefaultProvider => self.agent.clone(),
+        }
+    }
+}
+
+/// A supported peer binds the folder its own host has under the shared path string, runs the
+/// provider there and writes there, for a top-level launch, one with `delegatedFrom`, and one
+/// that names no provider. The capability check goes first; the folder here is untouched.
+#[tokio::test(flavor = "current_thread")]
+async fn a_remote_folder_launch_binds_the_destinations_folder() {
+    for launch in LAUNCHES {
+        let name = format!("{launch:?}").to_lowercase();
+        let hosts = two_hosts(&name);
+        let there = rig_there(&format!("remote-{name}-there"), true);
+        let bridge = Bridge::new(there.f.service.clone(), &hosts);
+        let here = source(&format!("remote-{name}-here"), &bridge).await;
+        let threads_here = thread_count(&here.r.f).await;
+        let mut c = Client::open(&here.r.f.service, here.caller(launch)).await;
+        let args = remote_args(
+            "env-peer",
+            launch,
+            &text(&hosts.shared),
+            "remote",
+            "write launch.txt there",
+        );
+        let launched = c.ok("conn_thread_launch", args).await;
+        assert_eq!(
+            bridge.tools_since(0),
+            ["orchestrator_capabilities", "conn_thread_launch"],
+            "{launch:?}"
+        );
+        let id = launched["threadId"].as_str().unwrap().to_owned();
+        let thread = thread_of(&there.f, &id).await;
+        assert_eq!(
+            thread["folderPath"],
+            json!(text(&hosts.there)),
+            "{launch:?}: {thread}"
+        );
+        assert!(thread["worktreePath"].is_null(), "{launch:?}: {thread}");
+        assert_eq!(
+            appears(&hosts.there.join("launch.txt")).await,
+            "there\n",
+            "{launch:?}"
+        );
+        assert_all_cwd(&policies(&there.provider, 1).await, &text(&hosts.there));
+        match launch {
+            Launch::Delegated => assert_eq!(thread["delegatedFrom"]["threadId"], "parent-here"),
+            Launch::DefaultProvider => {
+                assert_eq!(thread["modelSelection"]["instanceId"], "claudeAgent");
+            }
+            Launch::TopLevel => {}
+        }
+        // Here: no new thread, no file, the marker as it was.
+        assert_eq!(thread_count(&here.r.f).await, threads_here, "{launch:?}");
+        assert_eq!(entries(&hosts.here), ["marker.txt"], "{launch:?}");
+        assert_eq!(
+            std::fs::read_to_string(hosts.there.join("marker.txt")).unwrap(),
+            "there\n"
+        );
+        assert_eq!(thread_count(&there.f).await, 1, "{launch:?}");
+    }
+}
+
+/// A peer that leaves out `existingFolderLaunch`, says `false`, or is not a linked environment
+/// gets no launch: only the capability question goes, and nothing is made on either host. A
+/// launch without a folder still goes as before, without the question.
+#[tokio::test(flavor = "current_thread")]
+async fn a_remote_folder_launch_needs_a_peer_that_says_it_can() {
+    let hosts = two_hosts("unsupported");
+    let there = rig_there("remote-unsupported-there", true);
+    let bridge = Bridge::new(there.f.service.clone(), &hosts);
+    let here = source("remote-unsupported-here", &bridge).await;
+    let threads_here = thread_count(&here.r.f).await;
+    let shared = text(&hosts.shared);
+    for (support, environment) in [
+        (Support::Missing, "env-peer"),
+        (Support::No, "env-peer"),
+        (Support::Yes, "env-gone"),
+    ] {
+        bridge.set_support(support);
+        for launch in LAUNCHES {
+            let start = bridge.count();
+            let mut c = Client::open(&here.r.f.service, here.caller(launch)).await;
+            let key = format!("{support:?}-{environment}-{launch:?}");
+            let (code, message) = c
+                .failure(
+                    "conn_thread_launch",
+                    remote_args(environment, launch, &shared, &key, "write never.txt no"),
+                )
+                .await;
+            let case = format!("{support:?} {environment} {launch:?}");
+            if environment == "env-peer" {
+                assert_eq!(code, "capability_denied", "{case}: {message}");
+                assert!(message.contains(NO_FOLDER_LAUNCH), "{case}: {message}");
+                assert!(message.contains("Peer"), "{case}: {message}");
+            } else {
+                assert_eq!(code, "orchestration_error", "{case}: {message}");
+            }
+            assert_eq!(
+                bridge.tools_since(start),
+                ["orchestrator_capabilities"],
+                "{case}"
+            );
+        }
+    }
+    assert_eq!(thread_count(&there.f).await, 0);
+    assert_eq!(there.provider.sessions.load(Ordering::SeqCst), 0);
+    assert_eq!(thread_count(&here.r.f).await, threads_here);
+    assert_eq!(entries(&hosts.here), ["marker.txt"]);
+    assert_eq!(entries(&hosts.there), ["marker.txt"]);
+
+    // An ordinary launch needs no folder support and asks nothing first.
+    bridge.set_support(Support::Missing);
+    let start = bridge.count();
+    let mut agent = Client::open(&here.r.f.service, here.agent.clone()).await;
+    let plain = agent
+        .ok(
+            "conn_thread_launch",
+            json!({
+                "environmentId": "env-peer", "projectId": project_id(), "title": "Plain",
+                "clientRequestId": "plain", "message": "hang",
+                "modelSelection": {"instanceId": "claudeAgent", "model": "claude-haiku-5-5"},
+            }),
+        )
+        .await;
+    assert_eq!(bridge.tools_since(start), ["conn_thread_launch"]);
+    let thread = thread_of(&there.f, plain["threadId"].as_str().unwrap()).await;
+    assert!(thread["folderPath"].is_null(), "{thread}");
+    assert_eq!(thread_count(&there.f).await, 1);
+}
+
+/// A supported peer still checks the folder on its own host: a path that is missing or locked
+/// there, another project's folder there, a conflicting checkout choice, and a switch turned
+/// off after it answered are refused there, and nothing is made on either host.
+#[tokio::test(flavor = "current_thread")]
+async fn a_supported_peer_refuses_a_folder_its_own_host_cannot_use() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let hosts = two_hosts("refused");
+    let there = rig_there("remote-refused-there", true);
+    let other = there.f.dir.join("other-project");
+    std::fs::create_dir_all(&other).unwrap();
+    git(&other, &["init", "-q", "-b", "main"]);
+    Client::open(&there.f.service, client(true))
+        .await
+        .ok(
+            "conn_project_create",
+            json!({"title": "Other", "workspaceRoot": other}),
+        )
+        .await;
+    let locked = hosts.base.join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::write(locked.join("marker.txt"), "locked\n").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let bridge = Bridge::new(there.f.service.clone(), &hosts);
+    let here = source("remote-refused-here", &bridge).await;
+    let threads_here = thread_count(&here.r.f).await;
+    let threads_there = thread_count(&there.f).await;
+    let shared = text(&hosts.shared);
+    let mut agent = Client::open(&here.r.f.service, here.agent.clone()).await;
+
+    // Each case: its key, the folder the shared path names there, what the strategy adds, and
+    // the refusal it expects.
+    let cases = [
+        (
+            "missing",
+            hosts.base.join("missing"),
+            json!({}),
+            "does not exist",
+        ),
+        ("locked", locked.clone(), json!({}), ""),
+        (
+            "project",
+            other.clone(),
+            json!({}),
+            "is the folder of project",
+        ),
+        (
+            "worktree",
+            hosts.there.clone(),
+            json!({"worktreePath": text(&other)}),
+            "cannot also name",
+        ),
+    ];
+    for (key, target, extra, expected) in cases {
+        *crate::lock(&bridge.target) = target;
+        let mut args = remote_args(
+            "env-peer",
+            Launch::TopLevel,
+            &shared,
+            key,
+            "write never.txt no",
+        );
+        for (field, value) in extra.as_object().into_iter().flatten() {
+            args["workspaceStrategy"][field] = value.clone();
+        }
+        let start = bridge.count();
+        let (code, message) = agent.failure("conn_thread_launch", args).await;
+        assert_eq!(code, "invalid_request", "{key}: {message}");
+        assert!(message.contains(expected), "{key}: {message}");
+        assert_eq!(
+            bridge.tools_since(start),
+            ["orchestrator_capabilities", "conn_thread_launch"],
+            "{key}"
+        );
+        assert_eq!(thread_count(&there.f).await, threads_there, "{key}");
+    }
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(entries(&locked), ["marker.txt"]);
+    assert_eq!(there.provider.sessions.load(Ordering::SeqCst), 0);
+    assert_eq!(thread_count(&here.r.f).await, threads_here);
+    assert_eq!(entries(&hosts.here), ["marker.txt"]);
+    assert_eq!(entries(&hosts.there), ["marker.txt"]);
+
+    // The peer said yes, then its switch went off before the launch: the destination refuses.
+    let hosts = two_hosts("in-flight");
+    let off = rig_there("remote-in-flight-there", false);
+    let bridge = Bridge::new(off.f.service.clone(), &hosts);
+    let here = source("remote-in-flight-here", &bridge).await;
+    let mut agent = Client::open(&here.r.f.service, here.agent.clone()).await;
+    let (_, message) = agent
+        .failure(
+            "conn_thread_launch",
+            remote_args(
+                "env-peer",
+                Launch::TopLevel,
+                &text(&hosts.shared),
+                "in-flight",
+                "write never.txt no",
+            ),
+        )
+        .await;
+    assert!(message.contains(OFF), "{message}");
+    assert_eq!(
+        bridge.tools_since(0),
+        ["orchestrator_capabilities", "conn_thread_launch"]
+    );
+    assert_eq!(thread_count(&off.f).await, 0);
+    assert_eq!(off.provider.sessions.load(Ordering::SeqCst), 0);
+    assert_eq!(entries(&hosts.there), ["marker.txt"]);
+}
+
+/// Support is asked again on every attempt: refused while the peer cannot, launched once it
+/// can, and a retry with the same key after it is downgraded is refused before it is sent.
+#[tokio::test(flavor = "current_thread")]
+async fn a_retry_after_a_peer_downgrade_is_refused_before_it_is_sent() {
+    let hosts = two_hosts("downgrade");
+    let there = rig_there("remote-downgrade-there", true);
+    let bridge = Bridge::new(there.f.service.clone(), &hosts);
+    let here = source("remote-downgrade-here", &bridge).await;
+    let mut agent = Client::open(&here.r.f.service, here.agent.clone()).await;
+    let args = remote_args(
+        "env-peer",
+        Launch::TopLevel,
+        &text(&hosts.shared),
+        "retry",
+        "write retry.txt there",
+    );
+
+    bridge.set_support(Support::Missing);
+    let (code, _) = agent.failure("conn_thread_launch", args.clone()).await;
+    assert_eq!(code, "capability_denied");
+    assert_eq!(bridge.tools_since(0), ["orchestrator_capabilities"]);
+    assert_eq!(thread_count(&there.f).await, 0);
+
+    bridge.set_support(Support::Yes);
+    let start = bridge.count();
+    let launched = agent.ok("conn_thread_launch", args.clone()).await;
+    assert_eq!(
+        bridge.tools_since(start),
+        ["orchestrator_capabilities", "conn_thread_launch"]
+    );
+    assert_eq!(appears(&hosts.there.join("retry.txt")).await, "there\n");
+    let id = launched["threadId"].as_str().unwrap().to_owned();
+    assert_eq!(
+        thread_of(&there.f, &id).await["folderPath"],
+        json!(text(&hosts.there))
+    );
+
+    for support in [Support::Missing, Support::No] {
+        bridge.set_support(support);
+        let start = bridge.count();
+        let (code, message) = agent.failure("conn_thread_launch", args.clone()).await;
+        assert_eq!(code, "capability_denied", "{support:?}: {message}");
+        assert_eq!(
+            bridge.tools_since(start),
+            ["orchestrator_capabilities"],
+            "{support:?}"
+        );
+    }
+    assert_eq!(thread_count(&there.f).await, 1);
+    assert_eq!(there.provider.sessions.load(Ordering::SeqCst), 1);
+    assert_eq!(entries(&hosts.here), ["marker.txt"]);
+}
+
+/// A remote `delegate_task` from a parent bound to its own folder goes only to a project the
+/// caller names there: without `target.projectId` nothing is sent, and with it the child runs
+/// in that project, with no folder from here.
+#[tokio::test(flavor = "current_thread")]
+async fn a_remote_task_from_a_bound_parent_needs_a_project_there() {
+    let hosts = two_hosts("delegate");
+    let there = rig_there("remote-delegate-there", true);
+    let bridge = Bridge::new(there.f.service.clone(), &hosts);
+    let peers: Arc<dyn crate::Peers> = bridge.clone();
+    let r = rig_linked("remote-delegate-here", true, None, Some(peers), "env-test");
+    let x = make_folder(&r.f, "bound-delegate");
+    let parent = bound_parent(&r, &text(&x)).await;
+    until_provider_turn(&r.f, &parent).await;
+    let mut agent = Client::open(&r.f.service, parent_caller(&parent)).await;
+    for target in [
+        json!({"environmentId": "env-peer"}),
+        json!({"environmentId": "env-peer", "projectId": " "}),
+    ] {
+        let (code, message) = agent
+            .failure("delegate_task", json!({"task": "hang", "target": target}))
+            .await;
+        assert_eq!(code, "target_required", "{target}: {message}");
+        assert!(message.contains("works in its own folder"), "{message}");
+        assert_eq!(bridge.count(), 0, "{target}");
+    }
+    assert_eq!(thread_count(&there.f).await, 0);
+
+    agent
+        .ok(
+            "delegate_task",
+            json!({"task": "hang", "target": {"environmentId": "env-peer", "projectId": project_id()}}),
+        )
+        .await;
+    let launches: Vec<Value> = crate::lock(&bridge.calls)
+        .iter()
+        .filter(|(tool, _)| tool == crate::remote_tasks::DELEGATE_LAUNCH)
+        .map(|(_, args)| args.clone())
+        .collect();
+    assert_eq!(launches.len(), 1, "{launches:?}");
+    assert_eq!(launches[0]["projectId"], project_id());
+    assert!(
+        launches[0].get("workspaceStrategy").is_none(),
+        "{launches:?}"
+    );
+    let shell = there
+        .f
+        .service
+        .config
+        .engine
+        .shell_snapshot()
+        .await
+        .unwrap();
+    let child = conn_contract::to_json(&shell)["threads"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let thread = thread_of(&there.f, &child).await;
+    assert!(thread["folderPath"].is_null(), "{thread}");
+    assert_eq!(thread["projectId"], project_id());
 }

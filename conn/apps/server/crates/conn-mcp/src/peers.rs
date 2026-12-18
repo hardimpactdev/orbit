@@ -365,6 +365,11 @@ impl Cx<'_> {
                 "A launch in a linked environment cannot carry attachments yet.",
             ));
         }
+        // A launch bound to a folder goes only to a peer that says it can bind one there. Each
+        // call asks again, so a retry after the peer changed sees its answer now.
+        if binds_folder(tool, &args) {
+            folder_launch_supported(peers, &target, &limits, sender.as_ref()).await?;
+        }
         // Every caller here reaches the peer as the one link session, so a retry key is
         // scoped to its caller before it leaves.
         scope_request(&mut args, tool, &self.caller.namespace());
@@ -382,6 +387,66 @@ impl Cx<'_> {
             .await
             .map_err(peer_failure)
     }
+}
+
+/// The flag in a peer's `orchestrator_capabilities` features that says it binds a launch to an
+/// existing folder on its own host. A peer without it, or with any value but `true`, cannot.
+pub(crate) const EXISTING_FOLDER_LAUNCH: &str = "existingFolderLaunch";
+
+/// Whether a launch carries a folder binding: an `existing_folder` strategy, or a folder path
+/// anywhere a launch could name one. A peer that ignored the binding would start the thread
+/// in its default checkout instead.
+fn binds_folder(tool: &str, args: &Args) -> bool {
+    if !matches!(
+        tool,
+        "conn_thread_launch" | crate::remote_tasks::DELEGATE_LAUNCH
+    ) {
+        return false;
+    }
+    let names_path = |value: Option<&Value>| value.is_some_and(|path| !path.is_null());
+    let strategy = args.get("workspaceStrategy");
+    names_path(args.get("folderPath"))
+        || strategy.and_then(|s| s.get("type")) == Some(&json!("existing_folder"))
+        || names_path(strategy.and_then(|s| s.get("folderPath")))
+}
+
+/// Asks `target` whether it binds a launch to an existing folder. Nothing else is sent before
+/// it says yes. The path itself is never checked here: it names a folder on that host, which
+/// resolves and checks it, even when a folder here has the same path.
+async fn folder_launch_supported(
+    peers: &dyn Peers,
+    target: &str,
+    limits: &crate::tools::Limits,
+    sender: Option<&PeerSender>,
+) -> Result<(), ToolError> {
+    let capabilities = peers
+        .call(PeerCall {
+            environment_id: target.to_owned(),
+            tool: "orchestrator_capabilities".to_owned(),
+            arguments: Map::new(),
+            limits: PeerLimits {
+                runtime_mode: limits.runtime_mode.clone(),
+                interaction_mode: limits.interaction_mode.clone(),
+            },
+            sender: sender.cloned(),
+        })
+        .await
+        .map_err(peer_failure)?;
+    if capabilities["features"][EXISTING_FOLDER_LAUNCH] == true {
+        return Ok(());
+    }
+    let label = peers
+        .get(target)
+        .await
+        .ok()
+        .flatten()
+        .map_or_else(|| target.to_owned(), |link| link.label);
+    Err(fail(
+        "capability_denied",
+        format!(
+            "{label} runs a Conn version that cannot launch a thread in an existing folder, so nothing was started there. Update Conn on {label}, or launch there without an existing_folder workspaceStrategy."
+        ),
+    ))
 }
 
 /// `scopedRequestId` and `waitForThread`'s cap: every caller here reaches the peer as the one
