@@ -141,7 +141,6 @@ fn panel(engine: Arc<Shell>, dir: &TestDir, endpoint: &str) -> Arc<Panel> {
         child_env: vec![("PATH", path), ("HOME", dir.0.clone().into_os_string())],
         credentials: Mutex::new(VecDeque::new()),
         next_scope: AtomicU64::new(1),
-        readings: Mutex::new(VecDeque::new()),
         refreshes: watch::channel(0).0,
         linked: watch::channel(0).0,
         monitor: OnceCell::new(),
@@ -1227,6 +1226,9 @@ impl Gate {
 #[derive(Default)]
 struct ReviewHost {
     revision: AtomicU64,
+    /// The base branch's tip: `0…` at 0; a base-only push moves it on.
+    base: AtomicU64,
+    review_writes: AtomicU64,
     a_viewed: std::sync::atomic::AtomicBool,
     viewed_reads: AtomicU64,
     diff_reads: AtomicU64,
@@ -1239,6 +1241,9 @@ struct ReviewHost {
 fn revision_head(revision: u64) -> String {
     (revision + 1).to_string().repeat(40)
 }
+fn base_sha(base: u64) -> String {
+    format!("{base:0>40}")
+}
 fn revision_patch(revision: u64) -> String {
     format!(
         "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-base\n+revision {revision}\n"
@@ -1250,7 +1255,7 @@ async fn review_api(host: Arc<ReviewHost>) -> (String, tokio::task::JoinHandle<(
         extract::Path,
         routing::{get, post},
     };
-    let (graphql, diffs, pinned) = (host.clone(), host.clone(), host);
+    let (graphql, diffs, pinned, reviews) = (host.clone(), host.clone(), host.clone(), host);
     let router = Router::new()
         .route("/graphql", post(move |Json(body): Json<Value>| {
             let host = graphql.clone();
@@ -1296,9 +1301,14 @@ async fn review_api(host: Arc<ReviewHost>) -> (String, tokio::task::JoinHandle<(
                 async move {
                     let accept = headers.get("accept").and_then(|v| v.to_str().ok());
                     if accept != Some("application/vnd.github.diff") {
-                        let head = revision_head(host.revision.load(Ordering::SeqCst));
-                        return json!({"base":{"sha":"0".repeat(40)},"head":{"sha":head}})
-                            .to_string();
+                        // Another PR keeps its own comparison.
+                        let head = revision_head(if number == 7 {
+                            host.revision.load(Ordering::SeqCst)
+                        } else {
+                            8
+                        });
+                        let base = base_sha(host.base.load(Ordering::SeqCst));
+                        return json!({"base":{"sha":base},"head":{"sha":head}}).to_string();
                     }
                     if number != 7 {
                         host.other_diff_reads.fetch_add(1, Ordering::SeqCst);
@@ -1318,6 +1328,13 @@ async fn review_api(host: Arc<ReviewHost>) -> (String, tokio::task::JoinHandle<(
                 async {
                     Json(json!({"files":[{"filename":"a.ts","status":"modified","patch":"@@ -1 +1 @@\n-base\n+pinned\n"}]}))
                 }
+            }),
+        )
+        .route(
+            "/repos/a/b/pulls/{number}/reviews",
+            post(move || {
+                reviews.review_writes.fetch_add(1, Ordering::SeqCst);
+                async { Json(json!({"id":1})) }
             }),
         )
         .route(
@@ -1343,8 +1360,8 @@ fn patch_of(read: Result<Value, Failure>) -> String {
     text(&read.expect("diff"), "patch").to_owned()
 }
 
-/// Pass 11.1: T3 keys an unpinned diff on the newest `updatedAt` its summary and detail
-/// reads have seen (`readDiff`), so a new head is never answered with the old patch.
+/// An unpinned diff is keyed on the `base...head` pair the host compares now, so a new head
+/// is never answered with the old patch, and a read that straddles a push is refused.
 #[tokio::test]
 async fn an_unpinned_diff_follows_the_newest_observed_revision() {
     let host = Arc::new(ReviewHost::default());
@@ -1383,10 +1400,12 @@ async fn an_unpinned_diff_follows_the_newest_observed_revision() {
     let detail = panel.call("detail", strict).await.expect("detail B");
     assert_eq!(detail["headSha"], revision_head(1));
     host.diff_gate.release.notify_one();
-    assert_eq!(
-        patch_of(late_diff.await),
-        revision_patch(0),
-        "a read that began before B still answers its own caller"
+    let late = late_diff
+        .await
+        .expect_err("the read began at A and ended at B");
+    assert!(
+        failure_message(&late).contains("changed while it was read"),
+        "a read across a push is refused, never labelled with either revision"
     );
     host.detail_gate.release.notify_one();
     assert_eq!(
@@ -1468,6 +1487,135 @@ async fn unpinned_diff_file_contents_follow_a_push() {
         format!("contents at ref={}", revision_head(1)),
         "expansion reads the head the PR detail reports"
     );
+    task.abort();
+}
+
+/// The diff cache is keyed by the comparison itself: a base-only push misses, a named pair
+/// shares the entry, and a stale pair is refused before any cached patch answers it.
+#[tokio::test]
+async fn a_cached_diff_never_answers_a_changed_comparison() {
+    let host = Arc::new(ReviewHost::default());
+    let (base, task) = review_api(host.clone()).await;
+    let dir = TestDir::new();
+    let panel = panel(shell(&dir.0), &dir, &base);
+    let pair = |base: u64, head: u64| {
+        let mut input = reference();
+        input["baseSha"] = json!(base_sha(base));
+        input["headSha"] = json!(revision_head(head));
+        input
+    };
+
+    let first = panel.call("diff", reference()).await.expect("diff A");
+    assert_eq!(
+        (&first["baseSha"], &first["headSha"]),
+        (&json!(base_sha(0)), &json!(revision_head(0)))
+    );
+    panel.call("diff", reference()).await.expect("warm");
+    panel.call("diff", pair(0, 0)).await.expect("named pair");
+    assert_eq!(
+        host.diff_reads.load(Ordering::SeqCst),
+        1,
+        "a named pair shares the entry"
+    );
+
+    // Only the base branch moves: the head and `updatedAt` stay as they were.
+    host.base.store(1, Ordering::SeqCst);
+    let moved = panel.call("diff", reference()).await.expect("diff A'");
+    assert_eq!(moved["baseSha"], base_sha(1), "the new comparison");
+    assert_eq!(
+        host.diff_reads.load(Ordering::SeqCst),
+        2,
+        "the stale entry cannot answer a changed base"
+    );
+    let stale = panel
+        .call("diff", pair(0, 0))
+        .await
+        .expect_err("the old pair is refused");
+    assert!(failure_message(&stale).contains("changed"), "{stale:?}");
+    let mut partial = reference();
+    partial["headSha"] = json!(revision_head(0));
+    assert!(
+        panel.call("diff", partial.clone()).await.is_err(),
+        "partial pair"
+    );
+    let mut malformed = pair(1, 0);
+    malformed["baseSha"] = json!("abc");
+    assert!(
+        panel.call("diff", malformed.clone()).await.is_err(),
+        "malformed SHA"
+    );
+    assert_eq!(host.diff_reads.load(Ordering::SeqCst), 2, "no patch read");
+
+    let mut file = pair(0, 0);
+    file["changeType"] = json!("modified");
+    file["oldPath"] = json!("a.ts");
+    file["newPath"] = json!("a.ts");
+    assert!(
+        panel.call("diffFileContents", file.clone()).await.is_err(),
+        "expansion of the old comparison"
+    );
+    file["baseSha"] = json!(base_sha(1));
+    assert_eq!(
+        panel
+            .call("diffFileContents", file.clone())
+            .await
+            .expect("current pair")["newContents"],
+        format!("contents at ref={}", revision_head(0))
+    );
+    file.as_object_mut().expect("file").remove("baseSha");
+    assert!(
+        panel.call("diffFileContents", file).await.is_err(),
+        "partial expansion pair"
+    );
+    task.abort();
+}
+
+/// A review names the comparison it was written on: a moved head or base, or a malformed
+/// pair, is refused with zero GitHub writes; the current pair is pinned to its head.
+#[tokio::test]
+async fn a_review_on_a_moved_pull_request_writes_nothing() {
+    let host = Arc::new(ReviewHost::default());
+    let (base, task) = review_api(host.clone()).await;
+    let dir = TestDir::new();
+    let panel = panel(shell(&dir.0), &dir, &base);
+    let review = |base: u64, head: u64| {
+        let mut input = reference();
+        input["verdict"] = json!("comment");
+        input["body"] = json!("looks fine");
+        input["comments"] = json!([]);
+        input["baseSha"] = json!(base_sha(base));
+        input["headSha"] = json!(revision_head(head));
+        input
+    };
+
+    host.revision.store(1, Ordering::SeqCst);
+    assert!(
+        panel.call("submitReview", review(0, 0)).await.is_err(),
+        "a new head"
+    );
+    host.revision.store(0, Ordering::SeqCst);
+    host.base.store(1, Ordering::SeqCst);
+    assert!(
+        panel.call("submitReview", review(0, 0)).await.is_err(),
+        "a new base"
+    );
+    let mut partial = review(1, 0);
+    partial.as_object_mut().expect("review").remove("headSha");
+    let mut malformed = review(1, 0);
+    malformed["headSha"] = json!("1234567");
+    for bad in [partial, malformed] {
+        assert!(panel.call("submitReview", bad).await.is_err());
+    }
+    assert_eq!(
+        host.review_writes.load(Ordering::SeqCst),
+        0,
+        "zero GitHub writes"
+    );
+    panel
+        .call("submitReview", review(1, 0))
+        .await
+        .expect("the current comparison");
+    assert_eq!(host.review_writes.load(Ordering::SeqCst), 1);
     task.abort();
 }
 

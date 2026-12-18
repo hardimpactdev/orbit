@@ -9489,6 +9489,11 @@ pub struct PullRequestDiffInput {
     pub commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// The comparison the caller shows; both or neither, refused when the PR moved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -9509,6 +9514,11 @@ pub struct PullRequestDiffResult {
     pub omitted_file_stats: Option<Vec<PullRequestOmittedFileStat>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withheld_files_readable: Option<bool>,
+    /// The comparison this page shows; absent for a named commit's diff.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -16891,6 +16901,8 @@ pub struct PullRequestDetail {
     pub head_repository_name_with_owner: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sha: Option<String>,
     pub base_branch: String,
     pub created_at: String,
     pub updated_at: String,
@@ -16941,6 +16953,11 @@ pub struct PullRequestDiffFileContentsInput {
     pub change_type: ReviewDiffChangeType,
     pub old_path: String,
     pub new_path: String,
+    /// The comparison the expanded diff shows; both or neither.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -17760,6 +17777,12 @@ pub struct PullRequestSubmitReviewInput {
     pub verdict: PullRequestReviewVerdict,
     pub body: String,
     pub comments: Vec<PullRequestReviewCommentDraft>,
+    /// The comparison the review was written on; both or neither. With them, the review is
+    /// refused unless the PR still compares them, and is pinned to `headSha`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_sha: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

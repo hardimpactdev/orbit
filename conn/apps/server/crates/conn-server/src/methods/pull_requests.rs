@@ -368,6 +368,15 @@ mod tests {
         (revision + 1).to_string().repeat(40)
     }
 
+    fn is_raw(headers: &axum::http::HeaderMap) -> bool {
+        headers.get("accept").and_then(|v| v.to_str().ok()) == Some("application/vnd.github.diff")
+    }
+
+    /// The PR's REST record: base `0…`, head `revision_head`.
+    fn record(revision: u64) -> String {
+        json!({"base":{"sha":"0".repeat(40)},"head":{"sha":revision_head(revision)}}).to_string()
+    }
+
     fn revision_patch(revision: u64) -> String {
         format!(
             "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-base\n+revision {revision}\n"
@@ -407,10 +416,13 @@ mod tests {
             )
             .route(
                 "/repos/a/b/pulls/7",
-                get(move || {
-                    reads.fetch_add(1, Ordering::SeqCst);
+                get(move |headers: axum::http::HeaderMap| {
                     let rev = rev_diff.load(Ordering::SeqCst);
-                    async move { revision_patch(rev) }
+                    if !is_raw(&headers) {
+                        return std::future::ready(record(rev));
+                    }
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(revision_patch(rev))
                 }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -505,9 +517,12 @@ mod tests {
         let counter = count.clone();
         let api = Router::new().route(
             "/repos/a/b/pulls/7",
-            get(move || {
+            get(move |headers: axum::http::HeaderMap| {
+                if !is_raw(&headers) {
+                    return std::future::ready(record(0));
+                }
                 counter.fetch_add(1, Ordering::Relaxed);
-                async { "diff --git a/file b/file\n" }
+                std::future::ready("diff --git a/file b/file\n".to_owned())
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -594,6 +609,27 @@ mod tests {
             2,
             "RPC refresh evicts the HTTP diff"
         );
+        let page: Value =
+            serde_json::from_slice(&http::send(request()).await.expect("pinned").body)
+                .expect("JSON");
+        assert_eq!(
+            (&page["baseSha"], &page["headSha"]),
+            (&json!("0".repeat(40)), &json!(revision_head(0))),
+            "HTTP pages name their comparison as RPC does"
+        );
+        let mut pinned = input.clone();
+        pinned["baseSha"] = json!("0".repeat(40));
+        pinned["headSha"] = json!(revision_head(1));
+        let stale = http::send(
+            HttpRequest::new(Method::Post, url.clone())
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {}", session.token))
+                .body(pinned.to_string().into_bytes()),
+        )
+        .await
+        .expect("stale");
+        assert_eq!(stale.status, 502, "a stale pair is refused over HTTP");
+        assert_eq!(count.load(Ordering::Relaxed), 2, "and reads no patch");
         server_task.abort();
         api_task.abort();
     }

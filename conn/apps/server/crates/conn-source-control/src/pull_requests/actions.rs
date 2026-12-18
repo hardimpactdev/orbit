@@ -1,7 +1,7 @@
 //! GitHub panel writes and candidate reads, with fresh access checks for every operation.
 
 use super::normalize::{array, nodes, text, trimmed};
-use super::{Client, Error, Lookup, generated};
+use super::{Client, Error, Lookup, generated, revision::Revision};
 use crate::http::Method;
 use serde_json::{Value, json};
 
@@ -23,6 +23,10 @@ pub fn is_mutation(method: &str) -> bool {
 
 /// Rejects empty writes before resolving a project or a GitHub credential.
 pub fn validate(method: &str, input: &Value) -> Result<(), Error> {
+    if method == "submitReview" {
+        // A partial or malformed expected pair is refused before any read or write.
+        Revision::expected(input)?;
+    }
     let detail = match method {
         "comment" | "updateComment" if text(input, "body").trim().is_empty() => {
             Some("A comment cannot be empty.")
@@ -187,10 +191,19 @@ impl Client {
                     .await?;
             }
             "submitReview" => {
+                let mut review = review_submission(input)?;
+                // Recheck the comparison the reviewer saw with this same credential, then pin
+                // the review to its head. GitHub's review endpoint takes `commit_id` but no base
+                // precondition, so a base-only push between this read and the write still
+                // lands the review on the new comparison; that race is the residual risk.
+                if let Some(expected) = Revision::expected(input)? {
+                    self.revision(lookup).await?.require(Some(&expected))?;
+                    review["commit_id"] = json!(expected.head);
+                }
                 self.write(
                     Method::Post,
                     &format!("{}/reviews", lookup.path()),
-                    Some(review_submission(input)?),
+                    Some(review),
                 )
                 .await?;
             }
