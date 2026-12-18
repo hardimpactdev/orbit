@@ -359,7 +359,9 @@ impl OrbitDocumentsClient {
         project: &str,
         entry: u64,
     ) -> Result<OrbitDocumentEntry, OrbitDocumentError> {
-        let request = document_request(project, entry, None)?;
+        let request = checked(
+            GatewayRequest::get(format!("/projects/{project}/documents/{entry}")).at_root(),
+        )?;
         let response = self.send(request).await?;
         decode::<OrbitDocumentEntry>(&response)
     }
@@ -373,7 +375,9 @@ impl OrbitDocumentsClient {
         project: &str,
         entry: u64,
     ) -> Result<OrbitDocumentText, OrbitDocumentError> {
-        let request = document_request(project, entry, Some("content"))?;
+        let request = checked(
+            GatewayRequest::get(format!("/projects/{project}/documents/{entry}/content")).at_root(),
+        )?;
         let response = self.send(request).await?;
         decode::<OrbitDocumentText>(&response)
     }
@@ -388,8 +392,11 @@ impl OrbitDocumentsClient {
         project: &str,
         entry: u64,
     ) -> Result<OrbitDocumentBytes, OrbitDocumentError> {
-        let request =
-            document_request(project, entry, Some("download"))?.with_timeout(DOWNLOAD_TIMEOUT);
+        let request = checked(
+            GatewayRequest::get(format!("/projects/{project}/documents/{entry}/download"))
+                .at_root(),
+        )?
+        .with_timeout(DOWNLOAD_TIMEOUT);
         let response = self.send(request).await?;
         let data = decode::<DownloadData>(&response)?;
         let bytes = decode_base64(&data.content_base64).ok_or_else(|| {
@@ -534,19 +541,8 @@ impl OrbitDocumentsClient {
     }
 }
 
-/// The allowed request for one document call: `suffix` is `None` for the entry, or
-/// `content` / `download`.
-fn document_request(
-    project: &str,
-    entry: u64,
-    suffix: Option<&str>,
-) -> Result<GatewayRequest, OrbitDocumentError> {
-    let mut path = format!("/projects/{project}/documents/{entry}");
-    if let Some(suffix) = suffix {
-        path.push('/');
-        path.push_str(suffix);
-    }
-    let request = GatewayRequest::get(path).at_root();
+/// The document call, when the allowlist admits it (a valid project key and entry id).
+fn checked(request: GatewayRequest) -> Result<GatewayRequest, OrbitDocumentError> {
     super::gateway::checked_url(&request).map_err(|_| OrbitDocumentError::InvalidReference)?;
     Ok(request)
 }

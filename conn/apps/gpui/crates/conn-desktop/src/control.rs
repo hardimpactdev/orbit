@@ -762,11 +762,11 @@ async fn handle_connection(
     }
 }
 
-#[cfg(test)]
 #[expect(
     clippy::panic_in_result_fn,
     reason = "tests assert expected control socket responses and use ? for setup"
 )]
+#[cfg(test)]
 mod tests {
     use super::*;
 
