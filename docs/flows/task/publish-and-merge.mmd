@@ -8,7 +8,6 @@ sequenceDiagram
   %% not built yet: cancellation on close; today `pull_request` `closed` is passed on only when merged
   %% not built yet: finding a merge whose webhook never arrived by reading GitHub when `tasks.pr_merge` or `tasks.dependency_merge` ends and at Gateway start, and matching a merged pull request by the task's branch when no publication was recorded; built: the merged webhook ends the task whoever merged it and whatever its merged head, with or without Factory (`crates/ext-tasks/src/merged.rs`), and Gateway start ends every open task whose merge is already recorded
   %% not built yet: the pushed commit becomes the publication's commit as soon as `tasks.publish` succeeds, and `tasks.pr_ready` waits for GitHub's pull request head to show it before it refuses `tasks.pull_request_head_mismatch`; today the publication is recorded only after all three steps succeed (`crates/ext-tasks/src/publish.rs:158`), so a round whose push landed but whose `tasks.pr_ready` read an older head keeps the earlier commit as the record and flags `publish_failed`
-  %% not built yet: `task:start` on a `waiting_for_review` task flagged `publish_failed` retries the publication (see `task/start`); today the flag's message says "Use task:wake to retry it": `task:wake` wakes a sleeping task instance and retries the publication at the wake's end, keeping the Instance, while `task:complete` publishes the approved commit before it destroys the Instance
   autonumber
   %% lane I icon=server pill=instance tone=amber
   %% lane G icon=gateway pill=reacts tone=blue
@@ -31,7 +30,7 @@ sequenceDiagram
     G->>D: Flag needs_attention<br/>publish_failed · Instance kept
     %%> What it does:
     %%> - the task stays `waiting_for_review` with its approved commit; `task:start` on the task retries the publication (see `task/start`)
-    %%> - `task:show` shows the flag with the step and GitHub's answer, for example "tasks.publish failed: GitHub refused the push. Use task:start to retry."; it offers `start` and `cancel`, and `complete` only once the pull request has merged
+    %%> - `task:show` shows the flag with the step and GitHub's answer, for example "tasks.publish failed: GitHub refused the push. Use task:start to retry."; it offers `start` and `cancel`, and `complete` only once the pull request has merged (see `task/complete`, which today still offers `complete` before the merge)
   else pushed
     %% not built yet: the record of the pushed commit before `tasks.pr_ready`, and the wait for GitHub's head below
     G->>D: Record the pushed commit<br/>publication commit · before the pull request step

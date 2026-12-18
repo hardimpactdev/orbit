@@ -484,6 +484,35 @@ async fn task_complete_on_a_merged_task_never_publishes(app: Application) {
     }
 }
 
+/// `task:show` offers `start` on an approval flagged `publish_failed`, which `task:start` retries; a conflict round's
+/// `publish_failed`, which only `task:resolve-conflicts` retries, offers no `start` and `task:start` refuses it.
+#[laravel::test(app = app)]
+async fn publish_failed_offers_start_outside_a_conflict_round(app: Application) {
+    let (s, project) = gateway(&app, false).await;
+    let (task, _) = published(project, "waiting_for_review", APPROVED).await;
+    flag(task, "publish_failed", "tasks.pr_ready failed.").await;
+    let actions = |shown: &Value| shown["hub"]["available_actions"].clone();
+    let shown = show(&s, &json!(task)).await;
+    assert_eq!(
+        actions(&shown),
+        json!(["start", "complete", "cancel"]),
+        "{shown}"
+    );
+
+    db::sql("UPDATE task_workflows SET state = json_set(state, '$.merge_round', json(?2)) WHERE task_id = ?1")
+        .unwrap()
+        .bind(task)
+        .bind(json!({"head": RECORDED, "base": MERGED, "base_branch": "main"}).to_string())
+        .statement()
+        .await
+        .unwrap();
+    let shown = show(&s, &json!(task)).await;
+    assert_eq!(actions(&shown), json!(["complete", "cancel"]), "{shown}");
+    let (status, body) = call(&s, Method::POST, &format!("{T}/{task}/start"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "tasks.not_ready", "{body}");
+}
+
 /// Gateway start ends a task whose merge was recorded but whose end never ran (the Gateway stopped in between).
 #[laravel::test(app = app)]
 async fn gateway_start_ends_a_task_whose_merge_was_recorded(app: Application) {
