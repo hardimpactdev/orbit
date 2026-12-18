@@ -3971,15 +3971,15 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     func checkInstanceName(projectId: Int64, name: String) async throws  -> FfiOrbitInstanceNameCheck
     
     /**
-     * Connects with a valid saved bearer or retrieves the environment's held session.
+     * Connects with the held session the Hub confirms for `server_id`. `cached_bearer` is
+     * ignored and kept only for binding compatibility: a saved bearer never opens a connection.
      */
     func connectEnvironment(serverId: String, cachedBearer: String?, listener: CoreListener) async throws  -> ConnCore
     
     /**
      * The app's launch path (`docs/scope.md` §5.4): selects the primary `agent`-role Node and
-     * connects to it, reusing `saved` when it belongs to that Node and the server still accepts
-     * it, else minting a fresh pairing through the Gateway. When the Gateway can't be read but
-     * `saved` exists, connects with `saved` directly, as a plain saved connection would.
+     * connects once the Hub confirms its held session. `saved` only breaks a tie between granted
+     * Nodes; its bearer never opens a connection, also when the Gateway can't be read.
      */
     func connectPrimaryAgent(saved: FfiOrbitSession?, listener: CoreListener) async  -> FfiOrbitConnectOutcome
     
@@ -4148,8 +4148,9 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     
     /**
      * Starts a General (unbound) thread on the primary Orbit `agent`-role Node:
-     * resolves `primary_agent()`, connects `ConnCore` (reusing `cached_bearer` or minting a
-     * pairing once), ensures the agent node's scratch project (`projects.ensureScratch`), and
+     * resolves `primary_agent()`, connects `ConnCore` once the Hub confirms its held session
+     * (`cached_bearer` is ignored, kept for binding compatibility), ensures the agent node's
+     * scratch project (`projects.ensureScratch`), and
      * launches the thread via `orchestration.launchThread`.
      *
      * # Errors
@@ -4358,7 +4359,8 @@ open func checkInstanceName(projectId: Int64, name: String)async throws  -> FfiO
 }
     
     /**
-     * Connects with a valid saved bearer or retrieves the environment's held session.
+     * Connects with the held session the Hub confirms for `server_id`. `cached_bearer` is
+     * ignored and kept only for binding compatibility: a saved bearer never opens a connection.
      */
 open func connectEnvironment(serverId: String, cachedBearer: String?, listener: CoreListener)async throws  -> ConnCore  {
     return
@@ -4378,9 +4380,8 @@ open func connectEnvironment(serverId: String, cachedBearer: String?, listener: 
     
     /**
      * The app's launch path (`docs/scope.md` §5.4): selects the primary `agent`-role Node and
-     * connects to it, reusing `saved` when it belongs to that Node and the server still accepts
-     * it, else minting a fresh pairing through the Gateway. When the Gateway can't be read but
-     * `saved` exists, connects with `saved` directly, as a plain saved connection would.
+     * connects once the Hub confirms its held session. `saved` only breaks a tie between granted
+     * Nodes; its bearer never opens a connection, also when the Gateway can't be read.
      */
 open func connectPrimaryAgent(saved: FfiOrbitSession?, listener: CoreListener)async  -> FfiOrbitConnectOutcome  {
     return
@@ -4802,8 +4803,9 @@ open func showPullRequestViewJson(project: String, number: Int64, view: String, 
     
     /**
      * Starts a General (unbound) thread on the primary Orbit `agent`-role Node:
-     * resolves `primary_agent()`, connects `ConnCore` (reusing `cached_bearer` or minting a
-     * pairing once), ensures the agent node's scratch project (`projects.ensureScratch`), and
+     * resolves `primary_agent()`, connects `ConnCore` once the Hub confirms its held session
+     * (`cached_bearer` is ignored, kept for binding compatibility), ensures the agent node's
+     * scratch project (`projects.ensureScratch`), and
      * launches the thread via `orchestration.launchThread`.
      *
      * # Errors
@@ -16914,7 +16916,8 @@ public enum FfiOrbitProjectTarget: Equatable, Hashable {
      */
     case existingInstance(environmentId: String, 
         /**
-         * Cached bearer token for `environment_id`, if already paired in Keychain.
+         * Ignored, kept for binding compatibility: the connection opens only with the held
+         * session the Hub confirms.
          */cachedBearer: String?
     )
 
@@ -23289,10 +23292,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_orbitcore_check_instance_name() != 466) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitcore_connect_environment() != 4033) {
+    if (uniffi_conn_ffi_checksum_method_orbitcore_connect_environment() != 48036) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitcore_connect_primary_agent() != 11306) {
+    if (uniffi_conn_ffi_checksum_method_orbitcore_connect_primary_agent() != 53413) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_fleet() != 40105) {
@@ -23346,7 +23349,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_orbitcore_show_pull_request_view_json() != 26672) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitcore_start_general_thread() != 18888) {
+    if (uniffi_conn_ffi_checksum_method_orbitcore_start_general_thread() != 63133) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_start_github_oauth_url() != 59885) {

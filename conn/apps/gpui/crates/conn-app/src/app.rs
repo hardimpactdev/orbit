@@ -705,6 +705,8 @@ impl ConnApp {
                 Self::pump_events(1, startup.orbit_server_id, events, cx);
                 (ShellState::default(), Some(connection))
             }
+            // A saved Orbit session waits for the Hub: no fixture, and no connection yet.
+            None if crate::live::awaits_orbit_restore() => (ShellState::default(), None),
             None => {
                 let shell = demo_shell_state();
                 let restored_demo = pending_restore_thread_id

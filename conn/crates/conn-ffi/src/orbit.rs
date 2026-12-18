@@ -29,17 +29,16 @@ use conn_orbit::tasks::{
     TaskSummary, TaskTodoReadiness, TaskWorkspace, TasksListQuery,
 };
 use conn_orbit::{
-    APPEARANCE_SECTION, BearerCheckOutcome, EnvironmentConnectPlan, GatewayTransport,
-    HeldSessionRequest, ORBIT_CLONE_WORKSPACE, OrbitBranch, OrbitBranchInstance,
-    OrbitBranchPullRequest, OrbitBranchSelection, OrbitBranches, OrbitConnProject,
-    OrbitConnProjectCheck, OrbitConnProjectCheckStatus, OrbitFleetClient, OrbitGateway,
-    OrbitInstanceNameCheck, OrbitInstanceNameReason, OrbitNode, OrbitProfile, OrbitProfileClient,
-    OrbitProfileSettings, OrbitPullRequestsClient, OrbitRealtimeEvent, OrbitReservation,
-    OrbitReservationState, OrbitServerTarget, OrbitTargetKind, OrbitTargetStatus, OrbitTasksClient,
-    OrbitThreadStartClient, OrbitWorkspace, ProfileAppearance, ProfileAppearanceMode,
-    ProfileCustomTheme, ProfileThemeAppearance, ProfileThemeSlot, PullRequestViewKind,
-    PullRequestViewQuery, PullRequestsListQuery, TasksFollower, TasksInvalidation, TasksLiveStatus,
-    ThemeSlotSource, check_bearer_session, extract_section, follow_orbit_tasks,
+    APPEARANCE_SECTION, GatewayTransport, HeldSessionRequest, ORBIT_CLONE_WORKSPACE, OrbitBranch,
+    OrbitBranchInstance, OrbitBranchPullRequest, OrbitBranchSelection, OrbitBranches,
+    OrbitConnProject, OrbitConnProjectCheck, OrbitConnProjectCheckStatus, OrbitFleetClient,
+    OrbitGateway, OrbitInstanceNameCheck, OrbitInstanceNameReason, OrbitNode, OrbitProfile,
+    OrbitProfileClient, OrbitProfileSettings, OrbitPullRequestsClient, OrbitRealtimeEvent,
+    OrbitReservation, OrbitReservationState, OrbitServerTarget, OrbitTargetKind, OrbitTargetStatus,
+    OrbitTasksClient, OrbitThreadStartClient, OrbitWorkspace, ProfileAppearance,
+    ProfileAppearanceMode, ProfileCustomTheme, ProfileThemeAppearance, ProfileThemeSlot,
+    PullRequestViewKind, PullRequestViewQuery, PullRequestsListQuery, TasksFollower,
+    TasksInvalidation, TasksLiveStatus, ThemeSlotSource, extract_section, follow_orbit_tasks,
     orbit_thread_instance_name, parse_profile_appearance, select_primary_agent_node,
     workspace_matches_project,
 };
@@ -49,15 +48,6 @@ use tokio::task::JoinHandle;
 use crate::core::{ConnCore, CoreListener};
 use crate::theme::FfiAppearance;
 use crate::types::{FfiCredential, FfiError, FfiOrbitErrorReason};
-
-async fn checked_bearer(expected: String, url: String, bearer: String) -> BearerCheckOutcome {
-    if crate::session::fetch_environment_id(&url).await.as_deref() == Some(expected.as_str()) {
-        check_bearer_session(&url, &bearer).await
-    } else {
-        // The connection repeats the descriptor check and reports a mismatch before authentication.
-        BearerCheckOutcome::Unreachable
-    }
-}
 
 const CLONE_READY_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_TASKS_LIMIT: u32 = 100;
@@ -808,7 +798,8 @@ pub enum FfiOrbitProjectTarget {
     /// Start the thread inside an existing Orbit Instance environment (waking it if stopped).
     ExistingInstance {
         environment_id: String,
-        /// Cached bearer token for `environment_id`, if already paired in Keychain.
+        /// Ignored, kept for binding compatibility: the connection opens only with the held
+        /// session the Hub confirms.
         cached_bearer: Option<String>,
     },
 }
@@ -2107,77 +2098,41 @@ impl OrbitCore {
 
     /// [`OrbitCore::connect_environment`] for an environment whose Instance the caller knows:
     /// a hold Operation must then name that Instance.
+    ///
+    /// The connection opens only with the held session the Hub confirms now
+    /// ([`OrbitFleetClient::resolve_environment_connect_for`]). A saved bearer never stands in.
     pub(crate) async fn connect_environment_for(
         &self,
         server_id: String,
         instance_id: Option<i64>,
-        cached_bearer: Option<String>,
         listener: Arc<dyn CoreListener>,
     ) -> Result<Arc<ConnCore>, FfiError> {
-        let expected = server_id.clone();
-        self.connect_environment_with_probe(
-            server_id,
-            instance_id,
-            cached_bearer,
-            listener,
-            move |url, bearer| checked_bearer(expected, url, bearer),
-        )
-        .await
-    }
-
-    async fn connect_environment_with_probe<F, Fut>(
-        &self,
-        server_id: String,
-        instance_id: Option<i64>,
-        cached_bearer: Option<String>,
-        listener: Arc<dyn CoreListener>,
-        verify_bearer: F,
-    ) -> Result<Arc<ConnCore>, FfiError>
-    where
-        F: FnOnce(String, String) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = BearerCheckOutcome> + Send + 'static,
-    {
         let fleet = self.fleet_client();
         let request = HeldSessionRequest::new(server_id.clone()).with_instance_id(instance_id);
         let plan = self
             .spawn_cancellable_on_rt(async move {
                 fleet
-                    .resolve_environment_connect_for(
-                        request,
-                        cached_bearer.as_deref(),
-                        verify_bearer,
-                    )
+                    .resolve_environment_connect_for(request)
                     .await
                     .map_err(FfiError::from)
             })
             .await?;
-
-        let (server_url, credential) = match plan {
-            EnvironmentConnectPlan::ReuseBearer { server_url, bearer } => {
-                (server_url, FfiCredential::Bearer { token: bearer })
-            }
-            EnvironmentConnectPlan::PairWithCode {
-                server_url,
-                pairing_code,
-                ..
-            } => (
-                server_url,
-                FfiCredential::PairingCode { code: pairing_code },
-            ),
-        };
-        ConnCore::start(server_url, credential, listener, Some(server_id))
+        let (server_url, token) = plan.into_parts();
+        ConnCore::start(
+            server_url.to_string(),
+            FfiCredential::Bearer { token },
+            listener,
+            Some(server_id),
+        )
     }
 
-    async fn connect_primary_agent_with_probe<F, Fut>(
+    /// Selects the primary Node and connects once the Hub confirms its held session. `saved`
+    /// only says which granted Node the device used last; its bearer never opens a connection.
+    async fn connect_primary_agent_confirmed(
         &self,
-        saved: Option<FfiOrbitSession>,
+        saved_server_id: Option<String>,
         listener: Arc<dyn CoreListener>,
-        verify_bearer: F,
-    ) -> FfiOrbitConnectOutcome
-    where
-        F: FnOnce(String, String) -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = BearerCheckOutcome> + Send + 'static,
-    {
+    ) -> FfiOrbitConnectOutcome {
         let profile = self.profile_client();
         let client = self.fleet_client();
         let feed = Arc::clone(&self.profile_channels);
@@ -2199,7 +2154,7 @@ impl OrbitCore {
                             && !node.cleanup_pending
                             && node.status == OrbitTargetStatus::Registered
                     };
-                    if let Some(saved_id) = saved.as_ref().map(|s| s.server_id.as_str())
+                    if let Some(saved_id) = saved_server_id.as_deref()
                         && let Some(matched) = fleet
                             .nodes
                             .iter()
@@ -2217,120 +2172,25 @@ impl OrbitCore {
                         })
                         .cloned()
                 }),
+            // Without the Hub there is no confirmation: a saved session opens nothing.
             Err(err) => {
-                // Only a Gateway that can't be reached falls back to the saved session; one that
-                // answers and refuses this device must not be bypassed.
-                let unreachable = matches!(
-                    err,
-                    FfiError::Orbit {
-                        reason: FfiOrbitErrorReason::Unreachable,
-                        ..
-                    }
-                );
-                if let Some(saved) = saved.filter(|_| unreachable) {
-                    return match ConnCore::start(
-                        saved.server_url.clone(),
-                        FfiCredential::Bearer {
-                            token: saved.bearer,
-                        },
-                        listener,
-                        Some(saved.server_id.clone()),
-                    ) {
-                        Ok(core) => FfiOrbitConnectOutcome::Connected {
-                            core,
-                            label: saved.server_url.clone(),
-                            server_id: saved.server_id,
-                            server_url: saved.server_url,
-                        },
-                        Err(_) => {
-                            orbit_connect_failure(&err, FfiOrbitConnectFailure::GatewayUnreachable)
-                        }
-                    };
-                }
                 return orbit_connect_failure(&err, FfiOrbitConnectFailure::GatewayUnreachable);
             }
         };
         let Some(target) = target else {
-            // Omega lists Instances with Conn endpoints. A previously saved primary Node
-            // still connects directly using its own URL and credential.
-            if let Some(saved) = saved {
-                let (url, bearer) = (saved.server_url.clone(), saved.bearer.clone());
-                let verified = self
-                    .spawn_on_rt(async move { Ok(verify_bearer(url, bearer).await) })
-                    .await;
-                if matches!(verified, Ok(BearerCheckOutcome::Rejected)) {
-                    return FfiOrbitConnectOutcome::failed(
-                        FfiOrbitConnectFailure::PairingRefused,
-                        None,
-                    );
-                }
-                return match ConnCore::start(
-                    saved.server_url.clone(),
-                    FfiCredential::Bearer {
-                        token: saved.bearer,
-                    },
-                    listener,
-                    Some(saved.server_id.clone()),
-                ) {
-                    Ok(core) => FfiOrbitConnectOutcome::Connected {
-                        core,
-                        label: saved.server_url.clone(),
-                        server_id: saved.server_id,
-                        server_url: saved.server_url,
-                    },
-                    Err(error) => {
-                        orbit_connect_failure(&error, FfiOrbitConnectFailure::PairingRefused)
-                    }
-                };
-            }
+            // The Hub grants no Node: a saved one is no longer this device's to open.
             return FfiOrbitConnectOutcome::failed(FfiOrbitConnectFailure::NoAgentNode, None);
         };
-
-        let cached_bearer = saved
-            .filter(|s| s.server_id == target.server_id)
-            .map(|s| s.bearer);
         let label = target.display_title();
         let server_id = target.server_id.clone();
-        let fleet = self.fleet_client();
-        let request = HeldSessionRequest::new(server_id).with_instance_id(target.instance_id());
-        let plan = self
-            .spawn_cancellable_on_rt(async move {
-                fleet
-                    .resolve_environment_connect_for(
-                        request,
-                        cached_bearer.as_deref(),
-                        verify_bearer,
-                    )
-                    .await
-                    .map_err(FfiError::from)
-            })
-            .await;
-        let (server_url, credential) = match plan {
-            Ok(EnvironmentConnectPlan::ReuseBearer { server_url, bearer }) => {
-                (server_url, FfiCredential::Bearer { token: bearer })
-            }
-            Ok(EnvironmentConnectPlan::PairWithCode {
-                server_url,
-                pairing_code,
-                ..
-            }) => (
-                server_url,
-                FfiCredential::PairingCode { code: pairing_code },
-            ),
-            Err(err) => {
-                return orbit_connect_failure(&err, FfiOrbitConnectFailure::PairingRefused);
-            }
-        };
-        match ConnCore::start(
-            server_url.clone(),
-            credential,
-            listener,
-            Some(target.server_id.clone()),
-        ) {
+        match self
+            .connect_environment_for(server_id.clone(), target.instance_id(), listener)
+            .await
+        {
             Ok(core) => FfiOrbitConnectOutcome::Connected {
+                server_url: core.server_url(),
                 core,
-                server_id: target.server_id,
-                server_url,
+                server_id,
                 label,
             },
             Err(err) => orbit_connect_failure(&err, FfiOrbitConnectFailure::PairingRefused),
@@ -2421,34 +2281,29 @@ impl OrbitCore {
         .await
     }
 
-    /// Connects with a valid saved bearer or retrieves the environment's held session.
+    /// Connects with the held session the Hub confirms for `server_id`. `cached_bearer` is
+    /// ignored and kept only for binding compatibility: a saved bearer never opens a connection.
     pub async fn connect_environment(
         &self,
         server_id: String,
         cached_bearer: Option<String>,
         listener: Arc<dyn CoreListener>,
     ) -> Result<Arc<ConnCore>, FfiError> {
-        self.connect_environment_for(server_id, None, cached_bearer, listener)
+        drop(cached_bearer);
+        self.connect_environment_for(server_id, None, listener)
             .await
     }
 
     /// The app's launch path (`docs/scope.md` §5.4): selects the primary `agent`-role Node and
-    /// connects to it, reusing `saved` when it belongs to that Node and the server still accepts
-    /// it, else minting a fresh pairing through the Gateway. When the Gateway can't be read but
-    /// `saved` exists, connects with `saved` directly, as a plain saved connection would.
+    /// connects once the Hub confirms its held session. `saved` only breaks a tie between granted
+    /// Nodes; its bearer never opens a connection, also when the Gateway can't be read.
     pub async fn connect_primary_agent(
         &self,
         saved: Option<FfiOrbitSession>,
         listener: Arc<dyn CoreListener>,
     ) -> FfiOrbitConnectOutcome {
-        let expected = saved
-            .as_ref()
-            .map(|s| s.server_id.clone())
-            .unwrap_or_default();
-        self.connect_primary_agent_with_probe(saved, listener, move |url, bearer| {
-            checked_bearer(expected, url, bearer)
-        })
-        .await
+        self.connect_primary_agent_confirmed(saved.map(|s| s.server_id), listener)
+            .await
     }
 
     /// Wakes a stopped Orbit Instance (`POST /api/v1/instances/{instance_id}/wake`).
@@ -2661,8 +2516,9 @@ impl OrbitCore {
     }
 
     /// Starts a General (unbound) thread on the primary Orbit `agent`-role Node:
-    /// resolves `primary_agent()`, connects `ConnCore` (reusing `cached_bearer` or minting a
-    /// pairing once), ensures the agent node's scratch project (`projects.ensureScratch`), and
+    /// resolves `primary_agent()`, connects `ConnCore` once the Hub confirms its held session
+    /// (`cached_bearer` is ignored, kept for binding compatibility), ensures the agent node's
+    /// scratch project (`projects.ensureScratch`), and
     /// launches the thread via `orchestration.launchThread`.
     ///
     /// # Errors
@@ -2761,7 +2617,6 @@ impl OrbitCore {
                     .connect_environment_for(
                         prepared.environment_id.clone(),
                         prepared.instance_id,
-                        None,
                         listener,
                     )
                     .await?;
@@ -2784,7 +2639,8 @@ impl OrbitCore {
             }
             FfiOrbitProjectTarget::ExistingInstance {
                 environment_id,
-                cached_bearer,
+                // A saved bearer never opens a connection: only the Hub's held session does.
+                cached_bearer: _,
             } => {
                 let fleet_client = self.fleet_client();
                 let env_id_lookup = environment_id.clone();
@@ -2824,12 +2680,7 @@ impl OrbitCore {
                 }
 
                 let core = self
-                    .connect_environment_for(
-                        environment_id.clone(),
-                        instance_id,
-                        cached_bearer,
-                        listener,
-                    )
+                    .connect_environment_for(environment_id.clone(), instance_id, listener)
                     .await?;
                 let clone_project_id = core
                     .wait_for_project(ORBIT_CLONE_WORKSPACE, CLONE_READY_TIMEOUT)
@@ -3784,7 +3635,6 @@ pub(crate) mod tests {
         let core = futures::executor::block_on(orbit.connect_environment_for(
             "env-feature".to_owned(),
             Some(1),
-            None,
             listener.clone(),
         ))
         .expect("connect after the hold");
@@ -3813,7 +3663,6 @@ pub(crate) mod tests {
                 futures::executor::block_on(orbit.connect_environment_for(
                     "env-feature".to_owned(),
                     instance_id,
-                    None,
                     Arc::new(TestCoreListener::default()),
                 ))
                 .expect_err("no session")
@@ -3994,11 +3843,9 @@ pub(crate) mod tests {
         ];
         for (name, handler, expected) in cases {
             let orbit = OrbitCore::with_transport(MockGateway::new(handler)).expect("core");
-            let outcome = futures::executor::block_on(orbit.connect_primary_agent_with_probe(
-                None,
-                Arc::new(TestCoreListener::default()),
-                |_, _| async { BearerCheckOutcome::Valid },
-            ));
+            let outcome = futures::executor::block_on(
+                orbit.connect_primary_agent(None, Arc::new(TestCoreListener::default())),
+            );
             assert_eq!(failure_reason(outcome), expected, "{name}");
         }
 
@@ -4007,19 +3854,60 @@ pub(crate) mod tests {
             gateway_error(403, "peer.identity_unknown")
         }))
         .expect("core");
-        let outcome = futures::executor::block_on(orbit.connect_primary_agent_with_probe(
+        let outcome = futures::executor::block_on(orbit.connect_primary_agent(
             Some(FfiOrbitSession {
                 server_id: "node-agent".to_owned(),
                 server_url: "http://127.0.0.1:9".to_owned(),
                 bearer: "good-bearer".to_owned(),
             }),
             Arc::new(TestCoreListener::default()),
-            |_, _| async { BearerCheckOutcome::Valid },
         ));
         assert_eq!(
             failure_reason(outcome),
             FfiOrbitConnectFailure::NotANode,
             "a 403 with a saved session still says not an Orbit Node"
+        );
+
+        // Without Hub confirmation a saved session opens nothing: not when the Gateway is down,
+        // and not when the Hub grants no Node.
+        let saved = || {
+            Some(FfiOrbitSession {
+                server_id: "node-agent".to_owned(),
+                server_url: "http://127.0.0.1:9".to_owned(),
+                bearer: "good-bearer".to_owned(),
+            })
+        };
+        let down = OrbitCore::with_transport(MockGateway::new(|_| {
+            Err(GatewayError::Network("connection refused".to_owned()))
+        }))
+        .expect("core");
+        let outcome = futures::executor::block_on(
+            down.connect_primary_agent(saved(), Arc::new(TestCoreListener::default())),
+        );
+        assert_eq!(
+            failure_reason(outcome),
+            FfiOrbitConnectFailure::GatewayUnreachable,
+            "an unreachable Gateway never falls back to the saved bearer"
+        );
+        let no_node = OrbitCore::with_transport(MockGateway::new(|req| match req.path.as_str() {
+            "/me" => Ok(GatewayResponse {
+                status: 200,
+                body: json!({"data":{"name":"phone","profile":null}}).to_string(),
+            }),
+            "/nodes" | "/instances" | "/projects" => Ok(GatewayResponse {
+                status: 200,
+                body: json!({"data":[]}).to_string(),
+            }),
+            other => panic!("unexpected path: {other}"),
+        }))
+        .expect("core");
+        let outcome = futures::executor::block_on(
+            no_node.connect_primary_agent(saved(), Arc::new(TestCoreListener::default())),
+        );
+        assert_eq!(
+            failure_reason(outcome),
+            FfiOrbitConnectFailure::NoAgentNode,
+            "a Node the Hub no longer grants is not opened with its saved bearer"
         );
     }
 
@@ -4114,7 +4002,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn saved_primary_node_connects_when_omega_has_no_node_conn_endpoint() {
+    fn a_saved_primary_node_omega_no_longer_grants_stays_closed() {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -4149,15 +4037,15 @@ pub(crate) mod tests {
             }),
             listener.clone(),
         ));
-        let FfiOrbitConnectOutcome::Connected {
-            core, server_id, ..
-        } = outcome
-        else {
-            panic!("expected saved node to connect: {outcome:?}");
-        };
-        assert_eq!(server_id, "node-agent");
-        assert!(listener.wait_for(Duration::from_secs(5), |state| state.connected));
-        core.disconnect();
+        assert_eq!(
+            failure_reason(outcome),
+            FfiOrbitConnectFailure::NoAgentNode,
+            "without the Hub's held session the saved bearer opens nothing"
+        );
+        assert!(
+            !listener.wait_for(Duration::from_millis(300), |state| state.connected),
+            "the saved Node never connected"
+        );
         task.abort();
     }
 

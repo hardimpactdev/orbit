@@ -51,9 +51,8 @@ pub use documents::{
     OrbitDocument, OrbitDocumentBody, OrbitDocumentError, OrbitDocumentFormat, OrbitDocumentsClient,
 };
 pub use fleet::{
-    BearerCheckOutcome, EnvironmentConnectPlan, OrbitFleet, OrbitFleetClient, OrbitHeldSession,
-    OrbitPairingTicket, OrbitServerTarget, OrbitTargetKind, OrbitTargetStatus,
-    check_bearer_session, select_primary_agent_node,
+    EnvironmentConnectPlan, OrbitFleet, OrbitFleetClient, OrbitHeldSession, OrbitPairingTicket,
+    OrbitServerTarget, OrbitTargetKind, OrbitTargetStatus, select_primary_agent_node,
 };
 pub use gateway::{
     DEFAULT_ORBIT_GATEWAY_URL, GatewayError, GatewayRequest, GatewayResponse, GatewayTransport,
