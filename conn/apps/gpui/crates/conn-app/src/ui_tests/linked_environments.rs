@@ -1770,37 +1770,39 @@ fn pull_request_tab_routing_from_the_tasks_panel_payload(cx: &mut TestAppContext
     validate_host_action(&capabilities, &action).expect("the bridge accepts it");
     cx.update(|cx| {
         right_panel.update(cx, |panel, cx| {
-            panel.dispatch_host_action_for_test(&action, cx)
+            assert!(
+                !panel.addon_mounted_for_test(crate::panels::addons::PULL_REQUEST_ADDON_ID),
+                "the Pull requests panel starts cold"
+            );
+            panel.dispatch_host_action_for_test(&action, cx);
+            // Cold: the exact pull request waits for the panel.
+            let (tool, args) = panel
+                .pending_pr_command_args_for_test()
+                .expect("a cold Pull requests tab queues the command");
+            assert_eq!(tool, "open_pull_request");
+            assert_eq!(args["host"], "github.com");
+            assert_eq!(args["repository"], "hardimpactdev/orbit");
+            assert_eq!(args["number"], 536);
+            assert_eq!(
+                args["url"],
+                "https://github.com/hardimpactdev/orbit/pull/536"
+            );
+            assert_eq!(panel.tab(), conn_state::RightPanelTab::PullRequests);
         });
-    });
-    cx.read(|cx| {
-        let panel = right_panel.read(cx);
-        assert_eq!(panel.tab(), conn_state::RightPanelTab::PullRequests);
-        let (tool, args) = panel
-            .pending_pr_command_args_for_test()
-            .expect("a cold Pull requests tab queues the command");
-        assert_eq!(tool, "open_pull_request");
-        assert_eq!(args["host"], "github.com");
-        assert_eq!(args["repository"], "hardimpactdev/orbit");
-        assert_eq!(args["number"], 536);
-        assert_eq!(
-            args["url"],
-            "https://github.com/hardimpactdev/orbit/pull/536"
-        );
     });
     assert!(
         crate::panels::external_opens::take().is_empty(),
         "a pull request never falls back to the system browser"
     );
 
-    // Showing the tab mounts the panel, which consumes the queued command.
-    cx.update(|cx| {
-        app.update(cx, |app, cx| {
-            app.select_right_panel_tab(conn_state::RightPanelTab::PullRequests, cx);
-        });
-    });
+    // The app shows the tab, which mounts the panel and consumes the queued command.
     crate::ui_tests::render_twice(cx, window);
     cx.read(|cx| {
+        let app = app.read(cx);
+        assert_eq!(
+            app.layout().right_panel_tab,
+            conn_state::RightPanelTab::PullRequests
+        );
         let panel = right_panel.read(cx);
         assert!(panel.addon_mounted_for_test(crate::panels::addons::PULL_REQUEST_ADDON_ID));
         assert_eq!(
