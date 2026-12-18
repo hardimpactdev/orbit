@@ -650,7 +650,7 @@ jobs:
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           fi
           rustup show active-toolchain
-      - uses: taiki-e/install-action@0cccd59f03b32c54f0db097c518c320bfc8c73b3 # v2.71.1
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         if: runner.environment == 'github-hosted'
         with:
           tool: nextest,mold
@@ -845,7 +845,7 @@ jobs:
             mkdir -p "$warm_dir"
           fi
           echo "CARGO_TARGET_DIR=$warm_dir" >> "$GITHUB_ENV"
-      - uses: taiki-e/install-action@0cccd59f03b32c54f0db097c518c320bfc8c73b3 # v2.71.1
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         if: runner.environment == 'github-hosted'
         with:
           tool: mold
