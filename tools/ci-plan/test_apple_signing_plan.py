@@ -722,15 +722,14 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual(sel.unknown, [])
                 self.assertTrue(out["agent_changed"])
                 self.assertTrue(out["macos_agent"])
-                # The Hub links orbit-agent (the in-process nats relocation handoff), so it embeds these too.
-                self.assertTrue(out["gateway_changed"])
-                self.assertEqual(orbit.releases, ["orbit-gateway", "orbit-agent"])
+                self.assertFalse(out["gateway_changed"])
+                self.assertEqual(orbit.releases, ["orbit-agent"])
                 self.assertIn("orbit-agent", orbit.packages)
                 self.assertEqual(set(json.loads(out["selected"])), expected)
                 rs_out = rs.select(ROOT, [path], base="HEAD")
                 self.assertEqual(rs_out["uncertainties"], [])
-                self.assertEqual(set(rs_out["artifacts"]), {rs.HUB, rs.TECHNICIAN_LINUX, rs.TECHNICIAN_DARWIN})
-                self.assertEqual(rs_out["current_releases"], [rs.HUB, rs.TECHNICIAN_LINUX, rs.TECHNICIAN_DARWIN])
+                self.assertEqual(set(rs_out["artifacts"]), {rs.TECHNICIAN_LINUX, rs.TECHNICIAN_DARWIN})
+                self.assertEqual(rs_out["current_releases"], [rs.TECHNICIAN_LINUX, rs.TECHNICIAN_DARWIN])
 
 
 if __name__ == "__main__":
