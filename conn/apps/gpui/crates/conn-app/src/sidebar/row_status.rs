@@ -3,15 +3,17 @@
 //!
 //! Priority, highest first (Nick, 2026-12-06):
 //! 1. Disconnected: the row's environment is switched on but lost, so every other status is stale.
-//! 2. Approval, then Question: what the user owes. Both stay pending in state; the row shows the
-//!    approval first and the question once the approval is answered.
-//! 3. The goal's own state, when the thread pursues a `/goal`.
-//! 4. Failed, then the waits, Working and an unseen Done.
+//! 2. The thread's attention, by `conn-state`'s shared ladder ([`row_attention`]), which the
+//!    iPhone app reads too: approval, then question, then the goal's state, then failed, the
+//!    waits, working and an unseen done. Only the labels, glyphs and colours live here.
+//!
+//! [`row_attention`]: conn_state::sidebar_rows::row_attention
 
 use std::collections::HashSet;
 
-use conn_contract::OrchestrationV2ProviderGoalStatus as GoalWire;
 use conn_state::environments::Origins;
+pub(crate) use conn_state::sidebar_rows::{GoalState as GoalBadge, thread_goal};
+use conn_state::sidebar_rows::{RowAttention, row_attention};
 use conn_state::{PendingSubagentRequest, ThreadShell};
 use conn_theme::{Rgba, Tokens};
 
@@ -28,23 +30,6 @@ pub(crate) enum RowStatus {
     Input,
     Failed,
     Done,
-}
-
-/// The goal's state as its row shows it (`goalBadge` in the lab).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum GoalBadge {
-    /// A run works toward the goal: pink, turning.
-    Checking,
-    /// Set, with no run working on it: pink, still.
-    Active,
-    Paused,
-    /// Codex stopped on its usage or token budget.
-    Limited,
-    /// Met, and not seen since: it goes once the thread is opened, like an unread Done.
-    Met,
-    Blocked,
-    /// The goal's run failed.
-    RunFailed,
 }
 
 impl RowStatus {
@@ -133,84 +118,34 @@ pub(crate) fn resolve_row_status(thread: &ThreadShell) -> Option<RowStatus> {
     resolve_listed_row_status(thread, None)
 }
 
-/// Port of `resolveSidebarThreadStatus` plus the unseen-completion `Done` pill
-/// (`hasUnseenCompletion`: the latest run completed after the last visit) and the goal's state.
-/// What a subagent, side chat or delegated task asks of the user counts as the thread's own
-/// request (`pendingSubagentRequest`). A lost connection is no property of the thread; the
-/// sidebar puts it first ([`Offline`]).
+/// The row's status by `conn-state`'s shared [`row_attention`] ladder. What a subagent, side
+/// chat or delegated task asks of the user counts as the thread's own request
+/// (`pendingSubagentRequest`). A lost connection is no property of the thread; the sidebar puts
+/// it first ([`Offline`]).
 #[must_use]
 pub(crate) fn resolve_listed_row_status(
     thread: &ThreadShell,
     subagent: Option<PendingSubagentRequest>,
 ) -> Option<RowStatus> {
-    use conn_contract::OrchestrationV2PendingRuntimeRequestSummaryKind as Kind;
-    use conn_contract::OrchestrationV2ShellThreadStatus as Status;
-    let own = thread.pending_runtime_request.as_ref().map(|r| r.kind);
-    if subagent == Some(PendingSubagentRequest::Approval)
-        || own.is_some_and(|kind| !matches!(kind, Kind::UserInput | Kind::AuthRefresh))
-    {
-        return Some(RowStatus::Approval);
-    }
-    if subagent == Some(PendingSubagentRequest::UserInput) || own == Some(Kind::UserInput) {
-        return Some(RowStatus::Input);
-    }
-    if let Some(goal) = goal_badge(thread) {
-        return Some(RowStatus::Goal(goal));
-    }
-    // Work the agent waits on (a subagent, a background task) parks the thread at `idle`, which
-    // reads as Waiting whatever its run says (`shellRuntime` `parkAtIdle`).
-    if conn_state::sidebar_rows::parks_at_idle(thread) {
-        return Some(RowStatus::Waiting);
-    }
-    if thread.status == Status::Failed {
-        return Some(RowStatus::Failed);
-    }
-    if thread.status == Status::Waiting
-        || thread.blocked_on_thread_wait == Some(true) && thread.status == Status::Running
-    {
-        return Some(RowStatus::Waiting);
-    }
-    if conn_state::thread_details::shell_thread_live(thread) {
-        return Some(RowStatus::Working);
-    }
-    has_unseen_completion(thread).then_some(RowStatus::Done)
+    row_attention(thread, subagent).map(RowStatus::from)
 }
 
-/// The goal's state on the row, as the strip above the composer reads it (`goal_banner`):
-/// `None` without a goal, for a cleared one, and for a met goal once the thread was seen.
-#[must_use]
-pub(crate) fn goal_badge(thread: &ThreadShell) -> Option<GoalBadge> {
-    use conn_contract::OrchestrationV2ShellThreadStatus as Status;
-    let goal = thread_goal(thread)?;
-    Some(match goal.status {
-        GoalWire::Active if conn_state::thread_details::shell_thread_live(thread) => {
-            GoalBadge::Checking
+impl From<RowAttention> for RowStatus {
+    fn from(attention: RowAttention) -> Self {
+        match attention {
+            RowAttention::Approval => Self::Approval,
+            RowAttention::Question => Self::Input,
+            RowAttention::Goal(goal) => Self::Goal(goal),
+            RowAttention::Failed => Self::Failed,
+            RowAttention::Waiting => Self::Waiting,
+            RowAttention::Working => Self::Working,
+            RowAttention::Done => Self::Done,
         }
-        GoalWire::Active if thread.status == Status::Failed => GoalBadge::RunFailed,
-        GoalWire::Active => GoalBadge::Active,
-        GoalWire::Paused => GoalBadge::Paused,
-        GoalWire::Blocked => GoalBadge::Blocked,
-        GoalWire::UsageLimited | GoalWire::BudgetLimited => GoalBadge::Limited,
-        // A met goal is news until the thread is opened, then the row goes quiet.
-        GoalWire::Complete => return has_unseen_completion(thread).then_some(GoalBadge::Met),
-    })
+    }
 }
 
-/// The thread's `/goal`, when it has one with an objective.
-#[must_use]
-pub(crate) fn thread_goal(
-    thread: &ThreadShell,
-) -> Option<&conn_contract::OrchestrationV2ProviderGoal> {
-    thread
-        .goal
-        .as_ref()
-        .and_then(Option::as_ref)
-        .filter(|goal| !goal.objective.trim().is_empty())
-}
-
-/// `hasUnseenCompletion`: completion after the last visit (never for unvisited threads).
-#[must_use]
-pub(crate) fn has_unseen_completion(thread: &ThreadShell) -> bool {
+#[cfg(test)]
+fn has_unseen_completion(thread: &ThreadShell) -> bool {
     conn_state::sidebar_rows::has_unseen_completion(thread)
 }
 
@@ -365,6 +300,58 @@ mod tests {
             },
             Some(RowStatus::Disconnected),
         );
+    }
+
+    /// `conn-state`'s shared attention and goal replay, read through desktop's row status.
+    const ATTENTION_FIXTURE: &str = include_str!(
+        "../../../../../../crates/conn-state/tests/fixtures/sidebar_attention_goal.json"
+    );
+
+    fn row_name(status: Option<RowStatus>) -> Option<&'static str> {
+        Some(match status? {
+            RowStatus::Approval => "approval",
+            RowStatus::Input => "question",
+            RowStatus::Goal(GoalBadge::Checking) => "goal_checking",
+            RowStatus::Goal(GoalBadge::Active) => "goal_active",
+            RowStatus::Goal(GoalBadge::Paused) => "goal_paused",
+            RowStatus::Goal(GoalBadge::Limited) => "goal_limited",
+            RowStatus::Goal(GoalBadge::Met) => "goal_met",
+            RowStatus::Goal(GoalBadge::Blocked) => "goal_blocked",
+            RowStatus::Goal(GoalBadge::RunFailed) => "goal_run_failed",
+            RowStatus::Failed => "failed",
+            RowStatus::Waiting => "waiting",
+            RowStatus::Working => "working",
+            RowStatus::Done => "done",
+            RowStatus::Disconnected => "disconnected",
+        })
+    }
+
+    #[test]
+    fn row_status_replays_the_shared_attention_and_goal_fixture() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(ATTENTION_FIXTURE).expect("fixture is JSON");
+        let cases = fixture["cases"].as_array().expect("fixture has cases");
+        assert!(cases.len() >= 40, "the fixture covers the whole ladder");
+        for case in cases {
+            let name = case["name"].as_str().expect("case name");
+            let mut value = fixture["base"].clone();
+            for (key, patch) in case["thread"].as_object().expect("thread patch") {
+                value[key] = patch.clone();
+            }
+            let thread: ThreadShell = serde_json::from_value(value)
+                .unwrap_or_else(|error| panic!("{name} does not decode: {error}"));
+            let subagent = match case["child"].as_str() {
+                None => None,
+                Some("approval") => Some(PendingSubagentRequest::Approval),
+                Some("user_input") => Some(PendingSubagentRequest::UserInput),
+                Some(other) => panic!("{name}: unknown child request {other}"),
+            };
+            assert_eq!(
+                row_name(resolve_listed_row_status(&thread, subagent)),
+                case["expect"].as_str(),
+                "case {name}"
+            );
+        }
     }
 
     #[test]
