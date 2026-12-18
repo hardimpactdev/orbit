@@ -1764,7 +1764,9 @@ fn dispatch_inner<'a>(
                                 crate::roles::TurnState::Refused,
                             )
                             .await?;
-                        } else if has_saved_prompt && !conflict_round {
+                        }
+                        // A positive refusal, or a turn no automatic retry sends, waits for its operator.
+                        if refused.is_none() && has_saved_prompt && !conflict_round {
                             crate::retries::record(
                                 task,
                                 crate::retries::RetryKind::TurnDispatch,
@@ -1772,6 +1774,9 @@ fn dispatch_inner<'a>(
                                 None,
                             )
                             .await?;
+                        } else {
+                            crate::retries::done(task, crate::retries::RetryKind::TurnDispatch)
+                                .await?;
                         }
                         store::state(agent_id, AgentState::Failed).await?;
                         tasks_store::flag(
@@ -2994,6 +2999,14 @@ pub(crate) async fn dispatch_pending(task: i64) -> HostResult<bool> {
     }))
 }
 
+/// Whether `agent`'s turn `run` is still task `task`'s active, non-terminal accepted turn.
+pub(crate) async fn same_active_turn(task: i64, agent: i64, run: &str) -> HostResult<bool> {
+    Ok(store::workflow(task).await?.is_some_and(|workflow| {
+        matches!(&workflow.step, Step::Agent(active) if active.id == agent
+            && matches!(&active.turn, Turn::Accepted { run_id, terminal: false, .. } if run_id == run))
+    }))
+}
+
 /// Whether task `task`'s correction delivery waits for a Project check that never started ([`Recovery::Check`]).
 pub(crate) async fn check_start_pending(task: i64) -> HostResult<bool> {
     Ok(store::workflow(task).await?.is_some_and(|workflow| {
@@ -3334,6 +3347,10 @@ pub(crate) async fn reconcile_active_turn(
     };
 
     // 2. Unlocked remote probe: never hold the task lock across remote Conn RPCs.
+    let probed = crate::retries::Probed {
+        agent: coords.agent_id,
+        run: &coords.run_id,
+    };
     let probe = match (coords.instance_id, coords.conn_ref.as_ref()) {
         (None, _) => TurnProbe::MissingInstance,
         (Some(_), None) => TurnProbe::MissingThreadRef,
@@ -3342,7 +3359,7 @@ pub(crate) async fn reconcile_active_turn(
             .await?
         {
             TaskTurnStatus::Failed { message } => {
-                crate::retries::probe_answered(task, crate::retries::Running::No).await?;
+                crate::retries::probe_answered(task, probed, crate::retries::Running::No).await?;
                 TurnProbe::Failed(message)
             }
             TaskTurnStatus::Active {
@@ -3350,7 +3367,7 @@ pub(crate) async fn reconcile_active_turn(
                 line_diff,
                 activity,
             } => {
-                crate::retries::probe_answered(task, crate::retries::Running::Yes).await?;
+                crate::retries::probe_answered(task, probed, crate::retries::Running::Yes).await?;
                 if let Some(usage) = &mut usage {
                     crate::pricing::estimate_missing(usage, now).await?;
                 }
@@ -3362,7 +3379,7 @@ pub(crate) async fn reconcile_active_turn(
             }
             // Never a turn failure: the probes are counted, and enough of them in a row flag `node_offline`.
             TaskTurnStatus::Unknown | _ => {
-                crate::retries::probe_unknown(&**host, task, coords.instance_id).await?;
+                crate::retries::probe_unknown(&**host, task, coords.instance_id, probed).await?;
                 return Ok(false);
             }
         },
@@ -3792,22 +3809,37 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
                 }
             }
             Recovery::Check => {
+                // A waiting retry keeps its backoff and budget across a restart; a due one is claimed and counted.
+                match crate::retries::claim_check_start(&group, now).await? {
+                    crate::retries::CheckStart::Wait => continue,
+                    crate::retries::CheckStart::Spent => {
+                        settled.push(task);
+                        continue;
+                    }
+                    crate::retries::CheckStart::Run => {}
+                }
                 if let Some(pending) = pending_check(task).await? {
                     tracing::info!(task, "Starting the check of a correction delivery");
                     // A check that does not start now retries automatically; the other tasks still recover.
-                    if let Err(error) = check::start(host, task, pending).await {
-                        tracing::warn!(
-                            task,
-                            code = error.code,
-                            "The correction check did not start"
-                        );
-                        tasks::transaction(crate::retries::record(
-                            task,
-                            crate::retries::RetryKind::CheckStart,
-                            &error.message,
-                            None,
-                        ))
-                        .await?;
+                    match check::start(host, task, pending).await {
+                        Ok(()) => {
+                            crate::retries::done(task, crate::retries::RetryKind::CheckStart)
+                                .await?;
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                task,
+                                code = error.code,
+                                "The correction check did not start"
+                            );
+                            tasks::transaction(crate::retries::record(
+                                task,
+                                crate::retries::RetryKind::CheckStart,
+                                &error.message,
+                                None,
+                            ))
+                            .await?;
+                        }
                     }
                 }
             }

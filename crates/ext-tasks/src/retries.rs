@@ -168,22 +168,56 @@ pub(crate) async fn record(
     error: &str,
     node: Option<&str>,
 ) -> HostResult<()> {
+    upsert(task, kind, error, node, None).await
+}
+
+/// [`record`] for a resumed start, with the requested start policy its retry resumes with.
+pub(crate) async fn record_start(
+    task: i64,
+    error: &str,
+    node: Option<&str>,
+    policy: Option<&str>,
+) -> HostResult<()> {
+    upsert(task, RetryKind::Start, error, node, policy).await
+}
+
+async fn upsert(
+    task: i64,
+    kind: RetryKind,
+    error: &str,
+    node: Option<&str>,
+    policy: Option<&str>,
+) -> HostResult<()> {
     let next = Utc::now() + kind.policy().backoff(0);
     store::sql(
-        "INSERT INTO task_retries (task_id, kind, attempts, next_at, last_error, node)
-         VALUES (?1, ?2, 0, ?3, ?4, ?5)
+        "INSERT INTO task_retries (task_id, kind, attempts, next_at, last_error, node, start_policy)
+         VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6)
          ON CONFLICT (task_id, kind) DO UPDATE SET
-             last_error = excluded.last_error, node = COALESCE(excluded.node, task_retries.node)",
+             last_error = excluded.last_error, node = COALESCE(excluded.node, task_retries.node),
+             start_policy = COALESCE(excluded.start_policy, task_retries.start_policy)",
     )?
     .bind(task)
     .bind(kind.as_str())
     .bind(store::ts(next))
     .bind(error)
     .bind(node)
+    .bind(policy)
     .statement()
     .await
     .map_err(crate::database_error)?;
     Ok(())
+}
+
+/// The requested start policy `task`'s start retry resumes with.
+pub(crate) async fn start_policy(task: i64) -> HostResult<Option<String>> {
+    Ok(
+        store::sql("SELECT start_policy FROM task_retries WHERE task_id = ?1 AND kind = 'start'")?
+            .bind(task)
+            .scalar::<Option<String>>()
+            .await
+            .map_err(crate::database_error)?
+            .flatten(),
+    )
 }
 
 /// Drops every retry of `task`: a manual verb, a step that succeeded or the task's end.
@@ -208,6 +242,10 @@ async fn delete(task: i64, kind: RetryKind) -> HostResult<()> {
         .statement()
         .await
         .map_err(crate::database_error)?;
+    // A start that no longer retries resumes with no policy its failed attempt kept.
+    if kind == RetryKind::Start {
+        store::drop_kept_start_policy(task).await?;
+    }
     Ok(())
 }
 
@@ -222,7 +260,7 @@ pub(crate) struct Retry {
 }
 
 /// The rows due at `now`, oldest due first.
-async fn due(now: DateTime<Utc>) -> HostResult<Vec<Retry>> {
+pub(crate) async fn due(now: DateTime<Utc>) -> HostResult<Vec<Retry>> {
     let rows = store::sql(
         "SELECT task_id, kind, attempts, last_error, node FROM task_retries
          WHERE next_at <= ?1 ORDER BY next_at, task_id",
@@ -253,13 +291,27 @@ async fn due(now: DateTime<Utc>) -> HostResult<Vec<Retry>> {
 }
 
 /// The retry of `kind` that `task` waits for, if any.
-#[cfg(test)]
 pub(crate) async fn get(task: i64, kind: RetryKind) -> HostResult<Option<Retry>> {
+    read(task, kind, None).await
+}
+
+/// `task`'s retry of `kind` when it is due at `now`.
+async fn due_row(task: i64, kind: RetryKind, now: DateTime<Utc>) -> HostResult<Option<Retry>> {
+    read(task, kind, Some(now)).await
+}
+
+async fn read(
+    task: i64,
+    kind: RetryKind,
+    due_at: Option<DateTime<Utc>>,
+) -> HostResult<Option<Retry>> {
     store::sql(
-        "SELECT attempts, last_error, node FROM task_retries WHERE task_id = ?1 AND kind = ?2",
+        "SELECT attempts, last_error, node FROM task_retries
+         WHERE task_id = ?1 AND kind = ?2 AND (?3 IS NULL OR next_at <= ?3)",
     )?
     .bind(task)
     .bind(kind.as_str())
+    .bind(due_at.map(store::ts))
     .select_one()
     .await
     .map_err(crate::database_error)?
@@ -292,10 +344,25 @@ pub(crate) async fn tick(host: &Arc<dyn Host>) -> HostResult<()> {
 
 /// Runs every retry due at `now`, one task at a time. A task another step holds keeps its row for the next tick.
 pub(crate) async fn tick_at(host: &Arc<dyn Host>, now: DateTime<Utc>) -> HostResult<()> {
+    tick_due(host, now, Kinds::All).await
+}
+
+/// Which due rows a tick runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kinds {
+    All,
+    /// Every kind but the probe: a node's return already probed its active turns (`workflow::reconcile_on_node`).
+    ExceptProbes,
+}
+
+async fn tick_due(host: &Arc<dyn Host>, now: DateTime<Utc>, kinds: Kinds) -> HostResult<()> {
     if !host.extension_enabled(SLUG).await? {
         return Ok(());
     }
     for retry in due(now).await? {
+        if kinds == Kinds::ExceptProbes && retry.kind == RetryKind::Probe {
+            continue;
+        }
         if let Err(error) = Box::pin(run(host, &retry, now)).await {
             tracing::warn!(
                 task = retry.task,
@@ -308,8 +375,8 @@ pub(crate) async fn tick_at(host: &Arc<dyn Host>, now: DateTime<Utc>) -> HostRes
     Ok(())
 }
 
-/// Node `node`'s agent is back: its rows are due now, as are the start and wake rows of tasks without a node when
-/// `node` takes Linux task instances. Then every due row runs.
+/// Node `node`'s agent is back: its start and wake rows are due now, as are those of tasks without a node when `node`
+/// takes Linux task instances. Then every due row but the probes runs: the node's return already probed its turns.
 pub(crate) async fn tick_for_node(host: &Arc<dyn Host>, node: &str) -> HostResult<()> {
     if !host.extension_enabled(SLUG).await? {
         return Ok(());
@@ -318,7 +385,7 @@ pub(crate) async fn tick_for_node(host: &Arc<dyn Host>, node: &str) -> HostResul
     let now = Utc::now();
     store::sql(
         "UPDATE task_retries SET next_at = ?1
-         WHERE next_at > ?1 AND (node = ?2 OR (?3 AND node IS NULL AND kind IN ('start', 'wake')))",
+         WHERE next_at > ?1 AND kind IN ('start', 'wake') AND (node = ?2 OR (?3 AND node IS NULL))",
     )?
     .bind(store::ts(now))
     .bind(node)
@@ -326,7 +393,7 @@ pub(crate) async fn tick_for_node(host: &Arc<dyn Host>, node: &str) -> HostResul
     .statement()
     .await
     .map_err(crate::database_error)?;
-    tick_at(host, now).await
+    tick_due(host, now, Kinds::ExceptProbes).await
 }
 
 /// What the tick does with one due row, read under the task lock.
@@ -357,6 +424,10 @@ async fn verdict(task: &Row, kind: RetryKind) -> HostResult<Verdict> {
                 && binding.is_none_or(|binding| binding.instance_id.is_none())
         }
         RetryKind::Wake => {
+            // A wake that runs now settles the step; its own end clears or records the retry.
+            if store::wake_operation(task.id).await?.is_some() {
+                return Ok(Verdict::Wait);
+            }
             reason == Some(AttentionReason::WakeFailed) || workflow::publication_retry(task).await?
         }
         RetryKind::Publish => {
@@ -375,18 +446,28 @@ async fn verdict(task: &Row, kind: RetryKind) -> HostResult<Verdict> {
     Ok(if retry { Verdict::Retry } else { Verdict::Drop })
 }
 
-async fn run(host: &Arc<dyn Host>, retry: &Retry, now: DateTime<Utc>) -> HostResult<()> {
-    let id = retry.task;
+/// Runs one due row of the tick's `snapshot`. The row is read again under the task lock and claimed with a conditional
+/// update, so a tick that read it before another ran, pushed out or dropped it dispatches nothing.
+pub(crate) async fn run(
+    host: &Arc<dyn Host>,
+    snapshot: &Retry,
+    now: DateTime<Utc>,
+) -> HostResult<()> {
+    let id = snapshot.task;
     let lock = match host.try_lock(SLUG, &id.to_string()) {
         Ok(lock) => lock,
         Err(error) if error.code == "extension.busy" => return Ok(()),
         Err(error) => return Err(error),
     };
+    let Some(retry) = due_row(id, snapshot.kind, now).await? else {
+        return Ok(());
+    };
+    let retry = &retry;
     let Some(task) = store::get(id).await? else {
         return delete(id, retry.kind).await;
     };
     match verdict(&task, retry.kind).await? {
-        Verdict::Drop => return delete(id, retry.kind).await,
+        Verdict::Drop => return tasks::transaction(delete(id, retry.kind)).await,
         Verdict::Wait => return Ok(()),
         Verdict::Retry => {}
     }
@@ -400,18 +481,15 @@ async fn run(host: &Arc<dyn Host>, retry: &Retry, now: DateTime<Utc>) -> HostRes
     if retry.attempts >= policy.max_attempts {
         return exhausted(&task, retry).await;
     }
-    // Advanced before the attempt, so a failure that records again or a fast next tick never runs it twice.
+    // A wake that waits for a node task slot spends nothing; its slot's release runs it.
+    if retry.kind == RetryKind::Wake && store::wake_requested(id).await? {
+        return Ok(());
+    }
+    // Claimed before the attempt, so a failure that records again or another tick never runs it twice.
+    if !claim(retry, now).await? {
+        return Ok(());
+    }
     let attempts = retry.attempts + 1;
-    store::sql(
-        "UPDATE task_retries SET attempts = ?3, next_at = ?4 WHERE task_id = ?1 AND kind = ?2",
-    )?
-    .bind(id)
-    .bind(retry.kind.as_str())
-    .bind(i64::from(attempts))
-    .bind(store::ts(now + policy.backoff(attempts)))
-    .statement()
-    .await
-    .map_err(crate::database_error)?;
     tracing::info!(task = id, kind = %retry.kind, attempts, "Retrying a task step automatically");
     match retry.kind {
         // Each of these takes the task lock itself, so the tick lets go of it first.
@@ -429,7 +507,7 @@ async fn run(host: &Arc<dyn Host>, retry: &Retry, now: DateTime<Utc>) -> HostRes
         }
         RetryKind::Cleanup => {
             drop(lock);
-            crate::merged::schedule(id);
+            crate::merged::retry_cleanup(id);
         }
         RetryKind::Probe => {}
         // These run under the task lock, as the Gateway's start runs them.
@@ -448,6 +526,58 @@ async fn run(host: &Arc<dyn Host>, retry: &Retry, now: DateTime<Utc>) -> HostRes
         }
     }
     Ok(())
+}
+
+/// Counts one attempt of `retry` and moves its next one out, only while the row is as read and due at `now`. Answers
+/// whether this caller claimed it.
+async fn claim(retry: &Retry, now: DateTime<Utc>) -> HostResult<bool> {
+    let attempts = retry.attempts + 1;
+    let claimed = store::sql(
+        "UPDATE task_retries SET attempts = ?3, next_at = ?4
+         WHERE task_id = ?1 AND kind = ?2 AND attempts = ?5 AND next_at <= ?6",
+    )?
+    .bind(retry.task)
+    .bind(retry.kind.as_str())
+    .bind(i64::from(attempts))
+    .bind(store::ts(now + retry.kind.policy().backoff(attempts)))
+    .bind(i64::from(retry.attempts))
+    .bind(store::ts(now))
+    .update()
+    .await
+    .map_err(crate::database_error)?;
+    Ok(claimed == 1)
+}
+
+/// What the Gateway's start does with a correction delivery whose check never started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CheckStart {
+    /// Start it now: no retry waits, or a due one was claimed.
+    Run,
+    /// A retry waits for its backoff, or another caller claimed it.
+    Wait,
+    /// The retries are spent: the task is flagged for `task:start`.
+    Spent,
+}
+
+/// Claims the start of `task`'s correction check through its `check_start` retry, under the caller's task lock, so a
+/// Gateway restart keeps the retry's backoff and budget.
+pub(crate) async fn claim_check_start(task: &Row, now: DateTime<Utc>) -> HostResult<CheckStart> {
+    let kind = RetryKind::CheckStart;
+    if get(task.id, kind).await?.is_none() {
+        return Ok(CheckStart::Run);
+    }
+    let Some(retry) = due_row(task.id, kind, now).await? else {
+        return Ok(CheckStart::Wait);
+    };
+    if retry.attempts >= kind.policy().max_attempts {
+        exhausted(task, &retry).await?;
+        return Ok(CheckStart::Spent);
+    }
+    Ok(if claim(&retry, now).await? {
+        CheckStart::Run
+    } else {
+        CheckStart::Wait
+    })
 }
 
 /// Drops the row of a step that ran under the tick's lock once the task no longer fails that way.
@@ -488,6 +618,10 @@ async fn exhausted(task: &Row, retry: &Retry) -> HostResult<()> {
     tracing::warn!(task = task.id, kind = %retry.kind, "Automatic task retries are exhausted");
     tasks::transaction(async {
         delete(task.id, retry.kind).await?;
+        // A wake still waiting for a node task slot goes too: its release must not start a new budget.
+        if retry.kind == RetryKind::Wake {
+            store::clear_wake(task.id).await?;
+        }
         store::flag(task.id, reason, Some(&message), Utc::now()).await?;
         workflow::changed(task.id).await
     })
@@ -497,19 +631,37 @@ async fn exhausted(task: &Row, retry: &Retry) -> HostResult<()> {
 /// The message of a task whose node's Conn agent did not answer repeated probes.
 pub(crate) const NODE_OFFLINE_MESSAGE: &str = "The Conn agent of the task instance's node did not answer repeated probes of the running turn. Use task:start once the node is back online.";
 
-/// An active-turn probe of `task` that the node's Conn agent did not answer. The probes are counted; the last one the
-/// policy allows flags `node_offline` under the task lock (none while another step holds it) and drops the count. A
-/// task that already needs attention, `node_offline` included, counts nothing.
+/// The active turn a probe asked about: its agent and Conn run.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Probed<'a> {
+    pub agent: i64,
+    pub run: &'a str,
+}
+
+/// An active-turn probe of `task` that the node's Conn agent did not answer. Under the task lock (nothing is counted
+/// while another step holds it), and only while the probed turn is still the task's active turn and the task needs no
+/// attention, the probes are counted; the last one the policy allows flags `node_offline` and drops the count. A reply
+/// about an earlier turn changes nothing.
 pub(crate) async fn probe_unknown(
     host: &dyn Host,
     task: i64,
     instance: Option<i64>,
+    probed: Probed<'_>,
 ) -> HostResult<()> {
+    let _lock = match host.try_lock(SLUG, &task.to_string()) {
+        Ok(lock) => lock,
+        Err(error) if error.code == "extension.busy" => return Ok(()),
+        Err(error) => return Err(error),
+    };
     let Some(row) = store::get(task).await? else {
         return Ok(());
     };
     // A task that already needs attention, `node_offline` included, keeps its reason: nothing is counted.
-    if row.attention.is_some() {
+    if row.attention.is_some()
+        || row.ended_at.is_some()
+        || !tasks::status_of(&row)?.active()
+        || !workflow::same_active_turn(task, probed.agent, probed.run).await?
+    {
         return Ok(());
     }
     let node = match instance {
@@ -518,8 +670,8 @@ pub(crate) async fn probe_unknown(
     };
     let policy = RetryKind::Probe.policy();
     let next = Utc::now() + policy.backoff(0);
-    let attempts: i64 = tasks::transaction(async {
-        store::sql(
+    tasks::transaction(async {
+        let attempts = store::sql(
             "INSERT INTO task_retries (task_id, kind, attempts, next_at, last_error, node)
              VALUES (?1, 'probe', 1, ?2, 'unknown', ?3)
              ON CONFLICT (task_id, kind) DO UPDATE SET
@@ -532,48 +684,40 @@ pub(crate) async fn probe_unknown(
         .bind(node.as_deref())
         .scalar::<i64>()
         .await
-        .map_err(crate::database_error)
-        .map(Option::unwrap_or_default)
-    })
-    .await?;
-    if attempts < i64::from(policy.max_attempts) {
-        return Ok(());
-    }
-    let _lock = match host.try_lock(SLUG, &task.to_string()) {
-        Ok(lock) => lock,
-        Err(error) if error.code == "extension.busy" => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    tracing::warn!(
-        task,
-        node,
-        "The task instance's node did not answer repeated turn probes"
-    );
-    tasks::transaction(async {
-        delete(task, RetryKind::Probe).await?;
-        if store::get(task).await?.is_some_and(|row| {
-            row.ended_at.is_none()
-                && row.attention.is_none()
-                && tasks::status_of(&row).is_ok_and(TaskStatus::active)
-        }) {
-            store::flag(
-                task,
-                AttentionReason::NodeOffline,
-                Some(NODE_OFFLINE_MESSAGE),
-                Utc::now(),
-            )
-            .await?;
-            workflow::changed(task).await?;
+        .map_err(crate::database_error)?
+        .unwrap_or_default();
+        if attempts < i64::from(policy.max_attempts) {
+            return Ok(());
         }
-        Ok(())
+        tracing::warn!(
+            task,
+            node,
+            "The task instance's node did not answer repeated turn probes"
+        );
+        delete(task, RetryKind::Probe).await?;
+        store::flag(
+            task,
+            AttentionReason::NodeOffline,
+            Some(NODE_OFFLINE_MESSAGE),
+            Utc::now(),
+        )
+        .await?;
+        workflow::changed(task).await
     })
     .await
 }
 
-/// The node's Conn agent answered an active-turn probe of `task`: the count goes, and a `node_offline` flag clears when
-/// the turn is still running.
-pub(crate) async fn probe_answered(task: i64, running: Running) -> HostResult<()> {
+/// The node's Conn agent answered an active-turn probe of `task`: when the probed turn is still the active one, the
+/// count goes, and a `node_offline` flag clears when the turn is still running.
+pub(crate) async fn probe_answered(
+    task: i64,
+    probed: Probed<'_>,
+    running: Running,
+) -> HostResult<()> {
     tasks::transaction(async {
+        if !workflow::same_active_turn(task, probed.agent, probed.run).await? {
+            return Ok(());
+        }
         delete(task, RetryKind::Probe).await?;
         let offline = store::get(task).await?.is_some_and(|row| {
             row.attention
