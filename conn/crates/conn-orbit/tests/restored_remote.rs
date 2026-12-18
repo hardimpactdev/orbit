@@ -1,335 +1,413 @@
-//! A restored Orbit remote, kept alive by Orbit's reauthorization policy on Tokio's paused clock.
+//! A saved Orbit remote session connects only after the Hub confirms the matching held session.
 //!
-//! The policy is the one Desktop's linked environments follow (`connect_linked` and
-//! `repair_linked_environment` in `conn-app`): connect with the held session's bearer and
-//! `stop_on_auth_rejection`; when Station refuses that bearer (a 401/403 handshake or a
-//! `1008 access revoked` close), read the held session from the Hub again and connect with what
-//! it returns. When the Hub itself refuses (`403 node_access.required`), access is withdrawn:
-//! nothing more is attempted until a fresh authorization starts a new hold.
-//!
-//! The Hub is a scripted [`GatewayTransport`] behind the real [`OrbitFleetClient`] held-session
-//! read, and Station is the scripted fake from `conn-client`'s tests. Both run on one
-//! current-thread runtime, so "no further attempt" is checked across ten minutes of fake time.
+//! Mac and iPhone restore a saved Commander session through
+//! `OrbitFleetClient::resolve_environment_connect_for`. A fake Gateway answers from
+//! `contracts/conn-session.json` or in the same shape. A connection opens only with the plan the
+//! client returns. A saved bearer never opens one: no Hub answer other than the matching held
+//! session yields a plan, and the client sends nothing but the held-session read.
+
 #![expect(
+    clippy::unwrap_used,
     clippy::expect_used,
-    reason = "test setup panics when the fake Hub or Station misbehaves"
+    reason = "test helpers panic as the assertion"
 )]
 
-#[path = "../../conn-client/tests/support/station.rs"]
-mod station;
-
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use conn_client::{
-    AUTH_REJECTED_MESSAGE, ClientError, ClientEvent, Connection, ConnectionStatus, Credential,
-    ProtocolPreference, ServerConfig, StartOptions,
-};
-use conn_orbit::fleet::OrbitFleetClient;
 use conn_orbit::gateway::{
     BoxFuture, GatewayError, GatewayRequest, GatewayResponse, GatewayTransport,
 };
-use conn_orbit::{HeldSessionError, HeldSessionRequest};
-use serde_json::json;
-use station::{ACCESS_REVOKED, NODE_ACCESS_REQUIRED, PROBE, Station, UNAUTHORIZED, Visit};
-use tokio::sync::mpsc;
+use conn_orbit::{EnvironmentConnectPlan, HeldSessionRequest, OrbitFleetClient, ProfileError};
+use serde_json::{Value, json};
 
-const ENV: &str = "env-remote";
-const SESSION: &str = "/environments/env-remote/session";
-/// Longer than any reconnect backoff many times over.
-const QUIET: Duration = Duration::from_secs(600);
-const DISPATCH: &str = "orchestration.dispatchCommand";
+/// Orbit's reauthorization policy keeping a restored remote alive (plan 227, 2B-8).
+#[path = "restored_remote/reauthorization.rs"]
+mod reauthorization;
 
-/// What the Hub answers to a held-session read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Grant {
-    /// A fresh bearer for each read: `bearer-1`, `bearer-2`, …
-    Valid,
-    /// `403 node_access.required`.
-    Withdrawn,
+const ENV: &str = "env-default";
+const OTHER: &str = "env-other";
+const OP: &str = "00000000-0000-4000-8000-000000000001";
+/// The bearer a device saved from an earlier session. No answer may turn it into a connection.
+const SAVED_BEARER: &str = "saved-bearer-from-an-old-link";
+
+fn contract() -> Value {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../contracts/conn-session.json"
+    );
+    serde_json::from_str(&std::fs::read_to_string(path).expect("conn-session.json"))
+        .expect("the contract is JSON")
 }
 
-struct Hub {
-    station: url::Url,
-    grant: Mutex<Grant>,
-    reads: AtomicUsize,
+fn case(name: &str) -> Reply {
+    let contract = contract();
+    let status = u16::try_from(contract[name]["status"].as_u64().unwrap()).unwrap();
+    Reply::Answer(status, contract[name]["answer"].to_string())
 }
 
-impl Hub {
-    fn new(station: &Station) -> Arc<Self> {
-        Arc::new(Self {
-            station: station.url.clone(),
-            grant: Mutex::new(Grant::Valid),
-            reads: AtomicUsize::new(0),
-        })
+fn session_path(environment: &str) -> String {
+    format!("/environments/{environment}/session")
+}
+
+fn held(environment: &str, token: &str) -> Reply {
+    Reply::Answer(
+        200,
+        json!({"data": {
+            "environment_id": environment, "url": "http://10.44.0.5:3800",
+            "token_type": "Bearer", "access_token": token, "expires_at": null
+        }})
+        .to_string(),
+    )
+}
+
+fn refusal(status: u16, code: &str) -> Reply {
+    Reply::Answer(
+        status,
+        json!({"error": {"code": code, "message": "refused"}}).to_string(),
+    )
+}
+
+/// A hold Operation in the Gateway's shape with `status`.
+fn operation(status: &str) -> Value {
+    json!({"data": {
+        "id": OP, "node": "dev", "kind": "conn.session_hold",
+        "input": {"held_id": 1, "instance_id": 1, "consumer": "phone"},
+        "status": status, "result": null, "error": null, "error_code": null,
+        "created_at": "2026-01-01T00:00:00+00:00", "finished_at": null,
+        "poll_after_seconds": 2
+    }})
+}
+
+enum Reply {
+    Answer(u16, String),
+    Fail(GatewayError),
+    /// Never answers.
+    Hang,
+}
+
+/// Answers each path with its next scripted reply and records every request.
+#[derive(Default)]
+struct FakeGateway {
+    replies: Mutex<Vec<(String, VecDeque<Reply>)>>,
+    seen: Mutex<Vec<String>>,
+}
+
+impl FakeGateway {
+    fn new(script: impl IntoIterator<Item = (String, Reply)>) -> Arc<Self> {
+        let gateway = Self::default();
+        {
+            let mut replies = gateway.replies.lock().unwrap();
+            for (path, reply) in script {
+                match replies.iter_mut().find(|(known, _)| *known == path) {
+                    Some((_, queue)) => queue.push_back(reply),
+                    None => replies.push((path, VecDeque::from([reply]))),
+                }
+            }
+        }
+        Arc::new(gateway)
     }
 
-    fn set(&self, grant: Grant) {
-        *self.grant.lock().expect("grant") = grant;
-    }
-
-    fn reads(&self) -> usize {
-        self.reads.load(Ordering::SeqCst)
+    fn seen(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
     }
 }
 
-impl GatewayTransport for Hub {
+impl GatewayTransport for FakeGateway {
     fn send(
         &self,
         request: GatewayRequest,
     ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
-        assert_eq!(request.path, SESSION, "only the held session is read");
-        let read = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
-        let grant = *self.grant.lock().expect("grant");
-        let (status, body) = match grant {
-            Grant::Valid => (
-                200,
-                json!({"data": {
-                    "environment_id": ENV, "url": self.station.as_str(), "token_type": "Bearer",
-                    "access_token": format!("bearer-{read}"), "expires_at": null
-                }}),
-            ),
-            Grant::Withdrawn => (
-                403,
-                json!({"error": {"code": "node_access.required", "message": "Node access is required."}}),
-            ),
-        };
+        self.seen.lock().unwrap().push(request.path.clone());
+        let reply = self
+            .replies
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .find(|(path, _)| *path == request.path)
+            .and_then(|(_, queue)| queue.pop_front());
         Box::pin(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            Ok(GatewayResponse {
-                status,
-                body: body.to_string(),
-            })
+            match reply {
+                Some(Reply::Answer(status, body)) => Ok(GatewayResponse { status, body }),
+                Some(Reply::Fail(error)) => Err(error),
+                Some(Reply::Hang) => std::future::pending().await,
+                None => Err(GatewayError::Network("unscripted request".to_owned())),
+            }
         })
     }
 }
 
-/// What the policy reports to the test.
-#[derive(Debug)]
-enum Report {
-    /// A session is open on this connection.
-    Connected(Connection),
-    /// Station refused the session's bearer; the policy reads the held session again.
-    Reauthorizing,
+/// Opens connections the way Mac and iPhone do: only with a confirmed plan.
+#[derive(Default)]
+struct Connector {
+    opened: AtomicUsize,
+    last: Mutex<Option<EnvironmentConnectPlan>>,
 }
 
-/// Orbit's reauthorization policy for one remote (see the module docs). Returns the Hub's
-/// refusal that ended it; until then it holds a connection open or is getting a new bearer.
-async fn hold_remote(
-    fleet: OrbitFleetClient,
-    reports: mpsc::UnboundedSender<Report>,
-) -> HeldSessionError {
-    loop {
-        let session = match fleet.read_held_session(&HeldSessionRequest::new(ENV)).await {
-            Ok(session) => session,
-            Err(refused) => return refused,
-        };
-        let (conn, mut events) = Connection::start_with_options(
-            ServerConfig {
-                http_base_url: session.url.clone(),
-                credential: Credential::Bearer(session.access_token.clone()),
-            },
-            &tokio::runtime::Handle::current(),
-            StartOptions {
-                stop_on_auth_rejection: true,
-                protocol: ProtocolPreference::JsonWsV2,
-                ..StartOptions::default()
-            },
+impl Connector {
+    fn open(&self, plan: EnvironmentConnectPlan) {
+        self.opened.fetch_add(1, Ordering::SeqCst);
+        *self.last.lock().unwrap() = Some(plan);
+    }
+
+    fn opened(&self) -> usize {
+        self.opened.load(Ordering::SeqCst)
+    }
+}
+
+/// Restores a saved session for `request`: resolves, then connects only with the plan.
+async fn restore(
+    gateway: &Arc<FakeGateway>,
+    request: HeldSessionRequest,
+    connector: &Connector,
+) -> Result<(), ProfileError> {
+    let client = OrbitFleetClient::new(Arc::clone(gateway) as Arc<dyn GatewayTransport>);
+    let plan = client.resolve_environment_connect_for(request).await?;
+    connector.open(plan);
+    Ok(())
+}
+
+/// The Gateway lists the saved environment, as a device that saved `SAVED_BEARER` remembers.
+fn fleet_listing(environment: &str) -> Vec<(String, Reply)> {
+    let rows = |data: Value| Reply::Answer(200, json!({ "data": data }).to_string());
+    vec![
+        ("/nodes".to_owned(), rows(json!([]))),
+        (
+            "/instances".to_owned(),
+            rows(json!([{
+                "id": 1, "name": "default", "status": "active", "power": "awake",
+                "conn": {"environment_id": environment, "url": "http://10.44.0.5:3800"}
+            }])),
+        ),
+        ("/projects".to_owned(), rows(json!([]))),
+    ]
+}
+
+/// Every request went to the held-session read or its Operation: no fleet read, no probe.
+fn assert_only_hub_reads(gateway: &FakeGateway, environment: &str) {
+    let session = session_path(environment);
+    let operation = format!("/operations/{OP}");
+    for path in gateway.seen() {
+        assert!(
+            path == session || path == operation,
+            "only the held session is read, saw {path}"
         );
-        // Drops, restarts and refused retries stay inside the connection; only a stop ends it.
-        while let Some(event) = events.recv().await {
-            match event {
-                ClientEvent::Status(ConnectionStatus::Connected) => {
-                    let _ = reports.send(Report::Connected(conn.clone()));
-                }
-                ClientEvent::Status(ConnectionStatus::Failed(message)) => {
-                    assert_eq!(message, AUTH_REJECTED_MESSAGE, "only a rejection stops it");
-                    assert!(
-                        conn.auth_rejected(),
-                        "the connection recorded the rejection"
-                    );
-                    break;
-                }
-                _ => {}
-            }
-        }
-        let _ = reports.send(Report::Reauthorizing);
     }
 }
 
-struct Remote {
-    hub: Arc<Hub>,
-    station: Station,
-    reports: mpsc::UnboundedReceiver<Report>,
-    policy: tokio::task::JoinHandle<HeldSessionError>,
+#[tokio::test(start_paused = true)]
+async fn a_saved_session_without_hub_confirmation_opens_nothing() {
+    let unknown_state = || {
+        vec![
+            (
+                session_path(ENV),
+                Reply::Answer(202, operation("running").to_string()),
+            ),
+            (
+                format!("/operations/{OP}"),
+                Reply::Answer(200, operation("mystery").to_string()),
+            ),
+        ]
+    };
+    let cases: Vec<(&str, Vec<(String, Reply)>)> = vec![
+        (
+            "401",
+            vec![(session_path(ENV), refusal(401, "conn.unauthorized"))],
+        ),
+        (
+            "403",
+            vec![(session_path(ENV), refusal(403, "conn.forbidden"))],
+        ),
+        (
+            "404",
+            vec![(
+                session_path(ENV),
+                refusal(404, "conn.environment_not_found"),
+            )],
+        ),
+        ("500", vec![(session_path(ENV), refusal(500, "internal"))]),
+        (
+            "502",
+            vec![(
+                session_path(ENV),
+                Reply::Answer(502, "<html>bad gateway</html>".to_owned()),
+            )],
+        ),
+        (
+            "503",
+            vec![(session_path(ENV), refusal(503, "conn.unavailable"))],
+        ),
+        (
+            "withdrawn",
+            vec![(session_path(ENV), case("environment_unavailable"))],
+        ),
+        (
+            "malformed operation",
+            vec![(
+                session_path(ENV),
+                Reply::Answer(202, json!({"data": {"id": "nope"}}).to_string()),
+            )],
+        ),
+        (
+            "malformed session",
+            vec![(session_path(ENV), Reply::Answer(200, "{}".to_owned()))],
+        ),
+        ("unknown state", unknown_state()),
+        (
+            "mismatched environment",
+            vec![(session_path(ENV), held(OTHER, "theirs"))],
+        ),
+        (
+            "failed hold",
+            vec![
+                (session_path(ENV), case("pending")),
+                (format!("/operations/{OP}"), case("failed")),
+            ],
+        ),
+    ];
+    for (name, mut script) in cases {
+        // The device still remembers the environment and its bearer; neither may stand in.
+        script.extend(fleet_listing(ENV));
+        let gateway = FakeGateway::new(script);
+        let connector = Connector::default();
+        let result = restore(&gateway, HeldSessionRequest::new(ENV), &connector).await;
+        assert!(result.is_err(), "{name}: refused, got a plan");
+        assert_eq!(connector.opened(), 0, "{name}: no connection");
+        assert_only_hub_reads(&gateway, ENV);
+        assert!(
+            !format!("{result:?}").contains(SAVED_BEARER),
+            "{name}: the saved bearer never appears"
+        );
+    }
 }
 
-impl Remote {
-    async fn start(script: impl IntoIterator<Item = Visit>) -> Self {
-        let station = Station::start(script).await;
-        let hub = Hub::new(&station);
-        let fleet = OrbitFleetClient::new(Arc::clone(&hub) as Arc<dyn GatewayTransport>);
-        let (tx, reports) = mpsc::unbounded_channel();
-        let policy = tokio::spawn(hold_remote(fleet, tx));
-        Self {
-            hub,
-            station,
-            reports,
-            policy,
-        }
-    }
-
-    async fn next(&mut self) -> Report {
-        tokio::time::timeout(Duration::from_secs(120), self.reports.recv())
+#[tokio::test(start_paused = true)]
+async fn an_unreachable_hub_never_falls_back_to_a_cached_bearer() {
+    for reply in [
+        Reply::Fail(GatewayError::Network("connection refused".to_owned())),
+        Reply::Fail(GatewayError::Timeout),
+        Reply::Hang,
+    ] {
+        let mut script = vec![(session_path(ENV), reply)];
+        script.extend(fleet_listing(ENV));
+        let gateway = FakeGateway::new(script);
+        let connector = Connector::default();
+        let request = HeldSessionRequest::new(ENV).with_limit(Duration::from_secs(5));
+        let error = restore(&gateway, request, &connector)
             .await
-            .expect("the policy reports")
-            .expect("the policy runs")
-    }
-
-    async fn connected(&mut self) -> Connection {
-        loop {
-            if let Report::Connected(conn) = self.next().await {
-                return conn;
-            }
-        }
-    }
-
-    async fn reauthorizing(&mut self) {
-        loop {
-            match self.next().await {
-                Report::Reauthorizing => return,
-                Report::Connected(_) => {}
-            }
-        }
-    }
-
-    /// The policy ended on the Hub's refusal; then fake time passes without a single request to
-    /// the Hub or Station.
-    async fn ends_withdrawn(self) -> (Arc<Hub>, Station) {
-        let refused = tokio::time::timeout(Duration::from_secs(120), self.policy)
-            .await
-            .expect("the policy ends")
-            .expect("joins");
-        assert_eq!(
-            refused.code(),
-            "node_access.required",
-            "the Hub withdrew access"
+            .expect_err("no confirmation, no connection");
+        assert!(
+            matches!(
+                &error,
+                ProfileError::Unreachable(_) | ProfileError::Gateway { status: 504, .. }
+            ),
+            "{error:?}"
         );
-        assert_eq!(refused.status(), Some(403), "the Hub answered 403");
-        let (reads, visits) = (self.hub.reads(), self.station.visits());
-        tokio::time::sleep(QUIET).await;
-        assert_eq!(
-            self.hub.reads(),
-            reads,
-            "no held-session read after withdrawal"
-        );
-        assert_eq!(
-            self.station.visits(),
-            visits,
-            "no connection attempt after withdrawal"
-        );
-        (self.hub, self.station)
+        assert_eq!(connector.opened(), 0);
+        assert_only_hub_reads(&gateway, ENV);
     }
 }
 
-fn dispatch(conn: &Connection) -> tokio::task::JoinHandle<Result<serde_json::Value, ClientError>> {
-    let conn = conn.clone();
-    tokio::spawn(async move {
-        conn.call_json(
-            DISPATCH,
-            json!({ "type": "message.dispatch", "commandId": "cmd-in-flight" }),
+#[tokio::test(start_paused = true)]
+async fn the_confirmed_matching_session_opens_exactly_one_connection() {
+    let scripts = [
+        vec![(session_path(ENV), case("held"))],
+        // A hold Operation, then the session it holds.
+        vec![
+            (session_path(ENV), case("pending")),
+            (format!("/operations/{OP}"), case("succeeded")),
+            (session_path(ENV), case("held")),
+        ],
+        // Node access was changing: read again.
+        vec![
+            (session_path(ENV), case("session_pending")),
+            (session_path(ENV), case("held")),
+        ],
+    ];
+    for script in scripts {
+        let gateway = FakeGateway::new(script);
+        let connector = Connector::default();
+        restore(
+            &gateway,
+            HeldSessionRequest::new(ENV).with_instance_id(Some(1)),
+            &connector,
         )
         .await
-    })
+        .expect("confirmed");
+        assert_eq!(connector.opened(), 1);
+        let plan = connector.last.lock().unwrap().clone().unwrap();
+        assert_eq!(plan.environment_id(), ENV);
+        assert_eq!(plan.server_url().as_str(), "http://10.44.0.5:3800/");
+        assert_eq!(
+            plan.bearer(),
+            "fixture-token",
+            "the Hub's bearer, never a saved one"
+        );
+        assert!(!format!("{plan:?}").contains("fixture-token"), "redacted");
+        assert_only_hub_reads(&gateway, ENV);
+    }
 }
 
 #[tokio::test(start_paused = true)]
-async fn repeated_401s_recover_while_the_hub_still_authorizes() {
-    let mut remote = Remote::start([UNAUTHORIZED, UNAUTHORIZED, UNAUTHORIZED, Visit::Serve]).await;
-    let conn = remote.connected().await;
+async fn a_cancelled_read_opens_nothing_and_the_next_confirmation_opens_one() {
+    let gateway = FakeGateway::new([
+        (session_path(ENV), Reply::Hang),
+        (session_path(ENV), case("held")),
+    ]);
+    let client = OrbitFleetClient::new(Arc::clone(&gateway) as Arc<dyn GatewayTransport>);
+    let connector = Connector::default();
+    let cancelled = client
+        .resolve_environment_connect_until(
+            HeldSessionRequest::new(ENV),
+            tokio::time::sleep(Duration::from_secs(1)),
+        )
+        .await;
     assert!(
-        conn.call_json(PROBE, json!({})).await.is_ok(),
-        "the recovered session answers"
+        matches!(&cancelled, Err(ProfileError::Gateway { code, .. }) if code == "conn.session_cancelled"),
+        "{cancelled:?}"
     );
-    assert_eq!(
-        remote.station.bearers(),
-        ["bearer-1", "bearer-2", "bearer-3", "bearer-4"],
-        "each refused bearer is replaced by a fresh held session, without any manual step"
-    );
-    assert_eq!(remote.hub.reads(), 4);
-    assert!(!remote.policy.is_finished(), "the remote stays held");
-    remote.policy.abort();
+    assert_eq!(connector.opened(), 0, "a cancelled read opens nothing");
+
+    let plan = client
+        .resolve_environment_connect_until(HeldSessionRequest::new(ENV), std::future::pending())
+        .await
+        .expect("confirmed");
+    connector.open(plan);
+    assert_eq!(connector.opened(), 1);
+    assert_only_hub_reads(&gateway, ENV);
 }
 
 #[tokio::test(start_paused = true)]
-async fn access_revoked_on_a_live_session_ends_the_remote_until_reauthorized() {
-    let mut remote = Remote::start([ACCESS_REVOKED]).await;
-    let conn = remote.connected().await;
-    // The Hub withdraws access; Station closes the open session.
-    remote.hub.set(Grant::Withdrawn);
-    let in_flight = dispatch(&conn);
-    remote.reauthorizing().await;
-    assert!(
-        matches!(in_flight.await.expect("joins"), Err(ClientError::Auth(_))),
-        "the send in flight is dropped, not resent"
-    );
-    let (hub, station) = remote.ends_withdrawn().await;
-    assert_eq!((hub.reads(), station.visits()), (2, 1));
+async fn a_changed_target_connects_only_to_the_environment_the_hub_confirms() {
+    // The device asks for its saved environment, the Hub answers for another one: nothing.
+    let gateway = FakeGateway::new([
+        (session_path(ENV), held(OTHER, "theirs")),
+        (session_path(OTHER), held(OTHER, "theirs")),
+    ]);
+    let connector = Connector::default();
+    restore(&gateway, HeldSessionRequest::new(ENV), &connector)
+        .await
+        .expect_err("another environment's session");
+    assert_eq!(connector.opened(), 0);
 
-    // A fresh authorization starts a new hold, which connects again.
-    hub.set(Grant::Valid);
-    station.then([Visit::Serve]);
-    let fleet = OrbitFleetClient::new(Arc::clone(&hub) as Arc<dyn GatewayTransport>);
-    let (tx, mut reports) = mpsc::unbounded_channel();
-    let policy = tokio::spawn(hold_remote(fleet, tx));
-    let Some(Report::Connected(conn)) = reports.recv().await else {
-        panic!("the new hold connects");
-    };
-    assert!(conn.call_json(PROBE, json!({})).await.is_ok());
-    policy.abort();
-}
+    // The user switches to the other environment: one connection, with its own session.
+    restore(&gateway, HeldSessionRequest::new(OTHER), &connector)
+        .await
+        .expect("confirmed");
+    assert_eq!(connector.opened(), 1);
+    let plan = connector.last.lock().unwrap().clone().unwrap();
+    assert_eq!((plan.environment_id(), plan.bearer()), (OTHER, "theirs"));
 
-#[tokio::test(start_paused = true)]
-async fn node_access_required_during_retry_backoff_ends_the_remote() {
-    // The network drops; access is withdrawn while the client waits to retry. Station refuses
-    // the retry with 403, and the Hub refuses the new hold.
-    let mut remote =
-        Remote::start([Visit::DropOnRequest, NODE_ACCESS_REQUIRED, Visit::Serve]).await;
-    let conn = remote.connected().await;
-    remote.hub.set(Grant::Withdrawn);
-    let in_flight = dispatch(&conn);
-    remote.reauthorizing().await;
-    assert!(
-        matches!(in_flight.await.expect("joins"), Err(ClientError::Auth(_))),
-        "the send in flight is dropped, not resent"
-    );
-    let (_, station) = remote.ends_withdrawn().await;
-    assert_eq!(
-        station.visits(),
-        2,
-        "the scheduled retry was the last attempt"
-    );
-    assert_eq!(station.answered(), 0);
-}
-
-#[tokio::test(start_paused = true)]
-async fn drops_and_restarts_recover_without_a_new_hold() {
-    let mut remote = Remote::start([
-        Visit::DropOnRequest,
-        Visit::Refuse(503, "station.starting"),
-        station::SERVICE_RESTART,
-        Visit::Serve,
-    ])
-    .await;
-    let conn = remote.connected().await;
-    assert!(
-        dispatch(&conn).await.expect("joins").is_ok(),
-        "the send survives the drop and the restart"
-    );
-    assert_eq!(remote.hub.reads(), 1, "the bearer was never refused");
-    assert_eq!(remote.station.visits(), 4);
-    assert_eq!(remote.station.bearers(), vec!["bearer-1"; 4]);
-    assert!(!conn.auth_rejected());
-    remote.policy.abort();
+    // A hold for another Instance than the one the caller expects opens nothing either.
+    let gateway = FakeGateway::new([(session_path(ENV), case("pending"))]);
+    restore(
+        &gateway,
+        HeldSessionRequest::new(ENV).with_instance_id(Some(7)),
+        &connector,
+    )
+    .await
+    .expect_err("hold for another Instance");
+    assert_eq!(connector.opened(), 1);
 }

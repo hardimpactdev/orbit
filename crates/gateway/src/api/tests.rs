@@ -1267,15 +1267,25 @@ async fn resume_takes_back_the_instances_running_operations_hold(app: Applicatio
     let mut restarted = (*state).clone();
     restarted.locks = crate::locks::Locks::default();
     assert!(!restarted.locks.held(&held));
+    // A claim on the node parks the rebuilt deploy before it starts, so its failure on the missing Instance cannot
+    // release the hold before the check.
+    let node = crate::locks::Key::new(crate::locks::ResourceKind::Node, "n");
+    let parked = restarted.locks.try_claim([node.clone()]).unwrap();
     crate::operations::resume(&restarted).await.unwrap();
     assert!(
         restarted
             .locks
             .held_by(&held, &crate::operations::instances::busy_kinds())
     );
-    // Its end releases the hold (here on the Gateway the end reaches).
+    // Freed, it runs; its end releases the hold (here on the Gateway the end reaches).
+    drop(parked);
     finished(&state, &deploy.id.to_string()).await;
     assert!(!state.locks.held(&held));
+    // The woken job leaves neither its hold nor its node entry behind on the restarted map.
+    let free = std::time::Duration::from_secs(5);
+    let kinds = crate::operations::instances::busy_kinds();
+    assert!(restarted.locks.wait_free(&held, &kinds, free).await);
+    restarted.locks.claim([node], Some(free)).await.unwrap();
 }
 
 #[laravel::test(app = crate::app::testing)]

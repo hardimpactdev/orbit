@@ -656,8 +656,10 @@ fn a_late_target_read_does_not_replace_a_later_choice(cx: &mut TestAppContext) {
     let second_gate = Arc::new(tokio::sync::Notify::new());
     let first_gateway =
         Arc::new(ScriptedGateway::new(first, vec![held(first)]).gated(Arc::clone(&first_gate)));
-    let second_gateway =
-        Arc::new(ScriptedGateway::new(second, vec![held(second)]).gated(Arc::clone(&second_gate)));
+    let second_gateway = Arc::new(
+        ScriptedGateway::new(second, vec![held(second), held(second)])
+            .gated(Arc::clone(&second_gate)),
+    );
     let _first = Installed::new(first, &first_gateway);
     let _second = Installed::new(second, &second_gateway);
 
@@ -721,7 +723,7 @@ fn a_late_target_read_does_not_replace_a_later_choice(cx: &mut TestAppContext) {
     let third_read = target_read(cx, &app);
     let id = second.to_owned();
     cx.update(|cx| app.update(cx, |app, cx| app.connect_orbit_target(id, cx)));
-    // Connecting B stopped C's read while its answer was still gated.
+    // Choosing B again stopped C's read while its answer was still gated.
     until_stopped(cx, &third_read);
     third_gate.notify_one();
     cx.run_until_parked();
@@ -736,6 +738,8 @@ fn a_late_target_read_does_not_replace_a_later_choice(cx: &mut TestAppContext) {
         "C reads nothing more"
     );
 
+    until_answered(cx, &second_gateway, 2);
+    settle(cx, &app, |app| app.orbit.target_read.is_none());
     let (bearer, active) = read(cx, &app, |app| {
         (
             app.orbit.sessions.bearer_for(third).map(str::to_owned),
@@ -743,15 +747,11 @@ fn a_late_target_read_does_not_replace_a_later_choice(cx: &mut TestAppContext) {
         )
     });
     assert_eq!(bearer, None, "the late session is not kept");
-    assert_eq!(
-        active.as_deref(),
-        Some(second),
-        "the cached-bearer choice stays"
-    );
+    assert_eq!(active.as_deref(), Some(second), "B, confirmed again, stays");
     assert_eq!(
         second_gateway.seen(),
-        vec![Seen::session(second)],
-        "B reused its bearer"
+        vec![Seen::session(second), Seen::session(second)],
+        "B's saved bearer is no grant: the Hub confirms B again"
     );
     assert_eq!(
         first_gateway.seen(),
@@ -929,8 +929,9 @@ fn a_readded_environment_ignores_its_removed_reads_late_answer(cx: &mut TestAppC
 }
 
 /// A target read and a linked read are out, both told the session is pending, when the user
-/// picks a target with a saved bearer in Settings. That connection replaces the primary: both
-/// reads stop polling, keep no bearer and connect nothing; the chosen target stays.
+/// picks a target with a saved bearer in Settings. The Hub confirms it, and that connection
+/// replaces the primary: both reads stop polling, keep no bearer and connect nothing; the chosen
+/// target stays.
 #[gpui_kit::test]
 fn a_new_primary_stops_the_reads_it_replaces(cx: &mut TestAppContext) {
     let (target, linked, chosen) = (
@@ -947,8 +948,10 @@ fn a_new_primary_stops_the_reads_it_replaces(cx: &mut TestAppContext) {
         linked,
         vec![case("session_pending"), held(linked)],
     ));
+    let chosen_gateway = Arc::new(ScriptedGateway::new(chosen, vec![held(chosen)]));
     let _target = Installed::new(target, &target_gateway);
     let _linked = Installed::new(linked, &linked_gateway);
+    let _chosen = Installed::new(chosen, &chosen_gateway);
 
     let started = cx.update(|cx| app.update(cx, |app, cx| app.pair_planned_for_test(linked, cx)));
     assert!(started, "the planner pairs {linked}");
@@ -990,6 +993,11 @@ fn a_new_primary_stops_the_reads_it_replaces(cx: &mut TestAppContext) {
     assert_eq!(held, None);
     assert!(!pairing);
     assert_eq!(active.as_deref(), Some(chosen), "the chosen target stays");
+    assert_eq!(
+        chosen_gateway.seen(),
+        vec![Seen::session(chosen)],
+        "its saved bearer is no grant: the Hub confirms it"
+    );
 }
 
 /// The user picks target A, whose session is pending, then target B. A's read stops polling at
@@ -1003,8 +1011,10 @@ fn a_replaced_target_read_stops_polling(cx: &mut TestAppContext) {
         vec![case("session_pending"), held(first)],
     ));
     let second_gate = Arc::new(tokio::sync::Notify::new());
-    let second_gateway =
-        Arc::new(ScriptedGateway::new(second, vec![held(second)]).gated(Arc::clone(&second_gate)));
+    let second_gateway = Arc::new(
+        ScriptedGateway::new(second, vec![held(second), held(second)])
+            .gated(Arc::clone(&second_gate)),
+    );
     let _first = Installed::new(first, &first_gateway);
     let _second = Installed::new(second, &second_gateway);
 
@@ -1091,4 +1101,137 @@ fn a_readded_environment_never_keeps_its_removed_reads_bearer(cx: &mut TestAppCo
         1,
         "the removed read never took its answer"
     );
+}
+
+/// The bearer a saved session kept from an earlier connection. It must never open one.
+const SAVED_BEARER: &str = "saved-bearer-from-an-old-link";
+
+/// Saves `environment`'s old session, as a device that connected to it before does.
+fn save_old_session(cx: &mut TestAppContext, app: &Entity<ConnApp>, environment: &str) {
+    let id = environment.to_owned();
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.orbit
+                .sessions
+                .record_bearer(id.clone(), SILENT_URL, id, SAVED_BEARER);
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn a_saved_target_connects_only_after_the_hub_confirms(cx: &mut TestAppContext) {
+    let refused = "env-2b9-saved-refused";
+    let confirmed = "env-2b9-saved-confirmed";
+    let app = mount_with(cx, vec![node(refused), node(confirmed)]);
+    save_old_session(cx, &app, refused);
+    save_old_session(cx, &app, confirmed);
+
+    // The Hub refuses: the saved bearer opens nothing.
+    let gateway = Arc::new(ScriptedGateway::new(refused, vec![denied()]));
+    let installed = Installed::new(refused, &gateway);
+    connect_target(cx, &app, refused);
+    drop(installed);
+    assert_eq!(
+        gateway.seen(),
+        vec![Seen::session(refused)],
+        "the Hub is asked"
+    );
+    let (active, notice) = read(cx, &app, |app| {
+        (
+            app.orbit.active_server_id.clone(),
+            app.orbit.notice.clone().unwrap_or_default(),
+        )
+    });
+    assert_eq!(active, None, "no connection starts with the saved bearer");
+    assert!(notice.starts_with("Pairing failed for"), "{notice}");
+
+    // The Hub confirms: the connection uses its session, not the saved one.
+    let gateway = Arc::new(ScriptedGateway::new(confirmed, vec![held(confirmed)]));
+    let _installed = Installed::new(confirmed, &gateway);
+    connect_target(cx, &app, confirmed);
+    assert_eq!(gateway.seen(), vec![Seen::session(confirmed)]);
+    let (active, bearer) = read(cx, &app, |app| {
+        (
+            app.orbit.active_server_id.clone(),
+            app.orbit.sessions.bearer_for(confirmed).map(str::to_owned),
+        )
+    });
+    assert_eq!(active.as_deref(), Some(confirmed));
+    assert_eq!(
+        bearer.as_deref(),
+        Some(CANARY),
+        "the Hub's bearer replaces the old one"
+    );
+}
+
+#[gpui_kit::test]
+fn a_saved_target_the_fleet_no_longer_lists_stays_closed(cx: &mut TestAppContext) {
+    let env = "env-2b9-saved-unlisted";
+    let app = mount_with(cx, Vec::new());
+    save_old_session(cx, &app, env);
+    let gateway = Arc::new(ScriptedGateway::new(env, vec![held(env)]));
+    let _installed = Installed::new(env, &gateway);
+
+    connect_target(cx, &app, env);
+
+    assert!(
+        gateway.seen().is_empty(),
+        "nothing to confirm for an unlisted target"
+    );
+    let (active, connected, notice) = read(cx, &app, |app| {
+        (
+            app.orbit.active_server_id.clone(),
+            app.connection.is_some(),
+            app.orbit.notice.clone().unwrap_or_default(),
+        )
+    });
+    assert_eq!(active, None);
+    assert!(!connected, "the saved bearer opened no connection");
+    assert!(notice.contains("was not found"), "{notice}");
+}
+
+#[gpui_kit::test]
+fn a_saved_linked_environment_reconnects_only_after_the_hub_confirms(cx: &mut TestAppContext) {
+    let refused = "env-2b9-linked-refused";
+    let confirmed = "env-2b9-linked-confirmed";
+    let app = mount_with(cx, vec![node(refused), node(confirmed)]);
+    save_old_session(cx, &app, refused);
+    save_old_session(cx, &app, confirmed);
+    let refusing = Arc::new(ScriptedGateway::new(refused, vec![denied()]));
+    let confirming = Arc::new(ScriptedGateway::new(confirmed, vec![held(confirmed)]));
+    let _refusing = Installed::new(refused, &refusing);
+    let _confirming = Installed::new(confirmed, &confirming);
+
+    let mut planned = cx.update(|cx| app.update(cx, |app, cx| app.reconnect_planned_for_test(cx)));
+    planned.sort();
+    assert_eq!(
+        planned,
+        [confirmed, refused],
+        "both saved environments reconnect"
+    );
+    settle(cx, &app, |app| {
+        !app.pairing_for_test(refused) && !app.pairing_for_test(confirmed)
+    });
+
+    assert_eq!(refusing.seen(), vec![Seen::session(refused)]);
+    assert_eq!(confirming.seen(), vec![Seen::session(confirmed)]);
+    let (refused_held, refused_failures, confirmed_held, confirmed_bearer) =
+        read(cx, &app, |app| {
+            (
+                app.linked_generation_for_test(refused),
+                app.pair_failures_for_test(refused),
+                app.linked_generation_for_test(confirmed),
+                app.orbit.sessions.bearer_for(confirmed).map(str::to_owned),
+            )
+        });
+    assert_eq!(refused_held, None, "a refused environment opens nothing");
+    assert_eq!(refused_failures, Some(1), "and waits out its backoff");
+    assert!(confirmed_held.is_some(), "a confirmed one connects");
+    assert_eq!(confirmed_bearer.as_deref(), Some(CANARY));
+
+    // Inside its backoff, a refused environment is not read again.
+    let planned = cx.update(|cx| app.update(cx, |app, cx| app.reconnect_planned_for_test(cx)));
+    assert_eq!(planned, [refused], "the planner still wants it");
+    run_for(cx, Duration::from_millis(100));
+    assert_eq!(refusing.seen().len(), 1, "no read inside the backoff");
 }

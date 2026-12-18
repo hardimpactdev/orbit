@@ -1616,7 +1616,9 @@ final class ConnSpikeUITests: XCTestCase {
     /// refuses the session (403 node_access.required), then an operator cancels its hold, then it
     /// answers 409 conn.session_pending once, 202 with a running hold, and 200 with the held bearer.
     /// The linked server accepts only that bearer, so the proof comes from what it served, not from
-    /// cached history.
+    /// cached history. Then a cold saved launch: the Gateway refuses the session again and the app
+    /// relaunches with its saved sessions. The saved primary (a manual server) still reconnects, but
+    /// the saved held bearer opens nothing until the Gateway holds the session again.
     func testHeldSessionOpensLinkedThread() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let fixture = env["CONN_INVENTORY_FIXTURE"].flatMap(URL.init(string:)),
@@ -1634,6 +1636,7 @@ final class ConnSpikeUITests: XCTestCase {
                 let result: Result?
             }
             struct Linked: Decodable { let heldRequests: Int; let refusedRequests: Int; let heldSockets: Int; let threads: [String] }
+            struct Revoked: Decodable { let sessionReads: [Int]; let heldSockets: Int; let heldRequests: Int }
             let sessionReads: [Int]
             let holds: [Hold]
             let operationShows: Int
@@ -1642,6 +1645,7 @@ final class ConnSpikeUITests: XCTestCase {
             let sleepingConnectionAttempts: Int
             let fleetState: String
             let linked: Linked
+            let revoked: Revoked?
         }
         @discardableResult
         func step(_ name: String) async throws -> Proof? {
@@ -1718,6 +1722,32 @@ final class ConnSpikeUITests: XCTestCase {
         let message = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Saved linked message")).firstMatch
         XCTAssertTrue(message.waitForExistence(timeout: 15))
         XCTAssertTrue(app.navigationBars["old-linked"].exists)
+
+        // Cold saved launch: the Gateway no longer holds the session; the app keeps its saved
+        // bearers. The saved linked session asks the Gateway first, and its bearer opens nothing.
+        app.terminate()
+        try await step("session-revoke")
+        app.launchArguments = []
+        app.launch()
+        // The app restores the open linked thread. The Gateway refuses it, so it stays offline.
+        XCTAssertTrue(app.buttons["thread.offline"].waitForExistence(timeout: 15),
+                      "the restored linked thread stays offline while the Gateway refuses it")
+        XCUIDevice.shared.system.open(link)
+        let refused = try await proof("session-restore-refused")
+        let revoked = try XCTUnwrap(refused.revoked)
+        XCTAssertTrue(revoked.sessionReads.contains(403), "the relaunched app asked the Gateway")
+        XCTAssertFalse(revoked.sessionReads.contains(200), "the Gateway held nothing while revoked")
+        XCTAssertEqual(revoked.heldSockets, 0, "the saved bearer opened no linked socket")
+        XCTAssertEqual(revoked.heldRequests, 0, "the saved bearer reached the linked server not at all")
+        assertQuiet(refused, "revoked")
+
+        // Held again: the next open connects with the Gateway's session.
+        try await step("session-reallow")
+        XCUIDevice.shared.system.open(link)
+        let reopened = try await proof("session-reopened")
+        XCTAssertEqual(reopened.revoked?.sessionReads.last, 200, "the Gateway held the session again")
+        XCTAssertGreaterThan(reopened.revoked?.heldSockets ?? 0, 0, "the held session opened the linked socket")
+        assertQuiet(reopened, "reopened")
     }
 
     func testChildArtifactFollowUpProject() async throws {
