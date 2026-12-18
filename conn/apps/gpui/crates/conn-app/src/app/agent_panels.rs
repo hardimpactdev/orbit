@@ -991,19 +991,22 @@ impl ConnApp {
                 project_root.as_deref(),
             );
         let project_id = Some(thread.project_id.clone());
-        // Match the foreground panel context: remote roots are valid metadata for web
-        // panels. Only the MCP scope omits a linked or non-project workspace. Like the
-        // foreground panels, this keeps the worktree or project root for a bound thread until
-        // Commander Files and relative links serve bound threads (2G-7); the Station checks a
-        // bound thread's folder for the MCP path tools itself.
-        let workspace_root = thread.worktree_path.clone().or(project_root);
-        // Every bridged host takes this MCP scope from its owner, whatever its panel id.
+        // Match the foreground panel context (`sync_chat`): remote roots are valid metadata
+        // for web panels, and the owner's own record decides the folder. A bound thread's root
+        // is its folder and an invalid binding has none; only an unbound thread takes its
+        // worktree or project root.
+        let folder = conn_state::thread_details::ThreadRecord::from(thread).folder();
+        let workspace_root = folder.root_or_else(|| thread.worktree_path.clone().or(project_root));
+        // Every bridged host takes this MCP scope from its owner, whatever its panel id. It is
+        // the project's MCP configuration, so it holds only an unbound local project thread's
+        // workspace, never a bound folder: a binding widens no write scope. The Station checks
+        // a bound thread's folder for the MCP path tools itself.
         let mcp = crate::panels::web_panel::WebPanelMcpScope {
             project_key: (!thread.project_id.trim().is_empty())
                 .then(|| format!("{}:{}", owner.environment, thread.project_id)),
             workspace_root: workspace_root
                 .clone()
-                .filter(|_| has_project && linked_env.is_none()),
+                .filter(|_| has_project && linked_env.is_none() && !folder.is_bound()),
         };
         Ok(OwnerPanelTarget {
             context: crate::panels::web_panel::WebPanelContext {

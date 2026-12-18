@@ -836,3 +836,52 @@ async fn store_owned_malformed_seq_preserves_committed_cursor_on_reconnect()
     let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
     Ok(())
 }
+
+#[path = "support/station.rs"]
+mod station;
+
+/// With Orbit's options (`stop_on_auth_rejection`), on Tokio's paused clock: a dropped socket, a
+/// server that is still down (`503`) and a graceful restart (`1012`) are all retried by
+/// themselves, and the send in flight across them is answered on the session that comes back.
+#[tokio::test(start_paused = true)]
+async fn orbit_sessions_recover_from_drops_and_restarts() {
+    use station::{SERVICE_RESTART, Station, Visit};
+
+    let station = Station::start([
+        Visit::DropOnRequest,
+        Visit::Refuse(503, "station.starting"),
+        SERVICE_RESTART,
+        Visit::Serve,
+    ])
+    .await;
+    let (conn, mut events) = Connection::start_with_options(
+        ServerConfig {
+            http_base_url: station.url.clone(),
+            credential: Credential::Bearer("test-bearer".to_owned()),
+        },
+        &tokio::runtime::Handle::current(),
+        StartOptions {
+            stop_on_auth_rejection: true,
+            protocol: ProtocolPreference::JsonWsV2,
+            ..StartOptions::default()
+        },
+    );
+    assert!(
+        wait_for_status(&mut events, |s| matches!(s, ConnectionStatus::Connected)).await,
+        "the client connects"
+    );
+    let reply = conn
+        .call_json(
+            DISPATCH,
+            json!({ "type": "message.dispatch", "commandId": "cmd-across-restarts" }),
+        )
+        .await;
+    assert!(
+        reply.is_ok(),
+        "the send survives a drop, a refused retry and a restart: {reply:?}"
+    );
+    assert!(!conn.auth_rejected(), "none of these is a rejection");
+    assert_eq!(station.visits(), 4, "one connection per scripted visit");
+    assert_eq!(station.answered(), 1);
+    conn.close();
+}

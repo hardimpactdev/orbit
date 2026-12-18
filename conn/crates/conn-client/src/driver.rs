@@ -266,6 +266,9 @@ struct DriverState {
     in_flight_streams: HashMap<RequestId, ActiveStream>,
     generic_stream_ids: HashMap<StreamId, RequestId>,
     udp_negative_hint: Option<UdpNegativeHint>,
+    /// The session that just ended was closed by the server with `1008 access revoked`
+    /// ([`is_access_revoked_close`]). Taken by the reconnect loop after each session.
+    access_revoked: bool,
     closed: bool,
 }
 
@@ -300,6 +303,7 @@ impl DriverState {
             in_flight_streams: HashMap::new(),
             generic_stream_ids: HashMap::new(),
             udp_negative_hint: None,
+            access_revoked: false,
             closed: false,
         }
     }
@@ -732,6 +736,47 @@ fn is_auth_rejection(err: &WebSocketError) -> bool {
     matches!(err, WebSocketError::InvalidStatusCode(401 | 403))
 }
 
+/// The reason Station gives with close `1008` when it withdraws a live session's access.
+const ACCESS_REVOKED_REASON: &str = "access revoked";
+
+/// Whether `frame` is Station's `1008 access revoked` close. Any other `1008` (or another code
+/// with this reason) stays an ordinary disconnect.
+fn is_access_revoked_close(frame: &Frame) -> bool {
+    frame.opcode() == OpCode::Close
+        && frame.close_code() == Some(yawc::close::CloseCode::Policy)
+        && frame
+            .close_reason()
+            .is_ok_and(|reason| reason == Some(ACCESS_REVOKED_REASON))
+}
+
+/// The server closed a live session because this device's access was withdrawn.
+fn access_revoked(state: &mut DriverState) -> SessionOutcome {
+    state.access_revoked = true;
+    SessionOutcome::Disconnected("server withdrew access (1008 access revoked)".to_owned())
+}
+
+/// Records a sign-in refusal (a 401/403 handshake or a `1008 access revoked` close). With
+/// [`Guards::stop_on_auth_rejection`], fails every call, reports
+/// [`ConnectionStatus::Failed`] with [`AUTH_REJECTED_MESSAGE`] and returns `true`: the driver
+/// then ends without another attempt.
+async fn auth_rejected(
+    state: &mut DriverState,
+    guards: &Guards,
+    events_tx: &mpsc::Sender<ClientEvent>,
+) -> bool {
+    guards.auth_seen.store(true, Ordering::Release);
+    if !guards.stop_on_auth_rejection {
+        return false;
+    }
+    state.fail_all_calls(|| ClientError::Auth(AUTH_REJECTED_MESSAGE.to_owned()));
+    let _ = events_tx
+        .send(ClientEvent::Status(ConnectionStatus::Failed(
+            AUTH_REJECTED_MESSAGE.to_owned(),
+        )))
+        .await;
+    true
+}
+
 enum RaceOutcome {
     Quic(QuicTransport),
     WsV3(WsStream),
@@ -1040,16 +1085,7 @@ pub(crate) async fn run(
                     }
                     RaceOutcome::AuthRejected(msg) => {
                         debug!("conn-client quic auth rejected: {msg}");
-                        guards.auth_seen.store(true, Ordering::Release);
-                        if guards.stop_on_auth_rejection {
-                            state.fail_all_calls(|| {
-                                ClientError::Auth(AUTH_REJECTED_MESSAGE.to_owned())
-                            });
-                            let _ = events_tx
-                                .send(ClientEvent::Status(ConnectionStatus::Failed(
-                                    AUTH_REJECTED_MESSAGE.to_owned(),
-                                )))
-                                .await;
+                        if auth_rejected(&mut state, &guards, &events_tx).await {
                             return;
                         }
                         if state.closed || !wait_backoff(&mut state, &mut cmd_rx, &events_tx).await
@@ -1273,23 +1309,20 @@ pub(crate) async fn run(
                     }
                     SessionOutcome::Disconnected(reason) => {
                         debug!("conn-client disconnected: {reason}");
+                        // Withdrawn access ends like a refused handshake: no reconnect, and
+                        // nothing stale (calls, scheduled retries) outlives it.
+                        if std::mem::take(&mut state.access_revoked)
+                            && auth_rejected(&mut state, &guards, &events_tx).await
+                        {
+                            return;
+                        }
                     }
                 }
             }
             Err(err) => {
                 debug!("conn-client websocket connect failed: {err}");
-                if is_auth_rejection(&err) {
-                    guards.auth_seen.store(true, Ordering::Release);
-                    if guards.stop_on_auth_rejection {
-                        state
-                            .fail_all_calls(|| ClientError::Auth(AUTH_REJECTED_MESSAGE.to_owned()));
-                        let _ = events_tx
-                            .send(ClientEvent::Status(ConnectionStatus::Failed(
-                                AUTH_REJECTED_MESSAGE.to_owned(),
-                            )))
-                            .await;
-                        return;
-                    }
+                if is_auth_rejection(&err) && auth_rejected(&mut state, &guards, &events_tx).await {
+                    return;
                 }
             }
         }
@@ -1495,6 +1528,9 @@ async fn run_session(
                         }
                     }
                     // yawc answers pings itself and ends the stream on a read error.
+                    Some(frame) if is_access_revoked_close(&frame) => {
+                        return access_revoked(state);
+                    }
                     Some(frame) if frame.opcode() == OpCode::Close => {
                         return SessionOutcome::Disconnected("server closed websocket".to_owned());
                     }
@@ -1775,6 +1811,9 @@ async fn run_session_v3(
                         ).await {
                             return outcome;
                         }
+                    }
+                    Some(frame) if is_access_revoked_close(&frame) => {
+                        return access_revoked(state);
                     }
                     Some(frame) if frame.opcode() == OpCode::Close => {
                         return SessionOutcome::Disconnected("server closed websocket".to_owned());

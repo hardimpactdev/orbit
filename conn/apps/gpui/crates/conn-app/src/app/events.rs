@@ -1,7 +1,7 @@
 //! Server events: the shell and thread streams, server config, and the chat view they feed.
 
 use conn_client::{ClientEvent, ConnectionStatus};
-use conn_state::thread_details::{ThreadFolder, ThreadRecord};
+use conn_state::thread_details::{ThreadFolder, thread_root};
 use gpui_kit::{Context, Window};
 
 use super::{ConnApp, PanelOrigin, PanelReply, thread_stream_item_kind};
@@ -144,26 +144,36 @@ impl ConnApp {
             .as_deref()
             .and_then(|env| self.linked.shell_for_cache(env))
             .unwrap_or(&self.shell);
-        let root = shell_thread
-            .and_then(|t| {
-                t.worktree_path.clone().or_else(|| {
-                    owner_shell
-                        .project_for_thread(&t.id, &t.project_id)
-                        .map(|p| p.workspace_root.clone())
-                })
-            })
-            .or_else(|| {
-                self.draft
-                    .as_ref()
-                    .and_then(|d| owner_shell.project(&d.project_id))
-                    .map(|p| p.workspace_root.clone())
-            })
-            .or_else(|| self.scratch_root_of_shown(linked_environment.as_deref()));
         let perf_open = if self.perf_open_pending_chat {
             self.perf_open_pending_chat = false;
             self.perf_open.clone()
         } else {
             None
+        };
+        // The thread's folder binding decides the root Files, chat links and the terminal read.
+        // A bound thread reads only its folder and an invalid binding (`Some("")`, a non-string
+        // or a folder beside a worktree) reads none. Only an unbound thread, or a draft, takes
+        // the worktree -> project -> draft -> scratch chain.
+        let legacy_root = || {
+            shell_thread
+                .and_then(|t| {
+                    t.worktree_path.clone().or_else(|| {
+                        owner_shell
+                            .project_for_thread(&t.id, &t.project_id)
+                            .map(|p| p.workspace_root.clone())
+                    })
+                })
+                .or_else(|| {
+                    self.draft
+                        .as_ref()
+                        .and_then(|d| owner_shell.project(&d.project_id))
+                        .map(|p| p.workspace_root.clone())
+                })
+                .or_else(|| self.scratch_root_of_shown(linked_environment.as_deref()))
+        };
+        let (thread_folder, root) = match selected {
+            Some(id) => thread_root(&self.shell, self.thread(id), id, legacy_root),
+            None => (ThreadFolder::Unbound, legacy_root()),
         };
         let perf_source = selected
             .filter(|_| conn_client::perf::enabled())
@@ -219,15 +229,10 @@ impl ConnApp {
         let terminal_thread = thread_id
             .clone()
             .or_else(|| self.draft.as_ref().map(|draft| draft.draft_id.clone()));
-        // The terminal follows the thread's folder binding. A bound thread's shell starts only in
-        // its folder and an invalid binding starts none: neither falls back to the worktree,
-        // project, draft or scratch root that `root` names. Files and the other panels keep
-        // `root` until Commander Files serve bound threads (2G-7).
-        let terminal_folder = selected
-            .and_then(|id| ThreadRecord::resolve(&self.shell, self.thread(id), id))
-            .map_or(ThreadFolder::Unbound, ThreadRecord::folder);
+        // The terminal follows the same binding: a bound thread's shell starts only in its
+        // folder and an invalid binding starts none.
         let terminal_target =
-            self.terminal_target(terminal_thread.as_deref(), terminal_folder, root.clone());
+            self.terminal_target(terminal_thread.as_deref(), thread_folder, root.clone());
         let terminal_connection = self.context_connection();
         // Files reads a linked thread's files on its own machine, like its terminal, and never
         // falls back to this Mac's server. Other threads read over the primary connection. With
@@ -245,6 +250,11 @@ impl ConnApp {
             panel.set_owner(panel_owner, cx);
             panel.set_tabs(open_tabs);
             panel.set_linked_environment(linked_environment, cx);
+            panel.set_thread_folder(
+                thread_folder.is_bound(),
+                matches!(thread_folder, ThreadFolder::InvalidBinding),
+                cx,
+            );
             #[cfg(feature = "panel-mcp")]
             let newly_bound_general = panel.set_mcp_editor_scope(mcp_editor_scope);
             #[cfg(feature = "panel-api")]

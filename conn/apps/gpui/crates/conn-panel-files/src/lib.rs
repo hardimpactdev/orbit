@@ -66,6 +66,9 @@ const FILE_NOT_FOUND: &str = "This file does not exist.";
 const NO_THREAD: &str = "Open a thread to browse its files.";
 const NO_FOLDER_YET: &str = "Waiting for this thread's folder\u{2026}";
 const CONNECTING: &str = "Connecting to this thread's server\u{2026}";
+/// The thread's folder binding cannot be used (an empty, malformed or conflicting path), so
+/// Files lists no folder at all: never the worktree, project or scratch folder instead.
+pub const FOLDER_REFUSED: &str = "This thread's folder binding is not valid.";
 /// Width of the fade at a breadcrumb trail edge that has more crumbs beyond it.
 const CRUMB_FADE_PX: f32 = 14.0;
 const TREE_ROW_HEIGHT_PX: f32 = 28.0;
@@ -318,6 +321,8 @@ pub struct FilesPanel {
     diagram_bounds: Rc<Cell<Option<gpui_kit::Bounds<Pixels>>>>,
     connection: Option<Connection>,
     workspace_root: Option<String>,
+    /// The shown thread's folder binding is invalid: no folder is listed or read.
+    folder_refused: bool,
     thread: Option<String>,
     tree: FileTreeState,
     tree_error: Option<String>,
@@ -430,6 +435,7 @@ impl FilesPanel {
             diagram_bounds: Rc::default(),
             connection,
             workspace_root: None,
+            folder_refused: false,
             thread: None,
             tree: FileTreeState::default(),
             tree_error: None,
@@ -588,6 +594,15 @@ impl FilesPanel {
         });
     }
 
+    /// Marks the shown thread's folder binding as unusable. Files then has no folder (the app
+    /// passes none) and says why, and a file opened or revealed there fails with that line.
+    pub fn set_folder_refused(&mut self, refused: bool, cx: &mut Context<'_, Self>) {
+        if self.folder_refused != refused {
+            self.folder_refused = refused;
+            cx.notify();
+        }
+    }
+
     pub fn set_thread(&mut self, thread: Option<String>, cx: &mut Context<'_, Self>) {
         self.thread = thread;
         self.reset_preview(cx);
@@ -734,6 +749,9 @@ impl FilesPanel {
     /// whose server is not connected yet.
     fn unavailable_status(&self) -> Option<&'static str> {
         if self.workspace_root.is_none() {
+            if self.folder_refused {
+                return Some(FOLDER_REFUSED);
+            }
             return Some(if self.thread.is_some() {
                 NO_FOLDER_YET
             } else {
@@ -1179,7 +1197,11 @@ impl FilesPanel {
             self.present(
                 PreviewState::Error {
                     path,
-                    message: "Not connected to server.".into(),
+                    message: if self.folder_refused {
+                        FOLDER_REFUSED.into()
+                    } else {
+                        "Not connected to server.".into()
+                    },
                 },
                 cx,
             );
@@ -3497,6 +3519,14 @@ mod tests {
                 f.tree_error = Some("Could not read the folder.".into());
             }),
             None
+        );
+        assert_eq!(
+            status(cx, |f| {
+                f.workspace_root = None;
+                f.thread = Some("thread-1".into());
+                f.folder_refused = true;
+            }),
+            Some(FOLDER_REFUSED)
         );
         for line in [NO_THREAD, NO_FOLDER_YET, CONNECTING] {
             assert!(!line.to_lowercase().contains("project"), "{line}");
