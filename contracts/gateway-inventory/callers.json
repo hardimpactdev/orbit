@@ -126,7 +126,6 @@
     {"consumer": "conn-orbit", "file": "conn/crates/conn-orbit/src/held_session.rs", "site": {"kind": "gateway-request", "method": "GET", "shape": "/api/v1/{}", "count": 1}, "status": "transport", "owner": "Conn", "note": "the shared flow's session read, below /api/v1/conn"},
     {"consumer": "conn-orbit", "file": "conn/crates/conn-orbit/src/held_session.rs", "site": {"kind": "literal", "method": "?", "shape": "/api/v1/operations", "count": 1}, "status": "transport", "owner": "Conn", "note": "native_request maps the shared flow's Operation read"},
     {"consumer": "conn-orbit", "file": "conn/crates/conn-orbit/src/held_session.rs", "site": {"kind": "gateway-request", "method": "GET", "shape": "/api/v1/operations/{}", "count": 1}, "status": "transport", "owner": "Conn", "note": "the shared flow's Operation read, at the root"},
-    {"consumer": "conn-orbit", "file": "conn/crates/conn-orbit/src/panels.rs", "site": {"kind": "gateway-request", "method": "GET", "shape": "/api/v1/conn/panels", "fn": "list_panels"}, "status": "test-only", "owner": "none: docs/openapi.json does not serve it", "retirement": {"owner": "Conn shared core (conn-orbit)", "decision": "Orbit plan 223 Phase 1D", "reason": "OrbitProfileClient::list_panels is called only from its own tests; the allowlist refuses /conn/panels, so it never leaves the client, and Orbit serves no such route"}},
     {"consumer": "conn-orbit", "file": "conn/crates/conn-orbit/src/fixtures.rs", "site": {"kind": "gateway-request", "method": "GET", "shape": "/api/v1/conn/tasks", "count": 1}, "status": "fixture", "calls": [], "owner": "Conn", "note": "FixtureTransport answers the default board offline; nothing reaches a Gateway"},
     {"consumer": "conn-orbit", "file": "conn/crates/conn-orbit/src/fixtures.rs", "site": {"kind": "gateway-request", "method": "GET", "shape": "/api/v1/conn/tasks/{}", "count": 1}, "status": "fixture", "calls": [], "owner": "Conn", "note": "FixtureTransport answers a task's detail offline; nothing reaches a Gateway"},
     {"consumer": "conn-server orbit_link", "file": "conn/apps/server/crates/conn-server/src/orbit_link.rs", "site": {"kind": "literal", "method": "GET", "shape": "/api/v1/nodes"}, "status": "supported", "calls": [{"method": "GET", "path": "/api/v1/nodes"}], "owner": "Orbit Gateway API (docs/openapi.json)"},
@@ -180,8 +179,7 @@
   "unsupported": [
     {"caller": "conn-server thread_push", "file": "conn/apps/server/crates/conn-server/src/thread_push.rs", "method": "POST", "path": "/api/v1/conn/environments/{environment}/threads", "status": "retirement-candidate", "sites": 1, "why": "Station thread record push (release 2214 conn-thread-record)"},
     {"caller": "iPhone PushRegistration", "file": "conn/apps/ios/Conn/PushRegistration.swift", "method": "PUT", "path": "/api/v1/conn/me/push-device", "status": "deferred", "sites": 1, "why": "phone push registration, deferred to a later phase"},
-    {"caller": "iPhone PushRegistration", "file": "conn/apps/ios/Conn/PushRegistration.swift", "method": "DELETE", "path": "/api/v1/conn/me/push-device/{device}", "status": "deferred", "sites": 1, "why": "phone push sign-out removal, deferred to a later phase"},
-    {"caller": "conn-orbit", "file": "conn/crates/conn-orbit/src/panels.rs", "method": "GET", "path": "/api/v1/conn/panels", "status": "test-only", "sites": 1, "why": "OrbitProfileClient::list_panels; only tests call it and the allowlist refuses it"}
+    {"caller": "iPhone PushRegistration", "file": "conn/apps/ios/Conn/PushRegistration.swift", "method": "DELETE", "path": "/api/v1/conn/me/push-device/{device}", "status": "deferred", "sites": 1, "why": "phone push sign-out removal, deferred to a later phase"}
   ],
   "commander": {
     "about": "Every request Commander (Conn Desktop, iPhone and the shared conn-orbit core) makes or made that Hub does not serve, with its decision. `replaced` names the served operations that now do the work and the call site that uses them. `removal` names an owner and the impact, is not adopted, and Nick decides it. `excluded` is owned by another slice. `station` ids belong to Conn Server (Station), which has its own retirements. `callers.py check` fails on a Commander gap call or an unsupported release 2214 id with no entry here.",
@@ -291,18 +289,8 @@
        "owner": "Conn (conn-gateway-api operations.txt)",
        "adopted": false,
        "decide": "Nick",
-       "impact": "no client calls it (operations.txt: no caller) and this tree names no earlier caller; no Commander flow completes an Instance through the Gateway"},
-      {"call": "conn-orbit", "method": "GET", "path": "/api/v1/conn/panels", "decision": "removal",
-       "file": "conn/crates/conn-orbit/src/panels.rs",
-       "status": "test-only",
-       "sites": 1,
-       "owner": "Conn shared core (conn-orbit)",
-       "adopted": false,
-       "decide": "Nick",
-       "impact": "OrbitProfileClient::list_panels runs only in tests and the allowlist refuses /conn/panels; Desktop gets its panels from the profile settings panels section (conn-profile-settings-show and conn-profile-settings-patch), so removing the helper changes nothing a user sees"}
+       "impact": "no client calls it (operations.txt: no caller) and this tree names no earlier caller; no Commander flow completes an Instance through the Gateway"}
     ]
   },
-  "non_callers": [
-    {"what": "OrbitProfileClient::list_panels", "file": "conn/crates/conn-orbit/src/panels.rs", "status": "test-only", "only_in_tests": "list_panels", "holds": "pub async fn list_panels\\(&self\\)[^{]*\\{\\s*let request = GatewayRequest::get\\(\"/panels\"\\);", "note": "the GET /api/v1/conn/panels helper; its row is test-only while nothing outside tests calls it"}
-  ]
+  "non_callers": []
 }

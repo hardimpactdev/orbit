@@ -68,7 +68,6 @@ class Production(unittest.TestCase):
              "retirement-candidate", THREAD_PUSH),
             ("iPhone PushRegistration", "PUT", "/api/v1/conn/me/push-device", "deferred", PUSH),
             ("iPhone PushRegistration", "DELETE", "/api/v1/conn/me/push-device/{}", "deferred", PUSH),
-            ("conn-orbit", "GET", "/api/v1/conn/panels", "test-only", "conn/crates/conn-orbit/src/panels.rs"),
         ]))
         # None of them is served, by method and literal path, and GET /instances/resolve is.
         for _, method, path, _, _ in gaps:
