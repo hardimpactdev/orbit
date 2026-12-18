@@ -416,9 +416,9 @@ fn attempt_step(step: &str, attempt: u32) -> String {
 
 /// The wait before attempt `attempt` (1 or later) of the work after the switch.
 fn retry_delay(attempt: u32) -> std::time::Duration {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-fixtures"))]
     let base = std::time::Duration::from_millis(5);
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-fixtures")))]
     let base = std::time::Duration::from_secs(2);
     base * 2u32.pow(attempt.saturating_sub(1).min(4))
 }
