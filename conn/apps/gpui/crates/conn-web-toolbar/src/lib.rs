@@ -6,6 +6,8 @@
 #![forbid(unsafe_code)]
 
 pub mod feed;
+#[cfg(test)]
+mod fixtures;
 pub mod headers;
 pub mod layout;
 pub mod model;

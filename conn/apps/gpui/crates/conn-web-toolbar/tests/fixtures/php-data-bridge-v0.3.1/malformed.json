@@ -1,0 +1,10 @@
+{
+  "description": "Broken toolbar headers: not Base64, Base64 of a JSON array, and a summary without a string request_id.",
+  "request": { "method": "GET", "url": "http://laravel-app.test/broken", "headers": [["Accept", "text/html"]] },
+  "cases": [
+    { "x-toolbar": "not base64 json!", "x-toolbar-summary": null },
+    { "x-toolbar": "WzEsMiwzXQ==", "x-toolbar-summary": null },
+    { "x-toolbar": "eyJyZXF1ZXN0X2lkIjo3fQ==", "x-toolbar-summary": "eyJoaXN0b3J5X3JvdyI6eyJpZCI6IjFhMDAwMDAwMDAwMDAwMDEifX0=" },
+    { "x-toolbar": null, "x-toolbar-summary": "%%%" }
+  ]
+}
