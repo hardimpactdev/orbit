@@ -22,6 +22,8 @@ mod agent_panels;
 mod agent_sender;
 mod annotations;
 mod appearance;
+#[cfg(test)]
+mod auth_rejection_tests;
 #[cfg(feature = "automation")]
 mod automation_hooks;
 mod branches;
@@ -700,8 +702,11 @@ impl ConnApp {
 
         let (shell, connection) = match server {
             Some(startup) => {
-                let (connection, events) =
-                    Self::start_connection(startup.config, default_device_name());
+                let (connection, events) = Self::start_connection(
+                    startup.config,
+                    default_device_name(),
+                    startup.orbit_server_id.is_some(),
+                );
                 Self::pump_events(1, startup.orbit_server_id, events, cx);
                 (ShellState::default(), Some(connection))
             }
