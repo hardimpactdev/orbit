@@ -107,6 +107,13 @@ async fn clone_phases(state: &AppState, id: i64) -> JobResult {
     if let Some(worker_node) = i.worker_node.as_deref() {
         require_online(state, worker_node).await?;
     }
+    // A provisioning Instance refuses an `app-prod` relocation's admission, so none starts while it clones. Should one
+    // run anyway, the clone stops before it places anything on a node that is losing its role.
+    for node in std::iter::once(i.node.as_str()).chain(i.worker_node.as_deref()) {
+        crate::api::refuse_app_prod_relocation(node)
+            .await
+            .map_err(|e| JobError::coded(e.code, e.message))?;
+    }
     super::power::ensure_awake(state, &candidate, Some("candidate-wake")).await?;
     let mut phases = serde_json::Map::new();
     // Orbit's "Check candidate source": the tree can change after admission, and the release builds from it.

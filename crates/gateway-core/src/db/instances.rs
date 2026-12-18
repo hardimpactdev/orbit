@@ -1168,6 +1168,23 @@ pub async fn incoming_task_transfer_count(node: &str) -> Result<usize> {
     Ok(usize::try_from(count).unwrap_or(0))
 }
 
+/// Whether a running `instance.transfer` moves a production Instance onto `node` and has not yet cut it over there.
+pub async fn incoming_production_transfer(node: &str) -> Result<bool> {
+    Ok(sql("SELECT EXISTS (
+         SELECT 1 FROM operations AS o
+         JOIN instances AS i ON i.id = json_extract(o.params, '$.instance_id')
+         WHERE o.status = 'running'
+           AND o.kind = 'instance.transfer'
+           AND json_extract(o.params, '$.destination') = ?1
+           AND i.node != ?1
+           AND i.kind = ?2)")?
+    .bind(node)
+    .bind(kind::PRODUCTION)
+    .scalar()
+    .await?
+    .unwrap_or(false))
+}
+
 /// Total Linux `task_slots` currently reserved on `node`: awake counted Linux task Instances on
 /// `node` plus in-flight `instance.transfer` Operations moving a restricted Linux task Instance
 /// onto `node` before cutover.
@@ -1225,6 +1242,26 @@ pub async fn development_on(node: &str) -> Result<Vec<Instance>> {
         "SELECT ",
         columns!(),
         " FROM instances WHERE node = ?1 AND kind <> ?2 ORDER BY id"
+    ))?
+    .bind(node)
+    .bind(kind::PRODUCTION)
+    .select()
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in &rows {
+        out.push(load(r).await?);
+    }
+    Ok(out)
+}
+
+/// The production Instances placed on `node`, as their web node or their worker node, in id order: what an `app-prod`
+/// relocation must account for before `node` loses the role. A split Instance whose worker runs on `node` is among them,
+/// so a relocation never strands its worker.
+pub async fn production_placed_on(node: &str) -> Result<Vec<Instance>> {
+    let rows = sql(concat!(
+        "SELECT ",
+        columns!(),
+        " FROM instances WHERE (node = ?1 OR worker_node = ?1) AND kind = ?2 ORDER BY id"
     ))?
     .bind(node)
     .bind(kind::PRODUCTION)
@@ -1764,6 +1801,50 @@ mod unit_tests {
             .await
             .unwrap();
         assert_eq!(route_node.as_deref(), Some("n2"));
+    }
+
+    /// An `app-prod` relocation reads every production Instance a node serves, as web node or as worker node, and no
+    /// development Instance.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn production_placed_on_reads_web_and_worker_placements_in_id_order() {
+        let now = Utc::now();
+        for name in ["n1", "n2", "w1"] {
+            db::insert_node(name, "h", &[], now).await.unwrap();
+        }
+        let production = async |slug: &str, node: &str, worker: Option<&str>| {
+            let i = insert(
+                &NewInstance {
+                    node: node.into(),
+                    worker_node: worker.map(Into::into),
+                    ..new(project(slug).await, "production", None)
+                },
+                now,
+            )
+            .await
+            .unwrap();
+            set_production(i.id, i.id, "main", &"c".repeat(40), now)
+                .await
+                .unwrap();
+            i.id
+        };
+        let single = production("single", "n1", None).await;
+        let split_web = production("splitweb", "n1", Some("w1")).await;
+        let worker_owned = production("workerown", "n2", Some("n1")).await;
+        let elsewhere = production("elsewhere", "n2", Some("w1")).await;
+        insert(&new(project("devshop").await, "dev", None), now)
+            .await
+            .unwrap();
+
+        let ids = |rows: Vec<Instance>| rows.into_iter().map(|i| i.id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(production_placed_on("n1").await.unwrap()),
+            vec![single, split_web, worker_owned]
+        );
+        assert_eq!(
+            ids(production_placed_on("w1").await.unwrap()),
+            vec![split_web, elsewhere]
+        );
+        assert!(development_on("n1").await.unwrap().len() == 1);
     }
 
     #[laravel::test(app = crate::testing::testing)]
