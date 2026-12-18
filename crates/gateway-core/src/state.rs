@@ -364,6 +364,8 @@ pub struct AppState {
     pub macos_scaleset_policy: scaleset_macos::MacosNativePolicy,
     /// Reactive wakeup channel bumped whenever a native macOS host slot is cleaned or quarantined.
     pub macos_scaleset_slot_wake: Arc<tokio::sync::watch::Sender<u64>>,
+    /// Admission signals this Gateway spawned that its enabled extensions have not handled yet.
+    pub admission_signals: crate::extensions::AdmissionSignals,
 }
 
 impl AppState {
@@ -419,6 +421,7 @@ impl AppState {
             firewall_ports: config.firewall_ports,
             macos_scaleset_policy: config.macos_scaleset_policy.clone(),
             macos_scaleset_slot_wake: Arc::new(tokio::sync::watch::Sender::new(0)),
+            admission_signals: Default::default(),
         })
     }
 }
@@ -474,6 +477,7 @@ impl AppState {
             firewall_ports: firewall::GatewayPorts::default(),
             macos_scaleset_policy: scaleset_macos::MacosNativePolicy::disabled(),
             macos_scaleset_slot_wake: Arc::new(tokio::sync::watch::Sender::new(0)),
+            admission_signals: Default::default(),
         }
     }
 }
