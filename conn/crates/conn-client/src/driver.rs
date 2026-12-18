@@ -647,7 +647,7 @@ pub(crate) struct Guards {
 }
 
 /// The message [`ConnectionStatus::Failed`] carries after an auth rejection.
-pub(crate) const AUTH_REJECTED_MESSAGE: &str = "The server rejected this device's sign-in.";
+pub const AUTH_REJECTED_MESSAGE: &str = "The server rejected this device's sign-in.";
 
 /// The message [`ConnectionStatus::Failed`] carries when another environment answers.
 pub(crate) const IDENTITY_CHANGED_MESSAGE: &str =

@@ -195,6 +195,12 @@ pub(crate) const CLUSTER_ENDPOINTS: &[Endpoint] = &[
         "cluster.router_unset",
         StatusCode::OK,
     ),
+    cluster_endpoint(
+        "PUT",
+        "/api/v1/clusters/{}/mode",
+        "cluster.mode_set",
+        StatusCode::OK,
+    ),
 ];
 
 const fn secret_endpoint(

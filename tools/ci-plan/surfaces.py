@@ -133,6 +133,9 @@ CONTRACTS_INERT = ("contracts/README.md", "contracts/*/PROVENANCE.md", "contract
 # exporter's check-shape.sh) and the TypeScript bridge's check. The exporter is in no product's
 # Cargo graph, so it builds and releases nothing else.
 DOCUMENT_SOURCES = ("contracts/gateway-operations/", "contracts/gateway-openapi/")
+# A Cargo package's top-level folders that only its own workspace builds: a path dependency
+# compiles the library alone, so a change here reaches no user of the package.
+NON_LIBRARY_TARGETS = {"tests", "benches", "examples"}
 # Files outside contracts/typescript/ that its check reads: the document it exports from (step 1
 # checks the export is current) and the shared fixture its runtime tests decode.
 TYPESCRIPT_INPUTS = ("docs/openapi.json", "contracts/conn-session.json")
@@ -185,6 +188,11 @@ INVENTORY_INPUTS = (
 CALLER_SUFFIXES = {".rs", ".swift", ".ts", ".tsx", ".mjs", ".js", ".sh", ".py", ".json", ""}
 CALLER_SKIP_DIRS = {"node_modules", "target", "dist", ".git", "Generated", "build", ".build"}
 _CALLER_ROOTS: dict[Path, tuple[str, ...]] = {}
+# The crates whose tests the gate scripts run by name: tools/ci-plan/gate_names.py resolves each name
+# in a `.rs` file below one of their src/ or tests/ folders, so a new or edited file there can define a
+# name twice and its check runs.
+GATE_CRATES = ("crates/gateway", "crates/gateway-core", "contracts/gateway-operations",
+               "conn/crates/conn-orbit", "conn/apps/server/crates/conn-gateway-api")
 # The files that define the tests and source anchors contracts/check-gateway-api.sh and
 # check-gateway-negative.sh run by name: `tools/ci-plan/gate_names.py files` for this tree, which its
 # check compares with this list. Committed, so a change that renames or removes a name in one of them
@@ -248,6 +256,9 @@ def gateway_inventory_input(path: str, root: Path) -> bool:
     if any(match(path, pattern) for pattern in CONTRACTS_INERT):
         return False
     if path in GATE_TEST_FILES or any(match(path, pattern) for pattern in INVENTORY_INPUTS):
+        return True
+    if path.endswith(".rs") and any(under(path, f"{crate}/{folder}")
+                                    for crate in GATE_CRATES for folder in ("src", "tests")):
         return True
     if any(part in CALLER_SKIP_DIRS for part in PurePosixPath(path).parts):
         return False
@@ -855,7 +866,7 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
             for source in sorted(s for s in included_by(root).get(path, ()) if under(s, CONTRACTS.dir)):
                 result.contracts = True
                 surfaced.append(path)
-                if not {"tests", "benches", "examples"} & set(PurePosixPath(source).parts[2:]):
+                if not NON_LIBRARY_TARGETS & set(PurePosixPath(source).parts[2:]):
                     package = next((found for key in graph().packages
                                     if (found := graph().package_of(key, source)) is not None), None)
                     if package is not None:
@@ -875,12 +886,16 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
             if not api_input and under(path, CONTRACTS.dir) and not path.startswith(TYPESCRIPT) \
                     and not inert:
                 # The contracts workspace, its crates and the boundary check. A contract crate
-                # is a path package in the workspaces that use it, so its dependents follow.
+                # is a path package in the workspaces that use it, so its dependents follow. Its
+                # own tests, benches and examples build in the contracts workspace alone (a path
+                # dependency compiles only the library), so they seed no user; a Conn crate that
+                # reads one of their fixtures is selected above, through included_by.
                 result.contracts = True
                 package = next((found for key in graph().packages
                                 if (found := graph().package_of(key, path)) is not None), None)
                 if package is not None:
-                    seeds.add(package)
+                    if PurePosixPath(path).relative_to(package).parts[0] not in NON_LIBRARY_TARGETS:
+                        seeds.add(package)
                     surfaced.append(path)
             if path.startswith(NATS_WIRE):
                 seeds |= graph().nats_users

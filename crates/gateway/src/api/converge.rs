@@ -271,6 +271,20 @@ mod tests {
     use crate::db;
 
     /// A node with `roles` at the given statuses.
+    /// A second node's `nats` row, even a `failed` one, is refused by the database itself.
+    async fn nats_fixture_is_refused() {
+        node("nats-held", &[("nats", "failed")]).await;
+        db::insert_node("nats-other", "h", &[], Utc::now())
+            .await
+            .unwrap();
+        assert!(
+            db::set_role("nats-other", "nats", "failed", Utc::now())
+                .await
+                .is_err()
+        );
+        db::delete_role("nats-held", "nats").await.unwrap();
+    }
+
     async fn node(name: &str, roles: &[(&str, &str)]) {
         db::insert_node(name, "h", &[], Utc::now()).await.unwrap();
         for (role, status) in roles {
@@ -1204,7 +1218,13 @@ mod tests {
     #[laravel::test(app = crate::app::testing)]
     async fn converge_refuses_singleton_role_held_by_another_node(app: Application) {
         let state = state(&app).await;
-        for singleton in orbit_proto::SINGLETON_ROLES.iter().copied() {
+        // SQLite keeps one `nats` row at most (`node_roles_single_nats`), so two nodes cannot hold it at all.
+        nats_fixture_is_refused().await;
+        for singleton in orbit_proto::SINGLETON_ROLES
+            .iter()
+            .copied()
+            .filter(|role| *role != "nats")
+        {
             let first = format!("{singleton}-1");
             let second = format!("{singleton}-2");
             // `first` failed without checking in; `second` holds the active singleton.
@@ -1325,7 +1345,8 @@ mod tests {
         let state = state(&app).await;
         // Neither node checked in, so neither blocks the other via `other_role_holder`, yet
         // converging both in one batch must refuse with `node.role_conflict`.
-        for singleton in ["vpn", "nats"] {
+        nats_fixture_is_refused().await;
+        for singleton in ["vpn"] {
             let (a, b) = (format!("{singleton}-a"), format!("{singleton}-b"));
             node(&a, &[(singleton, "failed")]).await;
             node(&b, &[(singleton, "failed")]).await;

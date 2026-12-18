@@ -1694,6 +1694,26 @@ mod tests {
         assert_eq!(sh.marker, format!("{LIVE}:{NEW}\n"));
     }
 
+    /// A release that is not part of the runtime, such as `orbit-dns`, changes neither binary: the runtime stays, as
+    /// `tools/main_deploy_ready.py` reads the same plan, and nothing builds.
+    #[test]
+    fn a_release_outside_the_runtime_keeps_it() {
+        let mut sh = recorded();
+        sh.plans.insert(C1.into(), vec!["orbit-dns"]);
+        let mut builds = Builds::default();
+        let out = converge(
+            &mut sh,
+            &fleet(),
+            C2,
+            &records(),
+            trusting(&[C1, C2], &mut builds),
+        )
+        .unwrap();
+        assert_eq!(out["runtime"]["kept"], "unchanged");
+        assert!(sh.built.is_empty() && sh.pushed.is_empty());
+        assert_eq!(builds.reads, 0);
+    }
+
     /// The normal fresh copy: a task or feature copy of a seed whose runtime was kept for the seed's commit. Its branch
     /// is not main and nothing is trusted, yet the record names the commit and the identity it runs: no planner, build,
     /// download, publish, agent switch or converge.
