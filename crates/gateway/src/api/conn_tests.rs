@@ -1007,22 +1007,124 @@ struct FakeHostConnState {
     environment_id: String,
     admin_tokens: std::collections::HashMap<String, String>, // token -> session_id
     prior_gateway_sessions: Vec<String>,
-    pending_pairings: std::collections::HashMap<String, String>, // code -> label
-    held_sessions: Vec<(String, String, String)>,                // (session_id, label, token)
+    held_sessions: Vec<HostSession>,
     revoked_session_ids: Vec<String>,
     logged_out_tokens: Vec<String>,
     /// The server answers every revoke with HTTP 500 and keeps the session.
     fail_revoke: bool,
+    /// Every request to a route the fake does not serve, such as `/api/auth/pairing-token` or `/oauth/token`: the
+    /// Gateway never mints a held session over HTTP.
+    unserved: Vec<String>,
+    /// Set: the node's Technician refuses to issue with this code.
+    refuse_issue: Option<&'static str>,
+    /// The subject of each session the node's Technician issued, in order.
+    issued: Vec<String>,
     next_id: usize,
 }
 
+/// One session a fake host Conn Server holds.
+#[derive(Debug, Clone)]
+struct HostSession {
+    id: String,
+    label: String,
+    subject: String,
+    token: String,
+}
+
+type HostConn = Arc<std::sync::Mutex<FakeHostConnState>>;
+/// The fake host Conn Servers of one test, by environment id: what each node's Technician finds installed.
+type Hosts = Arc<std::sync::Mutex<std::collections::HashMap<String, HostConn>>>;
+
+/// The serving node's Technician (`conn.host_session_issue`): finds the host Conn Server serving the requested
+/// environment, drops any session under the subject, and issues one, its token sealed to the order's key.
+fn host_issue(hosts: &Hosts, params: &Value) -> Result<Value, orbit_proto::ActionError> {
+    let mut keys: Vec<&str> = params
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["environment_id", "label", "seal_to", "subject"],
+        "{params}"
+    );
+    let environment = params["environment_id"].as_str().unwrap();
+    let subject = params["subject"].as_str().unwrap();
+    let hex = subject.strip_prefix("orbit-held-").unwrap_or_default();
+    assert!(
+        hex.len() == 32
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "{subject}"
+    );
+    let Some(host) = hosts.lock().unwrap().get(environment).cloned() else {
+        return Err(orbit_proto::ActionError::coded(
+            "conn.environment_mismatch",
+            format_args!("the host Conn Server on this node serves env-other, not {environment}"),
+        ));
+    };
+    let mut host = host.lock().unwrap();
+    if let Some(code) = host.refuse_issue {
+        return Err(orbit_proto::ActionError::coded(code, "the CLI failed"));
+    }
+    host.held_sessions.retain(|held| held.subject != subject);
+    host.next_id += 1;
+    let session = HostSession {
+        id: format!("held-sid-{}", host.next_id),
+        label: params["label"].as_str().unwrap().to_owned(),
+        subject: subject.to_owned(),
+        token: format!("host-bearer-{}", host.next_id),
+    };
+    let sealed = orbit_proto::seal::seal(
+        params["seal_to"].as_str().unwrap(),
+        json!({"token": session.token}).to_string().as_bytes(),
+    )
+    .unwrap();
+    let answer = json!({"session_id": session.id, "sealed": sealed});
+    host.issued.push(subject.to_owned());
+    host.held_sessions.push(session);
+    Ok(answer)
+}
+
+/// [`with_agent`], with the test's fake host Conn Servers ([`start_fake_host_conn`]) installed on its nodes.
+fn with_hosts(answer: Answer, test: impl AsyncFnOnce(TestState, Arc<Agent>, Hosts)) {
+    let dir = tempfile::tempdir().unwrap();
+    let hosts = Hosts::default();
+    let agent = Agent::new({
+        let hosts = Arc::clone(&hosts);
+        move |kind, params| match kind {
+            action::CONN_HOST_SESSION_ISSUE => host_issue(&hosts, params),
+            _ => answer(kind, params),
+        }
+    });
+    let app = crate::app::testing_on(
+        &dir.path().join("gateway.db"),
+        &Encrypter::generate_key(Cipher::Aes256Cbc),
+        Arc::clone(&agent),
+    );
+    laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        test(s, agent, hosts).await;
+    }));
+}
+
+/// No request minted a held session over HTTP, and no other unserved route was called.
+fn assert_no_http_mint(host: &HostConn) {
+    assert_eq!(host.lock().unwrap().unserved, Vec::<String>::new());
+}
+
 async fn start_fake_host_conn(
+    hosts: &Hosts,
     environment_id: &str,
     admin_token: &str,
     prior_gateway_id: Option<&str>,
-) -> (String, Arc<std::sync::Mutex<FakeHostConnState>>) {
+) -> (String, HostConn) {
     use axum::{
-        Form, Json, Router,
+        Json, Router,
         extract::State,
         http::HeaderMap,
         routing::{get, post},
@@ -1038,10 +1140,14 @@ async fn start_fake_host_conn(
         initial.prior_gateway_sessions.push(prior.to_owned());
     }
     let state = Arc::new(std::sync::Mutex::new(initial));
+    hosts
+        .lock()
+        .unwrap()
+        .insert(environment_id.to_owned(), Arc::clone(&state));
     let app = Router::new()
         .route(
             "/.well-known/t3/environment",
-            get(|State(st): State<Arc<std::sync::Mutex<FakeHostConnState>>>| async move {
+            get(|State(st): State<HostConn>| async move {
                 let id = st.lock().unwrap().environment_id.clone();
                 Json(json!({ "environmentId": id, "label": "fake-host" }))
             }),
@@ -1049,7 +1155,7 @@ async fn start_fake_host_conn(
         .route(
             "/api/auth/session",
             get(
-                |State(st): State<Arc<std::sync::Mutex<FakeHostConnState>>>, headers: HeaderMap| async move {
+                |State(st): State<HostConn>, headers: HeaderMap| async move {
                     let token = headers
                         .get(header::AUTHORIZATION)
                         .and_then(|v| v.to_str().ok())
@@ -1066,7 +1172,7 @@ async fn start_fake_host_conn(
         .route(
             "/api/auth/clients",
             get(
-                |State(st): State<Arc<std::sync::Mutex<FakeHostConnState>>>, headers: HeaderMap| async move {
+                |State(st): State<HostConn>, headers: HeaderMap| async move {
                     let token = headers
                         .get(header::AUTHORIZATION)
                         .and_then(|v| v.to_str().ok())
@@ -1090,12 +1196,12 @@ async fn start_fake_host_conn(
                             "client": { "label": "Orbit Gateway" }
                         }));
                     }
-                    for (sid, label, _) in &guard.held_sessions {
+                    for held in &guard.held_sessions {
                         rows.push(json!({
-                            "sessionId": sid,
-                            "subject": "orbit-held-session",
+                            "sessionId": held.id,
+                            "subject": held.subject,
                             "current": false,
-                            "client": { "label": label }
+                            "client": { "label": held.label }
                         }));
                     }
                     (StatusCode::OK, Json(Value::Array(rows)))
@@ -1103,69 +1209,9 @@ async fn start_fake_host_conn(
             ),
         )
         .route(
-            "/api/auth/pairing-token",
-            post(
-                |State(st): State<Arc<std::sync::Mutex<FakeHostConnState>>>,
-                 headers: HeaderMap,
-                 Json(body): Json<Value>| async move {
-                    let token = headers
-                        .get(header::AUTHORIZATION)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.strip_prefix("Bearer "))
-                        .unwrap_or_default();
-                    let mut guard = st.lock().unwrap();
-                    if !guard.admin_tokens.contains_key(token) {
-                        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "unauthorized" })));
-                    }
-                    assert_eq!(body["orbitHeld"], true);
-                    assert_eq!(body["sessionTtl"], "until-revoked");
-                    guard.next_id += 1;
-                    let code = format!("pair-code-{}", guard.next_id);
-                    let label = body["label"].as_str().unwrap_or("held").to_owned();
-                    guard.pending_pairings.insert(code.clone(), label.clone());
-                    (
-                        StatusCode::OK,
-                        Json(json!({
-                            "id": format!("pair-{}", guard.next_id),
-                            "credential": code,
-                            "label": label,
-                            "expiresAt": "2027-01-01T00:00:00Z"
-                        })),
-                    )
-                },
-            ),
-        )
-        .route(
-            "/oauth/token",
-            post(
-                |State(st): State<Arc<std::sync::Mutex<FakeHostConnState>>>,
-                 Form(fields): Form<std::collections::HashMap<String, String>>| async move {
-                    let mut guard = st.lock().unwrap();
-                    let code = fields.get("subject_token").cloned().unwrap_or_default();
-                    let Some(label) = guard.pending_pairings.remove(&code) else {
-                        return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "bad_code" })));
-                    };
-                    guard.next_id += 1;
-                    let sid = format!("held-sid-{}", guard.next_id);
-                    let access_token = format!("host-bearer-{}", guard.next_id);
-                    guard
-                        .held_sessions
-                        .push((sid, label, access_token.clone()));
-                    (
-                        StatusCode::OK,
-                        Json(json!({
-                            "access_token": access_token,
-                            "token_type": "Bearer",
-                            "expires_in": 315360000
-                        })),
-                    )
-                },
-            ),
-        )
-        .route(
             "/api/auth/clients/revoke",
             post(
-                |State(st): State<Arc<std::sync::Mutex<FakeHostConnState>>>,
+                |State(st): State<HostConn>,
                  headers: HeaderMap,
                  Json(body): Json<Value>| async move {
                     let token = headers
@@ -1186,7 +1232,7 @@ async fn start_fake_host_conn(
                     let sid = body["sessionId"].as_str().unwrap_or_default().to_owned();
                     guard.revoked_session_ids.push(sid.clone());
                     guard.prior_gateway_sessions.retain(|id| id != &sid);
-                    guard.held_sessions.retain(|(id, _, _)| id != &sid);
+                    guard.held_sessions.retain(|held| held.id != sid);
                     (StatusCode::OK, Json(json!({ "revoked": true })))
                 },
             ),
@@ -1194,7 +1240,7 @@ async fn start_fake_host_conn(
         .route(
             "/api/auth/logout",
             post(
-                |State(st): State<Arc<std::sync::Mutex<FakeHostConnState>>>, headers: HeaderMap| async move {
+                |State(st): State<HostConn>, headers: HeaderMap| async move {
                     if let Some(token) = headers
                         .get(header::AUTHORIZATION)
                         .and_then(|v| v.to_str().ok())
@@ -1207,6 +1253,12 @@ async fn start_fake_host_conn(
                     (StatusCode::OK, Json(json!({ "revoked": true })))
                 },
             ),
+        )
+        .fallback(
+            |State(st): State<HostConn>, method: Method, uri: axum::http::Uri| async move {
+                st.lock().unwrap().unserved.push(format!("{method} {uri}"));
+                (StatusCode::NOT_FOUND, Json(json!({ "error": "not served" })))
+            },
         )
         .with_state(Arc::clone(&state));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1237,15 +1289,21 @@ async fn send_as(
 
 #[test]
 fn host_node_conn_register_list_held_session_and_access_revoke() {
-    with_agent(answer, async |s, _agent| {
+    with_hosts(answer, async |s, agent, hosts| {
         let now = Utc::now();
         let (url, fake) =
-            start_fake_host_conn("host-env-nick", "admin-tok-1", Some("old-gw-sid")).await;
+            start_fake_host_conn(&hosts, "host-env-nick", "admin-tok-1", Some("old-gw-sid")).await;
         // Host node `nick` has `host = 127.0.0.1` so the local test listener matches its registered host address.
         db::insert_node("nick", "127.0.0.1", &[], now)
             .await
             .unwrap();
         db::access::set_address("nick", Some("10.44.0.6"))
+            .await
+            .unwrap();
+        db::record_seal_key("nick", &agent.seal_key("nick"))
+            .await
+            .unwrap();
+        crate::presence::test_seen("nick", "0.1.0", now)
             .await
             .unwrap();
         db::insert_node("polar", "10.44.0.8", &[], now)
@@ -1378,6 +1436,20 @@ fn host_node_conn_register_list_held_session_and_access_revoke() {
         let token = first["data"]["access_token"].as_str().unwrap().to_owned();
         assert!(token.starts_with("host-bearer-"), "{first}");
         assert_eq!(fake.lock().unwrap().held_sessions.len(), 1);
+        // nick's Technician issued it, under the row's subject, sealed to the Gateway; nothing minted over HTTP.
+        let issued: Vec<Run> = agent
+            .runs()
+            .into_iter()
+            .filter(|r| r.kind == action::CONN_HOST_SESSION_ISSUE)
+            .collect();
+        assert_eq!(issued.len(), 1);
+        assert_eq!(issued[0].node, "nick");
+        assert_eq!(issued[0].params["environment_id"], "host-env-nick");
+        let row = cdb::open_node_held("nick", "polar").await.unwrap().unwrap();
+        assert_eq!(row.status, cdb::status::HELD);
+        assert_eq!(issued[0].params["subject"].as_str(), row.subject.as_deref());
+        assert_eq!(issued[0].params["label"].as_str(), Some(row.label.as_str()));
+        assert_eq!(row.session_id.as_deref(), Some("held-sid-1"));
 
         // Second call returns the cached held bearer without minting a second session.
         let (status, second) = send_as(
@@ -1400,6 +1472,7 @@ fn host_node_conn_register_list_held_session_and_access_revoke() {
             fake.lock().unwrap().held_sessions.is_empty(),
             "host Conn Server session must be revoked when access is removed"
         );
+        assert_no_http_mint(&fake);
 
         let (status, after) = send_as(
             &s,
@@ -1434,15 +1507,10 @@ fn host_node_conn_register_list_held_session_and_access_revoke() {
 
 #[test]
 fn unregister_keeps_unrevoked_host_sessions_until_a_retry_revokes_them() {
-    with_agent(answer, async |s, _agent| {
+    with_hosts(answer, async |s, agent, hosts| {
         let now = Utc::now();
-        let (url, fake) = start_fake_host_conn("host-env-nick", "admin-tok-1", None).await;
-        db::insert_node("nick", "127.0.0.1", &[], now)
-            .await
-            .unwrap();
-        db::access::set_address("nick", Some("10.44.0.6"))
-            .await
-            .unwrap();
+        let (url, fake) = start_fake_host_conn(&hosts, "host-env-nick", "admin-tok-1", None).await;
+        host_node(&agent, "nick", NICK).await;
         db::insert_node("polar", "10.44.0.8", &[], now)
             .await
             .unwrap();
@@ -1517,11 +1585,17 @@ const POLAR: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 8));
 const MINI: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 9));
 
 /// A host node whose registered host is the local listener's, so a fake Conn Server on it passes the URL check.
-async fn host_node(name: &str, ip: IpAddr) {
-    db::insert_node(name, "127.0.0.1", &[], Utc::now())
+/// It is online with the agent's seal key, so its Technician takes orders.
+async fn host_node(agent: &Agent, name: &str, ip: IpAddr) {
+    let now = Utc::now();
+    db::insert_node(name, "127.0.0.1", &[], now).await.unwrap();
+    db::access::set_address(name, Some(&ip.to_string()))
         .await
         .unwrap();
-    db::access::set_address(name, Some(&ip.to_string()))
+    db::record_seal_key(name, &agent.seal_key(name))
+        .await
+        .unwrap();
+    crate::presence::test_seen(name, "0.1.0", now)
         .await
         .unwrap();
 }
@@ -1558,11 +1632,11 @@ async fn hold_on(s: &TestState, ip: IpAddr, environment: &str) -> String {
 
 #[test]
 fn a_new_environment_id_revokes_the_replaced_servers_sessions_and_logs_it_out() {
-    with_agent(answer, async |s, _agent| {
-        let (old_url, old) = start_fake_host_conn("env-old", "admin-old", None).await;
-        let (new_url, new) = start_fake_host_conn("env-new", "admin-new", None).await;
-        host_node("nick", NICK).await;
-        host_node("polar", POLAR).await;
+    with_hosts(answer, async |s, agent, hosts| {
+        let (old_url, old) = start_fake_host_conn(&hosts, "env-old", "admin-old", None).await;
+        let (new_url, new) = start_fake_host_conn(&hosts, "env-new", "admin-new", None).await;
+        host_node(&agent, "nick", NICK).await;
+        host_node(&agent, "polar", POLAR).await;
         db::access::add_grant("polar", "nick", Utc::now())
             .await
             .unwrap();
@@ -1618,10 +1692,10 @@ fn a_new_environment_id_revokes_the_replaced_servers_sessions_and_logs_it_out() 
 
 #[test]
 fn a_forced_unregister_needs_gateway_authority_and_drops_a_dead_server() {
-    with_agent(answer, async |s, _agent| {
-        let (url, fake) = start_fake_host_conn("env-nick", "admin-nick", None).await;
-        host_node("nick", NICK).await;
-        host_node("polar", POLAR).await;
+    with_hosts(answer, async |s, agent, hosts| {
+        let (url, fake) = start_fake_host_conn(&hosts, "env-nick", "admin-nick", None).await;
+        host_node(&agent, "nick", NICK).await;
+        host_node(&agent, "polar", POLAR).await;
         db::access::add_grant("polar", "nick", Utc::now())
             .await
             .unwrap();
@@ -1686,8 +1760,8 @@ fn a_forced_unregister_needs_gateway_authority_and_drops_a_dead_server() {
 
 #[test]
 fn an_older_unregister_never_deletes_a_newer_registration() {
-    with_agent(answer, async |_s, _agent| {
-        host_node("nick", NICK).await;
+    with_hosts(answer, async |_s, agent, _hosts| {
+        host_node(&agent, "nick", NICK).await;
         let now = Utc::now();
         cdb::upsert_node_env(
             "nick",
@@ -1722,18 +1796,202 @@ fn an_older_unregister_never_deletes_a_newer_registration() {
     });
 }
 
+const NICK_SESSION: &str = "/api/v1/conn/environments/env-nick/session";
+
+/// nick (online) serves `env-nick`, installed as a fake host Conn Server, and polar has a direct grant to nick.
+async fn polar_reads_nick(s: &TestState, agent: &Agent, hosts: &Hosts) -> HostConn {
+    let (url, nick) = start_fake_host_conn(hosts, "env-nick", "admin-nick", None).await;
+    host_node(agent, "nick", NICK).await;
+    host_node(agent, "polar", POLAR).await;
+    db::access::add_grant("polar", "nick", Utc::now())
+        .await
+        .unwrap();
+    let (status, body) = register_as(s, NICK, "env-nick", &url, "admin-nick").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    nick
+}
+
+fn host_issues(agent: &Agent) -> Vec<Value> {
+    of(&agent.runs(), action::CONN_HOST_SESSION_ISSUE)
+}
+
+#[test]
+fn a_host_server_serving_another_environment_issues_nothing() {
+    with_hosts(answer, async |s, agent, hosts| {
+        let nick = polar_reads_nick(&s, &agent, &hosts).await;
+        // The Conn Server installed on nick no longer serves the registered environment.
+        hosts.lock().unwrap().remove("env-nick");
+        let (status, body) = send_as(&s, POLAR, Method::GET, NICK_SESSION, None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "conn.environment_unavailable");
+        assert_eq!(host_issues(&agent).len(), 1);
+        assert!(
+            cdb::all_node_sessions_for_serving("nick")
+                .await
+                .unwrap()
+                .is_empty(),
+            "the refused row is revoked and forgotten"
+        );
+        assert!(nick.lock().unwrap().held_sessions.is_empty());
+
+        // The same refusal from the CLI itself is `conn.session_failed`.
+        hosts
+            .lock()
+            .unwrap()
+            .insert("env-nick".into(), Arc::clone(&nick));
+        nick.lock().unwrap().refuse_issue = Some("conn.session_failed");
+        let (status, body) = send_as(&s, POLAR, Method::GET, NICK_SESSION, None).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(body["error"]["code"], "conn.session_failed");
+        assert_no_http_mint(&nick);
+    });
+}
+
+#[test]
+fn an_offline_technician_refuses_without_recording_or_minting() {
+    with_hosts(answer, async |s, agent, hosts| {
+        let nick = polar_reads_nick(&s, &agent, &hosts).await;
+        let token = hold_on(&s, POLAR, "env-nick").await;
+        s.presence.forget("nick");
+        // A held session is still read from the Gateway.
+        assert_eq!(hold_on(&s, POLAR, "env-nick").await, token);
+
+        host_node(&agent, "mini", MINI).await;
+        db::access::add_grant("mini", "nick", Utc::now())
+            .await
+            .unwrap();
+        let (status, body) = send_as(&s, MINI, Method::GET, NICK_SESSION, None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "conn.environment_unavailable");
+        assert_eq!(host_issues(&agent).len(), 1, "no order went to nick");
+        assert!(cdb::open_node_held("nick", "mini").await.unwrap().is_none());
+        assert_eq!(nick.lock().unwrap().held_sessions.len(), 1);
+        assert_no_http_mint(&nick);
+    });
+}
+
+#[test]
+fn concurrent_reads_issue_one_session() {
+    with_hosts(answer, async |s, agent, hosts| {
+        let nick = polar_reads_nick(&s, &agent, &hosts).await;
+        let (first, second) = futures::join!(
+            send_as(&s, POLAR, Method::GET, NICK_SESSION, None),
+            send_as(&s, POLAR, Method::GET, NICK_SESSION, None),
+        );
+        assert_eq!(first.0, StatusCode::OK, "{}", first.1);
+        assert_eq!(second.0, StatusCode::OK, "{}", second.1);
+        assert_eq!(
+            first.1["data"]["access_token"],
+            second.1["data"]["access_token"]
+        );
+        assert_eq!(host_issues(&agent).len(), 1);
+        assert_eq!(nick.lock().unwrap().held_sessions.len(), 1);
+        assert_no_http_mint(&nick);
+    });
+}
+
+/// An issue whose receipt is lost stays `issuing` under its subject; the next read issues again under that subject,
+/// which drops the session the lost order issued, so none is left behind.
+#[test]
+fn a_lost_reply_is_recovered_under_the_same_subject() {
+    with_hosts(answer, async |s, agent, hosts| {
+        let nick = polar_reads_nick(&s, &agent, &hosts).await;
+        agent.hold_kind(action::CONN_HOST_SESSION_ISSUE);
+        let ((status, body), ()) =
+            futures::join!(send_as(&s, POLAR, Method::GET, NICK_SESSION, None), async {
+                agent.wait_for_held_receipt().await;
+                let order = agent.runs().last().unwrap().order.clone();
+                assert!(s.bus.lose_order_reply(&order));
+            },);
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "conn.environment_unavailable");
+        let row = cdb::open_node_held("nick", "polar").await.unwrap().unwrap();
+        assert_eq!(row.status, cdb::status::ISSUING);
+        let subject = row.subject.clone().unwrap();
+        {
+            let host = nick.lock().unwrap();
+            assert_eq!(host.issued, std::slice::from_ref(&subject));
+            assert_eq!(host.held_sessions.len(), 1, "the lost order issued one");
+        }
+
+        agent.hold(false);
+        let token = hold_on(&s, POLAR, "env-nick").await;
+        let issues = host_issues(&agent);
+        assert_eq!(issues.len(), 2);
+        assert_eq!(issues[1]["subject"], subject.as_str());
+        assert_ne!(
+            issues[0]["seal_to"], issues[1]["seal_to"],
+            "each attempt seals to its own key"
+        );
+        let held = cdb::open_node_held("nick", "polar").await.unwrap().unwrap();
+        assert_eq!((held.id, held.status.as_str()), (row.id, cdb::status::HELD));
+        let host = nick.lock().unwrap();
+        assert_eq!(
+            host.held_sessions.len(),
+            1,
+            "the lost order's session is gone"
+        );
+        assert_eq!(host.held_sessions[0].token, token);
+        assert_eq!(host.held_sessions[0].subject, subject);
+        drop(host);
+        assert_no_http_mint(&nick);
+    });
+}
+
+/// Access removed while nick's Technician issues: the session never reaches polar and is revoked on nick's server.
+#[test]
+fn access_withdrawn_during_issue_revokes_the_new_session() {
+    with_hosts(answer, async |s, agent, hosts| {
+        let nick = polar_reads_nick(&s, &agent, &hosts).await;
+        agent.hold_kind(action::CONN_HOST_SESSION_ISSUE);
+        let ((status, body), (removed, _)) =
+            futures::join!(send_as(&s, POLAR, Method::GET, NICK_SESSION, None), async {
+                agent.wait_for_held_receipt().await;
+                let order = agent.runs().last().unwrap().order.clone();
+                let (removal, ()) = futures::join!(
+                    call(&s, Method::DELETE, "/api/v1/nodes/nick/access/polar", None),
+                    async {
+                        // The removal marks the row before it waits for the issue to settle.
+                        while cdb::open_node_held("nick", "polar")
+                            .await
+                            .unwrap()
+                            .is_some()
+                        {
+                            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        }
+                        assert!(s.bus.release_order(&order));
+                    },
+                );
+                removal
+            },);
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["error"]["code"], "node_access.required");
+        assert_eq!(removed, StatusCode::OK);
+        assert!(
+            nick.lock().unwrap().held_sessions.is_empty(),
+            "the issued session is revoked on nick"
+        );
+        assert!(
+            cdb::all_node_sessions_for_serving("nick")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_no_http_mint(&nick);
+    });
+}
+
 /// nick serves a Conn Server polar holds a session on, and holds a session on mini's.
 async fn nick_serves_polar_and_holds_on_mini(
     s: &TestState,
-) -> (
-    Arc<std::sync::Mutex<FakeHostConnState>>,
-    Arc<std::sync::Mutex<FakeHostConnState>>,
-) {
-    let (nick_url, nick) = start_fake_host_conn("env-nick", "admin-nick", None).await;
-    let (mini_url, mini) = start_fake_host_conn("env-mini", "admin-mini", None).await;
-    host_node("nick", NICK).await;
-    host_node("polar", POLAR).await;
-    host_node("mini", MINI).await;
+    agent: &Agent,
+    hosts: &Hosts,
+) -> (HostConn, HostConn) {
+    let (nick_url, nick) = start_fake_host_conn(hosts, "env-nick", "admin-nick", None).await;
+    let (mini_url, mini) = start_fake_host_conn(hosts, "env-mini", "admin-mini", None).await;
+    host_node(agent, "nick", NICK).await;
+    host_node(agent, "polar", POLAR).await;
+    host_node(agent, "mini", MINI).await;
     let now = Utc::now();
     db::access::add_grant("polar", "nick", now).await.unwrap();
     db::access::add_grant("nick", "mini", now).await.unwrap();
@@ -1748,8 +2006,8 @@ async fn nick_serves_polar_and_holds_on_mini(
 
 #[test]
 fn an_offline_removal_skips_the_dead_nodes_own_server_and_revokes_its_sessions_elsewhere() {
-    with_agent(answer, async |s, _agent| {
-        let (nick, mini) = nick_serves_polar_and_holds_on_mini(&s).await;
+    with_hosts(answer, async |s, agent, hosts| {
+        let (nick, mini) = nick_serves_polar_and_holds_on_mini(&s, &agent, &hosts).await;
         // nick is dead: its own Conn Server answers nothing.
         nick.lock().unwrap().fail_revoke = true;
         let (status, body) = call(
@@ -1785,8 +2043,8 @@ fn an_offline_removal_skips_the_dead_nodes_own_server_and_revokes_its_sessions_e
 
 #[test]
 fn a_removal_whose_revocation_fails_releases_its_claim() {
-    with_agent(answer, async |s, _agent| {
-        let (_nick, mini) = nick_serves_polar_and_holds_on_mini(&s).await;
+    with_hosts(answer, async |s, agent, hosts| {
+        let (_nick, mini) = nick_serves_polar_and_holds_on_mini(&s, &agent, &hosts).await;
         mini.lock().unwrap().fail_revoke = true;
         let removal = json!({"offline": true, "force": true});
         let (status, body) = call(
@@ -1824,8 +2082,8 @@ fn a_removal_whose_revocation_fails_releases_its_claim() {
 /// names only what is still left.
 #[test]
 fn a_removal_names_each_failed_host_and_instance_target_and_retries_only_those() {
-    with_agent(one_conn_server_is_unavailable, async |s, agent| {
-        let (_nick, mini) = nick_serves_polar_and_holds_on_mini(&s).await;
+    with_hosts(one_conn_server_is_unavailable, async |s, agent, hosts| {
+        let (_nick, mini) = nick_serves_polar_and_holds_on_mini(&s, &agent, &hosts).await;
         let unavailable = fleet(&agent).await;
         let active = orbit_gateway_test_support::instance_on(
             "sabre",

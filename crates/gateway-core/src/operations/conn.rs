@@ -6,6 +6,10 @@
 //! - `conn.pairing_revoke`: a consumer's access to a serving node ended, so every session it holds on that node's
 //!   Instances is revoked there (`conn.session_revoke`), which closes its sockets at once.
 //!
+//! A host Node's Conn Server issues its held sessions during `conn:environment:session` itself, through the serving
+//! node's Technician (`conn.host_session_issue`, [`issue_host_held_session`]); the Gateway revokes them over that
+//! server's HTTP API with its registration's admin session.
+//!
 //! The access removal calls [`access_removed`] in its transaction (the sessions turn `revoking` and lose their token) and
 //! [`revoke_access`] after it, which waits for the revoke. Ported from Orbit's `conn.session_hold` and
 //! `conn.pairing_revoke` (`gw:families/conn_tasks/conn/public/held_session.rs`, `families/conn_tasks/access_revoke.rs`).
@@ -39,9 +43,6 @@ const HOST_CONN_TIMEOUT: Duration = Duration::from_secs(10);
 const HOST_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The most a Conn Server answer may hold. Its descriptor, session and client list are small JSON documents.
 const HOST_BODY_LIMIT: usize = 1024 * 1024;
-const GRANT_TYPE_TOKEN_EXCHANGE: &str = "urn:ietf:params:oauth:grant-type:token-exchange";
-const TOKEN_TYPE_BOOTSTRAP: &str = "urn:t3:params:oauth:token-type:environment-bootstrap";
-const TOKEN_TYPE_ACCESS: &str = "urn:ietf:params:oauth:token-type:access_token";
 const ORBIT_GATEWAY_LABEL: &str = "Orbit Gateway";
 const SUBJECT_CLI_SESSION: &str = "cli-session";
 
@@ -68,14 +69,6 @@ fn host_http_client() -> Result<reqwest::Client, String> {
 
 fn host_url(base: &str, path: &str) -> String {
     format!("{}{}", base.trim_end_matches('/'), path)
-}
-
-fn form_encode(pairs: &[(&str, &str)]) -> String {
-    reqwest::Url::parse_with_params("http://orbit.invalid/", pairs)
-        .expect("static base URL parses")
-        .query()
-        .unwrap_or_default()
-        .to_owned()
 }
 
 /// Outcome of verifying a host Node's Conn Server registration before storing it.
@@ -247,126 +240,169 @@ pub async fn logout_host_admin_session(url: &str, admin_session: &str) {
         .await;
 }
 
-/// Issues a new `until-revoked` `orbitHeld` bearer session on a host Node's Conn Server over HTTP.
+/// Codes the serving node's Technician answers when the registered host Conn Server is not one it can issue on: none
+/// installed or usable, another environment, or more than one. Each refuses as `conn.environment_unavailable`.
+const HOST_STATION_UNUSABLE: [&str; 4] = [
+    "conn.host_station_missing",
+    "conn.host_station_unavailable",
+    "conn.host_station_ambiguous",
+    "conn.environment_mismatch",
+];
+
+/// Why a host Node held session was not issued.
+#[derive(Debug)]
+pub struct HostIssueFailure {
+    /// `conn.environment_unavailable`, `conn.admin_session_expired` or `conn.session_failed`.
+    pub error: JobError,
+    /// Whether the outcome is known. A settled failure issued nothing the row cannot revoke, so the row is revoked; an
+    /// unsettled one (the order got no receipt) stays `issuing`, and the next read issues again under its subject,
+    /// which drops whatever the lost order issued.
+    pub settled: bool,
+}
+
+impl HostIssueFailure {
+    fn settled(code: &str, message: impl std::fmt::Display) -> Self {
+        Self {
+            error: JobError::coded(code, message),
+            settled: true,
+        }
+    }
+}
+
+/// Issues the host Node held session `row` through the serving node's Technician (`conn.host_session_issue`): its
+/// installed Conn Server's CLI issues an `until-revoked` session under the row's subject, its token sealed to a key that
+/// lives only in this call. Never mints over the Conn Server's HTTP API.
+///
+/// First checks that the Gateway's admin session can still list (and so revoke) sessions on that server: a session the
+/// Gateway could not revoke is never issued. Answers the session's id and token.
+///
+/// # Errors
+/// A [`HostIssueFailure`]: `conn.admin_session_expired` when the server refuses the admin session,
+/// `conn.environment_unavailable` when the server or its node's Technician cannot be reached or the node has no usable
+/// Conn Server for the environment, and `conn.session_failed` for any other failure to issue.
 pub async fn issue_host_held_session(
+    state: &AppState,
     env: &cdb::NodeEnvironment,
-    unique_label: &str,
-) -> Result<(Option<String>, Zeroizing<String>), JobError> {
-    let client = host_http_client().map_err(|e| JobError::coded("conn.session_failed", e))?;
-    let pairing_resp = client
-        .post(host_url(&env.url, "/api/auth/pairing-token"))
+    row: &cdb::NodeHeld,
+) -> Result<(String, Zeroizing<String>), HostIssueFailure> {
+    let Some(subject) = row.subject.as_deref() else {
+        return Err(HostIssueFailure::settled(
+            "conn.session_failed",
+            "the held session has no subject",
+        ));
+    };
+    check_host_revocation(env).await?;
+    if !state.presence.is_online(&env.node) {
+        return Err(HostIssueFailure::settled(
+            "conn.environment_unavailable",
+            format_args!("the Technician on {} is offline", env.node),
+        ));
+    }
+    let key = SealKey::generate();
+    let params = json!({
+        "environment_id": env.environment_id,
+        "subject": subject,
+        "label": row.label,
+        "seal_to": key.public(),
+    });
+    // A fresh order id per attempt: each attempt seals to its own key, and a journaled answer sealed to an earlier one
+    // could not be opened.
+    let receipt = super::send_order_receipt(
+        state,
+        &env.node,
+        action::CONN_HOST_SESSION_ISSUE,
+        params,
+        Uuid::new_v4().to_string(),
+    )
+    .await
+    .map_err(|e| HostIssueFailure {
+        error: JobError::coded(
+            "conn.environment_unavailable",
+            format_args!(
+                "no answer from the Technician on {}: {}",
+                env.node,
+                e.message()
+            ),
+        ),
+        settled: false,
+    })?;
+    let out = receipt.into_result().map_err(|e| {
+        let code = if HOST_STATION_UNUSABLE.contains(&e.code()) {
+            "conn.environment_unavailable"
+        } else {
+            "conn.session_failed"
+        };
+        // The Technician's text already names its own code.
+        HostIssueFailure {
+            error: JobError::from_parts(e.message().to_owned(), Some(code.to_owned()), None),
+            settled: true,
+        }
+    })?;
+    open_issued(&key, &out).map_err(|error| HostIssueFailure {
+        error,
+        settled: true,
+    })
+}
+
+/// Checks that the Gateway's admin session on `env`'s server can list its sessions, as every revocation needs.
+async fn check_host_revocation(env: &cdb::NodeEnvironment) -> Result<(), HostIssueFailure> {
+    let client =
+        host_http_client().map_err(|e| HostIssueFailure::settled("conn.session_failed", e))?;
+    let resp = client
+        .get(host_url(&env.url, "/api/auth/clients"))
         .header(reqwest::header::ACCEPT, "application/json")
         .bearer_auth(&env.admin_session)
-        .json(&json!({
-            "label": unique_label,
-            "sessionTtl": "until-revoked",
-            "orbitHeld": true,
-        }))
         .send()
         .await
         .map_err(|e| {
-            JobError::coded(
+            HostIssueFailure::settled(
                 "conn.environment_unavailable",
-                format!("host Conn Server {} is unreachable: {e}", env.node),
+                format_args!("host Conn Server {} is unreachable: {e}", env.node),
             )
         })?;
-    if pairing_resp.status() == reqwest::StatusCode::UNAUTHORIZED
-        || pairing_resp.status() == reqwest::StatusCode::FORBIDDEN
-    {
-        return Err(JobError::coded(
+    let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return Err(HostIssueFailure::settled(
             "conn.admin_session_expired",
-            format!(
-                "Orbit Gateway's admin session on {} was rejected (HTTP {})",
-                env.node,
-                pairing_resp.status()
-            ),
-        ));
-    }
-    if !pairing_resp.status().is_success() {
-        return Err(JobError::coded(
-            "conn.session_failed",
-            format!(
-                "host Conn Server {} failed to issue pairing token (HTTP {})",
-                env.node,
-                pairing_resp.status()
-            ),
-        ));
-    }
-    let pairing_body: Value = orbit_http::read_bounded_json(pairing_resp, HOST_BODY_LIMIT)
-        .await
-        .map_err(|e| {
-            JobError::coded(
-                "conn.session_failed",
-                format!("invalid pairing token response from {}: {e}", env.node),
-            )
-        })?;
-    let credential = pairing_body["credential"].as_str().ok_or_else(|| {
-        JobError::coded(
-            "conn.session_failed",
-            format!(
-                "host Conn Server {} returned no pairing credential",
+            format_args!(
+                "Orbit Gateway's admin session on {} was rejected (HTTP {status})",
                 env.node
             ),
-        )
-    })?;
-
-    let form = form_encode(&[
-        ("grant_type", GRANT_TYPE_TOKEN_EXCHANGE),
-        ("subject_token", credential),
-        ("subject_token_type", TOKEN_TYPE_BOOTSTRAP),
-        ("requested_token_type", TOKEN_TYPE_ACCESS),
-        ("client_label", unique_label),
-    ]);
-    let token_resp = client
-        .post(host_url(&env.url, "/oauth/token"))
-        .header(reqwest::header::ACCEPT, "application/json")
-        .header(
-            reqwest::header::CONTENT_TYPE,
-            "application/x-www-form-urlencoded",
-        )
-        .body(form)
-        .send()
-        .await
-        .map_err(|e| {
-            JobError::coded(
-                "conn.environment_unavailable",
-                format!("host Conn Server {} token exchange failed: {e}", env.node),
-            )
-        })?;
-    if !token_resp.status().is_success() {
-        return Err(JobError::coded(
+        ));
+    }
+    if !status.is_success() {
+        return Err(HostIssueFailure::settled(
             "conn.session_failed",
-            format!(
-                "host Conn Server {} refused token exchange (HTTP {})",
-                env.node,
-                token_resp.status()
+            format_args!(
+                "host Conn Server {} could not list its sessions (HTTP {status})",
+                env.node
             ),
         ));
     }
-    let token_body: Value = orbit_http::read_bounded_json(token_resp, HOST_BODY_LIMIT)
-        .await
-        .map_err(|e| {
-            JobError::coded(
-                "conn.session_failed",
-                format!("invalid token exchange JSON from {}: {e}", env.node),
-            )
-        })?;
-    let token = Zeroizing::new(
-        token_body["access_token"]
-            .as_str()
-            .ok_or_else(|| {
-                JobError::coded(
-                    "conn.session_failed",
-                    format!("host Conn Server {} returned no access_token", env.node),
-                )
-            })?
-            .to_owned(),
-    );
+    Ok(())
+}
 
-    let session_id = lookup_host_session_id(&client, &env.url, &env.admin_session, unique_label)
-        .await
-        .unwrap_or(None);
-    Ok((session_id, token))
+/// The session id and plain token of a `{session_id, sealed}` issue answer, opened with `key`.
+fn open_issued(key: &SealKey, out: &Value) -> Result<(String, Zeroizing<String>), JobError> {
+    let session_id = out["session_id"]
+        .as_str()
+        .ok_or_else(|| JobError::coded("conn.session_failed", "the node answered no session"))?;
+    let sealed = out["sealed"].as_str().ok_or_else(|| {
+        JobError::coded("conn.session_failed", "the node answered no sealed token")
+    })?;
+    let plain = Zeroizing::new(
+        key.open_sealed(sealed)
+            .map_err(|e| JobError::coded("conn.session_failed", format_args!("{e}")))?,
+    );
+    let token: Zeroizing<String> = Zeroizing::new(
+        serde_json::from_slice::<Value>(&plain)
+            .ok()
+            .and_then(|v| v["token"].as_str().map(str::to_owned))
+            .ok_or_else(|| {
+                JobError::coded("conn.session_failed", "the sealed answer holds no token")
+            })?,
+    );
+    Ok((session_id.to_owned(), token))
 }
 
 /// A failed step against one revocation target: its code for clients, and text for the log only.
@@ -411,12 +447,37 @@ impl From<TargetError> for String {
     }
 }
 
-async fn lookup_host_session_id(
+/// How a held session is found among a host Conn Server's sessions.
+#[derive(Clone, Copy)]
+enum Listed<'a> {
+    /// By its `orbit-held-<32 hex>` subject: every session under it.
+    Subject(&'a str),
+    /// By its unique label, for a row issued before subjects were recorded.
+    Label(&'a str),
+}
+
+impl<'a> Listed<'a> {
+    fn of(row: &'a cdb::NodeHeld) -> Self {
+        row.subject
+            .as_deref()
+            .map_or(Self::Label(&row.label), Self::Subject)
+    }
+
+    fn matches(self, entry: &Value) -> bool {
+        match self {
+            Self::Subject(subject) => entry["subject"].as_str() == Some(subject),
+            Self::Label(label) => entry["client"]["label"].as_str() == Some(label),
+        }
+    }
+}
+
+/// The ids of the sessions `listed` finds on the host Conn Server at `url`.
+async fn lookup_host_session_ids(
     client: &reqwest::Client,
     url: &str,
     admin_session: &str,
-    label: &str,
-) -> Result<Option<String>, TargetError> {
+    listed: Listed<'_>,
+) -> Result<Vec<String>, TargetError> {
     let resp = client
         .get(host_url(url, "/api/auth/clients"))
         .header(reqwest::header::ACCEPT, "application/json")
@@ -442,8 +503,33 @@ async fn lookup_host_session_id(
         })?;
     Ok(list
         .iter()
-        .find(|entry| entry["client"]["label"].as_str() == Some(label))
-        .and_then(|entry| entry["sessionId"].as_str().map(str::to_owned)))
+        .filter(|entry| listed.matches(entry))
+        .filter_map(|entry| entry["sessionId"].as_str().map(str::to_owned))
+        .collect())
+}
+
+/// Revokes the session `session_id` (when known) and every session `listed` finds on `env`'s server. A server that
+/// lists none has nothing more to revoke.
+async fn revoke_listed(
+    client: &reqwest::Client,
+    env: &cdb::NodeEnvironment,
+    session_id: Option<&str>,
+    listed: Listed<'_>,
+) -> Result<(), TargetError> {
+    // A row whose id is known and that has no subject is revoked by that id alone, as before subjects were recorded.
+    let mut ids = match (session_id, listed) {
+        (Some(sid), Listed::Label(_)) => vec![sid.to_owned()],
+        _ => lookup_host_session_ids(client, &env.url, &env.admin_session, listed).await?,
+    };
+    if let Some(sid) = session_id
+        && !ids.iter().any(|id| id == sid)
+    {
+        ids.push(sid.to_owned());
+    }
+    for sid in ids {
+        revoke_host_session_id(client, &env.url, &env.admin_session, &sid).await?;
+    }
+    Ok(())
 }
 
 async fn revoke_host_session_id(
@@ -480,7 +566,7 @@ async fn revoke_host_session_id(
 /// Revokes `rows` on `env`'s host Conn Server. The caller holds each row's [`node_session_key`] claim.
 ///
 /// A row is deleted only when the server confirmed its session gone: the revoke succeeded, or the server lists no
-/// session under the row's label. Every other row stays `revoking` and the error names what failed, so the caller
+/// session under the row's subject (or, for a row without one, its label). Every other row stays `revoking` and the error names what failed, so the caller
 /// must not delete those rows or their environment record; a later call retries them.
 pub async fn revoke_node_sessions_locked(
     env: &cdb::NodeEnvironment,
@@ -501,21 +587,8 @@ async fn revoke_host_sessions(
     let mut deleted = Vec::with_capacity(rows.len());
     let mut errors = Vec::new();
     for row in rows {
-        let sid = match &row.session_id {
-            Some(sid) => Some(sid.clone()),
-            None => match lookup_host_session_id(&client, &env.url, &env.admin_session, &row.label)
-                .await
-            {
-                Ok(found) => found,
-                Err(err) => {
-                    errors.push(err);
-                    continue;
-                }
-            },
-        };
-        if let Some(sid) = sid
-            && let Err(err) =
-                revoke_host_session_id(&client, &env.url, &env.admin_session, &sid).await
+        if let Err(err) =
+            revoke_listed(&client, env, row.session_id.as_deref(), Listed::of(row)).await
         {
             errors.push(err);
             continue;
@@ -538,22 +611,15 @@ async fn revoke_host_sessions(
     Err(TargetError::new(code, message))
 }
 
-/// Revokes one session just minted on `env`'s server that no row tracks any more: by its id, or else by its unique
-/// label. A server that lists no session under the label has none to revoke.
+/// Revokes one session just issued on `env`'s server that no row tracks any more: `session_id` and anything else under
+/// its `subject`.
 pub async fn revoke_minted_host_session(
     env: &cdb::NodeEnvironment,
-    session_id: Option<&str>,
-    label: &str,
+    session_id: &str,
+    subject: &str,
 ) -> Result<(), String> {
     let client = host_http_client()?;
-    let sid = match session_id {
-        Some(sid) => Some(sid.to_owned()),
-        None => lookup_host_session_id(&client, &env.url, &env.admin_session, label).await?,
-    };
-    match sid {
-        Some(sid) => Ok(revoke_host_session_id(&client, &env.url, &env.admin_session, &sid).await?),
-        None => Ok(()),
-    }
+    Ok(revoke_listed(&client, env, Some(session_id), Listed::Subject(subject)).await?)
 }
 
 /// Claims the per-edge lock and revokes any `revoking` host-node held sessions for `(consumer, serving)`.
@@ -665,25 +731,8 @@ async fn issue(state: &AppState, row: &cdb::Held) -> JobResult {
         params,
     )
     .await?;
-    let session_id = out["session_id"]
-        .as_str()
-        .ok_or_else(|| JobError::coded("conn.session_failed", "the node answered no session"))?;
-    let sealed = out["sealed"].as_str().ok_or_else(|| {
-        JobError::coded("conn.session_failed", "the node answered no sealed token")
-    })?;
-    let plain = Zeroizing::new(
-        key.open_sealed(sealed)
-            .map_err(|e| JobError::coded("conn.session_failed", format_args!("{e}")))?,
-    );
-    let token: Zeroizing<String> = Zeroizing::new(
-        serde_json::from_slice::<Value>(&plain)
-            .ok()
-            .and_then(|v| v["token"].as_str().map(str::to_owned))
-            .ok_or_else(|| {
-                JobError::coded("conn.session_failed", "the sealed answer holds no token")
-            })?,
-    );
-    if !cdb::set_held(row.id, session_id, &token, Utc::now())
+    let (session_id, token) = open_issued(&key, &out)?;
+    if !cdb::set_held(row.id, &session_id, &token, Utc::now())
         .await
         .map_err(db_err)?
     {
