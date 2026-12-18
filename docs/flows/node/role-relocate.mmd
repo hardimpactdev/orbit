@@ -14,6 +14,9 @@ sequenceDiagram
   else app-prod Instance cannot move
     G-->>C: 409 with no Operation
     Note over G: Worker on the source (role.relocate_worker_host), web and worker would share a Node (role.relocate_consolidation), Project already on the destination, no live release, or busy Instance
+  else vpn hub cannot move
+    G-->>C: 409 or 422 with no Operation
+    Note over G: Imported peers (vpn.imported_peers_present), keyed operator devices (vpn.unmanaged_peers_present), no converged VPN, not the one active hub, offline or mixed-version peer, or a running VPN change
   else database server cannot move
     G-->>C: 409 or 422 with no Operation
     Note over G: Inactive or busy server, offline Node, no private destination address, port in use, or busy Instance
@@ -25,7 +28,21 @@ sequenceDiagram
       Note over G,T: Destination keeps the role and what moved
       G->>G: Skip to finishing a switched server and moving what is still on the source
     end
-    G->>T: Install role with destination settings
+    alt vpn
+      Note over G,T: The target takes no role.add and no rollback sends role.remove
+      G->>G: Once both Nodes are owned, check the plan again (vpn.plan_stale when the VPN changed while queued)
+      G->>T: Stage the new hub passively (hub_switch.prepare)
+      G->>S: Stage the source as a peer of the new hub
+      loop each managed peer
+        G->>G: Stage the peer, same broker and deadline
+      end
+      G->>S: Fence the old hub listener (vpn.hub_fence), DNS untouched
+      G->>T: Switch to the hub, then the source and every peer switch
+      G->>T: Read fresh handshakes and traffic from every peer
+      T-->>G: Hub carries the VPN
+    else other roles
+      G->>T: Install role with destination settings
+    end
     alt websocket
       T->>T: Load Reverb registry and configure listener
       T-->>G: Listener ready
@@ -107,10 +124,19 @@ sequenceDiagram
           end
         end
       end
-      G->>S: Remove role
-      S-->>G: Removal result
+      alt vpn
+        Note over G: One transaction moves the hub settings, makes the source removing and the target active, at most one active vpn
+        G->>T: Record the vpn role
+        G->>T: Confirm every switch (target, source, peers)
+        G->>S: Retire the old hub (vpn.hub_retire), dns role and resolver stay
+        G->>G: Delete the source vpn row
+        Note over T: A failed confirmation or retirement leaves the target active, a new request continues
+      else other roles
+        G->>S: Remove role
+        S-->>G: Removal result
+      end
     else preparation fails
-      G->>T: Clean up destination preparation
+      G->>T: Clean up destination preparation (vpn: roll back every staged switch)
       Note over S: Source role stays active
     end
     C->>G: GET /api/v1/operations/{id}
