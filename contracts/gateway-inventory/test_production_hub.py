@@ -27,7 +27,7 @@ callers = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(callers)
 
 ORBIT_LINK = "conn/apps/server/crates/conn-server/src/orbit_link.rs"
-THREAD_PUSH = "conn/apps/server/crates/conn-server/src/thread_push.rs"
+PANELS = "conn/crates/conn-orbit/src/panels.rs"
 PUSH = "conn/apps/ios/Conn/PushRegistration.swift"
 TOOLBAR_PUSH = "conn/apps/gpui/crates/conn-web-toolbar/src/push.rs"
 STATION_SLEEP = "conn/apps/server/crates/conn-server/src/sleeper.rs"
@@ -64,8 +64,6 @@ class Production(unittest.TestCase):
                        c["source"].rsplit(":", 1)[0])
                       for c in self.calls if c["status"] in callers.GAP_STATUSES)
         self.assertEqual(gaps, sorted([
-            ("conn-server thread_push", "POST", "/api/v1/conn/environments/{}/threads",
-             "retirement-candidate", THREAD_PUSH),
             ("iPhone PushRegistration", "PUT", "/api/v1/conn/me/push-device", "deferred", PUSH),
             ("iPhone PushRegistration", "DELETE", "/api/v1/conn/me/push-device/{}", "deferred", PUSH),
             ("conn-orbit", "GET", "/api/v1/conn/panels", "test-only", "conn/crates/conn-orbit/src/panels.rs"),
@@ -199,12 +197,12 @@ class NewUnsupportedCalls(unittest.TestCase):
         self.assert_rejected("Desktop web toolbar", "PUT", "/api/v1/conn/me/push-device", TOOLBAR_PUSH)
 
     def test_a_removed_caller_and_its_row_leave_a_stale_exception(self):
-        self.edit(THREAD_PUSH, '"{base}/api/v1/conn/environments/{}/threads",', '"{base}/{}",')
+        self.edit(PANELS, 'GatewayRequest::get("/panels");', "GatewayRequest::get(PANELS_PATH);")
         self.rows(lambda rows: rows.remove(next(
-            r for r in rows if r["site"]["shape"] == "/api/v1/conn/environments/{}/threads")))
+            r for r in rows if r["site"]["shape"] == "/api/v1/conn/panels")))
         found = problems(self.tmp)
-        self.assertTrue(any("stale" in p and "POST /api/v1/conn/environments/{environment}/threads" in p
-                            and THREAD_PUSH in p for p in found), found)
+        self.assertTrue(any("stale" in p and "GET /api/v1/conn/panels" in p
+                            and PANELS in p for p in found), found)
 
     def test_fixtures_and_other_services_are_not_hub_calls(self):
         self.add(STATION_FIXTURE, 'fn t() { let _ = ("POST", "/api/v1/instances/1/hibernate"); }\n')

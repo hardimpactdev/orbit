@@ -1,0 +1,10 @@
+{
+  "description": "A page that is not a PHP Data Bridge page: no toolbar header and no inline payload.",
+  "request": { "method": "GET", "url": "http://unrelated.test/", "headers": [["Accept", "text/html"]] },
+  "response": {
+    "status": 200,
+    "url": "http://unrelated.test/",
+    "headers": [["content-type", "text/html; charset=UTF-8"]],
+    "body": "<!doctype html><html><head><title>Unrelated</title></head><body><main>plain page</main></body></html>"
+  }
+}

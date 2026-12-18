@@ -1807,7 +1807,7 @@ mod tests {
             401
         );
 
-        // Registration: the Gateway's session is what `thread_push` and peers look for.
+        // Registration: the Gateway's session is what peers look for.
         assert!(!server.auth.has_session_labeled("Orbit Gateway").unwrap());
         let admin = server.gateway();
         assert!(server.auth.has_session_labeled("Orbit Gateway").unwrap());

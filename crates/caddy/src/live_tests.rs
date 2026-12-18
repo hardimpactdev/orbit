@@ -1051,6 +1051,7 @@ async fn cluster_router_proxies_only_its_member_names_under_the_imported_root() 
                     upstream: format!("127.0.0.1:{}", old.caddy.base().https_port),
                 },
             ],
+            direct_clients: vec![],
         }),
     };
     router.caddy.configure_cluster(input).await.unwrap();
@@ -1294,6 +1295,7 @@ async fn public_production_proxy_preserves_public_forwarded_host_through_member(
                 member_sources: vec!["127.0.0.1".into()],
                 router_sources: vec![],
                 proxies: vec![],
+                direct_clients: vec![],
             }),
         })
         .await
@@ -1315,6 +1317,7 @@ async fn public_production_proxy_preserves_public_forwarded_host_through_member(
                     domain: "shop-alt.prod".into(),
                     upstream: format!("127.0.0.1:{}", member.caddy.base().https_port),
                 }],
+                direct_clients: vec![],
             }),
         })
         .await

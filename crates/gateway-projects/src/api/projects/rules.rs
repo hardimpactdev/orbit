@@ -2,6 +2,9 @@
 //! Orbit's GitRepositoryOrigin, GitRepositoryIdentity, GitBranchName, ProjectRoot,
 //! RelativeWebRoot, ProjectCode and GitHubRepository.
 
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::db::projects::ProjectIcon;
 pub use crate::validation::Errors;
 
 pub const GITHUB_APP: &str = "github_app";
@@ -219,6 +222,58 @@ pub fn check_root(e: &mut Errors, r: &str, kind: ProjectType) -> bool {
         );
     }
     ok
+}
+
+/// The most bytes a `lucide` icon name or an `emoji` holds.
+const ICON_MEMBER_MAX_BYTES: usize = 64;
+
+/// Reads a Project icon in Conn's write contract: a `lucide`, `emoji` or `monogram` icon, or
+/// `null` for none. The client-local `faviconPath` and any other member are refused.
+pub fn check_icon(e: &mut Errors, value: &serde_json::Value) -> Option<Option<ProjectIcon>> {
+    if value.is_null() {
+        return Some(None);
+    }
+    let icon = match serde_json::from_value::<ProjectIcon>(value.clone()) {
+        Ok(icon) => icon,
+        Err(err) => {
+            let message = if value.get("faviconPath").is_some() {
+                "faviconPath is local to each client; send a lucide, emoji or monogram icon"
+                    .to_owned()
+            } else {
+                format!("must be a lucide, emoji or monogram icon, or null: {err}")
+            };
+            e.add("icon", message);
+            return None;
+        }
+    };
+    let problem = match &icon {
+        ProjectIcon::Lucide { name, .. } => {
+            let kebab = name.split('-').all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            });
+            (!kebab || name.len() > ICON_MEMBER_MAX_BYTES).then_some(
+                "a lucide icon name is 1 to 64 bytes of lowercase letters and digits in hyphenated parts",
+            )
+        }
+        ProjectIcon::Emoji { emoji } => (emoji.graphemes(true).count() != 1
+            || emoji.len() > ICON_MEMBER_MAX_BYTES
+            || emoji.chars().any(|c| c.is_control() || c.is_whitespace()))
+        .then_some("an emoji icon is a single emoji of at most 64 bytes"),
+        ProjectIcon::Monogram { text, .. } => (!(1..=2).contains(&text.graphemes(true).count())
+            || text.trim() != text
+            || text.chars().any(char::is_control))
+        .then_some("a monogram icon has one or two characters"),
+    };
+    match problem {
+        Some(message) => {
+            e.add("icon", message);
+            None
+        }
+        None => Some(Some(icon)),
+    }
 }
 
 #[cfg(test)]

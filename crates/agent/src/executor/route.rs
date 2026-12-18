@@ -13,7 +13,6 @@
 
 use std::time::Duration;
 
-use futures::StreamExt as _;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -103,91 +102,198 @@ pub fn configure_cluster(ctx: &Context, p: &Value) -> Result<Value, String> {
     Ok(json!({"applied": applied}))
 }
 
-/// Verifies each listener using only the installed Fleet Root CA and the requested SNI.
+/// Verifies each listener using only the installed Fleet Root CA and the requested SNI, and each probe's HTTP
+/// direct-client [`Access`](orbit_proto::cluster::Access) decision. The answer carries the
+/// `direct_client_policy` capability, which older Technicians lack.
 pub fn probe_cluster(ctx: &Context, p: &Value) -> Result<Value, String> {
-    use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
-    use std::sync::Arc;
-    use tokio_rustls::TlsConnector;
-
     let orbit_proto::cluster::Probes { probes } = params(p)?;
     let settings = ctx.roles.effective();
     let pki = settings
         .pki
         .ok_or("pki.no_caddy: no Fleet Root CA on the Router")?;
-    let root = CertificateDer::from_pem_slice(pki.root.as_bytes())
-        .map_err(|_| "pki.certificate_invalid: invalid Fleet Root CA")?;
-    let mut roots = rustls::RootCertStore::empty();
-    roots
-        .add(root)
-        .map_err(|_| "pki.certificate_invalid: invalid Fleet Root CA")?;
-    #[expect(
-        deprecated,
-        reason = "Use the same ring provider as the agent's database clients"
-    )]
-    let provider = rustls::crypto::ring::default_provider();
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
-        .with_safe_default_protocol_versions()
-        .map_err(|_| "pki.certificate_invalid: cannot configure TLS")?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    let client = TlsConnector::from(Arc::new(config));
-    caddy::block_on(async {
-        let count = probes.len();
+    let client = probe::connector(&pki.root)?;
+    let report = caddy::block_on(probe::all(probes, &client, Duration::from_secs(8)))??;
+    serde_json::to_value(report).map_err(|e| e.to_string())
+}
+
+mod probe {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use futures::StreamExt as _;
+    use orbit_proto::cluster::{
+        Access, DIRECT_ACCESS_DENIED, DIRECT_ACCESS_HEADER, Probe, ProbeReport,
+    };
+    use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio_rustls::TlsConnector;
+
+    /// The largest response head the access check reads.
+    const HEAD_LIMIT: usize = 16 * 1024;
+
+    /// A TLS client that trusts only the Fleet Root CA `root`.
+    pub(super) fn connector(root: &str) -> Result<TlsConnector, String> {
+        let root = CertificateDer::from_pem_slice(root.as_bytes())
+            .map_err(|_| "pki.certificate_invalid: invalid Fleet Root CA")?;
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(root)
+            .map_err(|_| "pki.certificate_invalid: invalid Fleet Root CA")?;
+        #[expect(
+            deprecated,
+            reason = "Use the same ring provider as the agent's database clients"
+        )]
+        let provider = rustls::crypto::ring::default_provider();
+        let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .map_err(|_| "pki.certificate_invalid: cannot configure TLS")?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Ok(TlsConnector::from(Arc::new(config)))
+    }
+
+    /// Runs every probe, 16 at a time, each within `limit`.
+    pub(super) async fn all(
+        probes: Vec<Probe>,
+        client: &TlsConnector,
+        limit: Duration,
+    ) -> Result<ProbeReport, String> {
+        let probed = probes.len();
         let checks = futures::stream::iter(probes)
-            .map(|probe| {
-                let client = &client;
-                async move {
-                    let name = ServerName::try_from(probe.domain.clone())
-                        .map_err(|_| "route.input_invalid: invalid probe name")?;
-                    let mut refused = None;
-                    let probed = tokio::time::timeout(Duration::from_secs(8), async {
-                        loop {
-                            let stream = tokio::net::TcpStream::connect(&probe.address).await?;
-                            let source = stream.local_addr()?.ip().to_canonical();
-                            if !probe.allowed_sources.is_empty()
-                                && !probe.allowed_sources.contains(&source)
-                            {
-                                return Err(std::io::Error::other(format!(
-                                    "the Router uses {source}, which is outside its recorded LAN and WireGuard addresses"
-                                )));
-                            }
-                            match client.connect(name.clone(), stream).await {
-                                Ok(_) => return Ok::<_, std::io::Error>(()),
-                                // Caddy obtains a newly served name's certificate just after the load, never
-                                // during a handshake: try again until it holds one.
-                                Err(error) => {
-                                    refused = Some(error);
-                                    tokio::time::sleep(Duration::from_millis(250)).await;
-                                }
-                            }
-                        }
-                    })
-                    .await;
-                    let fail = |why: String| {
-                        format!(
-                            "route.probe_failed: {} at {}: {why}",
-                            probe.domain, probe.address
-                        )
-                    };
-                    match probed {
-                        Ok(result) => result.map_err(|e| fail(e.to_string())),
-                        Err(_) => Err(match refused {
-                            Some(error) => fail(error.to_string()),
-                            None => format!(
-                                "route.probe_failed: {} at {} timed out",
-                                probe.domain, probe.address
-                            ),
-                        }),
-                    }
-                }
-            })
+            .map(|probe| one(probe, client, limit))
             .buffer_unordered(16);
         tokio::pin!(checks);
         while let Some(result) = checks.next().await {
             result?;
         }
-        Ok(json!({"probed": count}))
-    })?
+        Ok(ProbeReport {
+            probed,
+            direct_client_policy: true,
+        })
+    }
+
+    async fn one(probe: Probe, client: &TlsConnector, limit: Duration) -> Result<(), String> {
+        let name = ServerName::try_from(probe.domain.clone())
+            .map_err(|_| "route.input_invalid: invalid probe name")?;
+        let fail = |why: String| {
+            format!(
+                "route.probe_failed: {} at {}: {why}",
+                probe.domain, probe.address
+            )
+        };
+        let mut refused = None;
+        let probed = tokio::time::timeout(limit, async {
+            loop {
+                let stream = tokio::net::TcpStream::connect(&probe.address).await?;
+                let source = stream.local_addr()?.ip().to_canonical();
+                if !probe.allowed_sources.is_empty() && !probe.allowed_sources.contains(&source) {
+                    return Err(std::io::Error::other(format!(
+                        "the Router uses {source}, which is outside its recorded LAN and WireGuard addresses"
+                    )));
+                }
+                match client.connect(name.clone(), stream).await {
+                    Ok(tls) => return Ok::<_, std::io::Error>(tls),
+                    // Caddy obtains a newly served name's certificate just after the load, never during a
+                    // handshake: try again until it holds one.
+                    Err(error) => {
+                        refused = Some(error);
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                }
+            }
+        })
+        .await;
+        let tls = match probed {
+            Ok(result) => result.map_err(|e| fail(e.to_string()))?,
+            Err(_) => {
+                return Err(match refused {
+                    Some(error) => fail(error.to_string()),
+                    None => format!(
+                        "route.probe_failed: {} at {} timed out",
+                        probe.domain, probe.address
+                    ),
+                });
+            }
+        };
+        let Some(expected) = probe.access else {
+            return Ok(());
+        };
+        let decided = tokio::time::timeout(limit, access(tls, &probe.domain))
+            .await
+            .map_err(|_| fail("the HTTP access check timed out".into()))?
+            .map_err(|e| fail(format!("the HTTP access check failed: {e}")))?;
+        if decided == expected {
+            Ok(())
+        } else {
+            Err(fail(format!(
+                "the direct-client policy gave {} where {} was expected",
+                name_of(decided),
+                name_of(expected)
+            )))
+        }
+    }
+
+    fn name_of(access: Access) -> &'static str {
+        match access {
+            Access::Allowed => "allowed",
+            Access::Denied => "denied",
+        }
+    }
+
+    /// The direct-client decision for one request on `tls`. The request claims to be forwarded for loopback, so a
+    /// policy that trusted a direct client's `X-Forwarded-For` would admit it and fail a `denied` probe.
+    async fn access<S>(mut tls: S, domain: &str) -> std::io::Result<Access>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let host = domain.trim_start_matches("*.");
+        let request = format!(
+            "GET / HTTP/1.1\r\nHost: {host}\r\nX-Forwarded-For: 127.0.0.1\r\nUser-Agent: orbit-cluster-probe\r\nConnection: close\r\n\r\n"
+        );
+        tls.write_all(request.as_bytes()).await?;
+        tls.flush().await?;
+        let mut head = Vec::new();
+        let mut chunk = [0u8; 2048];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = tls.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            head.extend_from_slice(&chunk[..n]);
+            if head.len() > HEAD_LIMIT {
+                return Err(std::io::Error::other("the response head is too large"));
+            }
+        }
+        decide(&head)
+    }
+
+    /// Reads the decision from a response head: a 403 the policy marks, or the Router-only source rule's 421, is a
+    /// denial; any other answer is allowed.
+    fn decide(head: &[u8]) -> std::io::Result<Access> {
+        let invalid = || std::io::Error::other("the site sent no HTTP response");
+        let head = std::str::from_utf8(head).map_err(|_| invalid())?;
+        let mut lines = head.split("\r\n");
+        let status = lines
+            .next()
+            .filter(|line| line.starts_with("HTTP/1."))
+            .and_then(|line| line.split(' ').nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .ok_or_else(invalid)?;
+        let marked = lines.take_while(|l| !l.is_empty()).any(|line| {
+            line.split_once(':').is_some_and(|(name, value)| {
+                name.trim().eq_ignore_ascii_case(DIRECT_ACCESS_HEADER)
+                    && value.trim().eq_ignore_ascii_case(DIRECT_ACCESS_DENIED)
+            })
+        });
+        Ok(if (status == 403 && marked) || status == 421 {
+            Access::Denied
+        } else {
+            Access::Allowed
+        })
+    }
+
+    #[cfg(test)]
+    mod tests;
 }
 
 /// Purges cached Varnish objects for one Route domain on this ingress node's loopback Varnish.

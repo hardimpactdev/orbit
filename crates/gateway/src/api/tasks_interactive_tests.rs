@@ -403,6 +403,7 @@ async fn interactive_mac_task_requires_macos_runner_handles_offline_and_vm_queue
     let (status, first_start) = start(&s, &no_runner).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{first_start}");
     let done = lifecycle_done(&app, &first_start["data"], "tasks.provision").await;
+    super::task_settled(&app, &no_runner["id"]).await;
     assert_eq!(done.status, orbit_extension::OperationStatus::Succeeded);
     let shown = show(&s, &no_runner["id"]).await;
     assert_eq!(shown["status"], "todo");
@@ -2159,6 +2160,7 @@ async fn interactive_web_task_edits_a_private_linux_preview_until_finish() {
         let (started, is_err) = tool(&s, "task-start", json!({"task": task_id})).await;
         assert!(!is_err, "{started}");
         let op = lifecycle_done(&app, &started["operation"], "tasks.provision").await;
+        super::task_settled(&app, &json!(task_id)).await;
         assert_eq!(op.status, orbit_extension::OperationStatus::Succeeded, "{op:?}");
         let result = db::get_operation(op.id).await.unwrap().unwrap().result.unwrap();
         assert_eq!(result["preview_url"], url, "{result}");
@@ -2183,6 +2185,7 @@ async fn interactive_web_task_edits_a_private_linux_preview_until_finish() {
         let (sent, is_err) = tool(&s, "task-turn", turn.clone()).await;
         assert!(!is_err, "{sent}");
         let op2 = lifecycle_done(&app, &sent["operation"], "tasks.turn").await;
+        super::task_settled(&app, &json!(task_id)).await;
         let reply = db::get_operation(op2.id).await.unwrap().unwrap().result.unwrap();
         assert_eq!(reply["thread_id"], "thread-1");
         let (replayed, is_err) = tool(&s, "task-turn", turn).await;
@@ -2213,6 +2216,7 @@ async fn interactive_web_task_edits_a_private_linux_preview_until_finish() {
         let (finished, is_err) = tool(&s, "task-finish", json!({"task": task_id})).await;
         assert!(!is_err, "{finished}");
         let fin = lifecycle_done(&app, &finished["operation"], "tasks.finish").await;
+        super::task_settled(&app, &json!(task_id)).await;
         let fin = db::get_operation(fin.id).await.unwrap().unwrap().result.unwrap();
         assert_eq!(fin["candidate_commit"], COMMIT_2);
         let check = settle_check(&app, last_check().await).await;
@@ -3326,6 +3330,7 @@ async fn interactive_mac_task_recovers_verified_commit_after_initial_dispatch_fa
             "dirty tracked",
             lifecycle_done(&app, &started["data"], "tasks.finish").await,
         );
+        super::task_settled(&app, &json!(task_id)).await;
         assert!(msg.contains("fix.txt"), "{msg}");
         repo.git(&["checkout", "-q", "--", "fix.txt"]);
 
@@ -3343,6 +3348,7 @@ async fn interactive_mac_task_recovers_verified_commit_after_initial_dispatch_fa
             "untracked",
             lifecycle_done(&app, &started["data"], "tasks.finish").await,
         );
+        super::task_settled(&app, &json!(task_id)).await;
         assert!(msg.contains("scratch.txt"), "{msg}");
         repo.remove_file("scratch.txt");
 
@@ -3360,6 +3366,7 @@ async fn interactive_mac_task_recovers_verified_commit_after_initial_dispatch_fa
             "wrong branch",
             lifecycle_done(&app, &started["data"], "tasks.finish").await,
         );
+        super::task_settled(&app, &json!(task_id)).await;
         assert!(msg.contains("expected branch"), "{msg}");
 
         // 7d. Detached HEAD at `approved_sha`.
@@ -3376,6 +3383,7 @@ async fn interactive_mac_task_recovers_verified_commit_after_initial_dispatch_fa
             "detached HEAD",
             lifecycle_done(&app, &started["data"], "tasks.finish").await,
         );
+        super::task_settled(&app, &json!(task_id)).await;
         assert!(msg.contains("detached"), "{msg}");
 
         // 7e. Stale HEAD (`base_sha` on reserved branch while asking for `approved_sha`).
@@ -3393,6 +3401,7 @@ async fn interactive_mac_task_recovers_verified_commit_after_initial_dispatch_fa
             "stale HEAD",
             lifecycle_done(&app, &started["data"], "tasks.finish").await,
         );
+        super::task_settled(&app, &json!(task_id)).await;
         assert!(msg.contains("expected HEAD"), "{msg}");
 
         // 7f. Non-ancestor orphan commit on reserved branch.
@@ -3409,6 +3418,7 @@ async fn interactive_mac_task_recovers_verified_commit_after_initial_dispatch_fa
             "non-ancestor orphan",
             lifecycle_done(&app, &started["data"], "tasks.finish").await,
         );
+        super::task_settled(&app, &json!(task_id)).await;
         assert!(msg.contains("starting commit") && msg.contains(&base_sha), "{msg}");
 
         // After every refusal: zero project commands ran, zero handoffs, zero `tasks.check`, zero launches.

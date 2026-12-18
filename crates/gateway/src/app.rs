@@ -1009,6 +1009,7 @@ mod tests {
             "DROP TABLE release_publications".to_owned(),
             "DROP TABLE release_artifact_storage".to_owned(),
             "DROP TABLE hub_backup_status".to_owned(),
+            "DROP TABLE hub_broker_settings".to_owned(),
             "DROP TABLE project_previous_defaults".to_owned(),
             "DROP TABLE instance_nested".to_owned(),
             "DROP TABLE project_nested_fleets".to_owned(),
@@ -1021,6 +1022,8 @@ mod tests {
             "DROP TABLE pull_requests".to_owned(),
             "DROP TABLE pr_sources".to_owned(),
             "ALTER TABLE projects DROP COLUMN pr_actor".to_owned(),
+            "ALTER TABLE projects DROP COLUMN icon_revision".to_owned(),
+            "ALTER TABLE projects DROP COLUMN icon".to_owned(),
             "ALTER TABLE github_app DROP COLUMN webhook_domain".to_owned(),
             "ALTER TABLE github_app DROP COLUMN webhook_route_id".to_owned(),
             "ALTER TABLE github_app DROP COLUMN webhook_configured_at".to_owned(),
@@ -1449,7 +1452,11 @@ mod tests {
                 "ALTER TABLE projects DROP COLUMN mail",
                 "DROP INDEX routes_mailpit_node",
                 "ALTER TABLE routes DROP COLUMN mailpit",
-                // A Gateway from before per-Instance AI Router credentials: the extension's earlier tables only.
+                // A Gateway from before Project icons and per-Instance AI Router credentials: projects
+                // without their icon columns, and the AI Router extension's earlier tables only.
+                "ALTER TABLE projects DROP COLUMN icon_revision",
+                "ALTER TABLE projects DROP COLUMN icon",
+                "DELETE FROM migrations WHERE migration = '2026_12_18_090000_project_icons'",
                 "DROP TABLE ai_router_instance_credentials",
                 "DELETE FROM migrations WHERE migration = '2026_12_18_000000_ai_router_instance_credentials'",
                 "UPDATE migrations SET batch = 42 WHERE migration = '2026_12_07_000000_schema'",
@@ -1460,6 +1467,15 @@ mod tests {
             let mail = db::sql("SELECT mail FROM projects WHERE slug = 'existing'")
                 .unwrap().scalar::<String>().await.unwrap();
             assert_eq!(mail.as_deref(), Some("mailpit"));
+            // A Project from before icons has none, at revision 0.
+            let icon = db::sql(
+                "SELECT icon IS NULL AND icon_revision = 0 FROM projects WHERE slug = 'existing'",
+            )
+            .unwrap()
+            .scalar::<bool>()
+            .await
+            .unwrap();
+            assert_eq!(icon, Some(true));
             let initial = db::sql("SELECT enabled FROM gateway_release_automation WHERE id = 1")
                 .unwrap()
                 .scalar::<i64>()
