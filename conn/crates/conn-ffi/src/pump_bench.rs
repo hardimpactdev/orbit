@@ -597,12 +597,13 @@ fn a_burst_builds_one_snapshot_per_publication_and_shell_only_changes_publish_no
         ));
     }
     state.flush_due_at(t0 + Duration::from_secs(1));
+    // The header and the open thread's shared state read the same: nothing is even built.
     assert_eq!(
         state.stats.projections - base.projections,
-        1,
-        "ten row changes, one build"
+        0,
+        "ten row changes that leave the open thread as it was, no build"
     );
-    assert_eq!(state.stats.skipped_equal - base.skipped_equal, 1);
+    assert_eq!(state.stats.skipped_equal - base.skipped_equal, 0);
     assert_eq!(
         published(&recorder),
         1,
@@ -616,7 +617,7 @@ fn a_burst_builds_one_snapshot_per_publication_and_shell_only_changes_publish_no
     assert_eq!(state.stats.events - base.events, 210);
     assert_eq!(
         state.stats.projections - base.projections,
-        2,
+        1,
         "200 deltas, one build"
     );
     assert_eq!(published(&recorder), 2);
@@ -1576,4 +1577,130 @@ fn stream_between_latest_read_and_pump_completion_rejoins_the_live_tail() {
     state.handle_event(thread(LONG, delta("stream", seq + 251, 251)));
     state.flush_due_at(Instant::now() + Duration::from_secs(6));
     assert_eq!(stream_text_len(&state.published[LONG]), Some(251));
+}
+
+/// The shared open-thread fixture through the pump: each listed step's row (and a child that
+/// asks, or one that no longer does) arrives as a shell-only `thread.updated`, and each
+/// connection change as a status, with the open thread's timeline left as it was. Every step
+/// republishes the open snapshot with the shell-decided facts the fixture expects: the goal, the
+/// activity, the request and unread.
+#[test]
+fn shell_only_changes_republish_the_open_thread_state_from_the_shared_fixture() {
+    use crate::open_thread::tests::{OPEN_THREAD_FIXTURE, child_row, open_state_json, step_row};
+
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let _rt = rt.enter();
+    let dir = tempfile::tempdir().expect("dir");
+    let (mut state, _, mut ctrl) = bare_pump(&rt, dir.path());
+    let fixture: Value = serde_json::from_str(OPEN_THREAD_FIXTURE).expect("fixture");
+    let id = fixture["base"]["id"].as_str().expect("base id").to_owned();
+    let (timeline, _, _) = snapshot(&id, 3);
+    state.handle_event(shell(json!({"kind": "snapshot", "snapshot": {
+        "schemaVersion": 1, "snapshotSequence": 1, "projects": [],
+        "threads": [], "archivedThreads": []
+    }})));
+    state.handle_event(shell(json!({"kind": "synchronized"})));
+    state.handle_event(ClientEvent::Status(
+        conn_client::ConnectionStatus::Connected,
+    ));
+    open(&rt, &mut state, &mut ctrl, &id);
+    state.handle_event(thread(&id, timeline));
+    state.handle_event(thread(&id, json!({"kind": "synchronized"})));
+    let mut at = Instant::now() + Duration::from_secs(1);
+    state.flush_due_at(at);
+    let entries = state.published.get(&id).expect("published").entries.clone();
+
+    let mut connected = true;
+    let mut sequence = 2;
+    let mut replayed = 0;
+    for step in fixture["steps"].as_array().expect("steps") {
+        let name = step["name"].as_str().expect("name");
+        let Some(row) = step_row(&fixture, step) else {
+            continue;
+        };
+        let wants = step["connected"].as_bool().expect("connected");
+        if wants != connected {
+            connected = wants;
+            state.handle_event(ClientEvent::Status(if wants {
+                conn_client::ConnectionStatus::Connected
+            } else {
+                conn_client::ConnectionStatus::Reconnecting { attempt: 2 }
+            }));
+        }
+        for thread_row in [child_row(&fixture, step["child"].as_str()), row] {
+            sequence += 1;
+            state.handle_event(shell(
+                json!({"kind": "thread.updated", "sequence": sequence,
+                "location": "active", "thread": thread_row}),
+            ));
+        }
+        at += Duration::from_secs(1);
+        state.flush_due_at(at);
+        let published = state.published.get(&id).expect("published");
+        assert_eq!(
+            published.entries, entries,
+            "{name}: the timeline is untouched"
+        );
+        let actual = open_state_json(&published.open_state);
+        let expect = &step["expect"];
+        for fact in ["goal", "activity", "unread"] {
+            assert_eq!(actual[fact], expect[fact], "step {name}: {fact}");
+        }
+        // The shell decides whether and what kind is asked; the timeline holds the card. This
+        // timeline has none, so a request only its timeline shows is not asked here.
+        let confirmed =
+            !step["shell"]["pendingRuntimeRequest"].is_null() || step["child"].is_string();
+        if confirmed {
+            for field in ["kind", "child", "requestId"] {
+                assert_eq!(
+                    actual["pendingRequest"][field], expect["pendingRequest"][field],
+                    "step {name}: request {field}"
+                );
+            }
+        } else {
+            assert!(
+                actual["pendingRequest"].is_null(),
+                "step {name}: nothing asked"
+            );
+        }
+        replayed += 1;
+    }
+    assert!(replayed >= 14, "the fixture's listed steps all replay");
+
+    // Alone, without the open thread's own row: a lost and a recovered connection, then a child
+    // that starts asking, each republish the open snapshot.
+    let mut republished = |state: &mut PumpState, event: ClientEvent| {
+        state.handle_event(event);
+        at += Duration::from_secs(1);
+        state.flush_due_at(at);
+        state
+            .published
+            .get(&id)
+            .expect("published")
+            .open_state
+            .clone()
+    };
+    if !connected {
+        republished(
+            &mut state,
+            ClientEvent::Status(conn_client::ConnectionStatus::Connected),
+        );
+    }
+    let lost = republished(
+        &mut state,
+        ClientEvent::Status(conn_client::ConnectionStatus::Reconnecting { attempt: 2 }),
+    );
+    assert_eq!(lost.activity, crate::FfiOpenActivity::Disconnected);
+    let back = republished(
+        &mut state,
+        ClientEvent::Status(conn_client::ConnectionStatus::Connected),
+    );
+    assert_ne!(back.activity, crate::FfiOpenActivity::Disconnected);
+    let asking = republished(
+        &mut state,
+        shell(json!({"kind": "thread.updated", "sequence": sequence + 1,
+            "location": "active", "thread": child_row(&fixture, Some("approval"))})),
+    );
+    let request = asking.pending_request.expect("the child asks");
+    assert!(request.child && request.kind == crate::FfiOpenRequestKind::Approval);
 }

@@ -631,6 +631,11 @@ pub struct FfiThreadSnapshot {
     /// `entries`.
     #[serde(default)]
     pub queue_rows: Vec<crate::queued::FfiQueueRow>,
+    /// The open thread's shared state (`conn-state`'s `OpenThreadState`): its goal objective and
+    /// typed state, its activity, what it asks of the user and whether it is unread. The app
+    /// draws these as given.
+    #[serde(default)]
+    pub open_state: crate::open_thread::FfiOpenThreadState,
 }
 
 /// The agents capsule above the composer and its sheet.
@@ -780,26 +785,57 @@ pub(crate) struct ThreadSnapshotMeta {
     pub title: Option<String>,
     pub branch: Option<String>,
     pub model_label: Option<String>,
+    /// The open thread's shared state, from the same record as the header.
+    pub open: crate::open_thread::FfiOpenThreadState,
 }
 
 impl ThreadSnapshotMeta {
+    /// The header and shared state of the open thread `thread_id`, from its
+    /// [`ThreadRecord`](conn_state::thread_details::ThreadRecord): its row in `shell` when
+    /// listed, else the record of its own `timeline`, with the goal that timeline retains or
+    /// explicitly cleared. `connected` is the Disconnected rule
+    /// ([`crate::open_thread::connection_lost`]).
     #[must_use]
-    pub(crate) fn from_shell(thread: &ThreadShell) -> Self {
-        let model = extract_model_slug(&thread.model_selection);
+    pub(crate) fn resolve(
+        shell: &ShellState,
+        timeline: Option<&ThreadState>,
+        thread_id: &str,
+        connected: bool,
+    ) -> Self {
+        use conn_state::thread_details::ThreadRecord;
+        let live = timeline.filter(|t| t.thread_id == thread_id && !t.deleted);
+        let header = match ThreadRecord::resolve(shell, live, thread_id) {
+            Some(ThreadRecord::Listed(thread)) => Self::from_shell(thread),
+            Some(ThreadRecord::Open(open)) => Self::from_app_thread(open.thread()),
+            None => Self::default(),
+        };
         Self {
-            title: non_empty_str(&thread.title),
-            branch: thread.branch.as_deref().and_then(non_empty_str),
-            model_label: non_empty_str(&model),
+            open: crate::open_thread::FfiOpenThreadState::resolve(
+                shell, timeline, thread_id, connected,
+            ),
+            ..header
         }
     }
 
     #[must_use]
-    pub(crate) fn from_app_thread(thread: &OrchestrationV2AppThread) -> Self {
+    fn from_shell(thread: &ThreadShell) -> Self {
         let model = extract_model_slug(&thread.model_selection);
         Self {
             title: non_empty_str(&thread.title),
             branch: thread.branch.as_deref().and_then(non_empty_str),
             model_label: non_empty_str(&model),
+            open: crate::open_thread::FfiOpenThreadState::default(),
+        }
+    }
+
+    #[must_use]
+    fn from_app_thread(thread: &OrchestrationV2AppThread) -> Self {
+        let model = extract_model_slug(&thread.model_selection);
+        Self {
+            title: non_empty_str(&thread.title),
+            branch: thread.branch.as_deref().and_then(non_empty_str),
+            model_label: non_empty_str(&model),
+            open: crate::open_thread::FfiOpenThreadState::default(),
         }
     }
 }
@@ -1438,6 +1474,19 @@ pub(crate) fn build_thread_snapshot(
             .iter()
             .map(crate::queued::FfiQueueRow::from)
             .collect(),
+        // Without a resolved header the thread's own stream decides, as for an open-only thread.
+        open_state: meta.map_or_else(
+            || {
+                ThreadSnapshotMeta::resolve(
+                    &ShellState::default(),
+                    Some(thread),
+                    &thread.thread_id,
+                    true,
+                )
+                .open
+            },
+            |m| m.open.clone(),
+        ),
     }
 }
 
@@ -2388,6 +2437,7 @@ mod tests {
             title: Some("Fix build".to_owned()),
             branch: Some("feat/ios-spike".to_owned()),
             model_label: Some("claude-sonnet-4-5".to_owned()),
+            open: crate::open_thread::FfiOpenThreadState::default(),
         };
 
         let snap = build_thread_snapshot(&state, Some(&meta), &Default::default());

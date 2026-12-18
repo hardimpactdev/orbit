@@ -1315,7 +1315,6 @@ final class CoreStore {
             let name = switch target {
             case .primaryAgent: "primaryAgent"
             case .environment: "environment"
-            case .manual: "manual"
             }
             parts.append("phase=connecting target=\(name)")
         case let .live(status):
@@ -1417,6 +1416,13 @@ final class CoreStore {
 
     fileprivate func handleThread(_ snapshot: FfiThreadSnapshot, connectionId: UInt64) {
         guard session?.state().connectionId == connectionId else { return }
+        acceptThread(snapshot, connectionId: connectionId)
+    }
+
+    /// A thread snapshot from the live connection `connectionId` (the caller checked it): it
+    /// replaces the open one only for the open thread and when its history fits. The open-thread
+    /// state it carries (goal, activity, request, unread) is drawn as the core supplied it.
+    func acceptThread(_ snapshot: FfiThreadSnapshot, connectionId: UInt64) {
         // An equal snapshot would still re-run every view that reads the thread.
         if openThreadId == snapshot.threadId, openThread == nil { perfMark(stage: "swift.first_open_snapshot") }
         guard openThreadId == snapshot.threadId, acceptHistory(snapshot, connectionId: connectionId) else { return }

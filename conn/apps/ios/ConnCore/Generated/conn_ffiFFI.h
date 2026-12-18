@@ -1370,6 +1370,11 @@ RustBuffer uniffi_conn_ffi_fn_func_parse_file_patches(RustBuffer patch, RustCall
 RustBuffer uniffi_conn_ffi_fn_func_inbox_attention(RustBuffer sessions, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_CONNECTION_LOST
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_CONNECTION_LOST
+int8_t uniffi_conn_ffi_fn_func_connection_lost(RustBuffer status, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_ORBIT_DERIVE_INSTANCE_NAME
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_ORBIT_DERIVE_INSTANCE_NAME
 RustBuffer uniffi_conn_ffi_fn_func_orbit_derive_instance_name(RustBuffer message, RustBuffer suffix, RustCallStatus *_Nonnull out_status
@@ -1747,6 +1752,12 @@ uint16_t uniffi_conn_ffi_checksum_func_parse_file_patches(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_INBOX_ATTENTION
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_INBOX_ATTENTION
 uint16_t uniffi_conn_ffi_checksum_func_inbox_attention(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_CONNECTION_LOST
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_CONNECTION_LOST
+uint16_t uniffi_conn_ffi_checksum_func_connection_lost(void
     
 );
 #endif
