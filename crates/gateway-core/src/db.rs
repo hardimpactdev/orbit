@@ -1093,6 +1093,10 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
     } else {
         false
     };
+    // A live release that settled: its record is already filled in, by the deploy or rollback job before it returned
+    // (`deployments::finish`, or `interrupt::release` for a rollback a restart ended) or earlier in this transaction by
+    // the release's settle hook (`gateway_release::records::finish`). Tell the extensions once it commits.
+    let deployment_settled = deployments::settled(&op.kind, &op.id.to_string()).await?;
     laravel::db::after_commit(move || async move {
         // The Operation ended: its holds go, and every waiter checks again.
         if let Ok(state) = laravel::container::resolve::<crate::AppState>().await {
@@ -1126,6 +1130,9 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
         // Only after the holds went: a waiting copy that rechecks admission must not find this Operation running.
         if let Some(instance) = seeded {
             crate::extensions::spawn_copy_admission_signal(instance).await;
+        }
+        if let Some(event) = deployment_settled {
+            crate::extensions::spawn_deployment_settled(event).await;
         }
         Ok(())
     })

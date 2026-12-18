@@ -290,6 +290,32 @@ pub async fn spawn_node_agent_returned(node: String) {
     spawn_admission_signal(async move { tell_node_agent_returned(&node).await }).await;
 }
 
+/// Spawns the signal that a live release settled ([`orbit_extension::Extension::deployment_settled`]). Counted with the
+/// admission signals, so a test that settles those settles this one too.
+pub async fn spawn_deployment_settled(event: orbit_extension::DeploymentSettled) {
+    spawn_admission_signal(async move { tell_deployment_settled(&event).await }).await;
+}
+
+async fn tell_deployment_settled(event: &orbit_extension::DeploymentSettled) {
+    let Ok(enabled) = crate::db::extensions::enabled().await else {
+        tracing::warn!(
+            release = event.release_id,
+            "could not read enabled extensions for a deployment signal"
+        );
+        return;
+    };
+    for extension in enabled.iter().filter_map(|slug| registry().find(slug)) {
+        if let Err(error) = extension.deployment_settled(event).await {
+            tracing::warn!(
+                release = event.release_id,
+                extension = extension.slug(),
+                code = error.code,
+                "deployment hook failed"
+            );
+        }
+    }
+}
+
 async fn tell_node_agent_returned(node: &str) {
     let Ok(enabled) = crate::db::extensions::enabled().await else {
         tracing::warn!(
