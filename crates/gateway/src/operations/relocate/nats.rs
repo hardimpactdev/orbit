@@ -15,18 +15,22 @@
 //!    source, which follows the moved broker on its own right after its fence.
 //!
 //! A failure up to here rolls back: every agent gets `hub_switch.rollback` (one already switched rolls back on its own
-//! at the switch deadline) and the destination's role goes. The cutover then commits the new broker row
-//! (`owner = external`) with the destination's `active` role. From there everything goes forward only
+//! at the switch deadline) and the destination's role goes. The cutover then moves the role's row to the destination and
+//! records a pending handoff ([`bdb::begin_handoff`]); the stored broker still names the old one, so a Gateway that
+//! stops before the fence starts on the old broker again and fences it. From there everything goes forward only
 //! ([`Playbook::retire`]), and a failed step is continued by a new request ([`Playbook::continues`]):
 //!
 //! 4. Fence the source: `broker.source_fence` (masks, stops and exports; its answer may never arrive, because the
-//!    broker that would carry it stops), or the same primitives in-process on the local Hub, which then serves the
-//!    archive until the destination reports that it accepts writes.
-//! 5. Restart the Gateway through `systemctl restart`. Startup reconnects every bus subsystem to the stored broker,
-//!    and the Operation resumes here.
-//! 6. `hub_switch.confirm` on every agent, then a `gateway`-scoped `node.converge` on each managed `gateway` node, so its
+//!    broker that would carry it stops), or the same primitives in-process on the local Hub.
+//! 5. Wait until the destination accepts writes: the local Hub serves the archive until the destination reports it;
+//!    for a managed source the Gateway waits until the destination broker accepts its connection. Only then the stored
+//!    broker becomes the destination ([`bdb::finish_handoff`]).
+//! 6. Restart the Gateway through `systemctl restart`. Startup reconnects every bus subsystem to the stored broker,
+//!    and the Operation resumes here. A Gateway that stopped between the fence and step 5 finds the old broker closed
+//!    and dials the handoff's destination instead ([`crate::EffectiveBroker::resolve`]).
+//! 7. `hub_switch.confirm` on every agent, then a `gateway`-scoped `node.converge` on each managed `gateway` node, so its
 //!    firewall drops the legacy `nats-agent` and `nats-ws` ports now that the `nats` node owns them.
-//! 7. `broker.retire` on the source (in-process on the local Hub): it stays masked for good, and its role row goes.
+//! 8. `broker.retire` on the source (in-process on the local Hub): it stays masked for good.
 //!
 //! Nothing here ever starts the fenced source again: no step, rollback, deadline or restart sends or runs a start. The
 //! Technician's own guard ([`orbit_agent::broker_handoff::restart_fenced_source`]) refuses one once the archive left.
@@ -121,13 +125,10 @@ impl Playbook for Nats {
         _now: DateTime<Utc>,
     ) -> BoxFuture<'a, laravel::Result<()>> {
         Box::pin(async move {
-            let url = Plan::of(m)
-                .map_err(laravel::Error::msg)?
-                .url
-                .ok_or_else(|| laravel::Error::msg("the relocation names no broker URL"))?;
-            let settings = bdb::BrokerSettings::new(bdb::BrokerOwner::External, &url, &url)
-                .map_err(|e| laravel::Error::msg(format!("{e:#}")))?;
-            bdb::put(&settings).await
+            // Only a pending handoff: the stored broker stays the old one until it is fenced and the destination
+            // accepts connections ([`retire`]).
+            let settings = destination(m).map_err(laravel::Error::msg)?;
+            bdb::begin_handoff(m.operation, &settings).await
         })
     }
 
@@ -429,26 +430,47 @@ async fn rollback(m: &Movement) -> Result<(), JobError> {
     Ok(())
 }
 
+/// The broker the relocation moves to, as the Hub and every agent dial it.
+fn destination(m: &Movement) -> Result<bdb::BrokerSettings, String> {
+    let url = Plan::of(m)?
+        .url
+        .ok_or("the relocation names no broker URL")?;
+    bdb::BrokerSettings::new(bdb::BrokerOwner::External, &url, &url).map_err(|e| format!("{e:#}"))
+}
+
 async fn retire(m: &Movement) -> JobResult {
     if let Some(done) = load_step(REMOVED).await? {
         return Ok(done);
     }
     let plan = Plan::of(m)?;
-    // This Gateway already dials the destination: it started after the fence (a resumed or continuing relocation).
+    let settings = destination(m)?;
+    // This Gateway already dials the destination: it started after the fence, from the stored broker or, after a
+    // crash before the handoff finished, from the pending handoff whose old broker no longer answered.
     let restarted = m.state.broker.owner() == bdb::BrokerOwner::External
-        && plan.url.as_deref() == Some(m.state.broker.hub_url());
+        && m.state.broker.hub_url() == settings.hub_url();
     if !restarted {
+        // This Gateway still dials the old broker, which is not fenced yet (or a fence it refused).
         once(FENCED, fence(m)).await?;
-        if m.local_source {
-            once(ACCEPTED, async {
-                host(&m.state)
-                    .serve()
-                    .await
-                    .map_err(|e| JobError::coded("broker.transfer_failed", e))?;
-                Ok(json!({"accepted": true}))
-            })
-            .await?;
-        }
+        once(ACCEPTED, async {
+            let host = host(&m.state);
+            let accepted = if m.local_source {
+                host.serve().await
+            } else {
+                host.destination_accepts(
+                    settings.hub_url().to_owned(),
+                    m.state.nats_keys.gateway_seed(),
+                    deadline().await?,
+                )
+                .await
+            };
+            accepted.map_err(|e| JobError::coded("broker.transfer_failed", e))?;
+            Ok(json!({"accepted": true}))
+        })
+        .await?;
+    }
+    // Only now the stored broker becomes the destination: the old one is fenced and the destination serves.
+    if bdb::handoff().await.map_err(db_err)?.is_some() {
+        bdb::finish_handoff(&settings).await.map_err(db_err)?;
     }
     if !restarted && load_step(RESTARTING).await?.is_none() {
         // Recorded first: the restarted Gateway, or one systemd starts after a crash here, resumes past this point.
@@ -601,6 +623,14 @@ pub(crate) trait Host: Send + Sync {
     fn serve(&self) -> BoxFuture<'static, Result<(), String>>;
     /// Retires the fenced local source: it stays masked for good.
     fn retire(&self, step: &BrokerHandoffStep) -> Result<bool, String>;
+    /// Waits until the destination broker at `url` accepts the Gateway's connection (`seed` is its nkey), at most until
+    /// `until`: it starts once it imported the store the fenced source sent.
+    fn destination_accepts(
+        &self,
+        url: String,
+        seed: String,
+        until: DateTime<Utc>,
+    ) -> BoxFuture<'static, Result<(), String>>;
     /// Restarts the Gateway through its unit. Never answers once the restart is under way; answers why it failed.
     fn restart_gateway(&self) -> BoxFuture<'static, String>;
 }
@@ -758,6 +788,39 @@ impl Host for System {
         self.local.retire(step)
     }
 
+    fn destination_accepts(
+        &self,
+        url: String,
+        seed: String,
+        until: DateTime<Utc>,
+    ) -> BoxFuture<'static, Result<(), String>> {
+        Box::pin(async move {
+            let seed = zeroize::Zeroizing::new(seed);
+            let wait = (until - Utc::now()).to_std().map_err(|_| {
+                "the handoff deadline passed before the destination broker started".to_owned()
+            })?;
+            // The client's own connect retry waits for the listener; no poll loop here.
+            let connect = async_nats::ConnectOptions::with_nkey(seed.to_string())
+                .name("orbit-gateway-handoff")
+                .retry_on_initial_connect()
+                .connect(url.as_str());
+            let client = tokio::time::timeout(wait, connect)
+                .await
+                .map_err(|_| {
+                    format!(
+                        "the destination broker at {url} did not start before the handoff deadline"
+                    )
+                })?
+                .map_err(|e| format!("connect to the destination broker at {url}: {e}"))?;
+            client
+                .flush()
+                .await
+                .map_err(|e| format!("the destination broker at {url}: {e}"))?;
+            drop(client);
+            Ok(())
+        })
+    }
+
     fn restart_gateway(&self) -> BoxFuture<'static, String> {
         Box::pin(async {
             let mut command = tokio::process::Command::new("systemctl");
@@ -815,9 +878,9 @@ fn host(state: &crate::AppState) -> Arc<dyn Host> {
         .unwrap_or_else(|| Arc::new(System::from_env()))
 }
 
-/// Resumes, at the Gateway's start and before it dials any broker, a handoff whose source is this local Hub: the
-/// restarted Gateway dials the destination, which needs the store this host serves. A cutover committed before the
-/// fence ran (a crash in between) fences and exports first: the stored broker row already names the destination.
+/// Resumes, at the Gateway's start and before it dials any broker, serving the store of a fenced local source: a
+/// Gateway that stopped before the destination accepted writes dials the destination ([`crate::EffectiveBroker`]
+/// picks it once this broker is fenced), which needs this store to start.
 pub fn resume_local_source(db_path: &std::path::Path) {
     use orbit_agent::broker_handoff::{self as h, marker};
     let handoff = h::Handoff::new(handoff_dir(db_path));
@@ -829,9 +892,9 @@ pub fn resume_local_source(db_path: &std::path::Path) {
             return;
         }
     };
-    let BrokerHandoffSide::Source { puller, .. } = stage.side else {
+    if !matches!(stage.side, BrokerHandoffSide::Source { .. }) {
         return;
-    };
+    }
     if [marker::RETIRED, marker::REVOKED, marker::ACCEPTED]
         .iter()
         .any(|m| handoff.marked(m))
@@ -839,25 +902,9 @@ pub fn resume_local_source(db_path: &std::path::Path) {
     {
         return;
     }
+    // An unfenced source still serves as the old broker: the resumed relocation fences it over its own path.
     if !handoff.marked(marker::FENCED) {
-        let committed = bdb::read_stored(db_path).ok().flatten().is_some_and(|s| {
-            s.owner() == bdb::BrokerOwner::External
-                && s.hub_url()
-                    .parse::<async_nats::ServerAddr>()
-                    .is_ok_and(|a| a.host().trim_matches(['[', ']']) == puller.to_string())
-        });
-        if !committed {
-            return;
-        }
-        let local = Local {
-            paths: h::Paths::default(),
-            handoff: handoff.clone(),
-            service: h::Systemd,
-        };
-        if let Err(err) = local.fence(&stage.step()) {
-            tracing::error!(%err, "fence the local source broker after the committed cutover");
-            return;
-        }
+        return;
     }
     drop(start_serving(handoff));
 }

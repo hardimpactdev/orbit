@@ -94,11 +94,13 @@ sequenceDiagram
         end
       end
       opt nats
-        Note over G: The cutover commits the new broker row and moves the role's one row to the destination
+        Note over G: The cutover moves the role's one row to the destination and records a pending handoff, the stored broker stays the old one
         G->>S: Fence the source broker, export its store and switch its agent
         Note over S: The fenced broker never starts again
         T->>S: Pull the archive over WireGuard HTTPS, import it and start the broker
-        G->>G: Restart through the Gateway unit and resume the Operation on the new broker
+        G->>T: Wait until the destination broker accepts connections
+        G->>G: Store the destination as the broker, then restart through the Gateway unit and resume on it
+        Note over G: A Gateway that stops before that dials the old broker while it answers, else the destination
         G->>G: Confirm every agent's switch
         G->>G: Converge gateway firewalls without nats-agent and nats-ws
         alt fails after the cutover

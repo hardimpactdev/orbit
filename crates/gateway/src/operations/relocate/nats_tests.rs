@@ -128,6 +128,8 @@ impl h::Service for FakeService {
 struct FakeHost {
     local: Option<Local<FakeService>>,
     restarts: AtomicUsize,
+    /// How often the job waited for a managed destination to accept connections.
+    waits: AtomicUsize,
 }
 
 impl FakeHost {
@@ -135,6 +137,7 @@ impl FakeHost {
         Arc::new(Self {
             local: None,
             restarts: AtomicUsize::new(0),
+            waits: AtomicUsize::new(0),
         })
     }
 
@@ -161,6 +164,7 @@ impl FakeHost {
                 },
             }),
             restarts: AtomicUsize::new(0),
+            waits: AtomicUsize::new(0),
         })
     }
 
@@ -189,6 +193,18 @@ impl Host for FakeHost {
 
     fn retire(&self, step: &BrokerHandoffStep) -> Result<bool, String> {
         self.source().retire(step)
+    }
+
+    /// The destination imported the store and accepts the Gateway's connection.
+    fn destination_accepts(
+        &self,
+        url: String,
+        _seed: String,
+        _until: chrono::DateTime<Utc>,
+    ) -> BoxFuture<'static, Result<(), String>> {
+        assert_eq!(url, URL);
+        self.waits.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
     }
 
     fn restart_gateway(&self) -> BoxFuture<'static, String> {
@@ -305,12 +321,14 @@ impl Restart {
                 1,
                 "the Gateway never asked to restart"
             );
-            // Committed before the restart: the next start dials the destination.
+            // Stored only after the fence and the destination's acceptance, before the restart: the next start dials
+            // the destination, and no handoff is pending any more.
             let stored = bdb::get().await.unwrap().expect("the new broker row");
             assert_eq!(
                 (stored.owner(), stored.hub_url(), stored.agent_url()),
                 (bdb::BrokerOwner::External, URL, URL)
             );
+            assert!(bdb::handoff().await.unwrap().is_none());
             assert_eq!(
                 nats_holders().await,
                 [("dst".to_owned(), "active".to_owned())]
@@ -321,12 +339,21 @@ impl Restart {
 
     /// A Gateway started again on the same database after the restart, dialing the destination; `work` runs in it.
     fn again<T>(&self, work: impl AsyncFnOnce(&TestState) -> T) -> T {
+        self.again_with(on_destination, work)
+    }
+
+    /// A Gateway started again on the same database, dialing the broker `broker` sets; `work` runs in it.
+    fn again_with<T>(
+        &self,
+        broker: fn(&mut crate::AppState),
+        work: impl AsyncFnOnce(&TestState) -> T,
+    ) -> T {
         let app = crate::app::testing_on_changed(
             &self.path,
             &self.key,
             Arc::clone(&self.agent),
             Arc::new(crate::bootstrap::testing::FakeBootstrap::default()),
-            on_destination,
+            broker,
         );
         laravel::testing::__run(app.scope(async || {
             let s = state(&app).await;
@@ -645,5 +672,91 @@ fn nats_relocate_never_restarts_a_fenced_source() {
         source.handoff.source_restart(),
         SourceRestart::Forbidden(_)
     ));
+    assert_eq!(run.host.restarts.load(Ordering::SeqCst), 1);
+}
+
+/// The Gateway stops between the cutover commit and the fence: its fence order went out but no answer came, as when
+/// it dies with the order in flight. The stored broker still names the old one, which still accepts connections, so
+/// the next start dials it (not the stopped destination) and the resumed job fences it again under the same order id,
+/// waits for the destination, stores it, and restarts onto it. The third Gateway finishes on the destination.
+#[test]
+fn nats_relocate_resumes_on_the_old_broker_after_a_restart_between_the_cutover_and_the_fence() {
+    let run = Restart::new(agent(OK), |_| FakeHost::managed());
+    run.agent.hold_kind(action::BROKER_SOURCE_FENCE);
+    let app = crate::app::testing_on(&run.path, &run.key, Arc::clone(&run.agent));
+    let id = laravel::testing::__run(app.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let s = state(&app).await;
+        set_test_host(&s, run.host.clone());
+        fleet(&run.agent, false).await;
+        let (status, reply) = relocate(&s, "src").await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        for _ in 0..500 {
+            if count(&run.agent, action::BROKER_SOURCE_FENCE) > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(count(&run.agent, action::BROKER_SOURCE_FENCE), 1);
+        // Committed: the role moved and the handoff is pending, but the stored broker is still the old one.
+        assert_eq!(
+            nats_holders().await,
+            [("dst".to_owned(), "active".to_owned())]
+        );
+        assert!(
+            bdb::get().await.unwrap().is_none(),
+            "the old broker stays stored"
+        );
+        assert_eq!(
+            bdb::handoff()
+                .await
+                .unwrap()
+                .map(|h| h.hub_url().to_owned())
+                .as_deref(),
+            Some(URL)
+        );
+        reply["data"]["id"].as_str().unwrap().to_owned()
+    }));
+    run.agent.hold(false);
+    assert_eq!(run.host.restarts.load(Ordering::SeqCst), 0);
+    assert_eq!(run.host.waits.load(Ordering::SeqCst), 0);
+    // What the next start resolves: the old broker while it answers, the destination only once it is fenced.
+    let alive =
+        orbit_gateway_core::EffectiveBroker::resolve_with(&run.path, None, None, |_| true).unwrap();
+    assert_ne!(alive.hub_url(), URL);
+    let fenced =
+        orbit_gateway_core::EffectiveBroker::resolve_with(&run.path, None, None, |_| false)
+            .unwrap();
+    assert_eq!(fenced.hub_url(), URL);
+
+    // The old broker still answers: the second Gateway dials it and fences again.
+    run.again_with(
+        |_| {},
+        async |_| {
+            for _ in 0..500 {
+                if run.host.restarts.load(Ordering::SeqCst) > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(run.host.restarts.load(Ordering::SeqCst), 1);
+            assert_eq!(run.host.waits.load(Ordering::SeqCst), 1);
+            assert!(!run.agent.resent().is_empty(), "the fence went out again");
+            let stored = bdb::get().await.unwrap().expect("the new broker row");
+            assert_eq!(stored.hub_url(), URL);
+            assert!(bdb::handoff().await.unwrap().is_none());
+        },
+    );
+    run.again(async |s| {
+        let done = finished(s, &id).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(count(&run.agent, action::BROKER_SOURCE_FENCE), 1);
+        assert_eq!(count(&run.agent, action::HUB_SWITCH_CONFIRM), 3);
+        assert_eq!(count(&run.agent, action::HUB_SWITCH_ROLLBACK), 0);
+        assert_eq!(
+            kinds(&run.agent, "src").last().unwrap(),
+            action::BROKER_RETIRE
+        );
+    });
     assert_eq!(run.host.restarts.load(Ordering::SeqCst), 1);
 }

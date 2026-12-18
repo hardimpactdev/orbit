@@ -221,6 +221,24 @@ pub enum BrokerSource {
     Stored,
     /// `ORBIT_NATS_URL` and `ORBIT_AGENT_NATS_URL`, or their defaults.
     Env,
+    /// The destination of a pending `nats` relocation handoff, whose old broker no longer accepts connections.
+    Handoff,
+}
+
+/// Whether a TCP connection to `url`'s host and port opens within two seconds: a fenced broker's listener is gone.
+fn accepts_connections(url: &str) -> bool {
+    use std::net::ToSocketAddrs as _;
+    let Ok(addr) = url.parse::<async_nats::ServerAddr>() else {
+        return false;
+    };
+    let host = addr.host().trim_matches(['[', ']']).to_owned();
+    (host.as_str(), addr.port())
+        .to_socket_addrs()
+        .into_iter()
+        .flatten()
+        .any(|a| {
+            std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_secs(2)).is_ok()
+        })
 }
 
 /// The NATS broker every Hub subsystem uses: the Gateway's own connection, Linux Technician bootstrap, node
@@ -241,14 +259,46 @@ impl EffectiveBroker {
     ///
     /// # Errors
     /// Fails when the database cannot be read or holds an invalid record.
+    ///
+    /// A pending `nats` relocation handoff ([`db::broker::read_stored_handoff`]) names the broker the Hub moves to while
+    /// the stored record still names the old one. Exactly one of the two serves at any time: the destination starts only
+    /// after the old broker is fenced and has sent its store, and the fenced broker never starts again once it has. So
+    /// the Gateway dials the old broker while it accepts connections, and the destination once it does not.
     pub fn resolve(
         db_path: &std::path::Path,
         env_hub_url: Option<String>,
         env_agent_url: Option<String>,
     ) -> anyhow::Result<Self> {
-        Ok(match db::broker::read_stored(db_path)? {
+        Self::resolve_with(db_path, env_hub_url, env_agent_url, accepts_connections)
+    }
+
+    /// [`Self::resolve`] with `live` deciding whether the old broker still accepts connections.
+    ///
+    /// # Errors
+    /// As [`Self::resolve`].
+    pub fn resolve_with(
+        db_path: &std::path::Path,
+        env_hub_url: Option<String>,
+        env_agent_url: Option<String>,
+        live: impl Fn(&str) -> bool,
+    ) -> anyhow::Result<Self> {
+        let prior = match db::broker::read_stored(db_path)? {
             Some(stored) => Self::from_stored(&stored),
             None => Self::from_env_values(env_hub_url, env_agent_url),
+        };
+        Ok(match db::broker::read_stored_handoff(db_path)? {
+            Some(destination) if !live(prior.hub_url()) => {
+                tracing::warn!(
+                    from = prior.hub_url(),
+                    to = destination.hub_url(),
+                    "the old NATS broker is fenced; dialing the broker the relocation moves to"
+                );
+                Self {
+                    source: BrokerSource::Handoff,
+                    ..Self::from_stored(&destination)
+                }
+            }
+            _ => prior,
         })
     }
 
@@ -370,8 +420,13 @@ impl AppState {
     /// Connects to NATS as the Gateway's own nkey user.
     pub async fn connect(config: &Config) -> anyhow::Result<Self> {
         let nats_keys = nats_auth::Keys::from_seed(&config.nats_seed)?;
-        let nats = async_nats::ConnectOptions::with_nkey(nats_keys.gateway_seed())
-            .name("orbit-gateway")
+        let mut options =
+            async_nats::ConnectOptions::with_nkey(nats_keys.gateway_seed()).name("orbit-gateway");
+        if config.broker.source() == BrokerSource::Handoff {
+            // The old broker is fenced and the destination may still be importing its store: wait for it to start.
+            options = options.retry_on_initial_connect();
+        }
+        let nats = options
             .connect(config.broker.hub_url())
             .await
             .with_context(|| format!("connect to NATS at {}", config.broker.hub_url()))?;
@@ -747,6 +802,46 @@ mod broker_tests {
             .transport();
         assert_eq!(ports.nats.get(), 4322);
         assert_eq!(ports.agent_nats.get(), 4323);
+    }
+
+    /// A pending relocation handoff decides by liveness: the old broker while it accepts connections, the destination
+    /// once it is fenced. The handoff never applies on its own.
+    #[test]
+    fn a_pending_handoff_dials_the_old_broker_until_it_is_fenced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = database(
+            &dir,
+            &[
+                CREATE_TABLE,
+                db::broker::CREATE_HANDOFF_TABLE,
+                "INSERT INTO hub_broker_handoff VALUES
+                 (1, '00000000-0000-0000-0000-000000000001', 'nats://10.6.0.11:4222', 'nats://10.6.0.11:4222', '')",
+            ],
+        );
+        let (hub, agent) = env(Some("nats://127.0.0.1:4222"), None);
+        let alive = EffectiveBroker::resolve_with(&path, hub.clone(), agent.clone(), |url| {
+            assert_eq!(url, "nats://127.0.0.1:4222");
+            true
+        })
+        .unwrap();
+        assert_eq!(alive.source(), BrokerSource::Env);
+        assert_eq!(alive.hub_url(), "nats://127.0.0.1:4222");
+        let fenced = EffectiveBroker::resolve_with(&path, hub, agent, |_| false).unwrap();
+        assert_eq!(fenced.source(), BrokerSource::Handoff);
+        assert_eq!(fenced.owner(), BrokerOwner::External);
+        assert_eq!(fenced.hub_url(), "nats://10.6.0.11:4222");
+        assert_eq!(fenced.agent_url(), "nats://10.6.0.11:4222");
+        // Without a handoff the liveness of the stored broker is never asked.
+        let plain_dir = tempfile::tempdir().unwrap();
+        let plain = database(
+            &plain_dir,
+            &[CREATE_TABLE, db::broker::CREATE_HANDOFF_TABLE],
+        );
+        let broker = EffectiveBroker::resolve_with(&plain, None, None, |_| {
+            panic!("no probe without a handoff")
+        })
+        .unwrap();
+        assert_eq!(broker.source(), BrokerSource::Env);
     }
 
     #[test]
