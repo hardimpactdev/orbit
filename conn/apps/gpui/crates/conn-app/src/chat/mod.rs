@@ -1135,6 +1135,38 @@ impl ChatView {
         }
     }
 
+    /// Whether the chat shows the conversation only, without the composer lane.
+    #[cfg(any(test, feature = "automation"))]
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// The thread the chat draws now, if any.
+    #[cfg(any(test, feature = "automation"))]
+    pub(crate) fn shown_thread_id(&self) -> Option<&str> {
+        self.thread_id.as_deref().filter(|_| self.has_thread)
+    }
+
+    /// The ids of the user and assistant messages the chat draws now, in order.
+    #[cfg(any(test, feature = "automation"))]
+    pub(crate) fn rendered_message_ids(&self) -> Vec<String> {
+        if !self.has_thread {
+            return Vec::new();
+        }
+        self.cache
+            .rows()
+            .iter()
+            .filter(|row| {
+                matches!(
+                    row.entry,
+                    conn_state::TimelineEntry::User { .. }
+                        | conn_state::TimelineEntry::Assistant { .. }
+                )
+            })
+            .map(|row| row.entry.id().to_owned())
+            .collect()
+    }
+
     /// Shows the conversation only, without the composer lane.
     pub(crate) fn set_read_only(&mut self, read_only: bool, cx: &mut Context<'_, Self>) {
         if self.read_only != read_only {

@@ -1071,3 +1071,760 @@ fn a_task_agent_page_holds_its_machine_without_listing_it_and_lets_go_on_close(
         assert!(!app.linked_demand_for_test().contains("env-task"));
     });
 }
+
+// --- 2B-3: the Tasks panel's agent page on an empty device cache -----------------------------
+//
+// These run the real app on a fresh `threads.sqlite3` in an isolated config directory (never
+// demo mode, which keeps no database), against loopback Conn Servers that speak the real
+// WebSocket protocol, with Orbit held sessions read through a scripted Gateway. The page is
+// opened and closed with the exact JSON the Tasks panel posts to `/conn/host-action`.
+
+mod task_agent_empty_cache {
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Duration;
+
+    use conn_desktop::orbit::gateway::{BoxFuture, GatewayMethod};
+    use conn_desktop::orbit::{
+        GatewayError, GatewayRequest, GatewayResponse, GatewayTransport, OrbitServerTarget,
+        OrbitTargetKind, OrbitTargetStatus,
+    };
+    use conn_panel_browser::web_host_bridge::{HostPanelAction, validate_host_action};
+    use conn_state::TimelineEntry;
+    use conn_ws::FromServer;
+    use gpui_kit::{App, Entity, TestAppContext};
+    use serde_json::{Value, json};
+
+    use crate::app::ConnApp;
+    use crate::app::late_connect_cache_tests::{
+        GatedFakeServer, GatewayGuard, Seen, assistant_messages, flush_and_shutdown, orbit_fetch,
+        orbit_node_target, shell_snapshot_json, single_message_snapshot_json, thread_shell_json,
+    };
+    use crate::orbit_sync::held_session_gateway;
+    use crate::ui_tests::mount_app_with_device_db;
+
+    /// The thread id both machines use: the primary's decoy and the task copy's agent.
+    const SHARED_ID: &str = "thread-2b3-shared";
+    const DECOY_TEXT: &str = "PRIMARY-DECOY-ONLY";
+    const AGENT_TEXT: &str = "TASK-AGENT-REQUESTED-REPLY";
+    const AGENT_ITEM: &str = "item-2b3-agent";
+    const DECOY_ITEM: &str = "item-2b3-decoy";
+
+    /// A fresh config directory and the device database a launch with
+    /// `CONN_GPUI_CONFIG_DIR=<it>` uses, checked to be a real, not-yet-created SQLite file.
+    fn isolated_empty_cache() -> (tempfile::TempDir, std::path::PathBuf) {
+        let config_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("config dir: {e}"));
+        assert!(
+            !crate::live::demo_mode_enabled(),
+            "demo mode keeps no device database; these tests need the real one"
+        );
+        let db = ConnApp::device_db_in_config_dir_for_test(config_dir.path())
+            .unwrap_or_else(|| panic!("a non-demo launch keeps a device database"));
+        assert_eq!(db, config_dir.path().join("threads.sqlite3"));
+        assert!(
+            !db.exists(),
+            "the device cache starts empty: {}",
+            db.display()
+        );
+        (config_dir, db)
+    }
+
+    /// The task's copy: an Orbit Instance served by `url`, which the user never linked.
+    fn task_instance(server_id: &str, url: &url::Url) -> OrbitServerTarget {
+        OrbitServerTarget {
+            server_id: server_id.to_owned(),
+            label: server_id.to_owned(),
+            url: url.to_string(),
+            server_version: None,
+            registered_by: None,
+            status: OrbitTargetStatus::Registered,
+            cleanup_pending: false,
+            kind: OrbitTargetKind::Instance {
+                instance_id: 425,
+                instance_name: "task-425".to_owned(),
+                project_id: Some(7),
+                project_name: Some("orbit".to_owned()),
+                project_slug: Some("orbit".to_owned()),
+                node_name: Some("nick".to_owned()),
+                instance_url: None,
+                power_state: None,
+            },
+        }
+    }
+
+    /// A Conn Server whose shell lists `SHARED_ID` and whose thread stream answers with one
+    /// assistant message `text` (item `item`). `gated` holds its thread replies until opened.
+    fn server(project: &'static str, item: &'static str, text: &'static str) -> GatedFakeServer {
+        GatedFakeServer::spawn(Some(SHARED_ID), move |request, _| {
+            let chunk = |values: Vec<Value>| FromServer::Chunk {
+                request_id: request.id.clone(),
+                values,
+            };
+            match request.tag.as_str() {
+                "orchestration.subscribeShell" => Some(chunk(vec![
+                    shell_snapshot_json(
+                        project,
+                        vec![thread_shell_json(
+                            project,
+                            SHARED_ID,
+                            "Same id, other machine",
+                            "2026-12-18T10:00:00.000Z",
+                        )],
+                    ),
+                    json!({ "kind": "synchronized" }),
+                ])),
+                "orchestration.subscribeThread" => Some(chunk(vec![
+                    single_message_snapshot_json(SHARED_ID, 12, item, 1, text),
+                    json!({ "kind": "synchronized" }),
+                ])),
+                _ => None,
+            }
+        })
+    }
+
+    /// A Gateway that refuses every held-session read of `environment` with `403
+    /// node_access.required`, recording each request.
+    struct DenyingGateway {
+        environment: String,
+        seen: Mutex<Vec<(GatewayMethod, String)>>,
+    }
+
+    impl GatewayTransport for DenyingGateway {
+        fn send(
+            &self,
+            request: GatewayRequest,
+        ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+            self.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((request.method, request.path));
+            let body = json!({
+                "error": {
+                    "code": "node_access.required",
+                    "message": format!("This node may not read {}.", self.environment),
+                }
+            });
+            Box::pin(async move {
+                Ok(GatewayResponse {
+                    status: 403,
+                    body: body.to_string(),
+                })
+            })
+        }
+    }
+
+    struct DenyingGuard(String);
+
+    impl Drop for DenyingGuard {
+        fn drop(&mut self) {
+            held_session_gateway::clear(&self.0);
+        }
+    }
+
+    /// Runs the app until `done`, draining each server's requests into its own list
+    /// (`seen[i]` for `servers[i]`).
+    fn pump(
+        cx: &mut TestAppContext,
+        app: &Entity<ConnApp>,
+        what: &str,
+        servers: &[&GatedFakeServer],
+        seen: &mut [Vec<Seen>],
+        mut done: impl FnMut(&ConnApp, &App, &[Vec<Seen>]) -> bool,
+    ) {
+        for _ in 0..1000 {
+            cx.executor().advance_clock(Duration::from_millis(20));
+            cx.run_until_parked();
+            for (server, seen) in servers.iter().zip(seen.iter_mut()) {
+                seen.extend(server.seen.try_iter());
+            }
+            if cx.read(|cx| done(app.read(cx), cx, seen)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting until {what}; requests seen: {seen:#?}");
+    }
+
+    /// Posts `body` as the Tasks panel does (`dispatchHostAction` → `POST /conn/host-action`):
+    /// decoded and checked by the bridge, then handled by the right panel.
+    fn post_host_action(cx: &mut TestAppContext, app: &Entity<ConnApp>, body: Value) {
+        let action: HostPanelAction = serde_json::from_value(body)
+            .unwrap_or_else(|e| panic!("the bridge decodes the panel's host action: {e}"));
+        let capabilities = ["api.send", "conn.host.actions"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        validate_host_action(&capabilities, &action)
+            .unwrap_or_else(|e| panic!("the bridge accepts the panel's host action: {e:?}"));
+        let right_panel = cx.read(|cx| app.read(cx).right_panel_for_test().clone());
+        cx.update(|cx| {
+            right_panel.update(cx, |panel, cx| {
+                panel.dispatch_host_action_for_test(&action, cx)
+            });
+        });
+        cx.run_until_parked();
+    }
+
+    /// `App.tsx`'s `openAgent` payload for the task's agent row.
+    fn open_task_agent_body(environment: &str) -> Value {
+        json!({
+            "action": "openTaskAgent",
+            "environmentId": environment,
+            "threadId": SHARED_ID,
+            "taskId": 425,
+            "agentLabel": "Fix task-agent routing",
+            "agentRole": "coder",
+        })
+    }
+
+    fn message_ids(thread: Option<&conn_state::ThreadState>) -> Vec<String> {
+        thread
+            .map(|thread| {
+                thread
+                    .entries
+                    .iter()
+                    .filter(|entry| {
+                        matches!(
+                            entry,
+                            TimelineEntry::User { .. } | TimelineEntry::Assistant { .. }
+                        )
+                    })
+                    .map(|entry| entry.id().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn assistant_texts(thread: Option<&conn_state::ThreadState>) -> Vec<String> {
+        thread
+            .map(|thread| {
+                thread
+                    .entries
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        TimelineEntry::Assistant { markdown, .. } => Some(markdown.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn mutating(seen: &[Seen]) -> Vec<&Seen> {
+        seen.iter()
+            .filter(|item| item.tag == "orchestration.dispatchCommand")
+            .collect()
+    }
+
+    fn mentions_shared_thread(seen: &[Seen]) -> Vec<&Seen> {
+        seen.iter()
+            .filter(|item| item.payload.to_string().contains(SHARED_ID))
+            .collect()
+    }
+
+    /// Launches on the empty cache, connects the primary through Orbit and opens the primary's
+    /// decoy `SHARED_ID` in the main chat with the Tasks panel beside it.
+    fn launch_with_decoy_open(
+        cx: &mut TestAppContext,
+        db: &std::path::Path,
+        primary_env: &str,
+        primary: &GatedFakeServer,
+        task_target: OrbitServerTarget,
+        primary_seen: &mut Vec<Seen>,
+    ) -> (gpui_kit::AnyWindowHandle, Entity<ConnApp>) {
+        let (window, app) = mount_app_with_device_db(cx, None, Some(db.to_owned()));
+        let primary_key = primary.url.to_string();
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.apply_orbit_profile_fetch_for_test(
+                    orbit_fetch(
+                        vec![orbit_node_target(primary_env, &primary.url), task_target],
+                        primary_env,
+                    ),
+                    cx,
+                );
+            });
+        });
+        pump(
+            cx,
+            &app,
+            "the primary connects on the empty cache and lists the decoy",
+            &[primary],
+            std::slice::from_mut(primary_seen),
+            |app, _, _| {
+                app.has_engine_for_test(&primary_key)
+                    && app
+                        .listed_thread_ids_for_test()
+                        .iter()
+                        .any(|id| id == SHARED_ID)
+            },
+        );
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.select_thread(SHARED_ID, cx);
+                app.select_right_panel_tab(conn_state::RightPanelTab::Tasks, cx);
+            });
+        });
+        pump(
+            cx,
+            &app,
+            "the main chat shows the primary's decoy",
+            &[primary],
+            std::slice::from_mut(primary_seen),
+            |app, _, _| assistant_messages(app, SHARED_ID) == vec![DECOY_TEXT.to_owned()],
+        );
+        (window, app)
+    }
+
+    /// An agent thread on the task's copy, never cached on this device, whose id is also a
+    /// thread of the primary environment: the page shows the copy's thread once its delayed
+    /// stream answers, the decoy stays in the main chat and never reaches the page, the page has
+    /// no composer, and closing it lets the copy go.
+    #[gpui_kit::test]
+    fn task_agent_empty_cache_decoy_isolated(cx: &mut TestAppContext) {
+        const PRIMARY_ENV: &str = "env-2b3-decoy-primary";
+        const TASK_ENV: &str = "env-2b3-decoy-task";
+        cx.executor().allow_parking();
+        let (_config_dir, db) = isolated_empty_cache();
+
+        let primary = server("proj-2b3-primary", DECOY_ITEM, DECOY_TEXT);
+        let task = server("proj-2b3-task", AGENT_ITEM, AGENT_TEXT);
+        let _primary_gw = GatewayGuard::install(PRIMARY_ENV, &primary.url);
+        let _task_gw = GatewayGuard::install(TASK_ENV, &task.url);
+        let primary_key = primary.url.to_string();
+        // `seen[0]`: the primary's requests, `seen[1]`: the task copy's.
+        let mut seen = [Vec::new(), Vec::new()];
+        let servers = [&primary, &task];
+
+        let (window, app) = launch_with_decoy_open(
+            cx,
+            &db,
+            PRIMARY_ENV,
+            &primary,
+            task_instance(TASK_ENV, &task.url),
+            &mut seen[0],
+        );
+
+        let primary_before = seen[0].len();
+        let decoy_ids = cx.read(|cx| message_ids(app.read(cx).thread(SHARED_ID)));
+        assert!(!decoy_ids.is_empty(), "the decoy has messages to leak");
+
+        // The copy's thread stream answers late.
+        task.set_thread_gate(false);
+        post_host_action(cx, &app, open_task_agent_body(TASK_ENV));
+        cx.read(|cx| {
+            let app = app.read(cx);
+            assert_eq!(
+                app.task_agent_for_test(),
+                Some((TASK_ENV.to_owned(), SHARED_ID.to_owned()))
+            );
+            assert!(app.linked_demand_for_test().contains(TASK_ENV));
+            assert!(app.linked_instance_settings_for_test().is_empty());
+            let page = app
+                .task_agent_snapshot(cx)
+                .unwrap_or_else(|| panic!("the page is open"));
+            assert!(page.read_only, "the page has no composer");
+            assert!(
+                page.message_ids.is_empty(),
+                "the decoy's rows never reach the page: {page:?}"
+            );
+        });
+        let paired =
+            cx.update(|cx| app.update(cx, |app, cx| app.pair_planned_for_test(TASK_ENV, cx)));
+        assert!(
+            paired,
+            "the planner pairs the task's copy for the open page"
+        );
+
+        pump(
+            cx,
+            &app,
+            "the copy connects and its server is asked for the agent thread (reply held)",
+            &servers,
+            &mut seen,
+            |app, _, seen| {
+                app.has_engine_for_test(TASK_ENV)
+                    && app.thread_open_in_env_for_test(TASK_ENV, SHARED_ID)
+                    && seen[1].iter().any(|item| {
+                        item.tag == "orchestration.subscribeThread"
+                            && item.payload["threadId"] == SHARED_ID
+                    })
+            },
+        );
+        // While the copy's reply is held, the page shows nothing: no decoy rows, no stale rows.
+        cx.read(|cx| {
+            let app = app.read(cx);
+            let page = app
+                .task_agent_snapshot(cx)
+                .unwrap_or_else(|| panic!("the page is open"));
+            assert!(
+                page.message_ids.is_empty(),
+                "nothing shows before the copy answers: {page:?}"
+            );
+            assert_eq!(task.thread_replies_sent(SHARED_ID), 0);
+        });
+
+        task.set_thread_gate(true);
+        pump(
+            cx,
+            &app,
+            "the page shows the copy's agent thread",
+            &servers,
+            &mut seen,
+            |app, cx, _| {
+                app.task_agent_snapshot(cx)
+                    .is_some_and(|page| !page.message_ids.is_empty())
+            },
+        );
+        cx.read(|cx| {
+            let app = app.read(cx);
+            let page = app
+                .task_agent_snapshot(cx)
+                .unwrap_or_else(|| panic!("the page is open"));
+            let agent = app.thread_in_for_test(TASK_ENV, SHARED_ID);
+            assert_eq!(assistant_texts(agent), vec![AGENT_TEXT.to_owned()]);
+            assert_eq!(page.environment, TASK_ENV);
+            assert_eq!(page.thread, SHARED_ID);
+            assert_eq!(page.shown_thread.as_deref(), Some(SHARED_ID));
+            assert_eq!(
+                page.message_ids,
+                message_ids(agent),
+                "the page draws the copy's rows"
+            );
+            assert!(
+                page.message_ids.iter().all(|id| !decoy_ids.contains(id)),
+                "no decoy row on the page: {page:?} vs {decoy_ids:?}"
+            );
+            assert!(page.read_only, "the page has no composer");
+            assert!(page.shows_conversation);
+            assert_eq!(page.error, None);
+            assert_eq!(page.overlay_error, None);
+
+            // The main chat and the sidebar stay on the primary's decoy.
+            assert_eq!(app.selected_thread_for_test(), Some(SHARED_ID));
+            assert_eq!(
+                assistant_messages(app, SHARED_ID),
+                vec![DECOY_TEXT.to_owned()],
+                "the page never takes over the main chat"
+            );
+            assert_eq!(
+                app.thread_environment_for_test(SHARED_ID).as_deref(),
+                None,
+                "the main chat's thread stays on the primary environment"
+            );
+            assert!(app.engine_stored_for_test(TASK_ENV, SHARED_ID));
+            assert!(app.engine_stored_for_test(&primary_key, SHARED_ID));
+        });
+        // The page asked the primary for nothing, and asked the copy for nothing that writes.
+        assert!(
+            mentions_shared_thread(&seen[0][primary_before..]).is_empty(),
+            "the primary is never asked for the page's thread: {:#?}",
+            &seen[0][primary_before..]
+        );
+        assert!(mutating(&seen[1]).is_empty(), "{:#?}", seen[1]);
+        assert!(
+            crate::panels::external_opens::take().is_empty(),
+            "nothing opens in the system browser"
+        );
+        // The Tasks panel's overlay draws the conversation, with no error.
+        let right_panel = cx.read(|cx| app.read(cx).right_panel_for_test().clone());
+        cx.read(|cx| {
+            assert_eq!(
+                right_panel.read(cx).task_agent_overlay_state(),
+                Some((None, true))
+            );
+        });
+        crate::ui_tests::render_twice(cx, window);
+        assert!(
+            crate::ui_tests::labelled(cx, window, "Agent conversation"),
+            "the app window draws the agent's conversation"
+        );
+
+        // `closeTaskAgent`, as the panel posts it, closes the page and lets the copy go.
+        post_host_action(cx, &app, json!({ "action": "closeTaskAgent" }));
+        cx.read(|cx| {
+            let app = app.read(cx);
+            assert_eq!(app.task_agent_for_test(), None);
+            assert!(!app.linked_demand_for_test().contains(TASK_ENV));
+            assert!(!app.thread_open_in_env_for_test(TASK_ENV, SHARED_ID));
+            assert_eq!(app.selected_thread_for_test(), Some(SHARED_ID));
+            assert_eq!(
+                assistant_messages(app, SHARED_ID),
+                vec![DECOY_TEXT.to_owned()]
+            );
+        });
+        assert!(
+            db.exists(),
+            "the run kept its threads in the isolated threads.sqlite3"
+        );
+        flush_and_shutdown(cx, &app, &[TASK_ENV]);
+    }
+
+    /// The Gateway refuses this device the task's copy: the page ends with that error, shows no
+    /// row (not the primary's same-id thread either), has no composer, asks no other machine for
+    /// the thread, sends nothing that writes and stops asking for the copy.
+    #[gpui_kit::test]
+    fn task_agent_empty_cache_denial_shows_error(cx: &mut TestAppContext) {
+        const PRIMARY_ENV: &str = "env-2b3-denied-primary";
+        const TASK_ENV: &str = "env-2b3-denied-task";
+        cx.executor().allow_parking();
+        let (_config_dir, db) = isolated_empty_cache();
+
+        let primary = server("proj-2b3-primary", DECOY_ITEM, DECOY_TEXT);
+        // The copy's server: the app must never reach it.
+        let task = server("proj-2b3-task", AGENT_ITEM, AGENT_TEXT);
+        let _primary_gw = GatewayGuard::install(PRIMARY_ENV, &primary.url);
+        let denying = Arc::new(DenyingGateway {
+            environment: TASK_ENV.to_owned(),
+            seen: Mutex::new(Vec::new()),
+        });
+        held_session_gateway::install(TASK_ENV, Arc::clone(&denying) as Arc<dyn GatewayTransport>);
+        let _denying_guard = DenyingGuard(TASK_ENV.to_owned());
+        let mut seen = [Vec::new(), Vec::new()];
+        let servers = [&primary, &task];
+
+        let (window, app) = launch_with_decoy_open(
+            cx,
+            &db,
+            PRIMARY_ENV,
+            &primary,
+            task_instance(TASK_ENV, &task.url),
+            &mut seen[0],
+        );
+        let primary_before = seen[0].len();
+
+        post_host_action(cx, &app, open_task_agent_body(TASK_ENV));
+        let paired =
+            cx.update(|cx| app.update(cx, |app, cx| app.pair_planned_for_test(TASK_ENV, cx)));
+        assert!(
+            paired,
+            "the planner pairs the task's copy for the open page"
+        );
+        pump(
+            cx,
+            &app,
+            "the page ends with the refusal",
+            &servers,
+            &mut seen,
+            |app, cx, _| {
+                app.task_agent_snapshot(cx)
+                    .is_some_and(|page| page.error.is_some())
+            },
+        );
+        // Settle any retry the refusal could have scheduled.
+        pump(cx, &app, "the app settles", &servers, &mut seen, {
+            let mut rounds = 0;
+            move |_, _, _| {
+                rounds += 1;
+                rounds > 25
+            }
+        });
+
+        let error = cx.read(|cx| {
+            let app = app.read(cx);
+            let page = app
+                .task_agent_snapshot(cx)
+                .unwrap_or_else(|| panic!("the page stays open with its error"));
+            let error = page
+                .error
+                .clone()
+                .unwrap_or_else(|| panic!("the page shows the refusal"));
+            assert!(error.contains("node_access.required"), "{error}");
+            assert_eq!(page.overlay_error.as_deref(), Some(error.as_str()));
+            assert!(!page.shows_conversation, "no conversation under the error");
+            assert!(page.message_ids.is_empty(), "no row leaks: {page:?}");
+            assert_eq!(page.shown_thread, None);
+            assert!(page.read_only, "no composer");
+
+            // No fallback: the copy is not held, connected or asked again, and its thread is
+            // read from nowhere else.
+            assert!(!app.linked_demand_for_test().contains(TASK_ENV));
+            assert!(
+                !app.planned_pairings_for_test()
+                    .iter()
+                    .any(|id| id == TASK_ENV)
+            );
+            assert!(!app.linked_connected_for_test(TASK_ENV));
+            assert!(!app.has_engine_for_test(TASK_ENV));
+            assert!(app.thread_in_for_test(TASK_ENV, SHARED_ID).is_none());
+            assert!(!app.thread_open_in_env_for_test(TASK_ENV, SHARED_ID));
+
+            // The main chat keeps the primary's thread, untouched.
+            assert_eq!(app.selected_thread_for_test(), Some(SHARED_ID));
+            assert_eq!(
+                assistant_messages(app, SHARED_ID),
+                vec![DECOY_TEXT.to_owned()]
+            );
+            error
+        });
+        // Only the refused session read went to the Gateway: no wake, no other route.
+        let gateway_seen = denying
+            .seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert!(!gateway_seen.is_empty(), "the session was read");
+        assert!(
+            gateway_seen
+                .iter()
+                .all(|(method, path)| *method == GatewayMethod::Get
+                    && path == &format!("/environments/{TASK_ENV}/session")),
+            "{gateway_seen:?}"
+        );
+        assert!(
+            seen[1].is_empty(),
+            "the copy's server is never reached: {:#?}",
+            seen[1]
+        );
+        assert!(
+            mentions_shared_thread(&seen[0][primary_before..]).is_empty(),
+            "the primary is never asked for the page's thread: {:#?}",
+            &seen[0][primary_before..]
+        );
+        assert!(
+            mutating(&seen[0][primary_before..]).is_empty(),
+            "{:#?}",
+            seen[0]
+        );
+        assert!(crate::panels::external_opens::take().is_empty());
+
+        // The overlay draws the error in place of the conversation.
+        let right_panel = cx.read(|cx| app.read(cx).right_panel_for_test().clone());
+        cx.read(|cx| {
+            assert_eq!(
+                right_panel.read(cx).task_agent_overlay_state(),
+                Some((Some(error.clone()), false))
+            );
+        });
+        crate::ui_tests::render_twice(cx, window);
+        assert!(
+            crate::ui_tests::labelled(cx, window, &error),
+            "the app window draws the refusal"
+        );
+        assert!(
+            !crate::ui_tests::labelled(cx, window, "Agent conversation"),
+            "and no conversation under it"
+        );
+        flush_and_shutdown(cx, &app, &[]);
+    }
+}
+
+fn pull_request_addon(root: &std::path::Path) -> crate::panels::addons::PanelAddon {
+    std::fs::create_dir_all(root.join("dist")).expect("dist dir");
+    std::fs::write(root.join("dist/index.html"), "<!doctype html>").expect("entry");
+    crate::panels::addons::PanelAddon {
+        manifest: crate::panels::addons::PanelAddonManifest {
+            id: crate::panels::addons::PULL_REQUEST_ADDON_ID.to_owned(),
+            name: "Pull requests".to_owned(),
+            icon: Some("pull-request".to_owned()),
+            needs_project: false,
+            entry: Some("dist/index.html".to_owned()),
+            url: None,
+            preview_url: None,
+            orbit_project: None,
+            dev_url: None,
+            profile_origins: None,
+            settings: None,
+            order: None,
+            capabilities: vec!["api.send".to_owned(), "conn.host.actions".to_owned()],
+            webmcp: true,
+            tools: Vec::new(),
+        },
+        root_dir: Some(std::fs::canonicalize(root).expect("canonical pr root")),
+        entry_rel_path: Some("dist/index.html".to_owned()),
+        synced: false,
+        bundled: true,
+        placeholder: None,
+    }
+}
+
+/// The Tasks panel's `openPullRequest` for a task's PR: the bridge decodes the panel's exact
+/// payload, the Pull requests tab opens on that host, repository and number, its queued command
+/// is consumed once the panel mounts, and nothing falls back to the system browser.
+#[gpui_kit::test]
+fn pull_request_tab_routing_from_the_tasks_panel_payload(cx: &mut TestAppContext) {
+    use conn_panel_browser::web_host_bridge::{HostPanelAction, validate_host_action};
+
+    let (window, app) = mount_app(cx);
+    let pr_dir = tempfile::TempDir::new().expect("tempdir for pr addon");
+    let right_panel = cx.read(|cx| app.read(cx).right_panel_for_test().clone());
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.set_panel_addons_for_test(vec![pull_request_addon(pr_dir.path())], cx);
+            app.select_thread("thread-selected", cx);
+        });
+    });
+    let _ = crate::panels::external_opens::take();
+
+    // `App.tsx` `openPullRequest` for https://github.com/hardimpactdev/orbit/pull/536.
+    let body = json!({
+        "action": "openPullRequest",
+        "projectId": null,
+        "host": "github.com",
+        "repository": "hardimpactdev/orbit",
+        "number": 536,
+        "url": "https://github.com/hardimpactdev/orbit/pull/536",
+    });
+    let action: HostPanelAction = serde_json::from_value(body).expect("the bridge decodes it");
+    let capabilities = ["api.send".to_owned()].into_iter().collect();
+    validate_host_action(&capabilities, &action).expect("the bridge accepts it");
+    cx.update(|cx| {
+        right_panel.update(cx, |panel, cx| {
+            assert!(
+                !panel.addon_mounted_for_test(crate::panels::addons::PULL_REQUEST_ADDON_ID),
+                "the Pull requests panel starts cold"
+            );
+            panel.dispatch_host_action_for_test(&action, cx);
+            // Cold: the exact pull request waits for the panel.
+            let (tool, args) = panel
+                .pending_pr_command_args_for_test()
+                .expect("a cold Pull requests tab queues the command");
+            assert_eq!(tool, "open_pull_request");
+            assert_eq!(args["host"], "github.com");
+            assert_eq!(args["repository"], "hardimpactdev/orbit");
+            assert_eq!(args["number"], 536);
+            assert_eq!(
+                args["url"],
+                "https://github.com/hardimpactdev/orbit/pull/536"
+            );
+            assert_eq!(panel.tab(), conn_state::RightPanelTab::PullRequests);
+        });
+    });
+    assert!(
+        crate::panels::external_opens::take().is_empty(),
+        "a pull request never falls back to the system browser"
+    );
+
+    // The app shows the tab, which mounts the panel and consumes the queued command.
+    crate::ui_tests::render_twice(cx, window);
+    cx.read(|cx| {
+        let app = app.read(cx);
+        assert_eq!(
+            app.layout().right_panel_tab,
+            conn_state::RightPanelTab::PullRequests
+        );
+        let panel = right_panel.read(cx);
+        assert!(panel.addon_mounted_for_test(crate::panels::addons::PULL_REQUEST_ADDON_ID));
+        assert_eq!(
+            panel.pending_pr_command_args_for_test(),
+            None,
+            "consumed on mount"
+        );
+        assert_eq!(panel.tab(), conn_state::RightPanelTab::PullRequests);
+    });
+    assert!(crate::panels::external_opens::take().is_empty());
+
+    // A malformed target is refused at the bridge, before any tab or browser.
+    let bad: HostPanelAction = serde_json::from_value(json!({
+        "action": "openPullRequest",
+        "host": "github.com",
+        "repository": "hardimpactdev/orbit",
+        "number": 0,
+        "url": "https://github.com/hardimpactdev/orbit/pull/0",
+    }))
+    .expect("decodes");
+    assert_eq!(
+        validate_host_action(&capabilities, &bad),
+        Err((400, "Invalid pull request target"))
+    );
+}

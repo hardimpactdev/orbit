@@ -502,7 +502,11 @@ impl ConnApp {
         if origins.is_linked_thread(thread_id) {
             return Some(origins.environment_of_thread(thread_id));
         }
-        // The Tasks panel's agent page, on a machine other than the primary one.
+        // The Tasks panel's agent page, on a machine other than the primary one, for the
+        // id-only lookups of a thread no list holds. A primary thread with the same id keeps
+        // resolving to the primary environment here, so it never moves away from the main
+        // chat. The agent page itself never asks this: it reads, opens and connects by its own
+        // `(environment, thread)` key ([`Self::task_agent_key`]).
         self.task_agent_environment(thread_id)
             .filter(|environment| {
                 *environment != self.primary_environment_id()
@@ -1006,6 +1010,15 @@ impl ConnApp {
             Some(environment) => self.linked_connection(environment),
             None => self.connection.clone(),
         }
+    }
+
+    /// The connection of the environment keyed `env` in the thread stores: the primary
+    /// server's URL, or a linked environment's Orbit id.
+    pub(crate) fn connection_for_env(&self, env: &str) -> Option<Connection> {
+        if self.server_url.as_deref() == Some(env) {
+            return self.connection.clone();
+        }
+        self.linked_connection(env)
     }
 
     /// The connection of the environment `project_id` lives on.
@@ -2420,6 +2433,8 @@ impl ConnApp {
                 let (http_base_url, bearer) = match outcome {
                     Ok(Ok(plan)) => plan.into_parts(),
                     Ok(Err(err)) => {
+                        // A refusal ends the Tasks panel's agent page on this machine for good.
+                        app.task_agent_session_refused(&environment_id, &err, cx);
                         app.pairing_failed(&environment_id, &label, &err.to_string(), cx);
                         return;
                     }

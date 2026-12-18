@@ -8,6 +8,8 @@
 //!
 //! Commands:
 //! - `{"cmd":"dump"}`: theme, connection status, projects, threads, selection, timeline.
+//! - `{"cmd":"task-agent"}`: the Tasks panel's read-only agent page, or `null`: its machine and
+//!   thread, the message ids its chat draws, whether it is read-only, and its terminal error.
 //! - `{"cmd":"painted"}`: the chat items painted from the viewport top, with window Y and text.
 //! - `{"cmd":"screenshot","path":"..png"}`: the window's latest frame, flattened onto the
 //!   theme background (GPUI's capture has no desktop blur behind the translucent frame).
@@ -177,6 +179,9 @@ pub(crate) async fn run(
         }
         "dump" => app
             .read_with(cx, |app, cx| app.automation_dump(cx))
+            .map_err(|e| err(e.into())),
+        "task-agent" => app
+            .read_with(cx, |app, cx| json!(app.task_agent_snapshot(cx)))
             .map_err(|e| err(e.into())),
         "painted" => app
             .read_with(cx, |app, cx| app.automation_painted(cx))
