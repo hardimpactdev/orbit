@@ -166,6 +166,25 @@ async fn export(
             return Ok(());
         }
         if let [alone] = &items[..] {
+            let without_children = TaskHistoryReply {
+                children: Vec::new(),
+                children_next_cursor: None,
+                ..reply.clone()
+            };
+            let base = answer_len(&without_children);
+            if fitting(
+                base,
+                std::slice::from_ref(alone),
+                TASK_HISTORY_MAX_REPLY_BYTES,
+            ) == 1
+            {
+                // It fits an answer without the children: leave the export where it was, so
+                // the next call, which reads no children, takes the entry.
+                reply.omitted_items = 0;
+                reply.export_next_cursor = cursor.map(str::to_owned);
+                reply.export_has_more = true;
+                return Ok(());
+            }
             // The entry does not fit by itself: name it and move past it.
             reply.oversized_items.push(alone.item_id.clone());
             reply.status = TaskHistoryStatus::Incomplete;

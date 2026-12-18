@@ -1420,6 +1420,40 @@ mod task_history {
         assert!(!reply.export_has_more);
     }
 
+    /// An entry that fits the budget alone, but not beside the children, is not dropped: the
+    /// call returns the children and leaves the export cursor where it was, and the next call,
+    /// without children, takes the entry.
+    #[tokio::test]
+    async fn an_entry_that_fits_only_without_children_waits_for_the_next_call() {
+        let entries = vec![
+            entry(0, &"x".repeat(TASK_HISTORY_MAX_REPLY_BYTES - 4 * 1024)),
+            entry(1, "after"),
+        ];
+        let (relay, _) = relay(station(entries, (0..50).map(child).collect())).await;
+        let reply = relay.task_history(call(None)).await.unwrap();
+        assert_eq!(reply.status, TaskHistoryStatus::Complete);
+        assert!(reply.oversized_items.is_empty());
+        assert!(reply.items.is_empty());
+        assert_eq!(reply.omitted_items, 0);
+        assert_eq!(reply.children.len(), 50);
+        assert!(reply.export_has_more);
+        assert_eq!(reply.export_next_cursor, None);
+        assert!(answer_len(&reply) <= TASK_HISTORY_MAX_REPLY_BYTES);
+
+        let reply = relay
+            .task_history(TaskHistory {
+                include_children: false,
+                export_cursor: reply.export_next_cursor,
+                ..call(None)
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply.status, TaskHistoryStatus::Complete);
+        assert_eq!(ids(&reply), ["turn-item:0", "turn-item:1"]);
+        assert!(!reply.export_has_more);
+        assert!(answer_len(&reply) <= TASK_HISTORY_MAX_REPLY_BYTES);
+    }
+
     fn export_page(
         change: impl Fn(&mut Value) + Send + Sync + 'static,
     ) -> impl Fn(&str, Option<&str>, usize) -> (StatusCode, Value) + Send + Sync + 'static {

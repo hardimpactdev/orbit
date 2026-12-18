@@ -557,6 +557,10 @@ pub struct TaskHistoryReply {
     /// The IDs of exported entries the node left out because one alone exceeds the reply budget.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub oversized_items: Vec<String>,
+    /// The `export_cursor` of the next call while [`Self::export_has_more`] holds. When the
+    /// export's next entry fits only an answer without children, the node sends no entries and
+    /// returns the cursor it was given, `None` for the first page: the caller asks again with it,
+    /// without children.
     pub export_next_cursor: Option<String>,
     pub export_has_more: bool,
     pub children: Vec<crate::conn::HistoryChild>,
