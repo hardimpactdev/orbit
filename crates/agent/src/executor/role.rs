@@ -224,7 +224,21 @@ pub fn seed_role_settings_if_missing(
 /// Params `{"role": ..., "settings"?: {...}, "pki"?: {...}, "runtimes"?: {"php": [...], "bun": [...]}}`. Installs and
 /// starts what the role needs. The PKI replaces the node's as the settings do: a node the Gateway sends none serves no
 /// sites and keeps none. The runtime set replaces the node's when sent.
+///
+/// `dns` goes through its port 53 handover ([`roles::dns::apply`]), never the step runner: with no `"dns"` pin (the
+/// Gateway's enrollment sends none) it starts nothing, the agent's listener keeps serving and the role is recorded.
 pub fn add(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
+    add_with(ctx, params, super::firewall::sync)
+}
+
+fn add_with(
+    ctx: &Context,
+    params: &Value,
+    sync_firewall: impl FnOnce(
+        &Settings,
+        Option<orbit_proto::firewall::TransportPorts>,
+    ) -> Result<(), String>,
+) -> Result<Value, ActionError> {
     let role = role_param(params)?;
     let requested = parse_settings(params)?;
     let ports = super::firewall::parse_ports(params)?;
@@ -240,18 +254,30 @@ pub fn add(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
         Some(pin) => s.with_station_pin(pin),
         None => s.clone(),
     };
-    let steps = apply(
-        &plan_settings,
-        role,
-        &roles::install(role, &plan_settings),
-        &mut roles::Run::default(),
-    )?;
+    let dns_pin = match &params["dns"] {
+        Value::Null => None,
+        pin => Some(
+            orbit_proto::dns_binary::DnsBinaryPin::deserialize(pin)
+                .map_err(|e| format!("invalid dns: {e}"))?,
+        ),
+    };
+    let plan = roles::install(role, &plan_settings);
+    let steps = if role == "dns" {
+        let (mut report, problems) =
+            roles::dns::apply(&plan_settings, &ctx.dns, dns_pin.as_ref(), &plan)?;
+        if let (Some(first), false) = (report.first_mut(), problems.is_empty()) {
+            first["problems"] = json!(problems);
+        }
+        report
+    } else {
+        apply(&plan_settings, role, &plan, &mut roles::Run::default())?
+    };
     if role == "app-dev"
         && let Some(pin) = &station
     {
         s.save_station(&pin.identity)?;
     }
-    super::firewall::sync(&s, ports)?;
+    sync_firewall(&s, ports)?;
     Ok(report(role, "installed", steps))
 }
 
@@ -265,6 +291,12 @@ pub fn apply(
     steps: &[Step],
     run: &mut roles::Run,
 ) -> Result<Vec<Value>, ActionError> {
+    if role == "dns" {
+        // Its steps would start `<prefix>-dns.service` beside the agent's listener, outside the handover.
+        return Err(ActionError::from(
+            "dns.handover_required: the dns role is applied by its port 53 handover, not the step runner".to_owned(),
+        ));
+    }
     let marks = s.role_marks();
     let mark = format!("{marks}/{role}");
     if Path::new(&mark).exists() {
@@ -465,6 +497,100 @@ mod tests {
         drop(held);
         assert!(lock(&settings).is_ok());
         fs::remove_dir_all(&settings.state).unwrap();
+    }
+
+    /// `role.add dns` from a fresh hub enrollment, which carries no `orbit-dns` pin, with the agent serving a zone on
+    /// loopback.
+    #[test]
+    fn role_add_dns_without_a_pin_keeps_the_agent_serving_and_starts_no_unit() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let mut ctx = crate::executor::tests::ctx();
+        let zone: orbit_agent_vpn::dns::Published = serde_json::from_value(json!({
+            "listen": "127.0.0.1",
+            "zone": {"records": {"gateway.orbit": "10.6.0.2"}}
+        }))
+        .unwrap();
+        orbit_agent_vpn::dns::Dns::detached(&ctx.roles.state)
+            .apply(zone.clone())
+            .unwrap();
+        let port = loop {
+            let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let port = udp.local_addr().unwrap().port();
+            if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+                break port;
+            }
+        };
+        ctx.dns =
+            orbit_agent_vpn::dns::Dns::start(runtime.handle().clone(), &ctx.roles.state, port);
+        assert!(ctx.dns.is_listening());
+
+        let mut synced = false;
+        let out = add_with(&ctx, &json!({"role": "dns"}), |_, _| {
+            synced = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(synced);
+        assert_eq!(out["installed"], true, "{out}");
+        assert_eq!(out["changed"], 0, "{out}");
+        let text = out.to_string();
+        assert!(
+            text.contains("no_pin") && text.contains("dns.pin_missing"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("\"changed\":true"),
+            "nothing was started: {text}"
+        );
+
+        // The listener never let go of the port and still answers the zone; the role is recorded with its plan.
+        assert!(ctx.dns.is_listening() && !ctx.dns.is_handed_over());
+        orbit_agent_vpn::dns::probe(
+            std::net::SocketAddr::new(zone.listen, port),
+            &zone.zone,
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        let s = ctx.roles.effective();
+        assert_eq!(
+            applied(&s, "dns"),
+            Some(check::plan_digest(&roles::install("dns", &s)))
+        );
+        // A bad pin is refused before anything changes.
+        let err = add_with(
+            &ctx,
+            &json!({"role": "dns", "dns": {"commit": "x"}}),
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert!(
+            err.message().starts_with("invalid dns"),
+            "{}",
+            err.message()
+        );
+        assert!(ctx.dns.is_listening());
+        let _ = fs::remove_dir_all(&ctx.roles.state);
+    }
+
+    #[test]
+    fn the_step_runner_refuses_the_dns_role() {
+        let mut s = roles::tests::settings("orbit");
+        let dir = tempfile::tempdir().unwrap();
+        s.state = dir.path().to_string_lossy().into_owned();
+        let err = apply(
+            &s,
+            "dns",
+            &roles::install("dns", &s),
+            &mut roles::Run::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err.message().starts_with("dns.handover_required"),
+            "{}",
+            err.message()
+        );
+        assert_eq!(applied(&s, "dns"), None);
+        assert!(installed_roles(&s.role_marks()).is_empty());
     }
 
     #[test]
