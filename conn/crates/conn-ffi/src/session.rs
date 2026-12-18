@@ -17,8 +17,8 @@ use crate::orbit::{
     orbit_connect_failure,
 };
 use crate::types::{
-    FfiConnectionStatus, FfiCredential, FfiError, FfiOrbitErrorReason, FfiSavedSession,
-    FfiShellSnapshot, FfiThreadSnapshot,
+    FfiConnectionStatus, FfiError, FfiOrbitErrorReason, FfiSavedSession, FfiShellSnapshot,
+    FfiThreadSnapshot,
 };
 
 /// The cache directory's record of which server (identity) its contents belong to.
@@ -31,7 +31,7 @@ const LINK_RETRY_DELAY: Duration = Duration::from_secs(5);
 /// The headline of a rejected sign-in: a definitive outcome, shown even while connecting.
 const AUTH_REJECTED: &str = "The server rejected this iPhone's sign-in.";
 const IDENTITY_CHANGED: &str =
-    "This server's identity changed. Reconnect manually to replace its saved connection.";
+    "This server's identity changed. Sign out and connect again to replace its saved connection.";
 
 /// What an attempt connects to; Retry repeats it.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -40,8 +40,6 @@ pub enum FfiSessionTarget {
     PrimaryAgent,
     /// One Orbit environment (a linked scope).
     Environment { environment_id: String, wake: bool },
-    /// A server paired by URL.
-    Manual { server_url: String },
 }
 
 /// Where a thread link opens.
@@ -56,7 +54,7 @@ pub enum FfiLinkRoute {
 /// What the app shows.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiSessionPhase {
-    /// No attempt: the pairing form, with the last manual failure if any.
+    /// No attempt: signed out, or a start that failed with no attempt left, with its message.
     Idle {
         message: Option<String>,
     },
@@ -98,8 +96,8 @@ pub struct FfiSessionState {
     /// The connection's offline thread cache is open; read it with [`ConnSession::offline_reader`].
     pub offline_ready: bool,
     pub shows_offline: bool,
-    /// This session has had a working connection since launch (or since the user last chose to
-    /// connect manually). The app then keeps the workspace up through reconnects and re-pairs.
+    /// This session has had a working connection since launch (or since the user last signed
+    /// out). The app then keeps the workspace up through reconnects and re-pairs.
     pub has_connected: bool,
     /// Grows when this scope connects to a different server than before (an Orbit primary
     /// switch, say): the previous environment's threads are gone.
@@ -155,32 +153,22 @@ pub(crate) enum Effect<C> {
         id: u64,
         target: FfiSessionTarget,
         saved: Option<FfiSavedSession>,
-        credential: Option<FfiCredential>,
     },
     Disconnect(C),
     Probe(C),
     Reconnect(C),
     Save(Option<FfiSavedSession>),
-    FetchEnvironment {
-        id: u64,
-        server_url: String,
-    },
     /// Open the offline thread cache of the server identified by `identity`.
     PrepareOffline {
         id: u64,
         core: C,
         identity: String,
     },
-    /// Delete the offline thread cache: the user paired anew or signed out.
+    /// Delete the offline thread cache: the user signed out.
     WipeCache,
     OpenThread {
         core: C,
         thread_id: String,
-    },
-    /// From now on, the connection sends its bearer only to this environment.
-    ExpectEnvironment {
-        core: C,
-        environment_id: String,
     },
     CloseThread {
         core: C,
@@ -228,7 +216,7 @@ struct Attempt<C> {
     /// A rejected bearer may re-pair through Orbit. False for a re-pair attempt until it
     /// connects, so a fresh pairing that is rejected too can't loop.
     may_recover: bool,
-    /// Which server this is (Orbit server id, or a manual server's environment id). The offline
+    /// Which server this is (its Orbit server id). The offline
     /// cache opens only once it is known, and belongs to it.
     identity: Option<String>,
     offline_ready: bool,
@@ -259,7 +247,7 @@ pub(crate) struct Machine<C> {
     grace: Option<u64>,
     next_grace: u64,
     /// `rest` is a `Failed` or `Idle` that may pass (the network was down), not a definitive
-    /// outcome such as a rejection, an identity change or a manual target's error.
+    /// outcome such as a rejection or an identity change.
     rest_transient: bool,
 }
 
@@ -393,30 +381,11 @@ impl<C: SessionCore> Machine<C> {
         self.environment_id = None;
     }
 
-    fn begin(
-        &mut self,
-        target: FfiSessionTarget,
-        credential: Option<FfiCredential>,
-        may_recover: Recover,
-    ) -> Effects<C> {
+    fn begin(&mut self, target: FfiSessionTarget, may_recover: Recover) -> Effects<C> {
         let mut fx = Vec::new();
         self.cancel(&mut fx);
         let id = self.next_id;
         self.next_id += 1;
-        // A manual server reconnects with its saved bearer.
-        let credential = credential.or_else(|| match &target {
-            FfiSessionTarget::Manual { server_url } => self
-                .saved
-                .as_ref()
-                .filter(|s| s.orbit_server_id.is_none() && s.server_url == *server_url)
-                .map(|s| FfiCredential::Bearer {
-                    token: s.bearer.clone(),
-                }),
-            _ => None,
-        });
-        if let FfiSessionTarget::Manual { server_url } = &target {
-            self.server_url = Some(server_url.clone());
-        }
         self.attempt = Some(Attempt {
             id,
             target: target.clone(),
@@ -434,7 +403,6 @@ impl<C: SessionCore> Machine<C> {
             id,
             target,
             saved: self.saved.clone(),
-            credential,
         });
         fx
     }
@@ -469,46 +437,29 @@ impl<C: SessionCore> Machine<C> {
 
     // -- user actions -------------------------------------------------------
 
-    /// At launch: a manual session reconnects; anything else goes through Orbit.
+    /// At launch: the primary agent, through Orbit. A legacy manual session is discarded.
     pub(crate) fn launch(&mut self, saved: Option<FfiSavedSession>) -> Effects<C> {
-        self.saved = saved.clone();
-        let mut fx = match saved {
-            Some(s) if s.orbit_server_id.is_none() => self.begin(
-                FfiSessionTarget::Manual {
-                    server_url: s.server_url,
-                },
-                None,
-                Recover::Allowed,
-            ),
-            _ => self.begin(FfiSessionTarget::PrimaryAgent, None, Recover::Allowed),
-        };
+        self.saved = hub_session(saved);
+        let mut fx = self.begin(FfiSessionTarget::PrimaryAgent, Recover::Allowed);
         self.begin_grace(&mut fx);
         fx
     }
 
-    /// A linked environment's session at launch: its saved environment or manual server.
+    /// A linked environment's session at launch: its saved Orbit environment. A legacy manual
+    /// session is discarded and opens nothing.
     pub(crate) fn restore(&mut self, saved: Option<FfiSavedSession>) -> Effects<C> {
-        self.saved = saved.clone();
-        let mut fx = match saved {
-            Some(FfiSavedSession {
-                orbit_server_id: Some(environment_id),
-                ..
-            }) => self.follow_environment(environment_id),
-            Some(s) => self.begin(
-                FfiSessionTarget::Manual {
-                    server_url: s.server_url,
-                },
-                None,
-                Recover::Allowed,
-            ),
-            None => return Vec::new(),
+        self.saved = hub_session(saved);
+        let Some(environment_id) = self.saved.as_ref().and_then(|s| s.orbit_server_id.clone())
+        else {
+            return Vec::new();
         };
+        let mut fx = self.follow_environment(environment_id);
         self.begin_grace(&mut fx);
         fx
     }
 
     pub(crate) fn connect_primary_agent(&mut self) -> Effects<C> {
-        self.begin(FfiSessionTarget::PrimaryAgent, None, Recover::Allowed)
+        self.begin(FfiSessionTarget::PrimaryAgent, Recover::Allowed)
     }
 
     /// A linked scope opened for an Orbit environment.
@@ -518,7 +469,6 @@ impl<C: SessionCore> Machine<C> {
                 environment_id,
                 wake: true,
             },
-            None,
             Recover::Allowed,
         )
     }
@@ -529,23 +479,8 @@ impl<C: SessionCore> Machine<C> {
                 environment_id,
                 wake: false,
             },
-            None,
             Recover::Allowed,
         )
-    }
-
-    pub(crate) fn pair_manual(&mut self, server_url: String, pairing_code: String) -> Effects<C> {
-        self.identity_epoch += 1;
-        self.open_thread = None;
-        self.has_connected = false;
-        self.saved = None;
-        let mut fx = vec![Effect::Save(None), Effect::WipeCache];
-        fx.extend(self.begin(
-            FfiSessionTarget::Manual { server_url },
-            Some(FfiCredential::PairingCode { code: pairing_code }),
-            Recover::Allowed,
-        ));
-        fx
     }
 
     /// Discovery has no live target for this scope. Keep its identity, credential and open thread.
@@ -559,19 +494,14 @@ impl<C: SessionCore> Machine<C> {
             .collect()
     }
 
-    /// "Connect manually": stop any attempt and show the pairing form.
-    pub(crate) fn connect_manually(&mut self) -> Effects<C> {
+    /// Stops any attempt and forgets the saved session, its open thread and its cache.
+    pub(crate) fn sign_out(&mut self) -> Effects<C> {
+        self.identity_epoch += 1;
         let mut fx = Vec::new();
         self.cancel(&mut fx);
         self.has_connected = false;
         self.last_identity = None;
         self.rest = FfiSessionPhase::Idle { message: None };
-        fx
-    }
-
-    pub(crate) fn sign_out(&mut self) -> Effects<C> {
-        self.identity_epoch += 1;
-        let mut fx = self.connect_manually();
         self.saved = None;
         self.open_thread = None;
         fx.push(Effect::Save(None));
@@ -589,7 +519,7 @@ impl<C: SessionCore> Machine<C> {
                 a.core.clone().map(Effect::Reconnect).into_iter().collect()
             }
             None => match self.rest.clone() {
-                FfiSessionPhase::Failed { retry, .. } => self.begin(retry, None, Recover::Allowed),
+                FfiSessionPhase::Failed { retry, .. } => self.begin(retry, Recover::Allowed),
                 _ => return Vec::new(),
             },
         };
@@ -691,8 +621,8 @@ impl<C: SessionCore> Machine<C> {
 
     // -- events -------------------------------------------------------------
 
-    /// The attempt's connection exists. `environment_id` is the Orbit server id for Orbit
-    /// targets; a manual server's comes from its saved session, then from the server.
+    /// The attempt's connection exists. `environment_id` is its Orbit server id, else the one
+    /// its saved session names.
     pub(crate) fn attached(
         &mut self,
         id: u64,
@@ -715,21 +645,14 @@ impl<C: SessionCore> Machine<C> {
         if let Some(message) = attempt.early_failure.take() {
             return self.failed(id, message);
         }
-        let manual = environment_id.is_none();
-        self.server_url = Some(server_url.clone());
+        self.server_url = Some(server_url);
         // Identify first: another server than before drops the open thread.
         let mut fx = self.identified(id, environment_id.or(saved_identity));
         fx.extend(
             self.open_thread
                 .clone()
-                .map(|thread_id| Effect::OpenThread {
-                    core: core.clone(),
-                    thread_id,
-                }),
+                .map(|thread_id| Effect::OpenThread { core, thread_id }),
         );
-        if manual {
-            fx.push(Effect::FetchEnvironment { id, server_url });
-        }
         fx
     }
 
@@ -749,13 +672,11 @@ impl<C: SessionCore> Machine<C> {
     }
 
     /// Takes the attempt back to connecting under a new id, so nothing a dropped connection or
-    /// an older timer reports counts. `None` for a manual target or when the tries are used up.
+    /// an older timer reports counts. `None` when the tries are used up.
     fn start_again_later(&mut self, id: u64) -> Option<Effects<C>> {
         let next_id = self.next_id;
         let attempt = self.attempt.as_mut().filter(|a| a.id == id)?;
-        if matches!(attempt.target, FfiSessionTarget::Manual { .. })
-            || attempt.start_retries >= START_RETRIES
-        {
+        if attempt.start_retries >= START_RETRIES {
             return None;
         }
         let after = START_RETRY_DELAY * 2u32.pow(attempt.start_retries);
@@ -789,7 +710,6 @@ impl<C: SessionCore> Machine<C> {
             id,
             target: attempt.target.clone(),
             saved: self.saved.clone(),
-            credential: None,
         }]
     }
 
@@ -804,7 +724,7 @@ impl<C: SessionCore> Machine<C> {
     }
 
     /// Ends the attempt as failed. `transient`: the cause may pass, so an open grace window
-    /// still hides the offline state. A manual target's error is never transient.
+    /// still hides the offline state.
     fn fail_start(
         &mut self,
         id: u64,
@@ -817,10 +737,10 @@ impl<C: SessionCore> Machine<C> {
         }
         let mut fx = Vec::new();
         let target = self.attempt.as_ref().map(|a| a.target.clone());
-        self.rest_transient = transient && !matches!(target, Some(FfiSessionTarget::Manual { .. }));
+        self.rest_transient = transient;
         self.cancel(&mut fx);
         self.rest = match target {
-            Some(FfiSessionTarget::Manual { .. }) | None => FfiSessionPhase::Idle {
+            None => FfiSessionPhase::Idle {
                 message: Some(detail.unwrap_or(message)),
             },
             Some(retry) => FfiSessionPhase::Failed {
@@ -891,14 +811,13 @@ impl<C: SessionCore> Machine<C> {
             .core
             .as_ref()
             .is_some_and(SessionCore::reused_bearer);
-        let orbit = !matches!(target, FfiSessionTarget::Manual { .. });
         let never_connected = !attempt.connected_once;
         let recover = attempt.may_recover && (attempt.connected_once || reused);
-        if orbit && rejected && recover {
+        if rejected && recover {
             // The bearer is dead: forget it and pair again through Orbit, once.
             self.saved = None;
             let mut fx = vec![Effect::Save(None)];
-            fx.extend(self.begin(target, None, Recover::AfterConnecting));
+            fx.extend(self.begin(target, Recover::AfterConnecting));
             return fx;
         }
         // The first connection of an attempt may fail for a reason that passes (a pairing the
@@ -914,12 +833,7 @@ impl<C: SessionCore> Machine<C> {
         } else {
             "The connection to the server failed."
         };
-        let (message, detail) = if orbit {
-            (headline.to_owned(), Some(message))
-        } else {
-            (message, None)
-        };
-        self.fail_start(id, message, detail, orbit && !rejected)
+        self.fail_start(id, headline.to_owned(), Some(message), !rejected)
     }
 
     pub(crate) fn bearer(&mut self, id: u64, mut session: FfiSavedSession) -> Effects<C> {
@@ -933,37 +847,8 @@ impl<C: SessionCore> Machine<C> {
         vec![Effect::Save(Some(session))]
     }
 
-    /// A manual server named its environment (`None`: it couldn't be asked).
-    pub(crate) fn environment(&mut self, id: u64, environment_id: Option<String>) -> Effects<C> {
-        if !self.is_current(id) {
-            return Vec::new();
-        }
-        let Some(env) = environment_id else {
-            return Vec::new();
-        };
-        match self.attempt.as_ref().and_then(|a| a.identity.clone()) {
-            Some(known) if known == env => Vec::new(),
-            Some(_) => self.identity_changed(format!("It now reports environment {env}.")),
-            None => {
-                let mut fx = self.identified(id, Some(env.clone()));
-                if let Some(core) = self.core() {
-                    // Reconnects of this pairing now go only to this environment.
-                    fx.push(Effect::ExpectEnvironment {
-                        core,
-                        environment_id: env.clone(),
-                    });
-                }
-                if let Some(saved) = self.saved.as_mut().filter(|s| s.environment_id.is_none()) {
-                    saved.environment_id = Some(env);
-                    fx.push(Effect::Save(Some(saved.clone())));
-                }
-                fx
-            }
-        }
-    }
-
-    /// Another server answers at this URL. Keep the saved identity and its cache; only a re-pair
-    /// the user starts may replace them.
+    /// Another server answers at this URL. Keep the saved identity and its cache; only signing
+    /// out may replace them.
     fn identity_changed(&mut self, detail: String) -> Effects<C> {
         let mut fx = Vec::new();
         let target = self.attempt.as_ref().map(|a| a.target.clone());
@@ -1018,6 +903,12 @@ impl<C: SessionCore> Machine<C> {
     fn bump(&mut self) {
         self.revision += 1;
     }
+}
+
+/// A saved session this build can use: one Orbit (the Hub) issued. A manual session saved before
+/// manual pairing was removed (no Orbit server id) is read and dropped, never connected.
+fn hub_session(saved: Option<FfiSavedSession>) -> Option<FfiSavedSession> {
+    saved.filter(|s| s.orbit_server_id.is_some())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1124,28 +1015,14 @@ impl ConnSession {
             Effect::Probe(core) => core.probe(true),
             Effect::Reconnect(core) => core.reconnect(),
             Effect::Save(session) => self.listener.on_save(session),
-            Effect::Start {
-                id,
-                target,
-                saved,
-                credential,
-            } => {
+            Effect::Start { id, target, saved } => {
                 let Some(this) = self.this.upgrade() else {
                     return;
                 };
                 conn_client::perf::mark("session.start");
                 self.orbit.handle().spawn(async move {
                     conn_client::perf::mark("session.attempt_runs");
-                    this.run_attempt(id, target, saved, credential).await;
-                });
-            }
-            Effect::FetchEnvironment { id, server_url } => {
-                let Some(this) = self.this.upgrade() else {
-                    return;
-                };
-                self.orbit.handle().spawn(async move {
-                    let env = fetch_environment_id(&server_url).await;
-                    this.step(|m| m.environment(id, env));
+                    this.run_attempt(id, target, saved).await;
                 });
             }
             Effect::PrepareOffline { id, core, identity } => {
@@ -1166,7 +1043,7 @@ impl ConnSession {
                 };
                 self.orbit.handle().spawn(async move {
                     tokio::time::sleep(after).await;
-                    // A newer attempt, a cancel or a manual connect replaced this one meanwhile.
+                    // A newer attempt or a cancel replaced this one meanwhile.
                     if this.is_current(id) {
                         this.step(|m| m.restart(id));
                     }
@@ -1186,10 +1063,6 @@ impl ConnSession {
             }
             Effect::OpenThread { core, thread_id } => core.open_thread(thread_id),
             Effect::CloseThread { core, thread_id } => core.close_thread(thread_id),
-            Effect::ExpectEnvironment {
-                core,
-                environment_id,
-            } => core.expect_environment(environment_id),
             Effect::WipeCache => {
                 self.offline
                     .lock()
@@ -1245,7 +1118,6 @@ impl ConnSession {
         id: u64,
         target: FfiSessionTarget,
         saved: Option<FfiSavedSession>,
-        credential: Option<FfiCredential>,
     ) {
         let instance_id = match &target {
             FfiSessionTarget::Environment { environment_id, .. } => saved
@@ -1316,28 +1188,6 @@ impl ConnSession {
                             });
                         }
                     }
-                }
-            }
-            FfiSessionTarget::Manual { server_url } => {
-                let Some(credential) = credential else {
-                    self.step(|m| {
-                        m.start_failed(id, "Paste a pairing URL to connect.".to_owned(), None)
-                    });
-                    return;
-                };
-                // A saved bearer goes only to the environment it was saved for.
-                let expected = match &credential {
-                    FfiCredential::Bearer { .. } => saved
-                        .filter(|s| s.orbit_server_id.is_none() && s.server_url == server_url)
-                        .and_then(|s| s.environment_id),
-                    FfiCredential::PairingCode { .. } => None,
-                };
-                match ConnCore::start_checked(server_url, credential, listener, None, expected) {
-                    Ok(core) => {
-                        let url = core.server_url();
-                        self.attach_core(id, core, url, None);
-                    }
-                    Err(err) => self.step(|m| m.start_failed(id, err.to_string(), None)),
                 }
             }
         }
@@ -1461,7 +1311,7 @@ impl ConnSession {
         ))
     }
 
-    /// The app's main session at launch: a saved manual server, else the primary agent.
+    /// The app's main session at launch: the primary agent, reusing a saved Orbit session.
     pub fn launch(&self, saved: Option<FfiSavedSession>) {
         conn_client::perf::mark("session.launch");
         self.step(|m| m.launch(saved));
@@ -1506,7 +1356,7 @@ impl ConnSession {
             .unwrap_or_default()
     }
 
-    /// A linked environment's session at launch: its saved Orbit environment or manual server.
+    /// A linked environment's session at launch: its saved Orbit environment, if any.
     pub fn restore(&self, saved: Option<FfiSavedSession>) {
         conn_client::perf::mark("session.restore");
         self.step(|m| m.restore(saved));
@@ -1693,14 +1543,6 @@ impl ConnSession {
 
     pub fn connect_primary_agent(&self) {
         self.step(Machine::connect_primary_agent);
-    }
-
-    pub fn pair_manual(&self, server_url: String, pairing_code: String) {
-        self.step(|m| m.pair_manual(server_url, pairing_code));
-    }
-
-    pub fn connect_manually(&self) {
-        self.step(Machine::connect_manually);
     }
 
     pub fn sign_out(&self) {
@@ -2088,18 +1930,18 @@ mod tests {
     }
 
     #[test]
-    fn a_manual_pair_supersedes_a_pending_environment_which_never_saves() {
+    fn a_new_attempt_supersedes_a_pending_environment_which_never_saves() {
         let mut m = Machine::<FakeCore>::new();
         assert_eq!(
             starts(&m.connect_environment("inst-7".to_owned())),
             vec![(1, link())],
             "the linked environment starts an attempt"
         );
-        let fx = m.pair_manual("http://mac:3773".to_owned(), "code".to_owned());
+        let fx = m.connect_primary_agent();
         assert_eq!(
-            starts(&fx).len(),
-            1,
-            "the manual pair starts its own attempt"
+            starts(&fx),
+            vec![(2, FfiSessionTarget::PrimaryAgent)],
+            "the primary agent starts its own attempt"
         );
         let fx = m.attached(
             1,
@@ -2123,7 +1965,7 @@ mod tests {
         assert_eq!(
             m.state().connection_id,
             2,
-            "the manual attempt stays current"
+            "the primary attempt stays current"
         );
     }
 
@@ -2422,20 +2264,6 @@ mod tests {
             !m.state().shows_offline,
             "not listed yet may be discovery catching up at launch: wait for the window"
         );
-
-        // A manual target's error, even one that would be transient for Orbit.
-        let mut m = Machine::<FakeCore>::new();
-        let fx = m.launch(Some(saved("http://mac:3773/", None, Some("env-a"))));
-        assert!(grace_window(&fx).is_some());
-        let _ = m.start_failed_transient(1, "Couldn't reach it.".into(), None);
-        assert!(matches!(
-            m.state().phase,
-            FfiSessionPhase::Idle { message: Some(_) }
-        ));
-        assert!(
-            !m.state().shows_offline,
-            "an unreachable target at launch may be the tunnel coming up: wait for the window"
-        );
     }
 
     #[test]
@@ -2599,16 +2427,6 @@ mod tests {
         let fx = m.start_failed(1, "Orbit couldn't pair this iPhone.".into(), None);
         assert!(fx.is_empty());
         assert!(m.state().shows_offline);
-
-        // A manual target never retries on its own, even for a transient failure.
-        let mut m = Machine::<FakeCore>::new();
-        let _ = m.launch(Some(saved("http://mac:3773/", None, Some("env-a"))));
-        let fx = m.start_failed_transient(1, "Couldn't reach it.".into(), None);
-        assert!(retry_start(&fx).is_none());
-        assert!(matches!(
-            m.state().phase,
-            FfiSessionPhase::Idle { message: Some(_) }
-        ));
     }
 
     #[test]
@@ -2654,8 +2472,8 @@ mod tests {
         let fx = m.start_failed_transient(1, "Can't reach the Orbit Gateway.".into(), None);
         let (pending, _) = retry_start(&fx).expect("retry");
 
-        // The user connects manually while the timer runs.
-        let _ = m.connect_manually();
+        // The user signs out while the timer runs.
+        let _ = m.sign_out();
         let revision = m.state().revision;
         assert!(m.restart(pending).is_empty(), "cancelled");
         assert!(!m.is_current(pending));
@@ -2666,12 +2484,12 @@ mod tests {
         let _ = m.launch(None);
         let fx = m.start_failed_transient(1, "Can't reach the Orbit Gateway.".into(), None);
         let (pending, _) = retry_start(&fx).expect("retry");
-        let _ = m.pair_manual("http://mac:3773".into(), "code".into());
+        let _ = m.connect_environment("inst-7".into());
         assert!(m.restart(pending).is_empty(), "replaced");
         assert!(matches!(
             m.state().phase,
             FfiSessionPhase::Connecting {
-                target: FfiSessionTarget::Manual { .. }
+                target: FfiSessionTarget::Environment { .. }
             }
         ));
 
@@ -3173,12 +2991,12 @@ mod tests {
             FfiLinkRoute::Here,
             "an Orbit session is known by its server id"
         );
-        let mut manual = Machine::<FakeCore>::new();
-        let _ = manual.launch(Some(saved("http://mac:3773/", None, None)));
+        let mut legacy = Machine::<FakeCore>::new();
+        let _ = legacy.launch(Some(saved("http://mac:3773/", None, Some("env-x"))));
         assert_eq!(
-            manual.route_link("env-x"),
+            legacy.route_link("env-x"),
             FfiLinkRoute::Elsewhere,
-            "an unknown manual server sends links to their own scope, which opens them"
+            "a discarded legacy manual session claims no links"
         );
     }
 
@@ -3220,86 +3038,6 @@ mod tests {
             Some("inst-7".to_owned()),
         );
         assert!(opens(&fx).is_empty(), "no thread is left subscribed");
-    }
-
-    #[test]
-    fn manual_pairing_drops_the_previous_thread_and_accepts_a_new_one() {
-        let mut m = Machine::<FakeCore>::new();
-        let _ = m.launch(Some(saved("http://mac:3773/", None, Some("env-a"))));
-        let _ = m.open_thread("t1".to_owned());
-        let fx = m.attached(1, rejected(), "http://mac:3773/".to_owned(), None);
-        assert_eq!(opens(&fx), vec!["t1"], "the open thread is subscribed");
-        let _ = m.pair_manual("http://mac:3773/".to_owned(), "code".to_owned());
-        let fx = m.attached(2, rejected(), "http://mac:3773/".to_owned(), None);
-        assert!(opens(&fx).is_empty(), "a fresh pairing must not reopen t1");
-        assert_eq!(opens(&m.open_thread("t2".to_owned())), vec!["t2"]);
-        assert_eq!(
-            m.state().connection_id,
-            2,
-            "snapshots now come from the new connection"
-        );
-        assert_eq!(
-            closes(&m.close_thread("t2".to_owned())),
-            vec!["t2"],
-            "closing it unsubscribes it there"
-        );
-    }
-
-    #[test]
-    fn a_changed_identity_fails_without_touching_the_saved_identity_or_cache() {
-        let mut m = Machine::<FakeCore>::new();
-        let _ = m.launch(Some(saved("http://mac:3773/", None, Some("env-a"))));
-        let fx = m.attached(1, rejected(), "http://mac:3773/".to_owned(), None);
-        assert!(
-            fx.iter().any(|e| matches!(
-                e,
-                Effect::PrepareOffline { identity, .. } if identity == "env-a"
-            )),
-            "A's cache opens"
-        );
-
-        // B now answers at A's URL.
-        let fx = m.environment(1, Some("env-b".to_owned()));
-        assert!(
-            !fx.iter().any(|e| matches!(
-                e,
-                Effect::Save(_) | Effect::WipeCache | Effect::PrepareOffline { .. }
-            )),
-            "nothing is saved, emptied or opened for B: {fx:?}"
-        );
-        assert!(
-            matches!(
-                &m.state().phase,
-                FfiSessionPhase::Failed { message, retry: FfiSessionTarget::Manual { .. }, .. }
-                    if message == IDENTITY_CHANGED
-            ),
-            "the attempt fails with the reason, and Try again stays manual"
-        );
-
-        // A is back: Try again reconnects with the saved bearer and A's cache.
-        let fx = m.retry();
-        assert!(
-            fx.iter().any(|e| matches!(
-                e,
-                Effect::Start {
-                    credential: Some(FfiCredential::Bearer { .. }),
-                    ..
-                }
-            )),
-            "Try again reuses the saved bearer"
-        );
-        let fx = m.attached(2, rejected(), "http://mac:3773/".to_owned(), None);
-        assert!(
-            fx.iter().any(|e| matches!(
-                e,
-                Effect::PrepareOffline { identity, .. } if identity == "env-a"
-            )),
-            "A's cache is A's again, never emptied"
-        );
-        assert!(
-            m.environment(2, Some("env-a".to_owned())).is_empty(),
-            "A matches its saved identity"
-        );
     }
 
     #[test]
@@ -3533,7 +3271,10 @@ mod tests {
 
     #[test]
     fn a_delete_from_a_superseded_attempt_clears_nothing() {
-        let gateway = MockGateway::new(|_| {
+        // The Gateway holds every request until the test ends, so neither attempt finishes.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let gateway = MockGateway::new(move |_| {
+            let _ = held.recv();
             Err(conn_orbit::gateway::GatewayError::Network(
                 "offline".to_owned(),
             ))
@@ -3545,11 +3286,11 @@ mod tests {
             Some(cache.path().join("thread-cache")),
             recorder.clone(),
         );
-        session.pair_manual("http://127.0.0.1:9".to_owned(), "old".to_owned());
+        session.connect_primary_agent();
         let old = session.state().connection_id;
-        session.pair_manual("http://127.0.0.1:9".to_owned(), "new".to_owned());
+        session.connect_primary_agent();
         let new = session.state().connection_id;
-        assert_ne!(old, new, "the second pair is a new attempt");
+        assert_ne!(old, new, "the second connect is a new attempt");
 
         let listener_of = |id| AttemptListener {
             instance_id: None,
@@ -3567,6 +3308,7 @@ mod tests {
             vec![(new, "thread-1".to_owned())],
             "the current connection's delete reaches its store, with its id"
         );
+        drop(release);
     }
 
     #[test]
@@ -3613,29 +3355,6 @@ mod tests {
             "and stays failed, with Try again: {last:?}"
         );
         assert!(session.core().is_none(), "no connection is left behind");
-    }
-
-    #[test]
-    fn a_superseded_environment_lookup_writes_nothing() {
-        let mut m = Machine::<FakeCore>::new();
-        let _ = m.pair_manual("http://a:3773".to_owned(), "code-a".to_owned());
-        let fx = m.attached(1, rejected(), "http://a:3773/".to_owned(), None);
-        assert!(
-            fx.iter()
-                .any(|e| matches!(e, Effect::FetchEnvironment { id: 1, .. })),
-            "a manual server is asked for its environment"
-        );
-        assert!(
-            !fx.iter()
-                .any(|e| matches!(e, Effect::PrepareOffline { .. })),
-            "no cache before the server's identity is known"
-        );
-        let _ = m.pair_manual("http://b:3773".to_owned(), "code-b".to_owned());
-        assert!(
-            m.environment(1, Some("env-a".to_owned())).is_empty(),
-            "A's late answer opens, saves and writes nothing"
-        );
-        assert_eq!(m.state().environment_id, None, "B's environment isn't A's");
     }
 
     #[test]
@@ -3744,43 +3463,130 @@ mod tests {
         (format!("http://{addr}/"), saw_bearer)
     }
 
+    /// A Station that only counts the connections it receives.
+    async fn station_counter() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&accepted);
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                drop(tcp);
+            }
+        });
+        (format!("http://{addr}/"), accepted)
+    }
+
     #[test]
-    fn a_saved_manual_bearer_never_reaches_another_environment() {
+    fn a_saved_manual_session_beside_a_hub_session_restores_only_the_hub_session() {
+        use std::sync::atomic::Ordering;
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
             .expect("test tokio rt");
-        let (url, saw_bearer) = rt.block_on(server_named("env-b"));
-        let gateway = MockGateway::new(|_| {
-            Err(conn_orbit::gateway::GatewayError::Network(
-                "unused".to_owned(),
-            ))
+        let (station_url, station_connections) = rt.block_on(station_counter());
+        let (hub_url, hub_server) = rt.block_on(spawn_mock_conn_server(
+            "node-hub",
+            "held",
+            "unused",
+            "unused",
+            "/srv/workspace",
+        ));
+        let gateway = MockGateway::new(move |req| {
+            let data = match req.path.as_str() {
+                "/environments/node-hub/session" => json!({
+                    "environment_id":"node-hub","url":hub_url,"token_type":"Bearer",
+                    "access_token":"held","expires_at":null
+                }),
+                path if path.starts_with("/environments/") => {
+                    return crate::orbit::tests::gateway_error(404, "conn.environment_not_found");
+                }
+                _ => json!([]),
+            };
+            Ok(GatewayResponse {
+                status: 200,
+                body: json!({"data":data}).to_string(),
+            })
         });
-        let recorder = Arc::new(Recorder::default());
         let cache = tempfile::tempdir().expect("cache dir");
-        let session = ConnSession::with_orbit(
-            OrbitCore::with_transport(gateway).expect("orbit"),
-            Some(cache.path().join("thread-cache")),
-            recorder.clone(),
-        );
-        // A's saved session, but B answers at A's address.
-        session.launch(Some(saved(&url, None, Some("env-a"))));
+        let start = |scope: &str| {
+            let recorder = Arc::new(Recorder::default());
+            let session = ConnSession::with_orbit(
+                OrbitCore::with_transport(gateway.clone()).expect("orbit"),
+                Some(cache.path().join(scope)),
+                recorder.clone(),
+            );
+            (session, recorder)
+        };
+        // Saved before manual pairing was removed: a Station paired by URL, no Orbit server id.
+        let manual = saved(&station_url, None, Some("env-station"));
+
+        // A linked scope whose saved session is the manual one restores nothing.
+        let (legacy, legacy_events) = start("legacy");
+        legacy.restore(Some(manual.clone()));
         assert!(
-            recorder.wait_for(|s| matches!(
+            matches!(
+                legacy.state().phase,
+                FfiSessionPhase::Idle { message: None }
+            ),
+            "the legacy session opens nothing: {:?}",
+            legacy.state().phase
+        );
+        assert!(legacy.core().is_none());
+
+        // The Hub scope restores through the Hub's held session.
+        let (hub, hub_events) = start("hub");
+        hub.restore(Some(saved(
+            "http://stale/",
+            Some("node-hub"),
+            Some("node-hub"),
+        )));
+        assert!(
+            hub_events.wait_for(|s| s.environment_id.as_deref() == Some("node-hub")
+                && matches!(s.phase, FfiSessionPhase::Live { .. })),
+            "the Hub session restores"
+        );
+
+        // The primary scope's legacy manual session is discarded too: it goes through Orbit.
+        let (primary, primary_events) = start("primary");
+        primary.launch(Some(manual));
+        assert!(
+            primary_events.wait_for(|s| matches!(
                 &s.phase,
-                FfiSessionPhase::Failed { message, .. } if message == IDENTITY_CHANGED
+                FfiSessionPhase::Connecting {
+                    target: FfiSessionTarget::PrimaryAgent
+                }
             )),
-            "the attempt fails as an identity change"
+            "the primary scope looks for the primary agent"
         );
-        assert!(
-            !saw_bearer.load(std::sync::atomic::Ordering::SeqCst),
-            "B never received an Authorization header"
+
+        assert_eq!(
+            station_connections.load(Ordering::SeqCst),
+            0,
+            "the manual Station received no connection"
         );
-        assert!(
-            recorder.saves.lock().expect("saves").is_empty(),
-            "A's saved session is left as it is"
-        );
+        for events in [&legacy_events, &hub_events, &primary_events] {
+            assert!(
+                events
+                    .saves
+                    .lock()
+                    .expect("saves")
+                    .iter()
+                    .all(|saved| saved.as_ref().is_none_or(|s| s.orbit_server_id.is_some())),
+                "nothing saves the manual session again"
+            );
+        }
+        for session in [&legacy, &hub, &primary] {
+            if let Some(core) = session.core() {
+                core.disconnect();
+            }
+        }
+        hub_server.abort();
     }
 
     /// A Gateway that lists no environment and has no held session for any.
@@ -3899,9 +3705,9 @@ mod tests {
             "the visible thread is subscribed again"
         );
 
-        // Choosing to connect manually starts the scope over.
-        let _ = m.connect_manually();
-        assert!(!m.state().has_connected, "the pairing screen shows again");
+        // Signing out starts the scope over.
+        let _ = m.sign_out();
+        assert!(!m.state().has_connected, "the sign-in screen shows again");
     }
 
     #[test]
@@ -3920,115 +3726,6 @@ mod tests {
         assert!(
             starts(&fx).is_empty(),
             "an attempt in progress is left alone"
-        );
-    }
-
-    /// A server that is environment A (descriptor, pairing exchange, WebSocket) until `now_b` is
-    /// set; then B answers at the same address and A's socket closes. Records whether any request
-    /// after the switch carried an `Authorization` header.
-    async fn server_taken_over() -> (
-        String,
-        Arc<std::sync::atomic::AtomicBool>,
-        Arc<std::sync::atomic::AtomicBool>,
-    ) {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let now_b = Arc::new(AtomicBool::new(false));
-        let bearer_to_b = Arc::new(AtomicBool::new(false));
-        let (switched, leaked) = (Arc::clone(&now_b), Arc::clone(&bearer_to_b));
-        tokio::spawn(async move {
-            while let Ok((mut tcp, _)) = listener.accept().await {
-                let (switched, leaked) = (Arc::clone(&switched), Arc::clone(&leaked));
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let n = tcp.peek(&mut buf).await.unwrap_or(0);
-                    let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
-                    let b = switched.load(Ordering::SeqCst);
-                    if b && head.contains("\r\nauthorization:") {
-                        leaked.store(true, Ordering::SeqCst);
-                    }
-                    if head.starts_with("get /ws") && !b {
-                        let Ok(_ws) = tokio_tungstenite::accept_async(tcp).await else {
-                            return;
-                        };
-                        // A's socket stays open until B takes over the address.
-                        while !switched.load(Ordering::SeqCst) {
-                            tokio::time::sleep(Duration::from_millis(20)).await;
-                        }
-                        return;
-                    }
-                    let _ = tcp.read(&mut buf).await;
-                    let (status, body) = if head.starts_with("get /.well-known/t3/environment") {
-                        let env = if b { "env-b" } else { "env-a" };
-                        ("200 OK", format!(r#"{{"environmentId":"{env}"}}"#))
-                    } else if head.starts_with("post /oauth/token") {
-                        ("200 OK", r#"{"access_token":"paired-bearer"}"#.to_owned())
-                    } else {
-                        ("401 Unauthorized", String::new())
-                    };
-                    let reply = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = tcp.write_all(reply.as_bytes()).await;
-                });
-            }
-        });
-        (format!("http://{addr}/"), now_b, bearer_to_b)
-    }
-
-    #[test]
-    fn a_new_pairing_sends_reconnects_only_to_the_environment_it_learned() {
-        use std::sync::atomic::Ordering;
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .expect("test tokio rt");
-        let (url, now_b, bearer_to_b) = rt.block_on(server_taken_over());
-        let gateway = MockGateway::new(|_| {
-            Err(conn_orbit::gateway::GatewayError::Network(
-                "unused".to_owned(),
-            ))
-        });
-        let recorder = Arc::new(Recorder::default());
-        let cache = tempfile::tempdir().expect("cache dir");
-        let session = ConnSession::with_orbit(
-            OrbitCore::with_transport(gateway).expect("orbit"),
-            Some(cache.path().join("thread-cache")),
-            recorder.clone(),
-        );
-        // A fresh pairing: no expected environment yet.
-        session.pair_manual(url, "code".to_owned());
-        assert!(
-            recorder.wait_for(|s| {
-                s.environment_id.as_deref() == Some("env-a")
-                    && matches!(
-                        s.phase,
-                        FfiSessionPhase::Live {
-                            status: FfiConnectionStatus::Connected
-                        }
-                    )
-            }),
-            "the pairing connects and the session learns A"
-        );
-
-        // B takes over the address; A's socket drops and the driver reconnects.
-        now_b.store(true, Ordering::SeqCst);
-        assert!(
-            recorder.wait_for(|s| matches!(
-                &s.phase,
-                FfiSessionPhase::Failed { message, .. } if message == IDENTITY_CHANGED
-            )),
-            "the reconnect finds B and stops"
-        );
-        assert!(
-            !bearer_to_b.load(Ordering::SeqCst),
-            "B never received an Authorization header"
         );
     }
 

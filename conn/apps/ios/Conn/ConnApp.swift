@@ -53,7 +53,7 @@ struct ConnApp: App {
         WindowGroup {
             ConnThemeProvider {
                 Group {
-                    // Rust's state decides: the full Orbit or pairing screen only until this
+                    // Rust's state decides: the full Orbit connect screen only until this
                     // scope has connected; after that a reconnect shows inline in the workspace.
                     if Self.showsBranchFixture {
                         #if DEBUG
@@ -73,15 +73,7 @@ struct ConnApp: App {
                     } else if let orbitConnect = store.orbitConnect {
                         OrbitConnectView(store: store, state: orbitConnect)
                     } else {
-                        #if DEBUG && targetEnvironment(simulator)
-                        if ProcessInfo.processInfo.arguments.contains("--manual-pairing") {
-                            PairingView(store: store)
-                        } else {
-                            OrbitConnectView(store: store, state: .connecting("Checking connection"))
-                        }
-                        #else
                         OrbitConnectView(store: store, state: .connecting("Checking connection"))
-                        #endif
                     }
                 }
             }

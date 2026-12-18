@@ -58,7 +58,7 @@ Settled threads older than 14 days are stubbed automatically (leaving raw provid
 
 ## Pairing, auth, and WireGuard trust
 
-- **Human clients (Desktop / iPhone):** Receive a scoped session directly from Orbit Gateway (`GET /api/v1/conn/environments/{id}/session`). iPhone can also connect with single-use pairing URLs (`http://<host>:<port>/pair#token=<code>`, valid 24 hours) that exchange for a long-lived session stored in `auth.json`.
+- **Human clients (Desktop / iPhone):** Receive a scoped session directly from Orbit Gateway (`GET /api/v1/conn/environments/{id}/session`). Neither Desktop nor iPhone connects with single-use pairing URLs any more.
 - **WebSocket upgrade:** Authenticated HTTP sessions exchange for short-lived WebSocket tickets before upgrading `/ws?orchestrationProtocol=2`.
 - **Agent `/mcp` callers:** Each running thread receives a thread-scoped bearer token from `McpService::issue_thread_credential` pointing to the server's loopback `/mcp` address.
 - **Orbit Gateway calls:** Host servers resolve peer sessions over plain WireGuard HTTPS (`rustls-platform-verifier`), with zero static bearer tokens stored on disk.

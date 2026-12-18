@@ -11,7 +11,7 @@ import {
 
 const TOKEN = (id) => "synthetic-held-" + id + "-0f0f";
 const SERVERS = {
-  primary: { kind: "node", url: "http://127.0.0.1:41001/" },
+  primary: { kind: "node", primary: true, url: "http://127.0.0.1:41001/" },
   witness: { kind: "node", url: "http://127.0.0.1:41002/" },
   "witness-alias": { kind: "node", url: "http://127.0.0.1:41002/" },
   linked: { kind: "instance", instanceId: 19, label: "Linked instance", url: "http://127.0.0.1:41003/" },
@@ -59,6 +59,8 @@ test("fleet lists are core pages the shared client decodes", async () => {
   }
   // decode_node_target: no `id`, a string `host`, a `conn` with environment_id and url.
   assert.deepEqual(nodes.body.data.map((n) => n.conn.environment_id), ["primary", "witness"]);
+  // The app finds its primary agent only through is_primary_agent: the fixture has no other way in.
+  assert.deepEqual(nodes.body.data.map((n) => n.conn.is_primary_agent), [true, false]);
   for (const n of nodes.body.data) {
     assert.equal(n.id, undefined);
     assert.equal(typeof n.host, "string");
