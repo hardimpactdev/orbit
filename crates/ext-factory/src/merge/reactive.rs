@@ -301,6 +301,27 @@ pub(crate) async fn reconcile_tick() -> HostResult<()> {
     Ok(())
 }
 
+/// Reconciles every pull request of Project `project` in the background, as the tick would: a shared repair ended, so
+/// the task pull requests that waited for it need not wait for the next tick.
+pub(crate) fn reconcile_project_soon(project: i64) {
+    laravel::task::spawn(async move {
+        let reconciled = async {
+            let (host, reviews) = resolve_services().await?;
+            if !conflicts_enabled(&*host).await? {
+                return Ok(());
+            }
+            reconcile_project(&host, &reviews, project).await
+        };
+        if let Err(error) = reconciled.await {
+            tracing::warn!(
+                project,
+                code = error.code,
+                "Could not reconcile the Project's pull requests after a shared repair ended"
+            );
+        }
+    });
+}
+
 async fn reconcile_project(
     host: &Arc<dyn Host>,
     reviews: &Arc<dyn TaskReviews>,
@@ -422,8 +443,12 @@ async fn reconcile_task(
         return Ok(false);
     }
     let head = commit(&pull.head.sha)?;
-    let recorded = state::observe(project, number, &head).await?;
+    let mut recorded = state::observe(project, number, &head).await?;
     record_named(project, number, &head, named).await?;
+    // A failure the delivery named on the live head vetoes it from now on, though a rerun may already show it green.
+    if named.is_some_and(|(commit, _)| *commit == head) {
+        recorded = state::read(project, number).await?;
+    }
 
     // A confirmed conflict comes first, with or without `auto_merge`, and needs no CI read: a task under repair is
     // never admitted, and its repaired head clears what was recorded for this one.
@@ -474,7 +499,7 @@ async fn reconcile_task(
 }
 
 /// Red CI on the task's published head, or, when the head is settled green, on the merge group GitHub evicted it from for
-/// `CI_FAILURE` or `CI_TIMEOUT`.
+/// `CI_FAILURE` or `CI_TIMEOUT`, or the failure recorded on it before a rerun turned it green.
 async fn red_ci(
     repository: &Repository,
     pull: &PullRequest,
@@ -487,10 +512,15 @@ async fn red_ci(
         Some(group) if ci.green() => Some(Ci::read(repository, commit(group)?).await?),
         _ => None,
     };
-    let (checked, read) = match &group {
-        Some(group) => (Checked::Group(&group.head), group),
-        None if ci.failure().is_some() => (Checked::Head, ci),
-        None => return Ok(Red::Not),
+    let (checked, read) = match (&group, recorded.failed_sha.as_deref()) {
+        (Some(group), _) => (Checked::Group(&group.head), group),
+        (None, _) if ci.failure().is_some() => (Checked::Head, ci),
+        // A failure a rerun turned green still vetoes the head: one round asks for a new commit, never a rerun.
+        (None, Some(failed)) if failed == ci.head.as_str() && ci.green() => (
+            Checked::Vetoed(recorded.failed_check.as_deref().unwrap_or("unknown")),
+            ci,
+        ),
+        (None, _) => return Ok(Red::Not),
     };
     crate::feedback::checks(RedCi {
         task,

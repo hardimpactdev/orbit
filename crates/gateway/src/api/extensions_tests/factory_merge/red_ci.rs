@@ -204,6 +204,34 @@ async fn red_ci_the_base_branch_shares_waits_for_one_shared_repair_instead_of_a_
     .await;
 }
 
+/// Cancels shared repair task `repair` and waits until its end, and the reconciliation it starts, settled.
+async fn cancel_repair(app: &Application, s: &TestState, repair: i64) {
+    let host = app.resolve::<dyn Host>().await;
+    for op in operations("tasks.provision").await {
+        host.wait_operation(op.id, Duration::from_secs(5))
+            .await
+            .unwrap();
+    }
+    crate::api::tests::task_settled(app, repair).await;
+    let (status, body) = call(
+        s,
+        Method::POST,
+        &format!("/api/v1/tasks/{repair}/cancel"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let id = body["data"]["id"].as_str().unwrap().parse().unwrap();
+    assert_eq!(
+        host.wait_operation(id, Duration::from_secs(5))
+            .await
+            .unwrap()
+            .status,
+        orbit_extension::OperationStatus::Succeeded
+    );
+    crate::extensions::settle_background().await;
+}
+
 #[tokio::test]
 async fn a_finished_repair_task_ends_its_repair_so_a_later_failure_opens_a_new_one() {
     let github = MockGitHub::default();
@@ -223,34 +251,26 @@ async fn a_finished_repair_task_ends_its_repair_so_a_later_failure_opens_a_new_o
         };
 
         // Cancelling the repair task ends the repair through Tasks' notification.
-        let host = app.resolve::<dyn Host>().await;
-        for op in operations("tasks.provision").await {
-            host.wait_operation(op.id, Duration::from_secs(5))
-                .await
-                .unwrap();
-        }
-        crate::api::tests::task_settled(&app, first).await;
-        let (status, body) = call(
-            &s,
-            Method::POST,
-            &format!("/api/v1/tasks/{first}/cancel"),
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-        let id = body["data"]["id"].as_str().unwrap().parse().unwrap();
-        assert_eq!(
-            host.wait_operation(id, Duration::from_secs(5))
-                .await
-                .unwrap()
-                .status,
-            orbit_extension::OperationStatus::Succeeded
-        );
-        crate::extensions::settle_background().await;
+        cancel_repair(&app, &s, first).await;
         assert!(repairs().await[0].3, "the repair ended");
         assert_eq!(operations("tasks.main_repair_finish").await.len(), 1);
 
-        // Main is still red: the next read opens a new repair task.
+        // Main is still red at the same commit: its one repair is spent, and the pull requests keep waiting.
+        tick().await;
+        crate::extensions::settle_background().await;
+        assert_eq!(repairs().await.len(), 1);
+        assert_eq!(operations("tasks.main_repair").await.len(), 1);
+        for &task in &tasks {
+            assert!(subtasks(&s, task).await.is_empty());
+            assert_eq!(admission_refusal(&s, task).await, MAIN_RED);
+        }
+
+        // Main moved and is still red: the next read opens a new repair task.
+        {
+            let mut github = github.lock().unwrap();
+            github.tip = Some(GROUP);
+            github.commits.insert(GROUP, vec![failure("lint")]);
+        }
         tick().await;
         crate::extensions::settle_background().await;
         let opened = repairs().await;
@@ -263,6 +283,7 @@ async fn a_finished_repair_task_ends_its_repair_so_a_later_failure_opens_a_new_o
         }
 
         // A repair task that ended while the notification was missed ends at the runtime reconciliation.
+        let host = app.resolve::<dyn Host>().await;
         for op in operations("tasks.provision").await {
             host.wait_operation(op.id, Duration::from_secs(5))
                 .await
@@ -276,6 +297,186 @@ async fn a_finished_repair_task_ends_its_repair_so_a_later_failure_opens_a_new_o
             .unwrap();
         crate::extensions::reconcile_runtime("factory").await;
         assert!(repairs().await.iter().all(|repair| repair.3));
+    })
+    .await;
+}
+
+/// Once a shared repair ends, the pull requests that waited keep waiting while main's checks run, and then each gets one
+/// round that merges main, without waiting for the next tick.
+#[tokio::test]
+async fn pull_requests_held_by_an_ended_repair_wait_for_main_to_settle_then_merge_it() {
+    let github = MockGitHub::default();
+    let app = factory_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let tasks = feedback_group(&s, &github).await.map(|(task, _)| task);
+        {
+            let mut github = github.lock().unwrap();
+            github.actions = vec![failure("lint")];
+            github.commits.insert(BASE, vec![failure("lint")]);
+        }
+        tick().await;
+        crate::extensions::settle_background().await;
+        let [(_, _, repair, false)] = repairs().await[..] else {
+            panic!("one active repair");
+        };
+
+        // Main's checks still run after the repair: the pull requests keep waiting.
+        github
+            .lock()
+            .unwrap()
+            .commits
+            .insert(BASE, vec![("lint", "in_progress", None)]);
+        cancel_repair(&app, &s, repair).await;
+        tick().await;
+        crate::extensions::settle_background().await;
+        for &task in &tasks {
+            assert!(subtasks(&s, task).await.is_empty());
+            assert_eq!(admission_refusal(&s, task).await, MAIN_RED);
+        }
+
+        // Main finished without running lint at all, as a path filter skips it: settled, so each is released.
+        github.lock().unwrap().commits.insert(
+            BASE,
+            vec![
+                ("Checks verdict", "completed", Some("success")),
+                ("test", "completed", Some("success")),
+            ],
+        );
+        tick().await;
+        rounds_settled(&app, &tasks).await;
+        for &task in &tasks {
+            let work = subtasks(&s, task).await;
+            assert_eq!(work.len(), 1, "{work:?}");
+            let brief = work[0]["brief"].as_str().unwrap();
+            assert!(
+                brief.contains("This pull request was held waiting for a shared repair of main."),
+                "{brief}"
+            );
+            assert!(
+                brief.contains(&format!("main is no longer red on lint at {BASE}")),
+                "{brief}"
+            );
+            assert!(
+                brief.contains("Fetch origin/main and merge it into the task branch"),
+                "{brief}"
+            );
+            assert!(brief.contains("- lint (failure)"), "{brief}");
+            assert_ne!(admission_refusal(&s, task).await, MAIN_RED);
+        }
+        assert_eq!(operations("tasks.main_repair").await.len(), 1);
+    })
+    .await;
+}
+
+/// An ended repair reads the waiting pull requests again at once: main green on the check releases them before any
+/// tick.
+#[tokio::test]
+async fn an_ended_repair_releases_the_pull_requests_once_main_is_green_without_a_tick() {
+    let github = MockGitHub::default();
+    let app = factory_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let tasks = feedback_group(&s, &github).await.map(|(task, _)| task);
+        {
+            let mut github = github.lock().unwrap();
+            github.actions = vec![failure("lint")];
+            github.commits.insert(BASE, vec![failure("lint")]);
+        }
+        tick().await;
+        crate::extensions::settle_background().await;
+        let [(_, _, repair, false)] = repairs().await[..] else {
+            panic!("one active repair");
+        };
+
+        github
+            .lock()
+            .unwrap()
+            .commits
+            .insert(BASE, vec![("lint", "completed", Some("success"))]);
+        cancel_repair(&app, &s, repair).await;
+        // The reconciliation the ended repair starts runs in the background, untracked: wait for its rounds.
+        for _ in 0..400 {
+            let mut started = 0;
+            for &task in &tasks {
+                started += usize::from(!subtasks(&s, task).await.is_empty());
+            }
+            if started == tasks.len() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        rounds_settled(&app, &tasks).await;
+        for &task in &tasks {
+            let work = subtasks(&s, task).await;
+            assert_eq!(work.len(), 1, "{work:?}");
+            assert!(
+                work[0]["brief"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Fetch origin/main")
+            );
+            assert_ne!(admission_refusal(&s, task).await, MAIN_RED);
+        }
+        // Green on main marks the ended repair resolved, so it no longer counts toward the cap.
+        let resolved: Option<String> =
+            db::sql("SELECT resolved_base_sha FROM factory_main_repairs")
+                .unwrap()
+                .scalar()
+                .await
+                .unwrap()
+                .flatten();
+        assert_eq!(resolved.as_deref(), Some(BASE));
+    })
+    .await;
+}
+
+/// A check that failed on the published head and was rerun green before the read still vetoes the head: one round asks
+/// for a new commit instead of leaving the pull request out of the queue silently, and never a second one.
+#[tokio::test]
+async fn a_failure_rerun_green_starts_one_round_for_a_new_commit() {
+    let github = MockGitHub::default();
+    let app = factory_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = red_ci_task(&s, &github).await;
+        // GitHub's read is green throughout: only the delivery shows the failure.
+        let red = json!({"action": "completed", "check_run": {
+            "head_sha": HEAD, "conclusion": "failure", "id": 9, "name": "lint",
+            "details_url": "https://github.com/acme/probe-project/actions/runs/31/job/9",
+            "pull_requests": [{"number": 61}]
+        }});
+        deliver_signed(&s, "check_run", &red).await;
+        rounds_settled(&app, &[task]).await;
+        let work = subtasks(&s, task).await;
+        assert_eq!(work.len(), 1, "{work:?}");
+        let brief = work[0]["brief"].as_str().unwrap();
+        assert!(
+            brief.contains(&format!(
+                "Check lint failed on the published head {HEAD} before a later rerun"
+            )),
+            "{brief}"
+        );
+        assert!(
+            brief.contains("a rerun cannot clear a recorded failure"),
+            "{brief}"
+        );
+        assert!(!brief.contains("Log tail"), "{brief}");
+
+        // The same head never starts a second round, and the veto stays.
+        deliver_signed(&s, "check_run", &red).await;
+        tick().await;
+        rounds_settled(&app, &[task]).await;
+        assert_eq!(subtasks(&s, task).await.len(), 1);
+        assert_eq!(operations("tasks.feedback_dispatch").await.len(), 1);
+        let failed: Option<String> =
+            db::sql("SELECT failed_sha FROM factory_pull_state WHERE pull_request = 61")
+                .unwrap()
+                .scalar()
+                .await
+                .unwrap()
+                .flatten();
+        assert_eq!(failed.as_deref(), Some(HEAD));
     })
     .await;
 }

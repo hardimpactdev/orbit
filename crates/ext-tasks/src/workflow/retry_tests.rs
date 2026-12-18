@@ -2,6 +2,8 @@
 //! its retry beside its flag, the tick runs it within the kind's budget and clears both on success, a spent budget
 //! leaves the flag for its manual verb, and holds or judgment calls never retry.
 
+use orbit_extension::task_pull_requests::TaskPullRequests as _;
+
 use crate::retries::{self, RetryKind};
 
 use super::*;
@@ -242,6 +244,116 @@ async fn a_failed_cleanup_after_a_merge_retries_and_ends_the_task(_app: Applicat
     let task = tasks::find(group.id).await.unwrap();
     assert_eq!(tasks::status_of(&task).unwrap(), TaskStatus::Completed);
     assert_eq!(rows(group.id).await, 0);
+}
+
+/// Lets the background steps run a while, settling every Operation they start, for a step expected to do nothing.
+async fn settle_a_while(fake: &Fake) {
+    for _ in 0..40 {
+        let running: Vec<Uuid> = fake
+            .operations
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|run| run.job.is_some())
+            .map(|run| run.facts.id)
+            .collect();
+        for id in running {
+            fake.settle(id).await;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A repeated merged delivery (as the merge queue's tick sends it too) and Gateway start, for task `group`.
+async fn merged_again(fake: &Fake, group: &Row) {
+    crate::merged::PullRequests
+        .merged(
+            group.project_id,
+            7,
+            Some("main".into()),
+            Some(commit(HEAD)),
+            None,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    crate::merged::reconcile().await.unwrap();
+    crate::merged::schedule(group.id);
+    settle_a_while(fake).await;
+}
+
+#[laravel::test(app = app)]
+async fn only_the_retry_runs_a_failed_cleanup_again_not_a_repeated_merge(_app: Application) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    *fake.destroy_refusal.lock().unwrap() = Some(Refusal::new(
+        503,
+        "node.unavailable",
+        "Node dev is offline.",
+    ));
+    // The first merged delivery, with no flag yet, runs the end.
+    crate::merged::PullRequests
+        .merged(
+            group.project_id,
+            7,
+            Some("main".into()),
+            Some(commit(HEAD)),
+            None,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    until(&fake, || async {
+        retry(group.id, RetryKind::Cleanup).await.is_some()
+    })
+    .await;
+    let destroys = || {
+        fake.calls()
+            .iter()
+            .filter(|call| **call == "instance_destroy")
+            .count()
+    };
+    assert_eq!(destroys(), 1);
+
+    // A removal would succeed now, yet while the retry waits for its backoff nothing else runs the end.
+    *fake.destroy_refusal.lock().unwrap() = None;
+    merged_again(&fake, &group).await;
+    assert_eq!(destroys(), 1);
+    let task = tasks::find(group.id).await.unwrap();
+    assert!(task.ended_at.is_none());
+    assert_eq!(attention(&task), Some(AttentionReason::CleanupFailed));
+    assert_eq!(
+        retry(group.id, RetryKind::Cleanup).await.unwrap().attempts,
+        0
+    );
+
+    // A spent budget drops the retry and keeps the flag: still nothing else runs the end.
+    tasks_store::sql("UPDATE task_retries SET attempts = ?2 WHERE task_id = ?1")
+        .unwrap()
+        .bind(group.id)
+        .bind(i64::from(RetryKind::Cleanup.policy().max_attempts))
+        .statement()
+        .await
+        .unwrap();
+    retries::tick_at(&host, later()).await.unwrap();
+    assert_eq!(rows(group.id).await, 0);
+    merged_again(&fake, &group).await;
+    assert_eq!(destroys(), 1);
+    let task = tasks::find(group.id).await.unwrap();
+    assert!(task.ended_at.is_none());
+    assert_eq!(attention(&task), Some(AttentionReason::CleanupFailed));
+
+    // The retry's own path still ends it.
+    crate::merged::retry_cleanup(group.id);
+    until(&fake, || async {
+        tasks::find(group.id).await.unwrap().ended_at.is_some()
+    })
+    .await;
+    assert_eq!(destroys(), 2);
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(tasks::status_of(&task).unwrap(), TaskStatus::Completed);
 }
 
 #[laravel::test(app = app)]

@@ -1539,8 +1539,8 @@ async fn remove(host: &dyn Host, task: &Row, instance: i64, end: End) -> HostRes
     Ok(())
 }
 
-/// Flags a merged task whose Instance could not be removed; `task:complete`, the next Gateway start, the end of a park
-/// or wake that held the Instance, and the automatic retry ([`crate::retries`]) retry it.
+/// Flags a merged task whose Instance could not be removed; `task:complete`, the end of a park or wake that held the
+/// Instance, and the automatic retry ([`crate::retries`]), with its backoff and budget, retry it. Nothing else does.
 async fn cleanup_failed(id: i64, error: &Refusal) -> HostResult<()> {
     let message = format!(
         "The pull request merged, but the task Instance could not be removed: {} Use task:complete to retry.",
