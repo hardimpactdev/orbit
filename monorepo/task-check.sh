@@ -4,6 +4,11 @@
 #   cd /srv/workspace && monorepo/task-check.sh                     # base: refs/remotes/origin/main
 #   cd /srv/workspace && TASK_CHECK_BASE=<40-hex commit> monorepo/task-check.sh
 #   cd /srv/workspace && monorepo/task-check.sh --plan              # print the selection only
+#   cd /srv/workspace && monorepo/task-check.sh --report <file>     # also write check.py's JSON report
+#
+# Exit codes: 0 every check passed, 1 an executed check failed, 2 a setup, infrastructure or usage failure
+# (check.py's contract; a check failure wins when both occur). With --report, a setup failure of this script
+# before check.py runs writes a report of the same shape, with that failure as its only step.
 #
 # Orbit runs task_check with bash -e in the Instance's application folder (`/srv/workspace/<root>`, a `docs`
 # root override included). On Linux the launcher starts from a fresh environment (HOME, USER, Conn Server's unit
@@ -19,14 +24,39 @@
 # never as passed. A task check never replaces CI's hosted Required checks.
 set -euo pipefail
 
-fail() { printf 'task-check: %s\n' "$*" >&2; exit 1; }
+usage() { printf 'usage: %s [--plan | --report <file>]\n' "$0" >&2; exit 2; }
 
 mode=run
+report=""
 case "$#:${1:-}" in
   0:) ;;
   1:--plan) mode=plan ;;
-  *) printf 'usage: %s [--plan]\n' "$0" >&2; exit 2 ;;
+  2:--report) report=$2 ;;
+  *) usage ;;
 esac
+[ "$mode" = plan ] || [ "$#" -eq 0 ] || [ -n "$report" ] || usage
+# The report path is the caller's: a relative one is resolved against the folder the script started in.
+case "$report" in
+  "" | /*) ;;
+  *) report=$(pwd -P)/$report ;;
+esac
+
+head=""
+# JSON string contents: backslashes and quotes escaped, control characters as spaces.
+json_text() {
+  printf '%s' "$1" | tr '\000-\037' ' ' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}
+# A setup failure before check.py ran: exit 2, with --report a report of check.py's shape.
+fail() {
+  printf 'task-check: %s\n' "$*" >&2
+  if [ -n "$report" ]; then
+    local head_json=null
+    [ -z "$head" ] || head_json="\"$head\""
+    printf '{\n  "head": %s,\n  "status": "setup_failure",\n  "exit_code": 2,\n  "failures": {"check": 0, "setup": 1},\n  "steps": [\n    {"group": "task-check", "step": "setup", "result": "failed", "failure": "setup", "message": "%s"}\n  ]\n}\n' \
+      "$head_json" "$(json_text "$*")" >"$report" || printf 'task-check: cannot write the report %s\n' "$report" >&2
+  fi
+  exit 2
+}
 
 unset CDPATH
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
@@ -92,6 +122,16 @@ status=0
 if [ "$mode" = plan ]; then
   "$python" -I monorepo/check.py plan --diff "$merge..$head" || status=$?
 else
-  "$python" -I monorepo/check.py run --strict --diff "$merge..$head" || status=$?
+  # A stale report never stands for this run: check.py fills the emptied file.
+  if [ -n "$report" ]; then : >"$report" || { r=$report; report=""; fail "cannot write the report $r"; }; fi
+  "$python" -I monorepo/check.py run --strict --diff "$merge..$head" ${report:+--report "$report"} || status=$?
+fi
+case "$status" in
+  0 | 1 | 2) ;;
+  *) fail "check.py ended with status $status (killed or crashed): no verdict" ;;
+esac
+# A run that wrote no report ended before its verdict (a crash): never a check failure.
+if [ -n "$report" ] && [ "$mode" = run ] && [ ! -s "$report" ]; then
+  fail "check.py exited $status without writing the report $report: no verdict"
 fi
 exit "$status"
