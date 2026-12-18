@@ -5,8 +5,6 @@ description: "Restore the Hub's database from an encrypted backup onto a new hos
 
 When the Hub host is lost, `orbit-gateway hub-restore` recreates the Hub's SQLite database on a new host from one of its [hourly encrypted backups](/concepts/hub-backups). The command needs no existing database, no running Gateway and no NATS connection. It downloads one backup, verifies it, and installs it at the path you name.
 
-<Note>This command is being built.</Note>
-
 ## Before you start
 
 - The new host, with the `orbit-gateway` binary installed and the Gateway not running.
@@ -48,7 +46,7 @@ When the Hub host is lost, `orbit-gateway hub-restore` recreates the Hub's SQLit
     1. Reads the pointer, refusing a pointer version it does not know, and reads objects only under `hub-backups/gen/`.
     2. Decrypts and authenticates the manifest and the database with `ORBIT_HUB_BACKUP_KEY`.
     3. Checks the backup ID, SHA-256 digests and size against the pointer and manifest, and requires SQLite's `PRAGMA integrity_check` to return `ok`.
-    4. Writes the database to a private file in the same directory, flushes it to disk, renames it into place and flushes the directory.
+    4. Writes the database into a private directory beside the target path, flushes it to disk, renames it into place and flushes the directory.
 
     A failure at any step leaves no database and no partial file behind.
   </Step>
@@ -61,14 +59,20 @@ When the Hub host is lost, `orbit-gateway hub-restore` recreates the Hub's SQLit
 
     A new node name with a new address is not refused. The Gateway adds the new node and starts, while the old Hub's node keeps its old address and its grants. A clean start therefore does not prove the identity is right.
 
-    When the new host uses a different node name or address, name the new identity. `hub-restore` refuses to install the backup without it:
+    Each backup's encrypted manifest records the serving node and address of the Hub that took it. `hub-restore` compares that identity with the one you name and never guesses one:
+
+    - Without `--serving-node` and `--serving-address`, it keeps the backup's identity and prints it. When the shell that runs it already sets `ORBIT_SERVING_NODE` and `ORBIT_SERVING_ADDRESS` to a different identity, it refuses and asks for both flags.
+    - With both flags, it moves the backup's serving node to the name and address you give. The node keeps its grants, roles and records under the new name. It refuses when another node in the backup already has that name or address, and when the flags differ from `ORBIT_SERVING_NODE` and `ORBIT_SERVING_ADDRESS` set in its shell.
+    - A backup taken before the Gateway recorded its serving identity, or by a Gateway without one, has no serving record to rewrite. `hub-restore` installs it unchanged and refuses the flags.
+
+    When the new host uses a different node name or address, name the new identity:
 
     ```bash
     orbit-gateway hub-restore --generation latest --database /var/lib/orbit/orbit.db \
       --serving-node hub-2 --serving-address 10.8.0.20
     ```
 
-    The command never guesses the identity. It rewrites the serving record in its private copy after the integrity check and before the rename, then prints the old and new node and address. Set the Gateway's `ORBIT_SERVING_NODE` and `ORBIT_SERVING_ADDRESS` to the same values.
+    It rewrites the serving record in its private copy after the integrity check and before the rename, checks the copy again, then prints the old and new node and address. When `ORBIT_WIREGUARD_CIDR` is set, the new address must lie inside it. Set the Gateway's `ORBIT_SERVING_NODE` and `ORBIT_SERVING_ADDRESS` to the values it prints.
   </Step>
 
   <Step title="Start the Gateway" titleSize="h2">

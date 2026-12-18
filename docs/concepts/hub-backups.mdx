@@ -29,7 +29,7 @@ The bucket holds one rolling pair of backups, and nothing older. For longer rete
 | `hub-backups/latest.json` | Pointer to the newest verified backup. |
 | `hub-backups/previous.json` | Pointer to the backup `latest` named before the newest one. |
 | `hub-backups/gen/<id>.db.enc` | The encrypted database. |
-| `hub-backups/gen/<id>.manifest.enc` | The encrypted manifest: the backup's ID, digests, size and the Gateway version that took it. |
+| `hub-backups/gen/<id>.manifest.enc` | The encrypted manifest: the backup's ID, digests, size, the Gateway version that took it, and the serving node and address it ran as. |
 
 A backup ID is its UTC time and the SHA-256 of its encrypted database, such as `20261218T140000Z-3f2a…`. The two pointers are plain JSON. They name objects and digests only and hold no secret. A new backup becomes `latest` only after its upload is verified, and the old `latest` becomes `previous`. The Gateway then deletes every backup the two pointers no longer name.
 
