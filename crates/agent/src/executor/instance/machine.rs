@@ -5,6 +5,7 @@ use orbit_proto::nested_fleet::NestedFleet;
 use orbit_proto::{ActionError, instance::AgentHomeFile};
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use chrono::Utc;
 use orbit_git::{Answer, Worktree};
@@ -19,7 +20,7 @@ use super::{
     bridge_gateway, checkout, container_name, copy, copy_seed, create_from_image, exec, fetch,
     git_at, git_error, in_workspace, incus, mail, mail_proxy, mark_checkout, mirror, nested,
     own_machine_id, parse, project_mailer, pull_file, push_file, remote_head, snapshot,
-    start_container, step_command::StepCommand, valid_branch, valid_seed, wait_active, write_env,
+    step_command::StepCommand, valid_branch, valid_seed, wait_active, write_env,
 };
 use crate::executor::Context;
 use crate::executor::roles::{Settings, instances};
@@ -555,6 +556,7 @@ struct Container<'a> {
     step_records_pruned: bool,
     /// Host mirror fetch started concurrently with container creation so the network round-trip overlaps boot.
     prefetched: Option<std::thread::JoinHandle<Result<Option<String>, String>>>,
+    copy_ms: (u128, u128, u128),
     /// A create's PHP and Bun minors, recorded on the container as soon as it exists.
     runtime: Option<instances::Selection>,
     /// A nested-fleet Instance's fleet ([`super::nested`]).
@@ -608,6 +610,7 @@ impl<'a> Container<'a> {
             config_cache: None,
             step_records_pruned: false,
             prefetched: None,
+            copy_ms: Default::default(),
             runtime: None,
             nested: None,
             stopped_guests: Vec::new(),
@@ -1008,6 +1011,41 @@ pub(super) fn snapshot_inner(
     create()
 }
 
+impl Container<'_> {
+    fn is_replica_copy(&self) -> bool {
+        self.source.as_ref().is_some_and(|s| s.replica.is_some())
+    }
+
+    // A copy inherits its source's minors. Record its own even when rewrite will publish the files.
+    fn record_create_runtime(
+        &self,
+        config: impl FnOnce(&instances::Selection) -> Result<bool, ActionError>,
+        publish: impl FnOnce(&instances::Selection, bool) -> Result<bool, ActionError>,
+    ) -> Result<(), ActionError> {
+        if let Some(selection) = &self.runtime {
+            let running = config(selection)?;
+            if !self.is_replica_copy() {
+                publish(selection, running)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn rebind_before_start(
+        &self,
+        stopped: bool,
+        rewrite: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        // Re-evaluate on retry even when make_container was skipped.
+        if self.seed_archive.is_some() || self.is_replica_copy() {
+            rewrite()?;
+        } else if stopped {
+            super::rebind::sync_model_env(self.ctx, &self.project, &self.name)?;
+        }
+        Ok(())
+    }
+}
+
 impl Machine for Container<'_> {
     fn container_exists(&mut self) -> Result<bool, ActionError> {
         Ok(incus::exists(&self.project, &self.name)?)
@@ -1026,6 +1064,8 @@ impl Machine for Container<'_> {
                 fetch(&mirror, &url, &branch, required, token.as_deref())
             }));
         }
+        let mut copy = Instant::now();
+        let mut inner_copy_ms = 0;
         let from = match (&self.source, &self.seed_archive) {
             (None, Some(archive)) => {
                 import_seed_archive(self.ctx, &self.project, &self.name, archive)?
@@ -1035,6 +1075,9 @@ impl Machine for Container<'_> {
                     let pair = src.newest_pair()?;
                     // The inner half first: the container's copy names the Instance's own volume.
                     inner.copy_from_source(src, &pair)?;
+                    inner_copy_ms = copy.elapsed().as_millis();
+                    copy = Instant::now();
+
                     copy_seed(
                         &self.ctx.roles,
                         &self.project,
@@ -1068,6 +1111,9 @@ impl Machine for Container<'_> {
                     } else {
                         inner.copy_from(src.instance_id, &src.snapshot)?;
                     }
+
+                    inner_copy_ms = copy.elapsed().as_millis();
+                    copy = Instant::now();
                     Some((inner.pool.as_str(), memory.limit))
                 } else {
                     None
@@ -1087,20 +1133,26 @@ impl Machine for Container<'_> {
                 "seed"
             }
         };
-        // A copy carries its default's minors; every container records its own before its first start.
-        if let Some(selection) = &self.runtime {
-            super::record_selection(
-                &self.ctx.roles,
-                FLAVOR,
-                &self.project,
-                &self.name,
-                selection,
-            )?;
-        }
+        let root_copy_ms = copy.elapsed().as_millis();
+        let runtime = Instant::now();
+        let (s, project, name) = (&self.ctx.roles, &self.project, &self.name);
+        self.record_create_runtime(
+            |sel| super::record_selection_config(s, project, name, sel).map(|(_, running)| running),
+            |sel, running| super::publish_selection(s, FLAVOR, project, name, sel, running),
+        )?;
+        self.copy_ms = (inner_copy_ms, root_copy_ms, runtime.elapsed().as_millis());
         Ok(from.to_owned())
     }
 
     fn start_container(&mut self) -> Result<(), ActionError> {
+        let mut mark = Instant::now();
+        let mut elapsed_ms = || {
+            let now = Instant::now();
+            let ms = now.duration_since(mark).as_millis();
+            mark = now;
+            ms
+        };
+        let (scrub_ms, rebind_ms, unshift_start_ms, systemd_ms);
         self.prepare_nested()?;
         // A copy's files and a staged default's still carry their source's ID map.
         let unshift = match (&self.source, &self.adopt) {
@@ -1147,7 +1199,7 @@ impl Machine for Container<'_> {
                     },
                     self.id,
                 )?;
-                if self.source.as_ref().is_some_and(|s| s.replica.is_some()) {
+                if self.is_replica_copy() {
                     super::replica::prepare_feature(
                         &self.project,
                         &self.name,
@@ -1173,19 +1225,19 @@ impl Machine for Container<'_> {
                     )?;
                 }
             }
-            // A seed archive may come from another node. Each local copy gets its own model key.
-            if self.seed_archive.is_some()
-                || self.source.as_ref().is_some_and(|s| s.replica.is_some())
-            {
-                super::rebind::rewrite(self.ctx, &self.project, &self.name, self.web.as_ref())?;
-            } else if stopped {
-                super::rebind::sync_model_env(self.ctx, &self.project, &self.name)?;
-            }
-            start_container(
+            scrub_ms = elapsed_ms();
+            self.rebind_before_start(stopped, || {
+                super::rebind::rewrite(self.ctx, &self.project, &self.name, self.web.as_ref())
+            })?;
+            rebind_ms = elapsed_ms();
+            super::unshift_start(
                 &self.project,
                 &self.name,
                 unshift.as_ref().map(|(p, i)| (p.as_str(), i.as_str())),
             )?;
+            unshift_start_ms = elapsed_ms();
+            super::wait_systemd(&self.project, &self.name)?;
+            systemd_ms = elapsed_ms();
             if let Some(files) = &self.agent_home_files {
                 // Boot establishes the clone's UID map. Install before checkout, project steps, or Conn.
                 super::bootstrap::install(&self.project, &self.name, files)?;
@@ -1194,7 +1246,11 @@ impl Machine for Container<'_> {
                 own_seed_workspace(|argv| incus::exec(&self.project, &self.name, 120, argv))?;
             }
         } else {
+            scrub_ms = elapsed_ms();
+            rebind_ms = 0;
             super::power::ensure_awake(self.ctx, self.id, None)?;
+            unshift_start_ms = elapsed_ms();
+            systemd_ms = 0;
         }
         instances::converge_vp_home(&self.ctx.roles.prefix, &self.project, &self.name)?;
         if self.shares_pkg_cache() {
@@ -1202,6 +1258,12 @@ impl Machine for Container<'_> {
         }
         // Seed copies may still require a vanished bridge even for CLI setup steps.
         super::php_bridge::clean_shared(&self.project, &self.name)?;
+        if self.runtime.is_some() {
+            let (inner_copy_ms, root_copy_ms, runtime_ms) = self.copy_ms;
+            tracing::debug!(container = %self.name, from_replica = self.is_replica_copy(),
+                inner_copy_ms, root_copy_ms, runtime_ms, scrub_ms, rebind_ms, unshift_start_ms,
+                systemd_ms, post_boot_ms = elapsed_ms(), "container ready");
+        }
         Ok(())
     }
 
@@ -1988,6 +2050,102 @@ mod tests {
     use std::process::Command;
     use std::sync::{Arc, Barrier, Mutex};
     use std::time::Duration;
+
+    #[test]
+    fn replica_publishes_selected_runtime_only_at_rebind() {
+        check_create_runtime(true, false);
+    }
+
+    #[test]
+    fn local_seed_publishes_selected_runtime_at_creation() {
+        check_create_runtime(false, false);
+    }
+
+    #[test]
+    fn replica_retry_after_scrub_failure_publishes_recorded_runtime() {
+        check_create_runtime(true, true);
+    }
+
+    fn check_create_runtime(replica: bool, retry: bool) {
+        use crate::executor::roles::egress;
+        use orbit_proto::replica::{Identity, Verified};
+
+        let ctx = crate::executor::tests::ctx();
+        let s = &ctx.roles;
+        let selection = instances::Selection {
+            php: Some("8.5".into()),
+            bun: Some("1.4".into()),
+        };
+        let request = || {
+            let mut m = Container::new(&ctx, 42, "copy".into(), String::new()).unwrap();
+            m.source = Some(Source {
+                instance_id: 1,
+                snapshot: "seed".into(),
+                replica: replica.then(|| Verified {
+                    generation: uuid::Uuid::nil(),
+                    identity: Identity {
+                        container: "a".repeat(64),
+                        inner: None,
+                    },
+                }),
+            });
+            m.runtime = Some(selection.clone());
+            m
+        };
+        let gateway = "10.20.0.1";
+        let render = |sel: &instances::Selection| {
+            instances::node_bound_files(
+                s,
+                &instances::Runtime::Selected(sel.clone()),
+                &egress::origin(gateway),
+                true,
+                FLAVOR,
+            )
+        };
+        let expected = render(&selection);
+        let mut config = None;
+        let mut writes = Vec::new();
+        let mut m = request();
+        m.record_create_runtime(
+            |sel| {
+                assert!(
+                    config
+                        .replace(instances::selection_config(s, sel))
+                        .is_none()
+                );
+                Ok(false)
+            },
+            |sel, running| {
+                assert!(!running);
+                writes.extend(render(sel));
+                Ok(true)
+            },
+        )
+        .unwrap();
+        let recorded = instances::Runtime::of(&config.unwrap());
+        assert_eq!(recorded, instances::Runtime::Selected(selection.clone()));
+        if !replica {
+            assert_eq!(writes, expected);
+            return;
+        }
+        assert!(writes.is_empty());
+        if retry {
+            // Scrub failed before rewrite. A new machine finds the container and skips make_container.
+            m = request();
+        }
+        m.rebind_before_start(true, || {
+            let files = super::super::rebind::files(s, &recorded, gateway, 1025, None, true)?;
+            writes.extend(
+                files
+                    .into_iter()
+                    .filter(|f| f.only_over.is_none())
+                    .map(|f| (f.path, f.content)),
+            );
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(writes, expected);
+    }
 
     #[test]
     fn only_a_shared_project_instance_on_a_real_node_prepares_the_package_cache() {
