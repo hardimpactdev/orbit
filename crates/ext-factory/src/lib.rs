@@ -156,7 +156,10 @@ impl TaskGroupFinished for GroupFinished {
     ) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(async move {
             let rounds = routine::finish(host, project).await;
-            repairs::finish(host, project).await?;
+            // Task pull requests that waited for an ended repair are read again now, not at the next tick.
+            if repairs::finish(host, project).await? {
+                merge::reconcile_project_soon(project);
+            }
             rounds
         })
     }
