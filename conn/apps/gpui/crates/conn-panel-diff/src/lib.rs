@@ -50,6 +50,8 @@ mod definition_pointer;
 mod definition_pointer_tests;
 pub mod definitions;
 pub mod pull_request;
+mod review_rows;
+pub mod review_submit;
 pub mod review_threads;
 mod thread_rows;
 
@@ -60,6 +62,10 @@ pub use definitions::{
 pub use pull_request::{
     InvalidPullRequestSource, PullRequestContentsFuture, PullRequestContentsLoader,
     PullRequestDiffError, PullRequestDiffSource,
+};
+pub use review_submit::{
+    DraftDetached, InlineDraft, PullRequestKey, PullRequestReviewClient, PullRequestReviewHub,
+    ReviewDrafts, ReviewHubFuture, ReviewSubmitError, ReviewVerdict,
 };
 use review_threads::ThreadsLoad;
 pub use review_threads::{
@@ -139,6 +145,15 @@ enum DiffRow {
     },
     /// The review threads' load state and the heading of the unplaced section.
     ThreadsStatus {
+        file: usize,
+    },
+    /// A new inline comment, under the row it is drafted on.
+    Draft {
+        file: usize,
+        id: u64,
+    },
+    /// The pending review: drafts off this view, the summary and the verdict buttons.
+    Review {
         file: usize,
     },
     FileEnd {
@@ -266,7 +281,14 @@ impl DiffPalette {
 /// Flattens files into list rows and returns each file's header row index.
 #[cfg(test)]
 fn build_rows(files: &[DiffFile], mode: DiffViewMode) -> (Vec<DiffRow>, Vec<usize>) {
-    build_rows_with_threads(files, mode, None)
+    build_rows_with_threads(files, mode, None, &ReviewRowExtras::default())
+}
+
+/// New inline drafts and the review card of the pull request file (always file 0).
+#[derive(Debug, Default)]
+struct ReviewRowExtras {
+    drafts: Vec<review_submit::DraftAnchor>,
+    card: bool,
 }
 
 /// Flattens files into list rows like [`build_rows`], with the review threads of the pull
@@ -276,6 +298,7 @@ fn build_rows_with_threads(
     files: &[DiffFile],
     mode: DiffViewMode,
     threads: Option<&ThreadsLoad>,
+    extras: &ReviewRowExtras,
 ) -> (Vec<DiffRow>, Vec<usize>) {
     let layout = match threads {
         Some(ThreadsLoad::Loaded(layout)) => Some(layout),
@@ -291,6 +314,18 @@ fn build_rows_with_threads(
                 .filter(move |(_, placed)| placed.anchor.hunk == hunk && placed.anchor.row == line)
                 .map(|(index, _)| ThreadSlot::Placed(index))
         })
+    };
+    // Threads first, then drafts, under one hunk line.
+    let under = |file: usize, hunk: usize, line: usize| {
+        placed_at(hunk, line)
+            .map(move |slot| DiffRow::Thread { file, slot })
+            .chain(
+                extras
+                    .drafts
+                    .iter()
+                    .filter(move |draft| draft.hunk == hunk && draft.row == line)
+                    .map(move |draft| DiffRow::Draft { file, id: draft.id }),
+            )
     };
     let mut rows = Vec::new();
     let mut starts = Vec::with_capacity(files.len());
@@ -326,12 +361,7 @@ fn build_rows_with_threads(
                                 // A context line sits on both sides: its threads come once.
                                 let right = right.filter(|right| Some(*right) != left);
                                 for line in left.into_iter().chain(right) {
-                                    rows.extend(placed_at(hunk_idx, line).map(|slot| {
-                                        DiffRow::Thread {
-                                            file: file_idx,
-                                            slot,
-                                        }
-                                    }));
+                                    rows.extend(under(file_idx, hunk_idx, line));
                                 }
                             }
                         }
@@ -344,12 +374,7 @@ fn build_rows_with_threads(
                                 line,
                             });
                             if file_idx == 0 {
-                                rows.extend(placed_at(hunk_idx, line).map(|slot| {
-                                    DiffRow::Thread {
-                                        file: file_idx,
-                                        slot,
-                                    }
-                                }));
+                                rows.extend(under(file_idx, hunk_idx, line));
                             }
                         }
                     }
@@ -373,6 +398,9 @@ fn build_rows_with_threads(
                     slot: ThreadSlot::Unplaced(index),
                 }));
             }
+        }
+        if file_idx == 0 && extras.card {
+            rows.push(DiffRow::Review { file: file_idx });
         }
         rows.push(DiffRow::FileEnd { file: file_idx });
     }
@@ -599,6 +627,20 @@ pub struct DiffPanel {
     /// The reply field of each thread, created on first render. Its text mirrors the thread's
     /// draft in `review`.
     reply_inputs: HashMap<String, (Entity<InputState>, Subscription)>,
+    /// Submits reviews to Orbit Hub; `None` offers drafting but refuses to submit. Set by the
+    /// shell when it opens a pull request file.
+    review_client: Option<PullRequestReviewClient>,
+    /// The pending review of each pull request opened in this panel. Kept across file
+    /// switches, revision reloads, failed submissions and Back, so no draft is lost.
+    review_drafts: HashMap<PullRequestKey, ReviewDrafts>,
+    /// The text field of each inline draft of the shown pull request, created on first render.
+    draft_inputs: HashMap<u64, (Entity<InputState>, Subscription)>,
+    /// The pull request `draft_inputs` and `summary_input` belong to.
+    draft_inputs_key: Option<PullRequestKey>,
+    /// The review summary field of the shown pull request.
+    summary_input: Option<(Entity<InputState>, Subscription)>,
+    /// A draft just started, whose field takes focus when it first renders.
+    focus_draft: Option<u64>,
     /// How the pull request file resolves Cmd-hover and Cmd-click definitions; `None` offers
     /// none. Set by the shell after it opens the file, cleared when the file closes.
     definitions: Option<PullRequestDefinitions>,
@@ -673,6 +715,12 @@ impl DiffPanel {
             review: None,
             review_epoch: 0,
             reply_inputs: HashMap::new(),
+            review_client: None,
+            review_drafts: HashMap::new(),
+            draft_inputs: HashMap::new(),
+            draft_inputs_key: None,
+            summary_input: None,
+            focus_draft: None,
             definitions: None,
             definition_hover: None,
             definition_ticket: 0,
@@ -913,6 +961,7 @@ impl DiffPanel {
         self.rebind_review(&source);
         if source.binary {
             self.install_files(vec![source.binary_file()], scope_key, None);
+            self.revalidate_review_drafts();
             self.load_review_threads(cx);
             cx.notify();
             return;
@@ -939,6 +988,7 @@ impl DiffPanel {
                 match file {
                     Ok(file) => {
                         panel.install_files(vec![file], scope_key, None);
+                        panel.revalidate_review_drafts();
                         panel.load_review_threads(cx);
                     }
                     Err(error) => {
@@ -1002,8 +1052,11 @@ impl DiffPanel {
     /// Rebuilds the list rows for the loaded files and view mode, and resets the list to the top.
     fn rebuild_rows(&mut self) {
         let threads = self.review.as_ref().map(ReviewThreadsState::load_state);
+        let extras = self.review_row_extras();
         let (rows, starts) = match &self.state {
-            DiffLoadState::Loaded(files) => build_rows_with_threads(files, self.view_mode, threads),
+            DiffLoadState::Loaded(files) => {
+                build_rows_with_threads(files, self.view_mode, threads, &extras)
+            }
             _ => (Vec::new(), Vec::new()),
         };
         self.list_state
@@ -2309,7 +2362,14 @@ impl DiffPanel {
                 // A unified row reads as the head: context rows take the right side.
                 let cell = CodeCell::new(file, hunk, line, ReviewSide::Right);
                 let code = self.code_text(cell, diff_line, spans, cx);
-                unified_line_row_with(diff_line, code, &pal, &mono, self.word_wrap)
+                // A removed row's line is on the base side; any other row reads as the head.
+                let side = if diff_line.kind == DiffLineKind::Removed {
+                    ReviewSide::Left
+                } else {
+                    ReviewSide::Right
+                };
+                let comment = self.gutter_comment(file, hunk, line, side, cx);
+                unified_line_row_with(diff_line, code, &pal, &mono, self.word_wrap, comment)
             }
             DiffRow::Split {
                 file,
@@ -2329,12 +2389,13 @@ impl DiffPanel {
                     let Some((i, line)) =
                         idx.and_then(|i| diff_hunk.lines.get(i).map(|line| (i, line)))
                     else {
-                        return split_side_with(None, &pal, &mono, word_wrap);
+                        return split_side_with(None, &pal, &mono, word_wrap, None);
                     };
                     let spans = highlight.spans(hunk, i);
                     let cell = CodeCell::new(file, hunk, i, review_side);
                     let code = self.code_text(cell, line, spans, cx);
-                    split_side_with(Some((line, code)), &pal, &mono, word_wrap)
+                    let comment = self.gutter_comment(file, hunk, i, review_side, cx);
+                    split_side_with(Some((line, code)), &pal, &mono, word_wrap, comment)
                 };
                 let left = side(left, ReviewSide::Left);
                 let right = side(right, ReviewSide::Right);
@@ -2348,6 +2409,8 @@ impl DiffPanel {
             }
             DiffRow::Thread { slot, .. } => self.render_thread_row(slot, &pal, window, cx),
             DiffRow::ThreadsStatus { .. } => self.render_threads_status(&pal, cx),
+            DiffRow::Draft { id, .. } => self.render_draft_row(id, &pal, window, cx),
+            DiffRow::Review { .. } => self.render_review_card(&pal, window, cx),
             DiffRow::FileEnd { file } => {
                 let last = file + 1 >= files.len();
                 div()
@@ -2579,7 +2642,32 @@ pub fn unified_line_row(
     word_wrap: bool,
 ) -> AnyElement {
     let code = styled_diff_line(&line.text, spans).into_any_element();
-    unified_line_row_with(line, code, pal, mono, word_wrap)
+    unified_line_row_with(line, code, pal, mono, word_wrap, None)
+}
+
+/// A line-number gutter that starts an inline review comment on its line when clicked.
+pub(crate) struct GutterComment {
+    pub(crate) ax: String,
+    pub(crate) label: String,
+    pub(crate) on_click: Box<dyn Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App)>,
+}
+
+impl GutterComment {
+    /// `gutter`, clickable when `comment` is set.
+    fn attach(gutter: gpui_kit::Div, comment: Option<Self>, pal: &DiffPalette) -> AnyElement {
+        let Some(comment) = comment else {
+            return gutter.into_any_element();
+        };
+        let hover_bg = pal.separator_bg;
+        gutter
+            .id(SharedString::from(comment.ax.clone()))
+            .a11y_button(comment.ax, comment.label)
+            .test_support()
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(comment.on_click)
+            .into_any_element()
+    }
 }
 
 /// [`unified_line_row`] with its code already built.
@@ -2589,6 +2677,7 @@ fn unified_line_row_with(
     pal: &DiffPalette,
     mono: &SharedString,
     word_wrap: bool,
+    comment: Option<GutterComment>,
 ) -> AnyElement {
     let (row_bg, gutter_bg, sign, sign_color) = match line.kind {
         DiffLineKind::Added => (
@@ -2632,6 +2721,7 @@ fn unified_line_row_with(
                 .text_color(pal.gutter_fg)
                 .child(new_no),
         );
+    let gutter = GutterComment::attach(gutter, comment, pal);
 
     let mut row = h_flex()
         .w_full()
@@ -2669,6 +2759,7 @@ fn split_side_with(
     pal: &DiffPalette,
     mono: &SharedString,
     word_wrap: bool,
+    comment: Option<GutterComment>,
 ) -> AnyElement {
     let Some((line, code)) = line else {
         return h_flex()
@@ -2722,36 +2813,35 @@ fn split_side_with(
     if let Some(bg) = row_bg {
         side = side.bg(bg);
     }
-    side.child(
-        div()
-            .w(px(38.0))
-            .flex_shrink_0()
-            .pr(px(6.0))
-            .border_r_1()
-            .border_color(pal.divider)
-            .when_some(gutter_bg, |el, bg| el.bg(bg))
-            .text_right()
-            .text_color(pal.gutter_fg)
-            .child(line_no),
-    )
-    .child(
-        div()
-            .w(px(16.0))
-            .flex_shrink_0()
-            .text_center()
-            .text_color(sign_color)
-            .child(sign),
-    )
-    .child(
-        div()
-            .flex_1()
-            .min_w_0()
-            .pr(px(8.0))
-            .when(!word_wrap, |el| el.overflow_hidden().whitespace_nowrap())
-            .text_color(pal.code_fg)
-            .child(code),
-    )
-    .into_any_element()
+    let gutter = div()
+        .w(px(38.0))
+        .flex_shrink_0()
+        .pr(px(6.0))
+        .border_r_1()
+        .border_color(pal.divider)
+        .when_some(gutter_bg, |el, bg| el.bg(bg))
+        .text_right()
+        .text_color(pal.gutter_fg)
+        .child(line_no);
+    side.child(GutterComment::attach(gutter, comment, pal))
+        .child(
+            div()
+                .w(px(16.0))
+                .flex_shrink_0()
+                .text_center()
+                .text_color(sign_color)
+                .child(sign),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .pr(px(8.0))
+                .when(!word_wrap, |el| el.overflow_hidden().whitespace_nowrap())
+                .text_color(pal.code_fg)
+                .child(code),
+        )
+        .into_any_element()
 }
 
 /// Renders one diff line with syntect [`HighlightSpan`] runs via `StyledText`.

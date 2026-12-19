@@ -76,6 +76,7 @@ pub(crate) mod header;
 #[cfg(feature = "panel-web-toolbar")]
 use conn_panel_web_toolbar as web_toolbar;
 pub(crate) mod mission_control;
+mod pull_request_review;
 mod task_agent_overlay;
 pub(crate) use conn_panel_terminal as terminal;
 pub(crate) use conn_panel_terminal::target as terminal_target;
@@ -552,6 +553,10 @@ pub struct RightPanel {
     /// environment's connection.
     #[cfg(test)]
     pull_request_definitions_for_test: Option<diff::PullRequestDefinitionLookup>,
+    /// Tests submit pull request reviews through this instead of the live Orbit Hub;
+    /// without it they have no Hub client.
+    #[cfg(test)]
+    pull_request_review_for_test: Option<diff::PullRequestReviewClient>,
     device: Option<Entity<DevicePanel>>,
     /// Environments the Device panel probes for Mac VM screens, handed over when it mounts.
     screen_candidates: Vec<device::ScreenCandidate>,
@@ -825,6 +830,8 @@ impl RightPanel {
             pull_request_threads_for_test: None,
             #[cfg(test)]
             pull_request_definitions_for_test: None,
+            #[cfg(test)]
+            pull_request_review_for_test: None,
             device: None,
             screen_candidates: Vec::new(),
             server_config: None,
@@ -3139,11 +3146,14 @@ impl RightPanel {
             new_path: target.file.new_path.clone(),
             binary: target.file.binary,
         };
+        let reviews = self.pull_request_review_client();
         self.ensure_diff(cx)
             .update(cx, |p, cx| {
-                p.open_pull_request_review(source, loader, threads, cx)
+                p.open_pull_request_review(source, loader, threads, cx)?;
+                p.set_pull_request_review_client(reviews, cx);
+                Ok(())
             })
-            .map_err(|_| {
+            .map_err(|_: diff::InvalidPullRequestSource| {
                 PullRequestCodeRefusal::Invalid("file paths do not match the change type")
             })?;
         // A second request while the first shows keeps the first caller to return to.
@@ -3183,6 +3193,15 @@ impl RightPanel {
                 Some(diff::PullRequestThreadsLoader::station(connection)),
             )
         })
+    }
+
+    /// Where the shown pull request file submits reviews: Orbit Hub's review route on the
+    /// shared `conn-orbit` client. The Hub project is looked up from the pull request itself.
+    fn pull_request_review_client(&self) -> Option<diff::PullRequestReviewClient> {
+        #[cfg(test)]
+        return self.pull_request_review_for_test.clone();
+        #[cfg(not(test))]
+        pull_request_review::HubReviews::live()
     }
 
     /// The threads a pull request file may resolve definitions in: the shown thread, when its
@@ -3304,6 +3323,23 @@ impl RightPanel {
         loader: diff::PullRequestThreadsLoader,
     ) {
         self.pull_request_threads_for_test = Some(loader);
+    }
+
+    /// Submits pull request reviews through `client` instead of the live Orbit Hub, for tests.
+    #[cfg(test)]
+    pub(crate) fn set_pull_request_review_for_test(
+        &mut self,
+        client: diff::PullRequestReviewClient,
+    ) {
+        self.pull_request_review_for_test = Some(client);
+    }
+
+    /// A review client on `transport` through the app's real Hub adapter, for tests.
+    #[cfg(test)]
+    pub(crate) fn hub_reviews_over_for_test(
+        transport: std::sync::Arc<dyn conn_desktop::orbit::GatewayTransport>,
+    ) -> diff::PullRequestReviewClient {
+        pull_request_review::HubReviews::over(transport)
     }
 
     /// Resolves pull request definitions through `lookup` as the owning environment's
