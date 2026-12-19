@@ -212,6 +212,14 @@ pub(crate) struct HubProjectSync {
 }
 
 impl HubProjectSync {
+    /// The Hub identity and account the last profile fetch confirmed, `None` before one did or
+    /// after a sign-out: the account scope brief submissions are kept under.
+    pub(crate) fn confirmed_scope(&self) -> Option<(&str, &str)> {
+        self.confirmed
+            .as_ref()
+            .map(|who| (who.hub.as_str(), who.account.as_str()))
+    }
+
     /// The reader to start a read with. Builds the live reader on first use; `None` when the
     /// Gateway client cannot be built (or, in tests, none was installed).
     pub(crate) fn reader(&mut self) -> Option<ProjectSyncReader> {

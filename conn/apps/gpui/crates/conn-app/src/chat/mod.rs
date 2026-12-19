@@ -13,6 +13,9 @@ mod background_work;
 mod brief_proposal;
 #[cfg(test)]
 pub(crate) use self::brief_proposal::{BriefCardModel, ProposedWork};
+pub(crate) use self::brief_proposal::{
+    BriefKey, BriefSubmissionView, BriefSubmitStatus, SavedBriefTask, draft_submission, source_link,
+};
 #[cfg(all(test, target_os = "macos"))]
 mod bottom_gap_tests;
 mod cache;
@@ -293,9 +296,29 @@ pub(crate) enum ChatEvent {
         thread_id: String,
         environment_id: Option<String>,
     },
-    /// Open an Orbit task in the Tasks panel (an Orbit task card).
+    /// Open an Orbit task in the Tasks panel (an Orbit task card, or a brief proposal's saved
+    /// or conflicting task).
     OpenTask {
         task_id: i64,
+    },
+    /// Save draft (`start: false`), Save and start (`start: true`), or Retry of the brief proposal
+    /// `item` in `thread_id`. The app decides what goes out: a new draft, or exactly the request
+    /// it sent before, with the same `submission_id`.
+    SubmitBrief {
+        thread_id: String,
+        item: String,
+        start: bool,
+    },
+    /// Discard and start over: forget the proposal's unanswered or conflicting submission, unlock
+    /// its editor, and give the next one a new `submission_id`.
+    DiscardBriefSubmission {
+        thread_id: String,
+        item: String,
+    },
+    /// Open the thread a saved brief proposal's draft names as its source, after checking access.
+    OpenBriefSource {
+        thread_id: String,
+        item: String,
     },
     /// Fork the thread from a completed assistant response's run (`thread.fork`).
     ForkFromRun {
@@ -614,6 +637,8 @@ pub(crate) struct ChatView {
     /// Brief proposal edits, in memory only, by thread and proposal item. They outlive a thread
     /// switch and go on Cancel.
     brief_edits: HashMap<brief_proposal::BriefKey, brief_proposal::BriefEdit>,
+    /// Brief proposal submissions the app pushed, for the active account, by thread and item.
+    brief_submissions: HashMap<brief_proposal::BriefKey, brief_proposal::BriefSubmissionView>,
     /// MCP sign-in cards the user opened, by entry id.
     mcp_sign_in_cards: HashMap<String, mcp_sign_in::McpSignInCard>,
     mcp_sign_in_attempts: u64,
@@ -926,6 +951,7 @@ impl ChatView {
             secret_forms: HashMap::new(),
             brief_proposals: HashMap::new(),
             brief_edits: HashMap::new(),
+            brief_submissions: HashMap::new(),
             mcp_sign_in_cards: HashMap::new(),
             mcp_sign_in_attempts: 0,
             mcp_sign_ins: conn_state::McpSignIns::default(),
@@ -1176,7 +1202,6 @@ impl ChatView {
     }
 
     /// Whether the chat shows the conversation only, without the composer lane.
-    #[cfg(any(test, feature = "automation"))]
     pub(crate) fn is_read_only(&self) -> bool {
         self.read_only
     }

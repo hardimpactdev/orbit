@@ -8,7 +8,10 @@
 use gpui_kit::Context;
 
 use super::ConnApp;
-use crate::chat::thread_links::{ThreadDirectory, ThreadLink, fingerprint, format_thread_link};
+use super::brief_submit::SubmissionScope;
+use crate::chat::thread_links::{
+    ThreadDirectory, ThreadLink, fingerprint, format_thread_link, parse_thread_link,
+};
 
 /// What a thread link's environment id names on this machine.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -162,6 +165,74 @@ impl ConnApp {
             return true;
         }
         self.activate_thread(&link.thread_id, link.environment_id.as_deref(), cx)
+    }
+
+    /// Opens the source thread a saved task or brief proposal names (`source_link`), checking
+    /// access again first: the account `scope` the link was saved under must still be the
+    /// active one, its environment must still be one this Mac reaches, and the thread must be
+    /// in the live shell or its environment connected now. A refusal says why in the chat and
+    /// opens nothing.
+    pub(crate) fn open_source_thread(
+        &mut self,
+        source_link: &str,
+        scope: &SubmissionScope,
+        cx: &mut Context<'_, Self>,
+    ) -> Result<(), String> {
+        let checked = self.check_source_access(source_link, scope);
+        let opened = checked.and_then(|link| {
+            if self.open_thread_link(&link, cx) {
+                Ok(())
+            } else {
+                Err("The source thread could not be opened.".to_owned())
+            }
+        });
+        if let Err(message) = &opened {
+            self.show_link_refusal(message.clone(), cx);
+        }
+        opened
+    }
+
+    /// The source link, its environment named by Orbit target id, once access checks out.
+    fn check_source_access(
+        &self,
+        source_link: &str,
+        scope: &SubmissionScope,
+    ) -> Result<ThreadLink, String> {
+        if *scope != self.submission_scope() {
+            return Err(
+                "The Orbit account changed since this draft was saved, so its source thread was not opened."
+                    .to_owned(),
+            );
+        }
+        let link = parse_thread_link(source_link)
+            .ok_or_else(|| "The draft's source is not a thread link.".to_owned())?;
+        let environment = link
+            .environment_id
+            .clone()
+            .ok_or_else(|| "The draft's source names no environment.".to_owned())?;
+        let environment = match self.link_environment(&environment) {
+            LinkEnvironment::Primary => environment,
+            LinkEnvironment::Target(target) => target,
+            LinkEnvironment::Unknown => {
+                return Err(
+                    "This account no longer reaches the environment of the source thread."
+                        .to_owned(),
+                );
+            }
+        };
+        if let Some(message) = self.passive_link_blocked(&environment) {
+            return Err(message);
+        }
+        let link = ThreadLink {
+            environment_id: Some(environment.clone()),
+            thread_id: link.thread_id,
+        };
+        let live = self.thread_link_directory().resolve(&link).is_some()
+            || self.linked_connection(&environment).is_some();
+        if !live {
+            return Err("The source thread is no longer available to this account.".to_owned());
+        }
+        Ok(link)
     }
 
     /// Shows why a link did not open, in the chat the user clicked it in.
