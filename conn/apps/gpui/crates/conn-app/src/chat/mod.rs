@@ -34,7 +34,8 @@ mod composer_state;
 pub(crate) use self::composer_state::{
     APPROVAL_FEEDBACK_PLAIN_TEXT, APPROVAL_REDIRECT_RETRY, ApprovalSendPlan, HeldDraft, RefEntry,
     ThreadWorkspace, approval_arrived, approval_redirect_notice, branch_selection_target,
-    local_branch_name_from_remote_ref, plan_approval_send, previous_worktree,
+    local_branch_name_from_remote_ref, new_thread_draft_key, plan_approval_send, previous_worktree,
+    thread_draft_key,
 };
 mod diagram;
 pub(crate) mod diagram_viewer;

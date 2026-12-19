@@ -195,6 +195,47 @@ impl ConnApp {
         )
     }
 
+    /// Whether the shown thread still waits for a history read (a jump or one in flight).
+    pub(in crate::app) fn history_busy(&self) -> bool {
+        self.threads.history.destination.is_some() || self.threads.history.flight.is_some()
+    }
+
+    /// Makes `saved` the only parked reading positions: a thread it leaves out opens at its
+    /// latest messages.
+    pub(in crate::app) fn replace_reading_positions(&mut self, saved: &[SavedReadingPosition]) {
+        self.threads.history.positions.clear();
+        self.seed_reading_positions(saved);
+    }
+
+    /// Moves the shown thread to where `saved` has its reader, or to its latest messages when
+    /// `saved` has none for it: an update handover's last word on where the reader is.
+    pub(in crate::app) fn return_shown_thread(
+        &mut self,
+        saved: &[SavedReadingPosition],
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(key) = self.threads.history.shown.clone() else {
+            return;
+        };
+        let read = saved
+            .iter()
+            .find(|p| p.environment == key.0 && p.thread_id == key.1 && p.offset_px.is_finite())
+            .map_or(Read::Latest, |p| {
+                Read::Return(ReadingPosition {
+                    item: p.item.clone(),
+                    offset: px(p.offset_px),
+                })
+            });
+        self.threads.history.positions.remove(&key);
+        self.cancel_history();
+        self.threads.history.retry = None;
+        self.chat
+            .update(cx, |chat, cx| chat.history_error(false, cx));
+        self.threads.history.destination = Some(read);
+        self.restore_history(cx);
+        self.sync_chat(cx);
+    }
+
     /// Parks the reading positions a saved session kept (newest first), so opening any of those
     /// threads returns to where the reader was, the restored thread included.
     pub(in crate::app) fn seed_reading_positions(&mut self, saved: &[SavedReadingPosition]) {

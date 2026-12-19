@@ -3,7 +3,10 @@
 //! the panels hold is `conn_state::ThreadPanels`; this file reads and writes it, with the
 //! environment id the primary server reported last.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use conn_state::SavedThreadPanels;
@@ -29,7 +32,8 @@ pub(super) fn thread_panels_file_path() -> Option<PathBuf> {
 /// A write on the background executor and the layout it writes.
 struct InFlight {
     layout: SavedThreadPanels,
-    done: Shared<Task<bool>>,
+    /// `None` when a newer write of the file landed first.
+    done: Shared<Task<Option<bool>>>,
 }
 
 /// The panels' saving state. One write runs at a time; what changes meanwhile follows it.
@@ -87,6 +91,31 @@ impl ConnApp {
         }
     }
 
+    /// Reads the panels an update handover's outgoing app wrote last, and puts them in place
+    /// of this copy's, the shown thread's too, when they differ.
+    pub(super) fn reload_thread_panels(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(mut saved) = self
+            .panel_saves
+            .path
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|json| SavedThreadPanels::from_json(&json))
+        else {
+            return;
+        };
+        normalize_retired_panel_tabs(&mut saved);
+        if self.current_thread_panels(cx) == saved {
+            return;
+        }
+        self.primary_environment = saved.primary_environment.clone();
+        self.panel_saves.written = Some(saved.clone());
+        for (id, url) in self.thread_panels.restore_replacing(saved) {
+            self.right_panel
+                .update(cx, |panel, cx| panel.restore_browser(id, url, cx));
+        }
+        self.sync_chat(cx);
+    }
+
     /// Writes every thread's panel a little after the last change, off the UI thread.
     pub(super) fn save_thread_panels(&mut self, cx: &mut Context<'_, Self>) {
         self.schedule_thread_panel_save(THREAD_PANEL_SAVE_DELAY, cx);
@@ -97,21 +126,32 @@ impl ConnApp {
     /// before relaunching for an update).
     pub(super) fn flush_thread_panels_sync(&mut self, cx: &gpui_kit::App) {
         self.panel_saves.scheduled = None;
-        let Some(path) = self.panel_saves.path.clone() else {
+        let Some(path) = self
+            .panel_saves
+            .path
+            .clone()
+            .filter(|_| crate::handover::saves_allowed())
+        else {
             return;
         };
         let layout = self.current_thread_panels(cx);
-        if self.panel_saves.written.as_ref() == Some(&layout) {
+        // A write in flight may hold another layout (A, then B in flight, then A again).
+        if self.panel_saves.in_flight.is_none()
+            && self.panel_saves.written.as_ref() == Some(&layout)
+        {
             return;
         }
-        if write_layout(&path, &layout.to_json()) {
+        if write_layout_in_order(&path, &layout.to_json(), next_write()) == Some(true) {
             self.panel_saves.written = Some(layout);
             self.panel_saves.dirty = false;
         }
     }
 
     fn schedule_thread_panel_save(&mut self, delay: Duration, cx: &mut Context<'_, Self>) {
-        if self.panel_saves.path.is_none() || self.panel_saves.quitting {
+        if self.panel_saves.path.is_none()
+            || self.panel_saves.quitting
+            || !crate::handover::saves_allowed()
+        {
             return;
         }
         self.panel_saves.scheduled = Some(cx.spawn(async move |this, cx| {
@@ -138,7 +178,7 @@ impl ConnApp {
         let Some(path) = self.panel_saves.path.clone() else {
             return;
         };
-        if self.panel_saves.quitting {
+        if self.panel_saves.quitting || !crate::handover::saves_allowed() {
             return;
         }
         if self.panel_saves.in_flight.is_some() {
@@ -150,12 +190,13 @@ impl ConnApp {
             return;
         }
         let json = layout.to_json();
+        let generation = next_write();
         #[cfg(test)]
         let writes = std::sync::Arc::clone(&self.panel_saves.writes);
         let done = cx
             .background_executor()
             .spawn(async move {
-                let ok = write_layout(&path, &json);
+                let ok = write_layout_in_order(&path, &json, generation);
                 #[cfg(test)]
                 writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 ok
@@ -176,11 +217,13 @@ impl ConnApp {
     fn finish_thread_panel_write(
         &mut self,
         layout: SavedThreadPanels,
-        ok: bool,
+        landed: Option<bool>,
         cx: &mut Context<'_, Self>,
     ) {
         self.panel_saves.in_flight = None;
-        if ok {
+        // A superseded write leaves `written` to the newer one.
+        let ok = landed.unwrap_or(true);
+        if landed == Some(true) {
             self.panel_saves.written = Some(layout);
         }
         if std::mem::take(&mut self.panel_saves.dirty) {
@@ -199,7 +242,11 @@ impl ConnApp {
     ) -> impl std::future::Future<Output = ()> + use<> {
         self.panel_saves.quitting = true;
         self.panel_saves.scheduled = None;
-        let path = self.panel_saves.path.clone();
+        let path = self
+            .panel_saves
+            .path
+            .clone()
+            .filter(|_| crate::handover::saves_allowed());
         let latest = path.as_ref().map(|_| self.current_thread_panels(cx));
         let in_flight = self
             .panel_saves
@@ -213,12 +260,12 @@ impl ConnApp {
             };
             let mut on_disk = written;
             if let Some((layout, done)) = in_flight
-                && done.await
+                && done.await == Some(true)
             {
                 on_disk = Some(layout);
             }
             if on_disk.as_ref() != Some(&latest) {
-                write_layout(&path, &latest.to_json());
+                write_layout_in_order(&path, &latest.to_json(), next_write());
             }
         }
     }
@@ -364,6 +411,29 @@ fn normalize_retired_panel_tabs(saved: &mut SavedThreadPanels) {
 }
 
 /// Writes `json` with an atomic rename; `true` once it landed.
+/// Each panels file's newest write so far.
+static NEWEST_WRITE: Mutex<Option<HashMap<PathBuf, u64>>> = Mutex::new(None);
+static WRITE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn next_write() -> u64 {
+    WRITE_GENERATION.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+/// Writes `json` unless a newer write of `path` landed already (a background write that runs
+/// after a synchronous flush): `None` then, else whether it landed. Writes run one at a time,
+/// so a flush returns after any write in flight.
+fn write_layout_in_order(path: &Path, json: &str, generation: u64) -> Option<bool> {
+    let mut newest = NEWEST_WRITE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let newest = newest.get_or_insert_with(HashMap::new);
+    if newest.get(path).is_some_and(|newest| *newest > generation) {
+        return None;
+    }
+    newest.insert(path.to_owned(), generation);
+    Some(write_layout(path, json))
+}
+
 fn write_layout(path: &Path, json: &str) -> bool {
     match conn_ui::prefs::write_private_file(path, json) {
         Ok(()) => true,

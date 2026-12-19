@@ -904,3 +904,149 @@ fn scrolling_or_focusing_before_sync_wins_over_the_saved_view(cx: &mut TestAppCo
     assert_eq!(again.sidebar_scroll_y, Some(-40.0));
     assert_eq!(again.focused_surface, None, "the search field is not saved");
 }
+
+/// The new copy of an update handover started on `thread-05` with `stale draft` and a parked
+/// anchor in `thread-12`; the outgoing app then wrote `final draft` and sent GO.
+fn handover_guest(
+    cx: &mut TestAppContext,
+    dir: &std::path::Path,
+) -> (AnyWindowHandle, Entity<ConnApp>, PathBuf) {
+    let path = dir.join("session_state.json");
+    let drafts = dir.join("drafts.json");
+    let session = SessionState {
+        selected_thread_id: Some("thread-05".to_owned()),
+        reading_positions: vec![SavedReadingPosition {
+            environment: String::new(),
+            thread_id: "thread-12".to_owned(),
+            item: "u-5".to_owned(),
+            offset_px: 4.0,
+        }],
+        ..SessionState::default()
+    };
+    write_thread_draft(&drafts, "stale draft");
+    let (window, app) = mount_with_session(cx, session, Some(path));
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_drafts_path_for_test(drafts.clone());
+            app.restore_saved_drafts_for_test(cx);
+            deliver_many_threads(app, cx);
+            app.set_thread_for_test("thread-05".to_owned(), long_thread("thread-05"), cx);
+        });
+    });
+    render(cx, window);
+    (window, app, drafts)
+}
+
+fn write_thread_draft(path: &std::path::Path, text: &str) {
+    let file = json!({
+        "version": 1,
+        "drafts": [],
+        "slots": [],
+        "threads": [["thread-05", { "text": text, "attachments": [] }]],
+    });
+    std::fs::write(path, file.to_string()).expect("write drafts");
+}
+
+fn go_take_over(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    app: &Entity<ConnApp>,
+    go: &crate::handover::Go,
+) {
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| app.take_over(Some(go), window, cx));
+    })
+    .expect("take over");
+    render(cx, window);
+}
+
+#[gpui_kit::test]
+fn a_handover_takes_the_outgoing_apps_last_view_of_the_same_thread(cx: &mut TestAppContext) {
+    let _state = crate::handover::TestHandover::incoming();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (window, app, drafts) = handover_guest(cx, dir.path());
+    assert_eq!(draft_text(cx, &app), "stale draft");
+    assert_eq!(
+        reading_position(cx, &app),
+        None,
+        "the guest opened at the bottom"
+    );
+
+    // During the warm-up the user edited the draft, scrolled up, selected and focused.
+    write_thread_draft(&drafts, "final draft");
+    let go = crate::handover::Go {
+        selected_thread_id: Some("thread-05".to_owned()),
+        reading_positions: vec![SavedReadingPosition {
+            environment: String::new(),
+            thread_id: "thread-05".to_owned(),
+            item: "u-3".to_owned(),
+            offset_px: 6.0,
+        }],
+        sidebar_scroll_y: Some(-100.0),
+        composer_selection: Some(SavedSelection {
+            environment: String::new(),
+            thread_id: "thread-05".to_owned(),
+            start: 0,
+            end: 5,
+        }),
+        focused_surface: Some(FocusedSurface::Composer),
+        ..crate::handover::Go::default()
+    };
+    go_take_over(cx, window, &app, &go);
+    assert_eq!(
+        draft_text(cx, &app),
+        "final draft",
+        "the live draft is replaced"
+    );
+    assert_eq!(composer_selection(cx, &app), 0..5);
+    assert!(composer_focused(cx, window, &app));
+    let scroll = cx.read(|cx| f32::from(app.read(cx).sidebar_tree.scroll().offset().y));
+    assert!((scroll + 100.0).abs() < 0.5, "sidebar scroll {scroll}");
+    assert_eq!(
+        reading_position(cx, &app).map(|position| position.item),
+        Some("u-3".to_owned()),
+        "the shown thread moves to GO's reading position"
+    );
+
+    // GO left thread-12 out (read back to the bottom): its stale anchor is gone.
+    open_thread(cx, window, &app, "thread-12");
+    assert_eq!(reading_position(cx, &app), None);
+}
+
+#[gpui_kit::test]
+fn a_handover_switches_to_the_outgoing_apps_thread_and_clears_its_draft(cx: &mut TestAppContext) {
+    let _state = crate::handover::TestHandover::incoming();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (window, app, drafts) = handover_guest(cx, dir.path());
+    // The user emptied thread-05's draft and moved to thread-09.
+    std::fs::write(
+        &drafts,
+        json!({ "version": 1, "drafts": [], "slots": [], "threads": [] }).to_string(),
+    )
+    .expect("write drafts");
+    let go = crate::handover::Go {
+        selected_thread_id: Some("thread-09".to_owned()),
+        ..crate::handover::Go::default()
+    };
+    go_take_over(cx, window, &app, &go);
+    assert_eq!(
+        cx.read(|cx| app.read(cx).layout.selected_thread_id.clone()),
+        Some("thread-09".to_owned())
+    );
+    open_thread(cx, window, &app, "thread-05");
+    assert_eq!(draft_text(cx, &app), "", "the emptied draft stays empty");
+}
+
+#[gpui_kit::test]
+fn a_handover_to_a_thread_not_listed_yet_still_replaces_the_live_draft(cx: &mut TestAppContext) {
+    let _state = crate::handover::TestHandover::incoming();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (window, app, drafts) = handover_guest(cx, dir.path());
+    write_thread_draft(&drafts, "final draft");
+    let go = crate::handover::Go {
+        selected_thread_id: Some("thread-later".to_owned()),
+        ..crate::handover::Go::default()
+    };
+    go_take_over(cx, window, &app, &go);
+    assert_eq!(draft_text(cx, &app), "final draft");
+}

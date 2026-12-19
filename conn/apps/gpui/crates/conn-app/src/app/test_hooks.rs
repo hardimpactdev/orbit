@@ -356,7 +356,7 @@ impl ConnApp {
 
     /// Reads the drafts file back in, as a start does.
     pub(crate) fn restore_saved_drafts_for_test(&mut self, cx: &mut Context<'_, Self>) {
-        self.restore_saved_drafts(cx);
+        let _ = self.restore_saved_drafts(cx);
         cx.notify();
     }
 

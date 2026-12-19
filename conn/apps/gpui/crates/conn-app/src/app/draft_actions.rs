@@ -451,23 +451,32 @@ impl ConnApp {
     }
 
     /// Parks the drafts saved by the last run, with their text and attachments.
-    pub(super) fn restore_saved_drafts(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(mut saved) = self
+    /// Returns every draft read, by composer key, so an update handover can replace the live one
+    /// (the composer keeps the draft it shows).
+    pub(super) fn restore_saved_drafts(
+        &mut self,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<HashMap<String, DraftContent>> {
+        let mut saved = self
             .drafts_path
             .as_deref()
-            .and_then(crate::drafts::load_saved_drafts)
-        else {
-            return;
-        };
+            .and_then(crate::drafts::load_saved_drafts)?;
+        let mut read = HashMap::new();
         for (thread_id, content) in saved.take_threads() {
+            read.insert(crate::chat::thread_draft_key(&thread_id), content.clone());
             self.chat.update(cx, |chat, cx| {
                 chat.restore_thread_draft(&thread_id, content, cx)
             });
         }
         for (draft_id, content) in self.drafts.restore(saved) {
+            read.insert(
+                crate::chat::new_thread_draft_key(&draft_id),
+                content.clone(),
+            );
             self.chat
                 .update(cx, |chat, cx| chat.restore_draft(&draft_id, content, cx));
         }
+        Some(read)
     }
 
     /// Drops parked drafts nothing opens and that hold nothing, then saves the drafts file when
@@ -492,7 +501,13 @@ impl ConnApp {
             }
         });
         self.drafts.drop_unreachable(|id| with_content.contains(id));
-        let Some(path) = &self.drafts_path else {
+        // A handover guest reads the outgoing app's drafts at takeover; after handing over,
+        // the new copy owns the file.
+        let Some(path) = self
+            .drafts_path
+            .as_ref()
+            .filter(|_| crate::handover::saves_allowed())
+        else {
             return;
         };
         let Some(json) = self
@@ -521,7 +536,9 @@ impl ConnApp {
                 .get_or_init(|| Mutex::new(()))
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if WRITE_GEN.load(Ordering::Acquire) != generation {
+            // Tests write in order on their own thread, each to its own file; another test's
+            // newer generation says nothing about this one.
+            if !cfg!(test) && WRITE_GEN.load(Ordering::Acquire) != generation {
                 return;
             }
             match conn_ui::prefs::write_private_file(path, &json) {

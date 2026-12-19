@@ -534,6 +534,14 @@ impl IsolatedSurface {
         self.load_state.failure()
     }
 
+    /// The frame on screen now, so a placeholder can stand in for this page elsewhere.
+    #[must_use]
+    pub fn drawn_frame(&self) -> Option<Arc<RenderImage>> {
+        self.rendered_frame
+            .as_ref()
+            .map(|(_, image)| Arc::clone(image))
+    }
+
     /// Takes one stamped report of Chromium's main-frame load callbacks, as the view's callbacks
     /// deliver them on the main thread, and tells the owner what changed.
     fn apply_load_report(&mut self, report: LoadReport, cx: &mut Context<'_, Self>) {

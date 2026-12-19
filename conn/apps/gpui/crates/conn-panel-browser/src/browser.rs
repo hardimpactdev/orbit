@@ -981,6 +981,20 @@ impl BrowserPanel {
         self.current_url()
     }
 
+    /// The frame on screen now, so a placeholder can stand in for this page elsewhere.
+    #[must_use]
+    pub fn drawn_frame(&self) -> Option<Arc<RenderImage>> {
+        self.rendered_frame
+            .as_ref()
+            .map(|(_, image)| Arc::clone(image))
+    }
+
+    /// Whether the page shows its load error instead of a frame.
+    #[must_use]
+    pub fn shows_load_error(&self) -> bool {
+        self.page_load_error().is_some()
+    }
+
     fn current_url(&self) -> String {
         self.view
             .borrow()

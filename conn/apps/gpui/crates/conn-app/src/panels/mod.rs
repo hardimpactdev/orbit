@@ -70,6 +70,8 @@ use conn_panel_files as files;
 pub(crate) use conn_panel_files::file_path;
 #[cfg(test)]
 mod file_icon_shots;
+mod handover_mask;
+pub(crate) use self::handover_mask::MaskIdentity;
 pub(crate) mod header;
 #[cfg(feature = "panel-web-toolbar")]
 use conn_panel_web_toolbar as web_toolbar;
@@ -544,6 +546,8 @@ pub struct RightPanel {
     surface_visible: bool,
     /// False when the shell draws the tab strip in its 44px glass header and the card fill.
     chrome: bool,
+    /// An update handover's last frame of the web surface shown first ([`handover_mask`]).
+    handover_mask: Option<handover_mask::HandoverMask>,
 }
 
 impl fmt::Debug for RightPanel {
@@ -780,6 +784,7 @@ impl RightPanel {
             server_config: None,
             chrome: true,
             surface_visible: false,
+            handover_mask: None,
         }
     }
 
@@ -3860,89 +3865,98 @@ impl Render for RightPanel {
 
         let card_bg = to_hsla(self.tokens.shell_card);
         let divider = to_hsla(self.tokens.shell_divider);
-        let body: AnyElement = match &self.tab {
-            RightPanelTab::Files | RightPanelTab::File => self.files.clone().into_any_element(),
-            RightPanelTab::Diff => {
-                let diff = self.ensure_diff(cx).into_any_element();
-                match self.render_pull_request_code_back(cx) {
-                    Some(bar) => v_flex()
-                        .size_full()
-                        .min_h_0()
-                        .child(bar)
-                        .child(div().flex_1().min_h_0().child(diff))
-                        .into_any_element(),
-                    None => diff,
-                }
-            }
-            RightPanelTab::Terminal => self.terminal.clone().into_any_element(),
-            RightPanelTab::Browser => {
-                if declarative_browser::is_enabled() {
-                    self.ensure_declarative_browser(window, cx)
-                        .into_any_element()
-                } else {
-                    match self.active_browser {
-                        Some(id) => self.ensure_browser(id, window, cx).into_any_element(),
-                        None => div().into_any_element(),
+        // During an update handover no Chromium surface mounts until the old process exits.
+        let deferred = self.deferred_web_surface();
+        let body: AnyElement = if let Some(placeholder) = deferred {
+            placeholder
+        } else {
+            match &self.tab {
+                RightPanelTab::Files | RightPanelTab::File => self.files.clone().into_any_element(),
+                RightPanelTab::Diff => {
+                    let diff = self.ensure_diff(cx).into_any_element();
+                    match self.render_pull_request_code_back(cx) {
+                        Some(bar) => v_flex()
+                            .size_full()
+                            .min_h_0()
+                            .child(bar)
+                            .child(div().flex_1().min_h_0().child(diff))
+                            .into_any_element(),
+                        None => diff,
                     }
                 }
-            }
-            RightPanelTab::Api => {
-                match self.ensure_addon_host(addons::API_CLIENT_ADDON_ID, window, cx) {
-                    Some(host) => host.into_any_element(),
-                    None => self.missing_addon_state(
-                        addons::API_CLIENT_ADDON_ID,
-                        "The API panel add-on is not installed.",
-                        cx,
-                    ),
+                RightPanelTab::Terminal => self.terminal.clone().into_any_element(),
+                RightPanelTab::Browser => {
+                    if declarative_browser::is_enabled() {
+                        self.ensure_declarative_browser(window, cx)
+                            .into_any_element()
+                    } else {
+                        match self.active_browser {
+                            Some(id) => self.ensure_browser(id, window, cx).into_any_element(),
+                            None => div().into_any_element(),
+                        }
+                    }
                 }
-            }
-            #[cfg(feature = "panel-database")]
-            RightPanelTab::Database => self.ensure_database(window, cx).into_any_element(),
-            #[cfg(not(feature = "panel-database"))]
-            RightPanelTab::Database => chrome::empty_state(
-                &self.tokens,
-                "The Database panel is not enabled in this build.",
-            )
-            .into_any_element(),
-            RightPanelTab::Mcp => match self.ensure_addon_host(addons::MCP_ADDON_ID, window, cx) {
-                Some(host) => host.into_any_element(),
-                None => self.missing_addon_state(
-                    addons::MCP_ADDON_ID,
-                    "The MCP panel add-on is not installed.",
-                    cx,
-                ),
-            },
-            RightPanelTab::Tasks => self.render_tasks_surface(window, cx),
-            RightPanelTab::PullRequests => self.render_pull_request_surface(true, window, cx),
-            RightPanelTab::LinkedItems => {
-                match self.ensure_addon_host(addons::LINKED_ITEMS_ADDON_ID, window, cx) {
-                    Some(host) => host.into_any_element(),
-                    None => self.missing_addon_state(
-                        addons::LINKED_ITEMS_ADDON_ID,
-                        "The Linked items panel add-on is not installed.",
-                        cx,
-                    ),
-                }
-            }
-            RightPanelTab::Device => self.ensure_device(window, cx).into_any_element(),
-            RightPanelTab::Addon(id) => {
-                let id = id.clone();
-                if id == addons::TASKS_ADDON_ID {
-                    self.render_tasks_surface(window, cx)
-                } else if id == addons::PULL_REQUEST_ADDON_ID {
-                    self.render_pull_request_surface(true, window, cx)
-                } else {
-                    match self.ensure_addon_host(&id, window, cx) {
+                RightPanelTab::Api => {
+                    match self.ensure_addon_host(addons::API_CLIENT_ADDON_ID, window, cx) {
                         Some(host) => host.into_any_element(),
                         None => self.missing_addon_state(
-                            &id,
-                            format!("Add-on panel \"{id}\" is not installed."),
+                            addons::API_CLIENT_ADDON_ID,
+                            "The API panel add-on is not installed.",
                             cx,
                         ),
                     }
                 }
+                #[cfg(feature = "panel-database")]
+                RightPanelTab::Database => self.ensure_database(window, cx).into_any_element(),
+                #[cfg(not(feature = "panel-database"))]
+                RightPanelTab::Database => chrome::empty_state(
+                    &self.tokens,
+                    "The Database panel is not enabled in this build.",
+                )
+                .into_any_element(),
+                RightPanelTab::Mcp => {
+                    match self.ensure_addon_host(addons::MCP_ADDON_ID, window, cx) {
+                        Some(host) => host.into_any_element(),
+                        None => self.missing_addon_state(
+                            addons::MCP_ADDON_ID,
+                            "The MCP panel add-on is not installed.",
+                            cx,
+                        ),
+                    }
+                }
+                RightPanelTab::Tasks => self.render_tasks_surface(window, cx),
+                RightPanelTab::PullRequests => self.render_pull_request_surface(true, window, cx),
+                RightPanelTab::LinkedItems => {
+                    match self.ensure_addon_host(addons::LINKED_ITEMS_ADDON_ID, window, cx) {
+                        Some(host) => host.into_any_element(),
+                        None => self.missing_addon_state(
+                            addons::LINKED_ITEMS_ADDON_ID,
+                            "The Linked items panel add-on is not installed.",
+                            cx,
+                        ),
+                    }
+                }
+                RightPanelTab::Device => self.ensure_device(window, cx).into_any_element(),
+                RightPanelTab::Addon(id) => {
+                    let id = id.clone();
+                    if id == addons::TASKS_ADDON_ID {
+                        self.render_tasks_surface(window, cx)
+                    } else if id == addons::PULL_REQUEST_ADDON_ID {
+                        self.render_pull_request_surface(true, window, cx)
+                    } else {
+                        match self.ensure_addon_host(&id, window, cx) {
+                            Some(host) => host.into_any_element(),
+                            None => self.missing_addon_state(
+                                &id,
+                                format!("Add-on panel \"{id}\" is not installed."),
+                                cx,
+                            ),
+                        }
+                    }
+                }
             }
         };
+        let body = self.cover_with_handover_mask(body);
 
         let surface_label = header::panel_tab_label(&self.tab, &self.addons).to_owned();
         let surface_ax_id = gpui_kit::SharedString::from(format!(

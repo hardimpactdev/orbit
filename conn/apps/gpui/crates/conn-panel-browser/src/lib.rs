@@ -4,6 +4,7 @@
 
 pub mod addons;
 mod address;
+pub mod agent_calls;
 pub mod annotator_surfaces;
 #[cfg(feature = "panel-api")]
 pub mod api_send_guard;
