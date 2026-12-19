@@ -28,9 +28,9 @@ use uuid::Uuid;
 use crate::db;
 use crate::macos_signing::{LocalPrunePolicy, LocalPruneReport, prune_retained};
 
-use super::ArtifactKey;
 use super::config::{self, DEFAULT_MAX_RELEASES_PER_ARTIFACT, ReleaseStorageConfig};
 use super::s3::{ListedObject, S3Client};
+use super::{ArtifactKey, promotion};
 
 /// Default grace window before an unpinned release outside Top-N may be deleted (10 minutes).
 pub const DEFAULT_PRUNE_GRACE_WINDOW: Duration = Duration::from_secs(10 * 60);
@@ -718,11 +718,96 @@ pub(crate) async fn collect_protected_pins(
         )),
     }
 
+    // 8. Promoted release manifests: the active one, its rollback reference, and any whose baseline
+    //    publication is still in flight. Every artifact they approve keeps its revision.
+    match promoted_manifests().await {
+        Ok(manifests) => {
+            for manifest in manifests {
+                if let Err(err) = protect_manifest_artifacts(&manifest, &mut pins) {
+                    errors.push(err);
+                }
+            }
+        }
+        Err(err) => errors.push(format!(
+            "read promoted release manifests for prune pins: {err}"
+        )),
+    }
+
     if !errors.is_empty() {
         return Err(errors);
     }
 
     Ok(pins)
+}
+
+/// The active, rollback and in-flight promoted manifests, without duplicates.
+async fn promoted_manifests() -> Result<Vec<promotion::StoredManifest>, promotion::PromotionError> {
+    let mut manifests = Vec::new();
+    let mut seen = BTreeSet::new();
+    let pinned = [
+        promotion::active_manifest().await?,
+        promotion::rollback_manifest().await?,
+    ];
+    if let Some(active) = promotion::active().await?
+        && pinned[0].is_none()
+    {
+        return Err(promotion::PromotionError::Database(format!(
+            "the active promoted manifest {} is not stored",
+            active.active_sha256
+        )));
+    }
+    for manifest in pinned
+        .into_iter()
+        .flatten()
+        .chain(promotion::in_flight_manifests().await?)
+    {
+        if seen.insert(manifest.sha256.clone()) {
+            manifests.push(manifest);
+        }
+    }
+    Ok(manifests)
+}
+
+/// The release storage key of a promoted manifest's artifact, where the Hub keeps its distributable.
+fn manifest_artifact_key(artifact: &str) -> Option<ArtifactKey> {
+    match artifact {
+        "commander-darwin-arm64" => Some(ArtifactKey::MacosCommander),
+        "station-darwin-arm64" => Some(ArtifactKey::MacosStation),
+        "orbit-darwin-arm64" => Some(ArtifactKey::MacosOrbit),
+        "technician-darwin-arm64" => Some(ArtifactKey::MacosTechnician),
+        "station-linux-x86_64" => Some(ArtifactKey::LinuxStation),
+        _ => None,
+    }
+}
+
+/// Pins each artifact a promoted manifest approves: its build commit under its storage key (the
+/// signed distributable of an Apple signing input is stored at that commit) and its digest. A manifest
+/// that cannot be read fails the pin set closed.
+fn protect_manifest_artifacts(
+    manifest: &promotion::StoredManifest,
+    pins: &mut ProtectedPins,
+) -> Result<(), String> {
+    let refused = |why: &str| format!("promoted release manifest {}: {why}", manifest.sha256);
+    let value: Value =
+        serde_json::from_slice(&manifest.manifest).map_err(|_| refused("is not JSON"))?;
+    let artifacts = value["artifacts"]
+        .as_object()
+        .ok_or_else(|| refused("has no artifacts"))?;
+    for (name, entry) in artifacts {
+        let commit = entry["build"]["source_commit"]
+            .as_str()
+            .filter(|c| is_valid_source_commit(c))
+            .ok_or_else(|| refused(&format!("{name} has no build commit")))?;
+        let sha256 = entry["sha256"]
+            .as_str()
+            .filter(|d| is_sha256_hex(d))
+            .ok_or_else(|| refused(&format!("{name} has no SHA-256")))?;
+        pins.archive_sha256s.insert(sha256.to_owned());
+        if let Some(key) = manifest_artifact_key(name) {
+            pins.insert_scoped(&key.as_str(), commit);
+        }
+    }
+    Ok(())
 }
 
 fn delivery_app_id_artifact_key(app_id: &str) -> Option<ArtifactKey> {

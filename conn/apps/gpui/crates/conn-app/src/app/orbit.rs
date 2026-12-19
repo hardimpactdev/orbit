@@ -216,6 +216,7 @@ impl ConnApp {
                 let _ = this.update(cx, |app, cx| {
                     app.orbit.apply_fleet(fleet);
                     app.sync_linked_environments(cx);
+                    app.sync_screen_candidates(cx);
                     app.refresh_settings_orbit_info(cx);
                     cx.notify();
                 });

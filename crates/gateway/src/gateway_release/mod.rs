@@ -191,12 +191,25 @@ async fn prepare(service: &Service, api: &str, rec: &records::Record) -> Result<
                     .await
                     .context("download the Gateway release from builds-main")?
                     .context("no Gateway binary was published for this commit")?;
+                if rec.trigger == records::Trigger::Auto {
+                    check_promoted_gateway(&rec.sha, &download.sha256).await?;
+                }
                 let root = settings.root.clone();
                 let sha = rec.sha.clone();
                 tokio::task::spawn_blocking(move || {
                     install::stage(&root, &sha, download.file.path(), &download.sha256)
                 })
                 .await??;
+            }
+            if rec.trigger == records::Trigger::Auto {
+                // The staged binary, downloaded now or earlier, is the one the swap installs.
+                let root = settings.root.clone();
+                let sha = rec.sha.clone();
+                let staged = tokio::task::spawn_blocking(move || {
+                    install::read_version(&root, release_id(&sha))
+                })
+                .await??;
+                check_promoted_gateway(&rec.sha, &staged.sha256).await?;
             }
         }
         records::Trigger::Rollback => {
@@ -236,6 +249,14 @@ async fn prepare(service: &Service, api: &str, rec: &records::Record) -> Result<
         .create(swap::journal(&settings.root, rec.operation_id))?;
     install::write_json(&swap::plan_path(&settings.root, rec.operation_id), &plan)?;
     Ok(plan)
+}
+
+/// Refuses an automatic Gateway release of the promoted Hub commit whose binary is not the promoted
+/// `hub-linux-x86_64` digest.
+async fn check_promoted_gateway(sha: &str, sha256: &str) -> Result<()> {
+    automation::promoted::check_digest(automation::promoted::HUB, sha, sha256)
+        .await
+        .map_err(anyhow::Error::msg)
 }
 
 async fn release(service: &Service, api: &str, rec: &records::Record) -> ResultRecord {

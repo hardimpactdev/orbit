@@ -548,6 +548,12 @@ async fn carry(mut client: TcpStream, forward: SocketAddrV4) {
                 return;
             }
         };
+    // Interactive traffic (terminal keys, screen input and frames) must not wait for Nagle's coalescing on either hop.
+    for stream in [&client, &guest] {
+        if let Err(error) = stream.set_nodelay(true) {
+            tracing::debug!(%error, "cannot set TCP_NODELAY on a routed connection");
+        }
+    }
     let _ = tokio::io::copy_bidirectional(&mut client, &mut guest).await;
 }
 

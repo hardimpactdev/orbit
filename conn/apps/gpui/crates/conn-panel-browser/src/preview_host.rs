@@ -1247,7 +1247,10 @@ impl DesktopTabExecutor for HostExecutor {
                 ui: ui.clone(),
             }
         });
+        // Counted until it answers, so an update click waits for it.
+        let call = crate::agent_calls::AgentCallGuard::new();
         Box::pin(async move {
+            let _call = call;
             let _activity = activity;
             let runner = runner.ok_or_else(|| "The tab is not registered.".to_owned())?;
             let mut response = Self::answer(

@@ -2185,6 +2185,14 @@ public protocol ConnSessionProtocol: AnyObject, Sendable {
     func closeThread(threadId: String) 
     
     /**
+     * The account (the held session's subject) the Hub confirmed for this session, or `None`
+     * while none is confirmed: before the first live `GET /conn/me`, after a sign-out, a reset
+     * or a withdrawal. Hosts key local per-account state with it, such as pull request review
+     * drafts. It is an identifier, never a credential, and is not for web content.
+     */
+    func confirmedAccount()  -> String?
+    
+    /**
      * A linked scope's session connects to its Orbit environment.
      */
     func connectEnvironment(environmentId: String) 
@@ -2418,6 +2426,21 @@ open func closeThread(threadId: String)  {try! rustCall() {
         FfiConverterString.lower(threadId),uniffiCallStatus
     )
 }
+}
+    
+    /**
+     * The account (the held session's subject) the Hub confirmed for this session, or `None`
+     * while none is confirmed: before the first live `GET /conn/me`, after a sign-out, a reset
+     * or a withdrawal. Hosts key local per-account state with it, such as pull request review
+     * drafts. It is an identifier, never a credential, and is not for web content.
+     */
+open func confirmedAccount() -> String?  {
+    return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_method_connsession_confirmed_account(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
 }
     
     /**
@@ -12912,6 +12935,190 @@ public func FfiConverterTypeFfiQueueRow_lower(_ value: FfiQueueRow) -> RustBuffe
 }
 
 
+/**
+ * A request for the coordinates of a comment on one row or a range of rows.
+ */
+public struct FfiReviewCoordinateRequest: Equatable, Hashable {
+    /**
+     * The revision the view showed when the rows were selected.
+     */
+    public var revision: FfiReviewRevision
+    /**
+     * The file's path at the base; `None` for an added file.
+     */
+    public var oldPath: String?
+    /**
+     * The file's path at the head; `None` for a deleted file.
+     */
+    public var newPath: String?
+    /**
+     * The first row of a range; `None` for a single row.
+     */
+    public var start: FfiReviewLineSelection?
+    public var end: FfiReviewLineSelection
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The revision the view showed when the rows were selected.
+         */revision: FfiReviewRevision, 
+        /**
+         * The file's path at the base; `None` for an added file.
+         */oldPath: String?, 
+        /**
+         * The file's path at the head; `None` for a deleted file.
+         */newPath: String?, 
+        /**
+         * The first row of a range; `None` for a single row.
+         */start: FfiReviewLineSelection?, end: FfiReviewLineSelection) {
+        self.revision = revision
+        self.oldPath = oldPath
+        self.newPath = newPath
+        self.start = start
+        self.end = end
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiReviewCoordinateRequest: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiReviewCoordinateRequest: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiReviewCoordinateRequest {
+        return
+            try FfiReviewCoordinateRequest(
+                revision: FfiConverterTypeFfiReviewRevision.read(from: &buf), 
+                oldPath: FfiConverterOptionString.read(from: &buf), 
+                newPath: FfiConverterOptionString.read(from: &buf), 
+                start: FfiConverterOptionTypeFfiReviewLineSelection.read(from: &buf), 
+                end: FfiConverterTypeFfiReviewLineSelection.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiReviewCoordinateRequest, into buf: inout [UInt8]) {
+        FfiConverterTypeFfiReviewRevision.write(value.revision, into: &buf)
+        FfiConverterOptionString.write(value.oldPath, into: &buf)
+        FfiConverterOptionString.write(value.newPath, into: &buf)
+        FfiConverterOptionTypeFfiReviewLineSelection.write(value.start, into: &buf)
+        FfiConverterTypeFfiReviewLineSelection.write(value.end, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiReviewCoordinateRequest_lift(_ buf: RustBuffer) throws -> FfiReviewCoordinateRequest {
+    return try FfiConverterTypeFfiReviewCoordinateRequest.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiReviewCoordinateRequest_lower(_ value: FfiReviewCoordinateRequest) -> RustBuffer {
+    return FfiConverterTypeFfiReviewCoordinateRequest.lower(value)
+}
+
+
+/**
+ * Review comment coordinates bound to a revision and a file.
+ */
+public struct FfiReviewCoordinates: Equatable, Hashable {
+    public var revision: FfiReviewRevision
+    public var oldPath: String?
+    public var newPath: String?
+    /**
+     * GitHub's `path`.
+     */
+    public var path: String
+    /**
+     * GitHub's `line` and `side`.
+     */
+    public var end: FfiReviewLinePosition
+    /**
+     * GitHub's `start_line` and `start_side`; `None` for a single row.
+     */
+    public var start: FfiReviewLinePosition?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(revision: FfiReviewRevision, oldPath: String?, newPath: String?, 
+        /**
+         * GitHub's `path`.
+         */path: String, 
+        /**
+         * GitHub's `line` and `side`.
+         */end: FfiReviewLinePosition, 
+        /**
+         * GitHub's `start_line` and `start_side`; `None` for a single row.
+         */start: FfiReviewLinePosition?) {
+        self.revision = revision
+        self.oldPath = oldPath
+        self.newPath = newPath
+        self.path = path
+        self.end = end
+        self.start = start
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiReviewCoordinates: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiReviewCoordinates: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiReviewCoordinates {
+        return
+            try FfiReviewCoordinates(
+                revision: FfiConverterTypeFfiReviewRevision.read(from: &buf), 
+                oldPath: FfiConverterOptionString.read(from: &buf), 
+                newPath: FfiConverterOptionString.read(from: &buf), 
+                path: FfiConverterString.read(from: &buf), 
+                end: FfiConverterTypeFfiReviewLinePosition.read(from: &buf), 
+                start: FfiConverterOptionTypeFfiReviewLinePosition.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiReviewCoordinates, into buf: inout [UInt8]) {
+        FfiConverterTypeFfiReviewRevision.write(value.revision, into: &buf)
+        FfiConverterOptionString.write(value.oldPath, into: &buf)
+        FfiConverterOptionString.write(value.newPath, into: &buf)
+        FfiConverterString.write(value.path, into: &buf)
+        FfiConverterTypeFfiReviewLinePosition.write(value.end, into: &buf)
+        FfiConverterOptionTypeFfiReviewLinePosition.write(value.start, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiReviewCoordinates_lift(_ buf: RustBuffer) throws -> FfiReviewCoordinates {
+    return try FfiConverterTypeFfiReviewCoordinates.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiReviewCoordinates_lower(_ value: FfiReviewCoordinates) -> RustBuffer {
+    return FfiConverterTypeFfiReviewCoordinates.lower(value)
+}
+
+
 public struct FfiReviewExcerpt: Equatable, Hashable {
     public var contextId: String
     public var filePath: String
@@ -12975,6 +13182,327 @@ public func FfiConverterTypeFfiReviewExcerpt_lift(_ buf: RustBuffer) throws -> F
 #endif
 public func FfiConverterTypeFfiReviewExcerpt_lower(_ value: FfiReviewExcerpt) -> RustBuffer {
     return FfiConverterTypeFfiReviewExcerpt.lower(value)
+}
+
+
+/**
+ * One endpoint in GitHub's terms.
+ */
+public struct FfiReviewLinePosition: Equatable, Hashable {
+    public var line: UInt32
+    public var side: FfiReviewSide
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(line: UInt32, side: FfiReviewSide) {
+        self.line = line
+        self.side = side
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiReviewLinePosition: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiReviewLinePosition: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiReviewLinePosition {
+        return
+            try FfiReviewLinePosition(
+                line: FfiConverterUInt32.read(from: &buf), 
+                side: FfiConverterTypeFfiReviewSide.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiReviewLinePosition, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.line, into: &buf)
+        FfiConverterTypeFfiReviewSide.write(value.side, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiReviewLinePosition_lift(_ buf: RustBuffer) throws -> FfiReviewLinePosition {
+    return try FfiConverterTypeFfiReviewLinePosition.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiReviewLinePosition_lower(_ value: FfiReviewLinePosition) -> RustBuffer {
+    return FfiConverterTypeFfiReviewLinePosition.lower(value)
+}
+
+
+/**
+ * A selected diff row as the view shows it. A context row needs a `side`.
+ */
+public struct FfiReviewLineSelection: Equatable, Hashable {
+    public var kind: FfiReviewLineKind
+    public var oldLine: UInt32?
+    public var newLine: UInt32?
+    public var side: FfiReviewSide?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(kind: FfiReviewLineKind, oldLine: UInt32?, newLine: UInt32?, side: FfiReviewSide?) {
+        self.kind = kind
+        self.oldLine = oldLine
+        self.newLine = newLine
+        self.side = side
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiReviewLineSelection: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiReviewLineSelection: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiReviewLineSelection {
+        return
+            try FfiReviewLineSelection(
+                kind: FfiConverterTypeFfiReviewLineKind.read(from: &buf), 
+                oldLine: FfiConverterOptionUInt32.read(from: &buf), 
+                newLine: FfiConverterOptionUInt32.read(from: &buf), 
+                side: FfiConverterOptionTypeFfiReviewSide.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiReviewLineSelection, into buf: inout [UInt8]) {
+        FfiConverterTypeFfiReviewLineKind.write(value.kind, into: &buf)
+        FfiConverterOptionUInt32.write(value.oldLine, into: &buf)
+        FfiConverterOptionUInt32.write(value.newLine, into: &buf)
+        FfiConverterOptionTypeFfiReviewSide.write(value.side, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiReviewLineSelection_lift(_ buf: RustBuffer) throws -> FfiReviewLineSelection {
+    return try FfiConverterTypeFfiReviewLineSelection.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiReviewLineSelection_lower(_ value: FfiReviewLineSelection) -> RustBuffer {
+    return FfiConverterTypeFfiReviewLineSelection.lower(value)
+}
+
+
+/**
+ * A file the patch left out (`omittedFileStats`).
+ */
+public struct FfiReviewOmittedFile: Equatable, Hashable {
+    public var path: String
+    public var additions: UInt64
+    public var deletions: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(path: String, additions: UInt64, deletions: UInt64) {
+        self.path = path
+        self.additions = additions
+        self.deletions = deletions
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiReviewOmittedFile: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiReviewOmittedFile: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiReviewOmittedFile {
+        return
+            try FfiReviewOmittedFile(
+                path: FfiConverterString.read(from: &buf), 
+                additions: FfiConverterUInt64.read(from: &buf), 
+                deletions: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiReviewOmittedFile, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.path, into: &buf)
+        FfiConverterUInt64.write(value.additions, into: &buf)
+        FfiConverterUInt64.write(value.deletions, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiReviewOmittedFile_lift(_ buf: RustBuffer) throws -> FfiReviewOmittedFile {
+    return try FfiConverterTypeFfiReviewOmittedFile.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiReviewOmittedFile_lower(_ value: FfiReviewOmittedFile) -> RustBuffer {
+    return FfiConverterTypeFfiReviewOmittedFile.lower(value)
+}
+
+
+/**
+ * One Station diff page bound to the comparison it shows.
+ */
+public struct FfiReviewPatch: Equatable, Hashable {
+    public var revision: FfiReviewRevision
+    /**
+     * The unified patch text of the page.
+     */
+    public var patch: String
+    public var truncated: Bool
+    public var omittedFileStats: [FfiReviewOmittedFile]
+    /**
+     * The whole patch is an approximation, not the diff between the two commits.
+     */
+    public var approximate: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(revision: FfiReviewRevision, 
+        /**
+         * The unified patch text of the page.
+         */patch: String, truncated: Bool, omittedFileStats: [FfiReviewOmittedFile], 
+        /**
+         * The whole patch is an approximation, not the diff between the two commits.
+         */approximate: Bool) {
+        self.revision = revision
+        self.patch = patch
+        self.truncated = truncated
+        self.omittedFileStats = omittedFileStats
+        self.approximate = approximate
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiReviewPatch: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiReviewPatch: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiReviewPatch {
+        return
+            try FfiReviewPatch(
+                revision: FfiConverterTypeFfiReviewRevision.read(from: &buf), 
+                patch: FfiConverterString.read(from: &buf), 
+                truncated: FfiConverterBool.read(from: &buf), 
+                omittedFileStats: FfiConverterSequenceTypeFfiReviewOmittedFile.read(from: &buf), 
+                approximate: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiReviewPatch, into buf: inout [UInt8]) {
+        FfiConverterTypeFfiReviewRevision.write(value.revision, into: &buf)
+        FfiConverterString.write(value.patch, into: &buf)
+        FfiConverterBool.write(value.truncated, into: &buf)
+        FfiConverterSequenceTypeFfiReviewOmittedFile.write(value.omittedFileStats, into: &buf)
+        FfiConverterBool.write(value.approximate, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiReviewPatch_lift(_ buf: RustBuffer) throws -> FfiReviewPatch {
+    return try FfiConverterTypeFfiReviewPatch.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiReviewPatch_lower(_ value: FfiReviewPatch) -> RustBuffer {
+    return FfiConverterTypeFfiReviewPatch.lower(value)
+}
+
+
+/**
+ * The two commits a pull request diff compares.
+ */
+public struct FfiReviewRevision: Equatable, Hashable {
+    public var baseSha: String
+    public var headSha: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(baseSha: String, headSha: String) {
+        self.baseSha = baseSha
+        self.headSha = headSha
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiReviewRevision: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiReviewRevision: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiReviewRevision {
+        return
+            try FfiReviewRevision(
+                baseSha: FfiConverterString.read(from: &buf), 
+                headSha: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiReviewRevision, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.baseSha, into: &buf)
+        FfiConverterString.write(value.headSha, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiReviewRevision_lift(_ buf: RustBuffer) throws -> FfiReviewRevision {
+    return try FfiConverterTypeFfiReviewRevision.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiReviewRevision_lower(_ value: FfiReviewRevision) -> RustBuffer {
+    return FfiConverterTypeFfiReviewRevision.lower(value)
 }
 
 
@@ -20801,6 +21329,10 @@ public enum FfiPullRequestOperation: Equatable, Hashable {
     case diff
     case listStats
     case checks
+    /**
+     * `pullRequests.diffFileContents`: one file's expanded diff on an exact comparison.
+     */
+    case diffFileContents
 
 
 
@@ -20836,6 +21368,8 @@ public struct FfiConverterTypeFfiPullRequestOperation: FfiConverterRustBuffer {
         
         case 7: return .checks
         
+        case 8: return .diffFileContents
+        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
@@ -20870,6 +21404,10 @@ public struct FfiConverterTypeFfiPullRequestOperation: FfiConverterRustBuffer {
         
         case .checks:
             writeInt(&buf, Int32(7))
+        
+        
+        case .diffFileContents:
+            writeInt(&buf, Int32(8))
         
         }
     }
@@ -20961,6 +21499,415 @@ public func FfiConverterTypeFfiPullRequestState_lift(_ buf: RustBuffer) throws -
 #endif
 public func FfiConverterTypeFfiPullRequestState_lower(_ value: FfiPullRequestState) -> RustBuffer {
     return FfiConverterTypeFfiPullRequestState.lower(value)
+}
+
+
+
+/**
+ * Why no coordinates are available; mirrors [`ReviewCoordinateRefusal`].
+ */
+public 
+enum FfiReviewCoordinateRefusal: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
+
+    
+    
+    case InvalidRevision(message: String
+    )
+    case StaleRevision(message: String, patch: FfiReviewRevision, requested: FfiReviewRevision
+    )
+    case ApproximatePatch(message: String
+    )
+    case MissingPath(message: String
+    )
+    case FileOmitted(message: String, stat: FfiReviewOmittedFile
+    )
+    case PatchTruncated(message: String
+    )
+    case FileNotInPatch(message: String
+    )
+    case FileIdentityMismatch(message: String, foundOldPath: String?, foundNewPath: String?
+    )
+    case AmbiguousFile(message: String
+    )
+    case BinaryFile(message: String
+    )
+    case ApproximateFile(message: String
+    )
+    case IncompleteHunk(message: String
+    )
+    case MissingSide(message: String
+    )
+    case SideMismatch(message: String
+    )
+    case InvalidLine(message: String
+    )
+    case LineNotInPatch(message: String
+    )
+    case RangeReversed(message: String
+    )
+    case RangeNotContiguous(message: String
+    )
+
+    
+
+    
+
+    
+    public var errorDescription: String? {
+        String(reflecting: self)
+    }
+    
+}
+
+#if compiler(>=6)
+extension FfiReviewCoordinateRefusal: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiReviewCoordinateRefusal: FfiConverterRustBuffer {
+    typealias SwiftType = FfiReviewCoordinateRefusal
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiReviewCoordinateRefusal {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+        
+
+        
+        case 1: return .InvalidRevision(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 2: return .StaleRevision(
+            message: try FfiConverterString.read(from: &buf), 
+            patch: try FfiConverterTypeFfiReviewRevision.read(from: &buf), 
+            requested: try FfiConverterTypeFfiReviewRevision.read(from: &buf)
+            )
+        case 3: return .ApproximatePatch(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 4: return .MissingPath(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 5: return .FileOmitted(
+            message: try FfiConverterString.read(from: &buf), 
+            stat: try FfiConverterTypeFfiReviewOmittedFile.read(from: &buf)
+            )
+        case 6: return .PatchTruncated(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 7: return .FileNotInPatch(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 8: return .FileIdentityMismatch(
+            message: try FfiConverterString.read(from: &buf), 
+            foundOldPath: try FfiConverterOptionString.read(from: &buf), 
+            foundNewPath: try FfiConverterOptionString.read(from: &buf)
+            )
+        case 9: return .AmbiguousFile(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 10: return .BinaryFile(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 11: return .ApproximateFile(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 12: return .IncompleteHunk(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 13: return .MissingSide(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 14: return .SideMismatch(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 15: return .InvalidLine(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 16: return .LineNotInPatch(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 17: return .RangeReversed(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 18: return .RangeNotContiguous(
+            message: try FfiConverterString.read(from: &buf)
+            )
+
+         default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiReviewCoordinateRefusal, into buf: inout [UInt8]) {
+        switch value {
+
+        
+
+        
+        
+        case let .InvalidRevision(message):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .StaleRevision(message,patch,requested):
+            writeInt(&buf, Int32(2))
+            FfiConverterString.write(message, into: &buf)
+            FfiConverterTypeFfiReviewRevision.write(patch, into: &buf)
+            FfiConverterTypeFfiReviewRevision.write(requested, into: &buf)
+            
+        
+        case let .ApproximatePatch(message):
+            writeInt(&buf, Int32(3))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .MissingPath(message):
+            writeInt(&buf, Int32(4))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .FileOmitted(message,stat):
+            writeInt(&buf, Int32(5))
+            FfiConverterString.write(message, into: &buf)
+            FfiConverterTypeFfiReviewOmittedFile.write(stat, into: &buf)
+            
+        
+        case let .PatchTruncated(message):
+            writeInt(&buf, Int32(6))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .FileNotInPatch(message):
+            writeInt(&buf, Int32(7))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .FileIdentityMismatch(message,foundOldPath,foundNewPath):
+            writeInt(&buf, Int32(8))
+            FfiConverterString.write(message, into: &buf)
+            FfiConverterOptionString.write(foundOldPath, into: &buf)
+            FfiConverterOptionString.write(foundNewPath, into: &buf)
+            
+        
+        case let .AmbiguousFile(message):
+            writeInt(&buf, Int32(9))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .BinaryFile(message):
+            writeInt(&buf, Int32(10))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .ApproximateFile(message):
+            writeInt(&buf, Int32(11))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .IncompleteHunk(message):
+            writeInt(&buf, Int32(12))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .MissingSide(message):
+            writeInt(&buf, Int32(13))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .SideMismatch(message):
+            writeInt(&buf, Int32(14))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .InvalidLine(message):
+            writeInt(&buf, Int32(15))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .LineNotInPatch(message):
+            writeInt(&buf, Int32(16))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .RangeReversed(message):
+            writeInt(&buf, Int32(17))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .RangeNotContiguous(message):
+            writeInt(&buf, Int32(18))
+            FfiConverterString.write(message, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiReviewCoordinateRefusal_lift(_ buf: RustBuffer) throws -> FfiReviewCoordinateRefusal {
+    return try FfiConverterTypeFfiReviewCoordinateRefusal.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiReviewCoordinateRefusal_lower(_ value: FfiReviewCoordinateRefusal) -> RustBuffer {
+    return FfiConverterTypeFfiReviewCoordinateRefusal.lower(value)
+}
+
+
+/**
+ * The kind of a selected diff row.
+ */
+
+public enum FfiReviewLineKind: Equatable, Hashable {
+    
+    case context
+    case added
+    case removed
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiReviewLineKind: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiReviewLineKind: FfiConverterRustBuffer {
+    typealias SwiftType = FfiReviewLineKind
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiReviewLineKind {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .context
+        
+        case 2: return .added
+        
+        case 3: return .removed
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiReviewLineKind, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .context:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .added:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .removed:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiReviewLineKind_lift(_ buf: RustBuffer) throws -> FfiReviewLineKind {
+    return try FfiConverterTypeFfiReviewLineKind.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiReviewLineKind_lower(_ value: FfiReviewLineKind) -> RustBuffer {
+    return FfiConverterTypeFfiReviewLineKind.lower(value)
+}
+
+
+
+/**
+ * The side of the diff a comment sits on.
+ */
+
+public enum FfiReviewSide: Equatable, Hashable {
+    
+    /**
+     * The base (old) side, GitHub's `LEFT`.
+     */
+    case left
+    /**
+     * The head (new) side, GitHub's `RIGHT`.
+     */
+    case right
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiReviewSide: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiReviewSide: FfiConverterRustBuffer {
+    typealias SwiftType = FfiReviewSide
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiReviewSide {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .left
+        
+        case 2: return .right
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiReviewSide, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .left:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .right:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiReviewSide_lift(_ buf: RustBuffer) throws -> FfiReviewSide {
+    return try FfiConverterTypeFfiReviewSide.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiReviewSide_lower(_ value: FfiReviewSide) -> RustBuffer {
+    return FfiConverterTypeFfiReviewSide.lower(value)
 }
 
 
@@ -24052,6 +24999,54 @@ fileprivate struct FfiConverterOptionTypeFfiQuestionPanel: FfiConverterRustBuffe
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiReviewLinePosition: FfiConverterRustBuffer {
+    typealias SwiftType = FfiReviewLinePosition?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiReviewLinePosition.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiReviewLinePosition.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeFfiReviewLineSelection: FfiConverterRustBuffer {
+    typealias SwiftType = FfiReviewLineSelection?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiReviewLineSelection.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiReviewLineSelection.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiSavedSession: FfiConverterRustBuffer {
     typealias SwiftType = FfiSavedSession?
 
@@ -24596,6 +25591,30 @@ fileprivate struct FfiConverterOptionTypeFfiPullRequestState: FfiConverterRustBu
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeFfiPullRequestState.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeFfiReviewSide: FfiConverterRustBuffer {
+    typealias SwiftType = FfiReviewSide?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiReviewSide.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiReviewSide.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -25873,6 +26892,31 @@ fileprivate struct FfiConverterSequenceTypeFfiReviewExcerpt: FfiConverterRustBuf
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeFfiReviewOmittedFile: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiReviewOmittedFile]
+
+    public static func write(_ value: [FfiReviewOmittedFile], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiReviewOmittedFile.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiReviewOmittedFile] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiReviewOmittedFile]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiReviewOmittedFile.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeFfiSavedSession: FfiConverterRustBuffer {
     typealias SwiftType = [FfiSavedSession]
 
@@ -26949,6 +27993,23 @@ public func questionToggleOption(pending: FfiPendingQuestion, questionId: String
 })
 }
 /**
+ * Maps a selected row or range of `patch` to revision-bound GitHub review coordinates.
+ *
+ * # Errors
+ *
+ * Refuses with a typed [`FfiReviewCoordinateRefusal`] whenever the shared mapper cannot place
+ * the comment exactly, and with `InvalidRevision` unless both revisions are full commit ids.
+ */
+public func mapReviewCoordinates(patch: FfiReviewPatch, request: FfiReviewCoordinateRequest)throws  -> FfiReviewCoordinates  {
+    return try  FfiConverterTypeFfiReviewCoordinates_lift(try rustCallWithError(FfiConverterTypeFfiReviewCoordinateRefusal_lift) {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_func_map_review_coordinates(
+        FfiConverterTypeFfiReviewPatch_lower(patch),
+        FfiConverterTypeFfiReviewCoordinateRequest_lower(request),uniffiCallStatus
+    )
+})
+}
+/**
  * Returns every built-in Conn theme in the desktop client's canonical order.
  */
 public func builtinThemes() -> [FfiThemeSummary]  {
@@ -27074,6 +28135,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_func_question_toggle_option() != 33360) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_func_map_review_coordinates() != 9930) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_func_builtin_themes() != 50022) {
@@ -27437,6 +28501,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_connsession_close_thread() != 18448) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_connsession_confirmed_account() != 12798) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_connsession_connect_environment() != 29138) {

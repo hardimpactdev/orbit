@@ -118,6 +118,7 @@ final class PanelWebHost: NSObject, WKNavigationDelegate, WKUIDelegate {
     func teardown() {
         bridge.detach()
         bridge.onRegistrationInvalid = nil
+        bridge.onPullRequestCode = nil
         webView.configuration.userContentController.removeScriptMessageHandler(forName: PanelBridge.handlerName, contentWorld: .page)
         webView.stopLoading()
         webView.navigationDelegate = nil
@@ -276,6 +277,9 @@ struct PanelWebView: UIViewRepresentable {
     var reloadToken = 0
     var onState: (PanelLoadState) -> Void = { _ in }
     var onRegistrationInvalid: () -> Void = {}
+    /// The panel asked to show a pull request's code natively. The web view stays alive beneath
+    /// the native code, so Back returns to the same document at the same position.
+    var onPullRequestCode: (@MainActor (PullRequestCodeHandoff) -> Void)?
 
     final class Coordinator {
         let host: PanelWebHost
@@ -297,6 +301,7 @@ struct PanelWebView: UIViewRepresentable {
         let host = context.coordinator.host
         host.onState = onState
         host.bridge.onRegistrationInvalid = onRegistrationInvalid
+        host.bridge.onPullRequestCode = onPullRequestCode
         host.webView.accessibilityLabel = panel.name
         host.load(panel: panel, profileId: profileId)
         if context.coordinator.reloadToken != reloadToken {

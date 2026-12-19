@@ -122,7 +122,10 @@ function setupFixture(t, {
 echo "codesign $*" >> ${JSON.stringify(logFile)}
 case "$1" in
   -dv)
-    echo "Identifier=com.nckrtl.conn-server" >&2
+    case "$2" in
+      */ConnScreen.app) echo "Identifier=com.nckrtl.conn-screen" >&2 ;;
+      *) echo "Identifier=com.nckrtl.conn-server" >&2 ;;
+    esac
     exit 0
     ;;
   --force|--verify)
@@ -500,4 +503,50 @@ test("macos-app.sh: preserves normal signed standalone mode (without --commit or
   NodeAssert.equal(r2.status, 0, r2.stderr);
   const plist2 = NodeFS.readFileSync(NodePath.join(r2.stdout.trim(), "Contents/Info.plist"), "utf8");
   NodeAssert.match(plist2, /<key>ConnServerCommit<\/key><string>abc1234<\/string>/);
+});
+
+test("macos-app.sh --with-screen: embeds and signs ConnScreen.app before the outer bundle", (t) => {
+  if (!NodeFS.existsSync(MACOS_APP)) return t.skip("macos-app.sh is outside this sparse checkout");
+  const fx = setupFixture(t);
+  // A stand-in ConnScreen package and swift: `--show-bin-path` names the folder a build fills.
+  const pkg = NodePath.join(fx.root, "conn/apps/server/macos/ConnScreen");
+  writeFile(NodePath.join(pkg, "Package.swift"), "// swift-tools-version:6.0\n");
+  writeFile(
+    NodePath.join(pkg, "Resources/Info.plist"),
+    '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>' +
+      "<key>CFBundleIdentifier</key><string>com.nckrtl.conn-screen</string>" +
+      "<key>CFBundleShortVersionString</key><string>__VERSION__</string>" +
+      "<key>CFBundleVersion</key><string>__BUILD__</string>" +
+      "<key>LSUIElement</key><true/></dict></plist>\n",
+  );
+  writeFile(NodePath.join(pkg, "Resources/com.nckrtl.conn-screen.plist"), "<plist/>\n");
+  writeFile(
+    NodePath.join(fx.stubsDir, "swift"),
+    `#!/bin/bash
+echo "swift $*" >> ${JSON.stringify(fx.logFile)}
+while (($#)); do case "$1" in --scratch-path) scratch="$2"; shift 2 ;; --show-bin-path) show=1; shift ;; *) shift ;; esac; done
+bin="$scratch/release"
+if [[ -n "\${show:-}" ]]; then echo "$bin"; exit 0; fi
+mkdir -p "$bin" && printf 'helper' > "$bin/ConnScreen" && chmod 755 "$bin/ConnScreen"
+`,
+    0o755,
+  );
+
+  const refused = fx.run(["--unsigned", "--commit", SHA, "--with-screen"]);
+  NodeAssert.notEqual(refused.status, 0, "the release signer admits no nested bundle yet");
+  NodeAssert.match(refused.stderr, /--with-screen needs a signed build/);
+
+  const r = fx.run(["--with-screen"]);
+  NodeAssert.equal(r.status, 0, r.stderr);
+  const helper = NodePath.join(r.stdout.trim(), "Contents/Helpers/ConnScreen.app");
+  NodeAssert.equal(NodeFS.readFileSync(NodePath.join(helper, "Contents/MacOS/ConnScreen"), "utf8"), "helper");
+  const plist = NodeFS.readFileSync(NodePath.join(helper, "Contents/Info.plist"), "utf8");
+  NodeAssert.match(plist, new RegExp(`<key>CFBundleShortVersionString</key><string>${V}</string>`));
+  NodeAssert.doesNotMatch(plist, /__VERSION__|__BUILD__/);
+  NodeAssert.ok(NodeFS.existsSync(NodePath.join(helper, "Contents/Resources/com.nckrtl.conn-screen.plist")));
+  NodeAssert.match(r.log, /^swift build -c release --arch arm64 --package-path .*--scratch-path /m);
+  const signs = r.log.split("\n").filter((line) => line.startsWith("codesign --force"));
+  NodeAssert.equal(signs.length, 2, "the helper and the outer bundle are signed");
+  NodeAssert.match(signs[0], /ConnScreen\.app$/, "the helper is signed first");
+  NodeAssert.match(signs[1], /Conn Server\.app$/, "then the outer bundle");
 });

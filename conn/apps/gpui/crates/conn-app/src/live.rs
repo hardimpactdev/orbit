@@ -2,8 +2,9 @@
 //! how launch starts, and the theme the app starts with.
 //!
 //! Launch never connects to a server on its own. A saved Orbit Node or Instance session waits
-//! for the Hub to confirm it; with none, the window shows the offline demo fixture. Legacy
-//! direct-server state (`server.json`) and the old direct env vars are ignored.
+//! for the Hub to confirm it; with none, the window shows the demo fixture, which stays offline
+//! only when Orbit sync is off or demo mode is forced. Legacy direct-server state
+//! (`server.json`) and the old direct env vars are ignored.
 //!
 //! Environment:
 //! - `CONN_GPUI_DEMO=1`: always run on the offline demo fixture.
@@ -30,25 +31,54 @@ pub(crate) struct StartupServer {
 /// How the window starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Launch {
-    /// The offline demo fixture, with no connection.
+    /// The offline demo fixture, with no connection and none to come: `CONN_GPUI_DEMO`, or Orbit
+    /// sync off.
     Demo,
+    /// The demo fixture while Orbit sync runs without a saved session (first run, or after a
+    /// rejected bearer): the first Orbit fetch may still connect a Hub-confirmed Node.
+    DemoUntilOrbit,
     /// Empty and unconnected until the first Orbit fetch confirms the saved session with the
     /// Hub (`ConnApp::finish_orbit_fetch`).
     AwaitOrbit,
 }
 
-/// How launch starts: `CONN_GPUI_DEMO` wins, else a saved Orbit session waits for the Hub.
-fn launch_for(demo: bool, saved_orbit_session: bool) -> Launch {
-    if !demo && saved_orbit_session {
+/// How launch starts: `CONN_GPUI_DEMO` or Orbit sync off stays offline, else a saved Orbit
+/// session waits for the Hub, else the demo fixture shows until Orbit may connect.
+fn launch_for(demo: bool, orbit_sync: bool, saved_orbit_session: bool) -> Launch {
+    if demo || !orbit_sync {
+        Launch::Demo
+    } else if saved_orbit_session {
         Launch::AwaitOrbit
     } else {
-        Launch::Demo
+        Launch::DemoUntilOrbit
     }
 }
 
-/// How this launch starts, from `CONN_GPUI_DEMO` and the saved Orbit sessions.
+/// How this launch starts, from `CONN_GPUI_DEMO`, Orbit sync and the saved Orbit sessions.
 pub(crate) fn launch() -> Launch {
-    launch_for(demo_mode_enabled(), has_saved_orbit_session())
+    launch_for(
+        demo_mode_enabled(),
+        orbit_sync_at_launch(),
+        has_saved_orbit_session(),
+    )
+}
+
+#[cfg(not(test))]
+fn orbit_sync_at_launch() -> bool {
+    crate::orbit_sync::orbit_sync_enabled_by_env()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether launch counts Orbit sync as on, for windows a test opens on this thread. Orbit
+    /// sync itself stays off under `cfg(test)`, so nothing reaches a Hub.
+    pub(crate) static ORBIT_SYNC_AT_LAUNCH_FOR_TEST: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn orbit_sync_at_launch() -> bool {
+    ORBIT_SYNC_AT_LAUNCH_FOR_TEST.get()
 }
 
 /// Whether an active saved Orbit session with a bearer exists and Orbit sync runs.
@@ -125,18 +155,24 @@ mod launch_tests {
     use super::{Launch, launch_for};
 
     #[test]
-    fn nothing_saved_runs_the_offline_demo_fixture() {
-        assert_eq!(launch_for(false, false), Launch::Demo);
+    fn orbit_sync_off_runs_the_offline_demo_fixture() {
+        assert_eq!(launch_for(false, false, false), Launch::Demo);
+    }
+
+    #[test]
+    fn nothing_saved_with_orbit_sync_shows_the_fixture_until_orbit_connects() {
+        assert_eq!(launch_for(false, true, false), Launch::DemoUntilOrbit);
     }
 
     #[test]
     fn demo_mode_runs_offline_even_with_a_saved_orbit_session() {
-        assert_eq!(launch_for(true, true), Launch::Demo);
-        assert_eq!(launch_for(true, false), Launch::Demo);
+        assert_eq!(launch_for(true, true, true), Launch::Demo);
+        assert_eq!(launch_for(true, true, false), Launch::Demo);
+        assert_eq!(launch_for(true, false, false), Launch::Demo);
     }
 
     #[test]
     fn a_saved_orbit_session_waits_for_the_hub() {
-        assert_eq!(launch_for(false, true), Launch::AwaitOrbit);
+        assert_eq!(launch_for(false, true, true), Launch::AwaitOrbit);
     }
 }

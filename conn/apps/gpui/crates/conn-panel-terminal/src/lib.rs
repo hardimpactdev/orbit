@@ -627,7 +627,7 @@ impl TerminalPanel {
     pub fn first_row_for_test(&self) -> String {
         self.session().map_or_else(String::new, |session| {
             let term = session.term.lock();
-            (0..80)
+            (0..term.columns().min(80))
                 .map(|col| term.grid()[GridLine(0)][Column(col)].c)
                 .collect::<String>()
                 .trim_end()

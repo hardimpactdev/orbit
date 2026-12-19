@@ -2,14 +2,22 @@
 //! subscription, 3-step onboarding wizard, iOS/Android device picker, host & account
 //! configuration (local, SSH, Expo/EAS, Simlock), active device workspace with controls rail
 //! and tools drawer, and live screen streaming.
+//!
+//! H.264 decoding and its VideoToolbox FFI live in `conn-video`, so this crate holds no
+//! `unsafe` code.
 
-mod h264;
+#![forbid(unsafe_code)]
+
 mod hosts;
 mod logic;
 mod setup;
 mod stream;
 mod ui;
+mod vm_screen;
+mod vm_stream;
 mod workspace;
+
+pub use self::vm_stream::ScreenCandidate;
 
 use conn_ui::a11y::ConnA11yExt as _;
 use gpui_kit::TestSupportExt as _;
@@ -174,6 +182,9 @@ pub struct DevicePanel {
 
     // Shared project annotations queue & click-to-annotate state.
     pub(crate) annotations: AnnotationUiState,
+
+    // Virtual Machines list and the open Mac VM screen (`vm_screen.rs`).
+    vm: vm_screen::VmState,
 }
 
 impl EventEmitter<AnnotationAction> for DevicePanel {}
@@ -194,6 +205,7 @@ impl std::fmt::Debug for DevicePanel {
 
 impl Drop for DevicePanel {
     fn drop(&mut self) {
+        self.vm.shutdown();
         if let Some(mut session) = self.stream_session.take() {
             session.stop();
         }
@@ -215,6 +227,7 @@ impl DevicePanel {
     ) -> Self {
         let tools_inputs = ToolsInputs::new(window, cx);
         let focus_handle = cx.focus_handle();
+        let vm = vm_screen::VmState::new(window, cx);
         let annotations =
             AnnotationUiState::new(AnnotationSubject::Device, window, cx, |this, window, cx| {
                 this.submit_pending_annotation(window, cx);
@@ -283,6 +296,7 @@ impl DevicePanel {
             screenshot_error: None,
             screenshot_notice: None,
             annotations,
+            vm,
         };
         panel.start_state_subscription(cx);
         panel
@@ -361,6 +375,7 @@ impl DevicePanel {
         self.visible = visible;
         self.sync_stream_session(cx);
         self.sync_event_log_stream(cx);
+        self.vm_visibility_changed(cx);
         cx.notify();
     }
 
@@ -1914,6 +1929,9 @@ impl DevicePanel {
             .max_w(px(576.0))
             .gap(px(24.0))
             .when(grouped.is_empty(), |el| el.my_auto().items_center());
+        if let Some(vms) = self.render_vm_section(cx) {
+            container = container.child(vms);
+        }
 
         if let Some(failure) = failure.filter(|_| grouped.is_empty()) {
             let retrying = self.list_pending || self.retrying_host_id.is_some();
@@ -2160,6 +2178,7 @@ impl DevicePanel {
                         }
                     },
                 ))
+                .children(self.render_vm_refresh_hint(cx))
                 .child(compact_outline_button(
                     "device-manage-hosts",
                     Some("superhero/server.svg"),
@@ -2207,8 +2226,29 @@ impl Render for DevicePanel {
             }
         }
 
+        if self.vm.selected.is_some() {
+            return self.render_vm_screen(cx);
+        }
+
         if self.is_showing_setup() {
-            return render_setup_wizard(self, cx);
+            let setup = render_setup_wizard(self, cx);
+            return match self.render_vm_section(cx) {
+                Some(vms) => v_flex()
+                    .size_full()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(576.0))
+                            .mx_auto()
+                            .px(px(20.0))
+                            .pt(px(16.0))
+                            .child(vms),
+                    )
+                    .child(div().flex_1().min_h_0().child(setup))
+                    .into_any_element(),
+                None => setup,
+            };
         }
 
         if let Some(screen) = &self.host_config {
@@ -2393,7 +2433,7 @@ impl Render for DevicePanel {
                 .test_support()
                 .into_any_element()
             });
-            device_loading_view(
+            let loading_view = device_loading_view(
                 tokens,
                 title,
                 desc,
@@ -2402,7 +2442,24 @@ impl Render for DevicePanel {
                 load_error.is_some(),
                 retry_action,
             )
-            .into_any_element()
+            .into_any_element();
+            match self.render_vm_section(cx) {
+                Some(vms) => v_flex()
+                    .size_full()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(576.0))
+                            .mx_auto()
+                            .px(px(20.0))
+                            .pt(px(16.0))
+                            .child(vms),
+                    )
+                    .child(div().flex().flex_1().min_h_0().child(loading_view))
+                    .into_any_element(),
+                None => loading_view,
+            }
         } else {
             self.render_picker(failure.as_ref(), cx)
         };

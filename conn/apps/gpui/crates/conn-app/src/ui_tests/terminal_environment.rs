@@ -1,6 +1,7 @@
-//! The terminal belongs to the thread on screen: a thread on a linked environment gets its shell
-//! on that machine, through that environment's connection and in the thread's folder; a local
-//! thread keeps a local shell; switching threads switches sessions.
+//! The terminal belongs to the thread on screen: its shell runs on the thread's server, through
+//! that environment's connection and in the thread's folder, and waits while no server is
+//! confirmed; only the offline demo fixture keeps a local shell; switching threads switches
+//! sessions.
 
 use std::time::Duration;
 
@@ -155,6 +156,8 @@ enum Control {
 /// shell's history, then streams what `Control::Output` prints. It reports each `terminal.*`
 /// request with the number of the socket that sent it.
 struct ScriptedServer {
+    /// Where it listens, for an app that connects to it as its primary server.
+    url: url::Url,
     connection: Connection,
     control: tokio::sync::broadcast::Sender<Control>,
     heard: std::sync::mpsc::Receiver<(usize, String, Value)>,
@@ -187,8 +190,9 @@ impl ScriptedServer {
             });
             addr
         });
+        let url = url::Url::parse(&format!("http://{addr}")).expect("loopback URL");
         let config = ServerConfig {
-            http_base_url: url::Url::parse(&format!("http://{addr}")).expect("loopback URL"),
+            http_base_url: url.clone(),
             credential: Credential::Bearer("test-token".to_owned()),
         };
         let (connection, mut events) = Connection::start(config, RT.handle());
@@ -204,6 +208,7 @@ impl ScriptedServer {
             panic!("the scripted server never connected");
         });
         Self {
+            url,
             connection,
             control,
             heard,
@@ -580,6 +585,175 @@ fn a_remote_thread_waits_for_its_connection_instead_of_opening_on_this_mac(
     assert!(cx.read(|cx| panel.read(cx).waiting_for_connection_for_test()));
 }
 
+/// Opens the app as a launch with Orbit sync on and no saved session (`Launch::DemoUntilOrbit`,
+/// as after a first run or a rejected bearer), restoring `session`. The demo fixture shows, but
+/// Orbit may still connect a Node, so it is not the offline demo.
+fn mount_with_orbit_sync(
+    cx: &mut TestAppContext,
+    session: crate::session_state::SessionState,
+) -> (gpui_kit::AnyWindowHandle, Entity<crate::app::ConnApp>) {
+    crate::live::ORBIT_SYNC_AT_LAUNCH_FOR_TEST.set(true);
+    let mounted = cx.update(|cx| {
+        gpui_kit::init(cx);
+        let theme = conn_theme::theme_by_id("dark-ocean").expect("dark-ocean is built in");
+        let tokens = Tokens::derive(&theme);
+        crate::theme::apply_kit_theme(&tokens, cx);
+        crate::app::register_keybindings(cx);
+        let bounds = gpui_kit::Bounds::new(
+            gpui_kit::Point::default(),
+            gpui_kit::size(gpui_kit::px(1440.0), gpui_kit::px(900.0)),
+        );
+        let options = gpui_kit::WindowOptions {
+            window_bounds: Some(gpui_kit::WindowBounds::Windowed(bounds)),
+            ..Default::default()
+        };
+        gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| {
+                crate::app::ConnApp::new_with_session_state_for_test(
+                    theme.id, tokens, session, None, None, window, cx,
+                )
+            })
+        })
+        .expect("a headless test window opens")
+    });
+    crate::live::ORBIT_SYNC_AT_LAUNCH_FOR_TEST.set(false);
+    mounted
+}
+
+/// With Orbit sync on and no saved session the window opens on the demo fixture with its saved
+/// Terminal tab, while Orbit may still connect a Node. That fixture is not the offline demo: the
+/// terminal starts no shell on this Mac and waits for a Hub-confirmed connection.
+#[gpui_kit::test]
+fn a_restored_terminal_waits_while_orbit_may_still_connect(cx: &mut TestAppContext) {
+    let session = crate::session_state::SessionState {
+        right_panel_open: true,
+        right_panel_tab: Some(conn_state::RightPanelTab::Terminal),
+        ..Default::default()
+    };
+    let (window, app) = mount_with_orbit_sync(cx, session);
+    render_frames(cx, window);
+    let (open, tab) = cx.read(|cx| {
+        let layout = app.read(cx).layout();
+        (layout.right_panel_open, layout.right_panel_tab.clone())
+    });
+    assert!(open, "the saved right panel is restored");
+    assert_eq!(tab, conn_state::RightPanelTab::Terminal);
+    let terminal = cx.read(|cx| {
+        app.read(cx)
+            .right_panel_for_test()
+            .read(cx)
+            .terminal_entity()
+    });
+    let shown = cx.read(|cx| terminal.read(cx).target_for_test().clone());
+    assert!(shown.key.thread.is_some(), "a demo fixture thread is shown");
+    assert!(shown.remote);
+    assert!(
+        sessions(cx, &terminal).is_empty(),
+        "no local shell starts before Orbit confirms a server"
+    );
+    assert!(cx.read(|cx| terminal.read(cx).waiting_for_connection_for_test()));
+}
+
+/// A launch that awaits Orbit (a saved session, no server confirmed yet) with the Terminal open
+/// starts no shell on this Mac: it waits. Once the confirmed server connects, here on this Mac at
+/// a loopback address, the thread's terminal attaches there; after a dropped connection it
+/// attaches the same terminal again and never starts another.
+#[gpui_kit::test]
+fn awaiting_orbit_the_terminal_waits_then_attaches_to_the_confirmed_server(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let mut server = ScriptedServer::start();
+    let (window, app) = mount_with_orbit_sync(cx, crate::session_state::SessionState::default());
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.await_orbit_launch_for_test(cx);
+            app.select_right_panel_tab(conn_state::RightPanelTab::Terminal, cx);
+        })
+    });
+    render_frames(cx, window);
+    let terminal = cx.read(|cx| {
+        app.read(cx)
+            .right_panel_for_test()
+            .read(cx)
+            .terminal_entity()
+    });
+    assert!(cx.read(|cx| terminal.read(cx).target_for_test().remote));
+    assert!(
+        sessions(cx, &terminal).is_empty(),
+        "no local shell starts before Orbit confirms a server"
+    );
+    assert!(cx.read(|cx| terminal.read(cx).waiting_for_connection_for_test()));
+
+    // The Hub confirms the server and the restored thread shows again with its Terminal.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connect_primary_for_test(server.url.clone(), "studio", cx);
+            let mut shell = two_project_shell();
+            shell.threads.push(make_thread_shell(super::ThreadSeedSpec {
+                id: "thread-a",
+                project_id: "proj-other",
+                title: "Terminal thread",
+                status: "completed",
+                activity_run_status: None,
+                pinned_at: None,
+                settled_at: None,
+                pending_kind: None,
+            }));
+            shell.synchronized = true;
+            app.set_shell(shell, cx);
+            app.select_thread("thread-a", cx);
+            // The thread's saved panels come back with it: its Terminal tab.
+            app.select_right_panel_tab(conn_state::RightPanelTab::Terminal, cx);
+        })
+    });
+    render_frames(cx, window);
+    wait_until(cx, "the attach", |_| server.count("terminal.attach") == 1);
+    let attach = server
+        .requests()
+        .iter()
+        .find(|(_, tag, _)| tag == "terminal.attach")
+        .map(|(_, _, payload)| payload.clone())
+        .expect("the server heard the attach");
+    assert_eq!(attach["threadId"], "thread-a");
+    assert_eq!(attach["cwd"], "/tmp/orbit-parity", "in the thread's folder");
+    assert_eq!(
+        sessions(cx, &terminal)
+            .iter()
+            .map(|(key, backend)| (key.thread.clone(), *backend))
+            .collect::<Vec<_>>(),
+        [(Some("thread-a".to_owned()), "remote")],
+        "the shell runs on the server, never on this Mac"
+    );
+    wait_until(cx, "the first snapshot", |cx| {
+        first_row(cx, &terminal) == "agent$"
+    });
+
+    // The connection drops and comes back: the same terminal attaches again.
+    server.tell(Control::Drop);
+    wait_until(cx, "the second attach", |_| {
+        server.count("terminal.attach") == 2
+    });
+    wait_until(cx, "the panel to be back", |cx| {
+        !reconnecting(cx, &terminal)
+    });
+    let attaches: Vec<Value> = server
+        .requests()
+        .iter()
+        .filter(|(_, tag, _)| tag == "terminal.attach")
+        .map(|(_, _, payload)| payload.clone())
+        .collect();
+    assert_eq!(attaches[1]["threadId"], "thread-a");
+    assert_eq!(attaches[1]["terminalId"], attaches[0]["terminalId"]);
+    assert_eq!(
+        server.count("terminal.close"),
+        0,
+        "the shell is never closed"
+    );
+    assert_eq!(sessions(cx, &terminal).len(), 1);
+    assert!(!cx.read(|cx| terminal.read(cx).exited_for_test()));
+}
+
 #[gpui_kit::test]
 fn a_local_thread_still_opens_a_local_shell_in_its_folder(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
@@ -679,7 +853,7 @@ fn the_app_points_the_terminal_at_the_threads_machine_and_folder(cx: &mut TestAp
     assert_eq!(shown.key.thread.as_deref(), Some("thread-selected"));
     assert!(
         !shown.remote,
-        "a thread on this Mac's server keeps a local shell"
+        "the offline demo fixture (no server at all) keeps a local shell"
     );
     assert!(
         shown.cwd.is_some(),

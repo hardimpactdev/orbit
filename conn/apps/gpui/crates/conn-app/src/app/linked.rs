@@ -28,9 +28,7 @@ use conn_state::environments::{LinkedShellSnapshot, LinkedShells, Origins};
 use gpui_kit::Context;
 
 use super::ConnApp;
-use crate::panels::terminal_target::{
-    SessionKey, TerminalFolder, TerminalTarget, is_local_server_url,
-};
+use crate::panels::terminal_target::{SessionKey, TerminalFolder, TerminalTarget, runs_on_server};
 
 /// How often a linked shell is written at most: the file is megabytes.
 pub(super) const SHELL_SAVE_INTERVAL: Duration = Duration::from_secs(30);
@@ -1181,9 +1179,10 @@ impl ConnApp {
         }
     }
 
-    /// Where the terminal of what is open runs. A thread on a linked environment (or on a primary
-    /// server that is not on this Mac) gets its shell on that server, in the thread's folder
-    /// there; any other thread keeps the local shell, still in the thread's folder.
+    /// Where the terminal of what is open runs: on the thread's server through `terminal.attach`,
+    /// in the thread's folder there, also when that server is on this Mac. Before Orbit confirms
+    /// a server (`AwaitOrbit`) the terminal waits for that connection and starts nothing here.
+    /// Only the offline demo fixture, which has no server, keeps a local shell.
     ///
     /// `folder` is the thread's binding as its record says. A bound folder travels as `cwd` with
     /// [`TerminalFolder::Bound`]: the local shell checks it on this Mac before each launch, and a
@@ -1201,7 +1200,11 @@ impl ConnApp {
             ThreadFolder::InvalidBinding => (None, TerminalFolder::Invalid),
         };
         let environment = self.context_environment();
-        let remote = environment.is_some() || !is_local_server_url(self.server_url.as_deref());
+        let remote = runs_on_server(
+            environment.is_some(),
+            self.server_url.as_deref(),
+            self.offline_demo,
+        );
         let label = match environment.as_deref() {
             Some(id) => self
                 .linked
@@ -1247,6 +1250,68 @@ impl ConnApp {
         }
     }
 
+    /// Environments the Device panel may probe for a Mac VM screen: the primary server and
+    /// every connected, awake linked Orbit environment, each with its own connection. The
+    /// panel keeps the ones whose `GET /api/screen/status` says available and enabled.
+    pub(super) fn screen_candidates(&self) -> Vec<conn_panel_device::ScreenCandidate> {
+        let current = self.context_environment();
+        let mut candidates = Vec::new();
+        if let (Some(connection), Some(url), Some(ConnectionStatus::Connected)) = (
+            self.connection.clone(),
+            self.server_url.clone(),
+            self.status.as_ref(),
+        ) {
+            candidates.push(conn_panel_device::ScreenCandidate {
+                key: url,
+                label: self
+                    .server_label
+                    .clone()
+                    .unwrap_or_else(|| "Primary server".to_owned()),
+                host: self.orbit.node.as_ref().map(|n| n.name.clone()),
+                server_environment_id: self.server_config.environment_id().map(str::to_owned),
+                connection,
+                current: current.is_none(),
+            });
+        }
+        for (id, connection, connected) in self.linked_links() {
+            if !connected {
+                continue;
+            }
+            let target = self.orbit.fleet.find_by_server_id(&id);
+            if target.is_some_and(|t| !t.is_awake()) {
+                continue;
+            }
+            let label = self
+                .linked
+                .origins()
+                .label(&id)
+                .map(str::to_owned)
+                .or_else(|| target.map(|t| t.label.clone()))
+                .unwrap_or_else(|| id.clone());
+            candidates.push(conn_panel_device::ScreenCandidate {
+                host: target.and_then(|t| t.node_name()).map(str::to_owned),
+                server_environment_id: self
+                    .linked
+                    .configs
+                    .get(&id)
+                    .and_then(|config| config.environment_id())
+                    .map(str::to_owned),
+                current: current.as_deref() == Some(id.as_str()),
+                key: id,
+                label,
+                connection,
+            });
+        }
+        candidates
+    }
+
+    /// Hands [`Self::screen_candidates`] to the right panel.
+    pub(super) fn sync_screen_candidates(&mut self, cx: &mut Context<'_, Self>) {
+        let candidates = self.screen_candidates();
+        self.right_panel
+            .update(cx, |panel, cx| panel.set_screen_candidates(candidates, cx));
+    }
+
     /// Points the chat and the right panel at the connection of what is open, when that moved to
     /// another environment since the last call.
     pub(super) fn sync_chat_environment(&mut self, cx: &mut Context<'_, Self>) {
@@ -1268,6 +1333,7 @@ impl ConnApp {
         });
         self.right_panel
             .update(cx, |panel, cx| panel.set_connection(Some(connection), cx));
+        self.sync_screen_candidates(cx);
     }
 
     /// Merges the linked environments' shells into `self.shell` again. Call after the primary
@@ -1538,7 +1604,12 @@ impl ConnApp {
     /// the shell every few seconds. A change inside the interval waits for a timer, and the quit
     /// writes what is left ([`Self::linked_on_quit`]).
     fn schedule_linked_shell_save(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(store) = self.linked.store.clone() else {
+        let Some(store) = self
+            .linked
+            .store
+            .clone()
+            .filter(|_| crate::handover::saves_allowed())
+        else {
             return;
         };
         if self.linked.dirty.is_empty() {
@@ -1579,6 +1650,9 @@ impl ConnApp {
     ///
     /// GPUI gives every quit hook 200 ms in total. The two run side by side, so a slow panel
     /// write cannot keep the shells from being written: their writes have no await point.
+    ///
+    /// After an update handover the new copy owns these files, and a guest that quits before
+    /// taking over has nothing of its own to keep: neither writes the shells.
     pub(super) fn quit_saves(
         &mut self,
         cx: &mut Context<'_, Self>,
@@ -1586,7 +1660,7 @@ impl ConnApp {
         let primary = self.save_primary_shell(true);
         let linked = self.linked_on_quit();
         let panels = self.thread_panels_on_quit(cx);
-        let session = self.session_state_on_quit();
+        let session = self.session_state_on_quit(cx);
         async move {
             let primary = async move {
                 if let Some(written) = primary {
@@ -1600,7 +1674,11 @@ impl ConnApp {
     /// Writes the dirty linked shells at quit, at once and in this call. Waits for a write in
     /// flight, so this one lands last.
     pub(super) fn linked_on_quit(&mut self) -> impl std::future::Future<Output = ()> + use<> {
-        let store = self.linked.store.clone();
+        let store = self
+            .linked
+            .store
+            .clone()
+            .filter(|_| crate::handover::saves_allowed());
         let writes = if store.is_some() {
             self.take_linked_shell_writes(true)
         } else {
@@ -2392,7 +2470,14 @@ impl ConnApp {
             self.linked.freshly_paired.remove(&environment_id);
         }
         self.watch_linked_status(&environment_id, &status, cx);
+        let was_connected = matches!(
+            self.linked.statuses.get(&environment_id),
+            Some(ConnectionStatus::Connected)
+        );
         self.linked.statuses.insert(environment_id.clone(), status);
+        if was_connected != connected {
+            self.sync_screen_candidates(cx);
+        }
         if connected
             && let (Some(pending), Some((clicked, at))) =
                 (&self.linked.pending_child, &self.linked.child_click)
@@ -2719,7 +2804,7 @@ impl ConnApp {
             },
         );
         connection.set_hosts_agent_tabs(crate::runtime_warmup::hosts_agent_tabs());
-        connection.subscribe_panel_requests(Some(device_name));
+        super::handover_flow::serve_agent_panels(&connection, device_name);
         self.start_engine(&environment_id, connection, cx);
     }
 
@@ -3310,7 +3395,10 @@ impl ConnApp {
                     .configs
                     .entry(environment_id.clone())
                     .or_default();
+                let environment_before = config.environment_id().map(str::to_owned);
                 let change = std::sync::Arc::make_mut(config).apply(*event);
+                // The screen view trusts only this id, so its candidates follow it.
+                let environment_changed = config.environment_id() != environment_before.as_deref();
                 if change.config_changed {
                     match config.scratch_workspace_root() {
                         Some(root) => self
@@ -3320,6 +3408,9 @@ impl ConnApp {
                         None => self.linked.scratch_roots.remove(&environment_id),
                     };
                     self.sync_environment_aliases();
+                }
+                if environment_changed {
+                    self.sync_screen_candidates(cx);
                 }
                 // The composer and the right panel read the catalog of the open thread's
                 // environment, so a change to that one reaches them now.

@@ -45,6 +45,12 @@ mod phone_tasks;
 mod project_sync;
 mod questions;
 mod queued;
+mod review_coordinates;
+pub use crate::review_coordinates::{
+    FfiReviewCoordinateRefusal, FfiReviewCoordinateRequest, FfiReviewCoordinates,
+    FfiReviewLineKind, FfiReviewLinePosition, FfiReviewLineSelection, FfiReviewOmittedFile,
+    FfiReviewPatch, FfiReviewRevision, FfiReviewSide, map_review_coordinates,
+};
 mod session;
 mod theme;
 mod types;
