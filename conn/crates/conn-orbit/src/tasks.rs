@@ -517,6 +517,130 @@ pub struct TaskDetail {
     pub deliverables: Vec<Deliverable>,
     /// Implementers and reviewers, oldest first, current and earlier attempts.
     pub agents: Vec<TaskAgent>,
+    /// Hub's interactive facts. Hub sends them only for an interactive task the caller may open.
+    #[serde(skip_serializing_if = "TaskInteractive::is_empty")]
+    pub interactive: TaskInteractive,
+}
+
+/// `interactive` of a task view: what Hub vouches for on an interactive task.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct TaskInteractive {
+    /// The task Instance's private route. Present only when Hub found the caller has Gateway
+    /// access and the route is live on the task's own restricted Instance.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<TaskPreview>,
+}
+
+impl TaskInteractive {
+    pub fn is_empty(&self) -> bool {
+        self.preview.is_none()
+    }
+}
+
+/// `interactive.preview`: the address Hub built from the task Instance's canonical domain, and
+/// the Node that serves it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskPreview {
+    pub url: String,
+    pub node: String,
+}
+
+impl TaskPreview {
+    /// The preview when it has the only shape Hub sends: `https://` and a host name, with no
+    /// user, port, path, query or fragment, and a named Node. Anything else is refused, so a
+    /// tampered or foreign address never reaches a browser tab.
+    fn checked(self) -> Option<Self> {
+        let parsed = url::Url::parse(&self.url).ok()?;
+        let plain = parsed.scheme() == "https"
+            && matches!(parsed.host(), Some(url::Host::Domain(host)) if host.contains('.'))
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.port().is_none()
+            && parsed.path() == "/"
+            && parsed.query().is_none()
+            && parsed.fragment().is_none()
+            && !self.url.contains('@');
+        let node = !self.node.trim().is_empty();
+        (plain && node).then_some(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for TaskInteractive {
+    /// A preview off the contract (wrong types, or an address Hub never builds) reads as absent,
+    /// and so does a missing or malformed `interactive`: the rest of the task still decodes.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        let preview = value
+            .get("preview")
+            .cloned()
+            .and_then(|raw| serde_json::from_value::<TaskPreview>(raw).ok())
+            .and_then(TaskPreview::checked);
+        Ok(Self { preview })
+    }
+}
+
+/// Why the app refused to open a task's preview.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PreviewRefusal {
+    /// The fresh read answered for another task.
+    #[error("Orbit answered for another task.")]
+    WrongTask,
+    /// The thread asking is not this task's thread.
+    #[error("This task belongs to another thread.")]
+    NotThisThread,
+    /// The fresh read carries no preview: access was withdrawn, the route is down or the task
+    /// ended.
+    #[error("Orbit no longer offers a preview for this task.")]
+    Withdrawn,
+    /// The fresh read names another address or Node than the one the user chose.
+    #[error("The task's preview changed. Open it again from the task.")]
+    Changed,
+}
+
+/// What a request to open a task's preview names. It carries no address to open: the address
+/// only ever comes from the fresh read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewRequest {
+    pub task_id: i64,
+    /// The Conn thread whose panel opens the preview.
+    pub thread_id: String,
+    /// Whether the thread made this task (it holds the task's receipt).
+    pub thread_made_task: bool,
+    /// The preview the user chose, from an earlier read. Only compared, never opened.
+    pub shown: Option<TaskPreview>,
+}
+
+/// Checks a request against a task read from `GET /tasks/{id}` just now, and gives the preview
+/// to open: always the fresh one, never `request.shown`. `same_environment` tells whether an
+/// agent's environment id names the asking thread's environment, so a thread with the same id
+/// on another environment is not the task's thread.
+pub fn authorize_preview(
+    request: &PreviewRequest,
+    fresh: &TaskDetail,
+    same_environment: impl Fn(&str) -> bool,
+) -> Result<TaskPreview, PreviewRefusal> {
+    if fresh.summary.id != request.task_id {
+        return Err(PreviewRefusal::WrongTask);
+    }
+    let agent_thread = fresh.agents.iter().any(|agent| {
+        agent.conn.as_ref().is_some_and(|conn| {
+            conn.thread_id == request.thread_id && same_environment(&conn.environment_id)
+        })
+    });
+    if !agent_thread && !request.thread_made_task {
+        return Err(PreviewRefusal::NotThisThread);
+    }
+    let Some(preview) = fresh.interactive.preview.clone() else {
+        return Err(PreviewRefusal::Withdrawn);
+    };
+    if request
+        .shown
+        .as_ref()
+        .is_some_and(|shown| *shown != preview)
+    {
+        return Err(PreviewRefusal::Changed);
+    }
+    Ok(preview)
 }
 
 /// The fields of a task detail beyond its list row.
@@ -535,6 +659,8 @@ struct DetailBody {
     /// An agent row off the contract is left out, not the page.
     #[serde(default, deserialize_with = "lenient_rows")]
     agents: Vec<TaskAgent>,
+    #[serde(default)]
+    interactive: TaskInteractive,
 }
 
 impl<'de> Deserialize<'de> for TaskDetail {
@@ -661,6 +787,7 @@ fn decode_detail(value: &Value) -> Result<TaskDetail, String> {
         subtasks: body.subtasks,
         deliverables: body.deliverables,
         agents: body.agents,
+        interactive: body.interactive,
     })
 }
 
@@ -1554,6 +1681,149 @@ mod tests {
         let workspace = task.summary.workspace.as_ref().expect("workspace");
         assert_eq!(workspace.power_state, Some(PowerState::Running));
         assert_eq!(task.summary.pull_request, None);
+    }
+
+    fn with_preview(preview: Value) -> TaskDetail {
+        let mut json = live();
+        data_mut(&mut json)["interactive"] = json!({ "preview": preview });
+        try_decode_task_detail(&json).expect("detail")
+    }
+
+    fn hub_preview() -> TaskPreview {
+        TaskPreview {
+            url: "https://task-629.orbit.test".to_owned(),
+            node: "nick".to_owned(),
+        }
+    }
+
+    fn here(environment: &str) -> bool {
+        environment == "env-00000000"
+    }
+
+    fn preview_request() -> PreviewRequest {
+        PreviewRequest {
+            task_id: 6296,
+            thread_id: "thread-00000000".to_owned(),
+            thread_made_task: false,
+            shown: Some(hub_preview()),
+        }
+    }
+
+    #[test]
+    fn decodes_the_interactive_preview_and_keeps_it_through_a_round_trip() {
+        let task = with_preview(json!({ "url": "https://task-629.orbit.test", "node": "nick" }));
+        // Hub's `https://{domain}` reads with or without the root slash the URL parser adds.
+        assert_eq!(task.interactive.preview, Some(hub_preview()));
+        let saved = serde_json::to_value(&task).expect("serialize");
+        assert_eq!(
+            saved["interactive"]["preview"],
+            json!({ "url": "https://task-629.orbit.test", "node": "nick" })
+        );
+        let reread: TaskDetail = serde_json::from_value(saved).expect("reread");
+        assert_eq!(reread, task);
+    }
+
+    #[test]
+    fn a_task_without_interactive_facts_decodes_as_before() {
+        let task = try_decode_task_detail(&live()).expect("detail");
+        assert_eq!(task.interactive, TaskInteractive::default());
+        let saved = serde_json::to_value(&task).expect("serialize");
+        assert!(saved.get("interactive").is_none(), "nothing new is written");
+        for interactive in [json!(null), json!({}), json!(7), json!({ "preview": null })] {
+            let mut json = live();
+            data_mut(&mut json)["interactive"] = interactive.clone();
+            let task = try_decode_task_detail(&json).expect("detail");
+            assert_eq!(task.interactive.preview, None, "{interactive}");
+        }
+    }
+
+    #[test]
+    fn a_preview_off_hubs_shape_reads_as_absent() {
+        for preview in [
+            json!({ "url": "http://task-629.orbit.test", "node": "nick" }),
+            json!({ "url": "https://task-629.orbit.test/admin", "node": "nick" }),
+            json!({ "url": "https://task-629.orbit.test/?next=evil", "node": "nick" }),
+            json!({ "url": "https://task-629.orbit.test/#x", "node": "nick" }),
+            json!({ "url": "https://user:pw@task-629.orbit.test", "node": "nick" }),
+            json!({ "url": "https://task-629.orbit.test:8443", "node": "nick" }),
+            json!({ "url": "https://127.0.0.1", "node": "nick" }),
+            json!({ "url": "https://localhost", "node": "nick" }),
+            json!({ "url": "javascript:alert(1)", "node": "nick" }),
+            json!({ "url": "file:///etc/passwd", "node": "nick" }),
+            json!({ "url": "https://task-629.orbit.test", "node": " " }),
+            json!({ "url": "https://task-629.orbit.test" }),
+            json!({ "url": 7, "node": "nick" }),
+            json!("https://task-629.orbit.test"),
+        ] {
+            let task = with_preview(preview.clone());
+            assert_eq!(task.interactive.preview, None, "{preview}");
+            assert_eq!(task.summary.id, 6296, "the rest of the task still reads");
+        }
+    }
+
+    #[test]
+    fn authorizes_only_the_fresh_preview_of_this_threads_task() {
+        let fresh = with_preview(json!({ "url": "https://task-629.orbit.test", "node": "nick" }));
+        assert_eq!(
+            authorize_preview(&preview_request(), &fresh, here),
+            Ok(hub_preview())
+        );
+        // A request without an earlier read still opens the fresh preview.
+        let unseen = PreviewRequest {
+            shown: None,
+            ..preview_request()
+        };
+        assert_eq!(authorize_preview(&unseen, &fresh, here), Ok(hub_preview()));
+        // The thread that made the task holds its receipt.
+        let maker = PreviewRequest {
+            thread_id: "thread-maker".to_owned(),
+            thread_made_task: true,
+            ..preview_request()
+        };
+        assert_eq!(authorize_preview(&maker, &fresh, here), Ok(hub_preview()));
+    }
+
+    #[test]
+    fn refuses_a_changed_missing_or_foreign_preview() {
+        let fresh = with_preview(json!({ "url": "https://task-629.orbit.test", "node": "nick" }));
+        let moved = with_preview(json!({ "url": "https://task-630.orbit.test", "node": "nick" }));
+        assert_eq!(
+            authorize_preview(&preview_request(), &moved, here),
+            Err(PreviewRefusal::Changed),
+            "a cached address is never opened when Hub now names another"
+        );
+        let other_node =
+            with_preview(json!({ "url": "https://task-629.orbit.test", "node": "beast" }));
+        assert_eq!(
+            authorize_preview(&preview_request(), &other_node, here),
+            Err(PreviewRefusal::Changed)
+        );
+        let gone = try_decode_task_detail(&live()).expect("detail");
+        assert_eq!(
+            authorize_preview(&preview_request(), &gone, here),
+            Err(PreviewRefusal::Withdrawn),
+            "no preview in the fresh read: access was denied or the route is down"
+        );
+        let other_task = PreviewRequest {
+            task_id: 6297,
+            ..preview_request()
+        };
+        assert_eq!(
+            authorize_preview(&other_task, &fresh, here),
+            Err(PreviewRefusal::WrongTask)
+        );
+        let other_thread = PreviewRequest {
+            thread_id: "thread-other".to_owned(),
+            ..preview_request()
+        };
+        assert_eq!(
+            authorize_preview(&other_thread, &fresh, here),
+            Err(PreviewRefusal::NotThisThread)
+        );
+        assert_eq!(
+            authorize_preview(&preview_request(), &fresh, |env| env == "env-other"),
+            Err(PreviewRefusal::NotThisThread)
+        );
     }
 
     #[test]

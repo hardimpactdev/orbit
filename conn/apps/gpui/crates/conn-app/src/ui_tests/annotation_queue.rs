@@ -1616,3 +1616,91 @@ fn pins_go_to_the_owning_threads_environment_for_a_shared_project_id(cx: &mut Te
         "mini hears only its own thread's pin"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// Task previews from a pinned page.
+// ---------------------------------------------------------------------------------------------
+
+/// A pin's capture names the page it was made on, a privileged-looking task preview included.
+/// That address is never a destination: saving the pin opens no tab, and opening the task's
+/// preview from the same panel loads only the address Hub's fresh read names.
+#[gpui_kit::test]
+fn annotation_queue_capture_urls_never_open_a_task_preview(cx: &mut TestAppContext) {
+    use super::browser_tabs::{
+        HubTasks, PREVIEW_TASK, mount_preview_app, settle_preview, shown_targets, task_reply,
+    };
+    const CAPTURED: &str = "https://task-629.orbit.test";
+    const FRESH: &str = "https://task-629-b.orbit.test";
+    let hub = HubTasks::new(vec![task_reply(THREAD, Some((FRESH, "nick")))]);
+    let (window, app) = mount_preview_app(cx, &hub);
+    let (tab, _) = open_thread_browser(cx, window, &app, THREAD);
+    let before = shown_targets(cx, &app);
+
+    let mut wire = capture_json("ann-preview", "Check the preview");
+    wire["url"] = json!(CAPTURED);
+    wire["pathname"] = json!("/");
+    let pinned: conn_contract::AnnotationCapture =
+        conn_contract::from_json(wire).expect("a capture decodes");
+    app.update(cx, |app, cx| {
+        app.annotation_action_for_test(
+            Some(tab),
+            AnnotationAction::Create {
+                capture: pinned.clone(),
+                reply: None,
+            },
+            cx,
+        );
+    });
+    render_frames(cx, window);
+    assert_eq!(
+        shown_targets(cx, &app),
+        before,
+        "saving a pin navigates nothing"
+    );
+    assert!(hub.reads().is_empty(), "nor reads a task");
+
+    // A capture is never a preview the user chose: passing its address as one is refused,
+    // since Hub now names another.
+    let forged = conn_desktop::orbit::tasks::TaskPreview {
+        url: pinned.url.clone().expect("the capture names its page"),
+        node: "nick".to_owned(),
+    };
+    app.update(cx, |app, cx| {
+        app.open_task_preview_from(Some(tab), PREVIEW_TASK, Some(forged), cx);
+    });
+    let outcome = settle_preview(cx, window, &app);
+    assert!(outcome.is_err_and(|error| error.contains("changed")));
+    assert_eq!(shown_targets(cx, &app), before);
+
+    // Without one, the panel opens what Hub names, never the captured page.
+    let hub = HubTasks::new(vec![task_reply(THREAD, Some((FRESH, "nick")))]);
+    let client = conn_desktop::orbit::OrbitTasksClient::new(hub);
+    app.update(cx, |app, cx| {
+        app.set_task_preview_client_for_test(client);
+        app.open_task_preview_from(Some(tab), PREVIEW_TASK, None, cx);
+    });
+    assert_eq!(settle_preview(cx, window, &app), Ok(FRESH.to_owned()));
+    let targets = shown_targets(cx, &app);
+    assert!(targets.iter().all(|t| t.as_deref() != Some(CAPTURED)));
+    assert_eq!(targets.last().and_then(Option::as_deref), Some(FRESH));
+}
+
+/// A panel no thread owns (none is shown) asks Hub nothing and opens nothing.
+#[gpui_kit::test]
+fn annotation_queue_a_panel_without_a_thread_opens_no_task_preview(cx: &mut TestAppContext) {
+    use super::browser_tabs::{
+        HubTasks, PREVIEW_TASK, cached_preview, mount_preview_app, settle_preview, task_reply,
+    };
+    let hub = HubTasks::new(vec![task_reply(
+        THREAD,
+        Some(("https://x.orbit.test", "nick")),
+    )]);
+    let (window, app) = mount_preview_app(cx, &hub);
+    app.update(cx, |app, cx| {
+        app.clear_thread_for_test(cx);
+        app.open_task_preview_from(None, PREVIEW_TASK, Some(cached_preview()), cx);
+    });
+    let outcome = settle_preview(cx, window, &app);
+    assert!(outcome.is_err_and(|error| error.contains("no thread")));
+    assert!(hub.reads().is_empty());
+}
