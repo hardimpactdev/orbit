@@ -5750,8 +5750,8 @@ impl Workflow {
 }
 
 /// When the running agent turn of each task group in `tasks` last showed progress, as its workflow records it. A task
-/// group holds one workflow, whose turn also runs its subtasks' work. Groups without a running accepted turn are left
-/// out. One query for the whole list; it only reads.
+/// group holds one workflow, whose turn also runs its subtasks' work. Groups without a running accepted turn, or whose
+/// workflow state no longer reads, are left out. One query for the whole list; it only reads.
 pub(crate) async fn live_progress(
     tasks: &[i64],
 ) -> HostResult<std::collections::HashMap<i64, DateTime<Utc>>> {

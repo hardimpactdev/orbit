@@ -3277,6 +3277,72 @@ async fn live_progress_falls_back_to_acceptance_and_ends_with_a_failed_turn(_app
     }
 }
 
+/// A workflow state that no longer reads, malformed JSON or an invalid progress time, fails neither `task:show` nor
+/// the `task:list` page: that task's `last_activity_at` falls back to its `updated_at`, and a healthy task on the same
+/// page still shows its running turn's progress.
+#[laravel::test(app = app)]
+async fn an_unreadable_workflow_state_falls_back_to_updated_at_without_failing_reads(
+    _app: Application,
+) {
+    let healthy = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start(&host, healthy.id, None).await.unwrap();
+    let progressed = Utc::now() + TimeDelta::hours(1);
+    let mut wf = store::workflow(healthy.id).await.unwrap().unwrap();
+    if let Step::Agent(active) = &mut wf.step
+        && let Turn::Accepted {
+            last_progress_at, ..
+        } = &mut active.turn
+    {
+        *last_progress_at = Some(progressed);
+    }
+    store::save(healthy.id, &wf).await.unwrap();
+
+    let mut bad_time = serde_json::to_value(&wf).unwrap();
+    bad_time["step"]["Agent"]["turn"]["Accepted"]["last_progress_at"] = json!("not a time");
+    let mut broken = Vec::new();
+    for state in ["{\"work\": ", &bad_time.to_string()] {
+        let id = tasks_store::insert(
+            &tasks_store::New {
+                project_id: 1,
+                parent: None,
+                title: "Broken",
+                brief: "Fix checkout",
+                status: "running",
+                deliverables: None,
+                issue: None,
+                pr_mode: Some(publish::Mode::PrWhenDone),
+                runner: None,
+                mode: None,
+                ready_at: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        tasks_store::sql("INSERT INTO task_workflows (task_id, state) VALUES (?1, ?2)")
+            .unwrap()
+            .bind(id)
+            .bind(state.to_owned())
+            .statement()
+            .await
+            .unwrap();
+        broken.push(id);
+    }
+
+    for id in broken {
+        let updated = tasks::find(id).await.unwrap().updated_at;
+        for (activity_at, shown_updated) in shown_activity(&host, id).await {
+            assert_eq!(activity_at, updated, "task {id}");
+            assert_eq!(shown_updated, updated, "task {id}");
+        }
+    }
+    for (activity_at, _) in shown_activity(&host, healthy.id).await {
+        assert_eq!(activity_at, progressed);
+    }
+}
+
 /// #321: the first run ended long ago, but continuation runs keep adding turns, tokens and runs.
 /// The settle window counts from that progress, not from the first run's end.
 #[laravel::test(app = app)]

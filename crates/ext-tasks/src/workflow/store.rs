@@ -44,24 +44,33 @@ pub(super) async fn workflow(task: i64) -> HostResult<Option<Workflow>> {
         .transpose()
 }
 
-/// The workflows of `tasks` that have one, in one query.
+/// The readable workflows of `tasks`, in one query, for read views only. A state that no longer decodes, such as
+/// malformed JSON or an invalid time, is logged and left out, so one bad row never fails a whole `task:list` page or
+/// `task:show`. The workflow itself still refuses it through [`workflow`].
 pub(super) async fn workflows(tasks: &[i64]) -> HostResult<Vec<(i64, Workflow)>> {
     if tasks.is_empty() {
         return Ok(Vec::new());
     }
     let ids = serde_json::to_string(tasks).map_err(invalid_record)?;
-    sql("SELECT task_id, state FROM task_workflows WHERE task_id IN (SELECT value FROM json_each(?1))")?
-        .bind(ids)
-        .select()
-        .await
-        .map_err(crate::database_error)?
-        .iter()
-        .map(|row| {
-            let task: i64 = row.try_get(0).map_err(crate::database_error)?;
-            let state: String = row.try_get(1).map_err(crate::database_error)?;
-            Ok((task, serde_json::from_str(&state).map_err(invalid_record)?))
-        })
-        .collect()
+    let rows = sql(
+        "SELECT task_id, state FROM task_workflows WHERE task_id IN (SELECT value FROM json_each(?1))",
+    )?
+    .bind(ids)
+    .select()
+    .await
+    .map_err(crate::database_error)?;
+    let mut workflows = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let task: i64 = row.try_get(0).map_err(crate::database_error)?;
+        let state: String = row.try_get(1).map_err(crate::database_error)?;
+        match serde_json::from_str(&state) {
+            Ok(workflow) => workflows.push((task, workflow)),
+            Err(error) => {
+                tracing::warn!(task_id = task, %error, "Skipping an unreadable task workflow state");
+            }
+        }
+    }
+    Ok(workflows)
 }
 
 pub(super) async fn save(task: i64, workflow: &Workflow) -> HostResult<()> {
