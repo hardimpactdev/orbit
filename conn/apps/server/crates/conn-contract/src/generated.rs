@@ -9150,6 +9150,11 @@ pub struct OrchestrationV2ThreadLaunchInput {
     pub workspace_strategy: OrchestrationV2ThreadLaunchInputWorkspaceStrategy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_message: Option<OrchestrationV2ThreadLaunchInputInitialMessage>,
+    /// Conn: the pre-send draft this launch sends. Its annotations
+    /// (`AnnotationRecord.sourceDraftId`) that have no owner thread yet get the launched
+    /// thread. A replay binds nothing new and never replaces an owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_draft_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -10344,6 +10349,15 @@ pub struct AnnotationCreateInput {
     /// still send it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_id: Option<String>,
+    /// Conn: the thread that owns the annotation, a live thread of the project. Only it lists
+    /// and claims the annotation. Set on the first capture only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_thread_id: Option<String>,
+    /// Conn: the pre-send draft that captured the annotation. Only the thread that draft
+    /// launches (`OrchestrationV2ThreadLaunchInput.sourceDraftId`) lists and claims it. Set on
+    /// the first capture only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_draft_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -10447,6 +10461,15 @@ pub struct AnnotationRecord {
     /// the claim ends or that thread is deleted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claimed_by_thread_id: Option<String>,
+    /// Conn: the thread that owns the annotation. Only it lists and claims the annotation.
+    /// Absent, with no `sourceDraftId`, on an ownerless annotation, which every thread of the
+    /// project sees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_thread_id: Option<String>,
+    /// Conn: the pre-send draft that captured the annotation. Its launched thread becomes
+    /// `sourceThreadId`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_draft_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

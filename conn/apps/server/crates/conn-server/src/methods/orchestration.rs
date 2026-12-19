@@ -9,7 +9,10 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 use super::Deps;
-use crate::table::{Failure, ItemStream, MethodTable};
+use crate::{
+    services::annotations::{Annotations, validate_owner_id},
+    table::{Failure, ItemStream, MethodTable},
+};
 
 fn failure<E: Serialize>(error: EngineError<E>) -> Failure {
     match error {
@@ -272,14 +275,34 @@ pub(super) fn register(table: &mut MethodTable, deps: &Deps) {
         },
     );
     let e = with(&engine);
+    let annotations = deps.features.annotations.clone();
     table.unary("orchestration.launchThread", move |_, mut input: Value| {
         let e = e.clone();
+        let annotations = annotations.clone();
         // Only the server stamps a link's origin or a parent, as for `thread.create`.
-        if let Some(map) = input.as_object_mut() {
+        // `sourceDraftId` is the server's own, not the engine's.
+        let draft_id = input.as_object_mut().and_then(|map| {
             map.remove("linkOrigin");
             map.remove("delegatedFrom");
+            map.remove("sourceDraftId")
+        });
+        async move {
+            let draft_id = match draft_id {
+                None | Some(Value::Null) => None,
+                Some(Value::String(draft_id)) => Some(draft_id),
+                Some(_) => return Err(Failure::die("Expected a string at [\"sourceDraftId\"]")),
+            };
+            if let Some(draft_id) = &draft_id {
+                validate_owner_id("sourceDraftId", draft_id)
+                    .map_err(|error| Failure::die(error.to_string()))?;
+            }
+            let project_id = input["projectId"].as_str().map(str::to_owned);
+            let launched = e.launch_thread(input).await.map_err(failure)?;
+            if let (Some(store), Some(draft_id)) = (annotations, draft_id) {
+                bind_draft_annotations(&store, &launched, project_id, &draft_id).await?;
+            }
+            Ok(launched)
         }
-        async move { e.launch_thread(input).await.map_err(failure) }
     });
     let e = with(&engine);
     table.unary(
@@ -293,6 +316,37 @@ pub(super) fn register(table: &mut MethodTable, deps: &Deps) {
             }
         },
     );
+}
+
+/// The launched draft's annotations get the launched thread as their owner. It binds only
+/// those with no owner thread yet, so a replayed launch, which returns the same thread, binds
+/// nothing new and never replaces an owner. A failed bind fails the call: the thread exists,
+/// and the client's retry replays the launch and binds again.
+async fn bind_draft_annotations(
+    store: &Annotations,
+    launched: &Value,
+    project_id: Option<String>,
+    draft_id: &str,
+) -> Result<(), Failure> {
+    let Some(thread_id) = launched["threadId"].as_str() else {
+        return Ok(());
+    };
+    let Some(project_id) = launched["projection"]["thread"]["projectId"]
+        .as_str()
+        .map(str::to_owned)
+        .or(project_id)
+    else {
+        return Ok(());
+    };
+    store
+        .bind_draft(&project_id, draft_id, thread_id)
+        .await
+        .map(|_| ())
+        .map_err(|error| {
+            Failure::die(format!(
+                "Thread {thread_id} launched, but its draft's annotations were not bound: {error} Retry the launch."
+            ))
+        })
 }
 
 /// T3's `withCreationProvenance` (`ws.ts`): a client's command is the user's. Only the server

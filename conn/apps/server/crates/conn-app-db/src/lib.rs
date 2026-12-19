@@ -1068,6 +1068,10 @@ define_app_migrations!(
         "2026_12_11_000010_add_claimed_by_thread_id_to_annotations",
         "2026_12_11_000010_add_claimed_by_thread_id_to_annotations.rs",
     ),
+    __10 => (
+        "2026_12_19_000011_add_source_owner_to_annotations",
+        "2026_12_19_000011_add_source_owner_to_annotations.rs",
+    ),
 );
 
 /// Builds the synchronous `laravel::Application` for non-`serve` CLI commands.
@@ -1336,10 +1340,113 @@ mod tests {
             "2026_12_02_000008_add_webhook_delivery_dispatch_state",
             "2026_12_06_000009_add_queued_thread_id_to_annotations",
             "2026_12_11_000010_add_claimed_by_thread_id_to_annotations",
+            "2026_12_19_000011_add_source_owner_to_annotations",
         ] {
             assert!(
                 ran.iter().any(|name| name == expected),
                 "migrations table must record {expected}: {ran:?}"
+            );
+        }
+        rebooted.shutdown().await;
+    }
+
+    /// The owner migration is additive: a row written before it keeps every value and gets no
+    /// owner, so it stays visible to every thread of its project.
+    #[tokio::test]
+    async fn annotation_owner_migration_keeps_legacy_rows_ownerless() {
+        const OWNER_MIGRATION: &str = "2026_12_19_000011_add_source_owner_to_annotations";
+        let dir = TempDir::new("owner-migration");
+        let app = AppHandle::boot_with_options(&dir.0, None, None)
+            .await
+            .expect("initial boot");
+        // Roll the table back to its shape before the migration and write a legacy row.
+        app.scope(async || -> laravel::Result<()> {
+            laravel::db::query!("DROP INDEX annotations_project_source_thread")
+                .statement()
+                .await?;
+            laravel::db::query!("DROP INDEX annotations_project_source_draft")
+                .statement()
+                .await?;
+            laravel::db::query!("ALTER TABLE annotations DROP COLUMN source_thread_id")
+                .statement()
+                .await?;
+            laravel::db::query!("ALTER TABLE annotations DROP COLUMN source_draft_id")
+                .statement()
+                .await?;
+            laravel::db::query!("DELETE FROM migrations WHERE migration = {OWNER_MIGRATION}")
+                .statement()
+                .await?;
+            laravel::db::query!(
+                "INSERT INTO annotations ( \
+                    project_id, annotation_id, number, revision, status, comment, question, \
+                    has_screenshot, created_at_iso, payload_json, claimed_by_thread_id, \
+                    created_at, updated_at \
+                 ) VALUES ( \
+                    'p', 'legacy', 1, 1, 'in_progress', 'Old pin', 0, \
+                    0, '2026-12-01T00:00:00.000Z', '{{}}', 'holder', \
+                    '2026-12-01 00:00:00', '2026-12-01 00:00:00' \
+                 )"
+            )
+            .statement()
+            .await?;
+            Ok(())
+        })
+        .await
+        .expect("roll back the owner migration");
+        app.shutdown().await;
+
+        let rebooted = AppHandle::boot_with_options(&dir.0, None, None)
+            .await
+            .expect("reboot runs the owner migration again");
+        let (row, indexes) = rebooted
+            .scope(async || -> laravel::Result<_> {
+                let row = laravel::db::query!(
+                    "SELECT comment, status, claimed_by_thread_id, source_thread_id, \
+                            source_draft_id \
+                     FROM annotations WHERE annotation_id = 'legacy'"
+                )
+                .select()
+                .await?
+                .into_iter()
+                .next()
+                .expect("legacy row survives");
+                let row = (
+                    row.try_get::<String>("comment")?,
+                    row.try_get::<String>("status")?,
+                    row.try_get::<Option<String>>("claimed_by_thread_id")?,
+                    row.try_get::<Option<String>>("source_thread_id")?,
+                    row.try_get::<Option<String>>("source_draft_id")?,
+                );
+                let indexes = laravel::db::query!(
+                    "SELECT name FROM sqlite_master \
+                     WHERE type = 'index' AND tbl_name = 'annotations' ORDER BY name"
+                )
+                .select()
+                .await?
+                .into_iter()
+                .map(|row| row.try_get::<String>("name"))
+                .collect::<laravel::Result<Vec<_>>>()?;
+                Ok((row, indexes))
+            })
+            .await
+            .expect("read migrated table");
+        assert_eq!(
+            row,
+            (
+                "Old pin".to_owned(),
+                "in_progress".to_owned(),
+                Some("holder".to_owned()),
+                None,
+                None
+            )
+        );
+        for index in [
+            "annotations_project_source_thread",
+            "annotations_project_source_draft",
+        ] {
+            assert!(
+                indexes.iter().any(|name| name == index),
+                "{index} missing: {indexes:?}"
             );
         }
         rebooted.shutdown().await;

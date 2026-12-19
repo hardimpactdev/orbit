@@ -551,3 +551,173 @@ mod rowless {
         rig.close().await;
     }
 }
+
+/// `annotations.create` records the owner; a `sourceThreadId` must be a live thread of the
+/// project. `annotations.claim` claims only for the owner thread or an ownerless annotation.
+#[tokio::test(flavor = "current_thread")]
+async fn rpc_annotation_owner_isolates_sibling_threads() {
+    let f = Fixture::new("owner-rpc").await;
+    f.thread("owner").await;
+    f.thread("sibling").await;
+    let created = f
+        .call(
+            "annotations.create",
+            json!({"projectId": f.project, "sourceThreadId": "owner",
+                "annotation": {"id": "mine", "comment": "Fix it"}}),
+        )
+        .await
+        .unwrap();
+    from_json::<conn_contract::AnnotationCreateResult>(created.clone()).unwrap();
+    assert_eq!(created["annotation"]["sourceThreadId"], "owner");
+    f.create("legacy", "Shared").await;
+    // An owner that is not a thread of the project is refused before anything is saved.
+    let refused = failure(
+        f.call(
+            "annotations.create",
+            json!({"projectId": f.project, "sourceThreadId": "ghost",
+                "annotation": {"id": "ghost-pin", "comment": "x"}}),
+        )
+        .await,
+    );
+    assert_eq!(refused["_tag"], "AnnotationInvalidError");
+    assert_eq!(
+        f.annotations.list(&f.project).await.unwrap()["annotations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let refused = failure(
+        f.call(
+            "annotations.claim",
+            json!({"projectId": f.project, "id": "mine", "threadId": "sibling"}),
+        )
+        .await,
+    );
+    assert_eq!(
+        refused,
+        json!({"_tag": "AnnotationInvalidError",
+            "reason": "Annotation mine belongs to another thread. Only its owner thread can claim or change it."})
+    );
+    assert_eq!(f.record("mine").await["status"], "todo");
+    let legacy = f
+        .call(
+            "annotations.claim",
+            json!({"projectId": f.project, "id": "legacy", "threadId": "sibling"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(legacy["annotation"]["claimedByThreadId"], "sibling");
+    let mine = f
+        .call(
+            "annotations.claim",
+            json!({"projectId": f.project, "id": "mine", "threadId": "owner"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mine["annotation"]["claimedByThreadId"], "owner");
+    // The user's complete still reaches any annotation.
+    let done = f
+        .call(
+            "annotations.complete",
+            json!({"projectId": f.project, "id": "mine", "summary": "Done."}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(done["annotation"]["status"], "done");
+    f.close().await;
+}
+
+/// `orchestration.launchThread` with `sourceDraftId` gives the draft's unowned annotations the
+/// launched thread. A replay of the same launch binds nothing new, and a later launch from the
+/// same draft never replaces the owner.
+#[tokio::test(flavor = "current_thread")]
+async fn launching_a_draft_binds_its_annotations_to_the_thread_once() {
+    let mut f = Fixture::new("owner-launch").await;
+    crate::methods::orchestration::register(
+        &mut f.table,
+        &Deps {
+            features: crate::feature_ports::ServerFeatures {
+                annotations: Some(f.annotations.clone()),
+                ..Default::default()
+            },
+            engine: Some(f.engine.clone()),
+            ..Deps::default()
+        },
+    );
+    for (id, draft) in [("drafted", "draft-1"), ("other", "draft-2")] {
+        f.call(
+            "annotations.create",
+            json!({"projectId": f.project, "sourceDraftId": draft,
+                "annotation": {"id": id, "comment": "Before send"}}),
+        )
+        .await
+        .unwrap();
+    }
+    let launch = |command: &str, thread: &str| {
+        json!({
+            "commandId": command, "threadId": thread, "projectId": f.project,
+            "title": "Launched",
+            "modelSelection": {"instanceId": "claudeAgent", "model": "claude-haiku-4-5"},
+            "runtimeMode": "full-access", "interactionMode": "default",
+            "workspaceStrategy": {"type": "root"},
+            "sourceDraftId": "draft-1",
+        })
+    };
+    let launched = f
+        .call("orchestration.launchThread", launch("launch-1", "t-new"))
+        .await
+        .unwrap();
+    assert_eq!(launched["threadId"], "t-new");
+    assert_eq!(f.record("drafted").await["sourceThreadId"], "t-new");
+    assert!(f.record("other").await.get("sourceThreadId").is_none());
+
+    // A replay returns the same thread and changes nothing.
+    let revision = f.record("drafted").await["revision"].clone();
+    let replayed = f
+        .call("orchestration.launchThread", launch("launch-1", "t-new"))
+        .await
+        .unwrap();
+    assert_eq!(replayed["threadId"], "t-new");
+    assert_eq!(f.record("drafted").await["revision"], revision);
+
+    // A second thread launched from the same draft does not take the annotation.
+    f.call("orchestration.launchThread", launch("launch-2", "t-later"))
+        .await
+        .unwrap();
+    assert_eq!(f.record("drafted").await["sourceThreadId"], "t-new");
+
+    // Only the launched thread claims it now.
+    let refused = failure(
+        f.call(
+            "annotations.claim",
+            json!({"projectId": f.project, "id": "drafted", "threadId": "t-later"}),
+        )
+        .await,
+    );
+    assert_eq!(refused["_tag"], "AnnotationInvalidError");
+    f.call(
+        "annotations.claim",
+        json!({"projectId": f.project, "id": "drafted", "threadId": "t-new"}),
+    )
+    .await
+    .unwrap();
+
+    // A malformed draft id is refused before the launch.
+    let bad = f
+        .call("orchestration.launchThread", {
+            let mut input = launch("launch-3", "t-bad");
+            input["sourceDraftId"] = json!(" ");
+            input
+        })
+        .await;
+    assert!(matches!(bad, Err(Failure::Die(_))), "{bad:?}");
+    assert!(
+        f.engine
+            .get_thread_projection("t-bad".into())
+            .await
+            .is_err()
+    );
+    f.close().await;
+}

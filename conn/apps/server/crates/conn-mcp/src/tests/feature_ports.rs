@@ -26,8 +26,9 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::ports::{
-    AnnotationsPort, ClaimCheck, PanelPortError, PanelsPort, ScheduledTaskRunOutcome,
-    ScheduledTaskUpsertError, ScheduledTasksPort, SecretPermit, SecretsPort, TestLoginsPort,
+    AnnotationViewer, AnnotationsPort, ClaimCheck, PanelPortError, PanelsPort,
+    ScheduledTaskRunOutcome, ScheduledTaskUpsertError, ScheduledTasksPort, SecretPermit,
+    SecretsPort, TestLoginsPort,
 };
 
 // ---- FakePanelsPort -----------------------------------------------------------------------
@@ -500,6 +501,8 @@ struct FakeAnnotation {
     question: bool,
     screenshot_path: Option<PathBuf>,
     claimed_by: Option<String>,
+    source_thread: Option<String>,
+    source_draft: Option<String>,
 }
 
 impl FakeAnnotation {
@@ -521,7 +524,17 @@ impl FakeAnnotation {
         if let Some(thread) = &self.claimed_by {
             obj["claimedByThreadId"] = json!(thread);
         }
+        if let Some(thread) = &self.source_thread {
+            obj["sourceThreadId"] = json!(thread);
+        }
+        if let Some(draft) = &self.source_draft {
+            obj["sourceDraftId"] = json!(draft);
+        }
         obj
+    }
+
+    fn seen_by(&self, viewer: &AnnotationViewer) -> bool {
+        viewer.sees(self.source_thread.as_deref(), self.source_draft.as_deref())
     }
 }
 
@@ -549,6 +562,17 @@ impl FakeAnnotationsPort {
         &self,
         project_id: &str,
         capture: AnnotationCapture,
+    ) -> Result<Value, String> {
+        self.create_owned(project_id, capture, None, None).await
+    }
+
+    /// Creates an annotation owned by `source_thread` or `source_draft`.
+    pub(super) async fn create_owned(
+        &self,
+        project_id: &str,
+        capture: AnnotationCapture,
+        source_thread: Option<String>,
+        source_draft: Option<String>,
     ) -> Result<Value, String> {
         let mut items = self.items.lock().unwrap();
         let number = i64::try_from(
@@ -578,6 +602,8 @@ impl FakeAnnotationsPort {
             question: false,
             screenshot_path,
             claimed_by: None,
+            source_thread,
+            source_draft,
         };
         let out = entry.to_json();
         items.push(entry);
@@ -586,15 +612,20 @@ impl FakeAnnotationsPort {
 }
 
 impl AnnotationsPort for FakeAnnotationsPort {
-    fn list(&self, project_id: &str) -> BoxFuture<'_, Result<Value, String>> {
+    fn list(
+        &self,
+        project_id: &str,
+        viewer: &AnnotationViewer,
+    ) -> BoxFuture<'_, Result<Value, String>> {
         let project_id = project_id.to_owned();
+        let viewer = viewer.clone();
         Box::pin(async move {
             let items: Vec<Value> = self
                 .items
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|item| item.project_id == project_id)
+                .filter(|item| item.project_id == project_id && item.seen_by(&viewer))
                 .map(FakeAnnotation::to_json)
                 .collect();
             Ok(json!({ "annotations": items }))
@@ -611,6 +642,7 @@ impl AnnotationsPort for FakeAnnotationsPort {
         if let Some(caller) = &caller_thread_id {
             self.claim_callers.lock().unwrap().push(caller.clone());
         }
+        let viewer = AnnotationViewer::of_caller(caller_thread_id.as_deref());
         Box::pin(async move {
             let mut items = self.items.lock().unwrap();
             let found = match id {
@@ -618,12 +650,21 @@ impl AnnotationsPort for FakeAnnotationsPort {
                     .iter_mut()
                     .find(|item| item.project_id == project_id && item.id == id),
                 None => items.iter_mut().find(|item| {
-                    item.project_id == project_id && item.status == "todo" && !item.question
+                    item.project_id == project_id
+                        && item.status == "todo"
+                        && !item.question
+                        && item.seen_by(&viewer)
                 }),
             };
             let Some(entry) = found else {
                 return Ok(None);
             };
+            if !entry.seen_by(&viewer) {
+                return Err(format!(
+                    "Annotation {} belongs to another thread.",
+                    entry.id
+                ));
+            }
             entry.status = "in_progress".into();
             entry.question = false;
             entry.claimed_by = caller_thread_id;
@@ -654,8 +695,10 @@ impl AnnotationsPort for FakeAnnotationsPort {
         id: String,
         summary: Option<String>,
         check: ClaimCheck,
+        viewer: &AnnotationViewer,
     ) -> BoxFuture<'_, Result<Value, String>> {
         let project_id = project_id.to_owned();
+        let viewer = viewer.clone();
         self.checks.lock().unwrap().push(check.clone());
         Box::pin(async move {
             let mut items = self.items.lock().unwrap();
@@ -665,6 +708,9 @@ impl AnnotationsPort for FakeAnnotationsPort {
             else {
                 return Err(format!("Annotation {id} not found."));
             };
+            if !entry.seen_by(&viewer) {
+                return Err(format!("Annotation {id} belongs to another thread."));
+            }
             if entry.status != "in_progress" {
                 return Err(format!(
                     "Annotation {id} is {}; it must be in_progress. Read the list again.",
@@ -690,8 +736,10 @@ impl AnnotationsPort for FakeAnnotationsPort {
         summary: Option<String>,
         question: bool,
         check: ClaimCheck,
+        viewer: &AnnotationViewer,
     ) -> BoxFuture<'_, Result<Value, String>> {
         let project_id = project_id.to_owned();
+        let viewer = viewer.clone();
         self.checks.lock().unwrap().push(check.clone());
         Box::pin(async move {
             let mut items = self.items.lock().unwrap();
@@ -701,6 +749,9 @@ impl AnnotationsPort for FakeAnnotationsPort {
             else {
                 return Err(format!("Annotation {id} not found."));
             };
+            if !entry.seen_by(&viewer) {
+                return Err(format!("Annotation {id} belongs to another thread."));
+            }
             if let ClaimCheck::HeldBy(holder) = &check
                 && *holder != entry.claimed_by
             {

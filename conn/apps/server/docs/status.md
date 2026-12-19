@@ -153,6 +153,20 @@ request is shown over it. Shell rows carry every open request's ID, kind and tim
 Conn-only `openRequests` field; `pendingRuntimeRequest` and its order are unchanged. Proven by
 the stream tests in `routes/open_requests.rs`; Technician and Hub recovery is not proven here.
 
+**Annotations have an owner thread or draft (2026-12-19, 8D-1a part 1):** `annotations.create`
+records `sourceThreadId` (a live thread of the project) or `sourceDraftId` (a pre-send draft)
+on a new annotation; a new capture of the same id keeps the first owner (migration
+`2026_12_19_000011`, additive, with owner indexes). A thread lists, claims by id, claims the
+oldest waiting one, updates, completes and releases only annotations it owns and legacy ones
+with neither owner. A refusal is `AnnotationInvalidError` ("belongs to another thread"). The
+user's own `annotations.update`, `complete`, `release` and the subscription still see every
+annotation. `orchestration.launchThread` with `sourceDraftId` gives the draft's annotations
+that have no owner thread the launched thread; a replay binds nothing new, and an owner is
+never replaced. `claimedByThreadId` still names only the claim's holder, and
+`queued_thread_id` stays unused. Proven by the store tests (`annotations/tests.rs`), the
+`/mcp` sibling test and the method-table tests (`annotations_claim_tests.rs`). Not here: Hub
+storage and its routes, and the desktop's owner fields (part 2 and the GPUI subtask).
+
 **Annotations are claimed, not queued (2026-12-11):** an annotation no longer queues a run in
 a thread. Any thread claims any `todo` annotation (`annotations_claim`), and the claim records
 its thread as `claimedByThreadId` (migration `2026_12_11_000010`). Only that thread, or its

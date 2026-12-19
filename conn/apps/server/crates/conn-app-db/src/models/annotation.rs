@@ -22,6 +22,12 @@ pub struct Annotation {
     pub queued_thread_id: Option<String>,
     /// The thread that holds the claim of an `in_progress` annotation.
     pub claimed_by_thread_id: Option<String>,
+    /// The thread that owns the annotation: only it lists and claims it. `None` with no
+    /// `source_draft_id` is a legacy, ownerless row every thread of the project sees.
+    pub source_thread_id: Option<String>,
+    /// The pre-send draft that captured the annotation. Its first launched thread becomes
+    /// `source_thread_id`.
+    pub source_draft_id: Option<String>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
