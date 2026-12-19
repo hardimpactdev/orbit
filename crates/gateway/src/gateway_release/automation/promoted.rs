@@ -1,0 +1,369 @@
+//! The Hub's promoted release set (7B-3): the one place Hub release automation, Technician bootstrap,
+//! `dns_pin` and Linux Station promotion take an artifact from.
+//!
+//! Once the Hub holds an active promotion, every consumer takes the approved entry of the promoted
+//! manifest (`release_storage::promotion`), and an independent newer green build on main is never
+//! selected. A consumer moves only forward: it adopts the approved build when that build strictly
+//! advances what it already runs, and keeps what it runs otherwise. Before the first promotion there is
+//! no promoted set and consumers keep their latest-green selection, so a Hub without a promotion keeps
+//! working. An active promotion the Hub cannot read fails closed: no consumer falls back.
+//!
+//! Pending entries (`PENDING_POLICY`) are the carried promoted bytes, built at their own commit; they
+//! are consumed as that build and never presented as a build of the candidate's source.
+//!
+//! Promotion itself ([`promote_candidate`]) verifies the candidate, advances the fenced pointer and
+//! then publishes the trusted CI baseline ([`publish_baseline`]): the content-addressed manifest asset
+//! first, then the repository variable. Signing never waits for promotion, and promotion never waits
+//! for signed output (a candidate binds unsigned Apple signing inputs), so the two cannot form a cycle.
+
+use std::future::Future;
+
+use chrono::{DateTime, Utc};
+use orbit_gateway_core::release_storage::promotion::{
+    self, NewPromotion, PromotionOutcome, Publication, PublicationStep,
+};
+use orbit_gateway_projects::github::release::baseline::BaselineError;
+use orbit_gateway_projects::github::release::manifest::{
+    self, Artifact, Inputs, PromotedRelease, Trust,
+};
+
+use crate::github;
+
+/// The Gateway binary.
+pub(crate) const HUB: &str = "hub-linux-x86_64";
+/// The Linux Technician (`orbit-agent`).
+pub(crate) const TECHNICIAN_LINUX: &str = "technician-linux-x86_64";
+/// The `orbit-dns` binary.
+pub(crate) const DNS: &str = "dns-linux-x86_64";
+/// The Linux Station archive.
+pub(crate) const STATION_LINUX: &str = "station-linux-x86_64";
+
+/// The active promoted release, or None while the Hub holds no promotion.
+pub(crate) async fn active_release() -> Result<Option<PromotedRelease>, String> {
+    let stored = promotion::active_manifest()
+        .await
+        .map_err(|error| format!("read the active promoted release: {error}"))?;
+    match (
+        stored,
+        promotion::active().await.map_err(|e| e.to_string())?,
+    ) {
+        (Some(stored), _) => PromotedRelease::read(&stored.manifest)
+            .map(Some)
+            .map_err(|error| {
+                format!(
+                    "read the active promoted release {}: {error}",
+                    stored.sha256
+                )
+            }),
+        (None, Some(active)) => Err(format!(
+            "the active promoted release {} is not stored",
+            active.active_sha256
+        )),
+        (None, None) => Ok(None),
+    }
+}
+
+/// The approved entry of `artifact` in the active promoted release: `Ok(None)` while the Hub holds no
+/// promotion, an error when the promotion cannot be read or does not list it.
+pub(crate) async fn approved(artifact: &str) -> Result<Option<Artifact>, String> {
+    let Some(release) = active_release().await? else {
+        return Ok(None);
+    };
+    release
+        .artifact(artifact)
+        .cloned()
+        .map(Some)
+        .ok_or_else(|| {
+            format!(
+                "the promoted release {} does not list {artifact}",
+                release.sha256
+            )
+        })
+}
+
+/// Refuses `sha256` as the build of `artifact` at `commit` when the active promotion approves that
+/// commit with another digest: a replaced or tampered builds-main asset is never installed or pinned
+/// in place of the compatibility-tested one. Without a promotion, or for another commit (a manual
+/// deploy or a rollback), nothing is compared; an unreadable promotion refuses.
+pub(crate) async fn check_digest(artifact: &str, commit: &str, sha256: &str) -> Result<(), String> {
+    let Some(approved) = approved(artifact).await? else {
+        return Ok(());
+    };
+    if approved.built_at != commit
+        || orbit_gateway_core::api::constant_time_eq(approved.sha256.as_bytes(), sha256.as_bytes())
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "{DIGEST_MISMATCH}: {artifact} {commit} has SHA-256 {sha256}, not the promoted {}",
+        approved.sha256
+    ))
+}
+
+/// The error code of a build whose digest is not the promoted entry's.
+pub(crate) const DIGEST_MISMATCH: &str = "release_promotion.digest_mismatch";
+
+/// The approved build to move to from `running`: the approved commit when it strictly advances
+/// `running` (or nothing runs yet), otherwise None, so a consumer never moves back or sideways.
+pub(crate) async fn successor<D, F, E>(
+    approved: &str,
+    running: Option<&str>,
+    descends: D,
+) -> Result<Option<String>, E>
+where
+    D: FnOnce(String, String) -> F,
+    F: Future<Output = Result<bool, E>>,
+{
+    match running {
+        None => Ok(Some(approved.to_owned())),
+        Some(running) if running == approved => Ok(None),
+        Some(running) => Ok(descends(approved.to_owned(), running.to_owned())
+            .await?
+            .then(|| approved.to_owned())),
+    }
+}
+
+/// The build of `artifact` a consumer running `running` should move to. With a promotion: the approved
+/// build when it strictly advances `running` and is not `excluded` (a failed release), else None; an
+/// independent newer green build is never chosen. Without one: `legacy` (latest green). An unreadable
+/// promotion is [`github::GitHubError::Unavailable`], so the consumer waits and retries.
+pub(crate) async fn select<L, LF, D, DF>(
+    artifact: &str,
+    running: Option<&str>,
+    excluded: impl Fn(&str) -> bool,
+    legacy: L,
+    descends: D,
+) -> github::Result<Option<String>>
+where
+    L: FnOnce() -> LF,
+    LF: Future<Output = github::Result<Option<String>>>,
+    D: FnOnce(String, String) -> DF,
+    DF: Future<Output = github::Result<bool>>,
+{
+    match approved(artifact).await {
+        Ok(None) => legacy().await,
+        Ok(Some(approved)) if excluded(&approved.built_at) => Ok(None),
+        Ok(Some(approved)) => successor(&approved.built_at, running, descends).await,
+        Err(error) => {
+            tracing::warn!(%error, artifact, "promoted release unreadable; selecting nothing");
+            Err(github::GitHubError::Unavailable)
+        }
+    }
+}
+
+/// What [`promote_candidate`] did.
+#[derive(Debug)]
+pub(crate) struct Promoted {
+    pub outcome: PromotionOutcome,
+    /// The baseline publication after this attempt; a failed step is in its attention.
+    pub publication: Option<Publication>,
+}
+
+impl Promoted {
+    /// One line per fact for the operator: the promotion and where its baseline publication stands.
+    pub(crate) fn render(&self) -> String {
+        let (verb, active) = match &self.outcome {
+            PromotionOutcome::Promoted(active) => ("promoted", active),
+            PromotionOutcome::AlreadyActive(active) => ("already active", active),
+        };
+        let mut out = format!(
+            "release {verb}: {} (generation {}, rollback {})\n",
+            active.active_sha256,
+            active.generation,
+            active.rollback_sha256.as_deref().unwrap_or("none")
+        );
+        match &self.publication {
+            Some(p) if p.published() => out.push_str("baseline published: asset and variable\n"),
+            Some(p) => {
+                let asset = if p.asset_published_at.is_some() {
+                    "uploaded"
+                } else {
+                    "pending"
+                };
+                out.push_str(&format!(
+                    "baseline asset {asset}, variable pending; retried by the Hub\n"
+                ));
+                if let (Some(code), Some(message)) = (&p.attention_code, &p.attention_message) {
+                    out.push_str(&format!("attention {code}: {message}\n"));
+                }
+            }
+            None => out.push_str("baseline publication not recorded; retried by the Hub\n"),
+        }
+        out
+    }
+}
+
+/// Why a candidate was not promoted. The active promotion is unchanged in every case.
+#[derive(Debug)]
+pub(crate) enum PromoteError {
+    /// GitHub facts about the candidate could not be gathered; retry.
+    Source(github::GitHubError),
+    /// The verifier refused the candidate.
+    Refused(manifest::ManifestError),
+    /// The store refused it (a stale predecessor, a conflict) or could not be read.
+    Store(promotion::PromotionError),
+}
+
+impl std::fmt::Display for PromoteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Source(error) => write!(f, "release_promotion.source_unavailable: {error}"),
+            Self::Refused(error) => error.fmt(f),
+            Self::Store(error) => error.fmt(f),
+        }
+    }
+}
+
+/// The Hub's internal promotion path: verifies `candidate` and `evidence` against the active promotion
+/// and GitHub's facts, promotes it, and publishes the baseline.
+pub(crate) async fn promote_candidate(
+    api: &str,
+    source: &github::release::Settings,
+    candidate: &[u8],
+    evidence: &[u8],
+    now: DateTime<Utc>,
+) -> Result<Promoted, PromoteError> {
+    let promoted = promotion::active_manifest()
+        .await
+        .map_err(PromoteError::Store)?;
+    let promoted = promoted.as_ref().map(|m| m.manifest.as_slice());
+    let facts = source
+        .source_facts(api, candidate, promoted)
+        .await
+        .map_err(PromoteError::Source)?;
+    let outcome = promote_verified(
+        Inputs {
+            candidate,
+            evidence,
+            promoted,
+            trust: &Trust::of(source),
+            facts: &facts,
+        },
+        now,
+    )
+    .await?;
+    let publication = publish_baseline(api, source, now).await;
+    Ok(Promoted {
+        outcome,
+        publication,
+    })
+}
+
+/// Verifies and promotes; the verifier's refusal and the store's fence both leave the active
+/// promotion unchanged.
+pub(crate) async fn promote_verified(
+    inputs: Inputs<'_>,
+    now: DateTime<Utc>,
+) -> Result<PromotionOutcome, PromoteError> {
+    let verified = manifest::verify(inputs).map_err(PromoteError::Refused)?;
+    promotion::promote(
+        &NewPromotion {
+            manifest: &verified.bytes,
+            sha256: &verified.sha256,
+            evidence: &verified.evidence,
+            evidence_sha256: &verified.evidence_sha256,
+            version: &verified.version,
+            source_commit: &verified.source_commit,
+            previous_sha256: verified.previous_sha256.as_deref(),
+        },
+        now,
+    )
+    .await
+    .map_err(PromoteError::Store)
+}
+
+/// Publishes the active promotion as CI's baseline with the configured GitHub App, when it still owes
+/// a step. Returns the publication after the attempt.
+pub(crate) async fn publish_baseline(
+    api: &str,
+    source: &github::release::Settings,
+    now: DateTime<Utc>,
+) -> Option<Publication> {
+    publish_baseline_with(
+        async |digest, bytes| source.upload_promoted_manifest(api, &digest, &bytes).await,
+        async |digest| source.write_promoted_variable(api, &digest).await,
+        now,
+    )
+    .await
+}
+
+/// [`publish_baseline`] with injectable GitHub steps. The variable is written only after the asset is
+/// recorded as uploaded; a failed step records its attention and keeps every earlier step.
+pub(crate) async fn publish_baseline_with<U, UF, V, VF>(
+    upload: U,
+    write_variable: V,
+    now: DateTime<Utc>,
+) -> Option<Publication>
+where
+    U: FnOnce(String, Vec<u8>) -> UF,
+    UF: Future<Output = Result<(), BaselineError>>,
+    V: FnOnce(String) -> VF,
+    VF: Future<Output = Result<(), BaselineError>>,
+{
+    let stored = match promotion::active_manifest().await {
+        Ok(Some(stored)) => stored,
+        Ok(None) => return None,
+        Err(error) => {
+            tracing::warn!(%error, "promoted release baseline: read the active promotion");
+            return None;
+        }
+    };
+    let digest = stored.sha256.clone();
+    let mut publication = match promotion::publication(&digest).await {
+        Ok(Some(publication)) => publication,
+        Ok(None) => return None,
+        Err(error) => {
+            tracing::warn!(%error, "promoted release baseline: read its publication");
+            return None;
+        }
+    };
+    if !publication.in_flight() {
+        return Some(publication);
+    }
+    let attention = async |error: BaselineError| {
+        tracing::warn!(code = error.code(), %digest, message = error.message(),
+            "promoted release baseline publication needs attention; it is retried");
+        promotion::record_publication(
+            &digest,
+            PublicationStep::Attention {
+                code: error.code(),
+                message: error.message(),
+            },
+            now,
+        )
+        .await
+        .ok()
+    };
+    if publication.asset_published_at.is_none() {
+        if let Err(error) = upload(digest.clone(), stored.manifest.clone()).await {
+            return attention(error).await;
+        }
+        publication = match promotion::record_publication(
+            &digest,
+            PublicationStep::AssetPublished,
+            now,
+        )
+        .await
+        {
+            Ok(publication) => publication,
+            Err(error) => {
+                tracing::warn!(%error, "promoted release baseline: record the uploaded asset");
+                return None;
+            }
+        };
+    }
+    if let Err(error) = write_variable(digest.clone()).await {
+        return attention(error).await;
+    }
+    match promotion::record_publication(&digest, PublicationStep::VariablePublished, now).await {
+        Ok(publication) => Some(publication),
+        Err(error) => {
+            tracing::warn!(%error, "promoted release baseline: record the written variable");
+            Some(publication)
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "promoted_tests.rs"]
+pub(crate) mod tests;

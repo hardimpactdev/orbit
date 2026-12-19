@@ -247,6 +247,12 @@ fn is_retryable_pre_admission_code(code: Option<&str>) -> bool {
     )
 }
 
+// Promoted releases (7B-3): signing never waits for a promotion. It signs CI's verified signing inputs as
+// they arrive, while a release candidate binds those unsigned inputs (never the signed output), so
+// promotion never waits for signing either and the two cannot form a cycle. What signing takes from
+// the promoted set is the Technician release the fleet rollout selects (`target_agent_sha`), which
+// `automation::promoted` resolves from the active promotion instead of the newest green build.
+
 /// Queries SQLite `activities` + `operations` for each product's newest settled `(source_commit,
 /// run_id, run_attempt)` watermark so `inspect_signing_inputs_since` stops scanning settled
 /// history on every wake while still inspecting strictly newer runs/attempts on the watermark

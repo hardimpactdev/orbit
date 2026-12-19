@@ -384,8 +384,8 @@ struct StateQuery {
     code: Option<String>,
 }
 
-/// The App manifest: read access for clones and deployments, write access for task pull requests, a public App other
-/// accounts can install, and the webhook and its subscriptions when the registration names one.
+/// The App manifest: read access for clones and deployments, write access for task pull requests and for the promoted
+/// release baseline variable (`ORBIT_PROMOTED_RELEASE_SHA256`), a public App other accounts can install, and the webhook and its subscriptions when the registration names one.
 fn manifest(r: &Registration) -> Value {
     let mut manifest = json!({
         "name": r.name,
@@ -396,6 +396,7 @@ fn manifest(r: &Registration) -> Value {
         "public": true,
         "default_permissions": {
             "actions": "read",
+            "actions_variables": "write",
             "administration": "write",
             "checks": "read",
             "contents": "write",
