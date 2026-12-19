@@ -2193,9 +2193,11 @@ public protocol ConnSessionProtocol: AnyObject, Sendable {
     func confirmedAccount()  -> String?
     
     /**
-     * A linked scope's session connects to its Orbit environment.
+     * A linked scope's session connects to the environment a resolved link may connect. It
+     * never wakes an Instance, and does nothing for `History` or `Revoked`. Returns whether it
+     * started connecting.
      */
-    func connectEnvironment(environmentId: String) 
+    func connectAgentLink(environmentId: String, disposition: FfiAgentLinkDisposition)  -> Bool
     
     func connectPrimaryAgent() 
     
@@ -2212,6 +2214,15 @@ public protocol ConnSessionProtocol: AnyObject, Sendable {
      * rather than sent with a guessed revision.
      */
     func editableProjectIcons()  -> [FfiOrbitSyncProject]
+    
+    /**
+     * Where a link resolved by [`OrbitCore::resolve_agent_link`] opens, for the link's
+     * `environment_id`: here only when the environment it may connect is this session's already
+     * known server (trying again if its last attempt failed); otherwise in that environment's own
+     * scope ([`Self::connect_agent_link`]). `History` and `Revoked` are
+     * [`FfiAgentLinkRoute::Held`]: nothing is connected, woken or contacted.
+     */
+    func followAgentLink(environmentId: String, disposition: FfiAgentLinkDisposition)  -> FfiAgentLinkRoute
     
     func followEnvironment(environmentId: String, saved: FfiSavedSession?) 
     
@@ -2235,13 +2246,6 @@ public protocol ConnSessionProtocol: AnyObject, Sendable {
      * The current connection's offline thread cache, once open.
      */
     func offlineReader()  -> OfflineReader?
-    
-    /**
-     * Where a link for `environment_id` opens: here only when it is this session's already
-     * known server (trying again if its last attempt failed); otherwise in that environment's
-     * own scope.
-     */
-    func openLink(environmentId: String)  -> FfiLinkRoute
     
     /**
      * The user opened this thread (closing the scope's other one); it stays subscribed across
@@ -2467,15 +2471,19 @@ open func confirmedAccount() -> String?  {
 }
     
     /**
-     * A linked scope's session connects to its Orbit environment.
+     * A linked scope's session connects to the environment a resolved link may connect. It
+     * never wakes an Instance, and does nothing for `History` or `Revoked`. Returns whether it
+     * started connecting.
      */
-open func connectEnvironment(environmentId: String)  {try! rustCall() {
+open func connectAgentLink(environmentId: String, disposition: FfiAgentLinkDisposition) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
         uniffiCallStatus in
-    uniffi_conn_ffi_fn_method_connsession_connect_environment(
+    uniffi_conn_ffi_fn_method_connsession_connect_agent_link(
             self.uniffiCloneHandle(),
-        FfiConverterString.lower(environmentId),uniffiCallStatus
+        FfiConverterString.lower(environmentId),
+        FfiConverterTypeFfiAgentLinkDisposition_lower(disposition),uniffiCallStatus
     )
-}
+})
 }
     
 open func connectPrimaryAgent()  {try! rustCall() {
@@ -2510,6 +2518,24 @@ open func editableProjectIcons() -> [FfiOrbitSyncProject]  {
         uniffiCallStatus in
     uniffi_conn_ffi_fn_method_connsession_editable_project_icons(
             self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Where a link resolved by [`OrbitCore::resolve_agent_link`] opens, for the link's
+     * `environment_id`: here only when the environment it may connect is this session's already
+     * known server (trying again if its last attempt failed); otherwise in that environment's own
+     * scope ([`Self::connect_agent_link`]). `History` and `Revoked` are
+     * [`FfiAgentLinkRoute::Held`]: nothing is connected, woken or contacted.
+     */
+open func followAgentLink(environmentId: String, disposition: FfiAgentLinkDisposition) -> FfiAgentLinkRoute  {
+    return try!  FfiConverterTypeFfiAgentLinkRoute_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_method_connsession_follow_agent_link(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(environmentId),
+        FfiConverterTypeFfiAgentLinkDisposition_lower(disposition),uniffiCallStatus
     )
 })
 }
@@ -2590,21 +2616,6 @@ open func offlineReader() -> OfflineReader?  {
         uniffiCallStatus in
     uniffi_conn_ffi_fn_method_connsession_offline_reader(
             self.uniffiCloneHandle(),uniffiCallStatus
-    )
-})
-}
-    
-    /**
-     * Where a link for `environment_id` opens: here only when it is this session's already
-     * known server (trying again if its last attempt failed); otherwise in that environment's
-     * own scope.
-     */
-open func openLink(environmentId: String) -> FfiLinkRoute  {
-    return try!  FfiConverterTypeFfiLinkRoute_lift(try! rustCall() {
-        uniffiCallStatus in
-    uniffi_conn_ffi_fn_method_connsession_open_link(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(environmentId),uniffiCallStatus
     )
 })
 }
@@ -17410,6 +17421,92 @@ public func FfiConverterTypeFfiAgentLinkRole_lower(_ value: FfiAgentLinkRole) ->
 
 
 /**
+ * Where a resolved link opens: [`FfiLinkRoute`], or nowhere.
+ */
+
+public enum FfiAgentLinkRoute: Equatable, Hashable {
+    
+    /**
+     * In this session: the link's environment is this session's known identity.
+     */
+    case here
+    /**
+     * In the link environment's own scope ([`ConnSession::connect_agent_link`]).
+     */
+    case elsewhere
+    /**
+     * Nowhere: Hub answered history or refused the caller. Nothing was connected, woken or
+     * contacted.
+     */
+    case held
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiAgentLinkRoute: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiAgentLinkRoute: FfiConverterRustBuffer {
+    typealias SwiftType = FfiAgentLinkRoute
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiAgentLinkRoute {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .here
+        
+        case 2: return .elsewhere
+        
+        case 3: return .held
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiAgentLinkRoute, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .here:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .elsewhere:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .held:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentLinkRoute_lift(_ buf: RustBuffer) throws -> FfiAgentLinkRoute {
+    return try FfiConverterTypeFfiAgentLinkRoute.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentLinkRoute_lower(_ value: FfiAgentLinkRoute) -> RustBuffer {
+    return FfiConverterTypeFfiAgentLinkRoute.lower(value)
+}
+
+
+
+/**
  * Light or dark theme appearance (mirrors [`conn_theme::Appearance`]).
  */
 
@@ -22093,9 +22190,11 @@ public enum FfiSessionTarget: Equatable, Hashable {
      */
     case primaryAgent
     /**
-     * One Orbit environment (a linked scope).
+     * One Orbit environment (a linked scope). `from_link`: a link opened it, so Orbit's fleet
+     * must list the environment awake now. A link never wakes an Instance: a task-agent link
+     * opens only once Hub confirmed it live, and a bare thread link only reaches one already up.
      */
-    case environment(environmentId: String, wake: Bool
+    case environment(environmentId: String, fromLink: Bool
     )
 
 
@@ -22120,7 +22219,7 @@ public struct FfiConverterTypeFfiSessionTarget: FfiConverterRustBuffer {
         
         case 1: return .primaryAgent
         
-        case 2: return .environment(environmentId: try FfiConverterString.read(from: &buf), wake: try FfiConverterBool.read(from: &buf)
+        case 2: return .environment(environmentId: try FfiConverterString.read(from: &buf), fromLink: try FfiConverterBool.read(from: &buf)
         )
         
         default: throw UniffiInternalError.unexpectedEnumCase
@@ -22135,10 +22234,10 @@ public struct FfiConverterTypeFfiSessionTarget: FfiConverterRustBuffer {
             writeInt(&buf, Int32(1))
         
         
-        case let .environment(environmentId,wake):
+        case let .environment(environmentId,fromLink):
             writeInt(&buf, Int32(2))
             FfiConverterString.write(environmentId, into: &buf)
-            FfiConverterBool.write(wake, into: &buf)
+            FfiConverterBool.write(fromLink, into: &buf)
             
         }
     }
@@ -27659,7 +27758,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_connsession_confirmed_account() != 12798) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_connsession_connect_environment() != 29138) {
+    if (uniffi_conn_ffi_checksum_method_connsession_connect_agent_link() != 61321) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_connsession_connect_primary_agent() != 43391) {
@@ -27669,6 +27768,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_connsession_editable_project_icons() != 36057) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_connsession_follow_agent_link() != 57848) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_connsession_follow_environment() != 25513) {
@@ -27687,9 +27789,6 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_connsession_offline_reader() != 43115) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_conn_ffi_checksum_method_connsession_open_link() != 58654) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_connsession_open_thread() != 19746) {

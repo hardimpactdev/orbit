@@ -10,6 +10,9 @@ struct ThreadView: View {
     let initialBranch: String?
     let initialSettled: Bool
     let onOpenThread: (String, String?) -> Void
+    /// Opens a thread link from a message (`orbit://`, `conn://` or `t3-thread://`), with the
+    /// task agent's identity it names. The workspace resolves it Hub-first.
+    let onOpenLink: (ThreadLink) -> Void
     let onTemplate: (String) -> Void
     /// Opens a pull request's record, as the Pull requests tab does.
     let onOpenPullRequest: (FfiThreadPullRequest) -> Void
@@ -68,6 +71,7 @@ struct ThreadView: View {
         initialBranch: String?,
         initialSettled: Bool,
         onOpenThread: @escaping (String, String?) -> Void,
+        onOpenLink: @escaping (ThreadLink) -> Void,
         onTemplate: @escaping (String) -> Void,
         onOpenPullRequest: @escaping (FfiThreadPullRequest) -> Void
     ) {
@@ -78,6 +82,7 @@ struct ThreadView: View {
         self.initialBranch = initialBranch
         self.initialSettled = initialSettled
         self.onOpenThread = onOpenThread
+        self.onOpenLink = onOpenLink
         self.onTemplate = onTemplate
         self.onOpenPullRequest = onOpenPullRequest
         self._settled = State(initialValue: initialSettled)
@@ -367,11 +372,11 @@ struct ThreadView: View {
         let _ = BodyCount.tick("ThreadView.feed")
         var rows: [FeedRow] = []
         let linkProject: @MainActor (String) -> ProjectIdentity? = { [store] in store.linkProject(threadId: $0) }
-        // Thread links in messages (`t3-thread://v2/…`, `conn://thread/…`) open in the app; other
-        // links go to the system.
-        let openURL = OpenURLAction { [onOpenThread] url in
+        // Thread links in messages (`orbit://thread/…`, `t3-thread://v2/…`, `conn://thread/…`)
+        // open in the app, Hub-first with any task they name; other links go to the system.
+        let openURL = OpenURLAction { [onOpenLink] url in
             guard let link = ThreadLink(url: url) else { return .systemAction }
-            onOpenThread(link.threadId, link.environmentId)
+            onOpenLink(link)
             return .handled
         }
         // What a row draws from, beyond its id: the feed re-measures and redraws a row only when

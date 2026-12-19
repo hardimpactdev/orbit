@@ -14,10 +14,12 @@ typealias PanelHostActionAuthorize = @Sendable (FfiPanelHostActionRequest) async
 
 /// A hosted Tasks panel's request to open one task agent's native thread:
 /// `connPanel.postMessage({hostAction: {action: "openTaskAgent", environmentId, threadId,
-/// taskId?, agentLabel?}})`.
+/// taskId?, agentLabel?, agentRole?}})`.
 ///
 /// The action and its fields match Desktop's `HostPanelAction::OpenTaskAgent`, so one hosted panel
-/// works on Mac and iPhone. The payload is narrow and typed: an unknown key, a wrong type or an ID
+/// works on Mac and iPhone; a panel that sends no `agentRole` still works. Rust authorizes the
+/// bridge grant, then `CoreStore.open` asks Hub where the agent stands (`taskId`) before anything
+/// connects: the handoff alone never opens a Station. The payload is narrow and typed: an unknown key, a wrong type or an ID
 /// that is not a plain Conn ID is refused, never approximated. The page learns only `{ok: true}`;
 /// no session, environment address or credential is in the reply.
 struct TaskAgentHandoff: Hashable, Sendable {
@@ -25,7 +27,7 @@ struct TaskAgentHandoff: Hashable, Sendable {
     static let envelope = "hostAction"
     /// Longest environment or thread ID (`conn-ffi`'s `MAX_HOST_ACTION_ID_BYTES`).
     static let maxIdBytes = 256
-    /// Longest agent label (`conn-ffi`'s `MAX_HOST_ACTION_LABEL_CHARS`).
+    /// Longest agent label (`conn-ffi`'s `MAX_HOST_ACTION_LABEL_CHARS`), and agent role.
     static let maxLabelCharacters = 200
 
     /// What is wrong with a host action, worded for the page, with its reason code.
@@ -42,8 +44,18 @@ struct TaskAgentHandoff: Hashable, Sendable {
     let threadId: String
     let taskId: Int64?
     let agentLabel: String?
+    /// The agent's role as the panel words it (`Implementer`, `Reviewer`); display context only.
+    let agentRole: String?
 
-    private static let keys: Set<String> = ["action", "environmentId", "threadId", "taskId", "agentLabel"]
+    init(environmentId: String, threadId: String, taskId: Int64?, agentLabel: String?, agentRole: String? = nil) {
+        self.environmentId = environmentId
+        self.threadId = threadId
+        self.taskId = taskId
+        self.agentLabel = agentLabel
+        self.agentRole = agentRole
+    }
+
+    private static let keys: Set<String> = ["action", "environmentId", "threadId", "taskId", "agentLabel", "agentRole"]
 
     /// Whether a bridge message is a host action: it holds the `hostAction` envelope.
     static func isHostAction(_ body: Any) -> Bool {
@@ -86,15 +98,22 @@ struct TaskAgentHandoff: Hashable, Sendable {
             }
             taskId = number.int64Value
         }
-        var agentLabel: String?
-        if let raw = action["agentLabel"], !(raw is NSNull) {
+        func text(_ key: String) throws -> String? {
+            guard let raw = action[key], !(raw is NSNull) else { return nil }
             guard let text = raw as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   text.count <= maxLabelCharacters else {
-                throw Invalid("agentLabel must be 1 to \(maxLabelCharacters) characters")
+                throw Invalid("\(key) must be 1 to \(maxLabelCharacters) characters")
             }
-            agentLabel = text
+            return text
         }
-        return TaskAgentHandoff(environmentId: environmentId, threadId: threadId, taskId: taskId, agentLabel: agentLabel)
+        return TaskAgentHandoff(environmentId: environmentId, threadId: threadId, taskId: taskId,
+                                agentLabel: try text("agentLabel"), agentRole: try text("agentRole"))
+    }
+
+    /// The link `CoreStore.open` resolves Hub-first: the task's agent conversation, or a bare
+    /// thread link when the panel named no task.
+    var link: ThreadLink {
+        ThreadLink(environmentId: environmentId, threadId: threadId, taskId: taskId)
     }
 
     /// The action as Rust authorizes it, bound to `registration`.

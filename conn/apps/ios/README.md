@@ -102,7 +102,20 @@ with the same eligibility, HTTPS route, bridge and refresh as the Panels tab, wh
 it. The navigation bar's button reloads it. A missing, disabled, non-HTTPS, out-of-context or unbound
 registration shows why the tab cannot open it, and pulling down reads the profile again. The
 panel's authorized `openTaskAgent` pushes the agent's native thread above the tab, so Back
-returns to the board. iOS draws no native task board and reads no task list. While the Tasks,
+returns to the board. iOS draws no native task board and reads no task list.
+
+Every task agent link resolves Hub-first before anything connects: a Tasks panel `openTaskAgent`,
+an `orbit://`, `conn://` or `t3-thread://` link opened from outside or from a message, with its
+`taskId`, `agentId` and `attemptId` query when it names a task. `CoreStore.open` asks
+`OrbitCore.resolveAgentLink` (passive Hub reads only) before it sets a pending link, registers a
+linked store or connects. `Live` opens the conversation on the environment Hub confirmed.
+`History` opens the hosted Tasks panel, which reads the kept history, and names its state
+(available, incomplete, unavailable or archived). `Revoked` clears the pending link and shows
+the refusal. A transport error offers Try again. A bare link without a task is `NotTaskAgent` and
+opens as an ordinary thread link; iOS never looks a task up from an environment. A newer link, a
+sign-out or an account switch drops an answer still on its way. The session opens only the
+dispositions that may connect (`ConnSession.followAgentLink`, `connectAgentLink`), and a link
+never wakes an Instance: one Orbit lists asleep fails with a message. While the Tasks,
 Pull requests or Panels list is on screen, `OrbitRealtimeFollower` (`SharedRows.swift`) follows
 Orbit's realtime notices. It turns pull request changes into `.orbitPullRequestsChanged` for the
 Pull requests tab and reads the panels again on a profile change.
