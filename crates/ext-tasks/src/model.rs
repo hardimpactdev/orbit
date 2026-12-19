@@ -112,6 +112,7 @@ words!(pub AttentionReason {
     CleanupFailed = "cleanup_failed",
     PullRequestMerged = "pull_request_merged",
     NodeOffline = "node_offline",
+    UnsavedWork = "unsaved_work",
 });
 
 words!(pub AgentScope {
@@ -185,6 +186,10 @@ pub enum AttentionReason {
     /// The Conn agent of the task instance's node did not answer repeated probes of the running turn; `task:start`
     /// resumes the task once the node is back.
     NodeOffline,
+    /// `task:cancel`, `task:complete` or the end of a merged pull request kept the task Instance: its checkouts hold
+    /// uncommitted, untracked, unpushed or unknown work, or could not be read. Saving the work and repeating the end, or
+    /// repeating it with `force: true`, removes it.
+    UnsavedWork,
 }
 
 /// How a task executes: automated check/review/publish, or interactive user-directed edits with explicit finish.

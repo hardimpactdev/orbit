@@ -165,8 +165,8 @@ class NewUnsupportedCalls(unittest.TestCase):
                   "const res = await get(`/tasks?${qs.toString()}`);\n"
                   "      await get(`/tasks/latest/summary`);")
         self.assert_production_site(LOADING, "GET", "/api/v1/tasks/latest/summary")
-        self.gap_row("tasks panel (bundled)", LOADING, "relative", "GET", "/api/v1/tasks/latest/summary")
-        self.assert_rejected("tasks panel (bundled)", "GET", "/api/v1/tasks/latest/summary", LOADING)
+        self.gap_row("tasks panel (Hub registry)", LOADING, "relative", "GET", "/api/v1/tasks/latest/summary")
+        self.assert_rejected("tasks panel (Hub registry)", "GET", "/api/v1/tasks/latest/summary", LOADING)
 
     def test_a_parameterized_route_through_a_commander_helper(self):
         # A templated segment is a parameter: App.tsx's `/tasks/${taskId}` is served task-show and
@@ -175,8 +175,8 @@ class NewUnsupportedCalls(unittest.TestCase):
                   "const res = await get(`/tasks?${qs.toString()}`);\n"
                   "      await get(`/tasks/${taskId}/attempts/${attempt}`);")
         self.assert_production_site(LOADING, "GET", "/api/v1/tasks/{}/attempts/{}")
-        self.gap_row("tasks panel (bundled)", LOADING, "relative", "GET", "/api/v1/tasks/{}/attempts/{}")
-        self.assert_rejected("tasks panel (bundled)", "GET", "/api/v1/tasks/{}/attempts/{}", LOADING)
+        self.gap_row("tasks panel (Hub registry)", LOADING, "relative", "GET", "/api/v1/tasks/{}/attempts/{}")
+        self.assert_rejected("tasks panel (Hub registry)", "GET", "/api/v1/tasks/{}/attempts/{}", LOADING)
 
     def test_an_unclassified_dynamic_route(self):
         # The scanner cannot read the path: a gap row naming no calls must not admit it.

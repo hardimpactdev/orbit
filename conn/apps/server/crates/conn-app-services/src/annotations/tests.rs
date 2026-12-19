@@ -3574,3 +3574,61 @@ async fn startup_orphan_sweep_cleans_obsolete_legacy_screenshot_with_project_onl
 
     app.shutdown().await;
 }
+
+/// With no project row, only a live thread of that project bound to a folder that passes its
+/// disk check admits it (7D-8c): no unbound, archived, deleted, foreign or gone binding does.
+#[tokio::test(flavor = "current_thread")]
+async fn a_rowless_project_needs_a_live_verified_folder_binding() {
+    let dir = Dir::new("rowless-binding");
+    let work = std::fs::canonicalize(&dir.0).unwrap().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let work = work.to_str().unwrap().to_owned();
+    let thread = |id: &str, project: &str, folder: Option<&str>| {
+        json!({"id": id, "projectId": project, "worktreePath": null, "folderPath": folder,
+            "deletedAt": null, "archivedAt": null})
+    };
+    let shell = |threads: Vec<Value>| json!({"projects": [], "threads": threads});
+    let rowless = "project:rowless";
+
+    let bound = shell(vec![thread("t", rowless, Some(&work))]);
+    assert!(
+        super::verified_binding(&bound, rowless).await,
+        "a live bound thread"
+    );
+    assert!(
+        !super::verified_binding(&bound, "project:unknown").await,
+        "an id no thread is bound under"
+    );
+    let unbound = shell(vec![thread("t", rowless, None)]);
+    assert!(
+        !super::verified_binding(&unbound, rowless).await,
+        "an unbound thread"
+    );
+    let foreign = shell(vec![thread("t", "project:elsewhere", Some(&work))]);
+    assert!(
+        !super::verified_binding(&foreign, rowless).await,
+        "another project's folder"
+    );
+    let mut archived = thread("t", rowless, Some(&work));
+    archived["archivedAt"] = json!("2026-01-01T00:00:00.000Z");
+    assert!(
+        !super::verified_binding(&shell(vec![archived]), rowless).await,
+        "archived"
+    );
+    let mut deleted = thread("t", rowless, Some(&work));
+    deleted["deletedAt"] = json!("2026-01-01T00:00:00.000Z");
+    assert!(
+        !super::verified_binding(&shell(vec![deleted]), rowless).await,
+        "deleted"
+    );
+    let relative = shell(vec![thread("t", rowless, Some("work"))]);
+    assert!(
+        !super::verified_binding(&relative, rowless).await,
+        "a malformed binding"
+    );
+    std::fs::remove_dir_all(&work).unwrap();
+    assert!(
+        !super::verified_binding(&bound, rowless).await,
+        "a gone folder"
+    );
+}

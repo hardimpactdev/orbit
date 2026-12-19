@@ -68,6 +68,8 @@ pub(crate) struct ChatHeaderProps<'a> {
     pub(crate) header_rename: Option<&'a Entity<InputState>>,
     /// Verified on-disk bundle update waiting for the user to restart.
     pub(crate) available_update: Option<&'a crate::update_check::AvailableUpdate>,
+    /// Where a click on the update pill stands (waiting for an agent, updating, failed).
+    pub(crate) update_state: crate::app::HandoverUiState,
     pub(crate) tokens: &'a Tokens,
     pub(crate) geometry: &'a ShellGeometry,
 }
@@ -425,7 +427,12 @@ pub(crate) fn render_chat_header(
         .flex_shrink_0();
 
     if let Some(update) = props.available_update {
-        right_group = right_group.child(header_update_ready_pill(update, tokens, cx));
+        right_group = right_group.child(header_update_ready_pill(
+            update,
+            props.update_state,
+            tokens,
+            cx,
+        ));
     }
 
     right_group = right_group.child(
@@ -556,9 +563,33 @@ fn header_ghost_toggle(
 /// `8px` shell-header corner radius (`SIDEBAR_TOGGLE_RADIUS_PX`) and semantic `info` tokens.
 fn header_update_ready_pill(
     update: &crate::update_check::AvailableUpdate,
+    state: crate::app::HandoverUiState,
     tokens: &Tokens,
     cx: &mut Context<'_, ConnApp>,
 ) -> impl gpui_kit::IntoElement {
+    use crate::app::HandoverUiState;
+    let (label, ax_label, tooltip) = match state {
+        HandoverUiState::Idle => (
+            "Update ready",
+            "Update ready, restart to apply",
+            update.tooltip_label(),
+        ),
+        HandoverUiState::WaitingForAgent => (
+            "Waiting for agent…",
+            "Waiting for an agent before updating, click again to update now",
+            "Click again to update now".to_owned(),
+        ),
+        HandoverUiState::Preparing => (
+            "Updating…",
+            "Updating",
+            "Opening the new version…".to_owned(),
+        ),
+        HandoverUiState::Failed => (
+            "Update failed — retry",
+            "Update failed, click to retry",
+            "The new version did not start. Click to try again".to_owned(),
+        ),
+    };
     let pill_bg = hsla_alpha(tokens.info, 0.12);
     let pill_hover_bg = hsla_alpha(tokens.info, 0.18);
     let pill_border = hsla_alpha(tokens.info, 0.24);
@@ -569,7 +600,7 @@ fn header_update_ready_pill(
     div()
         .id("header-update-ready")
         .test_support()
-        .a11y_button("header.update-ready", "Update ready, restart to apply")
+        .a11y_button("header.update-ready", ax_label)
         .flex()
         .flex_row()
         .items_center()
@@ -590,9 +621,9 @@ fn header_update_ready_pill(
         .hover(move |s| s.bg(pill_hover_bg).border_color(pill_hover_border))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|app, _event, window, cx| {
-            app.restart_for_update(window, cx);
+            app.click_update(window, cx);
         }))
-        .conn_tooltip(update.tooltip_label(), tokens)
+        .conn_tooltip(tooltip, tokens)
         .child(icons::concept("superhero/refresh.svg", 13.0, icon_color))
-        .child("Update ready")
+        .child(label)
 }

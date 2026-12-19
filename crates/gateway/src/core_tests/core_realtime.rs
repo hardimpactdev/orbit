@@ -909,28 +909,80 @@ async fn live_nats_a_websocket_grant_only_receives_record_events_and_the_server_
 
     fleet(&s).await;
     let nats = live.nats.clone();
+    let fixture = Arc::new(Mutex::new(Vec::new()));
     drain(&live, |subject, payload| {
         let nats = nats.clone();
+        if subject.starts_with("orbit.events.") {
+            fixture.lock().unwrap().push(subject.clone());
+        }
         async move { nats.publish(subject, payload.into()).await.is_ok() }
     })
     .await;
     live.nats.flush().await.unwrap();
-    for kind in ["activity.created", "node.created", "node.created"] {
+    // `flush` only writes the Gateway connection's socket: NATS may not have routed every fixture event yet. Read
+    // each one here, so the server has routed all of them before the rename subscription below exists. Otherwise a
+    // fixture `node.updated` (the roles of `dev`) can reach that subscription ahead of the rename.
+    let fixture = fixture.lock().unwrap().clone();
+    let mut received = Vec::new();
+    for subject in &fixture {
         let message = tokio::time::timeout(wait, events.next())
             .await
-            .unwrap()
+            .unwrap_or_else(|_| {
+                panic!("fixture event {subject} not delivered; got {received:?} of {fixture:?}")
+            })
             .unwrap();
         let event: Value =
             serde_json::from_slice(&message.payload).expect("a committed record event");
-        assert_eq!(event["type"], kind);
-        let event = event.to_string();
-        assert!(!event.contains(token));
-        assert!(!event.contains(http_token));
+        assert_eq!(
+            message.subject.as_str(),
+            subject,
+            "fixture events out of order: {event}"
+        );
+        let text = event.to_string();
+        assert!(!text.contains(token));
+        assert!(!text.contains(http_token));
+        received.push((
+            event["type"].as_str().unwrap_or_default().to_owned(),
+            event["id"].clone(),
+        ));
     }
+    let kinds: Vec<&str> = received.iter().map(|(kind, _)| kind.as_str()).collect();
+    assert_eq!(
+        kinds.get(..3),
+        Some(&["activity.created", "node.created", "node.created"][..]),
+        "{received:?}"
+    );
 
-    // Subscribe after draining the fixture events so only the rename reaches this receiver.
+    // Subscribe after the fixture events so only the rename reaches this receiver. `flush` does not wait for the
+    // server either, so a denied subscription follows as a barrier: NATS handles a connection's operations in
+    // order, so its permission error proves the rename subscription is in place before anything is published.
     let mut renamed = client.subscribe("orbit.events.node.*").await.unwrap();
+    let barrier = "orbit.agent.barrier";
+    let _barrier = client.subscribe(barrier).await.unwrap();
     client.flush().await.unwrap();
+    let error = tokio::time::timeout(wait, server_errors.recv())
+        .await
+        .expect("NATS denies the barrier subscription")
+        .unwrap();
+    assert!(
+        error.contains("Subscription") && error.contains(barrier),
+        "{error}"
+    );
+    // The outbox holds nothing besides what the rename queues, so the publisher sends only the rename's events.
+    let stray = Arc::new(Mutex::new(Vec::new()));
+    drain(&live, |subject, payload| {
+        stray
+            .lock()
+            .unwrap()
+            .push((subject, String::from_utf8_lossy(&payload).into_owned()));
+        std::future::ready(true)
+    })
+    .await;
+    let stray = stray.lock().unwrap().clone();
+    assert!(
+        stray.is_empty(),
+        "events queued before the rename: {stray:?}"
+    );
 
     let (status, _) = call(
         &s,
@@ -944,11 +996,14 @@ async fn live_nats_a_websocket_grant_only_receives_record_events_and_the_server_
     for (kind, name) in [("node.deleted", "dev"), ("node.updated", "renamed")] {
         let event = tokio::time::timeout(wait, renamed.next())
             .await
-            .unwrap()
+            .unwrap_or_else(|_| panic!("no orbit.events.{kind} for {name}"))
             .unwrap();
-        assert_eq!(event.subject.as_str(), format!("orbit.events.{kind}"));
         let body: Value = serde_json::from_slice(&event.payload).unwrap();
-        assert_eq!(body["id"], name);
+        assert_eq!(
+            (event.subject.as_str(), &body["id"]),
+            (format!("orbit.events.{kind}").as_str(), &json!(name)),
+            "expected {kind} for {name}, got {body}"
+        );
         assert_eq!(body["data"]["name"], name);
         assert!(body["data"].get("wireguard_public_key").is_none());
     }

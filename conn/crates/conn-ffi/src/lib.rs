@@ -5,6 +5,13 @@
 //! scaffolding generates FFI boundary code.
 
 mod approvals;
+mod brief_proposal;
+pub use brief_proposal::{
+    FfiBriefDeliverable, FfiBriefFieldError, FfiBriefFileChange, FfiBriefGuardrail,
+    FfiBriefGuardrailKind, FfiBriefProposal, FfiBriefProposalEdit, FfiBriefProposalFields,
+    FfiBriefReadiness, FfiBriefReadinessIssue, FfiBriefSubtask, brief_proposal_fields,
+    brief_proposal_revalidate,
+};
 mod coalesce;
 mod composer;
 mod core;
@@ -38,6 +45,12 @@ mod phone_tasks;
 mod project_sync;
 mod questions;
 mod queued;
+mod review_coordinates;
+pub use crate::review_coordinates::{
+    FfiReviewCoordinateRefusal, FfiReviewCoordinateRequest, FfiReviewCoordinates,
+    FfiReviewLineKind, FfiReviewLinePosition, FfiReviewLineSelection, FfiReviewOmittedFile,
+    FfiReviewPatch, FfiReviewRevision, FfiReviewSide, map_review_coordinates,
+};
 mod session;
 mod theme;
 mod types;

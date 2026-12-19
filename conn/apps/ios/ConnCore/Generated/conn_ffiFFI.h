@@ -1215,6 +1215,11 @@ void uniffi_conn_ffi_fn_method_connsession_background(uint64_t ptr, RustCallStat
 void uniffi_conn_ffi_fn_method_connsession_close_thread(uint64_t ptr, RustBuffer thread_id, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_CONFIRMED_ACCOUNT
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_CONFIRMED_ACCOUNT
+RustBuffer uniffi_conn_ffi_fn_method_connsession_confirmed_account(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_CONNECT_ENVIRONMENT
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_CONNECT_ENVIRONMENT
 void uniffi_conn_ffi_fn_method_connsession_connect_environment(uint64_t ptr, RustBuffer environment_id, RustCallStatus *_Nonnull out_status
@@ -1385,6 +1390,16 @@ void uniffi_conn_ffi_fn_func_perf_mark(RustBuffer stage, RustCallStatus *_Nonnul
 void uniffi_conn_ffi_fn_func_perf_set_process_start(double epoch_ms, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_BRIEF_PROPOSAL_FIELDS
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_BRIEF_PROPOSAL_FIELDS
+RustBuffer uniffi_conn_ffi_fn_func_brief_proposal_fields(RustBuffer proposal, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_BRIEF_PROPOSAL_REVALIDATE
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_BRIEF_PROPOSAL_REVALIDATE
+RustBuffer uniffi_conn_ffi_fn_func_brief_proposal_revalidate(RustBuffer original, RustBuffer fields, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_COMPOSER_RESTORE_DRAFT
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_COMPOSER_RESTORE_DRAFT
 RustBuffer uniffi_conn_ffi_fn_func_composer_restore_draft(RustBuffer current, RustBuffer sent, RustCallStatus *_Nonnull out_status
@@ -1488,6 +1503,11 @@ RustBuffer uniffi_conn_ffi_fn_func_question_set_custom_answer(RustBuffer pending
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_QUESTION_TOGGLE_OPTION
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_QUESTION_TOGGLE_OPTION
 RustBuffer uniffi_conn_ffi_fn_func_question_toggle_option(RustBuffer pending, RustBuffer question_id, RustBuffer drafts, RustBuffer value, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_MAP_REVIEW_COORDINATES
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_MAP_REVIEW_COORDINATES
+RustBuffer uniffi_conn_ffi_fn_func_map_review_coordinates(RustBuffer patch, RustBuffer request, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_BUILTIN_THEMES
@@ -1778,6 +1798,18 @@ uint16_t uniffi_conn_ffi_checksum_func_perf_set_process_start(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_BRIEF_PROPOSAL_FIELDS
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_BRIEF_PROPOSAL_FIELDS
+uint16_t uniffi_conn_ffi_checksum_func_brief_proposal_fields(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_BRIEF_PROPOSAL_REVALIDATE
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_BRIEF_PROPOSAL_REVALIDATE
+uint16_t uniffi_conn_ffi_checksum_func_brief_proposal_revalidate(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_COMPOSER_RESTORE_DRAFT
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_COMPOSER_RESTORE_DRAFT
 uint16_t uniffi_conn_ffi_checksum_func_composer_restore_draft(void
@@ -1901,6 +1933,12 @@ uint16_t uniffi_conn_ffi_checksum_func_question_set_custom_answer(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_QUESTION_TOGGLE_OPTION
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_QUESTION_TOGGLE_OPTION
 uint16_t uniffi_conn_ffi_checksum_func_question_toggle_option(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_MAP_REVIEW_COORDINATES
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_MAP_REVIEW_COORDINATES
+uint16_t uniffi_conn_ffi_checksum_func_map_review_coordinates(void
     
 );
 #endif
@@ -2627,6 +2665,12 @@ uint16_t uniffi_conn_ffi_checksum_method_connsession_background(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_CLOSE_THREAD
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_CLOSE_THREAD
 uint16_t uniffi_conn_ffi_checksum_method_connsession_close_thread(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_CONFIRMED_ACCOUNT
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_CONFIRMED_ACCOUNT
+uint16_t uniffi_conn_ffi_checksum_method_connsession_confirmed_account(void
     
 );
 #endif

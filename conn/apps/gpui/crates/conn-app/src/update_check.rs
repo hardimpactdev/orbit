@@ -1,10 +1,12 @@
 //! Lightweight macOS bundle update detector for Orbit's silent `macos.app_install` swaps.
 //!
 //! Orbit's `macos.app_install` atomically replaces `/Applications/Commander.app` on disk via
-//! `rename(2)` without terminating a running Conn instance (`restart_if_running: false`). Because
-//! `std::env::current_exe()` on macOS can follow the renamed rollback bundle (`*.previous`) after
-//! the swap, we capture the canonical bundle install path and launch-time commit SHA ONCE at app
-//! launch, then periodically re-read `<install_path>/Contents/Info.plist` off the UI thread.
+//! `rename(2)` without terminating a running Conn instance (`restart_if_running: false`). The
+//! swap moves the previous bundle into Orbit's rollback directory
+//! (`<state_dir>/app-install-rollback/<app>/<prev_id>/`, one copy kept), and
+//! `std::env::current_exe()` on macOS can follow the running bundle there. So we capture the
+//! canonical bundle install path and launch-time commit SHA ONCE at app launch, then periodically
+//! re-read `<install_path>/Contents/Info.plist` off the UI thread.
 //!
 //! An update is only reported when BOTH the launch-time commit and the on-disk commit are valid
 //! 40-character lowercase hex Git SHAs and differ — so local `cargo run` and unsigned/dev bundles

@@ -5,13 +5,78 @@
 //! [`DecodedFrame`] buffers ready for `gpui_kit::RenderImage`, with zero extra crate
 //! dependencies. On non-macOS targets, provides a safe unavailable stub so callers fall back to
 //! MJPEG cleanly.
+//!
+//! A failed decode is a [`DecodeError`]. Most are not the end of the stream: after the host
+//! sleeps and wakes, VideoToolbox answers `kVTInvalidSessionErr` for a session that was fine
+//! before. [`DecodeError::is_recoverable`] says so; the caller then drops the decoder, makes a
+//! new one from the last `avcC`, skips deltas until the next IDR and asks the sender for one.
 
-use super::stream::DecodedFrame;
+use crate::frame::DecodedFrame;
+
+/// `kVTInvalidSessionErr`: the session was invalidated, typically by a sleep and wake.
+pub const K_VT_INVALID_SESSION_ERR: i32 = -12903;
+/// `kVTVideoDecoderBadDataErr`: the access unit could not be decoded.
+pub const K_VT_VIDEO_DECODER_BAD_DATA_ERR: i32 = -12909;
+/// `kVTVideoDecoderMalfunctionErr`: the hardware decoder failed.
+pub const K_VT_VIDEO_DECODER_MALFUNCTION_ERR: i32 = -12911;
+/// `kVTVideoDecoderReferenceMissingErr`: a delta frame refers to a frame the decoder lacks.
+pub const K_VT_VIDEO_DECODER_REFERENCE_MISSING_ERR: i32 = -17694;
+
+/// Why VideoToolbox could not create a session or decode an access unit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodeError {
+    /// The call that failed, such as `VTDecompressionSessionDecodeFrame`.
+    pub stage: &'static str,
+    /// Its `OSStatus`, when it returned one.
+    pub status: Option<i32>,
+}
+
+impl DecodeError {
+    pub(crate) const fn new(stage: &'static str, status: Option<i32>) -> Self {
+        Self { stage, status }
+    }
+
+    /// Whether a fresh decoder, fed from the next IDR, is expected to work again. True for
+    /// every decode-time failure (an invalidated session, bad data, a malfunction, a missing
+    /// reference); false for parameter sets VideoToolbox refused and for an unsupported
+    /// platform, where trying again with the same input fails the same way.
+    #[must_use]
+    pub fn is_recoverable(&self) -> bool {
+        match self.stage {
+            "VTDecompressionSessionDecodeFrame"
+            | "VTDecompressionOutputCallback"
+            | "CMBlockBufferCreateWithMemoryBlock"
+            | "CMSampleBufferCreateReady" => true,
+            "VTDecompressionSessionCreate" => matches!(
+                self.status,
+                Some(K_VT_INVALID_SESSION_ERR | K_VT_VIDEO_DECODER_MALFUNCTION_ERR)
+            ),
+            _ => false,
+        }
+    }
+
+    /// Whether the session itself is gone (`kVTInvalidSessionErr`), as after a sleep and wake.
+    #[must_use]
+    pub const fn is_invalid_session(&self) -> bool {
+        matches!(self.status, Some(K_VT_INVALID_SESSION_ERR))
+    }
+}
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.status {
+            Some(status) => write!(f, "{} failed ({status})", self.stage),
+            None => write!(f, "{} failed", self.stage),
+        }
+    }
+}
+
+impl std::error::Error for DecodeError {}
 
 /// Rotates a tightly-packed 32-bit BGRA frame by `0`, `90` (CW), `-90`/`270` (CCW), or `180`
 /// degrees, matching `DeviceStreamView`'s display orientation for portrait `serve-sim` buffers.
 #[must_use]
-pub(super) fn rotate_bgra(frame: DecodedFrame, rotation_deg: i16) -> DecodedFrame {
+pub fn rotate_bgra(frame: DecodedFrame, rotation_deg: i16) -> DecodedFrame {
     let w = frame.width as usize;
     let h = frame.height as usize;
     if w == 0 || h == 0 || frame.bgra.len() != w * h * 4 {
@@ -80,7 +145,8 @@ mod macos {
     use std::ffi::c_void;
     use std::ptr;
 
-    use super::super::stream::DecodedFrame;
+    use super::DecodeError;
+    use crate::frame::DecodedFrame;
 
     type OSStatus = i32;
     type CVReturn = i32;
@@ -242,6 +308,8 @@ mod macos {
     /// Output slot passed via `source_frame_ref_con` for a single synchronous decode call.
     struct DecodeOutputSlot {
         frame: Option<DecodedFrame>,
+        /// A non-zero status the callback reported for this frame.
+        status: OSStatus,
     }
 
     unsafe extern "C" fn decode_output_callback(
@@ -254,17 +322,20 @@ mod macos {
         _presentation_duration: CMTime,
     ) {
         let _ = std::panic::catch_unwind(|| {
-            if status != 0
-                || image_buffer.is_null()
-                || source_frame_ref_con.is_null()
-                || (info_flags & K_VT_DECODE_INFO_FRAME_DROPPED) != 0
-            {
+            if source_frame_ref_con.is_null() {
                 return;
             }
             // SAFETY: `VTDecompressionSessionDecodeFrame` runs synchronously (`decode_flags = 0`)
             // and receives `&mut slot` as `source_frame_ref_con`, so `slot` is valid, properly
             // aligned, and exclusively borrowed for the duration of this callback.
             let slot = unsafe { &mut *source_frame_ref_con.cast::<DecodeOutputSlot>() };
+            if status != 0 {
+                slot.status = status;
+                return;
+            }
+            if image_buffer.is_null() || (info_flags & K_VT_DECODE_INFO_FRAME_DROPPED) != 0 {
+                return;
+            }
             if let Some(frame) = copy_bgra_pixel_buffer(image_buffer) {
                 slot.frame = Some(frame);
             }
@@ -327,7 +398,7 @@ mod macos {
     }
 
     /// Synchronous macOS VideoToolbox H.264 decoder producing 32-bit BGRA frames.
-    pub(in super::super) struct VideoToolboxDecoder {
+    pub struct VideoToolboxDecoder {
         format_desc: CMFormatDescriptionRef,
         session: VTDecompressionSessionRef,
     }
@@ -366,18 +437,15 @@ mod macos {
     impl VideoToolboxDecoder {
         /// Returns `true` on macOS where VideoToolbox is linked.
         #[must_use]
-        pub(in super::super) const fn is_supported() -> bool {
+        pub const fn is_supported() -> bool {
             true
         }
 
         /// Creates a VideoToolbox decompression session from H.264 SPS and PPS NAL units
         /// (without Annex-B start codes or length prefixes) configured for 4-byte AVCC samples.
-        pub(in super::super) fn new(
-            sps_list: &[Vec<u8>],
-            pps_list: &[Vec<u8>],
-        ) -> Result<Self, String> {
+        pub fn new(sps_list: &[Vec<u8>], pps_list: &[Vec<u8>]) -> Result<Self, DecodeError> {
             if sps_list.is_empty() || pps_list.is_empty() {
-                return Err("missing H.264 SPS or PPS parameter sets".to_owned());
+                return Err(DecodeError::new("missing H.264 SPS or PPS", None));
             }
             let mut ptrs: Vec<*const u8> = Vec::with_capacity(sps_list.len() + pps_list.len());
             let mut sizes: Vec<usize> = Vec::with_capacity(sps_list.len() + pps_list.len());
@@ -388,7 +456,7 @@ mod macos {
                 }
             }
             if ptrs.len() < 2 {
-                return Err("insufficient H.264 parameter sets".to_owned());
+                return Err(DecodeError::new("insufficient H.264 parameter sets", None));
             }
 
             let mut format_desc: CMFormatDescriptionRef = ptr::null();
@@ -405,8 +473,9 @@ mod macos {
                 )
             };
             if fmt_status != 0 || format_desc.is_null() {
-                return Err(format!(
-                    "CMVideoFormatDescriptionCreateFromH264ParameterSets failed ({fmt_status})"
+                return Err(DecodeError::new(
+                    "CMVideoFormatDescriptionCreateFromH264ParameterSets",
+                    Some(fmt_status),
                 ));
             }
             let fmt_guard = CfGuard(format_desc);
@@ -421,7 +490,7 @@ mod macos {
                 )
             };
             if pixel_format_num.is_null() {
-                return Err("CFNumberCreate failed for 32BGRA pixel format".to_owned());
+                return Err(DecodeError::new("CFNumberCreate", None));
             }
             let _num_guard = CfGuard(pixel_format_num);
 
@@ -440,7 +509,7 @@ mod macos {
                 )
             };
             if dest_attrs.is_null() {
-                return Err("CFDictionaryCreate failed for VideoToolbox attributes".to_owned());
+                return Err(DecodeError::new("CFDictionaryCreate", None));
             }
             let _attrs_guard = CfGuard(dest_attrs);
 
@@ -462,8 +531,9 @@ mod macos {
                 )
             };
             if session_status != 0 || session.is_null() {
-                return Err(format!(
-                    "VTDecompressionSessionCreate failed ({session_status})"
+                return Err(DecodeError::new(
+                    "VTDecompressionSessionCreate",
+                    Some(session_status),
                 ));
             }
 
@@ -476,10 +546,10 @@ mod macos {
         }
 
         /// Synchronously decodes a 4-byte length-prefixed AVCC H.264 access unit into BGRA.
-        pub(in super::super) fn decode_avcc(
+        pub fn decode_avcc(
             &mut self,
             avcc_sample: &[u8],
-        ) -> Result<Option<DecodedFrame>, String> {
+        ) -> Result<Option<DecodedFrame>, DecodeError> {
             if avcc_sample.is_empty() {
                 return Ok(None);
             }
@@ -501,8 +571,9 @@ mod macos {
                 )
             };
             if block_status != 0 || block_buf.is_null() {
-                return Err(format!(
-                    "CMBlockBufferCreateWithMemoryBlock failed ({block_status})"
+                return Err(DecodeError::new(
+                    "CMBlockBufferCreateWithMemoryBlock",
+                    Some(block_status),
                 ));
             }
             let _block_guard = CfGuard(block_buf.cast::<c_void>());
@@ -525,13 +596,17 @@ mod macos {
                 )
             };
             if sample_status != 0 || sample_buf.is_null() {
-                return Err(format!(
-                    "CMSampleBufferCreateReady failed ({sample_status})"
+                return Err(DecodeError::new(
+                    "CMSampleBufferCreateReady",
+                    Some(sample_status),
                 ));
             }
             let _sample_guard = CfGuard(sample_buf.cast::<c_void>());
 
-            let mut slot = DecodeOutputSlot { frame: None };
+            let mut slot = DecodeOutputSlot {
+                frame: None,
+                status: 0,
+            };
             let mut info_flags: u32 = 0;
             // SAFETY: `self.session` and `sample_buf` are valid, `decode_flags = 0` forces
             // synchronous completion before returning, so `&mut slot` remains valid for the
@@ -546,8 +621,15 @@ mod macos {
                 )
             };
             if decode_status != 0 {
-                return Err(format!(
-                    "VTDecompressionSessionDecodeFrame failed ({decode_status})"
+                return Err(DecodeError::new(
+                    "VTDecompressionSessionDecodeFrame",
+                    Some(decode_status),
+                ));
+            }
+            if slot.status != 0 {
+                return Err(DecodeError::new(
+                    "VTDecompressionOutputCallback",
+                    Some(slot.status),
                 ));
             }
             Ok(slot.frame)
@@ -557,37 +639,37 @@ mod macos {
 
 #[cfg(not(target_os = "macos"))]
 mod fallback {
-    use super::super::stream::DecodedFrame;
+    use super::DecodeError;
+    use crate::frame::DecodedFrame;
+
+    const UNSUPPORTED: DecodeError = DecodeError::new("VideoToolbox (macOS only)", None);
 
     #[derive(Debug)]
-    pub(in super::super) struct VideoToolboxDecoder;
+    pub struct VideoToolboxDecoder;
 
     impl VideoToolboxDecoder {
         #[must_use]
-        pub(in super::super) const fn is_supported() -> bool {
+        pub const fn is_supported() -> bool {
             false
         }
 
-        pub(in super::super) fn new(
-            _sps_list: &[Vec<u8>],
-            _pps_list: &[Vec<u8>],
-        ) -> Result<Self, String> {
-            Err("VideoToolbox H.264 decoding is only available on macOS".to_owned())
+        pub fn new(_sps_list: &[Vec<u8>], _pps_list: &[Vec<u8>]) -> Result<Self, DecodeError> {
+            Err(UNSUPPORTED)
         }
 
-        pub(in super::super) fn decode_avcc(
+        pub fn decode_avcc(
             &mut self,
             _avcc_sample: &[u8],
-        ) -> Result<Option<DecodedFrame>, String> {
-            Err("VideoToolbox H.264 decoding is only available on macOS".to_owned())
+        ) -> Result<Option<DecodedFrame>, DecodeError> {
+            Err(UNSUPPORTED)
         }
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(super) use self::fallback::VideoToolboxDecoder;
+pub use self::fallback::VideoToolboxDecoder;
 #[cfg(target_os = "macos")]
-pub(super) use self::macos::VideoToolboxDecoder;
+pub use self::macos::VideoToolboxDecoder;
 
 #[cfg(test)]
 mod tests {
@@ -645,6 +727,39 @@ mod tests {
             flip.bgra,
             vec![4, 5, 6, 255, 1, 2, 3, 255],
             "180deg reverses pixel order"
+        );
+    }
+
+    #[test]
+    fn classifies_decode_errors_by_stage_and_status() {
+        let sleep_wake = DecodeError::new(
+            "VTDecompressionSessionDecodeFrame",
+            Some(K_VT_INVALID_SESSION_ERR),
+        );
+        assert!(
+            sleep_wake.is_recoverable() && sleep_wake.is_invalid_session(),
+            "an invalidated session after sleep/wake is recoverable"
+        );
+        assert!(
+            DecodeError::new(
+                "VTDecompressionOutputCallback",
+                Some(K_VT_VIDEO_DECODER_BAD_DATA_ERR)
+            )
+            .is_recoverable(),
+            "bad data reported through the callback is recoverable"
+        );
+        assert!(
+            !DecodeError::new(
+                "CMVideoFormatDescriptionCreateFromH264ParameterSets",
+                Some(-12710)
+            )
+            .is_recoverable(),
+            "refused parameter sets fail the same way again"
+        );
+        assert_eq!(
+            sleep_wake.to_string(),
+            "VTDecompressionSessionDecodeFrame failed (-12903)",
+            "Display names the stage and status"
         );
     }
 

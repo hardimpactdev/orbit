@@ -35,6 +35,9 @@ pub(crate) mod details_schedules;
 pub(crate) mod details_tasks;
 mod draft_actions;
 mod events;
+mod handover_flow;
+#[cfg(test)]
+mod handover_tests;
 #[cfg(test)]
 mod held_session_tests;
 mod hover_prefetch;
@@ -47,6 +50,7 @@ mod offline;
 mod orbit;
 mod popovers;
 mod preview;
+mod project_icon;
 mod question_recovery;
 #[cfg(test)]
 mod question_recovery_tests;
@@ -81,6 +85,7 @@ mod thread_links_tests;
 mod thread_panels;
 mod threads;
 
+pub(crate) use self::handover_flow::{DeferredControl, HandoverUiState};
 pub(crate) use self::sidebar_more::PressMode;
 
 actions!(
@@ -368,6 +373,8 @@ pub(crate) struct ConnApp {
     available_update: Option<crate::update_check::AvailableUpdate>,
     /// Background 30 s polling task checking `<install_path>/Contents/Info.plist`.
     _update_check_task: Option<gpui_kit::Task<()>>,
+    /// An update handover: the "Update ready" click here, or this copy's quiet guest.
+    handover: handover_flow::HandoverSlot,
     /// The interceptor used the keystroke being dispatched; the root's key handler skips it.
     keystroke_consumed: bool,
     /// Where drafts are kept across restarts; `None` keeps them in memory only.
@@ -410,6 +417,11 @@ pub(crate) struct ConnApp {
     /// The connected primary confirmed `primary_environment` since it (re)connected. Until
     /// then an agent's panel request is refused: its thread could be another server's.
     primary_confirmed: bool,
+    /// The window opened on the offline demo fixture (`Launch::Demo`), with no server and no Orbit
+    /// sync that could connect one. Only then, and only while no server is chosen, does the
+    /// terminal run a local shell; any launch Orbit may still connect waits for the Hub-confirmed
+    /// server's `terminal.attach` instead.
+    offline_demo: bool,
     /// App-owned Orbit Tasks client & shared NATS follower (`EVENTS` + `PROFILE_NOTICES`),
     /// independent of whether the Tasks panel is mounted.
     orbit_tasks: std::sync::Arc<crate::orbit_tasks::OrbitTasksRuntime>,
@@ -452,6 +464,8 @@ pub(crate) struct ConnApp {
     thread_details: ThreadDetailsState,
     /// Sidebar thread hover flyout (`ThreadHoverCard`).
     pub(crate) thread_hover: ThreadHoverState,
+    /// Retries pressed on a panel place awaiting its Hub panel registration.
+    panel_registration_retries: usize,
     /// Ticks relative times and live elapsed labels (`useNowSecond` / `useNowMinute`).
     _sidebar_clock: Option<gpui_kit::Task<()>>,
     /// The sidebar and the header as cached views (`app/regions.rs`).
@@ -460,6 +474,10 @@ pub(crate) struct ConnApp {
     sidebar_jump_hints_shown: bool,
     /// Whether the sidebar project-scope filter popover is open.
     sidebar_filter_menu_open: bool,
+    /// The open Hub Project icon editor (`app/project_icon.rs`).
+    project_icon_editor: Option<crate::sidebar::project_icon_editor::ProjectIconEditor>,
+    /// Icon writes started, across editors: each answer names the write it belongs to.
+    project_icon_writes: u64,
     /// When true, replaces translucent shell fills with opaque `sidebar`/`shell_card`.
     reduce_transparency: bool,
     /// The theme choice saved for the next launch's first frame (`theme_boot.rs`).
@@ -683,7 +701,8 @@ impl ConnApp {
             }
             initial_right_panel_tabs = restored_panel.tabs;
         }
-        let session_saves = session::SessionSaves::new(session_path, &session_state);
+        let session_saves =
+            session::SessionSaves::new(session_path, &session_state, Some(window.window_handle()));
         // The widths the user dragged the panels to last time (`useResizableWidth`).
         let sidebar_state = sidebar_more::SidebarState::load();
         let (saved_sidebar_width, saved_panel_width) = sidebar_state.saved_widths();
@@ -697,7 +716,7 @@ impl ConnApp {
         let server_label = server.as_ref().and_then(|s| s.label.clone());
         let initial_orbit_server_id = server.as_ref().and_then(|s| s.orbit_server_id.clone());
 
-        let (shell, connection) = match server {
+        let (shell, connection, offline_demo) = match server {
             Some(startup) => {
                 let (connection, events) = Self::start_connection(
                     startup.config,
@@ -705,24 +724,25 @@ impl ConnApp {
                     startup.orbit_server_id.is_some(),
                 );
                 Self::pump_events(1, startup.orbit_server_id, events, cx);
-                (ShellState::default(), Some(connection))
+                (ShellState::default(), Some(connection), false)
             }
-            // A saved Orbit session waits for the Hub: no fixture, and no connection yet.
-            None if crate::live::launch() == crate::live::Launch::AwaitOrbit => {
-                (ShellState::default(), None)
-            }
-            None => {
-                let shell = demo_shell_state();
-                let restored_demo = pending_restore_thread_id
-                    .as_deref()
-                    .and_then(|id| shell.find_thread(id))
-                    .or_else(|| shell.threads.first());
-                if let Some(thread) = restored_demo {
-                    layout.selected_project_id = Some(thread.project_id.clone());
-                    layout.selected_thread_id = Some(thread.id.clone());
+            None => match crate::live::launch() {
+                // A saved Orbit session waits for the Hub: no fixture, and no connection yet.
+                crate::live::Launch::AwaitOrbit => (ShellState::default(), None, false),
+                // The fixture is offline only in demo mode; otherwise Orbit may still connect.
+                launch => {
+                    let shell = demo_shell_state();
+                    let restored_demo = pending_restore_thread_id
+                        .as_deref()
+                        .and_then(|id| shell.find_thread(id))
+                        .or_else(|| shell.threads.first());
+                    if let Some(thread) = restored_demo {
+                        layout.selected_project_id = Some(thread.project_id.clone());
+                        layout.selected_thread_id = Some(thread.id.clone());
+                    }
+                    (shell, None, launch == crate::live::Launch::Demo)
                 }
-                (shell, None)
-            }
+            },
         };
 
         let chat = cx.new(|cx| {
@@ -979,6 +999,9 @@ impl ConnApp {
                 crate::panels::RightPanelEvent::OpenTab(tab) => {
                     app.select_right_panel_tab(tab.clone(), cx);
                 }
+                crate::panels::RightPanelEvent::RetryPanelRegistration => {
+                    app.retry_panel_registration(cx);
+                }
                 crate::panels::RightPanelEvent::InsertMention(mention) => {
                     app.chat
                         .update(cx, |chat, cx| chat.insert_mention(mention, window, cx));
@@ -1037,7 +1060,7 @@ impl ConnApp {
         )
         .detach();
 
-        let window_activation_sub = cx.observe_window_activation(window, |app, window, _cx| {
+        let window_activation_sub = cx.observe_window_activation(window, |app, window, cx| {
             if window.is_window_active() {
                 if let Some(away_since) = app.last_deactivated_at.take()
                     && away_since.elapsed() >= std::time::Duration::from_secs(15)
@@ -1046,6 +1069,8 @@ impl ConnApp {
                 }
             } else {
                 app.last_deactivated_at = Some(std::time::Instant::now());
+                // What had the keyboard as the user left, for a quit from elsewhere.
+                app.capture_live_focus(window, cx);
             }
         });
         let window_bounds_sub = cx.observe_window_bounds(window, |app, window, cx| {
@@ -1144,6 +1169,7 @@ impl ConnApp {
             running_bundle,
             available_update: None,
             _update_check_task: None,
+            handover: handover_flow::HandoverSlot::default(),
             keystroke_consumed: false,
             drafts_path: crate::drafts::drafts_file_path(),
             saved_drafts_json: None,
@@ -1168,6 +1194,7 @@ impl ConnApp {
             browser_unusable: false,
             primary_environment: None,
             primary_confirmed: false,
+            offline_demo,
             orbit_tasks,
             right_panel_add_menu_open: false,
             right_panel_maximized: false,
@@ -1197,6 +1224,8 @@ impl ConnApp {
             regions,
             sidebar_jump_hints_shown: false,
             sidebar_filter_menu_open: false,
+            project_icon_editor: None,
+            project_icon_writes: 0,
             reduce_transparency: boot_theme.reduce_transparency,
             boot_theme,
             theme_changes: 0,
@@ -1214,6 +1243,7 @@ impl ConnApp {
             _control_server: None,
             _activation_task: None,
             thread_hover: ThreadHoverState::default(),
+            panel_registration_retries: 0,
             perf_open: None,
             perf_open_pending_chat: false,
             perf_shell_pending: true,
@@ -1221,10 +1251,12 @@ impl ConnApp {
             files_subscription: None,
             annotations: Vec::new(),
         };
+        // Before the first `sync_chat`, so the restored thread opens where the reader left it.
+        app.seed_reading_positions(&session_state.reading_positions);
         if let (Some(env), Some(connection)) = (app.server_url.clone(), app.connection.clone()) {
             app.start_engine(&env, connection, cx);
         }
-        app.restore_saved_drafts(cx);
+        let _ = app.restore_saved_drafts(cx);
         app.restore_thread_panels(cx);
         let preview_handles = app.preview_host.handles();
         app.right_panel.update(cx, |panel, cx| {
@@ -1236,6 +1268,7 @@ impl ConnApp {
             let _ = weak.update(cx, |app, cx| app.browser_runtime_settled(cx));
         });
         cx.on_app_quit(|app, cx| {
+            app.cancel_handover_on_quit();
             app.preview_host.close_all();
             crate::panels::annotator_surfaces::shutdown();
             app.quit_saves(cx)

@@ -33,6 +33,7 @@ use crate::theme::apply_kit_theme;
 pub(crate) mod annotation_queue;
 mod annotations_popover;
 mod bridge_switch;
+mod brief_proposal;
 #[cfg(feature = "automation")]
 mod browser_commands;
 mod browser_history;
@@ -48,6 +49,7 @@ mod drafts;
 mod files_everywhere;
 mod floating_surfaces;
 mod goal_banner;
+mod handover;
 mod header;
 mod hover_card;
 mod hover_prefetch;
@@ -64,6 +66,7 @@ mod panels;
 mod panels_load_errors;
 mod panels_takeover;
 mod preview_host;
+mod pull_request_code;
 mod queue_tray;
 mod railless_shell;
 #[cfg(target_os = "macos")]

@@ -1708,7 +1708,7 @@ mod task_agent_empty_cache {
     }
 }
 
-fn pull_request_addon(root: &std::path::Path) -> crate::panels::addons::PanelAddon {
+pub(crate) fn pull_request_addon(root: &std::path::Path) -> crate::panels::addons::PanelAddon {
     std::fs::create_dir_all(root.join("dist")).expect("dist dir");
     std::fs::write(root.join("dist/index.html"), "<!doctype html>").expect("entry");
     crate::panels::addons::PanelAddon {

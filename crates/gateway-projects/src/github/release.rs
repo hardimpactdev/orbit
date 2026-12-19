@@ -1,5 +1,7 @@
 mod assets;
+pub mod baseline;
 pub mod chromium;
+pub mod manifest;
 pub mod polar;
 pub mod signing;
 
@@ -185,10 +187,14 @@ async fn token(settings: &Settings, api: &str, permissions: &[&str]) -> Result<S
 
 impl<'a> Source<'a> {
     async fn open(settings: &'a Settings, api: &'a str) -> Result<Self> {
+        Self::open_with(settings, api, &["contents", "checks"]).await
+    }
+
+    async fn open_with(settings: &'a Settings, api: &'a str, permissions: &[&str]) -> Result<Self> {
         Ok(Self {
             settings,
             api,
-            token: token(settings, api, &["contents", "checks"]).await?,
+            token: token(settings, api, permissions).await?,
         })
     }
 

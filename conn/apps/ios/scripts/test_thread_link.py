@@ -7,6 +7,8 @@ refuses malformed paths (thread_link_check/main.swift lists the cases). Where no
 is on PATH (the Linux bindings job) the test is skipped; the macOS job runs it.
 """
 
+from __future__ import annotations
+
 from pathlib import Path
 import shutil
 import subprocess

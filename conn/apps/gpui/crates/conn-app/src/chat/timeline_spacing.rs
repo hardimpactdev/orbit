@@ -131,6 +131,7 @@ pub(super) fn lead(item: &VirtualItem, rows: &[CachedRow], light: bool) -> Optio
         VirtualItem::Approval { .. } => return None,
         VirtualItem::LoadEarlier { .. }
         | VirtualItem::ChangedFiles { .. }
+        | VirtualItem::BriefProposal { .. }
         | VirtualItem::WorktreeSetup { .. } => block(0.0),
         VirtualItem::User { row_idx, .. } => match &rows[*row_idx].entry {
             TimelineEntry::User {

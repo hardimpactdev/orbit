@@ -41,6 +41,7 @@ use tokio::sync::Notify;
 use tokio::time;
 use uuid::Uuid;
 
+use super::automation::promoted;
 use crate::AppState;
 use crate::github::release::{Binary, CHECK_TIMEOUT, Download, Platform};
 
@@ -245,6 +246,31 @@ async fn station_meets_floor(
     .await
     .unwrap_or(Err(crate::github::GitHubError::Unavailable))
     .map_err(|err| err.to_string())
+}
+
+/// Refuses a downloaded Linux Station archive of the promoted commit whose digest is not the promoted
+/// entry's: a tampered or replaced asset is never mirrored. Other commits (before the first promotion)
+/// pass unchanged.
+async fn check_promoted_station(
+    commit: &str,
+    download: Option<Download>,
+) -> Result<Option<Download>, String> {
+    let Some(download) = download else {
+        return Ok(None);
+    };
+    match promoted::approved(promoted::STATION_LINUX).await? {
+        Some(approved) if approved.built_at == commit && approved.sha256 != download.sha256 => {
+            Err(format!(
+                "station.promoted_digest_mismatch: Linux Station {commit} downloaded with SHA-256 {}, not the promoted {}",
+                download.sha256, approved.sha256
+            ))
+        }
+        Some(approved) if approved.built_at != commit => Err(format!(
+            "station.not_promoted: Linux Station {commit} is not the promoted build {}",
+            approved.built_at
+        )),
+        _ => Ok(Some(download)),
+    }
 }
 
 fn below_floor_message(commit: &str) -> String {
@@ -845,18 +871,40 @@ async fn reconcile_once(
         backoff,
         None,
         async |previous| {
-            time::timeout(
-                CHECK_TIMEOUT,
-                release
-                    .source
-                    .newer_green_station(&gateway.github_api, previous.as_deref()),
+            // The promoted Linux Station once the Hub holds a promotion, never an independent
+            // newer green build; latest green only before the first. The reader floor still applies.
+            promoted::select(
+                promoted::STATION_LINUX,
+                previous.as_deref(),
+                |_| false,
+                async || {
+                    time::timeout(
+                        CHECK_TIMEOUT,
+                        release
+                            .source
+                            .newer_green_station(&gateway.github_api, previous.as_deref()),
+                    )
+                    .await
+                    .unwrap_or(Err(crate::github::GitHubError::Unavailable))
+                },
+                async |head, base| {
+                    time::timeout(
+                        CHECK_TIMEOUT,
+                        release.source.is_same_or_descendant_on_main(
+                            &gateway.github_api,
+                            &head,
+                            &base,
+                        ),
+                    )
+                    .await
+                    .unwrap_or(Err(crate::github::GitHubError::Unavailable))
+                },
             )
             .await
-            .unwrap_or(Err(crate::github::GitHubError::Unavailable))
             .map_err(|err| err.to_string())
         },
         async |commit, staging_dir| {
-            release
+            let download = release
                 .source
                 .download(
                     &gateway.github_api,
@@ -865,7 +913,8 @@ async fn reconcile_once(
                     &staging_dir,
                 )
                 .await
-                .map_err(|err| err.to_string())
+                .map_err(|err| err.to_string())?;
+            check_promoted_station(&commit, download).await
         },
         |verified| publish_and_prune_linux_station(gateway, &storage_cfg, &http, verified, None),
         |record| verify_station_retained_owned(&storage_cfg, &http, record),
@@ -2972,5 +3021,45 @@ mod tests {
             "subsequent try_enter must succeed after panic cleanup"
         );
         assert!(!coord.should_continue_or_release());
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn station_mirrors_only_the_promoted_build_with_its_promoted_digest(_app: Application) {
+        use super::promoted::tests::{OLDER, SOURCE, promoted_manifest, store};
+
+        let download = |sha256: &str| Download {
+            file: tempfile::NamedTempFile::new().unwrap(),
+            sha256: sha256.to_owned(),
+        };
+        // Before the first promotion the download passes as before.
+        let before = check_promoted_station(OLDER, Some(download(&"0".repeat(64)))).await;
+        assert!(before.unwrap().is_some());
+
+        store(&promoted_manifest()).await;
+        let approved = promoted::approved(promoted::STATION_LINUX)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(approved.built_at, SOURCE);
+        // The promoted commit with the promoted digest is mirrored.
+        let ok = check_promoted_station(SOURCE, Some(download(&approved.sha256))).await;
+        assert!(ok.unwrap().is_some());
+        // A tampered asset at the promoted commit is refused.
+        let tampered = check_promoted_station(SOURCE, Some(download(&"0".repeat(64)))).await;
+        assert!(
+            tampered
+                .unwrap_err()
+                .contains("station.promoted_digest_mismatch")
+        );
+        // Another commit, such as an independent newer green build, is never mirrored.
+        let other = check_promoted_station(OLDER, Some(download(&approved.sha256))).await;
+        assert!(other.unwrap_err().contains("station.not_promoted"));
+        // A vanished archive stays a vanished archive.
+        assert!(
+            check_promoted_station(SOURCE, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

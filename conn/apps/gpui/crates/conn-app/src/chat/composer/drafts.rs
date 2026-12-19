@@ -79,8 +79,37 @@ impl Composer {
     /// Puts a draft's text and attachments back under `key` (read from disk, or an undone
     /// discard). It shows when the composer next syncs to `key`.
     pub(crate) fn restore_draft(&mut self, key: &str, content: DraftContent) {
-        let attachments = content
-            .attachments
+        let attachments = self.pending_attachments(content.attachments);
+        self.drafts.park(
+            key,
+            ComposerDraft {
+                text: content.text,
+                attachments,
+            },
+        );
+    }
+
+    /// Replaces the live draft with its entry in `saved` (none empties it), without moving the
+    /// keyboard: an update handover's outgoing app had the last word on it.
+    pub(crate) fn replace_live_draft(
+        &mut self,
+        saved: &std::collections::HashMap<String, DraftContent>,
+        window: &mut gpui_kit::Window,
+        cx: &mut gpui_kit::Context<'_, Self>,
+    ) {
+        let Some(key) = self.drafts.active_key() else {
+            return;
+        };
+        let content = saved.get(key).cloned().unwrap_or_default();
+        self.attachments = self.pending_attachments(content.attachments);
+        self.textarea
+            .update(cx, |input, cx| input.set_value(content.text, window, cx));
+        self.on_draft_changed(cx);
+        self.sync_inline_tokens(window, cx);
+    }
+
+    fn pending_attachments(&mut self, saved: Vec<DraftAttachment>) -> Vec<PendingAttachment> {
+        saved
             .into_iter()
             .map(|saved| {
                 let local_id = self.next_attachment_id;
@@ -94,14 +123,7 @@ impl Composer {
                     server: None,
                 }
             })
-            .collect();
-        self.drafts.park(
-            key,
-            ComposerDraft {
-                text: content.text,
-                attachments,
-            },
-        );
+            .collect()
     }
 
     /// Puts a message whose send failed back under `key`: in the composer when `key` shows,

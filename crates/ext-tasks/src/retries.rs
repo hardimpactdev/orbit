@@ -156,6 +156,7 @@ pub(crate) fn held(reason: AttentionReason) -> bool {
             | AttentionReason::PullRequestMerged
             | AttentionReason::CheckFailed
             | AttentionReason::NodeOffline
+            | AttentionReason::UnsavedWork
     )
 }
 

@@ -1658,6 +1658,21 @@ impl WebPanelHost {
         self.load_failure.as_ref()
     }
 
+    /// The frame the page drew last, so a placeholder can stand in for it elsewhere.
+    #[must_use]
+    pub fn drawn_frame(&self, cx: &gpui_kit::App) -> Option<Arc<gpui_kit::RenderImage>> {
+        self.surface.read(cx).drawn_frame()
+    }
+
+    /// Whether the panel shows why its page did not draw.
+    #[must_use]
+    pub fn shows_failure(&self, cx: &gpui_kit::App) -> bool {
+        let surface = self.surface.read(cx);
+        self.load_failure.is_some()
+            || surface.load_failure().is_some()
+            || surface.unavailable_reason().is_some()
+    }
+
     /// Delivers a stamped load report through the surface, as Chromium's callbacks do.
     #[cfg(any(test, feature = "test-support"))]
     pub fn load_report_for_test(&self, signal: conn_web::LoadSignal, cx: &mut Context<'_, Self>) {

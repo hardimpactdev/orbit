@@ -10,6 +10,9 @@ mod background_command;
 #[cfg(test)]
 mod background_command_shots;
 mod background_work;
+mod brief_proposal;
+#[cfg(test)]
+pub(crate) use self::brief_proposal::{BriefCardModel, ProposedWork};
 #[cfg(all(test, target_os = "macos"))]
 mod bottom_gap_tests;
 mod cache;
@@ -31,7 +34,8 @@ mod composer_state;
 pub(crate) use self::composer_state::{
     APPROVAL_FEEDBACK_PLAIN_TEXT, APPROVAL_REDIRECT_RETRY, ApprovalSendPlan, HeldDraft, RefEntry,
     ThreadWorkspace, approval_arrived, approval_redirect_notice, branch_selection_target,
-    local_branch_name_from_remote_ref, plan_approval_send, previous_worktree,
+    local_branch_name_from_remote_ref, new_thread_draft_key, plan_approval_send, previous_worktree,
+    thread_draft_key,
 };
 mod diagram;
 pub(crate) mod diagram_viewer;
@@ -605,6 +609,11 @@ pub(crate) struct ChatView {
     /// The pending question's banner: lead-in, scroll, and what keeps the digit shortcuts live.
     question_panel: question_panel::QuestionPanelState,
     secret_forms: HashMap<String, cards::SecretFormState>,
+    /// The open thread's validated brief proposals, by tool item id.
+    brief_proposals: HashMap<String, conn_contract::brief_proposal::OrbitTaskBriefProposal>,
+    /// Brief proposal edits, in memory only, by thread and proposal item. They outlive a thread
+    /// switch and go on Cancel.
+    brief_edits: HashMap<brief_proposal::BriefKey, brief_proposal::BriefEdit>,
     /// MCP sign-in cards the user opened, by entry id.
     mcp_sign_in_cards: HashMap<String, mcp_sign_in::McpSignInCard>,
     mcp_sign_in_attempts: u64,
@@ -915,6 +924,8 @@ impl ChatView {
             user_input_cards: HashMap::new(),
             question_panel: question_panel::QuestionPanelState::new(cx),
             secret_forms: HashMap::new(),
+            brief_proposals: HashMap::new(),
+            brief_edits: HashMap::new(),
             mcp_sign_in_cards: HashMap::new(),
             mcp_sign_in_attempts: 0,
             mcp_sign_ins: conn_state::McpSignIns::default(),
@@ -1009,10 +1020,32 @@ impl ChatView {
         self.composer.read(cx).current_model_selection()
     }
 
-    /// Moves keyboard focus into the composer input.
-    #[cfg(feature = "automation")]
+    /// Whether the composer input has the keyboard.
     pub(crate) fn spike_input_focused(&self, window: &Window, cx: &gpui_kit::App) -> bool {
         self.composer.read(cx).spike_input_focused(window, cx)
+    }
+
+    /// The composer selection a saved session keeps, as (thread id, UTF-8 byte range), when the
+    /// composer shows (or waits to show) a thread's draft.
+    pub(crate) fn saved_composer_selection(
+        &self,
+        cx: &App,
+    ) -> Option<(String, std::ops::Range<usize>)> {
+        let (key, range) = self.composer.read(cx).saved_selection(cx)?;
+        let thread = composer_state::thread_id_from_key(&key)?;
+        Some((thread.to_owned(), range))
+    }
+
+    /// Restores a saved composer selection onto `thread`'s draft, once that draft shows.
+    pub(crate) fn restore_composer_selection(
+        &mut self,
+        thread: &str,
+        range: std::ops::Range<usize>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let key = composer_state::thread_draft_key(thread);
+        self.composer
+            .update(cx, |c, cx| c.restore_selection(key, range, cx));
     }
 
     pub(crate) fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
@@ -1178,6 +1211,10 @@ impl ChatView {
     pub(crate) fn set_read_only(&mut self, read_only: bool, cx: &mut Context<'_, Self>) {
         if self.read_only != read_only {
             self.read_only = read_only;
+            // A read-only chat shows proposals without their editor.
+            if self.cache.set_brief_proposals(self.brief_fingerprints()) {
+                self.resync_timeline();
+            }
             cx.notify();
         }
     }

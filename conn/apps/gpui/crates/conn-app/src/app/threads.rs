@@ -389,7 +389,8 @@ impl ConnApp {
         &mut self,
         now: bool,
     ) -> Option<impl std::future::Future<Output = ()> + Send + 'static + use<>> {
-        if !self.shell.synchronized {
+        // After an update handover the new copy owns the device's shells; a guest writes none.
+        if !self.shell.synchronized || !crate::handover::saves_allowed() {
             return None;
         }
         let slot = self

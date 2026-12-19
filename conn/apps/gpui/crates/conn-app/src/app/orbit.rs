@@ -138,8 +138,10 @@ impl ConnApp {
         read: crate::orbit_sync::ProjectSyncRead,
         cx: &mut Context<'_, Self>,
     ) {
+        let read_ok = read.outcome.is_ok();
         let applied = self.orbit.project_sync.apply(read);
         self.show_project_identity(applied, cx);
+        self.sync_project_icon_editor(read_ok);
     }
 
     /// The Hub confirmed `who` on a profile fetch: shows its cached Project identity on a cold
@@ -214,6 +216,7 @@ impl ConnApp {
                 let _ = this.update(cx, |app, cx| {
                     app.orbit.apply_fleet(fleet);
                     app.sync_linked_environments(cx);
+                    app.sync_screen_candidates(cx);
                     app.refresh_settings_orbit_info(cx);
                     cx.notify();
                 });
@@ -280,6 +283,17 @@ impl ConnApp {
             }
         })
         .detach();
+    }
+
+    /// Retry on a panel's place that waits for, or lacks, its Hub panel registration: rebuild the
+    /// catalogue from the cached profile, then read the profile again. A registration the read
+    /// brings mounts its panel; until then the place keeps its unavailable state.
+    pub(crate) fn retry_panel_registration(&mut self, cx: &mut Context<'_, Self>) {
+        self.panel_registration_retries += 1;
+        self.reload_panel_addons(cx);
+        if crate::orbit_sync::orbit_sync_enabled_by_env() {
+            self.sync_orbit_profile(false, cx);
+        }
     }
 
     /// Syncs workspaces, appearance, and desktop settings from Orbit Gateway on `live::RT`.
@@ -707,10 +721,13 @@ pub(crate) mod project_sync_tests {
 
     use conn_desktop::orbit::{GatewayError, GatewayRequest, GatewayResponse, GatewayTransport};
 
-    /// A Gateway that answers each read with the next scripted response.
+    /// A Gateway that answers each read with the next scripted response, and each Project icon
+    /// write with the next scripted write answer, recording the writes it was sent.
     #[derive(Default)]
     pub(crate) struct ScriptedHub {
         responses: Mutex<VecDeque<Result<GatewayResponse, GatewayError>>>,
+        write_responses: Mutex<VecDeque<GatewayResponse>>,
+        writes: Mutex<Vec<(String, serde_json::Value)>>,
     }
 
     impl ScriptedHub {
@@ -727,6 +744,25 @@ pub(crate) mod project_sync_tests {
                 .unwrap_or_else(PoisonError::into_inner)
                 .push_back(response);
         }
+
+        /// Answers the next icon write with `status` and `body`.
+        pub(crate) fn push_write(&self, status: u16, body: &serde_json::Value) {
+            self.write_responses
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push_back(GatewayResponse {
+                    status,
+                    body: body.to_string(),
+                });
+        }
+
+        /// The icon writes sent so far, as `(path, body)`.
+        pub(crate) fn writes(&self) -> Vec<(String, serde_json::Value)> {
+            self.writes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
     }
 
     impl GatewayTransport for ScriptedHub {
@@ -735,6 +771,26 @@ pub(crate) mod project_sync_tests {
             request: GatewayRequest,
         ) -> conn_desktop::orbit::gateway::BoxFuture<'_, Result<GatewayResponse, GatewayError>>
         {
+            if request.method == conn_desktop::orbit::gateway::GatewayMethod::Patch {
+                assert!(request.root, "a Project write goes to the Gateway root");
+                assert!(request.path.starts_with("/projects/"), "{}", request.path);
+                let body = request
+                    .body
+                    .as_deref()
+                    .and_then(|body| serde_json::from_str(body).ok())
+                    .unwrap_or(serde_json::Value::Null);
+                self.writes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((request.path, body));
+                let next = self
+                    .write_responses
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pop_front()
+                    .ok_or_else(|| GatewayError::Network("no write script".to_owned()));
+                return Box::pin(async move { next });
+            }
             assert_eq!(
                 request.path, "/project-sync",
                 "one bulk read, never per thread"

@@ -507,6 +507,103 @@ and `cargo test -p conn-engine rowless_pr_links_` (a write for another folder re
 cursor, counts, search and archived reads without a project row). The existing
 `link_sync::`, `directory_binding::`, `older_settled` and link sweep tests stay green.
 
+## Scheduled tasks and annotations without a project row (Phase 7D-8c part 1, 2026-12-19)
+
+A thread bound to its own folder can now schedule work and use annotations when this server
+has no project row for it. A binding admits only its own project and only while its folder
+passes its disk check. No project row is made, no folder is guessed, and an id that only a
+caller names stays unknown.
+
+- `schedule_task` (create) accepts a project with no row only for a task bound to the caller's
+  own folder-bound thread (`bindToCurrentThread`, the default for the caller's project).
+  Binding, on create or update, checks the caller's folder first (`directory::bound_folder`).
+  A gone or moved folder refuses with its own error. A client outside a thread, an unbound
+  thread, a thread of another project, or a task that would start new threads gets
+  "Project … was not found." A bound task's workspace stays `root`, with the thread's own model.
+- `conn-scheduled` asks the runner for a `ProjectCheckout` (`Git`, `Plain`, `Unknown`)
+  instead of `is_non_git_project`. A project with no row is `Unknown`, never a Git checkout. It
+  keeps its saved strategy. Its new-thread run fails plainly without a launch. `ThreadShell`
+  carries `folder_refusal`: a new binding to a thread whose folder fails its check is refused,
+  and a bound run fails with the folder's error before anything queues. Live-thread and
+  same-project checks are unchanged.
+- `EngineProjects` (annotations, wired in `serve.rs`) admits a project with no row when a live
+  thread of that project (not archived, not deleted) is bound to a folder that passes its disk
+  check. Unbound, archived, deleted, foreign and gone bindings leave it unknown
+  (`AnnotationProjectNotFoundError`); the stored annotations stay. Removed-id tombstones, claim
+  ownership and screenshot containment are unchanged: the store still keys them by project id
+  under its own state folder and writes nothing in the bound folder.
+
+Proof: `cargo test -p conn-scheduled rowless_bound_folder_` (bind, update and run on a real
+engine and `/mcp`; unknown, foreign, unbound, missing-folder and new-thread refusals),
+`cargo test -p conn-app-services a_rowless_project_needs_a_live_verified_folder_binding`, and
+`cargo test -p conn-server annotations::claim_tests::rowless` (create, claim, complete,
+tombstone and screenshot path; unknown project, foreign thread, moved folder and archived
+thread refused). The remaining `conn-mcp` tools are part 2.
+
+## `/mcp` thread and worktree tools without a project row (Phase 7D-8c part 2, 2026-12-19)
+
+The remaining `/mcp` tools now serve a thread bound to its own folder when this server has no
+project row for it. As in part 1, a binding admits only while its thread is live (not deleted,
+not archived) and its folder passes its disk check (`directory::verify_folder`). A removed
+project's row still counts as a row, so its tombstone keeps its threads out. No project row or
+project script is made. The checks live in `conn-mcp/src/tools/rowless.rs`.
+
+- `conn_thread_list` with `projectId` accepts a project with no row while a thread of it passes
+  the check. `conn_thread_search` keeps such threads as candidates. An id that only a caller
+  names, or a project whose folders are gone or moved, stays "The project was not found."
+- `conn_thread_launch`: an `existing_folder` launch already needed no row (7D-8a). An
+  `existing_worktree` launch for a rowless project says it has no checkout and points to
+  `existing_folder`. A root launch is still refused by the engine.
+- `conn_worktree_status` and `conn_worktree_list` read a bound thread's verified folder
+  (`directory::bound_folder`), with or without a row. Status adds `folderPath`. With no row,
+  `projectWorkspaceRoot` is the folder. A gone or moved folder refuses with its own error.
+  `conn_worktree_handoff` now refuses a bound thread before any project lookup or git work.
+  Before, it made a worktree that the engine's refusal then rolled back.
+- `delegate_task` (local, shared) already worked for a rowless bound parent. Its project check,
+  the worktree-isolation refusal and the parent-`HEAD` base for isolated children are unchanged.
+- `start_launch_setup` skips a project with no live row (`Ok(None)`), as the settle lookup
+  does. It no longer fails the launch.
+- Unchanged: `conn_project_*` CRUD (`tools/projects.rs`, left for 7D-8d), the panel root lookup,
+  the remote project requirement for a bound parent (`remote_tasks.rs`), and the PR and issue
+  tools. Those tools already treat the project row as optional, and a `url` target needs none.
+
+Proof: `cargo test -p conn-mcp folder_launch::rowless` covers list, search, launch, worktree
+status, list and handoff, delegation and setup on a rowless bound thread. It also covers the
+refusals: unknown id, gone folder, folder replaced by a link, deleted and archived threads,
+reused worktree, root launch, isolation and another project. Four of the five tests fail on
+the code before this change. The archived-thread test only checks a refusal.
+
+## PR comparison bound to exact base and head (Phase 6F-2, 2026-12-18)
+
+Station's pull request reads and review writes now bind to one `(baseSha, headSha)` pair.
+`PullRequestDetail` and `PullRequestDiffResult` return `baseSha` and `headSha` (`baseRefOid` is in
+`PullRequestCore` and `PullRequestCheckContexts`, and every check page must match both).
+`PullRequestDiffInput`, `PullRequestDiffFileContentsInput` and `PullRequestSubmitReviewInput`
+accept an expected pair. Both fields are optional, so installed clients still work. A partial
+pair, a SHA that is not 40 or 64 hex digits, or a pair the PR no longer compares is refused before
+any GitHub write (`pull_requests/revision.rs`).
+
+- **Diff.** An unpinned page is read between two reads of the PR's REST record. A page read
+  across a push is refused, never labelled. This covers both the raw fast path and the 100-file
+  fallback. Cursors are `page.base.head`, so page 2 of one revision cannot follow page 1 of
+  another, base-only pushes included. Named-commit diffs keep their plain page cursors.
+- **Expansion.** File membership is confirmed against the same pair, and the old side is the
+  merge base of that exact pair.
+- **Cache.** The diff cache key is the `base...head` pair read first, not the held `updatedAt`.
+  That held-summary state (`lastGoodSummary`) is gone. A named pair shares the entry, and a
+  stale entry cannot answer a changed comparison. HTTP and RPC share this path.
+- **Review.** With a pair, `submitReview` rechecks it with the same credential just before the
+  write and sends `commit_id: headSha`. Without one, it sends the T3 request unchanged.
+  **Residual race:** GitHub's review endpoint has no base precondition. A base-only push between
+  the recheck and the POST still lands the review on the new comparison.
+
+Proof (synthetic hosts, no network): conn-source-control
+`diff_pages_never_mix_two_revisions`, `diff_expansion_refuses_a_changed_comparison_before_reading_contents`,
+`a_review_on_a_changed_comparison_writes_nothing` (zero writes) and `revision::tests`.
+conn-pull-requests `a_cached_diff_never_answers_a_changed_comparison` and
+`a_review_on_a_moved_pull_request_writes_nothing`. conn-server's HTTP diff test refuses a stale
+pair. Native Mac and iPhone PR diff UIs follow in 6F-4 and 6F-5.
+
 ## Launch in an existing folder on by default (Phase 2G-8, 2026-12-18)
 
 Station now launches threads in an existing folder. `EngineConfig::new` sets `folder_launch` to

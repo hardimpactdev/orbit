@@ -405,9 +405,10 @@ impl McpService {
     /// A worktree launch's setup script, as T3's launch preparation runs it
     /// (`ThreadLaunchService.prepareInBackground` → `runForThread` with `observeCompletion`):
     /// the project's `runOnWorktreeCreate` script in terminal `setup-<id>`, followed to its
-    /// end, its output lines handed to `on_line`. `None` when the project has no such script,
-    /// or when `link_origin` is fenced (`skipped-for-link`): the script is the user's own
-    /// code, and a link below full access grants only Conn's tools.
+    /// end, its output lines handed to `on_line`. `None` when the project has no such script
+    /// or no live row (a rowless folder-bound project has no scripts), or when `link_origin`
+    /// is fenced (`skipped-for-link`): the script is the user's own code, and a link below
+    /// full access grants only Conn's tools.
     pub async fn start_launch_setup(
         &self,
         thread: &str,
@@ -428,17 +429,17 @@ impl McpService {
             .shell_snapshot()
             .await
             .map_err(|_| "The project list could not be read.".to_owned())?;
-        let project = shell["projects"]
+        // A project without a live row has no scripts: a launch in a folder-bound thread's
+        // project runs no setup script, as the settle lookup skips it. Conn never makes one up.
+        let Some(project) = shell["projects"]
             .as_array()
             .into_iter()
             .flatten()
-            .find(|p| p["id"] == project_id)
+            .find(|p| p["id"] == project_id && p["deletedAt"].is_null())
             .cloned()
-            .ok_or_else(|| {
-                format!(
-                    "Project was not found for setup script execution for thread '{thread}' in '{path}'."
-                )
-            })?;
+        else {
+            return Ok(None);
+        };
         let run = tools::worktree::start_project_script(
             config,
             thread,

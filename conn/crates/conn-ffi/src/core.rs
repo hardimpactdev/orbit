@@ -796,7 +796,7 @@ fn map_build_error(what: &str, err: serde_json::Error) -> FfiError {
     }
 }
 
-#[derive(Debug, uniffi::Enum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiPullRequestOperation {
     List,
     Detail,
@@ -805,6 +805,46 @@ pub enum FfiPullRequestOperation {
     Diff,
     ListStats,
     Checks,
+    /// `pullRequests.diffFileContents`: one file's expanded diff on an exact comparison.
+    DiffFileContents,
+}
+
+impl FfiPullRequestOperation {
+    /// Diff reads and review submission must name the exact comparison the caller shows.
+    fn requires_revision_pair(self) -> bool {
+        matches!(
+            self,
+            Self::Diff | Self::DiffFileContents | Self::SubmitReview
+        )
+    }
+}
+
+/// Refuses `payload` unless it names a full `baseSha` and `headSha` pair: both present, each a
+/// 40- or 64-character lowercase hex commit id. Station (#590) accepts both-or-neither and
+/// shorter SHAs; the iPhone review never sends an unpinned or abbreviated comparison.
+fn require_revision_pair(payload: &serde_json::Value) -> Result<(), FfiError> {
+    let sha = |key: &str| -> Result<(), FfiError> {
+        match payload.get(key) {
+            Some(serde_json::Value::String(sha)) if crate::review_coordinates::is_full_sha(sha) => {
+                Ok(())
+            }
+            Some(serde_json::Value::String(_)) => Err(FfiError::InvalidInput {
+                message: format!(
+                    "{key} must be a full 40- or 64-character lowercase hex commit SHA"
+                ),
+            }),
+            _ => Err(FfiError::InvalidInput {
+                message: format!("{key} is required: baseSha and headSha must be sent together"),
+            }),
+        }
+    };
+    if !payload.is_object() {
+        return Err(FfiError::InvalidInput {
+            message: "the pull request input must be an object".into(),
+        });
+    }
+    sha("baseSha")?;
+    sha("headSha")
 }
 
 #[uniffi::export]
@@ -846,9 +886,13 @@ impl ConnCore {
         operation: FfiPullRequestOperation,
         input: String,
     ) -> Result<String, FfiError> {
-        let payload = serde_json::from_str(&input).map_err(|error| FfiError::InvalidInput {
-            message: error.to_string(),
-        })?;
+        let payload: serde_json::Value =
+            serde_json::from_str(&input).map_err(|error| FfiError::InvalidInput {
+                message: error.to_string(),
+            })?;
+        if operation.requires_revision_pair() {
+            require_revision_pair(&payload)?;
+        }
         let tag = match operation {
             FfiPullRequestOperation::Diff => {
                 self.ensure_connected()?;
@@ -864,6 +908,7 @@ impl ConnCore {
             FfiPullRequestOperation::Detail => "pullRequests.detail",
             FfiPullRequestOperation::Activity => "pullRequests.activity",
             FfiPullRequestOperation::SubmitReview => "pullRequests.submitReview",
+            FfiPullRequestOperation::DiffFileContents => "pullRequests.diffFileContents",
         };
         Ok(self.call_json(tag, payload).await?.to_string())
     }
@@ -3398,6 +3443,86 @@ mod tests {
         assert!(
             matches!(err, FfiError::InvalidUrl { .. }),
             "expected InvalidUrl for ftp scheme, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn pull_request_refuses_partial_revision_pairs() {
+        const BASE: &str = "0123456789abcdef0123456789abcdef01234567";
+        const HEAD: &str = "89abcdef0123456789abcdef0123456789abcdef";
+        let sha256 = "a".repeat(64);
+        let core = ConnCore::connect(
+            "http://127.0.0.1:9".to_owned(),
+            FfiCredential::Bearer {
+                token: "tok".to_owned(),
+            },
+            Arc::new(RecordingListener::default()),
+        )
+        .expect("core");
+        let base_input = json!({"projectId": "p", "repository": "o/r", "number": 7,
+            "verdict": "comment", "body": "", "comments": [],
+            "changeType": "modified", "oldPath": "a", "newPath": "a"});
+        let with = |pair: &[(&str, serde_json::Value)]| {
+            let mut input = base_input.clone();
+            for (key, value) in pair {
+                input[*key] = value.clone();
+            }
+            input
+        };
+        let refused = [
+            with(&[]),
+            with(&[("baseSha", json!(BASE))]),
+            with(&[("headSha", json!(HEAD))]),
+            with(&[("baseSha", json!(BASE)), ("headSha", json!(&HEAD[..7]))]),
+            with(&[("baseSha", json!(&BASE[..39])), ("headSha", json!(HEAD))]),
+            with(&[
+                ("baseSha", json!(BASE.to_uppercase())),
+                ("headSha", json!(HEAD)),
+            ]),
+            with(&[
+                ("baseSha", json!(BASE)),
+                ("headSha", json!(format!("{HEAD}0"))),
+            ]),
+            with(&[("baseSha", json!(BASE)), ("headSha", json!("g".repeat(40)))]),
+            with(&[("baseSha", json!(BASE)), ("headSha", json!(null))]),
+            with(&[("baseSha", json!(BASE)), ("headSha", json!(40))]),
+            json!([BASE, HEAD]),
+        ];
+        for operation in [
+            FfiPullRequestOperation::Diff,
+            FfiPullRequestOperation::DiffFileContents,
+            FfiPullRequestOperation::SubmitReview,
+        ] {
+            assert!(operation.requires_revision_pair());
+            for input in &refused {
+                let err =
+                    futures::executor::block_on(core.pull_request(operation, input.to_string()))
+                        .expect_err("a partial or malformed pair must be refused before sending");
+                assert!(
+                    matches!(err, FfiError::InvalidInput { .. }),
+                    "{operation:?} {input}: expected InvalidInput, got {err:?}"
+                );
+            }
+        }
+        for operation in [
+            FfiPullRequestOperation::List,
+            FfiPullRequestOperation::Detail,
+            FfiPullRequestOperation::Activity,
+            FfiPullRequestOperation::ListStats,
+            FfiPullRequestOperation::Checks,
+        ] {
+            assert!(!operation.requires_revision_pair());
+        }
+        assert!(
+            require_revision_pair(&with(&[("baseSha", json!(BASE)), ("headSha", json!(HEAD))]))
+                .is_ok()
+        );
+        assert!(
+            require_revision_pair(&with(&[
+                ("baseSha", json!(sha256)),
+                ("headSha", json!(HEAD))
+            ]))
+            .is_ok()
         );
     }
 

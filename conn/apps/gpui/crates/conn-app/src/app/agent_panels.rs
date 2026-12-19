@@ -23,7 +23,10 @@ impl ConnApp {
         const NOT_ON_THREAD: &str = "The user is looking at another thread, so Commander did not run this. Ask them to open your thread, then try again.";
 
         let device_name = self.device_name();
+        // Counted until it replies, so an update click waits for it.
+        let call = crate::handover::AgentCallGuard::new();
         cx.spawn(async move |this, cx| {
+            let _call = call;
             let thread = request.panel.thread_id.clone();
             let owner = this
                 .read_with(cx, |app, _| app.request_owner(&origin, &thread))

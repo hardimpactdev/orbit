@@ -488,6 +488,17 @@ impl ThreadPanels {
         addresses
     }
 
+    /// Like [`Self::restore`], but `saved` is the whole truth: another process wrote it last (an
+    /// update handover). Every panel here, the shown thread's too, is replaced or dropped; the
+    /// shown owner is cleared, so the caller's next [`Self::switch`] puts its saved panel (or a
+    /// fresh one) in place. Browser ids keep counting up.
+    pub fn restore_replacing(&mut self, saved: SavedThreadPanels) -> Vec<(BrowserTabId, String)> {
+        self.parked.clear();
+        self.recency.clear();
+        self.owner = None;
+        self.restore(saved)
+    }
+
     fn touch(&mut self, owner: &PanelOwner) {
         self.recency.retain(|key| key != owner);
         self.recency.push(owner.clone());
@@ -960,6 +971,42 @@ mod tests {
             [PanelSurface::File("src/lib.rs".into())]
         );
         assert_eq!(restored.tabs.active(), None);
+    }
+
+    #[test]
+    fn a_replacing_restore_takes_the_saved_panel_of_every_thread_the_shown_one_too() {
+        let mut writer = ThreadPanels::default();
+        let mut written = ThreadPanel::default();
+        writer.switch(Some("a".into()), &mut written);
+        written.tabs.add(RightPanelTab::Diff);
+        written.open = true;
+        let saved = writer.save(&written, |_| None);
+
+        let mut panels = ThreadPanels::default();
+        let mut shown = ThreadPanel::default();
+        panels.switch(Some("a".into()), &mut shown);
+        shown.tabs.add(RightPanelTab::Terminal);
+        assert!(
+            panels.restore(saved.clone()).is_empty() && panels.owner().is_some(),
+            "a plain restore leaves the shown thread alone"
+        );
+        // "b" is parked here but gone from the snapshot (its last tab closed during warm-up).
+        panels.switch(Some("b".into()), &mut shown);
+        shown.tabs.add(RightPanelTab::Terminal);
+        shown.open = true;
+        panels.switch(Some("a".into()), &mut shown);
+        panels.restore_replacing(saved);
+        assert_eq!(panels.owner(), None);
+        panels.switch(Some("a".into()), &mut shown);
+        assert_eq!(shown.tabs.tabs(), [PanelSurface::Kind(RightPanelTab::Diff)]);
+        assert!(shown.open);
+        let mut gone = ThreadPanel::default();
+        panels.switch(None, &mut gone);
+        panels.switch(Some("b".into()), &mut gone);
+        assert!(
+            gone.tabs.tabs().is_empty() && !gone.open,
+            "an absent owner is dropped"
+        );
     }
 
     #[test]

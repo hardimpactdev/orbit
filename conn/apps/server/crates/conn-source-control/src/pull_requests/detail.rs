@@ -34,7 +34,10 @@ impl Client {
                 .graphql(&generated::PULL_REQUEST_CHECK_CONTEXTS, vars)
                 .await?;
             let next_pr = pull_request(&next, lookup)?;
-            if next_pr.get("headRefOid") != raw.get("headRefOid") {
+            // Every check page must come from the same comparison as the first.
+            if next_pr.get("headRefOid") != raw.get("headRefOid")
+                || next_pr.get("baseRefOid") != raw.get("baseRefOid")
+            {
                 return Err(Error::Failed(
                     "GitHub returned an unreadable getPullRequestDetail response.".into(),
                 ));
@@ -61,6 +64,7 @@ impl Client {
         detail["createdAt"] = raw.get("createdAt").cloned().unwrap_or(Value::Null);
         detail["body"] = json!(text(raw, "body"));
         detail["headSha"] = trimmed(raw.get("headRefOid"));
+        detail["baseSha"] = trimmed(raw.get("baseRefOid"));
         detail["headRepositoryNameWithOwner"] =
             trimmed(raw.pointer("/headRepository/nameWithOwner"));
         detail["maintainerCanModify"] =

@@ -13,6 +13,7 @@ pub mod mcp;
 mod orbit;
 pub(crate) mod preview;
 pub(crate) mod preview_tunnel;
+pub mod screen;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -23,4 +24,5 @@ pub fn router() -> Router<AppState> {
         .merge(orbit::router())
         .merge(preview::router())
         .merge(preview_tunnel::router())
+        .merge(screen::router())
 }

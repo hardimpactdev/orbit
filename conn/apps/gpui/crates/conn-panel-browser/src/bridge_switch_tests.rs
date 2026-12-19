@@ -743,14 +743,12 @@ impl Env {
     }
 }
 
-const PACKAGED_MANIFESTS: [(&str, &str); 5] = [
+/// The manifests `bundled-panels.txt` ships. Tasks is not among them: the Hub panel registry
+/// serves its instance-hosted build ([`registered_tasks_config`]).
+const PACKAGED_MANIFESTS: [(&str, &str); 4] = [
     (
         API_CLIENT_ADDON_ID,
         include_str!("../../../panels/api/conn-panel.json"),
-    ),
-    (
-        TASKS_ADDON_ID,
-        include_str!("../../../panels/tasks/conn-panel.json"),
     ),
     (
         PULL_REQUEST_ADDON_ID,
@@ -791,9 +789,53 @@ fn packaged_config(id: &str) -> (tempfile::TempDir, WebPanelConfig) {
     (temp, WebPanelConfig::for_addon(addon))
 }
 
+/// Tasks as the Hub panel registry serves it: the source package's manifest
+/// (`conn-panel.json`: `tasks-addon`, `api.send`, WebMCP) registered at its instance address.
+fn registered_tasks_config() -> (tempfile::TempDir, WebPanelConfig) {
+    let manifest: Value =
+        serde_json::from_str(include_str!("../../../panels/tasks/conn-panel.json"))
+            .expect("Tasks manifest");
+    assert_eq!(manifest["id"], TASKS_ADDON_ID, "source package id");
+    assert_eq!(manifest["needsProject"], false, "opens without a project");
+    assert_eq!(manifest["webmcp"], true, "WebMCP tools");
+    assert_eq!(
+        manifest["capabilities"],
+        json!([CAPABILITY_API_SEND]),
+        "api.send only"
+    );
+    let (temp, _) = packaged_panels();
+    let bundle = temp.path().join("Conn.app/Contents/Resources/panels");
+    let _bundle = crate::addons::set_test_bundled_panels_dir(Some(bundle));
+    let _user = crate::addons::set_test_panels_dir(temp.path().join("no-user-panels"));
+    let section = conn_desktop::orbit::parse_profile_panels(&json!({"schema": 2, "items": [{
+        "id": TASKS_ADDON_ID, "driver": "orbit", "url": "https://tasks.orbit.test/",
+        "capabilities": manifest["capabilities"], "webmcp": true,
+    }]}))
+    .expect("profile");
+    let addons = crate::addons::load_profile_addons(Some(&section), &section.orbit_descriptors());
+    let addon = addons
+        .iter()
+        .find(|addon| addon.manifest.id == TASKS_ADDON_ID)
+        .expect("Tasks registered");
+    assert!(
+        addon.synced && !addon.bundled && addon.root_dir.is_none(),
+        "served from its registered address"
+    );
+    (temp, WebPanelConfig::for_addon(addon))
+}
+
 #[test]
-fn the_five_packaged_manifests_load_and_each_gets_the_bridge() {
+fn the_four_packaged_manifests_load_and_each_gets_the_bridge() {
     let (_temp, addons) = packaged_panels();
+    let tasks = addons
+        .iter()
+        .find(|addon| addon.manifest.id == TASKS_ADDON_ID)
+        .expect("Tasks keeps its place");
+    assert!(
+        !tasks.bundled && tasks.root_dir.is_none() && tasks.external_url().is_none(),
+        "no packaged Tasks: its place waits for the registration"
+    );
+    assert!(tasks.awaits_registration());
     for (id, _) in PACKAGED_MANIFESTS {
         let addon = addons
             .iter()
@@ -848,8 +890,8 @@ fn packaged_api_panel_smoke_sends_a_request_from_the_mac() {
 }
 
 #[test]
-fn packaged_tasks_panel_smoke_streams_orbit_task_updates() {
-    let (_temp, config) = packaged_config(TASKS_ADDON_ID);
+fn registered_tasks_panel_smoke_streams_orbit_task_updates() {
+    let (_temp, config) = registered_tasks_config();
     let env = start_env(&config);
     conn_ui::RT.block_on(async {
         let orbit = env.orbit.clone();

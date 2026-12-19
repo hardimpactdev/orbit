@@ -143,6 +143,7 @@ impl ConnApp {
                 header_rename: (self.rename_in_header && self.renaming_thread_id.is_some())
                     .then_some(&self.rename_input),
                 available_update: self.available_update.as_ref(),
+                update_state: self.handover.state,
                 tokens: &self.tokens,
                 geometry: &self.geometry,
             },
@@ -675,6 +676,7 @@ impl ConnApp {
                     .filter(|_| !self.rename_in_header),
                 &self.rename_input,
                 self.sidebar_filter_menu_open,
+                self.project_icon_editor.as_ref(),
                 &ThreadHoverView {
                     open_for: hover_open_for,
                     environment_label: hover_environment_label.as_deref(),
@@ -803,6 +805,11 @@ impl Render for ConnApp {
                         app.sidebar_filter_menu_open = false;
                         changed = true;
                     }
+                    // A click outside the icon editor cancels it (no write); its own clicks
+                    // stop propagation.
+                    if app.project_icon_editor.take().is_some() {
+                        changed = true;
+                    }
                     changed |= app.dismiss_transient_popovers(cx);
                     if changed {
                         cx.notify();
@@ -866,6 +873,8 @@ impl Render for ConnApp {
                 });
             });
         }
+        self.apply_restored_view(window, cx);
+        self.apply_pending_go(window, cx);
         self.sync_sidebar_inputs(window, cx);
         if self.layout.sidebar_open {
             let width = self.layout.sidebar_width;

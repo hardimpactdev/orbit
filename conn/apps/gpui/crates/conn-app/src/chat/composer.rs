@@ -283,6 +283,9 @@ pub(crate) struct Composer {
     stash: PromptStash,
     branch: branch_picker::BranchUi,
     textarea: Entity<TextareaState>,
+    /// A saved session's selection (draft key, UTF-8 byte range) for the next draft to show. It
+    /// applies only if that draft is its own, and is dropped either way.
+    pending_selection: Option<(String, std::ops::Range<usize>)>,
     model_search_input: Entity<InputState>,
     /// The live `subscribeServerConfig` projection, shared with the app.
     config: Arc<ServerConfigState>,
@@ -484,6 +487,7 @@ impl Composer {
             stash: PromptStash::default(),
             branch,
             textarea,
+            pending_selection: None,
             model_search_input,
             config: Arc::new(ServerConfigState::new()),
             catalog: conn_state::providers::ModelCatalog::default(),
@@ -956,10 +960,49 @@ impl Composer {
         cx.notify();
     }
 
-    #[cfg(feature = "automation")]
+    /// Whether the prompt input has the keyboard.
     pub(super) fn spike_input_focused(&self, window: &Window, cx: &gpui_kit::App) -> bool {
         use gpui_kit::Focusable as _;
         self.textarea.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    /// The selection a saved session keeps, as (draft key, UTF-8 byte range): one still waiting
+    /// for its draft, else the shown draft's when it holds text.
+    pub(crate) fn saved_selection(
+        &self,
+        cx: &gpui_kit::App,
+    ) -> Option<(String, std::ops::Range<usize>)> {
+        if self.pending_selection.is_some() {
+            return self.pending_selection.clone();
+        }
+        let key = self.drafts.active_key()?;
+        let input = self.textarea.read(cx);
+        (!input.value().is_empty()).then(|| (key.to_owned(), input.selected_range()))
+    }
+
+    /// Restores a saved selection onto the draft `key`: now when it shows, else when it is the next
+    /// draft to show.
+    pub(crate) fn restore_selection(
+        &mut self,
+        key: String,
+        range: std::ops::Range<usize>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.drafts.active_key() == Some(key.as_str()) {
+            self.pending_selection = None;
+            self.select_clamped(range, cx);
+        } else {
+            self.pending_selection = Some((key, range));
+        }
+    }
+
+    /// Selects `range` clamped onto the text and its character boundaries.
+    fn select_clamped(&mut self, range: std::ops::Range<usize>, cx: &mut Context<'_, Self>) {
+        self.textarea.update(cx, |input, cx| {
+            let range =
+                crate::session_state::clamp_selection(&input.value(), range.start, range.end);
+            input.set_selected_range(range, cx);
+        });
     }
 
     /// Moves keyboard focus into the composer textarea.
@@ -1047,6 +1090,11 @@ impl Composer {
         });
         self.on_draft_changed(cx);
         self.sync_inline_tokens(window, cx);
+        if let Some((pending, range)) = self.pending_selection.take()
+            && Some(pending.as_str()) == key
+        {
+            self.select_clamped(range, cx);
+        }
     }
 
     /// Replaces the thread's recallable sent prompts.

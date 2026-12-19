@@ -515,7 +515,7 @@ describe("Orbit Hub task agents (/api/v1/tasks/{task}/agents)", () => {
       conn: { environment_id: "env-1", thread_id: "thread-live" },
     });
     expect(agents[2]).toMatchObject({ id: 207, current: true, attempt: 1, subtask_ids: [43] });
-    expect(agentDisplayStatus(agents[2]!)).toEqual({ state: "question", label: "Needs approval" });
+    expect(agentDisplayStatus(agents[2]!)).toEqual({ state: "approval", label: "Needs approval" });
     expect(agentStateText(agents[2]!)).toBe("Needs approval");
 
     const detail = mergeTaskDetailAgents(normalizeTaskDetail({ data: { ...omegaTask, subtasks: [] } })!, agents);

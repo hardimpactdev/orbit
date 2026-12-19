@@ -35,6 +35,7 @@ use orbit_gateway_core::{
 use orbit_proto::macos_signing::{SIGNING_HOST, is_valid_source_commit};
 
 pub(super) mod fleet;
+pub(crate) mod promoted;
 
 const PERIOD: Duration = Duration::from_secs(5 * 60);
 const PATH: &str = "/api/v1/gateway/release-automation";
@@ -686,6 +687,31 @@ async fn resolve_rollout_pin(
     }
 }
 
+/// Whether `head` equals or descends from `base` on protected `refs/heads/main`, with the
+/// automation's timeout and webhook retry.
+async fn descends_on_main(
+    gateway: &AppState,
+    release: &super::Service,
+    head: String,
+    base: String,
+    retry: impl Fn(&github::GitHubError) -> bool + Copy,
+) -> github::Result<bool> {
+    github::retry_webhook_read(
+        || async {
+            time::timeout(
+                CHECK_TIMEOUT,
+                release
+                    .source
+                    .is_same_or_descendant_on_main(&gateway.github_api, &head, &base),
+            )
+            .await
+            .unwrap_or(Err(github::GitHubError::Unavailable))
+        },
+        retry,
+    )
+    .await
+}
+
 /// Verifies that `sha` equals `required_base` or is a proven descendant on protected
 /// `refs/heads/main`. Transient GitHub/source errors return
 /// [`fleet::MigrationEligibility::RetryableError`] so automation defers safely with retry rather
@@ -797,6 +823,9 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
         // non-blocking, single-flight coalesced, error-isolated background task on every webhook
         // wakeup and periodic tick so Station sync never delays Gateway/Agent/Signing rollouts.
         station_auto::spawn_reconcile(gateway.clone(), release.clone());
+        // Finish publishing the active promotion as CI's baseline (asset, then variable) when a
+        // step is still owed, such as a variable write that waited for the App permission.
+        promoted::publish_baseline(&gateway.github_api, &release.source, Utc::now()).await;
         let handover_sha = pending_auto_handover_sha(&release).await;
         let webhook_configured =
             match db::github::webhook_events_ready(db::github::RELEASE_EVENTS).await {
@@ -819,7 +848,7 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                     .map(|version| version.commit)
             },
             async |commit, failed| {
-                github::retry_webhook_read(
+                let mut inspection = github::retry_webhook_read(
                     || async {
                         time::timeout(
                             CHECK_TIMEOUT,
@@ -832,21 +861,42 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                     },
                     retry,
                 )
-                .await
+                .await?;
+                // The promoted Hub build, never an independent newer green one, once promoted.
+                let green = inspection.green.take();
+                inspection.green = promoted::select(
+                    promoted::HUB,
+                    Some(&commit),
+                    |sha| failed.contains(sha),
+                    async || Ok(green),
+                    async |head, base| descends_on_main(&gateway, &release, head, base, retry).await,
+                )
+                .await?;
+                Ok(inspection)
             },
             async |previous| {
-                github::retry_webhook_read(
-                    || async {
-                        time::timeout(
-                            CHECK_TIMEOUT,
-                            release
-                                .source
-                                .newer_green_agent(&gateway.github_api, previous.as_deref()),
+                promoted::select(
+                    promoted::TECHNICIAN_LINUX,
+                    previous.as_deref(),
+                    |_| false,
+                    async || {
+                        github::retry_webhook_read(
+                            || async {
+                                time::timeout(
+                                    CHECK_TIMEOUT,
+                                    release.source.newer_green_agent(
+                                        &gateway.github_api,
+                                        previous.as_deref(),
+                                    ),
+                                )
+                                .await
+                                .unwrap_or(Err(github::GitHubError::Unavailable))
+                            },
+                            retry,
                         )
                         .await
-                        .unwrap_or(Err(github::GitHubError::Unavailable))
                     },
-                    retry,
+                    async |head, base| descends_on_main(&gateway, &release, head, base, retry).await,
                 )
                 .await
             },

@@ -55,7 +55,7 @@ impl ConnApp {
         connection.subscribe_shell_with_idle_subagents();
         connection.subscribe_server_config();
         connection.set_hosts_agent_tabs(crate::runtime_warmup::hosts_agent_tabs());
-        connection.subscribe_panel_requests(Some(device_name));
+        super::handover_flow::serve_agent_panels(&connection, device_name);
         (connection, events)
     }
 
@@ -132,6 +132,7 @@ impl ConnApp {
         self.push_server_config(cx);
         self.right_panel
             .update(cx, |panel, cx| panel.set_connection(Some(connection), cx));
+        self.sync_screen_candidates(cx);
         self.sync_chat(cx);
         self.sync_linked_environments(cx);
         self.refresh_settings_orbit_info(cx);
