@@ -24,8 +24,9 @@
 //!   helper's queue with them.
 //! - **Revocation.** A revoked or expired session closes its socket with code `4401`.
 //! - **Switch-off.** While a helper link is up, the hub reads `screen.json` every second. When
-//!   it turns the screen view off (or cannot be read), the hub sends `release_all`, hangs up
-//!   on the helper and closes every client with code `4403`.
+//!   it turns the screen view off (or cannot be read), the hub closes every client with code
+//!   `4403` and hangs up on the helper, which releases every held key and button when its
+//!   client leaves.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -837,16 +838,17 @@ async fn upstream(
         );
         return;
     }
-    // The clients go first, so no input follows; then release_all, then the socket.
-    if hub.close_link(
+    // The clients go first, so no input follows; then the socket closes. No `release_all` is
+    // written: the select may have cut a frame off mid-write, and the helper releases every
+    // held key and button whenever its client disconnects.
+    hub.close_link(
         generation,
         CLOSE_SCREEN_DISABLED,
         CLOSE_SCREEN_DISABLED_REASON,
         true,
-    ) && let Ok(frame) = encode_uds_json(&ScreenClientMessage::ReleaseAll)
-    {
-        let _ = tokio::time::timeout(CONNECT_TIMEOUT, writer.write_all(&frame)).await;
-    }
+    );
+    drop(writer);
+    drop(reader);
 }
 
 /// Returns once `screen.json` no longer turns the screen view on: off, unreadable or invalid.

@@ -195,8 +195,16 @@ impl DevicePanel {
         }
         let listed = self.vm.entries.len();
         self.vm.entries.retain(|e| current(&e.candidate));
+        // The same keys over another connection or id: a probe still in flight asked the old
+        // target, so it must not publish, and the new one is probed afresh.
+        let retargeted = !self.vm.candidates.iter().all(current);
+        if retargeted {
+            self.vm.probe_gen = self.vm.probe_gen.wrapping_add(1);
+            self.vm.probing = false;
+            self.vm.probed_keys = None;
+        }
         self.vm.candidates = candidates;
-        let stale = self.vm.entries.len() != listed;
+        let stale = self.vm.entries.len() != listed || retargeted;
         if stale {
             cx.notify();
         }

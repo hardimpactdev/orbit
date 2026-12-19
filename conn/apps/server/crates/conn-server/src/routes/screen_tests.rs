@@ -838,17 +838,13 @@ async fn turning_the_screen_view_off_closes_live_viewers() {
         "promptly: {:?}",
         started.elapsed()
     );
-    assert_eq!(
-        helper.recv().await,
-        ScreenClientMessage::ReleaseAll,
-        "the helper releases input before the hang-up"
-    );
+    // No `release_all` follows: the helper releases input itself when the socket closes.
     assert!(
         tokio::time::timeout(Duration::from_secs(2), helper.from_server.recv())
             .await
             .expect("the helper sees the hang-up")
             .is_none(),
-        "the helper link closes"
+        "the helper link closes with nothing more written"
     );
     assert!(server.hub.lock().link.is_none(), "no link stays");
 }

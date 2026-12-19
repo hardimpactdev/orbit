@@ -239,6 +239,12 @@ final class VideoPipeline: @unchecked Sendable {
                 if let failure {
                     connLog("capture reconfiguration failed: \(failure)")
                     self.sink?.pipelineSend(.error(code: "capture_failed", message: failure))
+                    // A `configure` that came during the update set a newer target: try that one.
+                    let newest = (width: self.encodedWidth, height: self.encodedHeight, fps: self.request.fps)
+                    if newest != target {
+                        self.pushCaptureConfiguration()
+                        return
+                    }
                     // The stream keeps its old size: encode at that size, or every frame is dropped.
                     if let applied = self.captureApplied,
                        (applied.width, applied.height) != (self.encodedWidth, self.encodedHeight) {

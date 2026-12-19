@@ -587,16 +587,21 @@ fn spawn_session(ws: yawc::TcpWebSocket) -> ScreenSession {
                 message = outbox.next(), if writer_open => {
                     let Some(message) = message else {
                         writer_open = false;
-                        let _ = ws_write.send(Frame::close(yawc::close::CloseCode::Normal, "")).await;
-                        continue;
+                        let close = Frame::close(yawc::close::CloseCode::Normal, "");
+                        match send_unless_aborted(&mut ws_write, close, &shared.abort).await {
+                            Err(Interrupted::Aborted) => break ScreenCloseReason::local(ABORTED),
+                            Ok(()) | Err(Interrupted::Failed(_)) => continue,
+                        }
                     };
                     let text = encode_text(&message);
-                    if let Err(err) = ws_write.send(Frame::text(text)).await {
-                        break ScreenCloseReason::local(format!("send failed: {err}"));
+                    if let Err(err) =
+                        send_unless_aborted(&mut ws_write, Frame::text(text), &shared.abort).await
+                    {
+                        break err.reason();
                     }
                 }
                 () = shared.abort.notified() => {
-                    break ScreenCloseReason::local("a screen command could not be queued");
+                    break ScreenCloseReason::local(ABORTED);
                 }
                 _ = ping.tick() => {
                     if last_inbound.elapsed() >= IDLE_TIMEOUT {
@@ -607,19 +612,59 @@ fn spawn_session(ws: yawc::TcpWebSocket) -> ScreenSession {
                         .ok()
                         .and_then(|d| u64::try_from(d.as_millis()).ok());
                     let text = encode_text(&ScreenClientMessage::Ping { ts });
-                    if let Err(err) = ws_write.send(Frame::text(text)).await {
-                        break ScreenCloseReason::local(format!("send failed: {err}"));
+                    if let Err(err) =
+                        send_unless_aborted(&mut ws_write, Frame::text(text), &shared.abort).await
+                    {
+                        break err.reason();
                     }
                 }
             }
         };
         shared.closed.store(true, Ordering::Release);
+        // The socket goes before `Closed`, which may wait for room: an abort never leaves the
+        // TCP connection open behind a slow consumer.
+        drop(ws_write);
+        drop(ws_read);
         let _ = events_tx.send(ScreenClientEvent::Closed(reason)).await;
     });
 
     ScreenSession {
         events: events_rx,
         commands,
+    }
+}
+
+/// Why [`ScreenCommandSender::abort`] ended a session.
+const ABORTED: &str = "a screen command could not be queued";
+
+/// Why [`send_unless_aborted`] did not send.
+enum Interrupted {
+    Aborted,
+    Failed(String),
+}
+
+impl Interrupted {
+    fn reason(self) -> ScreenCloseReason {
+        match self {
+            Self::Aborted => ScreenCloseReason::local(ABORTED),
+            Self::Failed(err) => ScreenCloseReason::local(format!("send failed: {err}")),
+        }
+    }
+}
+
+/// Sends `frame` unless `abort` fires first, so an abort never waits on a stalled socket.
+async fn send_unless_aborted<S>(
+    sink: &mut S,
+    frame: Frame,
+    abort: &Notify,
+) -> Result<(), Interrupted>
+where
+    S: futures::Sink<Frame> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    tokio::select! {
+        sent = sink.send(frame) => sent.map_err(|err| Interrupted::Failed(err.to_string())),
+        () = abort.notified() => Err(Interrupted::Aborted),
     }
 }
 

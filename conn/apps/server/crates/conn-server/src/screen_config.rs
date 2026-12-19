@@ -293,9 +293,8 @@ fn install_agent(
         move |error: io::Error| format!("cannot write {path}: {error}")
     };
     if let Some(dir) = socket.parent() {
-        // The helper refuses a socket folder that others may enter.
-        create_private_dir(dir).map_err(io_error(dir))?;
-        set_mode(dir, 0o700).map_err(io_error(dir))?;
+        let default_dir = default_socket_path(home);
+        prepare_socket_dir(dir, default_dir.parent() == Some(dir))?;
     }
     for dir in [log.parent(), agent.parent()].into_iter().flatten() {
         std::fs::create_dir_all(dir).map_err(io_error(dir))?;
@@ -314,6 +313,36 @@ fn install_agent(
         Ok(false) => Err(format!("launchctl bootstrap gui/{uid} {agent_arg} failed")),
         Err(error) => Err(format!("cannot run launchctl: {error}")),
     }
+}
+
+/// Makes the socket's folder private, since the helper refuses one that others may enter.
+///
+/// A new folder, or the default `~/.conn/run`, becomes 0700. An existing custom folder, such as
+/// `/tmp`, is never changed: when others may enter it, this fails and says so.
+fn prepare_socket_dir(dir: &Path, is_default: bool) -> Result<(), String> {
+    let io_error = |error: io::Error| format!("cannot write {}: {error}", dir.display());
+    let existed = std::fs::symlink_metadata(dir).is_ok();
+    create_private_dir(dir).map_err(io_error)?;
+    if !existed || is_default {
+        return set_mode(dir, 0o700).map_err(io_error);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(dir)
+            .map_err(io_error)?
+            .permissions()
+            .mode();
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "the socket folder {} is open to other users (mode {:o}); \
+                 make it 0700 or set socket_path in a private folder",
+                dir.display(),
+                mode & 0o777
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn launchctl(args: &[&str]) -> io::Result<bool> {
@@ -536,6 +565,37 @@ mod tests {
             render_agent("<string>__NEW__</string>", &app, &socket, &socket).is_err(),
             "an unknown placeholder is refused"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_custom_socket_folder_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dir = Scratch::new();
+        let shared = dir.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        set_mode(&shared, 0o1777).unwrap();
+        let error = prepare_socket_dir(&shared, false).unwrap_err();
+        assert!(error.contains("open to other users"), "says why: {error}");
+        assert_eq!(
+            std::fs::metadata(&shared).unwrap().permissions().mode() & 0o7777,
+            0o1777,
+            "an existing custom folder is left alone"
+        );
+        let private = dir.path().join("private");
+        std::fs::create_dir(&private).unwrap();
+        set_mode(&private, 0o700).unwrap();
+        prepare_socket_dir(&private, false).unwrap();
+        assert_eq!(mode(&private), 0o700, "a private custom folder is fine");
+        let new = dir.path().join("new").join("run");
+        prepare_socket_dir(&new, false).unwrap();
+        assert_eq!(mode(&new), 0o700, "a new folder is made private");
+        let default = dir.path().join("default");
+        std::fs::create_dir(&default).unwrap();
+        set_mode(&default, 0o755).unwrap();
+        prepare_socket_dir(&default, true).unwrap();
+        assert_eq!(mode(&default), 0o700, "the default folder is made private");
     }
 
     #[test]
