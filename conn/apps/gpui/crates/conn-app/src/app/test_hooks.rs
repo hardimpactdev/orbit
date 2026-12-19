@@ -59,6 +59,32 @@ impl ConnApp {
             })
     }
 
+    /// Shows what a launch with a saved Orbit session (`Launch::AwaitOrbit`) shows: no demo
+    /// fixture, no server and nothing selected until the Hub confirms one.
+    pub(crate) fn await_orbit_launch_for_test(&mut self, cx: &mut Context<'_, Self>) {
+        self.reset_environment_state();
+        cx.notify();
+    }
+
+    /// Connects to `url` as the primary server, as a Hub-confirmed target does.
+    pub(crate) fn connect_primary_for_test(
+        &mut self,
+        url: url::Url,
+        label: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.connect_to_server_config(
+            conn_client::ServerConfig {
+                http_base_url: url,
+                credential: conn_client::Credential::Bearer("test-token".to_owned()),
+            },
+            None,
+            Some(label.to_owned()),
+            false,
+            cx,
+        );
+    }
+
     /// Starts as a Mac with Orbit sync on that has neither read nor cached a profile.
     pub(crate) fn await_orbit_profile_for_test(&mut self, cx: &mut Context<'_, Self>) {
         self.orbit.awaits_profile = true;

@@ -17,7 +17,6 @@ conn-ui.workspace = true
 gpui-kit.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
-url.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
