@@ -81,6 +81,28 @@ pub(crate) async fn approved(artifact: &str) -> Result<Option<Artifact>, String>
         })
 }
 
+/// Refuses `sha256` as the build of `artifact` at `commit` when the active promotion approves that
+/// commit with another digest: a replaced or tampered builds-main asset is never installed or pinned
+/// in place of the compatibility-tested one. Without a promotion, or for another commit (a manual
+/// deploy or a rollback), nothing is compared; an unreadable promotion refuses.
+pub(crate) async fn check_digest(artifact: &str, commit: &str, sha256: &str) -> Result<(), String> {
+    let Some(approved) = approved(artifact).await? else {
+        return Ok(());
+    };
+    if approved.built_at != commit
+        || orbit_gateway_core::api::constant_time_eq(approved.sha256.as_bytes(), sha256.as_bytes())
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "{DIGEST_MISMATCH}: {artifact} {commit} has SHA-256 {sha256}, not the promoted {}",
+        approved.sha256
+    ))
+}
+
+/// The error code of a build whose digest is not the promoted entry's.
+pub(crate) const DIGEST_MISMATCH: &str = "release_promotion.digest_mismatch";
+
 /// The approved build to move to from `running`: the approved commit when it strictly advances
 /// `running` (or nothing runs yet), otherwise None, so a consumer never moves back or sideways.
 pub(crate) async fn successor<D, F, E>(

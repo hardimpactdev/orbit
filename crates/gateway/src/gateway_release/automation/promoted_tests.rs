@@ -364,3 +364,61 @@ async fn baseline_publication_writes_the_variable_only_after_the_asset(_app: App
     .unwrap();
     assert!(again.published());
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn the_hub_gateway_release_refuses_a_binary_that_is_not_the_promoted_digest(
+    _app: Application,
+) {
+    let tampered = "0".repeat(64);
+    // Before the first promotion there is nothing to compare.
+    crate::gateway_release::check_promoted_gateway(SOURCE, &tampered)
+        .await
+        .unwrap();
+
+    store(&promoted_manifest()).await;
+    let release = active_release().await.unwrap().unwrap();
+    let promoted = hub_digest(&release);
+    crate::gateway_release::check_promoted_gateway(SOURCE, &promoted)
+        .await
+        .unwrap();
+    let refused = crate::gateway_release::check_promoted_gateway(SOURCE, &tampered)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains(DIGEST_MISMATCH), "{refused}");
+    assert!(refused.contains(&promoted), "{refused}");
+    // Another commit (a manual deploy) is not the promoted entry and is not compared.
+    crate::gateway_release::check_promoted_gateway(NEWER_GREEN, &tampered)
+        .await
+        .unwrap();
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn the_fleet_linux_technician_pin_refuses_a_digest_that_is_not_the_promoted_one(
+    _app: Application,
+) {
+    let origin =
+        orbit_gateway_core::release_assets::AssetOrigin::parse("https://gateway.example").unwrap();
+    store(&promoted_manifest()).await;
+    let promoted = approved(TECHNICIAN_LINUX).await.unwrap().unwrap();
+    assert_eq!(promoted.built_at, SOURCE);
+
+    let pin = crate::gateway_release::agent_assets::promoted_linux_pin(
+        &origin,
+        SOURCE,
+        promoted.sha256.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pin.sha256, promoted.sha256);
+
+    let refused =
+        crate::gateway_release::agent_assets::promoted_linux_pin(&origin, SOURCE, "0".repeat(64))
+            .await
+            .unwrap_err();
+    assert_eq!(refused.code, DIGEST_MISMATCH);
+    // A pin for another commit is not the promoted entry and is not compared here.
+    crate::gateway_release::agent_assets::promoted_linux_pin(&origin, OLDER, "0".repeat(64))
+        .await
+        .unwrap();
+}

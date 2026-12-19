@@ -603,7 +603,7 @@ pub(super) async fn rollout_pin(
                 .await
                 .map_err(|_| unavailable())?
                 .ok_or_else(missing)?;
-            Ok(origin.pin(commit, platform, asset.sha256))
+            promoted_linux_pin(&origin, commit, asset.sha256).await
         }
         Platform::DarwinArm64 => {
             if !super::is_hex(commit, 40) {
@@ -618,6 +618,20 @@ pub(super) async fn rollout_pin(
             )
         }
     }
+}
+
+/// The Linux Technician rollout pin for `commit` with its published `sha256`, refused when the active
+/// promotion approves `commit` with another `technician-linux-x86_64` digest.
+pub(super) async fn promoted_linux_pin(
+    origin: &AssetOrigin,
+    commit: &str,
+    sha256: String,
+) -> ApiResult<crate::db::tools::Release> {
+    use super::automation::promoted;
+    promoted::check_digest(promoted::TECHNICIAN_LINUX, commit, &sha256)
+        .await
+        .map_err(|message| ApiError::conflict(promoted::DIGEST_MISMATCH, message))?;
+    Ok(origin.pin(commit, Platform::LinuxX86_64, sha256))
 }
 
 pub(crate) async fn download(
