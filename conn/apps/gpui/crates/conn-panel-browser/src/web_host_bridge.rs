@@ -148,6 +148,168 @@ pub enum HostPanelAction {
     OpenFleetInstance {
         instance_id: i64,
     },
+    /// Shows one changed file of a pull request in the native Diff panel at the exact
+    /// `(baseSha, headSha)` comparison the caller shows, and remembers where the caller was so
+    /// Back returns there. Reads from Station only: the host never provisions an instance,
+    /// checkout or worktree for it.
+    OpenPullRequestCode(PullRequestCodeTarget),
+}
+
+/// The `openPullRequestCode` payload: one self-contained, revision-bound pull request file.
+///
+/// Every field is explicit, so the hosted PR panel, the iPhone handoff and any later emitter
+/// send the same shape. The host never fills a missing field from the selected thread or its
+/// project; the request names the Station environment it was read from, and the host refuses it
+/// unless that is the sending panel's own environment.
+///
+/// ```json
+/// {
+///   "action": "openPullRequestCode",
+///   "environmentId": "env-a",
+///   "projectId": "proj-1",
+///   "host": "github.com",
+///   "expectedAccountId": "acct-1",
+///   "repository": "owner/name",
+///   "number": 715,
+///   "baseSha": "<40 or 64 hex>",
+///   "headSha": "<40 or 64 hex>",
+///   "file": { "changeType": "rename-changed", "oldPath": "a.rs", "newPath": "b.rs", "binary": false },
+///   "line": 12,
+///   "scrollTop": 480
+/// }
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PullRequestCodeTarget {
+    /// The Station environment the caller read the pull request from.
+    pub environment_id: String,
+    /// The Station project that owns the repository.
+    pub project_id: String,
+    /// Provider host, such as `github.com`.
+    pub host: String,
+    /// The provider account the caller saw; Station refuses the read for any other.
+    #[serde(default)]
+    pub expected_account_id: Option<String>,
+    /// `owner/name`.
+    pub repository: String,
+    pub number: i64,
+    /// Full 40- or 64-character hex commit hashes; abbreviations are refused.
+    pub base_sha: String,
+    pub head_sha: String,
+    /// The changed file to show.
+    pub file: PullRequestCodeFile,
+    /// 1-based line in the new file (the old file for a deletion) the caller pointed at.
+    #[serde(default)]
+    pub line: Option<u32>,
+    /// The caller's scroll offset in pixels, restored on Back.
+    #[serde(default)]
+    pub scroll_top: Option<u32>,
+}
+
+/// One changed file of an [`PullRequestCodeTarget`], as the provider reported it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PullRequestCodeFile {
+    pub change_type: conn_contract::ReviewDiffChangeType,
+    /// Path at `baseSha`; empty for an added file.
+    #[serde(default)]
+    pub old_path: String,
+    /// Path at `headSha`; empty for a deleted file.
+    #[serde(default)]
+    pub new_path: String,
+    #[serde(default)]
+    pub binary: bool,
+}
+
+impl PullRequestCodeFile {
+    /// The path the caller had selected: the new path, or the old one for a deletion.
+    #[must_use]
+    pub fn selected_path(&self) -> &str {
+        if self.new_path.is_empty() {
+            &self.old_path
+        } else {
+            &self.new_path
+        }
+    }
+}
+
+/// A repository-relative path a provider could report: no control characters, not absolute,
+/// no empty, `.` or `..` segments.
+fn is_repository_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 4096
+        && !path.chars().any(char::is_control)
+        && !path.starts_with('/')
+        && path
+            .split('/')
+            .all(|segment| !matches!(segment, "" | "." | ".."))
+}
+
+/// A single clean token: non-empty, at most `max` bytes, no whitespace or control characters.
+fn is_clean_token(value: &str, max: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max
+        && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+impl PullRequestCodeTarget {
+    /// Checks the payload before the host sees it.
+    ///
+    /// # Errors
+    ///
+    /// The first invalid field, as a message for the panel.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        use conn_contract::ReviewDiffChangeType as Change;
+        if !is_clean_token(&self.environment_id, 256) || !is_clean_token(&self.project_id, 256) {
+            return Err("environmentId and projectId are required");
+        }
+        if !is_clean_token(&self.host, 253) {
+            return Err("Invalid pull request host");
+        }
+        if self
+            .expected_account_id
+            .as_deref()
+            .is_some_and(|account| !is_clean_token(account, 256))
+        {
+            return Err("Invalid expectedAccountId");
+        }
+        let repository_ok = is_clean_token(&self.repository, 512)
+            && self
+                .repository
+                .split_once('/')
+                .is_some_and(|(owner, name)| {
+                    !owner.is_empty() && !name.is_empty() && !name.contains('/')
+                });
+        if !repository_ok {
+            return Err("repository must be owner/name");
+        }
+        if self.number <= 0 {
+            return Err("number must be a positive pull request number");
+        }
+        if !conn_client::is_full_commit_sha(&self.base_sha)
+            || !conn_client::is_full_commit_sha(&self.head_sha)
+        {
+            return Err("baseSha and headSha must be full 40- or 64-character commit hashes");
+        }
+        let file = &self.file;
+        let old = || is_repository_path(&file.old_path);
+        let new = || is_repository_path(&file.new_path);
+        let paths_ok = match file.change_type {
+            Change::Change => old() && file.old_path == file.new_path,
+            Change::RenamePure | Change::RenameChanged => {
+                old() && new() && file.old_path != file.new_path
+            }
+            Change::New => file.old_path.is_empty() && new(),
+            Change::Deleted => old() && file.new_path.is_empty(),
+        };
+        if !paths_ok {
+            return Err("file paths do not match the change type");
+        }
+        if self.line == Some(0) {
+            return Err("line is 1-based");
+        }
+        Ok(())
+    }
 }
 
 /// Live host handles wired into [`super::web_bridge::WebBridge`] for bridged panels.
@@ -313,6 +475,7 @@ pub fn validate_host_action(
             }
             Ok(())
         }
+        HostPanelAction::OpenPullRequestCode(target) => target.validate().map_err(|msg| (400, msg)),
     }
 }
 
@@ -1436,6 +1599,260 @@ mod tests {
                 "{instance_id}"
             );
         }
+    }
+
+    fn pull_request_code_body() -> Value {
+        json!({
+            "action": "openPullRequestCode",
+            "environmentId": "env-a",
+            "projectId": "proj-1",
+            "host": "github.com",
+            "expectedAccountId": "acct-1",
+            "repository": "nckrtl/conn",
+            "number": 715,
+            "baseSha": "a".repeat(40),
+            "headSha": "B".repeat(64),
+            "file": {
+                "changeType": "rename-changed",
+                "oldPath": "src/old.rs",
+                "newPath": "src/new.rs",
+            },
+            "line": 12,
+            "scrollTop": 480,
+        })
+    }
+
+    fn with(edit: impl FnOnce(&mut Value)) -> Value {
+        let mut body = pull_request_code_body();
+        edit(&mut body);
+        body
+    }
+
+    #[test]
+    fn open_pull_request_code_wire_shape_is_one_self_contained_target() {
+        let action: HostPanelAction =
+            serde_json::from_value(pull_request_code_body()).expect("decodes");
+        let HostPanelAction::OpenPullRequestCode(target) = &action else {
+            panic!("openPullRequestCode decodes to its own action: {action:?}");
+        };
+        assert_eq!(target.environment_id, "env-a");
+        assert_eq!(target.project_id, "proj-1");
+        assert_eq!(target.expected_account_id.as_deref(), Some("acct-1"));
+        assert_eq!(
+            target.file.change_type,
+            conn_contract::ReviewDiffChangeType::RenameChanged
+        );
+        assert_eq!(target.file.selected_path(), "src/new.rs");
+        assert_eq!((target.line, target.scroll_top), (Some(12), Some(480)));
+        assert!(!target.file.binary);
+        // It encodes back to the same canonical shape, `binary` and `null`s aside.
+        let encoded = serde_json::to_value(&action).expect("encodes");
+        assert_eq!(encoded["action"], "openPullRequestCode");
+        assert_eq!(encoded["file"]["newPath"], "src/new.rs");
+        assert_eq!(encoded["baseSha"], "a".repeat(40));
+        assert_eq!(validate_host_action(&bridged(), &action), Ok(()));
+        assert_eq!(
+            validate_host_action(&older_names(), &action),
+            Err((403, "Missing capability: api.send"))
+        );
+
+        // Optional fields may be left out; nothing else may be.
+        let minimal = with(|b| {
+            let o = b.as_object_mut().expect("object");
+            o.remove("expectedAccountId");
+            o.remove("line");
+            o.remove("scrollTop");
+        });
+        let action: HostPanelAction = serde_json::from_value(minimal).expect("minimal decodes");
+        assert_eq!(validate_host_action(&bridged(), &action), Ok(()));
+        for field in [
+            "environmentId",
+            "projectId",
+            "host",
+            "repository",
+            "number",
+            "baseSha",
+            "headSha",
+            "file",
+        ] {
+            let body = with(|b| {
+                b.as_object_mut().expect("object").remove(field);
+            });
+            assert!(
+                serde_json::from_value::<HostPanelAction>(body).is_err(),
+                "missing {field} is refused"
+            );
+        }
+        // Unknown or misspelled fields are refused rather than ignored.
+        for body in [
+            with(|b| b["threadId"] = json!("thread-1")),
+            with(|b| b["base_sha"] = json!("a".repeat(40))),
+            with(|b| b["file"]["path"] = json!("src/new.rs")),
+            with(|b| b["number"] = json!("715")),
+            with(|b| b["file"]["changeType"] = json!("modified")),
+            with(|b| b["line"] = json!(-1)),
+        ] {
+            assert!(
+                serde_json::from_value::<HostPanelAction>(body.clone()).is_err(),
+                "refused: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn open_pull_request_code_validation_requires_full_revisions_and_consistent_paths() {
+        let check = |body: Value| {
+            let action: HostPanelAction = serde_json::from_value(body).expect("decodes");
+            validate_host_action(&bridged(), &action)
+        };
+        let full_pair = "baseSha and headSha must be full 40- or 64-character commit hashes";
+        for (body, expected) in [
+            (with(|b| b["headSha"] = json!("abc1234")), full_pair),
+            (with(|b| b["baseSha"] = json!("")), full_pair),
+            (with(|b| b["baseSha"] = json!("g".repeat(40))), full_pair),
+            (with(|b| b["headSha"] = json!("a".repeat(41))), full_pair),
+            (
+                with(|b| b["number"] = json!(0)),
+                "number must be a positive pull request number",
+            ),
+            (
+                with(|b| b["number"] = json!(-4)),
+                "number must be a positive pull request number",
+            ),
+            (
+                with(|b| b["repository"] = json!("conn")),
+                "repository must be owner/name",
+            ),
+            (
+                with(|b| b["repository"] = json!("a/b/c")),
+                "repository must be owner/name",
+            ),
+            (
+                with(|b| b["repository"] = json!("a/ b")),
+                "repository must be owner/name",
+            ),
+            (
+                with(|b| b["projectId"] = json!(" ")),
+                "environmentId and projectId are required",
+            ),
+            (
+                with(|b| b["environmentId"] = json!("")),
+                "environmentId and projectId are required",
+            ),
+            (
+                with(|b| b["host"] = json!("github.com\n")),
+                "Invalid pull request host",
+            ),
+            (
+                with(|b| b["expectedAccountId"] = json!("")),
+                "Invalid expectedAccountId",
+            ),
+            (with(|b| b["line"] = json!(0)), "line is 1-based"),
+            (
+                with(|b| b["file"]["newPath"] = json!("src/old.rs")),
+                "file paths do not match the change type",
+            ),
+            (
+                with(|b| b["file"]["oldPath"] = json!("../etc/passwd")),
+                "file paths do not match the change type",
+            ),
+            (
+                with(|b| b["file"]["newPath"] = json!("/abs/new.rs")),
+                "file paths do not match the change type",
+            ),
+            (
+                with(|b| {
+                    b["file"] = json!({"changeType": "deleted", "oldPath": "a", "newPath": "b"})
+                }),
+                "file paths do not match the change type",
+            ),
+            (
+                with(|b| b["file"] = json!({"changeType": "new", "oldPath": "a", "newPath": "b"})),
+                "file paths do not match the change type",
+            ),
+        ] {
+            assert_eq!(check(body.clone()), Err((400, expected)), "{body}");
+        }
+        for file in [
+            json!({"changeType": "change", "oldPath": "a.rs", "newPath": "a.rs"}),
+            json!({"changeType": "rename-pure", "oldPath": "a.rs", "newPath": "b.rs"}),
+            json!({"changeType": "new", "newPath": "b.rs"}),
+            json!({"changeType": "deleted", "oldPath": "a.rs"}),
+            json!({"changeType": "change", "oldPath": "img.png", "newPath": "img.png", "binary": true}),
+        ] {
+            assert_eq!(check(with(|b| b["file"] = file.clone())), Ok(()), "{file}");
+        }
+    }
+
+    #[tokio::test]
+    async fn open_pull_request_code_reaches_the_host_only_when_valid_from_the_mounted_origin() {
+        let (action_tx, mut action_rx) = mpsc::channel(8);
+        let bridge = WebBridge::start_with_config(WebBridgeConfig {
+            capabilities: bridged(),
+            host_runtime: Some(HostBridgeRuntime {
+                connection: None,
+                orbit_tasks: None,
+                host_action_tx: Some(action_tx),
+            }),
+            ..WebBridgeConfig::default()
+        })
+        .expect("start bridge");
+        let port = bridge.port();
+        let token = bridge.token().to_owned();
+        let good_origin = bridge.url();
+        let body = pull_request_code_body().to_string();
+        let abbreviated = with(|b| b["headSha"] = json!("abc1234")).to_string();
+
+        let resp = raw_http(
+            port,
+            "POST",
+            "/conn/host-action",
+            &token,
+            Some("http://127.0.0.1:9999"),
+            Some(&body),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "foreign origin: {resp}");
+        let resp = raw_http(
+            port,
+            "POST",
+            "/conn/host-action",
+            "wrong",
+            Some(&good_origin),
+            Some(&body),
+        )
+        .await;
+        assert!(!resp.starts_with("HTTP/1.1 200"), "bad token: {resp}");
+        let resp = raw_http(
+            port,
+            "POST",
+            "/conn/host-action",
+            &token,
+            Some(&good_origin),
+            Some(&abbreviated),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 400"), "abbreviated head: {resp}");
+        assert!(action_rx.try_recv().is_err(), "nothing refused is queued");
+
+        let resp = raw_http(
+            port,
+            "POST",
+            "/conn/host-action",
+            &token,
+            Some(&good_origin),
+            Some(&body),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "mounted origin: {resp}");
+        let Some(HostPanelAction::OpenPullRequestCode(target)) = action_rx.recv().await else {
+            panic!("the valid request is queued");
+        };
+        assert_eq!(
+            (target.repository.as_str(), target.number),
+            ("nckrtl/conn", 715)
+        );
+        drop(bridge);
     }
 
     #[tokio::test]

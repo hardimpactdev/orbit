@@ -769,6 +769,20 @@ impl DiffPanel {
         .detach();
     }
 
+    /// Display paths and `(additions, deletions)` of the loaded files, or the load error, for
+    /// tests. `None` while empty or loading.
+    #[doc(hidden)]
+    pub fn load_summary(&self) -> Option<Result<Vec<(String, usize, usize)>, String>> {
+        match &self.state {
+            DiffLoadState::Loaded(files) => Some(Ok(files
+                .iter()
+                .map(|f| (f.display_path.clone(), f.additions, f.deletions))
+                .collect())),
+            DiffLoadState::Error(err) => Some(Err(err.clone())),
+            _ => None,
+        }
+    }
+
     /// Scope label and the file still waiting to be revealed, for tests.
     #[doc(hidden)]
     pub fn focus_state(&self) -> (String, Option<String>) {

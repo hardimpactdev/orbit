@@ -65,6 +65,7 @@ mod panels;
 mod panels_load_errors;
 mod panels_takeover;
 mod preview_host;
+mod pull_request_code;
 mod queue_tray;
 mod railless_shell;
 #[cfg(target_os = "macos")]
