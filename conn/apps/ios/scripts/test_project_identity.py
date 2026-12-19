@@ -10,6 +10,8 @@ Where no Swift compiler is on PATH (the Linux bindings job) the Swift tests are 
 macOS job runs them.
 """
 
+from __future__ import annotations
+
 from pathlib import Path
 import re
 import shutil

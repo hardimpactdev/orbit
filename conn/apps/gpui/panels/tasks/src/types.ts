@@ -273,10 +273,23 @@ export interface Subtask {
   metrics?: TaskMetrics | null;
 }
 
+/** An agent's observed state (`task-agent-list` `state`). */
+export type TaskAgentState =
+  | "idle"
+  | "working"
+  | "asking_for_input"
+  | "awaiting_approval"
+  | "done"
+  | "failed"
+  | "stopped";
+
+/** Where Hub starts and stops an agent (`AgentScope`); `shared` and `task` are legacy words. */
+export type TaskAgentScope = "per_subtask" | "per_task_group" | "shared" | "task";
+
 export interface TaskAgent {
   id: number;
   role: "implementer" | "reviewer" | string;
-  scope?: "per_subtask" | "shared" | "task" | string | null;
+  scope?: TaskAgentScope | string | null;
   subtask_id?: number | null;
   subtask_ids?: number[];
   current?: boolean;
@@ -284,8 +297,22 @@ export interface TaskAgent {
   provider?: string | null;
   model?: string | null;
   effort?: string | null;
-  state?: "idle" | "working" | "asking_for_input" | "awaiting_approval" | "done" | "failed" | string | null;
+  /** A state this version does not name stays as Hub's word and reads as unknown. */
+  state?: TaskAgentState | string | null;
   needs_input?: boolean;
+  /**
+   * Why this agent needs attention or failed, while it does (`GET /tasks/{id}/agents`); null when
+   * it needs none. A reason this version does not name is null here, its word in
+   * `raw_attention_reason`.
+   */
+  attention_reason?: HubAttentionReason | null;
+  /** Hub's word when it sent an attention reason this version does not name. */
+  raw_attention_reason?: string | null;
+  /**
+   * Hub's plain-language text for the attention, the same safe text the task's attention shows:
+   * never a raw provider error. Null when the agent needs no attention.
+   */
+  attention_message?: string | null;
   created_at?: string;
   observed_at?: string | null;
   conn?: { environment_id: string; thread_id: string; link?: string } | null;
