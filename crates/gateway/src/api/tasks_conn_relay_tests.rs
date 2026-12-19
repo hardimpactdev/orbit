@@ -166,11 +166,13 @@ async fn mcp(
     }
     let params = &input["params"];
     let result = match params["name"].as_str().unwrap() {
-        "conn_project_list" => {
-            json!({"projects": [{"id":"p","workspaceRoot":"/srv/workspace"}],"nextCursor":null})
-        }
         "conn_thread_launch" => {
-            assert_eq!(params["arguments"]["projectId"], "p");
+            // The relay launches on the task checkout itself, with no Station project row.
+            assert!(params["arguments"].get("projectId").is_none());
+            assert_eq!(
+                params["arguments"]["workspaceStrategy"],
+                json!({"type": "existing_folder", "folderPath": "/srv/workspace"})
+            );
             assert!(params["arguments"]["message"].is_null());
             let sent = &params["arguments"]["modelSelection"];
             let mut saved =
