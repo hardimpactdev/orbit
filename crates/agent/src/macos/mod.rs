@@ -729,6 +729,29 @@ async fn serve(
         }
     }));
 
+    // The Mac's own Conn Server (the primary user's launchd job), when installed, is registered with Hub at start and
+    // renewed before its session ends. Hub's certificate chains to the Fleet Root CA in the system trust store.
+    let _host_station_registration = AbortOnDrop(tokio::spawn({
+        use orbit_agent::conn_guest::register;
+        let wg = wg.clone();
+        register::run(register::Daemon {
+            state_path: register::state_path(Path::new(&state_dir)),
+            host: orbit_agent::conn_guest::host::LiveHost {
+                user: ctx.primary_user.clone(),
+            },
+            fleet_root_ca: None,
+            wireguard_ip: Box::new(move || {
+                wg.interface()?;
+                wg.list()
+                    .into_iter()
+                    .find(|network| network.active)?
+                    .ip?
+                    .parse()
+                    .ok()
+            }),
+        })
+    }));
+
     let _orders_loop = AbortOnDrop(tokio::spawn({
         let client = client.clone();
         let prefix = subject_prefix;

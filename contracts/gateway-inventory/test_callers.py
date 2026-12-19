@@ -42,6 +42,8 @@ MANIFEST = "conn/apps/gpui/panels/nodes-relay/conn-panel.json"
 APP = "conn/apps/gpui/panels/tasks/src/App.tsx"
 BRIDGE = "conn/apps/gpui/panels/tasks/src/bridge.ts"
 REGISTER = "conn/apps/server/orbit/t3-orbit-register"
+# 7D-9a: the Technicians register the host Conn Server themselves; t3-orbit-register stays until 7D-9b.
+TECHNICIAN_REGISTER = "crates/agent/src/conn_guest/register.rs"
 # Removed in 2D-7; tests write it again to prove a returning upload is caught.
 THREAD_PUSH = "conn/apps/server/crates/conn-server/src/thread_push.rs"
 ORBIT_LINK = "conn/apps/server/crates/conn-server/src/orbit_link.rs"
@@ -178,14 +180,19 @@ class RealTree(unittest.TestCase):
     def test_the_counts_separate_uses_from_permissions_and_conn_from_orbit(self):
         counts = callers.counts(self.calls, self.other)
         self.assertEqual((counts["allowlist_arms"], counts["use_records_in_shipped_code"],
-                          counts["use_records_test_only"]), (47, 92, 0))
+                          counts["use_records_test_only"]), (47, 93, 0))
         # 2E-26: the tasks panel sends Hub's six offered task actions.
         # 4D-5: the tasks panel reads each open task's history availability (task:history).
         # 4D-4: the tasks panel's history viewer reads one attempt's content (task:history, again).
         # 6A-4: conn-orbit sets and clears a Hub Project icon (project:update), on its own PATCH arm.
         # 4E-2: the tasks panel archives an ended task after the person confirms (task:archive).
         self.assertEqual(counts["served_ids_called"], 64)
-        self.assertEqual(counts["served_ids_called_by"], {"conn": 60, "orbit": 4, "orbit_local": 2})
+        # 7D-9a: the Technicians register the host Conn Server (conn-environment-register) from Orbit too.
+        self.assertEqual(counts["served_ids_called_by"], {"conn": 60, "orbit": 5, "orbit_local": 2})
+        registrations = sorted((c["source"].split(":")[0], c["method"], c["id"]) for c in self.calls
+                               if c["id"] == "conn-environment-register")
+        self.assertEqual(registrations, [(REGISTER, "POST", "conn-environment-register"),
+                                         (TECHNICIAN_REGISTER, "POST", "conn-environment-register")])
         # 3H-5a: Station files threads and reads their filings on the Hub, all three served.
         filings = sorted((c["method"], c["id"]) for c in self.calls
                          if c["client"] == "conn-server thread_filings")

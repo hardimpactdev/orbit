@@ -631,3 +631,37 @@ fn the_fleet_root_ca_path_matches_node_setup() {
         Path::new("/usr/local/share/ca-certificates/orbit-fleet-root.crt")
     );
 }
+
+fn daemon(dir: &Path, ca: Option<PathBuf>, ip: Option<Ipv4Addr>) -> Daemon {
+    Daemon {
+        state_path: state_path(dir),
+        host: crate::conn_guest::host::LiveHost::default(),
+        fleet_root_ca: ca,
+        wireguard_ip: Box::new(move || ip),
+    }
+}
+
+#[tokio::test]
+async fn the_daemon_waits_for_a_wireguard_address_without_any_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut registrar = None;
+    let delay =
+        daemon(dir.path(), None, None).tick(&mut registrar, &tokio::runtime::Handle::current());
+    assert_eq!(delay, NO_ADDRESS_DELAY);
+    assert!(registrar.is_none());
+    assert!(!state_path(dir.path()).exists());
+}
+
+#[tokio::test]
+async fn the_daemon_backs_off_when_the_fleet_root_ca_cannot_be_used() {
+    let dir = tempfile::tempdir().unwrap();
+    // A folder in the certificate's place cannot be read.
+    let ca = dir.path().join("orbit-fleet-root.crt");
+    std::fs::create_dir(&ca).unwrap();
+    let mut registrar = None;
+    let delay = daemon(dir.path(), Some(ca), Some(WG))
+        .tick(&mut registrar, &tokio::runtime::Handle::current());
+    assert_eq!(delay, MAX_RETRY_DELAY);
+    assert!(registrar.is_none());
+    assert!(!state_path(dir.path()).exists());
+}

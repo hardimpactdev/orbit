@@ -468,5 +468,88 @@ impl Registrar {
     }
 }
 
+/// The delay before the next tick while the Node has no WireGuard address yet: no request is made meanwhile.
+pub const NO_ADDRESS_DELAY: Duration = FIRST_RETRY_DELAY;
+
+/// Where a Technician's registration loop ([`run`]) finds what each tick needs.
+pub struct Daemon {
+    /// The state file ([`state_path`]).
+    pub state_path: PathBuf,
+    /// The host whose service descriptors name its Station.
+    pub host: super::host::LiveHost,
+    /// The Fleet Root CA file Hub's certificate chains to; read on every tick it exists, so a CA installed after
+    /// start is used. When it does not exist the platform's trust store is used.
+    pub fleet_root_ca: Option<PathBuf>,
+    /// The Node's WireGuard address, read on every tick; `None` while the tunnel is down.
+    pub wireguard_ip: Box<dyn Fn() -> Option<Ipv4Addr> + Send + Sync>,
+}
+
+impl Daemon {
+    /// One blocking tick: the Station's CLI and document are read synchronously, and the post to Hub runs on
+    /// `runtime`. `registrar` keeps the back-off across ticks.
+    fn tick(
+        &self,
+        registrar: &mut Option<Registrar>,
+        runtime: &tokio::runtime::Handle,
+    ) -> Duration {
+        let Some(ip) = (self.wireguard_ip)() else {
+            tracing::debug!("no WireGuard address yet; host Conn Server registration waits");
+            return NO_ADDRESS_DELAY;
+        };
+        let ca = self.fleet_root_ca.as_deref().filter(|path| path.exists());
+        let hub = match Hub::live(ca, ip) {
+            Ok(hub) => hub,
+            Err(error) => {
+                tracing::warn!(%error, "host Conn Server registration failed");
+                return MAX_RETRY_DELAY;
+            }
+        };
+        let registrar = match registrar {
+            Some(registrar) => {
+                registrar.wireguard_ip = ip;
+                registrar.hub = hub;
+                registrar
+            }
+            None => registrar.insert(Registrar::new(self.state_path.clone(), ip, hub)),
+        };
+        let run = |station: &HostStation, args: &[&str]| station.cli(args);
+        let fetch = |at: SocketAddrV4| super::environment(at);
+        let (_, delay) = runtime.block_on(registrar.tick(&self.host, &run, &fetch, Utc::now()));
+        delay
+    }
+}
+
+/// The Technician's host Station registration: a tick at start and then after each [`Registrar::tick`] delay
+/// ([`CHECK_INTERVAL`] when current or absent, a bounded back-off after failures). Never ends; a failed tick is
+/// logged and retried, so it never stops the Technician.
+pub async fn run(daemon: Daemon) {
+    let daemon = std::sync::Arc::new(daemon);
+    let runtime = tokio::runtime::Handle::current();
+    let mut registrar: Option<Registrar> = None;
+    loop {
+        let (daemon, runtime, mut held) = (
+            std::sync::Arc::clone(&daemon),
+            runtime.clone(),
+            registrar.take(),
+        );
+        let joined = tokio::task::spawn_blocking(move || {
+            let delay = daemon.tick(&mut held, &runtime);
+            (held, delay)
+        })
+        .await;
+        let delay = match joined {
+            Ok((held, delay)) => {
+                registrar = held;
+                delay
+            }
+            Err(error) => {
+                tracing::warn!(%error, "host Conn Server registration tick stopped");
+                MAX_RETRY_DELAY
+            }
+        };
+        tokio::time::sleep(delay).await;
+    }
+}
+
 #[cfg(test)]
 mod tests;
