@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 import release_manifest as rm
 import release_preview as rp
@@ -511,3 +512,168 @@ class Cli(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def linux_assets(folder: Path, candidate: str, binaries=("orbit-gateway",)) -> Path:
+    """This attempt's release-binaries output: each asset and its sha256sum sidecar."""
+    names = {"orbit-gateway": f"orbit-gateway-{candidate}-linux-x86_64",
+             "orbit-agent": f"orbit-agent-{candidate}-linux-x86_64.tar.gz",
+             "orbit-dns": f"orbit-dns-{candidate}-linux-x86_64"}
+    folder.mkdir(parents=True, exist_ok=True)
+    for binary in binaries:
+        data = f"{binary} at {candidate}".encode()
+        (folder / names[binary]).write_bytes(data)
+        (folder / f"{names[binary]}.sha256").write_text(f"{hashlib.sha256(data).hexdigest()}  {names[binary]}\n")
+    return folder
+
+
+class CollectBuilds(unittest.TestCase):
+    """collect_builds: the orbit-release-builds/1 document CI assembles from one attempt's producers."""
+
+    HEAD = "c" * 40
+
+    def test_linux_assets_and_signing_inputs_from_this_attempt(self):
+        with tempfile.TemporaryDirectory() as folder:
+            assets = linux_assets(Path(folder), self.HEAD, ("orbit-gateway", "orbit-agent"))
+            signing = {"technician-darwin-arm64": {"sha256": "d" * 64, "artifact_id": 77, "run_attempt": 1},
+                       "station-darwin-arm64": None}
+            builds = rm.collect_builds(assets, candidate=self.HEAD, run=RUN, version="1.3.1",
+                                       repository="example/orbit", signing_inputs=signing)
+        self.assertEqual(builds["schema"], rm.BUILDS_SCHEMA)
+        self.assertEqual(builds["run"], RUN)
+        self.assertEqual(sorted(builds["artifacts"]),
+                         [rs.HUB, rs.TECHNICIAN_DARWIN, rs.TECHNICIAN_LINUX])
+        hub = builds["artifacts"][rs.HUB]
+        self.assertEqual(hub["ref"], f"https://github.com/example/orbit/releases/download/builds-main/"
+                                     f"orbit-gateway-{self.HEAD}-linux-x86_64@sha256:{hub['sha256']}")
+        darwin = builds["artifacts"][rs.TECHNICIAN_DARWIN]
+        # An unsigned signing input is never mistaken for a signed distributable.
+        self.assertTrue(darwin["ref"].startswith(rm.SIGNING_INPUT_REF))
+        self.assertTrue(darwin["ref"].endswith("/actions/runs/4242/artifacts/77@sha256:" + "d" * 64))
+        for entry in builds["artifacts"].values():
+            self.assertEqual((entry["source_commit"], entry["run_id"], entry["run_attempt"]),
+                             (self.HEAD, 4242, 1))
+            self.assertIsNone(rm.production_ref(entry["ref"]))
+
+    def test_refuses_mismatched_sidecars_and_other_attempts(self):
+        with tempfile.TemporaryDirectory() as folder:
+            assets = linux_assets(Path(folder), self.HEAD)
+            name = f"orbit-gateway-{self.HEAD}-linux-x86_64"
+            (assets / name).write_bytes(b"rebuilt elsewhere")
+            with self.assertRaisesRegex(rm.ManifestError, "does not match its bytes"):
+                rm.collect_builds(assets, candidate=self.HEAD, run=RUN, version="1.3.1", repository="e/o")
+            (assets / f"{name}.sha256").unlink()
+            with self.assertRaisesRegex(rm.ManifestError, "no .sha256 sidecar"):
+                rm.collect_builds(assets, candidate=self.HEAD, run=RUN, version="1.3.1", repository="e/o")
+        cases = {
+            "mixed run attempts": {"station-darwin-arm64": {"sha256": "d" * 64, "artifact_id": 7, "run_attempt": 2}},
+            "not an Apple signing-input target": {"hub-linux-x86_64": {"sha256": "d" * 64, "artifact_id": 7,
+                                                                      "run_attempt": 1}},
+            "no SHA-256": {"orbit-darwin-arm64": {"sha256": "", "artifact_id": 7, "run_attempt": 1}},
+            "no artifact id": {"orbit-darwin-arm64": {"sha256": "d" * 64, "artifact_id": "", "run_attempt": 1}},
+            "must be exactly": {"orbit-darwin-arm64": {"sha256": "d" * 64}},
+        }
+        for message, signing in cases.items():
+            with self.subTest(message), tempfile.TemporaryDirectory() as folder:
+                with self.assertRaisesRegex(rm.ManifestError, message):
+                    rm.collect_builds(Path(folder), candidate=self.HEAD, run=RUN, version="1.3.1",
+                                      repository="e/o", signing_inputs=signing)
+
+    def test_next_version_follows_the_promoted_release(self):
+        self.assertEqual(rm.next_version({"version": "1.3.0"}), "1.3.1")
+        self.assertEqual(rm.next_version({"version": "2.0.9-rc.1"}), "2.0.10")
+        with self.assertRaisesRegex(rm.ManifestError, "first release"):
+            rm.next_version(None)
+
+
+class PrepareInCI(unittest.TestCase):
+    """prepare: what CI runs after its producers. It plans from the promoted baseline, collects only this
+    attempt's builds and refuses an incomplete candidate; evidence comes later, against its draft."""
+
+    def prepare(self, env, select, builds, run=RUN, version=None):
+        return rm.prepare(env["repo"], version=version, builds=builds, run=run, promoted_path=env["promoted"],
+                          promoted_sha256=env["digest"], select=select, components=rs.COMPONENTS,
+                          export=off.export(True))
+
+    def test_complete_candidate_from_a_promoted_baseline(self):
+        select = off.stand_in([HUB])
+        with synthetic(("Hub", {HUB_SOURCE: fx.appended("// hub\n")})) as env:
+            head = env["ids"][-1]
+            with tempfile.TemporaryDirectory() as folder:
+                assets = linux_assets(Path(folder), head)
+                prepared = self.prepare(env, select, lambda version: rm.collect_builds(
+                    assets, candidate=head, run=RUN, version=version, repository="example/orbit"))
+            self.assertEqual(prepared["version"], "1.3.1")
+            self.assertEqual(prepared["summary"]["base"], env["source"])
+            artifacts = prepared["artifacts"]
+            self.assertEqual(artifacts[HUB]["build"], {"source_commit": head, "run_id": 4242, "run_attempt": 1})
+            for name in set(rs.COMPONENTS) - {HUB}:
+                self.assertEqual(artifacts[name], env["manifest"]["artifacts"][name])
+            document = rm.draft(env["repo"], prepared)
+            self.assertEqual(document["schema"], rm.DRAFT_SCHEMA)
+            self.assertEqual(document["previous"]["manifest_sha256"], env["digest"])
+            self.assertEqual(document["provenance"], RUN)
+
+    def test_an_intervening_failed_push_makes_the_candidate_incomplete(self):
+        # A failed push changed the iPhone app; this push only rebuilt the Hub. The promoted baseline still
+        # selects the iPhone app, and with no build of it the candidate is refused, not silently dropped.
+        select = off.stand_in([rs.COMMANDER_IOS, HUB])
+        with synthetic(("A failed", {IOS_SOURCE: fx.appended("// a\n")}),
+                       ("B", {HUB_SOURCE: fx.appended("// b\n")})) as env:
+            head = env["ids"][-1]
+            with tempfile.TemporaryDirectory() as folder:
+                assets = linux_assets(Path(folder), head)
+                with self.assertRaisesRegex(rm.ManifestError, "were not built by this run's attempt"):
+                    self.prepare(env, select, lambda version: rm.collect_builds(
+                        assets, candidate=head, run=RUN, version=version, repository="example/orbit"))
+
+    def test_a_rerun_attempt_cannot_reuse_an_earlier_attempts_inputs(self):
+        select = off.stand_in([rs.TECHNICIAN_DARWIN])
+        with synthetic(("Hub", {HUB_SOURCE: fx.appended("// hub\n")})) as env:
+            head = env["ids"][-1]
+            rerun = RUN | {"run_attempt": 2}
+            signing = {"technician-darwin-arm64": {"sha256": "d" * 64, "artifact_id": 9, "run_attempt": 1}}
+            with tempfile.TemporaryDirectory() as folder:
+                with self.assertRaisesRegex(rm.ManifestError, "mixed run attempts"):
+                    self.prepare(env, select, lambda version: rm.collect_builds(
+                        Path(folder), candidate=head, run=rerun, version=version, repository="e/o",
+                        signing_inputs=signing), run=rerun)
+
+    def test_no_shipped_change_prepares_nothing(self):
+        select = off.stand_in([])
+        with synthetic(("docs", {"docs/notes.md": fx.appended("x\n")})) as env:
+            prepared = self.prepare(env, select, lambda version: self.fail("nothing to build"))
+            self.assertIsNone(prepared["version"])
+            self.assertEqual(prepared["summary"]["kind"], "none")
+
+    def test_cli_writes_builds_draft_and_summary(self):
+        select = off.stand_in([HUB])
+        with synthetic(("Hub", {HUB_SOURCE: fx.appended("// hub\n")})) as env:
+            head = env["ids"][-1]
+            assets = linux_assets(env["scratch"] / "assets", head)
+            out = env["scratch"] / "out"
+            argv = ["prepare", "--promoted", str(env["promoted"]), "--promoted-sha256", env["digest"],
+                    "--assets", str(assets), "--out-dir", str(out), "--repository", RUN["repository"],
+                    "--workflow", RUN["workflow"], "--run-id", "4242", "--run-attempt", "1"]
+            cwd = os.getcwd()
+            os.chdir(env["repo"])
+            try:
+                stdout = io.BytesIO()
+                with unittest.mock.patch.object(rm, "default_selector", lambda s, c: (select, rs.COMPONENTS)), \
+                        unittest.mock.patch.object(rm, "exporter_check", lambda root, cargo="cargo": True), \
+                        unittest.mock.patch.object(sys, "stdout", io.TextIOWrapper(stdout)):
+                    self.assertEqual(rm.main(argv), 0)
+                # A tampered promotion digest refuses.
+                bad = argv.copy()
+                bad[bad.index(env["digest"])] = "f" * 64
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(rm.main(bad), 1)
+                self.assertIn("promotion digest", err.getvalue())
+            finally:
+                os.chdir(cwd)
+            summary = json.loads((out / "summary.json").read_bytes())
+            self.assertEqual((summary["kind"], summary["version"], summary["complete"]), ("artifacts", "1.3.1", True))
+            builds = json.loads((out / "builds.json").read_bytes())
+            self.assertEqual(sorted(builds["artifacts"]), [HUB])
+            draft = json.loads((out / "draft.json").read_bytes())
+            self.assertEqual(draft["artifacts"][HUB]["sha256"], builds["artifacts"][HUB]["sha256"])

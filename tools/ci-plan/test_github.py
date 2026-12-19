@@ -2673,3 +2673,97 @@ class RehearsalChannelTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReleaseBaseTests(unittest.TestCase):
+    """github.py release-base: the trusted baseline is the last Hub promotion, never a failed push."""
+
+    HEAD = "c" * 40
+    BEFORE = "b" * 40
+    SOURCE = "a" * 40
+
+    def manifest(self, **overrides):
+        value = {"schema": "orbit-release-manifest/1", "outcome": "candidate", "source_commit": self.SOURCE}
+        value.update(overrides)
+        return json.dumps(value, sort_keys=True).encode()
+
+    def resolve(self, data, status="ahead", before=None, digest=None):
+        import hashlib
+
+        digest = hashlib.sha256(data).hexdigest() if digest is None else digest
+        seen = []
+
+        def compare(base, head):
+            seen.append((base, head))
+            return status
+
+        found = github.release_base(self.HEAD, self.BEFORE if before is None else before, digest,
+                                    fetch=lambda _: data, compare=compare)
+        return found, seen
+
+    def test_promoted_source_commit_is_the_base_not_the_push_before(self):
+        found, seen = self.resolve(self.manifest())
+        self.assertEqual(found["base"], self.SOURCE)
+        self.assertEqual(found["kind"], "promoted")
+        self.assertEqual(seen, [(self.SOURCE, self.HEAD)])
+
+    def test_promotion_of_head_itself_is_identical(self):
+        found, _ = self.resolve(self.manifest(), status="identical")
+        self.assertEqual(found["base"], self.SOURCE)
+
+    def test_no_promotion_falls_back_to_the_push_base_only(self):
+        fetch = lambda _: self.fail("must not fetch without a promotion digest")  # noqa: E731
+        found = github.release_base(self.HEAD, self.BEFORE, "", fetch=fetch, compare=None)
+        self.assertEqual(found, {"base": self.BEFORE, "kind": "push", "promoted_sha256": ""})
+        for before in ("", "0" * 40, None):
+            with self.subTest(before=before):
+                found = github.release_base(self.HEAD, before, None, fetch=fetch, compare=None)
+                self.assertEqual(found["kind"], "all")
+                self.assertEqual(found["base"], "all")
+
+    def test_refuses_an_untrustworthy_promotion(self):
+        good = self.manifest()
+        cases = {
+            "digest mismatch": dict(data=good, digest="f" * 64),
+            "not a digest": dict(data=good, digest="xyz"),
+            "diverged predecessor": dict(data=good, status="diverged"),
+            "predecessor after head": dict(data=good, status="behind"),
+            "preview manifest": dict(data=self.manifest(outcome="preview")),
+            "other schema": dict(data=self.manifest(schema="orbit-release-manifest/0")),
+            "short source": dict(data=self.manifest(source_commit="abc")),
+            "not json": dict(data=b"not json"),
+        }
+        for label, kwargs in cases.items():
+            with self.subTest(label):
+                with self.assertRaises(github.BaselineError):
+                    self.resolve(**kwargs)
+
+    def test_refuses_a_bad_head(self):
+        with self.assertRaises(github.BaselineError):
+            github.release_base("HEAD", self.BEFORE, "", fetch=None, compare=None)
+
+    def test_fetch_promoted_keeps_only_matching_bytes(self):
+        import hashlib
+
+        data = self.manifest()
+        digest = hashlib.sha256(data).hexdigest()
+
+        def fake_gh(*args, input_text=None):
+            folder = Path(args[args.index("--dir") + 1])
+            name = args[args.index("--pattern") + 1]
+            self.assertEqual(name, f"orbit-release-manifest-{digest}.json")
+            self.assertIn(github.PROMOTED_TAG, args)
+            (folder / name).write_bytes(payload)
+            return ""
+
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "promoted.json"
+            payload = data
+            with patch.object(github, "gh", fake_gh):
+                self.assertEqual(github.fetch_promoted(digest, out, "example/orbit"), data)
+            self.assertEqual(out.read_bytes(), data)
+            out.unlink()
+            payload = data + b" "
+            with patch.object(github, "gh", fake_gh), self.assertRaises(github.BaselineError):
+                github.fetch_promoted(digest, out, "example/orbit")
+            self.assertFalse(out.exists())

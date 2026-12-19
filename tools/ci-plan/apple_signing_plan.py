@@ -1,7 +1,13 @@
 """Plan affected Apple signing-input targets for trusted green main pushes in ci.yml.
 
-    python3 tools/ci-plan/apple_signing_plan.py <base>
+    python3 tools/ci-plan/apple_signing_plan.py <release-base> --release-base-kind promoted|push
     python3 tools/ci-plan/apple_signing_plan.py --paths <path>...
+
+`<release-base>` is the trusted release baseline that `github.py release-base` resolves: the source
+commit of the last successful Hub promotion (kind `promoted`), never the previous push's `before`, so an
+intervening failed or unpromoted push cannot drop an earlier Apple signing or Darwin Technician change.
+Only while no promotion has been recorded yet is it the push base (kind `push`). Any other kind
+(`all`, or a missing one) plans no signing input: CI never signs everything for lack of a baseline.
 
 Wraps `release_selection.py` so `.github/workflows/ci.yml` builds, attests, and verifies
 unsigned Apple signing inputs ONLY for products affected by a push to protected `main` on
@@ -190,6 +196,7 @@ def chromium_pin_changed(root: Path, paths: list[str], *, base: str | None = Non
 
 
 ZERO_SHA = re.compile(r"^0+$")
+FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 
 
 def empty_outputs() -> dict[str, bool]:
@@ -200,11 +207,18 @@ def empty_outputs() -> dict[str, bool]:
     }
 
 
-def is_eligible_main_push(*, event: str, ref: str, repository: str, base: str | None) -> bool:
-    """Only a non-empty push to refs/heads/main on hardimpactdev/orbit with a real base commit."""
+RELEASE_BASE_KINDS = ("promoted", "push")
+
+
+def is_eligible_main_push(*, event: str, ref: str, repository: str, base: str | None,
+                          kind: str | None = "promoted") -> bool:
+    """Only a push to refs/heads/main on hardimpactdev/orbit with a real release base commit, resolved
+    from the last Hub promotion (or, before the first promotion, the push base)."""
     if event != "push" or ref != PROTECTED_REF or repository != CANONICAL_REPOSITORY:
         return False
-    return bool(base and not ZERO_SHA.fullmatch(base))
+    if kind not in RELEASE_BASE_KINDS:
+        return False
+    return bool(base and FULL_SHA.fullmatch(base) and not ZERO_SHA.fullmatch(base))
 
 
 def select_targets(root: Path, paths: list[str], *, base: str | None = None) -> tuple[dict[str, bool], list[str]]:
@@ -249,7 +263,10 @@ def select_targets(root: Path, paths: list[str], *, base: str | None = None) -> 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("base", nargs="?", help="base commit SHA to diff against HEAD")
+    parser.add_argument("base", nargs="?",
+                        help="the release base to diff against HEAD (github.py release-base)")
+    parser.add_argument("--release-base-kind", default="promoted", choices=("promoted", "push", "all"),
+                        help="how the release base was resolved; `all` plans no signing input")
     parser.add_argument("--paths", nargs="+", help="explicit changed paths (local testing)")
     parser.add_argument("--event", default=os.environ.get("GITHUB_EVENT_NAME", "push"))
     parser.add_argument("--ref", default=os.environ.get("GITHUB_REF", PROTECTED_REF))
@@ -264,7 +281,8 @@ def main(argv: list[str] | None = None) -> int:
             outputs, uncertainties = select_targets(root, list(args.paths), base=args.base)
     else:
         if not is_eligible_main_push(
-            event=args.event, ref=args.ref, repository=args.repository, base=args.base
+            event=args.event, ref=args.ref, repository=args.repository, base=args.base,
+            kind=args.release_base_kind,
         ):
             outputs, uncertainties = empty_outputs(), []
         else:

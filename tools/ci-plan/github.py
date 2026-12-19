@@ -588,6 +588,87 @@ def rolling_release(repo, sha, channel=MAIN):
     return _release_id(channel)
 
 
+# The trusted release baseline: the manifest of the last successful Hub promotion.
+#
+# Only a successful Hub promotion (7B-3) advances it: the Hub writes the promotion digest (the SHA-256 of
+# the promoted candidate's exact bytes) to the repository variable PROMOTED_VARIABLE, and stores those
+# bytes, content-addressed, as an asset of the PROMOTED_TAG release. CI only reads both. Release and
+# signing selection (ci.yml's release plan, apple_signing_plan.py, station-linux.yml) diff from that
+# manifest's source commit, never from the previous push's `before`: a push whose CI failed, or whose
+# candidate was never promoted, stays in the diff, so none of its Apple signing, Darwin Technician or
+# Station changes is dropped. Ordinary per-push test planning keeps the push base.
+PROMOTED_TAG = "releases-promoted"
+PROMOTED_VARIABLE = "ORBIT_PROMOTED_RELEASE_SHA256"
+BASELINE_KINDS = ("promoted", "push", "all")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_ZERO = re.compile(r"0+")
+
+
+class BaselineError(Exception):
+    """The trusted baseline is configured but cannot be trusted: selection must stop, not guess."""
+
+
+def promoted_asset(digest):
+    return f"orbit-release-manifest-{digest}.json"
+
+
+def fetch_promoted(digest, destination, repository=None):
+    """Download the promoted manifest by its digest and keep it only when its bytes have that digest."""
+    repository = repository or os.environ["GITHUB_REPOSITORY"]
+    name = promoted_asset(digest)
+    with tempfile.TemporaryDirectory() as folder:
+        gh("release", "download", PROMOTED_TAG, "--repo", repository, "--pattern", name, "--dir", folder)
+        data = (Path(folder) / name).read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise BaselineError(f"{name} on {PROMOTED_TAG} does not have the promotion digest {digest}")
+    Path(destination).write_bytes(data)
+    return data
+
+
+def compare_status(base, head):
+    """GitHub's comparison of `base...head`: identical, ahead, behind or diverged."""
+    return api(f"compare/{base}...{head}").get("status")
+
+
+def release_base(head, before, promoted_sha256, *, fetch, compare):
+    """The commit release and signing selection diff from, and why.
+
+    - A promotion digest is configured: the promoted manifest's source commit. Its bytes must have the
+      digest, it must be a production candidate, and its source commit must be HEAD or an ancestor of it.
+      Anything else refuses (BaselineError); there is no silent fallback once a promotion exists.
+    - No promotion yet: the push's `before` (kind `push`), or every release (kind `all`) without one.
+      CI never bootstraps a release on its own (release_manifest.py candidate --bootstrap is explicit).
+
+    `fetch(digest) -> bytes` and `compare(base, head) -> status` reach GitHub; tests pass stand-ins."""
+    if not (isinstance(head, str) and COMMIT.fullmatch(head)):
+        raise BaselineError(f"head {head!r} is not a full commit id")
+    promoted_sha256 = (promoted_sha256 or "").strip()
+    if not promoted_sha256:
+        if before and COMMIT.fullmatch(before) and not _ZERO.fullmatch(before):
+            return {"base": before, "kind": "push", "promoted_sha256": ""}
+        return {"base": "all", "kind": "all", "promoted_sha256": ""}
+    if not _SHA256.fullmatch(promoted_sha256):
+        raise BaselineError(f"{PROMOTED_VARIABLE} {promoted_sha256!r} is not a SHA-256")
+    data = fetch(promoted_sha256)
+    if hashlib.sha256(data).hexdigest() != promoted_sha256:
+        raise BaselineError(f"the promoted manifest does not have the promotion digest {promoted_sha256}")
+    try:
+        manifest = json.loads(data)
+    except ValueError as error:
+        raise BaselineError(f"the promoted manifest is not JSON: {error}") from error
+    if not isinstance(manifest, dict) or manifest.get("schema") != "orbit-release-manifest/1" \
+            or manifest.get("outcome") != "candidate":
+        raise BaselineError("the promoted manifest is not a production candidate (orbit-release-manifest/1)")
+    source = manifest.get("source_commit")
+    if not (isinstance(source, str) and COMMIT.fullmatch(source)):
+        raise BaselineError(f"the promoted manifest's source commit {source!r} is not a full commit id")
+    status = compare(source, head)
+    if status not in ("ahead", "identical"):
+        raise BaselineError(f"the promoted source commit {source} is not an ancestor of {head} "
+                            f"(GitHub compares it as {status!r}); refusing to select from it")
+    return {"base": source, "kind": "promoted", "promoted_sha256": promoted_sha256}
+
+
 def upload(repo, file, old, channel=MAIN):
     if old is not None and old["state"] == "starter":
         gh("api", "--method", "DELETE", f"repos/{repo}/releases/assets/{old['id']}")
@@ -1210,7 +1291,33 @@ def main():
         writer.add_argument("--rehearsal", action="store_true")
     guard = commands.add_parser("station-checks")
     guard.add_argument("sha")
+    baseline = commands.add_parser("release-base")
+    baseline.add_argument("head")
+    baseline.add_argument("--before", default="")
+    baseline.add_argument("--promoted-sha256", default="")
+    baseline.add_argument("--manifest-out", type=Path)
     args = parser.parse_args()
+    if args.command == "release-base":
+        def fetch(digest):
+            if args.manifest_out is None:
+                with tempfile.TemporaryDirectory() as folder:
+                    return fetch_promoted(digest, Path(folder) / "promoted.json")
+            return fetch_promoted(digest, args.manifest_out)
+        try:
+            found = release_base(args.head, args.before, args.promoted_sha256, fetch=fetch,
+                                 compare=compare_status)
+        except (BaselineError, subprocess.CalledProcessError, OSError, ValueError, KeyError) as error:
+            detail = getattr(error, "stderr", None) or error
+            print(f"::error::release baseline: {detail}", file=sys.stderr)
+            sys.exit(1)
+        if found["kind"] != "promoted":
+            print(f"::notice::No Hub promotion recorded yet ({PROMOTED_VARIABLE} is unset): release and "
+                  f"signing selection use the push base ({found['base']}). Only a successful Hub "
+                  "promotion sets the trusted baseline.", file=sys.stderr)
+        print(f"release_base={found['base']}")
+        print(f"release_base_kind={found['kind']}")
+        print(f"promoted_sha256={found['promoted_sha256']}")
+        return
     if args.command.startswith("station-"):
         try:
             if args.command == "station-checks":

@@ -378,7 +378,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(step["env"]["ORBIT_DNS_BUILD_COMMIT"], "${{ github.sha }}")
         self.assertEqual(step["env"]["ORBIT_GATEWAY_BUILD_COMMIT"], "${{ github.sha }}")
         self.assertIn('./assets/orbit-dns --version | grep -Fx "orbit-dns $GITHUB_SHA"', step["run"])
-        self.assertEqual(self.jobs["plan"]["outputs"]["dns_changed"], "${{ steps.plan.outputs.dns_changed }}")
+        self.assertEqual(self.jobs["plan"]["outputs"]["dns_changed"], "${{ steps.release_plan.outputs.dns_changed }}")
         for name in ("release-binaries", "publish"):
             self.assertIn("needs.plan.outputs.dns_changed == 'true'", self.jobs[name]["if"], name)
         # The macOS agent build follows the agent alone: orbit-dns has no Darwin build.
@@ -461,7 +461,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(list(graph.static_order())[-1], "main-deploy-ready")
 
     def test_every_check_job_runs_exactly_when_selected(self):
-        self.assertEqual(set(self.jobs) - {"plan", "required", "main-deploy-ready", gate.VERDICT_JOB},
+        self.assertEqual(set(self.jobs) - {"plan", "required", "main-deploy-ready", "release-candidate",
+                                           gate.VERDICT_JOB},
                          set(surfaces.CHECK_JOBS) | set(gate.RELEASE_JOBS) | set(gate.APPLE_SIGNING_JOBS))
         for job in surfaces.CHECK_JOBS:
             with self.subTest(job):
@@ -473,7 +474,9 @@ class WorkflowTests(unittest.TestCase):
         required = self.jobs["required"]
         self.assertEqual(required["name"], github.CHECK)
         self.assertEqual(required["if"], "always()")
-        self.assertEqual(set(required["needs"]), set(self.jobs) - {"required", "main-deploy-ready"})
+        # The release candidate needs Required checks; Required checks never needs it (no cycle).
+        self.assertEqual(set(required["needs"]),
+                         set(self.jobs) - {"required", "main-deploy-ready", "release-candidate"})
         steps = {step.get("name"): step for step in required["steps"]}
         verify = steps["Verify every stage"]
         self.assertEqual(verify["run"], "python3 tools/ci-plan/gate.py")
@@ -3305,7 +3308,9 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertEqual(
             set(wf["on"]["workflow_call"]["outputs"]),
-            {"station_attempt", "technician_attempt", "commander_attempt", "orbit_attempt"},
+            {"station_attempt", "technician_attempt", "commander_attempt", "orbit_attempt",
+             *(f"{target}_{key}" for target in ("station", "technician", "commander", "orbit")
+               for key in ("sha256", "artifact_id"))},
         )
 
         # 2. Execute the real "Require same run attempt" step scripts across publish, attest-*, verify-*.
@@ -3714,6 +3719,9 @@ class WorkflowTests(unittest.TestCase):
                     "GITHUB_OUTPUT": str(gh_out),
                     "RUNNER_TEMP": str(runner_temp),
                     "GH_TOKEN": "stub",
+                    # The producer digest release-agent-darwin reported for this attempt.
+                    "BUILD_SHA256": {"other_producer_digest": "e" * 64, "no_producer_digest": ""}.get(
+                        mutate, archive_sha),
                 }
                 proc = subprocess.run(["bash", "-c", tech_verify], cwd=work, env=env, capture_output=True, text=True)
                 verified_files = sorted(p.name for p in (work / "verified").iterdir()) if (work / "verified").exists() else []
@@ -3733,6 +3741,8 @@ class WorkflowTests(unittest.TestCase):
             "disallowed_orbit_key",
             "bad_sha256_file",
             "wrong_slsa_workflow",
+            "other_producer_digest",
+            "no_producer_digest",
         ):
             with self.subTest(technician_negative=bad):
                 proc, _ = run_technician(bad)
@@ -4914,3 +4924,110 @@ class StationWorkflowTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PromotedBaselineWorkflowTests(unittest.TestCase):
+    """7B-2: release and signing selection, the producer gates and the release candidate diff from the
+    last successful Hub promotion, while per-push test planning and partial-rerun rejection stay intact."""
+
+    def setUp(self):
+        self.ci = load("ci.yml")
+        self.jobs = self.ci["jobs"]
+        self.plan_steps = {step.get("id"): step for step in self.jobs["plan"]["steps"] if step.get("id")}
+
+    def test_per_push_test_planning_keeps_the_push_base(self):
+        plan_step = self.plan_steps["plan"]
+        self.assertEqual(plan_step["env"]["PUSH_BEFORE"], "${{ github.event.before }}")
+        self.assertIn("push) base=$PUSH_BEFORE ;;", plan_step["run"])
+        outputs = self.jobs["plan"]["outputs"]
+        for key in ("selected", "plan_digest", "proved", "tree", "base_tree", "packages"):
+            self.assertEqual(outputs[key], f"${{{{ steps.plan.outputs.{key} }}}}", key)
+
+    def test_release_outputs_come_from_the_promoted_baseline(self):
+        base = self.plan_steps["release_base"]
+        self.assertEqual(base["env"]["PROMOTED_SHA256"], "${{ vars.ORBIT_PROMOTED_RELEASE_SHA256 }}")
+        self.assertIn("tools/ci-plan/github.py release-base \"$GITHUB_SHA\"", base["run"])
+        self.assertEqual(github.PROMOTED_VARIABLE, "ORBIT_PROMOTED_RELEASE_SHA256")
+        outputs = self.jobs["plan"]["outputs"]
+        for key in ("releases", "gateway_changed", "agent_changed", "dns_changed"):
+            self.assertEqual(outputs[key], f"${{{{ steps.release_plan.outputs.{key} }}}}", key)
+        for key in ("release_base", "release_base_kind", "promoted_sha256"):
+            self.assertEqual(outputs[key], f"${{{{ steps.release_base.outputs.{key} }}}}", key)
+        apple = self.plan_steps["apple_signing_plan"]
+        self.assertNotIn("PUSH_BEFORE", apple["env"])
+        self.assertIn('apple_signing_plan.py "$RELEASE_BASE" --release-base-kind "$RELEASE_BASE_KIND"', apple["run"])
+        order = [step.get("id") for step in self.jobs["plan"]["steps"]]
+        self.assertLess(order.index("plan"), order.index("release_base"))
+        self.assertLess(order.index("release_base"), order.index("release_plan"))
+        self.assertLess(order.index("release_plan"), order.index("apple_signing_plan"))
+
+    def test_release_plan_copies_the_push_plan_without_a_promotion(self):
+        script = self.plan_steps["release_plan"]["run"]
+        env = {"RELEASE_BASE_KIND": "push", "RELEASE_BASE": "b" * 40, "PUSH_BEFORE": "b" * 40,
+               "PLAN_RELEASES": '["orbit-agent"]', "PLAN_GATEWAY_CHANGED": "false",
+               "PLAN_AGENT_CHANGED": "true", "PLAN_DNS_CHANGED": "false", "RUNNER_TEMP": "/nonexistent"}
+        for kind in ("push", "none", "all"):
+            with self.subTest(kind=kind):
+                status, outputs, _, log = run_step(script, env | {"RELEASE_BASE_KIND": kind})
+                self.assertEqual(status, 0, log)
+                self.assertEqual(outputs, 'releases=["orbit-agent"]\ngateway_changed=false\n'
+                                          'agent_changed=true\ndns_changed=false\n')
+
+    def test_producer_gates_read_the_promoted_release_outputs(self):
+        # The Linux assets/checksums, the Darwin Technician and the Apple signing inputs all gate on the
+        # plan job's release outputs, which now come from the promoted baseline.
+        self.assertIn("needs.plan.outputs.agent_changed == 'true'", self.jobs["release-agent-darwin"]["if"])
+        self.assertIn("needs.plan.outputs.dns_changed == 'true'", self.jobs["release-binaries"]["if"])
+        signing = self.jobs["apple-signing-inputs"]["with"]
+        self.assertEqual(signing["technician_build_sha256"], "${{ needs.release-agent-darwin.outputs.sha256 || '' }}")
+        self.assertEqual(self.jobs["release-agent-darwin"]["outputs"]["sha256"], "${{ steps.build.outputs.sha256 }}")
+        inputs = load("apple-signing-inputs.yml")["on"]["workflow_call"]["inputs"]
+        self.assertIn("technician_build_sha256", inputs)
+
+    def test_partial_rerun_rejection_is_preserved(self):
+        guard = next(step for step in self.jobs["publish"]["steps"]
+                     if step.get("name") == "Require same run attempt for release artifacts")
+        self.assertIn("Partial workflow rerun refused in Publish main builds", guard["run"])
+        status, *_ = run_step(guard["run"], {"BINARIES_ATTEMPT": "1", "DARWIN_ATTEMPT": "1", "AGENT_CHANGED": "true",
+                                            "GITHUB_RUN_ATTEMPT": "2"})
+        self.assertEqual(status, 1)
+
+    def test_release_candidate_has_no_cycle_with_required_checks(self):
+        job = self.jobs["release-candidate"]
+        self.assertIn("required", job["needs"])
+        self.assertNotIn("release-candidate", self.jobs["required"]["needs"])
+        self.assertNotIn("release-candidate", self.jobs["main-deploy-ready"]["needs"])
+        self.assertIn("needs.required.result == 'success'", job["if"])
+        self.assertIn("needs.plan.outputs.release_base_kind == 'promoted'", job["if"])
+        self.assertEqual(job["permissions"], {"contents": "read", "actions": "read"})
+        steps = {step.get("name"): step for step in job["steps"]}
+        upload = steps["Upload the candidate"]
+        self.assertEqual(upload["with"]["name"], "release-candidate-${{ github.run_id }}-${{ github.run_attempt }}")
+        self.assertIn("steps.prepare.outcome == 'success'", upload["if"])
+        self.assertIn("release_manifest.py prepare", steps["Check the candidate is complete"]["run"])
+        self.assertIn("--promoted-sha256 \"$PROMOTED_SHA256\"", steps["Fetch the promoted manifest"]["run"])
+
+    def test_release_candidate_refuses_mixed_attempts(self):
+        guard = next(step for step in self.jobs["release-candidate"]["steps"]
+                     if step.get("name") == "Require one run attempt for every producer")["run"]
+        good = {"GITHUB_RUN_ATTEMPT": "2", "PLAN_ATTEMPT": "2", "BINARIES_RESULT": "success",
+                "BINARIES_ATTEMPT": "2", "DARWIN_RESULT": "skipped", "DARWIN_ATTEMPT": "",
+                "STATION_ATTEMPT": "2", "TECHNICIAN_ATTEMPT": "", "COMMANDER_ATTEMPT": "", "ORBIT_ATTEMPT": ""}
+        status, _, _, log = run_step(guard, good)
+        self.assertEqual(status, 0, log)
+        for key, value in (("PLAN_ATTEMPT", "1"), ("BINARIES_ATTEMPT", "1"), ("STATION_ATTEMPT", "1"),
+                           ("BINARIES_ATTEMPT", "")):
+            with self.subTest(key=key, value=value):
+                status, _, summary, _ = run_step(guard, good | {key: value})
+                self.assertEqual(status, 1)
+                self.assertIn("Partial Workflow Rerun Refused", summary)
+        status, _, _, log = run_step(guard, good | {"DARWIN_RESULT": "success", "DARWIN_ATTEMPT": "1"})
+        self.assertEqual(status, 1, log)
+
+    def test_station_linux_selects_from_the_promoted_baseline(self):
+        station = load("station-linux.yml")
+        select = next(step for step in station["jobs"]["plan"]["steps"] if step.get("id") == "select")
+        self.assertEqual(select["env"]["PROMOTED_SHA256"], "${{ vars.ORBIT_PROMOTED_RELEASE_SHA256 }}")
+        self.assertIn("tools/ci-plan/github.py release-base \"$GITHUB_SHA\" --before \"$PUSH_BEFORE\"", select["run"])
+        self.assertIn('station.py select "$base"', select["run"])
+        self.assertNotIn("base=$PUSH_BEFORE", select["run"])

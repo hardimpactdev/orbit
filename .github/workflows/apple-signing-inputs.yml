@@ -2,14 +2,17 @@ name: Apple signing inputs
 
 # Builds, attests, and verifies unsigned macOS signing-input artifacts ONLY when called by
 # `.github/workflows/ci.yml` on a green `push` to protected `refs/heads/main` on
-# `hardimpactdev/orbit`, and ONLY for targets affected by that push:
+# `hardimpactdev/orbit`, and ONLY for targets affected since the trusted release baseline: the source
+# commit of the last successful Hub promotion (`github.py release-base`), never the previous push's
+# `before`, so a failed or unpromoted earlier push cannot drop a Mac target's signing input:
 #
 # - Station (`station-darwin-arm64`, automatic signing enabled): builds the exact official
 #   unsigned `Conn Server.app` ZIP and JSON manifest (per `conn-server-release.yml`, with
 #   `tag: null` and `PUBLISH_APPROVED` unchanged at `false`).
 # - Darwin Technician (`technician-darwin-arm64`, automatic signing enabled): reuses the exact
-#   `orbit-agent-<sha>-darwin-arm64.tar.gz` bytes already built by `ci.yml`'s
-#   `release-agent-darwin` job (no duplicate build, no `.sha256` inside the verified artifact).
+#   `orbit-agent-<sha>-darwin-arm64.zip` bytes already built by `ci.yml`'s
+#   `release-agent-darwin` job (no duplicate build, no `.sha256` inside the verified artifact),
+#   bound to that job's attempt (`technician_build_attempt`) and SHA-256 (`technician_build_sha256`).
 # - Commander Desktop (`commander-darwin-arm64`, verified eligible pinned input; Hub signing
 #   activation remains gated pending real same-team Mac end-to-end guest proof): packages
 #   official unsigned `Conn GPUI.app` (`CONN_WEB_OFFICIAL_RELEASE=1`) via
@@ -58,6 +61,10 @@ on:
         description: Run attempt of ci.yml release-agent-darwin (must equal current attempt)
         type: string
         default: ""
+      technician_build_sha256:
+        description: SHA-256 of the unsigned zip ci.yml release-agent-darwin built in this attempt (the signing input must be exactly these bytes)
+        type: string
+        default: ""
     outputs:
       station_attempt:
         description: Run attempt in which Verify Station unsigned provenance succeeded
@@ -71,6 +78,33 @@ on:
       orbit_attempt:
         description: Run attempt in which Verify Orbit unsigned provenance succeeded
         value: ${{ jobs.verify-orbit.outputs.run_attempt }}
+      # The verified unsigned signing inputs, bound to their payload digests and artifact IDs, for
+      # ci.yml's release candidate (release_manifest.py prepare). They stay signing inputs: never
+      # signed distributables, which only the Hub's signing produces.
+      station_sha256:
+        description: SHA-256 of the verified unsigned Station ZIP
+        value: ${{ jobs.verify-station.outputs.zip_sha256 }}
+      station_artifact_id:
+        description: Artifact ID of the verified Station signing input
+        value: ${{ jobs.verify-station.outputs.artifact_id }}
+      technician_sha256:
+        description: SHA-256 of the verified unsigned Darwin Technician ZIP (equals technician_build_sha256)
+        value: ${{ jobs.verify-technician.outputs.archive_sha256 }}
+      technician_artifact_id:
+        description: Artifact ID of the verified Darwin Technician signing input
+        value: ${{ jobs.verify-technician.outputs.artifact_id }}
+      commander_sha256:
+        description: SHA-256 of the verified unsigned Commander ZIP (pinned CEF release only)
+        value: ${{ jobs.verify-commander.outputs.zip_sha256 }}
+      commander_artifact_id:
+        description: Artifact ID of the verified Commander signing input (empty for unpinned-bootstrap builds)
+        value: ${{ jobs.verify-commander.outputs.artifact_id }}
+      orbit_sha256:
+        description: SHA-256 of the verified unsigned Orbit ZIP
+        value: ${{ jobs.verify-orbit.outputs.zip_sha256 }}
+      orbit_artifact_id:
+        description: Artifact ID of the verified Orbit signing input
+        value: ${{ jobs.verify-orbit.outputs.artifact_id }}
 
 permissions: {}
 
@@ -879,6 +913,8 @@ jobs:
           path: stage
 
       - name: Isolate and verify Darwin Technician archive
+        env:
+          BUILD_SHA256: ${{ inputs.technician_build_sha256 }}
         run: |
           set -euo pipefail
           archive="orbit-agent-$GITHUB_SHA-darwin-arm64.zip"
@@ -891,6 +927,12 @@ jobs:
             exit 1
           fi
           (cd stage && sha256sum --check --strict "$archive.sha256")
+          # Bound to the producer: exactly the bytes release-agent-darwin built in this attempt.
+          actual_sha256="$(sha256sum "stage/$archive" | cut -d ' ' -f 1)"
+          if [[ ! "$BUILD_SHA256" =~ ^[0-9a-f]{64}$ || "$actual_sha256" != "$BUILD_SHA256" ]]; then
+            echo "::error::$archive has SHA-256 $actual_sha256, not the release-agent-darwin build '${BUILD_SHA256:-missing}' of this attempt"
+            exit 1
+          fi
           mkdir -p unsigned
           cp "stage/$archive" "unsigned/$archive"
           python3 -I - "unsigned/$archive" "$GITHUB_SHA" <<'PY'
@@ -1019,6 +1061,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TARGET: technician-darwin-arm64
+          BUILD_SHA256: ${{ inputs.technician_build_sha256 }}
         run: |
           set -euo pipefail
           archive="orbit-agent-$GITHUB_SHA-darwin-arm64.zip"
@@ -1031,6 +1074,11 @@ jobs:
             exit 1
           fi
           (cd stage && sha256sum --check --strict "$archive.sha256")
+          actual_sha256="$(sha256sum "stage/$archive" | cut -d ' ' -f 1)"
+          if [[ ! "$BUILD_SHA256" =~ ^[0-9a-f]{64}$ || "$actual_sha256" != "$BUILD_SHA256" ]]; then
+            echo "::error::$archive has SHA-256 $actual_sha256, not the release-agent-darwin build '${BUILD_SHA256:-missing}' of this attempt"
+            exit 1
+          fi
           mkdir -p verified
           cp "stage/$archive" "verified/$archive"
           actual="$(find verified -mindepth 1 -maxdepth 1 -type f -printf '%f\n')"

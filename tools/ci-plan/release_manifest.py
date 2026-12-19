@@ -4,6 +4,15 @@
         --evidence <evidence.json> --run-id <id> --run-attempt <n> --repository <owner/name> \\
         --workflow <path> (--promoted <manifest.json> --promoted-sha256 <hex> | --bootstrap) \\
         [--cargo dev/cargo.sh] [--candidate <commit>] [--out <candidate.json>]
+    python3 tools/ci-plan/release_manifest.py prepare --promoted <manifest.json> --promoted-sha256 <hex> \\
+        --assets <dir> [--signing-inputs <inputs.json>] [--version <x.y.z>] --run-id <id> --run-attempt <n> \\
+        --repository <owner/name> --workflow <path> --out-dir <dir>
+
+`prepare` is what ci.yml's Release candidate job runs after Required checks: it plans from the promoted
+baseline, collects this attempt's verified producers into `orbit-release-builds/1` (Linux builds-main
+assets with matching checksums, and unsigned Apple signing inputs whose references say so, never signed
+distributables), refuses an incomplete candidate, and writes builds.json, draft.json (what compatibility
+evidence must cover) and summary.json. `candidate` then emits the manifest once that evidence exists.
 
 `release_preview.py` (the dry run) and the production candidate share one set of rules, defined here: the
 diff from the trusted baseline's source commit, the recipe binding, complete per-platform artifact
@@ -59,6 +68,7 @@ MANIFEST_SCHEMA = "orbit-release-manifest/1"
 EVIDENCE_SCHEMA = "orbit-compatibility-evidence/1"
 BUILDS_SCHEMA = "orbit-release-builds/1"
 SUMMARY_SCHEMA = "orbit-release-candidate-summary/1"
+DRAFT_SCHEMA = "orbit-release-candidate-draft/1"
 # The generated document the Hub serves, and the exporter inputs it is generated from
 # (surfaces.DOCUMENT_SOURCES). The exporter runs in the contracts workspace.
 DOCUMENT = "docs/openapi.json"
@@ -635,11 +645,21 @@ def bootstrap_plan(root: Path, candidate: str, components: dict) -> dict:
                          for proof in BASELINE_PROOFS]}
 
 
-def candidate(root: Path, *, version: str, builds_path: Path | None, evidence_path: Path | None, run: dict,
-              promoted_path: Path | None = None, promoted_sha256: str | None = None, bootstrap: bool = False,
-              candidate_commit: str = "HEAD", select=None, components=None, export=None) -> dict:
-    """The production candidate manifest and how it was derived, as a JSON-safe dict:
-    `{"manifest": <candidate or None>, "summary": {...}}`. Identical inputs give identical bytes."""
+def next_version(prior: dict | None) -> str:
+    """The version CI proposes: the next patch after the promoted release's, so it is never reused."""
+    if prior is None:
+        raise ManifestError("the first release has no predecessor to count from; pass --version")
+    major, minor, patch = (int(part) for part in prior["version"].split("-")[0].split("."))
+    return f"{major}.{minor}.{patch + 1}"
+
+
+def prepare(root: Path, *, version: str | None, builds: dict | None, run: dict,
+            promoted_path: Path | None = None, promoted_sha256: str | None = None, bootstrap: bool = False,
+            candidate_commit: str = "HEAD", select=None, components=None, export=None) -> dict:
+    """Everything of a candidate except its evidence: the verified predecessor, the plan, the summary and,
+    when there is a release, the version and complete artifacts (this attempt's builds plus every promoted
+    entry carried forward). `version=None` takes `next_version` of the promoted release. `builds` is the
+    parsed builds document, a function of the version that returns it, or None to stop after planning."""
     select, components = default_selector(select, components)
     root = Path(root).resolve()
     run = verify_run(run, "run")
@@ -662,9 +682,13 @@ def candidate(root: Path, *, version: str, builds_path: Path | None, evidence_pa
                "selection": plan["selection"], "recipe_changed": plan["recipe_changed"],
                "recipe_packages": plan["changes"], "required": plan["required"],
                "rebuild": sorted(affected), "carry": sorted(set(components) - set(affected))}
+    prepared = {"head": head, "prior": prior, "digest": digest, "plan": plan, "run": run,
+                "summary": summary, "version": None, "artifacts": None}
     if not affected and not plan["recipe_changed"]:
-        return {"manifest": None,
-                "summary": summary | {"kind": "none", "reason": "no recipe change and no shipped change"}}
+        prepared["summary"] = summary | {"kind": "none", "reason": "no recipe change and no shipped change"}
+        return prepared
+    if version is None:
+        version = next_version(prior)
     refusal = release_version(version)
     if refusal:
         raise ManifestError(f"version {version!r} {refusal}")
@@ -672,8 +696,55 @@ def candidate(root: Path, *, version: str, builds_path: Path | None, evidence_pa
         used = {prior["version"], *(entry["version"] for entry in prior["artifacts"].values())}
         if version in used:
             raise ManifestError(f"version {version} was already used by the promoted release")
-    builds, _ = read_json(builds_path, "builds")
+    prepared["version"] = version
+    if builds is None:
+        return prepared
+    if callable(builds):
+        builds = builds(version)
+    prepared["builds"] = builds
     rebuilt = verified_builds(builds, head, run, affected, version, components)
+    prepared["artifacts"] = carry_forward(prior["artifacts"], rebuilt) if prior else rebuilt
+    return prepared
+
+
+def draft(root: Path, prepared: dict) -> dict:
+    """What compatibility evidence must cover before the candidate can be emitted: the exact recipe,
+    every artifact digest and every required check, bound to this source, predecessor and attempt."""
+    prior, head = prepared["prior"], prepared["head"]
+    return {
+        "schema": DRAFT_SCHEMA,
+        "version": prepared["version"],
+        "source_commit": head,
+        "source_tree": tree(root, head),
+        "previous": None if prior is None else {
+            "manifest_sha256": prepared["digest"], "version": prior["version"],
+            "source_commit": prior["source_commit"]},
+        "recipe": prepared["plan"]["recipe"],
+        "artifacts": prepared["artifacts"],
+        "required": prepared["plan"]["required"],
+        "provenance": prepared["run"],
+    }
+
+
+def candidate(root: Path, *, version: str, builds_path: Path | None, evidence_path: Path | None, run: dict,
+              promoted_path: Path | None = None, promoted_sha256: str | None = None, bootstrap: bool = False,
+              candidate_commit: str = "HEAD", select=None, components=None, export=None) -> dict:
+    """The production candidate manifest and how it was derived, as a JSON-safe dict:
+    `{"manifest": <candidate or None>, "summary": {...}}`. Identical inputs give identical bytes."""
+    root = Path(root).resolve()
+
+    def load_builds():
+        return read_json(builds_path, "builds")[0]
+
+    prepared = prepare(root, version=version, builds=None, run=run, promoted_path=promoted_path,
+                       promoted_sha256=promoted_sha256, bootstrap=bootstrap,
+                       candidate_commit=candidate_commit, select=select, components=components, export=export)
+    if prepared["version"] is None:
+        return {"manifest": None, "summary": prepared["summary"]}
+    select, components = default_selector(select, components)
+    head, prior, plan, run = prepared["head"], prepared["prior"], prepared["plan"], prepared["run"]
+    affected = plan["affected"]
+    rebuilt = verified_builds(load_builds(), head, run, affected, version, components)
     artifacts = carry_forward(prior["artifacts"], rebuilt) if prior else rebuilt
     proposed = {"recipe": plan["recipe"], "artifacts": artifacts}
     evidence, evidence_digest = read_json(evidence_path, "compatibility evidence")
@@ -690,15 +761,79 @@ def candidate(root: Path, *, version: str, builds_path: Path | None, evidence_pa
         "source_tree": tree(root, head),
         "bootstrap": bootstrap,
         "previous": None if prior is None else {
-            "manifest_sha256": digest, "version": prior["version"], "source_commit": prior["source_commit"]},
+            "manifest_sha256": prepared["digest"], "version": prior["version"],
+            "source_commit": prior["source_commit"]},
         "recipe": plan["recipe"],
         "artifacts": artifacts,
         "provenance": run,
         "evidence_sha256": evidence_digest,
     }
     kind = "bootstrap" if bootstrap else "artifacts" if affected else "recipe-only"
-    return {"manifest": manifest, "summary": summary | {"kind": kind, "version": version,
-                                                         "manifest_sha256": sha256(canonical(manifest))}}
+    return {"manifest": manifest, "summary": prepared["summary"] | {
+        "kind": kind, "version": version, "manifest_sha256": sha256(canonical(manifest))}}
+
+
+# What a CI attempt built, as an orbit-release-builds/1 document.
+
+# Linux builds published to builds-main by `publish` (github.py ASSET names), by artifact.
+LINUX_ASSETS = {
+    "hub-linux-x86_64": "orbit-gateway-{sha}-linux-x86_64",
+    "technician-linux-x86_64": "orbit-agent-{sha}-linux-x86_64.tar.gz",
+    "dns-linux-x86_64": "orbit-dns-{sha}-linux-x86_64",
+}
+# Unsigned Apple signing inputs verified by apple-signing-inputs.yml, by artifact. They are never the
+# signed distributables: their references say so (SIGNING_INPUT_REF), and the Hub's signing replaces them.
+SIGNING_INPUT_TARGETS = ("station-darwin-arm64", "technician-darwin-arm64", "commander-darwin-arm64",
+                         "orbit-darwin-arm64")
+SIGNING_INPUT_REF = "apple-signing-input:"
+
+
+def collect_builds(directory: Path, *, candidate: str, run: dict, version: str, repository: str,
+                   signing_inputs: dict | None = None) -> dict:
+    """The builds document of this attempt: each Linux asset of `directory` (with its `.sha256` sidecar,
+    which must match its bytes) and each verified Apple signing input, all at the candidate commit and
+    from this run's attempt. A signing input from another attempt is refused (mixed run attempts)."""
+    run = verify_run(run, "run")
+    directory = Path(directory)
+    artifacts = {}
+    for name, pattern in LINUX_ASSETS.items():
+        asset = pattern.format(sha=candidate)
+        path = directory / asset
+        if not path.exists():
+            continue
+        if path.is_symlink() or not path.is_file():
+            raise ManifestError(f"builds: {asset} is not a regular file")
+        sidecar = directory / f"{asset}.sha256"
+        try:
+            recorded = sidecar.read_text().split()
+        except OSError as error:
+            raise ManifestError(f"builds: {asset} has no .sha256 sidecar") from error
+        digest = sha256(path.read_bytes())
+        if len(recorded) != 2 or recorded != [digest, asset]:
+            raise ManifestError(f"builds: {asset}.sha256 does not match its bytes")
+        ref = f"https://github.com/{repository}/releases/download/builds-main/{asset}@sha256:{digest}"
+        artifacts[name] = {"version": version, "ref": ref, "sha256": digest, "source_commit": candidate,
+                           "run_id": run["run_id"], "run_attempt": run["run_attempt"]}
+    for name, record in sorted((signing_inputs or {}).items()):
+        if name not in SIGNING_INPUT_TARGETS:
+            raise ManifestError(f"builds: {name!r} is not an Apple signing-input target")
+        if not record:
+            continue
+        if not isinstance(record, dict) or set(record) != {"sha256", "artifact_id", "run_attempt"}:
+            raise ManifestError(f"builds: signing input {name} must be exactly sha256, artifact_id, run_attempt")
+        if str(record["run_attempt"]) != str(run["run_attempt"]):
+            raise ManifestError(f"builds: signing input {name} was verified in attempt {record['run_attempt']!r}, "
+                                f"not {run['run_attempt']} (mixed run attempts)")
+        if not (isinstance(record["sha256"], str) and SHA.fullmatch(record["sha256"])):
+            raise ManifestError(f"builds: signing input {name} has no SHA-256")
+        if not re.fullmatch(r"[1-9][0-9]*", str(record["artifact_id"])):
+            raise ManifestError(f"builds: signing input {name} has no artifact id")
+        ref = (f"{SIGNING_INPUT_REF}https://github.com/{repository}/actions/runs/{run['run_id']}/artifacts/"
+               f"{record['artifact_id']}@sha256:{record['sha256']}")
+        artifacts[name] = {"version": version, "ref": ref, "sha256": record["sha256"],
+                           "source_commit": candidate, "run_id": run["run_id"],
+                           "run_attempt": run["run_attempt"]}
+    return {"schema": BUILDS_SCHEMA, "source_commit": candidate, "run": run, "artifacts": artifacts}
 
 
 def main(argv=None) -> int:
@@ -711,28 +846,67 @@ def main(argv=None) -> int:
     emit.add_argument("--promoted", type=Path, help="the manifest of the last successful Hub promotion")
     emit.add_argument("--promoted-sha256", help="the promotion digest the promoted manifest must match")
     emit.add_argument("--bootstrap", action="store_true", help="the first release: no promoted manifest yet")
-    emit.add_argument("--repository", default="", help="owner/name of the repository CI runs in")
-    emit.add_argument("--workflow", default="", help="the workflow file that builds the candidate")
-    emit.add_argument("--run-id", type=int, default=0, help="the CI run id")
-    emit.add_argument("--run-attempt", type=int, default=0, help="the CI run attempt")
-    emit.add_argument("--candidate", default="HEAD", help="the candidate commit (the clean checkout's HEAD)")
-    emit.add_argument("--cargo", default="cargo", help="cargo for the exporter check (e.g. dev/cargo.sh)")
     emit.add_argument("--out", type=Path, help="where to write the candidate manifest, when there is one")
+    ready = commands.add_parser("prepare", help="CI: assemble this attempt's builds and check the candidate "
+                                                "is complete; emit the draft its evidence must cover")
+    ready.add_argument("--promoted", type=Path, required=True, help="the manifest of the last Hub promotion")
+    ready.add_argument("--promoted-sha256", required=True, help="the promotion digest it must match")
+    ready.add_argument("--assets", type=Path, required=True, help="this attempt's downloaded release assets")
+    ready.add_argument("--signing-inputs", type=Path,
+                       help="JSON: verified Apple signing inputs by target (sha256, artifact_id, run_attempt)")
+    ready.add_argument("--version", help="the release version (default: next patch of the promoted one)")
+    ready.add_argument("--out-dir", type=Path, required=True)
+    for command in (emit, ready):
+        command.add_argument("--repository", default="", help="owner/name of the repository CI runs in")
+        command.add_argument("--workflow", default="", help="the workflow file that builds the candidate")
+        command.add_argument("--run-id", type=int, default=0, help="the CI run id")
+        command.add_argument("--run-attempt", type=int, default=0, help="the CI run attempt")
+        command.add_argument("--candidate", default="HEAD", help="the candidate commit (the clean checkout's HEAD)")
+        command.add_argument("--cargo", default="cargo", help="cargo for the exporter check (e.g. dev/cargo.sh)")
     args = parser.parse_args(argv)
     run = {"repository": args.repository, "workflow": args.workflow, "run_id": args.run_id,
            "run_attempt": args.run_attempt}
     try:
         root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel").decode().strip())
+        export = lambda root: exporter_check(root, args.cargo)  # noqa: E731
+        if args.command == "prepare":
+            return prepare_main(root, args, run, export)
         result = candidate(root, version=args.version, builds_path=args.builds, evidence_path=args.evidence,
                            run=run, promoted_path=args.promoted, promoted_sha256=args.promoted_sha256,
-                           bootstrap=args.bootstrap, candidate_commit=args.candidate,
-                           export=lambda root: exporter_check(root, args.cargo))
+                           bootstrap=args.bootstrap, candidate_commit=args.candidate, export=export)
     except ManifestError as error:
         print(f"release candidate refused: {error}", file=sys.stderr)
         return 1
     if result["manifest"] is not None and args.out:
         args.out.write_bytes(canonical(result["manifest"]))
     sys.stdout.buffer.write(canonical(result["summary"]))
+    return 0
+
+
+def prepare_main(root: Path, args, run: dict, export) -> int:
+    """`prepare`: plan from the promoted baseline, collect this attempt's builds, refuse an incomplete
+    candidate, and write builds.json, draft.json and summary.json (only summary.json when there is no
+    release). Raises ManifestError on any refusal."""
+    head = commit(root, args.candidate)
+    signing = {}
+    if args.signing_inputs is not None:
+        signing, _ = read_json(args.signing_inputs, "signing inputs")
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    prepared = prepare(root, version=args.version, run=run, promoted_path=args.promoted,
+                       promoted_sha256=args.promoted_sha256, candidate_commit=head, export=export,
+                       builds=lambda version: collect_builds(args.assets, candidate=head, run=run, version=version,
+                                                             repository=run["repository"], signing_inputs=signing))
+    if prepared["version"] is None:
+        (args.out_dir / "summary.json").write_bytes(canonical(prepared["summary"]))
+        sys.stdout.buffer.write(canonical(prepared["summary"]))
+        return 0
+    builds = prepared["builds"]
+    summary = prepared["summary"] | {"kind": "artifacts" if prepared["plan"]["affected"] else "recipe-only",
+                                     "version": prepared["version"], "complete": True}
+    (args.out_dir / "builds.json").write_bytes(canonical(builds))
+    (args.out_dir / "draft.json").write_bytes(canonical(draft(root, prepared)))
+    (args.out_dir / "summary.json").write_bytes(canonical(summary))
+    sys.stdout.buffer.write(canonical(summary))
     return 0
 
 
