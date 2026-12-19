@@ -13,12 +13,29 @@ curl -s -X POST "$GATEWAY/api/v1/tasks" \
   -d '{ "project": "acme", "title": "Add health endpoint" }'
 ```
 
+Save a Backlog draft that is safe to retry:
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/tasks" \
+  -H "Content-Type: application/json" \
+  -d '{ "project_id": 7, "title": "Add health endpoint", "brief": "Draft.",
+        "submission_id": "0193f6d2-7a41-7c3e-9a55-3f1c2b7d8e90",
+        "repo": "acme/shop", "base_ref": "main",
+        "base_commit": "0123456789abcdef0123456789abcdef01234567",
+        "excluded_changes": ["Leave the deploy config alone."],
+        "source_link": "conn:thread/0193f6d2" }'
+```
+
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **Created in `todo`**: A task created with `status: todo` meets the todo brief contract and starts at once, without [`task:start`](/api/task/start): see [entering `todo`](/api/task/start#behavior). A task that cannot start is refused, and nothing is created. A new brief is version 1 with no verdict, so a task created in `todo` is refused `409 tasks.brief_review_required`: create it in `backlog`, approve its brief with [`task:brief-review`](/api/task/brief-review), then move it with [`task:update`](/api/task/update).
 - **Execution mode**: Defaults to `mode: automated`. Set `mode: interactive` to opt into user-directed interactive turns, on a macOS runner when one is set, otherwise on a restricted Linux copy with a private preview for a web-serving Project (see [`task:start`](/api/task/start)). Interactive tasks take their own deliverables, never subtasks.
+- **Backlog draft**: A top-level task can carry where its brief came from: `repo` (the Project's GitHub repository, `owner/name`), `base_ref` with the full lower-case `base_commit` it pointed to, `excluded_changes`, and `source_link`, a private opaque reference to its source, such as a Conn thread. A draft is saved in `backlog` with no start, even when its `todo_readiness` is not ready, and its own deliverables and subtasks still exclude each other. `task:show` and `task:list` return it as `provenance`, and show `source_link` only to a caller with Gateway access. `base_ref` and `base_commit` are provenance only: they do not pin the task's checkout.
+- **Source link**: A source link holds only letters, digits and `. _ ~ : / -`, so it carries no credentials, query tokens or transcript text, and it authorizes nothing. Saving a draft with a source link needs Gateway access, so a task instance cannot submit one (`403 node_access.required`).
+- **Repository**: A `repo` other than the Project's GitHub repository, compared without case, is refused `422 tasks.repository_mismatch`.
+- **Retries**: `submission_id` is a non-nil UUID the caller picks once per draft. It is scoped to the calling node. A retry with the same request, sequential or concurrent, answers `201` with the task the first request created and creates nothing. The same `submission_id` with another request is refused `409 tasks.submission_conflict`, and its `details.task_id` names the first task. Omitted, `task:create` behaves as before.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-create` when `tasks` is enabled.
 
 ## Error codes
@@ -27,4 +44,6 @@ curl -s -X POST "$GATEWAY/api/v1/tasks" \
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
 | `409` | `extension.disabled` or conflict | The `tasks` extension switch is off, or a task state conflict occurred. |
+| `409` | `tasks.submission_conflict` | The `submission_id` was already used for a different request. |
 | `422` | `validation.failed` | Missing or invalid task fields. |
+| `422` | `tasks.repository_mismatch` | `repo` is not the Project's GitHub repository. |

@@ -23146,7 +23146,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Use `project_id` to create a task or `parent_id` to append a subtask. Tasks start in backlog by default. To enter todo, provide task deliverables or at least two subtasks with deliverables and a Slice section on each open subtask. The task brief needs Problem, Expected outcome, and Guardrails sections with list items. Use a command deliverable on the task or each open subtask, or add a Proof section with a list item. Resolve all `<Owner:` markers before moving to todo. A new task's brief is version 1 with no verdict, so a task created in todo is refused `409 tasks.brief_review_required`: create it in backlog, approve it with task:brief-review, then move it to todo.",
+        "description": "Use `project_id` to create a task or `parent_id` to append a subtask. Tasks start in backlog by default. To enter todo, provide task deliverables or at least two subtasks with deliverables and a Slice section on each open subtask. The task brief needs Problem, Expected outcome, and Guardrails sections with list items. Use a command deliverable on the task or each open subtask, or add a Proof section with a list item. Resolve all `<Owner:` markers before moving to todo. A new task's brief is version 1 with no verdict, so a task created in todo is refused `409 tasks.brief_review_required`: create it in backlog, approve it with task:brief-review, then move it to todo. A top-level task can also be saved as a Backlog draft with provenance (`repo`, `base_ref` with `base_commit`, `excluded_changes`, `source_link`) and a caller-scoped `submission_id`. A draft stays in backlog, even when its `todo_readiness` is not ready, and nothing starts it. A `repo` other than the Project's GitHub repository is refused `422 tasks.repository_mismatch`. A draft with a `source_link` needs Gateway access (`403 node_access.required`), so a task instance cannot submit one. The same caller retrying a `submission_id` with the same request gets the task the first request created; the same `submission_id` with another request is refused `409 tasks.submission_conflict`.",
         "requestBody": {
           "required": true,
           "content": {
@@ -23255,6 +23255,45 @@
                       null
                     ],
                     "description": "Execution mode for a top-level task. Defaults to automated; interactive requires a macOS runner at start and takes its own deliverables without subtasks."
+                  },
+                  "submission_id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "A non-nil UUID that makes a top-level create retry-safe. It is scoped to the calling node: a retry with the same normalized request answers the task the first one created, and the same ID with another request is refused `409 tasks.submission_conflict`. A request with a submission ID is saved in backlog."
+                  },
+                  "repo": {
+                    "type": "string",
+                    "maxLength": 200,
+                    "pattern": "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$",
+                    "description": "Provenance: the GitHub repository (`owner/name`) the brief was written for. It must be the Project's own repository, compared without case (`422 tasks.repository_mismatch`)."
+                  },
+                  "base_ref": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255,
+                    "description": "Provenance: the branch or ref the brief was written against. Required with `base_commit`. Stored only; it does not pin the task's checkout."
+                  },
+                  "base_commit": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{40}$",
+                    "description": "Provenance: the full 40-character lower-case commit SHA `base_ref` pointed to. Required with `base_ref`."
+                  },
+                  "excluded_changes": {
+                    "type": "array",
+                    "maxItems": 50,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 500
+                    },
+                    "description": "Provenance: changes the work must not make."
+                  },
+                  "source_link": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "pattern": "^[A-Za-z0-9._~:/-]+$",
+                    "description": "Provenance: a private opaque reference to where the brief came from, such as a Conn thread. It holds no credentials or text and authorizes nothing. Recording one needs Gateway access, and only a caller with Gateway access reads it back."
                   }
                 },
                 "additionalProperties": false,
@@ -23337,10 +23376,17 @@
             }
           },
           "403": {
-            "$ref": "#/components/responses/Forbidden"
+            "description": "The caller lacks Gateway access, or a draft with a `source_link` comes from a caller without Gateway access (`node_access.required`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           },
           "409": {
-            "description": "The extension is off or the parent cannot accept subtasks.",
+            "description": "The extension is off, the parent cannot accept subtasks, or the `submission_id` was used for another request (`tasks.submission_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -23350,7 +23396,7 @@
             }
           },
           "422": {
-            "description": "Invalid task fields or readiness requirements. Field errors use `validation_failed`.",
+            "description": "Invalid task fields or readiness requirements, or a `repo` that is not the Project's repository (`tasks.repository_mismatch`). Field errors use `validation_failed`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -36090,7 +36136,8 @@
           "brief_review",
           "ready_at",
           "start_waiting",
-          "archived_at"
+          "archived_at",
+          "provenance"
         ],
         "properties": {
           "id": {
@@ -36241,6 +36288,59 @@
           },
           "brief_review": {
             "$ref": "#/components/schemas/TaskBriefReview"
+          },
+          "provenance": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "repo",
+                  "base_ref",
+                  "base_commit",
+                  "excluded_changes",
+                  "source_link"
+                ],
+                "properties": {
+                  "repo": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "base_ref": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "base_commit": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "pattern": "^[0-9a-f]{40}$"
+                  },
+                  "excluded_changes": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "source_link": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "description": "Shown only to a caller with Gateway access, and null otherwise."
+                  }
+                },
+                "additionalProperties": false
+              }
+            ],
+            "description": "Where a Backlog draft's brief came from, recorded by `task:create`; null for a task created without provenance."
           },
           "ready_at": {
             "type": [
