@@ -2532,6 +2532,11 @@ async fn attention(task: i64, agent: i64, reason: AttentionReason) -> HostResult
         }
         // Flagged by the active-turn probe, never by an agent's event.
         AttentionReason::NodeOffline => (AgentState::Failed, crate::retries::NODE_OFFLINE_MESSAGE),
+        // Flagged by an end that kept the task Instance, never by an agent's event.
+        AttentionReason::UnsavedWork => (
+            AgentState::Idle,
+            "The task Instance was kept for its unsaved work.",
+        ),
     };
     flag_agent(task, agent, state, reason, message).await
 }

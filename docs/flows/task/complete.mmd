@@ -1,7 +1,6 @@
 sequenceDiagram
   %% command: task:complete
   %% kind: tasks.complete
-  %% not built yet: cancelling a task whose Instance is parked (see `task/park-and-wake`) without waking it, except for the Project's teardown steps; completing one takes no usage reading and does not wake it
   %% not built yet: the refusal of a task whose pull request has not merged (`409 tasks.not_merged`); today `task:complete` accepts any `waiting_for_review` task, first publishes the approved commit when the task has not published it yet (the default `review_before_pr` mode), then destroys the Instance and marks the task `completed` while its pull request is still open
   %% not built yet: as long as today's publication by `task:complete` (line 4) remains, it publishes only the task's current approval under the task lock, and an approval revoked by `task:request-changes` is never published (see `task/request-changes`); the target above, which refuses an unmerged task with `409 tasks.not_merged`, removes this publication together with `review_before_pr` and `task:request-changes`
   %% not built yet: the Operation kind `tasks.complete` for this command; today `task:complete` starts an Operation recorded as `tasks.cancel`, while the end of a merged pull request already runs as the internal `tasks.complete`
@@ -20,7 +19,7 @@ sequenceDiagram
   participant GH as GitHub<br/>pull request
   C->>G: task:complete<br/>POST /api/v1/tasks/{task}/complete
   %%> Request:
-  %%> - `POST /api/v1/tasks/{task}/complete` with no body, or with `{ "pull_request": <number> }` when the task's work reached the default branch through a pull request the task did not publish
+  %%> - `POST /api/v1/tasks/{task}/complete` with no body, `{}`, or `{ "force": true }` to remove the Instance without the unsaved-work check (recorded in the Operation's input, with a warning in its result; it never skips authorization or the checks below), or with `{ "pull_request": <number> }` when the task's work reached the default branch through a pull request the task did not publish
   %%> - MCP: `tools/call` `task-complete` with `{ "task": <id> }`, or `{ "task": <id>, "pull_request": <number> }`
   Note over G: Authenticate and check the task<br/>switch · top-level · task lock · status
   %%> Checks:
@@ -71,10 +70,33 @@ sequenceDiagram
       %%> What it does:
       %%> - finds a copy created just before a Gateway restart by its reserved name, even when its ID was never recorded
       opt the Instance exists
+        opt force is not set
+          G->>I: Read its unsaved work<br/>task.work · Station GET /api/orbit/work · awake Instance only
+          %%> What it does:
+          %%> - the Technician reads Station's snapshot with a read-only session within 20 s; it never wakes the Instance
+          %%> - Station's own `state` is not taken as proof: a checkout that is not a repository (`work: null`) and an empty list both read `clean` there, so the Gateway checks that the task checkout is reported and clean, and that no other checkout holds work
+          alt the task checkout is reported and every checkout is clean
+            I-->>G: Clean<br/>nothing unsaved
+          else the Instance sleeps, and this verb's one safety wake is unspent
+            G->>D: Record the pending teardown<br/>end · spent safety wake · wake request
+            G-)I: Wake it once without the task lock<br/>tasks.wake · within 60 s · see task/park-and-wake
+            G--xC: Operation failed<br/>tasks.instance_waking
+            %%> What it does:
+            %%> - the Operation ends and lets go of the task lock; the wake runs as its own Operation, and its end takes the task lock again and runs `task:complete` once more as `tasks.complete`, which reads the awake Instance
+            %%> - a wake that fails or does not end within 60 s keeps the Instance as unknown work and flags `needs_attention` `unsaved_work`; no retry, Gateway start or later merge wakes it again for the same verb
+            %%> - reading the task never wakes it
+          else unsaved, unknown or unreadable work
+            G->>D: Keep the Instance and flag it<br/>needs_attention unsaved_work · what was found
+            G--xC: Operation failed<br/>tasks.unsaved_work
+            %%> Errors:
+            %%> - uncommitted, untracked, unpushed or stashed work, a checkout that is not a repository or could not be read (`not_a_repository`, `git_failed`), a truncated or unknown answer, a missing task checkout, a read that fails, or a sleeping Instance whose one safety wake already ran
+            %%> - nothing is committed, pushed, uploaded or discarded; the task keeps its status, its Instance and its macOS slot; save or push the work and repeat `task:complete`, or repeat it with `force: true`
+          end
+        end
         G->>G: Take a last usage reading<br/>every agent of an awake Instance
         %%> What it does:
-        %%> - a parked Instance is not woken for it: its reading was taken when it parked, and no agent ran since (see `task/park-and-wake`)
-        G->>I: Destroy the task Instance<br/>instance.destroy · a parked Instance is not woken
+        %%> - an Instance is never woken for it: a parked Instance's reading was taken when it parked, and no agent ran since (see `task/park-and-wake`)
+        G->>I: Destroy the task Instance<br/>instance.destroy
         %%> What it does:
         %%> - core's destroy runs extension teardown before it removes the Instance, so the task's AI Router key and model guard go with it
         %%> - core's destroy wakes a parked Instance only to run the Project's teardown steps; a wake that fails fails the destroy

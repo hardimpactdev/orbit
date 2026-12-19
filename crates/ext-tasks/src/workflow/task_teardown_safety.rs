@@ -1,0 +1,683 @@
+//! A task Instance is removed only once its unsaved work is known to be safe (`crate::teardown`): `task:cancel`,
+//! `task:complete` and the end of a merged pull request read Station's `/api/orbit/work` first, against the wake tests'
+//! fake Host. Dirty, untracked, unpushed, unreadable, truncated or missing work holds the end and flags `unsaved_work`;
+//! `force: true` skips the read with a recorded warning; a parked task instance is woken once, within its own deadline,
+//! and never again for the same end.
+
+use super::*;
+use crate::teardown::{self, EndInput};
+
+const WORKSPACE: &str = orbit_proto::INSTANCE_WORKSPACE;
+
+fn calls_of(fake: &Fake, step: &str) -> usize {
+    fake.calls().iter().filter(|call| **call == step).count()
+}
+
+/// A published task waiting for review on its open pull request, with its task instance `power`.
+async fn waiting(power: &'static str) -> (Row, Arc<Fake>) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    let fake = fake(power).await;
+    (tasks::find(group.id).await.unwrap(), fake)
+}
+
+async fn merge(task: i64) {
+    tasks_store::sql("UPDATE tasks SET merged_at = ?2 WHERE id = ?1")
+        .unwrap()
+        .bind(task)
+        .bind(tasks_store::ts(Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+}
+
+/// The task is still open with its task instance, flagged `unsaved_work` with a message that names `needle`.
+async fn held(fake: &Fake, task: i64, needle: &str) -> String {
+    let row = tasks::find(task).await.unwrap();
+    assert_eq!(
+        tasks::status_of(&row).unwrap(),
+        TaskStatus::WaitingForReview
+    );
+    assert_eq!(
+        tasks_store::task_instance(task)
+            .await
+            .unwrap()
+            .and_then(|binding| binding.instance_id),
+        Some(INSTANCE)
+    );
+    assert_eq!(calls_of(fake, "instance_destroy"), 0, "{:?}", fake.calls());
+    let attention = row.attention.expect("the end flags unsaved_work");
+    assert_eq!(attention.reason, AttentionReason::UnsavedWork);
+    let message = attention.message.unwrap();
+    assert!(message.contains(needle), "{needle:?} in {message}");
+    assert!(message.contains("force: true"), "{message}");
+    message
+}
+
+async fn ended(task: i64, status: TaskStatus) {
+    let row = tasks::find(task).await.unwrap();
+    assert_eq!(tasks::status_of(&row).unwrap(), status);
+    assert!(tasks_store::task_instance(task).await.unwrap().is_none());
+}
+
+// ---- the evaluator ----
+
+fn expected() -> Vec<Vec<&'static str>> {
+    vec![vec![WORKSPACE]]
+}
+
+#[test]
+fn task_teardown_safety_a_clean_task_checkout_is_safe() {
+    assert_eq!(
+        teardown::problems(&clean_work(), &expected()),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn task_teardown_safety_every_kind_of_unsaved_or_unknown_work_is_a_problem() {
+    let cases: Vec<(&str, orbit_proto::conn::Work, &str)> = vec![
+        (
+            "dirty",
+            station_work("dirty", &[checkout_row(WORKSPACE, &["src/lib.rs"], 0, 0)]),
+            "1 uncommitted or untracked file(s) (src/lib.rs)",
+        ),
+        (
+            "untracked",
+            station_work(
+                "dirty",
+                &[checkout_row(WORKSPACE, &["notes.txt", "new/"], 0, 0)],
+            ),
+            "2 uncommitted or untracked file(s) (notes.txt, new/)",
+        ),
+        (
+            "unpushed",
+            station_work("dirty", &[checkout_row(WORKSPACE, &[], 3, 0)]),
+            "3 unpushed commit(s)",
+        ),
+        (
+            "stashed",
+            station_work("dirty", &[checkout_row(WORKSPACE, &[], 0, 1)]),
+            "1 stash(es)",
+        ),
+        (
+            // Station reads a checkout that is not a repository as clean overall.
+            "not_a_repository",
+            station_work(
+                "clean",
+                &[
+                    json!({"path": WORKSPACE, "projectId": "p1", "threadIds": [],
+                            "work": null, "reason": "not_a_repository"}),
+                ],
+            ),
+            "could not be read (not_a_repository)",
+        ),
+        (
+            "git_failed",
+            station_work(
+                "unknown",
+                &[
+                    json!({"path": WORKSPACE, "projectId": "p1", "threadIds": [],
+                            "work": null, "reason": "git_failed"}),
+                ],
+            ),
+            "could not be read (git_failed)",
+        ),
+        (
+            // Station reads an empty list as clean overall.
+            "missing binding",
+            station_work("clean", &[]),
+            "did not report the task checkout /srv/workspace",
+        ),
+        (
+            "another checkout",
+            station_work("clean", &[checkout_row("/srv/other", &[], 0, 0)]),
+            "did not report the task checkout",
+        ),
+        (
+            "truncated",
+            truncated_work("unknown", &[checkout_row(WORKSPACE, &[], 0, 0)]),
+            "truncated",
+        ),
+        (
+            "unknown summary",
+            station_work("something_new", &[checkout_row(WORKSPACE, &[], 0, 0)]),
+            "Station reported the work as unknown",
+        ),
+        (
+            "a thread worktree holds work",
+            station_work(
+                "dirty",
+                &[
+                    checkout_row(WORKSPACE, &[], 0, 0),
+                    checkout_row("/srv/workspace/.worktrees/t1", &["a.rs"], 0, 0),
+                ],
+            ),
+            "/srv/workspace/.worktrees/t1 holds 1 uncommitted",
+        ),
+        (
+            "a checkout state Hub does not know",
+            station_work(
+                "clean",
+                &[{
+                    let mut row = checkout_row(WORKSPACE, &[], 0, 0);
+                    row["work"]["state"] = json!("conflicted");
+                    row
+                }],
+            ),
+            "an unknown work state",
+        ),
+        (
+            "a clean state that lists work",
+            station_work(
+                "clean",
+                &[{
+                    let mut row = checkout_row(WORKSPACE, &["x"], 0, 0);
+                    row["work"]["state"] = json!("clean");
+                    row
+                }],
+            ),
+            "1 uncommitted",
+        ),
+    ];
+    for (case, work, needle) in cases {
+        let problems = teardown::problems(&work, &expected());
+        assert!(
+            problems.iter().any(|problem| problem.contains(needle)),
+            "{case}: {needle:?} in {problems:?}"
+        );
+    }
+}
+
+#[test]
+fn task_teardown_safety_a_macos_checkout_may_be_named_by_its_canonical_path() {
+    let work = station_work(
+        "clean",
+        &[checkout_row("/Users/Shared/srv/workspace", &[], 0, 0)],
+    );
+    let macos = vec![vec![WORKSPACE, "/Users/Shared/srv/workspace"]];
+    assert_eq!(teardown::problems(&work, &macos), Vec::<String>::new());
+    assert_ne!(teardown::problems(&work, &expected()), Vec::<String>::new());
+}
+
+#[test]
+fn task_teardown_safety_the_safety_wake_has_its_own_short_deadline() {
+    assert_eq!(
+        teardown::TEARDOWN_SAFETY_WAKE_TIMEOUT,
+        Duration::from_secs(60)
+    );
+}
+
+// ---- the optional body ----
+
+#[test]
+fn task_teardown_safety_an_empty_body_stays_valid_and_force_is_recorded() {
+    for body in [&b""[..], b"  \n", b"{}", br#"{"force": false}"#] {
+        let input = EndInput::parse(body).unwrap();
+        assert!(!input.force, "{}", String::from_utf8_lossy(body));
+        assert_eq!(input.operation_input(7), json!({"task_id": 7}));
+    }
+    let forced = EndInput::parse(br#"{"force": true}"#).unwrap();
+    assert!(forced.force);
+    assert_eq!(
+        forced.operation_input(7),
+        json!({"task_id": 7, "force": true})
+    );
+    for body in [
+        &br#"{"force": "yes"}"#[..],
+        br#"{"force": null}"#,
+        br#"{"force": true, "why": "x"}"#,
+        b"[]",
+        b"force",
+    ] {
+        assert_eq!(
+            EndInput::parse(body).unwrap_err().code,
+            "validation_failed",
+            "{}",
+            String::from_utf8_lossy(body)
+        );
+    }
+}
+
+// ---- awake task instances ----
+
+#[laravel::test(app = app)]
+async fn task_teardown_safety_a_clean_task_instance_is_removed(_app: Application) {
+    let (group, fake) = waiting("awake").await;
+    lifecycle::close(
+        &fake.host(),
+        group.id,
+        lifecycle::End::Cancel,
+        teardown::Check::Work,
+    )
+    .await
+    .unwrap();
+    let calls = fake.calls();
+    let read = calls.iter().position(|c| *c == "task_work").unwrap();
+    let destroyed = calls.iter().position(|c| *c == "instance_destroy").unwrap();
+    assert!(read < destroyed, "{calls:?}");
+    assert_eq!(calls_of(&fake, "instance_wake"), 0);
+    ended(group.id, TaskStatus::Cancelled).await;
+}
+
+#[laravel::test(app = app)]
+async fn task_teardown_safety_unsaved_or_unknown_work_keeps_the_task_instance(_app: Application) {
+    let (group, fake) = waiting("awake").await;
+    // A merged task: `task:complete` publishes nothing and ends it as the merge's own end does.
+    merge(group.id).await;
+    let replies: Vec<(HostResult<orbit_proto::conn::Work>, &str)> = vec![
+        (
+            Ok(station_work(
+                "dirty",
+                &[checkout_row(WORKSPACE, &["src/lib.rs"], 0, 0)],
+            )),
+            "uncommitted or untracked",
+        ),
+        (
+            Ok(station_work(
+                "dirty",
+                &[checkout_row(WORKSPACE, &["untracked.txt"], 0, 0)],
+            )),
+            "untracked.txt",
+        ),
+        (
+            Ok(station_work("dirty", &[checkout_row(WORKSPACE, &[], 2, 0)])),
+            "2 unpushed commit(s)",
+        ),
+        (
+            Ok(station_work(
+                "clean",
+                &[
+                    json!({"path": WORKSPACE, "projectId": null, "threadIds": [],
+                            "work": null, "reason": "not_a_repository"}),
+                ],
+            )),
+            "not_a_repository",
+        ),
+        (
+            Ok(station_work("clean", &[])),
+            "did not report the task checkout",
+        ),
+        (
+            Ok(truncated_work(
+                "unknown",
+                &[checkout_row(WORKSPACE, &[], 0, 0)],
+            )),
+            "truncated",
+        ),
+        (
+            Err(Refusal::new(
+                502,
+                "conn.work_failed",
+                "conn.timed_out: Conn did not answer the work request in time",
+            )),
+            "could not be read, so it is unknown",
+        ),
+    ];
+    for end in [lifecycle::End::Cancel, lifecycle::End::Complete] {
+        for (reply, needle) in replies.clone() {
+            *fake.work_reply.lock().unwrap() = Some(reply);
+            let refused = lifecycle::close(&fake.host(), group.id, end, teardown::Check::Work)
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code, teardown::HELD, "{needle}");
+            assert!(refused.message.contains(needle), "{}", refused.message);
+            held(&fake, group.id, needle).await;
+        }
+    }
+    // An awake task instance is read, never woken.
+    assert_eq!(calls_of(&fake, "instance_wake"), 0);
+
+    // Saved and pushed: the repeated end removes it.
+    *fake.work_reply.lock().unwrap() = None;
+    lifecycle::close(
+        &fake.host(),
+        group.id,
+        lifecycle::End::Cancel,
+        teardown::Check::Work,
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls_of(&fake, "instance_destroy"), 1);
+    ended(group.id, TaskStatus::Cancelled).await;
+}
+
+#[laravel::test(app = app)]
+async fn task_teardown_safety_an_empty_body_end_runs_the_check_as_before(_app: Application) {
+    let (group, fake) = waiting("awake").await;
+    *fake.work_reply.lock().unwrap() = Some(Ok(station_work(
+        "dirty",
+        &[checkout_row(WORKSPACE, &[], 1, 0)],
+    )));
+    lifecycle::end(
+        fake.host(),
+        group.id,
+        lifecycle::End::Cancel,
+        EndInput::parse(b"").unwrap(),
+    )
+    .await
+    .unwrap();
+    woken(&fake).await;
+    let (_, kind, input) = fake.operation_inputs().pop().unwrap();
+    assert_eq!(kind, lifecycle::CLOSE);
+    assert_eq!(input, json!({"task_id": group.id}));
+    held(&fake, group.id, "1 unpushed commit(s)").await;
+}
+
+#[laravel::test(app = app)]
+async fn task_teardown_safety_force_removes_unsaved_work_with_a_recorded_warning(
+    _app: Application,
+) {
+    let (group, fake) = waiting("awake").await;
+    *fake.work_reply.lock().unwrap() = Some(Ok(station_work(
+        "dirty",
+        &[checkout_row(WORKSPACE, &["src/lib.rs"], 4, 0)],
+    )));
+    // Held first: the operator then forces it.
+    lifecycle::close(
+        &fake.host(),
+        group.id,
+        lifecycle::End::Cancel,
+        teardown::Check::Work,
+    )
+    .await
+    .unwrap_err();
+    let reads = calls_of(&fake, "task_work");
+
+    lifecycle::end(
+        fake.host(),
+        group.id,
+        lifecycle::End::Cancel,
+        EndInput::parse(br#"{"force": true}"#).unwrap(),
+    )
+    .await
+    .unwrap();
+    woken(&fake).await;
+    let (id, kind, input) = fake.operation_inputs().pop().unwrap();
+    assert_eq!(kind, lifecycle::CLOSE);
+    assert_eq!(input, json!({"task_id": group.id, "force": true}));
+    let output = fake.outputs.lock().unwrap().get(&id).cloned().unwrap();
+    assert_eq!(output["force"], true);
+    assert_eq!(output["warning"], teardown::FORCED);
+    assert!(
+        output["warning"].as_str().unwrap().contains("unpushed"),
+        "{output}"
+    );
+    assert_eq!(calls_of(&fake, "task_work"), reads, "force reads nothing");
+    assert_eq!(calls_of(&fake, "instance_destroy"), 1);
+    ended(group.id, TaskStatus::Cancelled).await;
+}
+
+#[laravel::test(app = app)]
+async fn task_teardown_safety_force_never_skips_the_task_lock_or_the_end_checks(_app: Application) {
+    let (group, fake) = waiting("awake").await;
+    // Another request holds the task: a forced end is refused as any end is.
+    fake.busy.lock().unwrap().push(group.id.to_string());
+    let refused = lifecycle::end(
+        fake.host(),
+        group.id,
+        lifecycle::End::Cancel,
+        EndInput::parse(br#"{"force": true}"#).unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, "extension.busy");
+    fake.busy.lock().unwrap().clear();
+    // A completed task is not cancelled, forced or not.
+    merge(group.id).await;
+    lifecycle::close(
+        &fake.host(),
+        group.id,
+        lifecycle::End::Complete,
+        teardown::Check::Skip,
+    )
+    .await
+    .unwrap();
+    let refused = lifecycle::end(
+        fake.host(),
+        group.id,
+        lifecycle::End::Cancel,
+        EndInput::parse(br#"{"force": true}"#).unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, "tasks.not_cancellable");
+}
+
+// ---- parked task instances ----
+
+#[laravel::test(app = app)]
+async fn task_teardown_safety_a_merged_parked_task_is_woken_once_read_and_removed(
+    _app: Application,
+) {
+    let (group, fake) = waiting("asleep").await;
+    merge(group.id).await;
+
+    // A read never wakes the parked task instance.
+    let row = tasks::find(group.id).await.unwrap();
+    let binding = tasks_store::task_instance(group.id).await.unwrap();
+    let observed = wake::observe(
+        &*fake.host(),
+        &row,
+        TaskStatus::WaitingForReview,
+        binding.as_ref(),
+    )
+    .await;
+    assert_eq!(
+        observed.state,
+        orbit_gateway_operations::task::TaskInstanceState::Asleep
+    );
+    assert_eq!(calls_of(&fake, "instance_wake"), 0);
+
+    // The end waits for its one safety wake without the task lock: it answers at once, before the wake ends.
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let refused = lifecycle::close(
+        &fake.host(),
+        group.id,
+        lifecycle::End::Complete,
+        teardown::Check::Work,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, teardown::WAKING);
+    assert_eq!(calls_of(&fake, "instance_destroy"), 0);
+    assert_eq!(calls_of(&fake, "task_work"), 0);
+    assert_eq!(
+        tasks_store::teardown(group.id).await.unwrap().as_deref(),
+        Some("complete")
+    );
+    assert!(tasks_store::wake_requested(group.id).await.unwrap());
+
+    *fake.gate.lock().unwrap() = None;
+    gate.notify_one();
+    woken(&fake).await;
+    assert_eq!(calls_of(&fake, "instance_wake"), 1);
+    // The wake's end ran the end again: the work was read on the awake task instance, then it was removed.
+    assert_eq!(
+        fake.work_reads.lock().unwrap().first().map(String::as_str),
+        Some("awake")
+    );
+    assert!(calls_of(&fake, "instance_destroy") >= 1);
+    ended(group.id, TaskStatus::Completed).await;
+    let kinds: Vec<String> = fake
+        .operation_inputs()
+        .into_iter()
+        .map(|(_, kind, _)| kind)
+        .collect();
+    assert!(kinds.contains(&wake::KIND.to_owned()), "{kinds:?}");
+    assert!(kinds.contains(&crate::merged::KIND.to_owned()), "{kinds:?}");
+}
+
+#[laravel::test(app = app)]
+async fn task_teardown_safety_a_cancelled_parked_task_with_unsaved_work_is_kept_awake(
+    _app: Application,
+) {
+    let (group, fake) = waiting("asleep").await;
+    *fake.work_reply.lock().unwrap() = Some(Ok(station_work(
+        "dirty",
+        &[checkout_row(WORKSPACE, &["wip.rs"], 0, 0)],
+    )));
+    let refused = lifecycle::close(
+        &fake.host(),
+        group.id,
+        lifecycle::End::Cancel,
+        teardown::Check::Work,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, teardown::WAKING);
+    woken(&fake).await;
+    assert_eq!(calls_of(&fake, "instance_wake"), 1);
+    held(&fake, group.id, "wip.rs").await;
+    assert_eq!(fake.power(), "awake");
+    assert_eq!(tasks_store::teardown(group.id).await.unwrap(), None);
+    assert!(!tasks_store::wake_requested(group.id).await.unwrap());
+
+    // A retry reads the awake task instance again and wakes nothing.
+    lifecycle::close(
+        &fake.host(),
+        group.id,
+        lifecycle::End::Cancel,
+        teardown::Check::Work,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(calls_of(&fake, "instance_wake"), 1);
+    held(&fake, group.id, "wip.rs").await;
+}
+
+#[laravel::test(app = app)]
+async fn task_teardown_safety_a_safety_wake_that_times_out_holds_unknown_work_and_never_wakes_again(
+    _app: Application,
+) {
+    let (group, fake) = waiting("asleep").await;
+    merge(group.id).await;
+    // The node never finishes the wake.
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.gate.lock().unwrap() = Some(gate);
+    let refused = lifecycle::close(
+        &fake.host(),
+        group.id,
+        lifecycle::End::Complete,
+        teardown::Check::Work,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, teardown::WAKING);
+    woken(&fake).await;
+    assert_eq!(calls_of(&fake, "instance_wake"), 1);
+    let message = held(&fake, group.id, "did not wake within 60 s").await;
+    assert!(message.contains("unknown"), "{message}");
+    assert_eq!(calls_of(&fake, "task_work"), 0);
+    assert_eq!(tasks_store::teardown(group.id).await.unwrap(), None);
+
+    // A second automatic end (the merge's retry, a cleanup retry) starts no wake and keeps the explanation.
+    for _ in 0..2 {
+        let refused = lifecycle::close(
+            &fake.host(),
+            group.id,
+            lifecycle::End::Complete,
+            teardown::Check::Work,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused.code, teardown::HELD);
+        assert_eq!(refused.message, message);
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(calls_of(&fake, "instance_wake"), 1);
+    assert!(!tasks_store::wake_requested(group.id).await.unwrap());
+    held(&fake, group.id, "did not wake within 60 s").await;
+
+    // The operator may still force it.
+    lifecycle::close(
+        &fake.host(),
+        group.id,
+        lifecycle::End::Complete,
+        teardown::Check::Skip,
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls_of(&fake, "instance_wake"), 1);
+    ended(group.id, TaskStatus::Completed).await;
+}
+
+#[laravel::test(app = app)]
+async fn task_teardown_safety_a_spent_safety_wake_is_never_spent_again(_app: Application) {
+    let (group, fake) = waiting("asleep").await;
+    // The safety wake for task:cancel ran before, and the task instance parked again since.
+    assert!(
+        tasks_store::request_safety_wake(group.id, "cancel", Utc::now())
+            .await
+            .unwrap()
+    );
+    tasks_store::clear_wake(group.id).await.unwrap();
+    tasks_store::clear_teardown(group.id).await.unwrap();
+    assert!(
+        !tasks_store::request_safety_wake(group.id, "cancel", Utc::now())
+            .await
+            .unwrap()
+    );
+    let refused = lifecycle::close(
+        &fake.host(),
+        group.id,
+        lifecycle::End::Cancel,
+        teardown::Check::Work,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, teardown::HELD);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(calls_of(&fake, "instance_wake"), 0);
+    held(
+        &fake,
+        group.id,
+        "safety wake task:cancel may use already ran",
+    )
+    .await;
+}
+
+#[laravel::test(app = app)]
+async fn task_teardown_safety_a_retry_while_the_safety_wake_runs_waits_for_it(_app: Application) {
+    let (group, fake) = waiting("asleep").await;
+    merge(group.id).await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let refused = lifecycle::close(
+        &fake.host(),
+        group.id,
+        lifecycle::End::Complete,
+        teardown::Check::Work,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, teardown::WAKING);
+    // The end of a park, Gateway start or a second delivery retries while the wake runs: it neither holds the task as
+    // unknown work nor starts a second wake.
+    for _ in 0..2 {
+        let refused = lifecycle::close(
+            &fake.host(),
+            group.id,
+            lifecycle::End::Complete,
+            teardown::Check::Work,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(refused.code, teardown::WAKING);
+    }
+    assert_eq!(
+        tasks::find(group.id)
+            .await
+            .unwrap()
+            .attention
+            .map(|a| a.reason),
+        None
+    );
+
+    *fake.gate.lock().unwrap() = None;
+    gate.notify_one();
+    woken(&fake).await;
+    assert_eq!(calls_of(&fake, "instance_wake"), 1);
+    ended(group.id, TaskStatus::Completed).await;
+}

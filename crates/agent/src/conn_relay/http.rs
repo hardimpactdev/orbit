@@ -2,7 +2,7 @@ use std::io;
 use std::time::Duration;
 
 use futures::{Stream, TryStreamExt as _};
-use orbit_proto::conn::{LineDiff, ThreadActivity, Usage};
+use orbit_proto::conn::{LineDiff, MAX_WORK_BYTES, ThreadActivity, Usage, Work};
 use orbit_proto::rpc::{TaskMetricsReply, TaskTurn, TaskTurnModel, TaskTurnReply, TaskTurnTarget};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::Serialize;
@@ -167,6 +167,31 @@ impl Session {
             line_diff,
             activity: activity.ok().flatten(),
         }
+    }
+
+    /// Station's unsaved-work snapshot of every checkout it knows (`GET /api/orbit/work`),
+    /// passed on as Station sent it. A Station that cannot be reached, answers anything but
+    /// HTTP 200, or sends a body that is unreadable or over [`MAX_WORK_BYTES`] is an error, never
+    /// clean work.
+    pub(super) async fn work(&self, http: &Client, timeout: Duration) -> Result<Work, String> {
+        let response = http
+            .get(format!("{}/api/orbit/work", self.origin))
+            .bearer_auth(self.token.as_str())
+            .header("accept", "application/json")
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|_| "conn.unavailable: Conn did not answer the work request")?;
+        if response.status() != StatusCode::OK {
+            return Err(format!(
+                "conn.request_failed: Conn returned HTTP {}",
+                response.status()
+            ));
+        }
+        // The reply must fit in one NATS message.
+        orbit_http::read_bounded_json(response, MAX_WORK_BYTES)
+            .await
+            .map_err(|_| "conn.response_invalid: Conn returned an unreadable work snapshot".into())
     }
 
     /// The thread's live activity, from the read-only tools every Conn Server serves:

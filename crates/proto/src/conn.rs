@@ -190,6 +190,148 @@ pub struct LineDiff {
     pub deletions: u64,
 }
 
+/// The largest `GET /api/orbit/work` body a Technician passes on. Station lists at most 32
+/// checkouts, each with at most 100 paths and 20 commits; the answer, encoded again, stays under
+/// 1 MiB, one NATS message. A larger body is refused, never cut.
+pub const MAX_WORK_BYTES: usize = 768 * 1024;
+
+/// Station's `GET /api/orbit/work` answer: the unsaved work of every checkout Conn knows in a task
+/// Instance, project roots and thread worktrees. The Technician passes it on unchanged in meaning.
+/// `state` is Station's own summary, and it is **not** a proof of clean work: a checkout that is
+/// not a repository (`work: null`, `reason: "not_a_repository"`) and an empty `checkouts` list
+/// both leave it `clean`. A reader that must know the work is safe checks each checkout it
+/// expects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Work {
+    /// When Station read the checkouts.
+    pub read_at: String,
+    pub state: WorkSummary,
+    /// The checkouts read, sorted by path. At most Station's limit (32).
+    #[serde(default)]
+    pub checkouts: Vec<WorkCheckout>,
+    /// Station left checkouts unread. An unread checkout may hold work.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// Station's summary of all checkouts read. A summary this agent does not know reads as
+/// [`WorkSummary::Unknown`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkSummary {
+    Clean,
+    Dirty,
+    #[serde(other)]
+    Unknown,
+}
+
+/// One checkout row of [`Work`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkCheckout {
+    pub path: String,
+    /// The Conn project that owns the checkout; `None` when Conn names none.
+    #[serde(default)]
+    pub project_id: Option<String>,
+    /// The threads whose worktree this is; empty for a project root.
+    #[serde(default)]
+    pub thread_ids: Vec<String>,
+    /// The checkout's work; `None` when Station could not read it, see `reason`.
+    #[serde(default)]
+    pub work: Option<CheckoutWork>,
+    /// Why `work` is `None`: `not_a_repository` or `git_failed`, or a reason a newer Station
+    /// adds.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// The unsaved work of one checkout, as `conn-vcs` reads it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CheckoutWork {
+    pub state: CheckoutState,
+    /// The checked-out branch; `None` when HEAD is detached.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// `None` before the first commit.
+    #[serde(default)]
+    pub head_commit: Option<String>,
+    #[serde(default)]
+    pub has_remote: bool,
+    #[serde(default)]
+    pub has_upstream: bool,
+    #[serde(default)]
+    pub ahead_of_upstream: u64,
+    #[serde(default)]
+    pub behind_upstream: u64,
+    #[serde(default)]
+    pub unpushed: Unpushed,
+    #[serde(default)]
+    pub uncommitted: Uncommitted,
+    #[serde(default)]
+    pub stashes: u64,
+}
+
+/// Whether anything in one checkout would be lost if it went away. A state this agent does not
+/// know reads as [`CheckoutState::Unknown`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckoutState {
+    Clean,
+    Dirty,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Commits on local branches that no remote branch holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Unpushed {
+    #[serde(default)]
+    pub count: u64,
+    /// Of those, the ones reachable from HEAD.
+    #[serde(default)]
+    pub head: u64,
+    #[serde(default)]
+    pub branches: Vec<UnpushedBranch>,
+    /// HEAD's unpushed commits, newest first, at most 20.
+    #[serde(default)]
+    pub commits: Vec<UnpushedCommit>,
+    /// More branches or commits exist than are listed.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnpushedBranch {
+    pub name: String,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnpushedCommit {
+    pub sha: String,
+    pub subject: String,
+}
+
+/// Changed paths, untracked ones included.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Uncommitted {
+    #[serde(default)]
+    pub files: u64,
+    #[serde(default)]
+    pub insertions: u64,
+    #[serde(default)]
+    pub deletions: u64,
+    /// At most 100.
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
 /// The task history shape version this node reads: Conn Server's `TASK_HISTORY_VERSION`
 /// (`conn-engine/src/task_history.rs`). A page of any other version is refused.
 pub const TASK_HISTORY_VERSION: u32 = 1;

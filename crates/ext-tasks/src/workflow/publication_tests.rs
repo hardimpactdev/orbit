@@ -194,9 +194,14 @@ async fn task_complete_requests_one_refresh_for_the_published_head(_app: Applica
     approve(&group, HEAD, "run-1").await;
     let fake = fake("awake").await;
 
-    lifecycle::end(fake.host(), group.id, lifecycle::End::Complete)
-        .await
-        .unwrap();
+    lifecycle::end(
+        fake.host(),
+        group.id,
+        lifecycle::End::Complete,
+        crate::teardown::EndInput::default(),
+    )
+    .await
+    .unwrap();
     woken(&fake).await;
 
     assert_eq!(*hints().await.sent.lock().unwrap(), [hint(group.id, HEAD)]);
@@ -213,6 +218,7 @@ async fn task_complete_requests_one_refresh_for_the_published_head(_app: Applica
             "export_task_branch",
             "push_task_branch",
             "ready_task_pull_request",
+            "task_work",
             "instance_destroy"
         ]
     );

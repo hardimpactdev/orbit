@@ -12,10 +12,10 @@ use anyhow::Context as _;
 use async_nats::jetstream;
 use chrono::{DateTime, Utc};
 use futures::StreamExt as _;
-use orbit_proto::conn::{self, Event, Inventory, Observation, ReceiptFile};
+use orbit_proto::conn::{self, Event, Inventory, Observation, ReceiptFile, Work};
 use orbit_proto::rpc::{
     TaskHistory, TaskHistoryReply, TaskMetrics, TaskMetricsReply, TaskReceipt, TaskTurn,
-    TaskTurnReply,
+    TaskTurnReply, TaskWork,
 };
 use serde::Deserialize;
 use tokio::sync::watch;
@@ -47,6 +47,8 @@ const MAX_WAITS: usize = 64;
 /// Threads whose answered end event is remembered, at most.
 const ANSWERED: usize = 1024;
 const MAX_SNAPSHOT_EVENTS: usize = 16_384;
+/// The whole of one `task.work` call: the session and Station's read of up to 32 checkouts.
+const WORK_DEADLINE: Duration = Duration::from_secs(20);
 pub use orbit_proto::conn::MAX_RECEIPT_BYTES;
 
 /// Agent-local access to a task Instance.
@@ -118,6 +120,28 @@ impl<I: Instances> Relay<I> {
                 deadline.saturating_duration_since(tokio::time::Instant::now()),
             )
             .await)
+    }
+
+    /// Reads Station's unsaved-work snapshot with a read-only sidecar session, within
+    /// [`WORK_DEADLINE`]. It never starts or wakes the Instance: a parked one has no session and
+    /// answers an error, which a caller must read as unknown work.
+    pub async fn task_work(&self, call: TaskWork) -> Result<Work, String> {
+        let deadline = tokio::time::Instant::now() + WORK_DEADLINE;
+        let timed_out = "conn.timed_out: Conn did not answer the work request in time";
+        tokio::time::timeout_at(deadline, async {
+            let session = self
+                .instances
+                .session(call.instance_id, Access::Observe)
+                .await?;
+            session
+                .work(
+                    &self.http,
+                    deadline.saturating_duration_since(tokio::time::Instant::now()),
+                )
+                .await
+        })
+        .await
+        .map_err(|_| timed_out.to_owned())?
     }
 
     /// Reads one bounded page of a task thread's history with the observer session: its
@@ -1865,6 +1889,251 @@ mod tests {
         let reply = relay.task_metrics(call()).await.unwrap();
         assert!(reply.usage.is_ok());
         assert!(reply.activity.is_none());
+    }
+
+    /// A Station whose `GET /api/orbit/work` answers `status` with `body`, checking the
+    /// observe token.
+    async fn work_station(status: u16, body: serde_json::Value) -> String {
+        use axum::{Json, Router, http::HeaderMap, http::StatusCode, routing::get};
+
+        let router = Router::new().route(
+            "/api/orbit/work",
+            get(move |headers: HeaderMap| async move {
+                assert_eq!(headers["authorization"], "Bearer observe-1");
+                (StatusCode::from_u16(status).unwrap(), Json(body))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        origin
+    }
+
+    fn work_row(path: &str, work: serde_json::Value, reason: Option<&str>) -> serde_json::Value {
+        json!({"path": path, "projectId": "p1", "threadIds": ["t1"], "work": work, "reason": reason})
+    }
+
+    fn checkout_work(
+        state: &str,
+        unpushed: u64,
+        paths: &[&str],
+        truncated: bool,
+    ) -> serde_json::Value {
+        json!({
+            "state": state, "branch": "task-1", "headCommit": "abc123", "hasRemote": true,
+            "hasUpstream": true, "aheadOfUpstream": unpushed, "behindUpstream": 0, "stashes": 0,
+            "unpushed": {"count": unpushed, "head": unpushed, "truncated": false,
+                "branches": if unpushed > 0 { json!([{"name": "task-1", "count": unpushed}]) } else { json!([]) },
+                "commits": if unpushed > 0 { json!([{"sha": "abc123", "subject": "wip"}]) } else { json!([]) }},
+            "uncommitted": {"files": paths.len(), "insertions": 0, "deletions": 0,
+                "paths": paths, "truncated": truncated}
+        })
+    }
+
+    fn snapshot(state: &str, rows: Vec<serde_json::Value>, truncated: bool) -> serde_json::Value {
+        json!({"readAt": "2026-12-18T10:00:00.000Z", "state": state, "checkouts": rows,
+               "truncated": truncated})
+    }
+
+    async fn task_work_from(status: u16, body: serde_json::Value) -> Result<Work, String> {
+        let relay = Relay::new(
+            Observing(work_station(status, body).await),
+            "/srv/workspace",
+        )
+        .unwrap();
+        relay.task_work(TaskWork { instance_id: 7 }).await
+    }
+
+    /// A clean checkout passes on as Station's clean row.
+    #[tokio::test]
+    async fn task_work_passes_on_a_clean_checkout() {
+        let work = task_work_from(
+            200,
+            snapshot(
+                "clean",
+                vec![work_row(
+                    "/srv/workspace",
+                    checkout_work("clean", 0, &[], false),
+                    None,
+                )],
+                false,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(work.state, conn::WorkSummary::Clean);
+        assert!(!work.truncated);
+        let [row] = work.checkouts.as_slice() else {
+            panic!("one row: {work:?}")
+        };
+        assert_eq!(row.path, "/srv/workspace");
+        assert_eq!(row.project_id.as_deref(), Some("p1"));
+        assert_eq!(row.thread_ids, ["t1"]);
+        assert_eq!(row.reason, None);
+        let checkout = row.work.as_ref().unwrap();
+        assert_eq!(checkout.state, conn::CheckoutState::Clean);
+        assert_eq!(checkout.unpushed.count, 0);
+        assert_eq!(checkout.uncommitted.files, 0);
+    }
+
+    /// Dirty, untracked and unpushed work each keep their details.
+    #[tokio::test]
+    async fn task_work_keeps_dirty_untracked_and_unpushed_work() {
+        let work = task_work_from(
+            200,
+            snapshot(
+                "dirty",
+                vec![
+                    work_row(
+                        "/srv/a",
+                        checkout_work("dirty", 0, &["src/lib.rs"], false),
+                        None,
+                    ),
+                    work_row(
+                        "/srv/b",
+                        checkout_work("dirty", 0, &["untracked.txt"], false),
+                        None,
+                    ),
+                    work_row("/srv/c", checkout_work("dirty", 2, &[], false), None),
+                ],
+                false,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(work.state, conn::WorkSummary::Dirty);
+        let rows: Vec<_> = work
+            .checkouts
+            .iter()
+            .map(|row| row.work.as_ref().unwrap())
+            .collect();
+        assert!(
+            rows.iter()
+                .all(|work| work.state == conn::CheckoutState::Dirty)
+        );
+        assert_eq!(rows[0].uncommitted.paths, ["src/lib.rs"]);
+        assert_eq!(rows[1].uncommitted.paths, ["untracked.txt"]);
+        assert_eq!(rows[2].unpushed.count, 2);
+        assert_eq!(rows[2].unpushed.commits[0].sha, "abc123");
+        assert_eq!(rows[2].ahead_of_upstream, 2);
+    }
+
+    /// Station reports `clean` for a checkout that is not a repository and for an empty list.
+    /// Both reach the caller as they are, so it can see that nothing was read.
+    #[tokio::test]
+    async fn task_work_keeps_a_non_repository_and_an_empty_list_unread() {
+        let work = task_work_from(
+            200,
+            snapshot(
+                "clean",
+                vec![work_row(
+                    "/srv/workspace",
+                    json!(null),
+                    Some("not_a_repository"),
+                )],
+                false,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(work.state, conn::WorkSummary::Clean);
+        assert!(work.checkouts[0].work.is_none());
+        assert_eq!(
+            work.checkouts[0].reason.as_deref(),
+            Some("not_a_repository")
+        );
+
+        let work = task_work_from(200, snapshot("clean", vec![], false))
+            .await
+            .unwrap();
+        assert!(work.checkouts.is_empty());
+    }
+
+    /// A truncated list and truncated details stay marked, and a failed git read stays unknown.
+    #[tokio::test]
+    async fn task_work_keeps_truncated_and_git_failed_rows() {
+        let work = task_work_from(
+            200,
+            snapshot(
+                "unknown",
+                vec![
+                    work_row("/srv/a", json!(null), Some("git_failed")),
+                    work_row("/srv/b", checkout_work("dirty", 0, &["x"], true), None),
+                ],
+                true,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(work.state, conn::WorkSummary::Unknown);
+        assert!(work.truncated);
+        assert!(work.checkouts[0].work.is_none());
+        assert_eq!(work.checkouts[0].reason.as_deref(), Some("git_failed"));
+        assert!(
+            work.checkouts[1]
+                .work
+                .as_ref()
+                .unwrap()
+                .uncommitted
+                .truncated
+        );
+    }
+
+    /// An unreachable Station, an error status, an unreadable or oversized body and a refused
+    /// session are errors, never clean work.
+    #[tokio::test]
+    async fn task_work_reports_an_unreachable_or_failing_station_as_an_error() {
+        // Nothing listens on a port that was just freed.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let relay = Relay::new(Observing(closed), "/srv/workspace").unwrap();
+        let error = relay
+            .task_work(TaskWork { instance_id: 7 })
+            .await
+            .unwrap_err();
+        assert!(error.starts_with("conn.unavailable:"), "{error}");
+
+        let error = task_work_from(503, json!({"error": "down"}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            "conn.request_failed: Conn returned HTTP 503 Service Unavailable"
+        );
+
+        let error = task_work_from(200, json!({"state": "clean"}))
+            .await
+            .unwrap_err();
+        assert!(error.starts_with("conn.response_invalid:"), "{error}");
+
+        let big = "x".repeat(conn::MAX_WORK_BYTES);
+        let error = task_work_from(
+            200,
+            snapshot(
+                "clean",
+                vec![work_row(&big, checkout_work("clean", 0, &[], false), None)],
+                false,
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.starts_with("conn.response_invalid:"), "{error}");
+
+        struct Parked;
+        impl Instances for Parked {
+            async fn session(&self, _: u64, _: Access) -> Result<Session, String> {
+                Err("conn.unavailable: the Instance is not running".into())
+            }
+            async fn receipt(&self, _: u64, _: &str) -> ReceiptFile {
+                unreachable!("reading work reads no receipt")
+            }
+        }
+        let relay = Relay::new(Parked, "/srv/workspace").unwrap();
+        assert_eq!(
+            relay.task_work(TaskWork { instance_id: 7 }).await,
+            Err("conn.unavailable: the Instance is not running".into())
+        );
     }
 
     #[test]

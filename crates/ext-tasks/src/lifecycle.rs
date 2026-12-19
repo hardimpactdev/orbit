@@ -20,7 +20,7 @@ use crate::{
     model::{AttentionReason, TaskStatus},
     publish, queue, runner,
     store::{self, Admission, Row},
-    tasks, wake, workflow,
+    tasks, teardown, wake, workflow,
 };
 
 const INSTANCE_TIMEOUT: Duration = Duration::from_hours(2);
@@ -1408,6 +1408,22 @@ pub(crate) enum End {
 }
 
 impl End {
+    /// How a pending teardown records the end.
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            Self::Cancel => "cancel",
+            Self::Complete => "complete",
+        }
+    }
+
+    pub(crate) fn parse(word: &str) -> Option<Self> {
+        match word {
+            "cancel" => Some(Self::Cancel),
+            "complete" => Some(Self::Complete),
+            _ => None,
+        }
+    }
+
     fn status(self) -> TaskStatus {
         match self {
             Self::Cancel => TaskStatus::Cancelled,
@@ -1436,30 +1452,52 @@ impl End {
     }
 }
 
+/// `task:cancel` and `task:complete`. `input.force` skips the unsaved-work check before the task Instance is removed
+/// ([`teardown`]); it is recorded in the Operation's input and its result warns of it. The caller's authorization and the
+/// task's own Instance are checked as without it.
 pub(crate) async fn end(
     host: Arc<dyn Host>,
     id: i64,
     end: End,
+    input: teardown::EndInput,
 ) -> HostResult<axum::response::Response> {
     let lock = host.try_lock(SLUG, &id.to_string())?;
     end.check(&group(id).await?)?;
     crate::retries::clear(id).await?;
     let worker = Arc::clone(&host);
     host.start_operation_with_input(
-        "tasks.cancel",
-        crate::operation_input(id),
+        CLOSE,
+        input.operation_input(id),
         lock,
         Box::pin(async move {
-            close(&worker, id, end).await?;
+            close(&worker, id, end, input.check()).await?;
+            if input.force {
+                tracing::warn!(task = id, "A forced end skipped the unsaved-work check");
+                return OperationOutput::new(serde_json::json!({
+                    "task_id": id,
+                    "force": true,
+                    "warning": teardown::FORCED,
+                }));
+            }
             Ok(OperationOutput::default())
         }),
     )
     .await
 }
 
-/// Ends task `id` while the caller's Operation holds the task lock: `task:cancel`, `task:complete` and the end of a
-/// merged pull request (`crate::merged`) share it.
-pub(crate) async fn close(worker: &Arc<dyn Host>, id: i64, end: End) -> HostResult<()> {
+/// The Operation of `task:cancel` and `task:complete`, and of an end its safety wake resumes.
+pub(crate) const CLOSE: &str = "tasks.cancel";
+
+/// Ends task `id` while the caller's Operation holds the task lock: `task:cancel`, `task:complete`, the end of a merged
+/// pull request (`crate::merged`) and an end its safety wake resumes share it. Unless `check` skips it, the task Instance is
+/// removed only once its unsaved work is known to be safe ([`teardown::guard`]): otherwise the end is held, or waits for
+/// its one safety wake, and the task stays open with its Instance.
+pub(crate) async fn close(
+    worker: &Arc<dyn Host>,
+    id: i64,
+    end: End,
+    check: teardown::Check,
+) -> HostResult<()> {
     let task = group(id).await?;
     end.check(&task)?;
     let merged = task.merged_at.is_some();
@@ -1488,6 +1526,9 @@ pub(crate) async fn close(worker: &Arc<dyn Host>, id: i64, end: End) -> HostResu
             }
         };
         if let Some(instance) = instance {
+            if check == teardown::Check::Work {
+                teardown::guard(&**worker, &task, &binding, instance, end).await?;
+            }
             let removed = remove(&**worker, &task, instance, end).await;
             if let Err(error) = removed {
                 if matches!(end, End::Complete) && merged {
@@ -1534,7 +1575,8 @@ pub(crate) async fn close(worker: &Arc<dyn Host>, id: i64, end: End) -> HostResu
     Ok(())
 }
 
-/// Takes the last usage reading and destroys the task's Instance. A sleeping task instance is not woken for the
+/// Takes the last usage reading and destroys the task's Instance, once [`teardown::guard`] found its work safe or the end
+/// was forced. A sleeping task instance is woken only by the one safety wake of the unsaved-work check, never for the
 /// reading: its reading was taken when it parked, and no agent ran since.
 async fn remove(host: &dyn Host, task: &Row, instance: i64, end: End) -> HostResult<()> {
     if matches!(end, End::Complete)
