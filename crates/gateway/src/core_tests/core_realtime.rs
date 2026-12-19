@@ -410,7 +410,7 @@ fn shape(kind: &str) -> Vec<&'static str> {
             "duration_ms",
             "created_at",
         ],
-        "pull_request.invalidated" => vec![],
+        "pull_request.invalidated" | "annotation.invalidated" => vec![],
         other => panic!("unknown event type {other}"),
     };
     keys.sort_unstable();
@@ -646,6 +646,11 @@ async fn every_former_trigger_still_sends_its_event_with_the_same_shape(app: App
         .await
         .unwrap();
     expected.push(("pull_request.invalidated", json!("pull-requests")));
+    // annotation.invalidated (opaque fleet invalidation).
+    orbit_gateway_core::realtime::annotation_invalidated()
+        .await
+        .unwrap();
+    expected.push(("annotation.invalidated", json!("annotations")));
 
     // The deletes (record_*_deleted); an Instance's delete takes its Processes with it.
     routes::delete(route).await.unwrap();
@@ -703,6 +708,151 @@ async fn rolled_back_writes_emit_no_record_events(app: Application) {
     let client = Client::default();
     assert_eq!(drain(&s, client.publish()).await, 0);
     assert!(client.all().is_empty(), "{:?}", client.all());
+}
+
+/// Every `annotation.invalidated` drained since the last call, checked to be the opaque fleet envelope.
+async fn annotation_invalidations(s: &crate::api::tests::TestState, secrets: &[&str]) -> usize {
+    let client = Client::default();
+    drain(s, client.publish()).await;
+    let events = client.all();
+    for (subject, event) in &events {
+        assert_eq!(subject, "orbit.events.annotation.invalidated", "{event}");
+        let mut keys: Vec<&String> = event.as_object().unwrap().keys().collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["at", "data", "id", "type"], "{event}");
+        assert_eq!(event["type"], "annotation.invalidated");
+        assert_eq!(event["id"], "annotations");
+        assert_eq!(event["data"], json!({}));
+        let text = event.to_string();
+        for secret in secrets {
+            assert!(!text.contains(secret), "{secret} leaked in {event}");
+        }
+    }
+    events.len()
+}
+
+/// Each committed Hub annotation change sends one opaque `annotation.invalidated` after it commits; a reassignment
+/// sends one for both owners, a refused or rolled-back change sends none, and the event never carries the annotation
+/// change cursor, which stays the read cursor of `GET /api/v1/annotations`.
+#[laravel::test(app = crate::app::testing)]
+async fn realtime_annotation_changes_send_one_opaque_invalidation_after_commit(app: Application) {
+    use db::annotations::{
+        Binding, Capture, NewAnnotation, NoTasks, Owner, Removal, Status, Transition, change_log,
+        claim, complete, intake, reassign, release, remove,
+    };
+
+    let s = state(&app).await;
+    fleet(&s).await;
+    let project = db::projects::get_project("shop").await.unwrap().unwrap().id;
+    drain(&s, |_, _| std::future::ready(true)).await;
+    let owner = |thread: &str| Owner {
+        environment_id: "env-private".into(),
+        thread_id: thread.into(),
+    };
+    let new = |capture_id: &str| NewAnnotation {
+        capture: Capture {
+            environment_id: "env-private".into(),
+            capture_id: capture_id.into(),
+            surface: "chrome".into(),
+            comment: "private-comment".into(),
+            payload: json!({"origin": "https://private.example.com"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        },
+        created_by: "node:station".into(),
+        owner: owner("thread-a"),
+        project_id: project,
+        instance_id: None,
+        binding: Binding::default(),
+    };
+    let secrets = [
+        "env-private",
+        "thread-a",
+        "thread-b",
+        "private-comment",
+        "private.example.com",
+        "capture-1",
+        "agent-1",
+    ];
+    let now = Utc::now();
+    let (a, b) = (owner("thread-a"), owner("thread-b"));
+
+    // A rolled-back intake advances nothing and sends nothing.
+    let head = change_log().await.unwrap().head;
+    let rolled_back: Result<(), laravel::Error> = db::transaction(async |_| {
+        intake(&new("capture-1"), None, &NoTasks, now).await?;
+        Err(laravel::Error::msg("rollback"))
+    })
+    .await;
+    assert!(rolled_back.is_err());
+    assert_eq!(annotation_invalidations(&s, &secrets).await, 0);
+    assert_eq!(change_log().await.unwrap().head, head);
+
+    let created = match intake(&new("capture-1"), None, &NoTasks, now)
+        .await
+        .unwrap()
+    {
+        db::annotations::Intake::Created(a) => a,
+        other => panic!("expected a created annotation, got {other:?}"),
+    };
+    assert_eq!(annotation_invalidations(&s, &secrets).await, 1);
+    // A replay changes nothing.
+    intake(&new("capture-1"), None, &NoTasks, now)
+        .await
+        .unwrap();
+    assert_eq!(annotation_invalidations(&s, &secrets).await, 0);
+
+    let id = created.id;
+    assert!(matches!(
+        claim(id, &a, "agent-1", &NoTasks, now).await.unwrap(),
+        Transition::Done(_)
+    ));
+    assert_eq!(annotation_invalidations(&s, &secrets).await, 1);
+    // The holder's retry changes nothing.
+    claim(id, &a, "agent-1", &NoTasks, now).await.unwrap();
+    assert_eq!(annotation_invalidations(&s, &secrets).await, 0);
+    assert!(matches!(
+        release(id, &a, "agent-1", &NoTasks, now).await.unwrap(),
+        Transition::Done(_)
+    ));
+    assert_eq!(annotation_invalidations(&s, &secrets).await, 1);
+    claim(id, &a, "agent-1", &NoTasks, now).await.unwrap();
+    assert_eq!(annotation_invalidations(&s, &secrets).await, 1);
+    let done = match complete(id, &a, "agent-1", None, &NoTasks, now)
+        .await
+        .unwrap()
+    {
+        Transition::Done(done) => done,
+        other => panic!("expected a completed annotation, got {other:?}"),
+    };
+    assert_eq!(done.status, Status::Done);
+    assert_eq!(annotation_invalidations(&s, &secrets).await, 1);
+
+    // One invalidation covers both owners; a stale revision moves nothing and sends nothing.
+    let before = change_log().await.unwrap().head;
+    reassign(id, &a, done.revision, &b, Binding::default(), &NoTasks, now)
+        .await
+        .unwrap();
+    assert_eq!(annotation_invalidations(&s, &secrets).await, 1);
+    assert_eq!(change_log().await.unwrap().head, before + 2);
+    reassign(id, &b, done.revision, &a, Binding::default(), &NoTasks, now)
+        .await
+        .unwrap();
+    assert_eq!(annotation_invalidations(&s, &secrets).await, 0);
+
+    assert_eq!(remove(id, &b, now).await.unwrap(), Removal::Removed);
+    assert_eq!(annotation_invalidations(&s, &secrets).await, 1);
+    assert_eq!(remove(id, &b, now).await.unwrap(), Removal::AlreadyRemoved);
+    assert_eq!(annotation_invalidations(&s, &secrets).await, 0);
+
+    // Deleting a Project with several annotations sends one invalidation for all their owners.
+    for capture in ["capture-2", "capture-3"] {
+        intake(&new(capture), None, &NoTasks, now).await.unwrap();
+    }
+    assert_eq!(annotation_invalidations(&s, &secrets).await, 2);
+    db::projects::delete_project(project).await.unwrap();
+    assert_eq!(annotation_invalidations(&s, &secrets).await, 1);
 }
 
 #[laravel::test(app = crate::app::testing)]

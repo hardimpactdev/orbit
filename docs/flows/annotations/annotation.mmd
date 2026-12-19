@@ -97,6 +97,13 @@ sequenceDiagram
     %%> - the Project is not checked, so an owner that lost it can still remove its own annotation
     G-->>C: 200 OK<br/>removed
   end
+  opt the change committed
+    G-)C: annotation.invalidated after commit<br/>fleet realtime · no payload
+    %%> What it does:
+    %%> - every committed intake, claim, release, completion, screenshot, reassignment, removal, and Project or Instance deletion that takes annotations queues one opaque `annotation.invalidated` on `orbit.events.annotation.invalidated`; a reassignment sends one for both owners, and a refused, replayed or rolled-back change sends none
+    %%> - `data` is `{}` and `id` is `annotations`: no Project, comment, capture or thread ID; clients re-read `GET /annotations` with their own `cursor`
+    %%> - the event's JetStream sequence is only the realtime replay position (`POST /realtime/auth` `replay.after`), never the annotation `cursor`
+  end
   %%> Never reveals:
   %%> - another thread's annotation, through a list count, a claim error, a replay or a reassignment conflict
   %%> Activity:

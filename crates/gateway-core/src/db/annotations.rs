@@ -687,11 +687,12 @@ pub async fn reassign(
             let Some(a) = visible(id, to, attempts).await? else {
                 return Ok(Reassign::NotFound);
             };
-            // The old owner sees it leave and the new one sees it arrive.
-            record_change(id, a.project_id, from, now).await?;
+            // The old owner sees it leave and the new one sees it arrive; one invalidation covers both.
+            log_change(id, a.project_id, from, now).await?;
             if to != from {
-                record_change(id, a.project_id, to, now).await?;
+                log_change(id, a.project_id, to, now).await?;
             }
+            crate::realtime::annotation_invalidated().await?;
             return Ok(Reassign::Reassigned(a));
         }
         Ok(visible(id, from, attempts)
@@ -761,16 +762,25 @@ pub async fn remove(id: i64, owner: &Owner, now: DateTime<Utc>) -> Result<Remova
 /// How long the change log keeps a change. A cursor older than this is answered with the whole list again.
 pub const CHANGE_RETENTION: chrono::Duration = chrono::Duration::days(7);
 
-/// Takes the next change sequence and logs that `owner`'s view of annotation `id`, in `project_id`, changed. Called
-/// in the transaction that makes the change, so the sequence advances exactly when it commits; the Gateway's one
-/// writer connection commits changes in sequence order. Prunes changes older than [`CHANGE_RETENTION`] and raises the
-/// floor past them.
+/// Logs the change (see [`log_change`]) and queues one opaque `annotation.invalidated` for after the commit. Called
+/// in the transaction that makes the change, so a rolled-back change neither advances the sequence nor sends the event.
+/// The event's JetStream sequence is the transport's replay position, never this change sequence.
 pub async fn record_change(
     id: i64,
     project_id: i64,
     owner: &Owner,
     now: DateTime<Utc>,
 ) -> Result<()> {
+    log_change(id, project_id, owner, now).await?;
+    crate::realtime::annotation_invalidated().await
+}
+
+/// Takes the next change sequence and logs that `owner`'s view of annotation `id`, in `project_id`, changed, without
+/// queueing an event: for a transaction that logs several changes and queues one invalidation itself. Called in the
+/// transaction that makes the change, so the sequence advances exactly when it commits; the Gateway's one writer
+/// connection commits changes in sequence order. Prunes changes older than [`CHANGE_RETENTION`] and raises the floor
+/// past them.
+async fn log_change(id: i64, project_id: i64, owner: &Owner, now: DateTime<Utc>) -> Result<()> {
     let seq: i64 =
         sql("UPDATE annotation_change_cursor SET head = head + 1 WHERE id = 1 RETURNING head")?
             .scalar()
@@ -853,7 +863,10 @@ pub async fn record_destination_change(destination: Destination, now: DateTime<U
             environment_id: r.try_get(2)?,
             thread_id: r.try_get(3)?,
         };
-        record_change(r.try_get(0)?, r.try_get(1)?, &owner, now).await?;
+        log_change(r.try_get(0)?, r.try_get(1)?, &owner, now).await?;
+    }
+    if !rows.is_empty() {
+        crate::realtime::annotation_invalidated().await?;
     }
     Ok(())
 }

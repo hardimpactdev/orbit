@@ -306,6 +306,9 @@ async fn live_nats_realtime_jetstream_replays_commits_and_only_the_granted_profi
         .json(json!({"title": "Changed while disconnected"}))
         .await
         .assert_ok();
+    // A Hub annotation change while disconnected replays as the opaque fleet invalidation; its JetStream sequence is
+    // the transport's replay position, not the annotation read cursor.
+    crate::realtime::annotation_invalidated().await.unwrap();
     bind(&app, peer, second).await;
     let second_grant = grant(&app, peer, second, Some(checkpoint)).await;
     let second_client = connect(&live, &second_grant).await;
@@ -332,11 +335,22 @@ async fn live_nats_realtime_jetstream_replays_commits_and_only_the_granted_profi
         .unwrap();
 
     let mut fleet_seq = checkpoint;
-    for kind in ["task.created", "task.updated"] {
+    for (kind, id, data) in [
+        ("task.created", None, json!({"task_id": task})),
+        ("task.updated", None, json!({"task_id": task})),
+        (
+            "annotation.invalidated",
+            Some(json!("annotations")),
+            json!({}),
+        ),
+    ] {
         let (seq, event) = next_mutation(&first_client, &first_grant).await;
         assert!(seq > fleet_seq);
         assert_eq!(event["type"], kind);
-        assert_eq!(event["data"], json!({"task_id": task}));
+        if let Some(id) = id {
+            assert_eq!(event["id"], id);
+        }
+        assert_eq!(event["data"], data);
         assert_eq!(next_mutation(&second_client, &second_grant).await.0, seq);
         fleet_seq = seq;
     }
