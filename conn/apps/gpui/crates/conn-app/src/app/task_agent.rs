@@ -16,7 +16,14 @@
 //! read end it with an error. None of them wakes the Instance or reaches its Station. A row
 //! without a task never guesses one from its thread id: it opens an awake machine as before and
 //! refuses an asleep or gone one ([`ConnApp::passive_link_blocked`]).
+//!
+//! Active agents (slice 5C-5): when Hub's `Live` answer says the agent asks for input, awaits
+//! approval or failed, the page closes and the thread opens in the editable Commander chat on
+//! its own environment ([`ConnApp::open_remote_child`]), so the user can answer it. The main chat
+//! goes by thread id alone, so a thread whose id also names a thread on another environment, or
+//! a machine Orbit's cached fleet does not list awake, stays on the read-only page.
 
+use conn_desktop::orbit::tasks::AgentState;
 use conn_desktop::orbit::{
     AgentLinkDisposition, AgentLinkError, AgentLinkErrorKind, AgentLinkHistory,
     AgentLinkHistoryReason, AgentLinkHistoryState, AgentLinkRevocation, AgentLinkRevocationReason,
@@ -196,6 +203,12 @@ impl ConnApp {
             Ok(AgentLinkDisposition::Live(link)) => {
                 // Hub vouched for this Station and thread just now.
                 let environment = self.task_agent_environment_of(&link.environment_id);
+                if link.state.is_some_and(opens_in_commander_chat)
+                    && self.commander_chat_can_open(&environment, &link.thread_id)
+                {
+                    self.open_task_agent_in_commander_chat(&environment, &link.thread_id, cx);
+                    return;
+                }
                 if let Some(view) = self.task_agent.as_mut() {
                     view.environment = environment.clone();
                     view.thread = link.thread_id;
@@ -222,6 +235,44 @@ impl ConnApp {
                 self.end_task_agent(TaskAgentPhase::Ended(error_message(&error, task_id)), cx);
             }
         }
+    }
+
+    /// Whether an active agent's thread (`thread_id` on `environment`, as Hub just confirmed it
+    /// live) can open in the editable Commander chat. The main chat goes by thread id alone, so
+    /// it opens only when that id names nothing on another environment; a machine Orbit's
+    /// cached fleet still lists asleep or does not list is left to the read-only page as well,
+    /// which re-reads the fleet and never wakes it.
+    fn commander_chat_can_open(&self, environment: &str, thread_id: &str) -> bool {
+        let primary = self.primary_environment_id();
+        if self.shell.find_thread(thread_id).is_some() {
+            let owner = self
+                .linked_environment_of_thread(thread_id)
+                .unwrap_or(&primary);
+            if owner != environment {
+                return false;
+            }
+        }
+        environment == primary
+            || self.linked_connection(environment).is_some()
+            || self
+                .orbit
+                .fleet
+                .find_by_server_id(environment)
+                .is_some_and(|target| target.is_awake())
+    }
+
+    /// Opens an active agent's thread in the editable Commander chat: the read-only page closes
+    /// and the main chat selects the thread on its own environment, connecting that machine
+    /// through Orbit when it is not yet (never waking it).
+    fn open_task_agent_in_commander_chat(
+        &mut self,
+        environment: &str,
+        thread_id: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.close_task_agent(cx);
+        self.open_remote_child(environment, thread_id, cx);
+        cx.notify();
     }
 
     /// Opens the page's conversation: the chat goes to the overlay, and its machine is held and
@@ -408,6 +459,13 @@ impl ConnApp {
             .as_ref()
             .map(|view| (view.environment.clone(), view.thread.clone()))
     }
+}
+
+/// Whether Hub's state of an agent makes it one the user acts on now, so its thread opens in
+/// the editable Commander chat rather than the read-only page: it asks for input, awaits
+/// approval, or failed. A working, idle or finished agent stays on the read-only page.
+fn opens_in_commander_chat(state: AgentState) -> bool {
+    state.needs_attention() || state == AgentState::Failed
 }
 
 /// The page's words for a refused session, when the refusal is final: the Gateway denied this
