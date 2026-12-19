@@ -23,6 +23,7 @@ pub mod history;
 pub mod perf;
 pub mod preview;
 pub mod quic;
+pub mod screen;
 pub mod uploads;
 mod wire;
 mod wire_v3;

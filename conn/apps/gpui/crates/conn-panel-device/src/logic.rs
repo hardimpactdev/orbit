@@ -688,41 +688,6 @@ fn compare_versions_numeric(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// Fitted viewport rectangle (`fitDeviceFrame` in `deviceFrameLayout.ts`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct DeviceFrameSize {
-    pub(super) width: f32,
-    pub(super) height: f32,
-}
-
-#[must_use]
-pub(super) fn fit_device_frame(
-    aspect: f32,
-    width: f32,
-    height: f32,
-    right_inset: f32,
-) -> DeviceFrameSize {
-    let available_width = (width - right_inset).max(0.0);
-    if available_width <= 0.0 || height <= 0.0 || aspect <= 0.0 {
-        return DeviceFrameSize {
-            width: 0.0,
-            height: 0.0,
-        };
-    }
-    let by_height_width = height * aspect;
-    if by_height_width <= available_width {
-        DeviceFrameSize {
-            width: by_height_width,
-            height,
-        }
-    } else {
-        DeviceFrameSize {
-            width: available_width,
-            height: available_width / aspect,
-        }
-    }
-}
-
 /// Default portrait screen aspect ratio (`screenAspect` in `DeviceStreamView.tsx`).
 #[must_use]
 pub(super) fn default_screen_aspect(platform: DevicePlatform) -> f32 {
@@ -933,6 +898,17 @@ pub(super) fn format_client_error(error: &ClientError) -> String {
 fn format_rpc_value(value: &serde_json::Value) -> String {
     if let Some(s) = value.as_str() {
         return s.to_owned();
+    }
+    // A failed call's cause: `[{"_tag": "Fail", "error": …}]` or `[{"_tag": "Die", "defect": …}]`.
+    if let Some(reasons) = value.as_array() {
+        for reason in reasons {
+            if let Some(inner) = reason.get("error").or_else(|| reason.get("defect")) {
+                let text = format_rpc_value(inner);
+                if !text.is_empty() {
+                    return text;
+                }
+            }
+        }
     }
     if let Some(obj) = value.as_object() {
         if let Some(tag) = obj.get("_tag").and_then(serde_json::Value::as_str) {
@@ -1275,17 +1251,6 @@ mod tests {
     }
 
     #[test]
-    fn fit_device_frame_preserves_aspect_with_rail_inset() {
-        let fitted = fit_device_frame(0.5, 456.0, 600.0, CONTROLS_RAIL_WIDTH_PX);
-        assert!((fitted.width - 300.0).abs() < 0.01);
-        assert!((fitted.height - 600.0).abs() < 0.01);
-
-        let narrow = fit_device_frame(0.5, 256.0, 600.0, CONTROLS_RAIL_WIDTH_PX);
-        assert!((narrow.width - 200.0).abs() < 0.01);
-        assert!((narrow.height - 400.0).abs() < 0.01);
-    }
-
-    #[test]
     fn coordinate_and_host_draft_validation() {
         assert_eq!(
             parse_coordinates("37.7749", "-122.4194"),
@@ -1346,6 +1311,20 @@ mod tests {
             "reason": "SSH connection refused"
         }));
         assert_eq!(format_client_error(&err_diag), "SSH connection refused");
+
+        let missing_scope = ClientError::Rpc(serde_json::json!([{
+            "_tag": "Fail",
+            "error": {
+                "_tag": "EnvironmentAuthorizationError",
+                "message": "The authenticated token is missing required scope: orchestration:read.",
+                "requiredScope": "orchestration",
+                "requiredPermission": "orchestration:read"
+            }
+        }]));
+        assert_eq!(
+            format_client_error(&missing_scope),
+            "The authenticated token is missing required scope: orchestration:read."
+        );
     }
 
     #[test]

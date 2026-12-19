@@ -1573,6 +1573,7 @@ dependencies = [
  "conn-state",
  "conn-theme",
  "conn-ui",
+ "conn-video",
  "futures",
  "gpui-kit",
  "image",
@@ -1749,6 +1750,10 @@ dependencies = [
  "image",
  "tokio",
 ]
+
+[[package]]
+name = "conn-video"
+version = "0.1.0"
 
 [[package]]
 name = "conn-web"

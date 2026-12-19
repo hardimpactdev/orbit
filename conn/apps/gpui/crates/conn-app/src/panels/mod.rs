@@ -540,6 +540,8 @@ pub struct RightPanel {
     #[cfg(test)]
     pull_request_loader_for_test: Option<Option<diff::PullRequestContentsLoader>>,
     device: Option<Entity<DevicePanel>>,
+    /// Environments the Device panel probes for Mac VM screens, handed over when it mounts.
+    screen_candidates: Vec<device::ScreenCandidate>,
     /// The latest server config, handed to the Device panel when it mounts.
     server_config: Option<std::sync::Arc<conn_state::providers::ServerConfigState>>,
     /// True while the right panel is open and nothing covers it (see `set_surface_visible`).
@@ -781,6 +783,7 @@ impl RightPanel {
             #[cfg(test)]
             pull_request_loader_for_test: None,
             device: None,
+            screen_candidates: Vec::new(),
             server_config: None,
             chrome: true,
             surface_visible: false,
@@ -2430,10 +2433,12 @@ impl RightPanel {
         let (root, thread) = (self.workspace_root.clone(), self.thread_id.clone());
         let annotations = self.annotations.clone();
         let visible = self.surface_visible && self.tab == RightPanelTab::Device;
+        let screen_candidates = self.screen_candidates.clone();
         device.update(cx, |p, cx| {
             if let Some(config) = config {
                 p.set_server_config(config, cx);
             }
+            p.set_screen_candidates(screen_candidates, cx);
             p.set_thread(root, thread, cx);
             if let Some((records, claimers, ready)) = annotations {
                 p.sync_annotations(records, claimers, ready, cx);
@@ -2740,6 +2745,20 @@ impl RightPanel {
         }
         self.connection = connection;
         cx.notify();
+    }
+
+    /// The environments the Device panel's Virtual Machines list probes: the open thread's
+    /// and every connected linked Orbit environment.
+    pub fn set_screen_candidates(
+        &mut self,
+        candidates: Vec<device::ScreenCandidate>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(device) = &self.device {
+            let forwarded = candidates.clone();
+            device.update(cx, |p, cx| p.set_screen_candidates(forwarded, cx));
+        }
+        self.screen_candidates = candidates;
     }
 
     /// Hands the live server config to the surfaces that read its settings.

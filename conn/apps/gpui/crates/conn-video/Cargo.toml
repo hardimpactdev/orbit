@@ -1,0 +1,13 @@
+[package]
+name = "conn-video"
+description = "Shared H.264 decoding (macOS VideoToolbox), decoded-frame slot and aspect-fit pointer math for Conn's Device and Mac screen views."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

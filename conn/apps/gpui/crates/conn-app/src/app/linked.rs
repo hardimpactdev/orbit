@@ -1250,6 +1250,68 @@ impl ConnApp {
         }
     }
 
+    /// Environments the Device panel may probe for a Mac VM screen: the primary server and
+    /// every connected, awake linked Orbit environment, each with its own connection. The
+    /// panel keeps the ones whose `GET /api/screen/status` says available and enabled.
+    pub(super) fn screen_candidates(&self) -> Vec<conn_panel_device::ScreenCandidate> {
+        let current = self.context_environment();
+        let mut candidates = Vec::new();
+        if let (Some(connection), Some(url), Some(ConnectionStatus::Connected)) = (
+            self.connection.clone(),
+            self.server_url.clone(),
+            self.status.as_ref(),
+        ) {
+            candidates.push(conn_panel_device::ScreenCandidate {
+                key: url,
+                label: self
+                    .server_label
+                    .clone()
+                    .unwrap_or_else(|| "Primary server".to_owned()),
+                host: self.orbit.node.as_ref().map(|n| n.name.clone()),
+                server_environment_id: self.server_config.environment_id().map(str::to_owned),
+                connection,
+                current: current.is_none(),
+            });
+        }
+        for (id, connection, connected) in self.linked_links() {
+            if !connected {
+                continue;
+            }
+            let target = self.orbit.fleet.find_by_server_id(&id);
+            if target.is_some_and(|t| !t.is_awake()) {
+                continue;
+            }
+            let label = self
+                .linked
+                .origins()
+                .label(&id)
+                .map(str::to_owned)
+                .or_else(|| target.map(|t| t.label.clone()))
+                .unwrap_or_else(|| id.clone());
+            candidates.push(conn_panel_device::ScreenCandidate {
+                host: target.and_then(|t| t.node_name()).map(str::to_owned),
+                server_environment_id: self
+                    .linked
+                    .configs
+                    .get(&id)
+                    .and_then(|config| config.environment_id())
+                    .map(str::to_owned),
+                current: current.as_deref() == Some(id.as_str()),
+                key: id,
+                label,
+                connection,
+            });
+        }
+        candidates
+    }
+
+    /// Hands [`Self::screen_candidates`] to the right panel.
+    pub(super) fn sync_screen_candidates(&mut self, cx: &mut Context<'_, Self>) {
+        let candidates = self.screen_candidates();
+        self.right_panel
+            .update(cx, |panel, cx| panel.set_screen_candidates(candidates, cx));
+    }
+
     /// Points the chat and the right panel at the connection of what is open, when that moved to
     /// another environment since the last call.
     pub(super) fn sync_chat_environment(&mut self, cx: &mut Context<'_, Self>) {
@@ -1271,6 +1333,7 @@ impl ConnApp {
         });
         self.right_panel
             .update(cx, |panel, cx| panel.set_connection(Some(connection), cx));
+        self.sync_screen_candidates(cx);
     }
 
     /// Merges the linked environments' shells into `self.shell` again. Call after the primary
@@ -2407,7 +2470,14 @@ impl ConnApp {
             self.linked.freshly_paired.remove(&environment_id);
         }
         self.watch_linked_status(&environment_id, &status, cx);
+        let was_connected = matches!(
+            self.linked.statuses.get(&environment_id),
+            Some(ConnectionStatus::Connected)
+        );
         self.linked.statuses.insert(environment_id.clone(), status);
+        if was_connected != connected {
+            self.sync_screen_candidates(cx);
+        }
         if connected
             && let (Some(pending), Some((clicked, at))) =
                 (&self.linked.pending_child, &self.linked.child_click)
@@ -3325,7 +3395,10 @@ impl ConnApp {
                     .configs
                     .entry(environment_id.clone())
                     .or_default();
+                let environment_before = config.environment_id().map(str::to_owned);
                 let change = std::sync::Arc::make_mut(config).apply(*event);
+                // The screen view trusts only this id, so its candidates follow it.
+                let environment_changed = config.environment_id() != environment_before.as_deref();
                 if change.config_changed {
                     match config.scratch_workspace_root() {
                         Some(root) => self
@@ -3335,6 +3408,9 @@ impl ConnApp {
                         None => self.linked.scratch_roots.remove(&environment_id),
                     };
                     self.sync_environment_aliases();
+                }
+                if environment_changed {
+                    self.sync_screen_candidates(cx);
                 }
                 // The composer and the right panel read the catalog of the open thread's
                 // environment, so a change to that one reaches them now.

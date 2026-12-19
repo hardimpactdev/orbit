@@ -28,7 +28,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-use super::cli::{GUEST_CONN_PORT, VmpalCommand};
+use super::cli::{DisplayPreset, GUEST_CONN_PORT, VmpalCommand};
 use super::done;
 use super::git::{FirstCheckout, Origin, apply_guest_bundle, prepare_host_bundle};
 use super::guest::{
@@ -307,9 +307,11 @@ pub(crate) fn create(
     checked(host, &clone).map_err(|e| rollback(failed("clone", e)))?;
     phases["clone"] = done(started.elapsed());
     let started = Instant::now();
+    // A task VM's display matches the Conn screen view's default size, so the streamed desktop needs no scaling.
     let configure = VmpalCommand::Configure {
         name: name.clone(),
         host_port,
+        display: Some(DisplayPreset::Retina1440x900),
     };
     checked(host, &configure).map_err(|e| rollback(failed("network", e)))?;
     phases["network"] = done(started.elapsed());
@@ -1194,8 +1196,11 @@ mod tests {
         assert_skipped(&host, &["checkout --quiet", "project add"]);
         assert!(host.has_vm("orbit-task-7"));
         assert!(host.has_vm("mac-base"));
-        let forward = host.runs.borrow()[2].args();
-        assert_eq!(forward.last().map(String::as_str), Some("41000:3773"));
+        let set = host.runs.borrow()[2].args();
+        assert_eq!(
+            set[set.len() - 4..],
+            ["--forward", "41000:3773", "--display", "1440x900@2x"]
+        );
     }
 
     #[test]
