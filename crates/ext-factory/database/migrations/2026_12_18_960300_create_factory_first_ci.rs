@@ -6,6 +6,9 @@ use laravel::db::Transaction;
 ///
 /// `factory_pull_state.open` is whether the pull request was open when it was last read. A pull request closed unmerged
 /// keeps its recorded red check, which vetoes it again if it reopens on the same head, but is no open work.
+///
+/// Legacy and read-only: Tasks copied these rows into `task_first_ci and task_pull_state.open` at the switchover and owns them since. Nothing writes
+/// here; the columns and tables stay for a rollback until a later migration drops them.
 pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.query(
         "CREATE TABLE factory_first_ci (

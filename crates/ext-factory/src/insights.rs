@@ -9,7 +9,7 @@
 //!   head Orbit produced, and that no operator verb touched after it was ready ([`OPERATOR_VERBS`], from the
 //!   Activities of `task` targets). Only tasks created since `track_touchless` was recorded count; a merged row still
 //!   waiting for its deploy is not yet judged.
-//! - First pass: a merged row whose first conclusive CI result (`factory_first_ci`) passed, with no feedback fix-up,
+//! - First pass: a merged row whose first conclusive CI result (`task_first_ci`) passed, with no feedback fix-up,
 //!   conflict round, failed Project check or outside commit. A row with no CI result recorded is not judged.
 //! - Waste: every known token of a failed or cancelled row that did not merge, and of a merged row the tokens of the
 //!   agents of its feedback fix-up subtasks. A completed row that did not merge wasted nothing.
@@ -595,7 +595,7 @@ async fn rows(
              )
              SELECT at, status = 'completed', status IN ('failed', 'cancelled'), ready, merged, published, deployed,
                     deploy,
-                    (SELECT c.outcome FROM factory_first_ci c WHERE c.task_id = groups.id),
+                    (SELECT c.outcome FROM task_first_ci c WHERE c.task_id = groups.id),
                     external_commit = 1
                        OR EXISTS (SELECT 1 FROM task_feedback_fixups f WHERE f.task_id = groups.id)
                        OR EXISTS (SELECT 1 FROM task_conflict_rounds r WHERE r.task_id = groups.id)
@@ -916,7 +916,7 @@ async fn open(
                     CAST(round(unixepoch(s.failed_at, 'subsec') * 1000) AS INTEGER) AS failed
              FROM tasks t
              JOIN task_publications p ON p.task_id = t.id
-             JOIN factory_pull_state s ON s.project_id = t.project_id
+             JOIN task_pull_state s ON s.project_id = t.project_id
                   AND s.pull_request = json_extract(p.pull_request, '$.number')
              WHERE t.parent_id IS NULL AND t.ended_at IS NULL AND t.merged_at IS NULL
                AND s.open = 1 AND s.failed_at IS NOT NULL AND (?1 IS NULL OR t.project_id = ?1)

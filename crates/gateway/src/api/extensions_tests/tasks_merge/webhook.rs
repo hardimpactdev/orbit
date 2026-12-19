@@ -97,7 +97,7 @@ pub(super) async fn operations(kind: &str) -> Vec<db::OperationSummary> {
 }
 
 #[tokio::test]
-async fn factory_insights_records_a_signed_merge_with_project_auto_merge_off() {
+async fn tasks_insights_records_a_signed_merge_with_project_auto_merge_off() {
     let app = app();
     app.scope(async || {
         let s = state(&app).await;
@@ -153,9 +153,9 @@ pub(super) async fn admission_refusal(s: &TestState, task: i64) -> Value {
 }
 
 #[tokio::test]
-async fn factory_webhook_requires_authorship_opt_in_and_green_ci_on_the_approved_head() {
+async fn tasks_webhook_requires_authorship_opt_in_and_green_ci_on_the_approved_head() {
     let github = MockGitHub::default();
-    let app = factory_app(Arc::clone(&github));
+    let app = merge_app(Arc::clone(&github));
     app.scope(async || {
         let s = state(&app).await;
         let project = create_project(&s).await;
@@ -273,9 +273,9 @@ async fn factory_webhook_requires_authorship_opt_in_and_green_ci_on_the_approved
 }
 
 #[tokio::test]
-async fn factory_webhook_advances_dependency_group_on_confirmed_merges() {
+async fn tasks_webhook_advances_dependency_group_on_confirmed_merges() {
     let github = MockGitHub::default();
-    let app = factory_app(Arc::clone(&github));
+    let app = merge_app(Arc::clone(&github));
     app.scope(async || {
         let s = state(&app).await;
         let tasks = group(&s, &github, Some(SECRET)).await.map(|(task, _)| task);
@@ -501,9 +501,9 @@ pub(super) async fn park_refused(app: &Application, task: i64, instance: i64) {
 }
 
 #[tokio::test]
-async fn factory_webhook_starts_a_conflict_round_for_a_conflicted_pr_with_red_ci() {
+async fn tasks_webhook_starts_a_conflict_round_for_a_conflicted_pr_with_red_ci() {
     let github = MockGitHub::default();
-    let app = factory_app(Arc::clone(&github));
+    let app = merge_app(Arc::clone(&github));
     app.scope(async || {
         let s = state(&app).await;
         let (task, _) = conflict_task(&s, &github, Some(SECRET)).await;
@@ -549,10 +549,10 @@ async fn factory_webhook_starts_a_conflict_round_for_a_conflicted_pr_with_red_ci
 }
 
 #[tokio::test]
-async fn factory_webhook_signed_default_branch_push_and_resolve_conflicts_start_one_round_with_auto_merge_off()
+async fn tasks_webhook_signed_default_branch_push_and_resolve_conflicts_start_one_round_with_auto_merge_off()
  {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), conflict_node_order, None);
+    let app = merge_app_with(Arc::clone(&github), conflict_node_order, None);
     app.scope(async || {
         let s = state(&app).await;
         let (task, instance) = conflict_task(&s, &github, Some(SECRET)).await;
@@ -852,9 +852,9 @@ pub(super) async fn subtasks(s: &TestState, task: i64) -> Vec<Value> {
 }
 
 #[tokio::test]
-async fn factory_webhook_withdraws_queued_pr_and_waits_for_a_new_checked_reviewed_green_head() {
+async fn tasks_webhook_withdraws_queued_pr_and_waits_for_a_new_checked_reviewed_green_head() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), feedback_node_order, Some(TRUSTED));
+    let app = merge_app_with(Arc::clone(&github), feedback_node_order, Some(TRUSTED));
     app.scope(async || {
         let s = state(&app).await;
         let (task, instance) = feedback_task(&s, &github).await;
@@ -913,9 +913,9 @@ async fn factory_webhook_withdraws_queued_pr_and_waits_for_a_new_checked_reviewe
 }
 
 #[tokio::test]
-async fn factory_webhook_accepts_only_actionable_feedback_from_trusted_accounts_on_task_prs() {
+async fn tasks_webhook_accepts_only_actionable_feedback_from_trusted_accounts_on_task_prs() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), feedback_node_order, Some(TRUSTED));
+    let app = merge_app_with(Arc::clone(&github), feedback_node_order, Some(TRUSTED));
     app.scope(async || {
         let s = state(&app).await;
         let (task, _) = feedback_task(&s, &github).await;
@@ -959,6 +959,97 @@ async fn factory_webhook_accepts_only_actionable_feedback_from_trusted_accounts_
     }).await;
 }
 
+/// A signed check delivery and trusted `/fix` feedback on task pull request 61 of [`feedback_task`]. Each check event on
+/// the published head reads its runs and statuses once, so a second consumer would show as a second pair of reads.
+async fn task_reactions_run_once(app: &Application, s: &TestState, github: &MockGitHub, task: i64) {
+    let reads = github.lock().unwrap().ci_reads;
+    accepted(
+        s,
+        "check_run",
+        &completed_check("check_run", 61, HEAD),
+        "ignored",
+    )
+    .await;
+    assert_eq!(
+        github.lock().unwrap().ci_reads,
+        reads + 2,
+        "one consumer reads the head's CI once"
+    );
+
+    let feedback = conversation(61, 91, &format!("/fix {REQUEST}"));
+    accepted(s, "issue_comment", &feedback, "scheduled").await;
+    let dispatches = operations("tasks.feedback_dispatch").await;
+    assert_eq!(
+        dispatches.len(),
+        1,
+        "one consumer dispatches the round once"
+    );
+    assert_eq!(
+        settled(app, dispatches[0].id, task).await.status,
+        db::Status::Succeeded
+    );
+    // A redelivery records nothing new; its retried dispatch sends no second turn.
+    accepted(s, "issue_comment", &feedback, "ignored").await;
+    for op in operations("tasks.feedback_dispatch").await {
+        assert_eq!(
+            settled(app, op.id, task).await.status,
+            db::Status::Succeeded
+        );
+    }
+    let work = subtasks(s, task).await;
+    assert_eq!(work.len(), 1);
+    assert_eq!(work[0]["status"], "running");
+    let turns = s
+        .bus
+        .agent()
+        .unwrap()
+        .runs()
+        .iter()
+        .filter(|run| run.kind == rpc::kind::TASK_TURN)
+        .count();
+    assert_eq!(turns, 1, "the fix-up round sends one turn");
+}
+
+#[tokio::test]
+async fn task_webhook_reactions_need_only_tasks_when_factory_is_disabled() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), feedback_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let (task, _) = feedback_task(&s, &github).await;
+        assert_eq!(switch(&s, "factory", "disable").await.0, StatusCode::OK);
+        task_reactions_run_once(&app, &s, &github, task).await;
+        // Without the Factory's policy no Project admits a pull request to the merge queue.
+        assert_eq!(
+            admission_refusal(&s, task).await,
+            "tasks.pr_merge.auto_merge_off"
+        );
+        assert!(operations("tasks.pr_merge").await.is_empty());
+        assert!(github.lock().unwrap().queued.is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn task_webhook_reactions_run_once_with_tasks_and_factory_enabled() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), feedback_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let (task, _) = feedback_task(&s, &github).await;
+        assert_eq!(
+            patch_project(&s, json!({"auto_merge": "off"})).await.0,
+            StatusCode::OK
+        );
+        // Tasks alone schedules the pull request reconciliation; the Factory keeps observation and maintenance.
+        let registry = crate::extensions::registry();
+        assert_eq!(registry.find("factory").unwrap().scheduled_work().len(), 2);
+        assert_eq!(registry.find("tasks").unwrap().scheduled_work().len(), 3);
+        task_reactions_run_once(&app, &s, &github, task).await;
+    })
+    .await;
+}
+
 /// `task:request-changes` with `request_id` on task `task`, bound to the fixture's approval.
 async fn request_changes(s: &TestState, task: i64, request_id: &str) -> (StatusCode, Value) {
     let body = json!({"review_approval_id": "a1", "feedback": REQUEST, "request_id": request_id});
@@ -981,7 +1072,7 @@ async fn corrections(s: &TestState, task: i64) -> Value {
 async fn task_request_changes_on_a_published_pr_checks_and_dequeues_it_live_then_runs_a_fixup_round()
  {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), waking_node_order, Some(TRUSTED));
+    let app = merge_app_with(Arc::clone(&github), waking_node_order, Some(TRUSTED));
     app.scope(async || {
         let s = state(&app).await;
         let (task, instance) = feedback_task(&s, &github).await;
@@ -1089,7 +1180,7 @@ pub(super) async fn red_ci_task(s: &TestState, github: &MockGitHub) -> i64 {
 #[tokio::test]
 async fn red_ci_on_a_published_head_starts_one_round_once_every_check_settled() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+    let app = merge_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
     app.scope(async || {
         let s = state(&app).await;
         let task = red_ci_task(&s, &github).await;
@@ -1145,7 +1236,7 @@ async fn red_ci_on_a_published_head_starts_one_round_once_every_check_settled() 
 #[tokio::test]
 async fn red_ci_starts_nothing_on_a_held_task_and_flags_check_failed_after_three_rounds() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+    let app = merge_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
     app.scope(async || {
         let s = state(&app).await;
         let task = red_ci_task(&s, &github).await;
@@ -1232,7 +1323,7 @@ async fn red_ci_starts_nothing_on_a_held_task_and_flags_check_failed_after_three
 async fn red_ci_on_a_finished_interactive_task_runs_the_automated_round_and_flags_check_failed_after_three_rounds()
  {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+    let app = merge_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
     app.scope(async || {
         let s = state(&app).await;
         let task = red_ci_task(&s, &github).await;
@@ -1374,7 +1465,7 @@ async fn turns_after_the_round(s: &TestState, task: i64) -> Vec<bus::fake::Run> 
 #[tokio::test]
 async fn feedback_whose_delivery_is_dropped_during_the_wake_still_sends_its_round_once() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), waking_node_order, Some(TRUSTED));
+    let app = merge_app_with(Arc::clone(&github), waking_node_order, Some(TRUSTED));
     app.scope(async || {
         let (s, task) = feedback_dropped_during_the_wake(&app, &github).await;
         let turns = turns_after_the_round(&s, task).await;
@@ -1389,7 +1480,7 @@ async fn feedback_whose_delivery_is_dropped_during_the_wake_still_sends_its_roun
 #[tokio::test]
 async fn feedback_whose_delivery_is_dropped_during_a_failed_wake_flags_wake_failed() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), failing_wake_node_order, Some(TRUSTED));
+    let app = merge_app_with(Arc::clone(&github), failing_wake_node_order, Some(TRUSTED));
     app.scope(async || {
         let (s, task) = feedback_dropped_during_the_wake(&app, &github).await;
         assert!(turns_after_the_round(&s, task).await.is_empty());
@@ -1417,7 +1508,7 @@ fn fix_comment(id: u64, body: &str) -> Value {
 #[tokio::test]
 async fn two_feedback_deliveries_during_a_wake_are_both_recorded_and_run_in_order() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), waking_node_order, Some(TRUSTED));
+    let app = merge_app_with(Arc::clone(&github), waking_node_order, Some(TRUSTED));
     app.scope(async || {
         let s = state(&app).await;
         let (task, instance) = feedback_task(&s, &github).await;
@@ -1495,7 +1586,7 @@ async fn park_held(s: &TestState, instance: i64) {
 #[tokio::test]
 async fn feedback_and_green_ci_during_a_park_are_answered_and_the_round_runs_after_the_sleep() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), parking_node_order, Some(TRUSTED));
+    let app = merge_app_with(Arc::clone(&github), parking_node_order, Some(TRUSTED));
     app.scope(async || {
         let s = state(&app).await;
         let (task, instance) = feedback_task(&s, &github).await;
@@ -1568,7 +1659,7 @@ async fn feedback_and_green_ci_during_a_park_are_answered_and_the_round_runs_aft
 #[tokio::test]
 async fn task_cancel_during_a_park_is_admitted_at_once() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), parking_node_order, Some(TRUSTED));
+    let app = merge_app_with(Arc::clone(&github), parking_node_order, Some(TRUSTED));
     app.scope(async || {
         let s = state(&app).await;
         let (task, instance) = feedback_task(&s, &github).await;
