@@ -21,6 +21,7 @@ conn_project_delete
 conn_project_clone
 conn_environment_read
 send_to_user
+propose_orbit_task_brief
 conn_thread_organize
 conn_thread_transfer
 conn_queue

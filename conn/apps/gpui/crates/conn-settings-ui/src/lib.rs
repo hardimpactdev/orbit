@@ -2382,6 +2382,7 @@ mod tests {
             fleet: OrbitFleet {
                 instance_environment_ids: None,
                 registry_nodes: Vec::new(),
+                inventory: Vec::new(),
                 nodes: vec![
                     node_target("mini", &["agent"], true),
                     node_target("nick-vm", &[], false),

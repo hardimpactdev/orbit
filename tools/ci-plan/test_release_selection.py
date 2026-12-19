@@ -766,6 +766,37 @@ class StationLinuxOfflineTests(unittest.TestCase):
         self.assertEqual(rs.STATION_WORKFLOWS, (".github/workflows/conn-server-release.yml",))
 
 
+class RehearsalSwitchTests(unittest.TestCase):
+    """builds-rehearsal is its own switch: the production release a main push would make follows
+    builds-main alone, whatever the rehearsal switch says."""
+
+    PATH = ".github/workflows/station-linux.yml"  # placed without Cargo, and selects the Linux Station
+
+    def select_with(self, main, rehearsal):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            switches = Path(folder) / "publishing.json"
+            switches.write_text(json.dumps({"builds-main": main, "builds-rehearsal": rehearsal,
+                                            "static-php": False, "core-yaml-nightly": False}))
+            with mock.patch.object(rs.publishing, "FILE", switches):
+                return rs.select(ROOT, [self.PATH])
+
+    def test_rehearsal_on_with_builds_main_off_releases_nothing_to_production(self):
+        result = self.select_with(main=False, rehearsal=True)
+        self.assertEqual(result["uncertainties"], [])
+        self.assertTrue(result["station_linux"]["selected"])
+        self.assertFalse(result["current_publish"])
+        self.assertNotIn(STATION_LINUX, result["current_releases"])
+
+    def test_the_rehearsal_switch_never_changes_the_production_selection(self):
+        for main in (True, False):
+            with self.subTest(builds_main=main):
+                off, on = self.select_with(main, False), self.select_with(main, True)
+                for key in ("current_releases", "current_publish", "artifacts", "station_linux"):
+                    self.assertEqual(off[key], on[key], key)
+                self.assertEqual(STATION_LINUX in on["current_releases"], main)
+
+
 @real_graph
 class StationLinuxGraphTests(unittest.TestCase):
     """The Linux Station decision on this tree's real Cargo graphs, and its agreement with select()."""

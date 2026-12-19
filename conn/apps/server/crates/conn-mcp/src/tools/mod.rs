@@ -19,6 +19,7 @@ use crate::{Caller, ClientCaller, McpConfig, McpService};
 mod annotations;
 pub(crate) mod attachments;
 mod background;
+mod brief_proposal;
 mod create_threads;
 mod devices;
 mod html;
@@ -206,6 +207,7 @@ pub(crate) const HANDLED: &[&str] = &[
     "conn_thread_organize",
     "conn_thread_transfer",
     "send_to_user",
+    "propose_orbit_task_brief",
     "orchestrator_capabilities",
     "delegate_task",
     "attach_subagent",
@@ -426,6 +428,7 @@ async fn call_in(cx: &Cx<'_>, name: &str, args: Args) -> ToolResult {
         "conn_theme_set" => themes::set(cx, &args).await,
         "database_query" => panels::database_query(cx, &args).await,
         "send_to_user" => message::send_to_user(cx, &args).await,
+        conn_contract::brief_proposal::BRIEF_PROPOSAL_TOOL => brief_proposal::propose(&args),
         "conn_background_wait" => background::wait(cx, &args).await,
         "delegate_task" => tasks::delegate(cx, &args).await,
         "attach_subagent" => tasks::attach(cx, &args).await,

@@ -558,6 +558,27 @@ mod tests {
         );
     }
 
+    /// The intentional native tools an outside client is offered that the TypeScript server has no counterpart
+    /// for. Each one is a deliberate addition; the parity test below skips only these.
+    const CONN_NATIVE_TOOLS: &[&str] = &[
+        // 5A-1: checks and shows an Orbit task brief proposal; writes nothing anywhere.
+        conn_contract::brief_proposal::BRIEF_PROPOSAL_TOOL,
+    ];
+
+    #[test]
+    fn native_tools_are_in_the_catalog_and_write_nothing() {
+        for name in CONN_NATIVE_TOOLS {
+            let (definition, _) = tool(name).unwrap_or_else(|| panic!("{name} is not listed"));
+            assert!(offered(name, true), "{name}");
+            assert_eq!(definition["annotations"]["readOnlyHint"], true, "{name}");
+            assert_eq!(
+                definition["annotations"]["destructiveHint"], false,
+                "{name}"
+            );
+            assert_eq!(definition["annotations"]["openWorldHint"], false, "{name}");
+        }
+    }
+
     /// The catalog is byte for byte what a live TypeScript server listed
     /// (`fixtures/ts-tools-list.json`, a real `tools/list` reply).
     #[test]
@@ -594,6 +615,11 @@ mod tests {
             // The dump is an outside client's list with links off: the tools that act as a
             // thread, and those that only serve links, are missing.
             if !offered_with_links(line_name(line), true, false) {
+                assert!(live.iter().all(|t| t["name"] != ours["name"]));
+                continue;
+            }
+            // Conn's own tools, which the TypeScript server never had.
+            if CONN_NATIVE_TOOLS.contains(&line_name(line)) {
                 assert!(live.iter().all(|t| t["name"] != ours["name"]));
                 continue;
             }
