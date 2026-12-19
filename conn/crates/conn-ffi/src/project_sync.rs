@@ -138,6 +138,7 @@ pub fn hub_filings_of(snapshot: &ProjectSyncSnapshot, origin: HubFilingsOrigin) 
         slug: project.slug.clone(),
         name: project.name.clone(),
         icon: project.icon.as_ref().map(hub_icon_of),
+        icon_revision: Some(project.icon_revision),
     });
     let filings = snapshot
         .filings

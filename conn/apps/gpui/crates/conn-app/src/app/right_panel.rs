@@ -873,6 +873,7 @@ impl ConnApp {
             || self.image_viewer.is_some()
             || self.thread_menu.is_some()
             || self.sidebar_filter_menu_open
+            || self.project_icon_editor.is_some()
             || self.chat.read(cx).model_picker_open(cx)
     }
 
