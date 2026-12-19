@@ -19,6 +19,9 @@
 //! `external_commit`: someone pushed to the task branch outside Orbit, so the task was neither touchless nor a first
 //! pass (`GET /api/v1/task-insights`). A delivery without its head records nothing.
 //!
+//! A person who changes an open task pull request on GitHub (draft, ready for review, merge queue, reopen) records
+//! `external_touch` on the task instead ([`touched`]): the task was not touchless, but its commits are still Orbit's.
+//!
 //! A merge into the default branch also records `merge_commit_sha`, the commit GitHub's merge created there, when the
 //! delivery names a full one; [`deploy`] then follows that commit into the Project's live release.
 
@@ -70,6 +73,10 @@ impl TaskPullRequests for PullRequests {
             merge_commit_sha,
             merged_at,
         ))
+    }
+
+    fn touched(&self, project: i64, number: u64) -> BoxFuture<'_, HostResult<usize>> {
+        Box::pin(touched(project, number))
     }
 }
 
@@ -193,6 +200,29 @@ async fn merged(
         });
     }
     Ok(open.len())
+}
+
+/// Records `external_touch` on each open task that published pull request `number`, once. It changes nothing a task
+/// shows, so its `updated_at` stays.
+async fn touched(project: i64, number: u64) -> HostResult<usize> {
+    if !host().await?.extension_enabled(SLUG).await? {
+        return Ok(0);
+    }
+    let Ok(number) = i64::try_from(number) else {
+        return Ok(0);
+    };
+    let touched = store::sql(
+        "UPDATE tasks SET external_touch = 1
+         WHERE project_id = ?1 AND parent_id IS NULL AND ended_at IS NULL AND external_touch = 0
+           AND id IN (SELECT p.task_id FROM task_publications p
+                      WHERE json_extract(p.pull_request, '$.number') = ?2)",
+    )?
+    .bind(project)
+    .bind(number)
+    .update()
+    .await
+    .map_err(crate::database_error)?;
+    Ok(usize::try_from(touched).unwrap_or(usize::MAX))
 }
 
 /// `text` as a full lowercase commit, or `None` when it is not one.

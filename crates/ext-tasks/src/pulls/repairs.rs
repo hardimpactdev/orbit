@@ -29,12 +29,20 @@ const OPEN: &str = "tasks.main_repair";
 const FINISH: &str = "tasks.main_repair_finish";
 /// The only App whose check runs count for red CI.
 const CHECK_APP: &str = "github-actions";
-/// Checks that summarize other jobs rather than run one of their own.
-const AGGREGATES: [&str; 4] = [
+/// Checks that summarize other jobs rather than run one of their own: Orbit CI's planner, verdicts and gates
+/// (`.github/workflows/`), each as its job names it. A job of a reusable workflow reports as `<caller> / <job>`.
+const AGGREGATES: [&str; 11] = [
     "Required checks",
     "Checks verdict",
     "checks-verdict",
     "Plan",
+    "Conn checks",
+    "Conn GPUI checks",
+    "Conn iOS checks",
+    "Conn Server checks",
+    "Require protected checks",
+    "Main deploy ready",
+    "Deployment gate inactive",
 ];
 /// The longest log tail in a repair brief, which leaves room for the rest under the Tasks brief limit.
 const LOG_TAIL_BYTES: usize = 4096;
@@ -47,7 +55,12 @@ const MAX_CONSECUTIVE_REPAIRS: i64 = 2;
 
 /// Whether a check summarizes other jobs, so it is never a failure of its own.
 pub(super) fn aggregate(name: &str) -> bool {
-    AGGREGATES.contains(&name)
+    AGGREGATES.contains(&job(name))
+}
+
+/// A check run's own job name, without the `<caller> / ` GitHub puts before a reusable workflow's jobs.
+fn job(name: &str) -> &str {
+    name.rsplit(" / ").next().unwrap_or(name)
 }
 
 /// The shared repairs a task's red CI waits for.
@@ -135,7 +148,7 @@ fn base(name: &str, runs: &[CheckRun], statuses: &[CommitStatus], active: Option
     }
     // Never run on this commit: settled once a summary job or every job finished.
     let settled = actions(runs)
-        .any(|run| aggregate(&run.name) && run.name != "Plan" && run.status == "completed")
+        .any(|run| aggregate(&run.name) && job(&run.name) != "Plan" && run.status == "completed")
         || (actions(runs).next().is_some() && actions(runs).all(|run| run.status == "completed"));
     if settled {
         Base::Settled
@@ -531,6 +544,39 @@ mod tests {
             }),
             id: None,
             details_url: None,
+        }
+    }
+
+    #[test]
+    fn aggregates_are_known_by_their_own_job_name_with_or_without_a_caller() {
+        for name in [
+            "Required checks",
+            "Checks verdict",
+            "checks-verdict",
+            "Plan",
+            "Conn checks",
+            "Require protected checks",
+            "Main deploy ready",
+            "Conn panels, API, contracts and docs / Conn checks",
+            "Conn core and GPUI / Conn GPUI checks",
+            "Conn iOS / Conn iOS checks",
+            "Conn Server checks / Conn Server checks",
+        ] {
+            assert!(aggregate(name), "{name}");
+        }
+        for name in [
+            "Rust tests (1)",
+            "Format and planner tests",
+            "Conn checks of the panels",
+            "Conn panels, API, contracts and docs / Panels",
+            "Conn panels, API, contracts and docs / Gateway API contract and decode-check",
+            "Conn iOS / iOS core and Swift (macos-arm64)",
+            "Conn Server checks / lint",
+            "Conn checks / lint",
+            "Linux Station archive / Linux Station archive",
+            "Linux Station archive / Linux Station reproducibility",
+        ] {
+            assert!(!aggregate(name), "{name}");
         }
     }
 
