@@ -65,9 +65,14 @@ fn take_over(
     go: Option<Go>,
 ) {
     cx.update_window(window, |_, window, cx| {
-        app.update(cx, |app, cx| app.take_over(go, window, cx));
+        app.update(cx, |app, cx| app.take_over(go.as_ref(), window, cx));
     })
     .expect("window");
+}
+
+/// The old process exited.
+fn outgoing_gone(cx: &mut TestAppContext, app: &Entity<ConnApp>) {
+    cx.update(|cx| app.update(cx, |app, cx| app.start_exclusive(cx)));
 }
 
 fn change_layout(cx: &mut TestAppContext, app: &Entity<ConnApp>) {
@@ -141,7 +146,7 @@ fn an_outgoing_app_writes_nothing_once_it_handed_over(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_guest_opens_the_outbox_only_at_takeover(cx: &mut TestAppContext) {
+fn a_guest_opens_the_outbox_only_once_the_old_process_exited(cx: &mut TestAppContext) {
     let _state = TestHandover::incoming();
     let (window, app) = mount(cx, None);
     cx.update(|cx| app.update(cx, |app, cx| app.open_outbox_for_test(cx)));
@@ -149,15 +154,21 @@ fn a_guest_opens_the_outbox_only_at_takeover(cx: &mut TestAppContext) {
         cx.read(|cx| app.read(cx).sends.store_for_test().is_none()),
         "the outgoing app may still be sending from it"
     );
-    take_over(cx, window, &app, None);
+    take_over(cx, window, &app, Some(Go::default()));
+    cx.update(|cx| app.update(cx, |app, cx| app.open_outbox_for_test(cx)));
+    assert!(
+        cx.read(|cx| app.read(cx).sends.store_for_test().is_none()),
+        "a committed copy still waits while the old process lives"
+    );
+    outgoing_gone(cx, &app);
     assert!(
         cx.read(|cx| app.read(cx).sends.store_for_test().is_some()),
-        "the takeover opens and recovers it"
+        "then it opens and recovers it"
     );
 }
 
 #[gpui_kit::test]
-fn a_guest_serves_agent_panels_only_after_it_takes_over(cx: &mut TestAppContext) {
+fn a_guest_serves_agent_panels_only_once_the_old_process_exited(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let _state = TestHandover::incoming();
     let (window, app) = mount(cx, None);
@@ -182,10 +193,17 @@ fn a_guest_serves_agent_panels_only_after_it_takes_over(cx: &mut TestAppContext)
     );
 
     take_over(cx, window, &app, Some(Go::default()));
+    cx.update(|cx| app.update(cx, |app, _| app.sync_files_subscription()));
+    assert_eq!(
+        handover::panel_subscriptions(),
+        0,
+        "the old app still serves"
+    );
+    outgoing_gone(cx, &app);
     assert_eq!(
         handover::panel_subscriptions(),
         2,
-        "the takeover subscribes the primary and every linked connection"
+        "then the primary and every linked connection subscribe"
     );
 }
 
@@ -300,25 +318,38 @@ fn a_guest_is_ready_once_its_view_settled(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_takeover_with_go_applies_its_view(cx: &mut TestAppContext) {
+fn a_takeover_writes_state_but_waits_for_the_old_process_for_the_rest(cx: &mut TestAppContext) {
     let _state = TestHandover::incoming();
     let (window, app) = mount(cx, None);
-    take_over(
-        cx,
-        window,
-        &app,
-        Some(Go {
-            active: false,
-            sidebar_scroll_y: Some(-40.0),
-            ..Go::default()
-        }),
-    );
+    take_over(cx, window, &app, Some(Go::default()));
     assert!(!handover::waiting());
     assert!(handover::saves_allowed());
     assert!(
-        !handover::cef_deferred(),
-        "without an outgoing process to wait for, Chromium may start"
+        handover::outgoing_alive(),
+        "Chromium and agents wait for the old process"
     );
+    outgoing_gone(cx, &app);
+    assert!(!handover::outgoing_alive());
     // A second GO changes nothing.
     take_over(cx, window, &app, Some(Go::default()));
+}
+
+#[gpui_kit::test]
+fn go_for_a_thread_not_listed_yet_waits_for_it(cx: &mut TestAppContext) {
+    let _state = TestHandover::incoming();
+    let (window, app) = mount(cx, None);
+    let go = Go {
+        selected_thread_id: Some("thread-later".to_owned()),
+        sidebar_scroll_y: Some(-40.0),
+        ..Go::default()
+    };
+    take_over(cx, window, &app, Some(go));
+    cx.read(|cx| {
+        let app = app.read(cx);
+        assert_eq!(app.pending_open_thread.as_deref(), Some("thread-later"));
+        assert_eq!(
+            app.pending_restore_thread_id, None,
+            "GO replaces the startup restore"
+        );
+    });
 }

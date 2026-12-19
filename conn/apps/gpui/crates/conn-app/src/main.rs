@@ -210,6 +210,11 @@ fn main() {
     // An update handover's new copy tells the outgoing app it started (`handover.rs`).
     handover::announce_start();
     let guest = handover::incoming();
+    if guest.is_some() {
+        // Before the window opens: GPUI draws once while opening it, and a surface that starts
+        // Chromium then must wait for the old process to exit.
+        runtime_warmup::hold();
+    }
     // Read now: the outgoing app removes the channel folder once it has quit.
     let handover_mask = guest
         .and_then(|incoming| handover::read_file(&incoming.dir, handover::MASK))

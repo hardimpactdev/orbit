@@ -1256,7 +1256,7 @@ impl ConnApp {
         if let (Some(env), Some(connection)) = (app.server_url.clone(), app.connection.clone()) {
             app.start_engine(&env, connection, cx);
         }
-        app.restore_saved_drafts(cx);
+        let _ = app.restore_saved_drafts(cx);
         app.restore_thread_panels(cx);
         let preview_handles = app.preview_host.handles();
         app.right_panel.update(cx, |panel, cx| {
@@ -1268,6 +1268,7 @@ impl ConnApp {
             let _ = weak.update(cx, |app, cx| app.browser_runtime_settled(cx));
         });
         cx.on_app_quit(|app, cx| {
+            app.cancel_handover_on_quit();
             app.preview_host.close_all();
             crate::panels::annotator_surfaces::shutdown();
             app.quit_saves(cx)

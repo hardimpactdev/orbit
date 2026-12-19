@@ -1164,7 +1164,9 @@ impl DeclarativeBrowserPanel {
             .map(|entry| &entry.browser)
     }
 
-    fn active_browser(&self) -> Option<Entity<BrowserPanel>> {
+    /// The browser of the surface on screen.
+    #[must_use]
+    pub fn active_browser(&self) -> Option<Entity<BrowserPanel>> {
         self.active_surface_id
             .as_deref()
             .and_then(|sid| self.surfaces.get(sid))

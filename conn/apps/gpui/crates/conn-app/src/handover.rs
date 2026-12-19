@@ -6,19 +6,24 @@
 //! state writes or Chromium. Once its restored thread has loaded it shows itself under the old
 //! window and says READY. The outgoing app writes its last state, then GO with the live delta
 //! (frame, activation, selected thread, reading positions, sidebar scroll, composer selection,
-//! focus). The new copy reloads that state, takes over the window and says DONE, and the outgoing
-//! app hides and quits. Chromium starts in the new copy only after the old process exits, since
-//! one process at a time can hold its profile. If the new copy never becomes ready, the outgoing
-//! app ends it and stays.
+//! focus). The new copy applies it and commits with DONE, takes over the window, and the outgoing
+//! app hides and quits. Only once the old process has exited does the new copy start what one
+//! process at a time may hold: the control socket, the outbox, agent panels and Chromium.
 //!
 //! The two processes talk through files in a private folder in the user's temporary directory:
 //! `conn-handover-<outgoing pid>-<nonce>`, mode `0700`, owned by this user and never a symlink.
-//! Every file is written whole (`0600` temporary file, then a rename).
+//! Every message is written whole (`0600` temporary file, then a rename). Three `flock` files
+//! replace process ids, which can be reused:
+//! - [`OUTGOING_LOCK`] is held by the outgoing app until it exits (the system lets go of it even
+//!   on `SIGKILL`), so the new copy knows exactly when the old one is gone.
+//! - [`INCOMING_LOCK`] is held by the new copy from STARTED until it exits.
+//! - [`COMMIT_LOCK`] makes "the new copy commits (DONE)" and "the outgoing app cancels
+//!   (`cancel.json`)" exclusive: whichever takes it first decides.
 
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
@@ -32,16 +37,16 @@ pub(crate) const READY_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) const LOAD_TIMEOUT: Duration = Duration::from_secs(10);
 /// A pause after loading, so the frames behind the window settle before it shows.
 pub(crate) const SETTLE_TIME: Duration = Duration::from_millis(250);
-/// How long the outgoing app waits for DONE after GO.
-pub(crate) const DONE_TIMEOUT: Duration = Duration::from_secs(1);
-/// How long the new copy waits for the old process to exit before it starts Chromium anyway.
-pub(crate) const CEF_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long the outgoing app waits for DONE after GO (the new copy only applies the delta).
+pub(crate) const DONE_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a cancelled new copy gets to quit on its own before it is ended.
+pub(crate) const CANCEL_GRACE: Duration = Duration::from_millis(500);
 /// How long a web panel's placeholder may stay after Chromium is released.
 pub(crate) const MASK_TIMEOUT: Duration = Duration::from_secs(10);
 /// The message poll.
 pub(crate) const POLL: Duration = Duration::from_millis(15);
-/// The poll for the old process's exit before Chromium starts.
-pub(crate) const CEF_POLL: Duration = Duration::from_millis(50);
+/// The placeholder's poll for its live page.
+pub(crate) const MASK_POLL: Duration = Duration::from_millis(50);
 
 /// The outgoing app's process id.
 const FROM_FLAG: &str = "--handover-from";
@@ -53,7 +58,7 @@ const BELOW_FLAG: &str = "--handover-below";
 const FRAME_FLAG: &str = "--handover-frame";
 const FLAG_PREFIX: &str = "--handover-";
 
-/// The new copy started: [`Pid`].
+/// The new copy started: [`Started`].
 pub(crate) const STARTED: &str = "started.json";
 /// The new copy loaded and shows under the old window: [`Pid`].
 pub(crate) const READY: &str = "ready.json";
@@ -61,8 +66,16 @@ pub(crate) const READY: &str = "ready.json";
 pub(crate) const GO: &str = "go.json";
 /// The new copy took over: [`Pid`].
 pub(crate) const DONE: &str = "done.json";
+/// The outgoing app called the handover off; the new copy quits unless it committed.
+pub(crate) const CANCEL: &str = "cancel.json";
 /// The last frame of the Browser tab or web panel on screen, as a PNG.
 pub(crate) const MASK: &str = "right-panel-mask.png";
+/// Held by the outgoing app until it exits.
+pub(crate) const OUTGOING_LOCK: &str = "outgoing.lock";
+/// Held by the new copy from STARTED until it exits.
+pub(crate) const INCOMING_LOCK: &str = "incoming.lock";
+/// Taken for the commit-or-cancel decision.
+const COMMIT_LOCK: &str = "commit.lock";
 
 /// An AppKit window frame (`NSWindow.frame`): points, bottom-left origin.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -107,10 +120,19 @@ impl Frame {
     }
 }
 
-/// A process id message (`started.json`, `ready.json`, `done.json`).
+/// A process id message (`ready.json`, `done.json`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Pid {
     pub(crate) pid: u32,
+}
+
+/// `started.json`: the new copy's process id and start time, which tell it apart from a later
+/// process that reuses the id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Started {
+    pub(crate) pid: u32,
+    /// Microseconds since the epoch; 0 when unknown (then it is never signalled).
+    pub(crate) start_time: u64,
 }
 
 /// The outgoing app's last word: what changed since the new copy read the saved state.
@@ -125,6 +147,8 @@ pub(crate) struct Go {
     pub(crate) sidebar_scroll_y: Option<f32>,
     pub(crate) composer_selection: Option<SavedSelection>,
     pub(crate) focused_surface: Option<FocusedSurface>,
+    /// The handed-over frame still shows the surface on screen (else the new copy drops it).
+    pub(crate) mask_current: bool,
 }
 
 /// What the outgoing app passes the new copy on its command line.
@@ -321,6 +345,81 @@ pub(crate) fn read_message<T: DeserializeOwned>(dir: &Path, name: &str) -> Optio
     serde_json::from_slice(&read_file(dir, name)?).ok()
 }
 
+/// Opens the lock file `name` in the channel folder (`0600`, never through a symlink).
+fn lock_file(dir: &Path, name: &str) -> io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    verify_channel(dir)?;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join(name))
+}
+
+/// Takes the lock `name`, waiting for it; held until the returned file is dropped or the process
+/// exits.
+pub(crate) fn hold_lock(dir: &Path, name: &str) -> io::Result<std::fs::File> {
+    let file = lock_file(dir, name)?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Takes the lock `name` if no process holds it.
+pub(crate) fn try_hold_lock(dir: &Path, name: &str) -> io::Result<Option<std::fs::File>> {
+    let file = lock_file(dir, name)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(err)) => Err(err),
+    }
+}
+
+/// Whether no process holds the lock `name` (or the channel is gone).
+pub(crate) fn lock_free(dir: &Path, name: &str) -> bool {
+    !matches!(try_hold_lock(dir, name), Ok(None))
+}
+
+/// Whether the outgoing app called the handover off.
+pub(crate) fn cancelled(dir: &Path) -> bool {
+    read_file(dir, CANCEL).is_some()
+}
+
+/// The new copy commits: under the commit lock, says DONE unless the outgoing app cancelled.
+/// Returns whether it committed.
+pub(crate) fn commit(dir: &Path, pid: u32) -> bool {
+    let Ok(_lock) = hold_lock(dir, COMMIT_LOCK) else {
+        return false;
+    };
+    !cancelled(dir) && write_message(dir, DONE, &Pid { pid }).is_ok()
+}
+
+/// Whether the new copy `started` committed.
+pub(crate) fn committed(dir: &Path, started: Started) -> bool {
+    read_message::<Pid>(dir, DONE).is_some_and(|done| done.pid == started.pid)
+}
+
+/// The outgoing app cancels: under the commit lock, writes `cancel.json` and takes GO back unless
+/// `started` committed. Returns whether it cancelled.
+pub(crate) fn cancel(dir: &Path, started: Option<Started>) -> bool {
+    let lock = hold_lock(dir, COMMIT_LOCK);
+    if started.is_some_and(|started| committed(dir, started)) {
+        return false;
+    }
+    let written = write_message(
+        dir,
+        CANCEL,
+        &Pid {
+            pid: std::process::id(),
+        },
+    );
+    let _ = std::fs::remove_file(dir.join(GO));
+    drop(lock);
+    written.is_ok() || !dir.exists()
+}
+
 /// Whether a window in this state can hand over: shown, not in the Dock, not full screen (its
 /// own Space), and the app not hidden.
 pub(crate) fn can_hand_over(
@@ -413,14 +512,12 @@ pub(crate) fn launch(bundle: &Path, args: &[String]) -> io::Result<()> {
 
 /// The handover's process-wide flags. Tests keep their own per thread ([`TestHandover`]).
 struct Flags {
-    /// The new copy took over (GO, or the old process went away first).
+    /// The new copy committed (or the old process went away first): it may write state.
     taken_over: AtomicBool,
     /// The outgoing app wrote its last state and handed over; it writes nothing more.
     handed_over: AtomicBool,
-    /// The old process exited (or the wait ended): Chromium may start here.
-    cef_released: AtomicBool,
-    /// Agent panel requests being handled now.
-    agent_calls: AtomicUsize,
+    /// The old process exited: the new copy may start what one process at a time may hold.
+    outgoing_gone: AtomicBool,
 }
 
 impl Flags {
@@ -428,8 +525,7 @@ impl Flags {
         Self {
             taken_over: AtomicBool::new(false),
             handed_over: AtomicBool::new(false),
-            cef_released: AtomicBool::new(false),
-            agent_calls: AtomicUsize::new(0),
+            outgoing_gone: AtomicBool::new(false),
         }
     }
 }
@@ -437,6 +533,8 @@ impl Flags {
 #[cfg(not(test))]
 static FLAGS: Flags = Flags::new();
 static INCOMING: OnceLock<Option<Incoming>> = OnceLock::new();
+/// The new copy's [`INCOMING_LOCK`], held for the life of the process.
+static INCOMING_HELD: OnceLock<std::fs::File> = OnceLock::new();
 
 #[cfg(test)]
 thread_local! {
@@ -479,17 +577,28 @@ fn is_incoming() -> bool {
     }
 }
 
-/// Reads this launch's handover flags and, for a handover, tells the outgoing app it started.
-/// A launch whose flags cannot be used exits: its outgoing app gave up on it, and stays.
+/// Reads this launch's handover flags and, for a handover, takes [`INCOMING_LOCK`] and tells the
+/// outgoing app it started. A launch whose handover cannot go on exits: its outgoing app gave up
+/// on it (or cancelled), and stays.
 pub(crate) fn announce_start() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let incoming = match Incoming::parse(&args, &std::env::temp_dir()) {
         Ok(None) => None,
         Ok(Some(incoming)) => {
-            let started = Pid {
-                pid: std::process::id(),
+            let pid = std::process::id();
+            let started = Started {
+                pid,
+                start_time: process_start_time(pid).unwrap_or(0),
             };
-            if let Err(err) = write_message(&incoming.dir, STARTED, &started) {
+            let announced = match try_hold_lock(&incoming.dir, INCOMING_LOCK) {
+                Ok(Some(lock)) if !cancelled(&incoming.dir) => {
+                    let _ = INCOMING_HELD.set(lock);
+                    write_message(&incoming.dir, STARTED, &started)
+                }
+                Ok(_) => Err(io::Error::other("the handover was cancelled or taken")),
+                Err(err) => Err(err),
+            };
+            if let Err(err) = announced {
                 log::warn!("handover: could not answer the outgoing app ({err}); exiting");
                 std::process::exit(0);
             }
@@ -508,7 +617,7 @@ pub(crate) fn incoming() -> Option<&'static Incoming> {
     INCOMING.get().and_then(Option::as_ref)
 }
 
-/// The new copy has not taken over yet: it is a quiet guest.
+/// The new copy has not committed yet: it is a quiet guest that writes no state.
 pub(crate) fn waiting() -> bool {
     is_incoming() && !flags().taken_over.load(Ordering::Acquire)
 }
@@ -518,12 +627,13 @@ pub(crate) fn handed_over() -> bool {
     flags().handed_over.load(Ordering::Acquire)
 }
 
-/// Chromium waits for the old process to exit.
-pub(crate) fn cef_deferred() -> bool {
-    is_incoming() && !flags().cef_released.load(Ordering::Acquire)
+/// This is the new copy and the old process still runs: the control socket, the outbox, agent
+/// panels, preview hosting and Chromium wait for it to exit.
+pub(crate) fn outgoing_alive() -> bool {
+    is_incoming() && !flags().outgoing_gone.load(Ordering::Acquire)
 }
 
-/// Whether this process may write its state files (session, drafts, sidebar, panels).
+/// Whether this process may write its state files (session, drafts, sidebar, panels, shells).
 pub(crate) fn saves_allowed() -> bool {
     !waiting() && !handed_over()
 }
@@ -532,38 +642,17 @@ pub(crate) fn mark_taken_over() {
     flags().taken_over.store(true, Ordering::Release);
 }
 
-pub(crate) fn mark_cef_released() {
-    flags().cef_released.store(true, Ordering::Release);
+pub(crate) fn mark_outgoing_gone() {
+    flags().outgoing_gone.store(true, Ordering::Release);
 }
 
 pub(crate) fn set_handed_over(handed_over: bool) {
     flags().handed_over.store(handed_over, Ordering::Release);
 }
 
-/// Agent panel requests being handled now.
-pub(crate) fn in_flight_agent_calls() -> usize {
-    flags().agent_calls.load(Ordering::Acquire)
-}
-
-/// Counts one agent panel request while it is handled, so a handover can wait for it.
-#[must_use = "the call counts only while the guard lives"]
-pub(crate) struct AgentCallGuard {
-    flags: &'static Flags,
-}
-
-impl AgentCallGuard {
-    pub(crate) fn new() -> Self {
-        let flags = flags();
-        flags.agent_calls.fetch_add(1, Ordering::AcqRel);
-        Self { flags }
-    }
-}
-
-impl Drop for AgentCallGuard {
-    fn drop(&mut self) {
-        self.flags.agent_calls.fetch_sub(1, Ordering::AcqRel);
-    }
-}
+pub(crate) use conn_panel_browser::agent_calls::{
+    AgentCallGuard, in_flight as in_flight_agent_calls,
+};
 
 /// Gives a test a fresh handover state on its thread, and clears it again when dropped.
 #[cfg(test)]
@@ -590,8 +679,8 @@ impl TestHandover {
         let flags = flags();
         flags.taken_over.store(false, Ordering::Release);
         flags.handed_over.store(false, Ordering::Release);
-        flags.cef_released.store(false, Ordering::Release);
-        flags.agent_calls.store(0, Ordering::Release);
+        flags.outgoing_gone.store(false, Ordering::Release);
+        conn_panel_browser::agent_calls::reset_for_test();
     }
 }
 
@@ -679,25 +768,27 @@ pub(crate) fn hide_all() {
     mac::hide_all();
 }
 
-/// Whether process `pid` runs.
-pub(crate) fn process_alive(pid: u32) -> bool {
+/// When process `pid` started, in microseconds since the epoch.
+fn process_start_time(pid: u32) -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
-        mac::process_alive(pid)
+        mac::process_start_time(pid)
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = pid;
-        false
+        None
     }
 }
 
-/// Asks process `pid` to end (`SIGTERM`).
-pub(crate) fn terminate(pid: u32) {
+/// Ends the new copy `started` (`SIGTERM`), only while its process id still names that process:
+/// a process that reuses the id started at another time.
+pub(crate) fn terminate(started: Started) {
+    if started.start_time == 0 || process_start_time(started.pid) != Some(started.start_time) {
+        return;
+    }
     #[cfg(target_os = "macos")]
-    mac::terminate(pid);
-    #[cfg(not(target_os = "macos"))]
-    let _ = pid;
+    mac::terminate(started.pid);
 }
 
 fn current_uid() -> Option<u32> {
@@ -1021,16 +1112,26 @@ mod mac {
         }
     }
 
-    pub(super) fn process_alive(pid: u32) -> bool {
-        let Ok(pid) = libc::pid_t::try_from(pid) else {
-            return false;
+    pub(super) fn process_start_time(pid: u32) -> Option<u64> {
+        let pid = libc::c_int::try_from(pid).ok().filter(|pid| *pid > 0)?;
+        let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+        let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+        // SAFETY: `proc_pidinfo` writes at most `size` bytes into `info`, a buffer of that size.
+        let written = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                size,
+            )
         };
-        if pid <= 0 {
-            return false;
+        if written != size {
+            return None;
         }
-        // SAFETY: `kill` with signal 0 sends nothing; it only checks that `pid` (positive, so
-        // one process) exists and may be signalled.
-        unsafe { libc::kill(pid, 0) == 0 }
+        // SAFETY: `proc_pidinfo` filled the whole struct (checked above).
+        let info = unsafe { info.assume_init() };
+        Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
     }
 
     pub(super) fn terminate(pid: u32) {
@@ -1267,6 +1368,7 @@ mod tests {
                 end: 5,
             }),
             focused_surface: Some(FocusedSurface::Composer),
+            mask_current: true,
         };
         let json = serde_json::to_string(&go).expect("serialize");
         assert_eq!(serde_json::from_str::<Go>(&json).expect("parse"), go);
@@ -1281,40 +1383,101 @@ mod tests {
     }
 
     #[test]
-    fn agent_call_guard_counts_and_releases_on_unwind() {
-        let _state = TestHandover::outgoing();
-        assert_eq!(in_flight_agent_calls(), 0);
-        let first = AgentCallGuard::new();
-        let second = AgentCallGuard::new();
-        assert_eq!(in_flight_agent_calls(), 2);
-        drop(first);
-        assert_eq!(in_flight_agent_calls(), 1);
-        drop(second);
-        assert_eq!(in_flight_agent_calls(), 0);
-
-        let unwound = std::panic::catch_unwind(|| {
-            let _guard = AgentCallGuard::new();
-            assert_eq!(in_flight_agent_calls(), 1);
-            panic!("the agent call failed");
-        });
-        assert!(unwound.is_err());
-        assert_eq!(in_flight_agent_calls(), 0, "unwinding drops the guard");
-    }
-
-    #[test]
     fn flags_follow_the_handover() {
         let state = TestHandover::outgoing();
-        assert!(!waiting() && !cef_deferred() && saves_allowed());
+        assert!(!waiting() && !outgoing_alive() && saves_allowed());
         set_handed_over(true);
         assert!(handed_over() && !saves_allowed());
         drop(state);
 
         let _state = TestHandover::incoming();
-        assert!(waiting() && cef_deferred() && !saves_allowed());
+        assert!(waiting() && outgoing_alive() && !saves_allowed());
         mark_taken_over();
-        assert!(!waiting() && cef_deferred() && saves_allowed());
-        mark_cef_released();
-        assert!(!cef_deferred());
+        assert!(
+            !waiting() && outgoing_alive() && saves_allowed(),
+            "committed, the old app lives"
+        );
+        mark_outgoing_gone();
+        assert!(!outgoing_alive());
+    }
+
+    #[cfg(target_os = "macos")]
+    fn channel() -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = channel_dir(temp.path(), 7, "c0");
+        create_channel(&dir).expect("create");
+        (temp, dir)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_held_lock_shows_until_its_holder_lets_go() {
+        let (_temp, dir) = channel();
+        assert!(lock_free(&dir, OUTGOING_LOCK));
+        let held = hold_lock(&dir, OUTGOING_LOCK).expect("lock");
+        assert!(
+            !lock_free(&dir, OUTGOING_LOCK),
+            "another open file sees it held"
+        );
+        assert!(matches!(try_hold_lock(&dir, OUTGOING_LOCK), Ok(None)));
+        drop(held);
+        assert!(
+            lock_free(&dir, OUTGOING_LOCK),
+            "closing it (or exiting) lets go"
+        );
+        std::fs::remove_dir_all(&dir).expect("remove");
+        assert!(
+            lock_free(&dir, INCOMING_LOCK),
+            "a removed channel holds nothing"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn commit_and_cancel_exclude_each_other() {
+        let started = Started {
+            pid: 42,
+            start_time: 1,
+        };
+        // The new copy commits first: the outgoing app's cancel finds DONE and stands down.
+        let (_temp, dir) = channel();
+        write_message(&dir, GO, &Go::default()).expect("go");
+        assert!(commit(&dir, 42));
+        assert!(committed(&dir, started));
+        assert!(!cancel(&dir, Some(started)));
+        assert!(!cancelled(&dir) && dir.join(GO).exists());
+
+        // The outgoing app cancels first: GO is taken back and the commit refuses.
+        let (_temp, dir) = channel();
+        write_message(&dir, GO, &Go::default()).expect("go");
+        assert!(cancel(&dir, Some(started)));
+        assert!(cancelled(&dir) && !dir.join(GO).exists());
+        assert!(!commit(&dir, 42));
+        assert!(!committed(&dir, started));
+
+        // DONE from another process id does not count.
+        let (_temp, dir) = channel();
+        write_message(&dir, DONE, &Pid { pid: 43 }).expect("done");
+        assert!(!committed(&dir, started));
+        assert!(cancel(&dir, Some(started)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_process_is_told_apart_by_its_start_time() {
+        let own = process_start_time(std::process::id()).expect("own start time");
+        assert!(own > 0);
+        assert_eq!(process_start_time(std::process::id()), Some(own));
+        assert_eq!(process_start_time(0), None);
+        // A record whose start time does not match is never signalled (this process stays).
+        terminate(Started {
+            pid: std::process::id(),
+            start_time: own + 1,
+        });
+        terminate(Started {
+            pid: std::process::id(),
+            start_time: 0,
+        });
     }
 
     #[test]

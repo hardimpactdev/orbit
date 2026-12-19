@@ -3,23 +3,27 @@
 //! The outgoing app hands over the last frame of the Browser tab or web panel on screen. The new
 //! copy mounts no Chromium surface while the old process still holds the browser profile, and
 //! shows that frame in its place. Once Chromium may start, the live surface mounts under the
-//! frame, which stays until the page draws (or fails), the tab changes, or
-//! [`crate::handover::MASK_TIMEOUT`] passes.
+//! frame, which stays until the page draws (or fails), the thread or tab changes, or
+//! [`crate::handover::MASK_TIMEOUT`] passes. Legacy and declarative Browser tabs both count.
 
 use std::sync::Arc;
 
-use conn_state::{PanelSurface, RightPanelTab};
+use conn_state::{PanelOwner, PanelSurface, RightPanelTab};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Context, ImageSource, ObjectFit, RenderImage, div, img};
+use gpui_kit::{AnyElement, App, Context, Entity, ImageSource, ObjectFit, RenderImage, div, img};
 
+use super::browser::BrowserPanel;
 use super::{RightPanel, addons, declarative_browser};
+
+/// Which thread's which surface a handed-over frame shows.
+pub(crate) type MaskIdentity = (Option<PanelOwner>, PanelSurface);
 
 /// The outgoing app's last frame of the surface this panel shows first.
 pub(crate) struct HandoverMask {
     image: Arc<RenderImage>,
-    /// The surface it stands in for, from the first render that shows a web surface.
-    surface: Option<PanelSurface>,
+    /// What it stands in for, from the first render that shows a web surface.
+    shows: Option<MaskIdentity>,
 }
 
 impl RightPanel {
@@ -29,13 +33,36 @@ impl RightPanel {
             return None;
         }
         if self.tab == RightPanelTab::Browser {
-            if declarative_browser::is_enabled() {
-                return None;
-            }
-            return self.active_browser_entity()?.read(cx).drawn_frame();
+            return self.shown_browser_panel(cx)?.read(cx).drawn_frame();
         }
         let host = self.addon_hosts.get(self.shown_addon_id()?)?;
         host.read(cx).drawn_frame(cx)
+    }
+
+    /// The thread and web surface on screen, if a web surface shows.
+    pub(crate) fn shown_web_identity(&self) -> Option<MaskIdentity> {
+        (self.surface_visible && self.shows_web_surface())
+            .then(|| (self.owner.clone(), self.surface()))
+    }
+
+    /// The Browser tab's browser on screen, legacy or declarative.
+    fn shown_browser_panel(&self, cx: &App) -> Option<Entity<BrowserPanel>> {
+        if declarative_browser::is_enabled() {
+            return self.declarative_browser.as_ref()?.read(cx).active_browser();
+        }
+        self.active_browser_entity()
+    }
+
+    /// Drops the handed-over frame.
+    pub(crate) fn clear_handover_mask(&mut self, cx: &mut Context<'_, Self>) {
+        if self.handover_mask.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Whether a handed-over frame still waits for its page.
+    pub(crate) fn handover_mask_held(&self) -> bool {
+        self.handover_mask.is_some()
     }
 
     /// Shows `image` in place of the first web surface until its page draws.
@@ -44,10 +71,7 @@ impl RightPanel {
         image: Arc<RenderImage>,
         cx: &mut Context<'_, Self>,
     ) {
-        self.handover_mask = Some(HandoverMask {
-            image,
-            surface: None,
-        });
+        self.handover_mask = Some(HandoverMask { image, shows: None });
         cx.notify();
     }
 
@@ -61,10 +85,7 @@ impl RightPanel {
         let Some(mask) = &self.handover_mask else {
             return false;
         };
-        let moved = mask
-            .surface
-            .as_ref()
-            .is_none_or(|surface| *surface != self.surface());
+        let moved = mask.shows.as_ref() != Some(&self.identity());
         if timed_out || moved || !self.shows_web_surface() || self.web_surface_settled(cx) {
             self.handover_mask = None;
             cx.notify();
@@ -94,14 +115,17 @@ impl RightPanel {
 
     /// Whether the active tab is a Chromium surface: a Browser tab or a web panel.
     fn shows_web_surface(&self) -> bool {
-        self.tab == RightPanelTab::Browser && !declarative_browser::is_enabled()
-            || self.shown_addon_id().is_some()
+        self.tab == RightPanelTab::Browser || self.shown_addon_id().is_some()
+    }
+
+    fn identity(&self) -> MaskIdentity {
+        (self.owner.clone(), self.surface())
     }
 
     /// Whether the shown web surface drew a frame, or shows why it did not.
     fn web_surface_settled(&self, cx: &App) -> bool {
         if self.tab == RightPanelTab::Browser {
-            return self.active_browser_entity().is_none_or(|browser| {
+            return self.shown_browser_panel(cx).is_none_or(|browser| {
                 let browser = browser.read(cx);
                 browser.drawn_frame().is_some() || browser.shows_load_error()
             });
@@ -119,13 +143,13 @@ impl RightPanel {
     /// While Chromium waits for the old process, what stands in for the active web surface
     /// (which is not mounted): the handed-over frame, else an empty place.
     pub(super) fn deferred_web_surface(&mut self) -> Option<AnyElement> {
-        if !crate::handover::cef_deferred() || !self.shows_web_surface() {
+        if !crate::handover::outgoing_alive() || !self.shows_web_surface() {
             return None;
         }
-        let surface = self.surface();
+        let identity = self.identity();
         let image = self.handover_mask.as_mut().and_then(|mask| {
-            let bound = mask.surface.get_or_insert_with(|| surface.clone());
-            (*bound == surface).then(|| mask.image.clone())
+            let bound = mask.shows.get_or_insert_with(|| identity.clone());
+            (*bound == identity).then(|| mask.image.clone())
         });
         Some(match image {
             Some(image) => mask_element(image),
@@ -138,7 +162,7 @@ impl RightPanel {
         let Some(mask) = &self.handover_mask else {
             return body;
         };
-        if !self.shows_web_surface() || mask.surface.as_ref() != Some(&self.surface()) {
+        if !self.shows_web_surface() || mask.shows.as_ref() != Some(&self.identity()) {
             return body;
         }
         div()
@@ -154,11 +178,6 @@ impl RightPanel {
                     .child(mask_element(mask.image.clone())),
             )
             .into_any_element()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn handover_mask_held_for_test(&self) -> bool {
-        self.handover_mask.is_some()
     }
 }
 

@@ -1541,7 +1541,12 @@ impl ConnApp {
     /// the shell every few seconds. A change inside the interval waits for a timer, and the quit
     /// writes what is left ([`Self::linked_on_quit`]).
     fn schedule_linked_shell_save(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(store) = self.linked.store.clone() else {
+        let Some(store) = self
+            .linked
+            .store
+            .clone()
+            .filter(|_| crate::handover::saves_allowed())
+        else {
             return;
         };
         if self.linked.dirty.is_empty() {
@@ -1589,9 +1594,8 @@ impl ConnApp {
         &mut self,
         cx: &mut Context<'_, Self>,
     ) -> impl std::future::Future<Output = ()> + use<> {
-        let allowed = crate::handover::saves_allowed();
-        let primary = self.save_primary_shell(true).filter(|_| allowed);
-        let linked = self.linked_on_quit(allowed);
+        let primary = self.save_primary_shell(true);
+        let linked = self.linked_on_quit();
         let panels = self.thread_panels_on_quit(cx);
         let session = self.session_state_on_quit(cx);
         async move {
@@ -1606,11 +1610,12 @@ impl ConnApp {
 
     /// Writes the dirty linked shells at quit, at once and in this call. Waits for a write in
     /// flight, so this one lands last.
-    pub(super) fn linked_on_quit(
-        &mut self,
-        allowed: bool,
-    ) -> impl std::future::Future<Output = ()> + use<> {
-        let store = self.linked.store.clone().filter(|_| allowed);
+    pub(super) fn linked_on_quit(&mut self) -> impl std::future::Future<Output = ()> + use<> {
+        let store = self
+            .linked
+            .store
+            .clone()
+            .filter(|_| crate::handover::saves_allowed());
         let writes = if store.is_some() {
             self.take_linked_shell_writes(true)
         } else {
@@ -3526,7 +3531,7 @@ mod tests {
                     .saved_at
                     .insert("mini".to_owned(), Instant::now());
                 app.linked.dirty.insert("mini".to_owned());
-                app.linked_on_quit(true)
+                app.linked_on_quit()
             })
         });
         use futures::FutureExt as _;

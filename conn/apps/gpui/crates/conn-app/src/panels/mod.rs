@@ -71,6 +71,7 @@ pub(crate) use conn_panel_files::file_path;
 #[cfg(test)]
 mod file_icon_shots;
 mod handover_mask;
+pub(crate) use self::handover_mask::MaskIdentity;
 pub(crate) mod header;
 #[cfg(feature = "panel-web-toolbar")]
 use conn_panel_web_toolbar as web_toolbar;

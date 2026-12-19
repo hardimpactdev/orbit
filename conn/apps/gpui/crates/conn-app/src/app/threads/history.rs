@@ -200,6 +200,13 @@ impl ConnApp {
         self.threads.history.destination.is_some() || self.threads.history.flight.is_some()
     }
 
+    /// Makes `saved` the only parked reading positions: a thread it leaves out opens at its
+    /// latest messages.
+    pub(in crate::app) fn replace_reading_positions(&mut self, saved: &[SavedReadingPosition]) {
+        self.threads.history.positions.clear();
+        self.seed_reading_positions(saved);
+    }
+
     /// Moves the shown thread to where `saved` has its reader, or to its latest messages when
     /// `saved` has none for it: an update handover's last word on where the reader is.
     pub(in crate::app) fn return_shown_thread(

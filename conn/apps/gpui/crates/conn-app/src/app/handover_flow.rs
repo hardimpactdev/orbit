@@ -1,14 +1,17 @@
 //! The app's side of an update handover ([`crate::handover`]): the "Update ready" click in the
 //! outgoing app, and the quiet guest and its takeover in the new copy.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::{Context, RenderImage, Task, Window};
+use gpui_kit::{BackgroundExecutor, Context, RenderImage, Task, Window};
 
 use super::ConnApp;
-use crate::handover::{self, Go, Pid};
+use crate::drafts::DraftContent;
+use crate::handover::{self, Go, Pid, Started};
+use crate::panels::MaskIdentity;
 
 /// How often a click that waits for an agent checks again.
 const AGENT_WAIT_POLL: Duration = Duration::from_millis(50);
@@ -26,27 +29,36 @@ pub(crate) enum HandoverUiState {
     Failed,
 }
 
-/// Starts the desktop control socket once the new copy takes over.
+/// Starts the desktop control socket once the old process has exited.
 pub(crate) type DeferredControl =
     Box<dyn FnOnce() -> Option<conn_desktop::control::ControlServerHandle>>;
 
 #[derive(Default)]
 pub(super) struct HandoverSlot {
     pub(super) state: HandoverUiState,
-    /// The agent wait, the outgoing handover, or the guest's readiness and takeover.
+    /// The agent wait, the outgoing handover, or the guest's readiness and commit.
     task: Option<Task<()>>,
-    /// The new copy's wait for the old process to exit before Chromium starts.
-    cef_task: Option<Task<()>>,
-    /// The new copy's control socket, started at takeover.
+    /// The new copy's wait for the old process to exit, then its placeholder's.
+    exclusive_task: Option<Task<()>>,
+    /// The new copy's control socket, started once the old process has exited.
     deferred_control: Option<DeferredControl>,
+    /// [`handover::OUTGOING_LOCK`]: the outgoing app's own, or the one the new copy took once
+    /// the old process exited.
+    outgoing_lock: Option<std::fs::File>,
+    /// The outgoing app's channel while it prepares, so a quit can cancel.
+    channel: Option<PathBuf>,
+    /// What the handed-over frame showed when it was taken (outgoing app).
+    mask_identity: Option<MaskIdentity>,
+    /// GO's view for a thread this copy does not list yet; it applies once that thread opens.
+    pending_go: Option<Go>,
     /// How many handovers started (tests).
     #[cfg(test)]
     pub(super) starts: usize,
 }
 
 impl ConnApp {
-    /// The "Update ready" pill: hands over to the new version, after an agent's panel request
-    /// ends unless the user clicks again.
+    /// The "Update ready" pill: hands over to the new version, after an agent request ends
+    /// unless the user clicks again.
     pub(crate) fn click_update(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         match self.handover.state {
             HandoverUiState::Preparing => {}
@@ -96,31 +108,40 @@ impl ConnApp {
         };
         let pid = std::process::id();
         let dir = handover::channel_dir(&std::env::temp_dir(), pid, &nonce);
-        if let Err(err) = handover::create_channel(&dir) {
-            log::warn!("handover: could not create {}: {err}", dir.display());
-            self.restart_for_update(window, cx);
-            return;
-        }
+        let locked = handover::create_channel(&dir)
+            .and_then(|()| handover::hold_lock(&dir, handover::OUTGOING_LOCK));
+        let lock = match locked {
+            Ok(lock) => lock,
+            Err(err) => {
+                log::warn!("handover: could not prepare {}: {err}", dir.display());
+                let _ = std::fs::remove_dir_all(&dir);
+                self.restart_for_update(window, cx);
+                return;
+            }
+        };
+        self.handover.outgoing_lock = Some(lock);
+        self.handover.channel = Some(dir.clone());
         self.handover.state = HandoverUiState::Preparing;
         cx.notify();
         self.flush_all_state_now(window, cx);
         let mask = self.right_panel.read(cx).shown_web_frame(cx);
+        self.handover.mask_identity = mask
+            .as_ref()
+            .and_then(|_| self.right_panel.read(cx).shown_web_identity());
         let prior = std::env::args()
             .skip(1)
             .filter(|arg| conn_desktop::control::parse_deep_link(arg).is_none());
-        let args = handover::arguments(
-            prior,
-            &handover::Launch {
-                pid,
-                nonce,
-                below,
-                frame,
-            },
-        );
+        let launch = handover::Launch {
+            pid,
+            nonce,
+            below,
+            frame,
+        };
+        let args = handover::arguments(prior, &launch);
         self.handover.task = Some(cx.spawn_in(window, async move |this, cx| {
+            let executor = cx.background_executor().clone();
             let channel = dir.clone();
-            let launched = cx
-                .background_executor()
+            let launched = executor
                 .spawn(async move {
                     if let Some(png) = mask.as_deref().and_then(mask_png) {
                         // Best effort: without it the new copy shows its own page loading.
@@ -129,64 +150,55 @@ impl ConnApp {
                     handover::launch(&bundle, &args)
                 })
                 .await;
-            if let Err(err) = launched {
+            if let Err(err) = &launched {
                 log::warn!("handover: could not open the new version: {err}");
-                let _ = this.update(cx, |app, cx| app.abort_handover(&dir, None, cx));
-                return;
             }
             let launched_at = Instant::now();
-            let mut started = None;
-            loop {
-                cx.background_executor().timer(handover::POLL).await;
-                if started.is_none() {
-                    started = handover::read_message::<Pid>(&dir, handover::STARTED);
-                }
-                if let Some(ready) = handover::read_message::<Pid>(&dir, handover::READY) {
-                    if !handover::process_alive(ready.pid) {
-                        let _ = this
-                            .update(cx, |app, cx| app.abort_handover(&dir, Some(ready.pid), cx));
-                        return;
-                    }
-                    let sent = this.update_in(cx, |app, window, cx| {
-                        app.send_go(ready.pid, &dir, window, cx)
-                    });
-                    match sent {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            let _ = this.update(cx, |app, cx| {
-                                app.abort_handover(&dir, Some(ready.pid), cx);
-                            });
-                            return;
+            let mut started: Option<Started> = None;
+            let ready = launched.is_ok()
+                && loop {
+                    executor.timer(handover::POLL).await;
+                    started = started.or_else(|| handover::read_message(&dir, handover::STARTED));
+                    if let Some(started) = started {
+                        let ready = handover::read_message::<Pid>(&dir, handover::READY);
+                        if ready.is_some_and(|ready| ready.pid == started.pid) {
+                            break true;
                         }
-                        Err(_) => return,
+                        if handover::lock_free(&dir, handover::INCOMING_LOCK) {
+                            break false;
+                        }
                     }
+                    if launched_at.elapsed() >= handover::READY_TIMEOUT {
+                        break false;
+                    }
+                };
+            if let (true, Some(started)) = (ready, started) {
+                let sent = this.update_in(cx, |app, window, cx| {
+                    app.send_go(started.pid, &dir, window, cx)
+                });
+                if matches!(sent, Ok(true)) {
                     let deadline = Instant::now() + handover::DONE_TIMEOUT;
-                    while Instant::now() < deadline && !dir.join(handover::DONE).exists() {
-                        cx.background_executor().timer(handover::POLL).await;
+                    while Instant::now() < deadline
+                        && !handover::committed(&dir, started)
+                        && !handover::lock_free(&dir, handover::INCOMING_LOCK)
+                    {
+                        executor.timer(handover::POLL).await;
                     }
-                    if !dir.join(handover::DONE).exists() && !handover::process_alive(ready.pid) {
-                        // It ended between GO and DONE: this app takes the window back.
-                        let _ = this.update(cx, |app, cx| {
-                            handover::take_clicks_again();
-                            app.abort_handover(&dir, None, cx);
-                        });
-                        return;
-                    }
-                    let _ = std::fs::remove_dir_all(&dir);
-                    let _ = this.update(cx, |_, cx| {
-                        handover::hide_all();
-                        cx.quit();
-                    });
-                    return;
                 }
-                let started_died = started.is_some_and(|s| !handover::process_alive(s.pid));
-                if started_died || launched_at.elapsed() >= handover::READY_TIMEOUT {
-                    log::warn!("handover: the new version did not become ready");
-                    let pid = started.map(|s| s.pid);
-                    let _ = this.update(cx, |app, cx| app.abort_handover(&dir, pid, cx));
-                    return;
-                }
+            } else {
+                log::warn!("handover: the new version did not become ready");
             }
+            // Under the commit lock: the new copy said DONE, or it never will.
+            if handover::cancel(&dir, started) {
+                let _ = this.update(cx, |app, cx| app.fail_handover(cx));
+                retire_guest(executor, dir, started).await;
+                return;
+            }
+            // The new copy starts what one process may hold once this one has exited.
+            let _ = this.update(cx, |_, cx| {
+                handover::hide_all();
+                cx.quit();
+            });
         }));
     }
 
@@ -225,6 +237,7 @@ impl ConnApp {
         let active = handover::app_active();
         let frame = handover::outgoing_spot(window).map(|(_, frame)| frame);
         let state = self.current_session_state(cx);
+        let shown = self.right_panel.read(cx).shown_web_identity();
         let go = Go {
             active,
             frame,
@@ -233,6 +246,7 @@ impl ConnApp {
             sidebar_scroll_y: state.sidebar_scroll_y,
             composer_selection: state.composer_selection,
             focused_surface: state.focused_surface,
+            mask_current: shown.is_some() && shown == self.handover.mask_identity,
         };
         handover::stop_taking_clicks();
         if active {
@@ -240,26 +254,38 @@ impl ConnApp {
         }
         if let Err(err) = handover::write_message(dir, handover::GO, &go) {
             log::warn!("handover: could not send GO: {err}");
-            handover::take_clicks_again();
             return false;
         }
         true
     }
 
-    /// The new version failed: ends it, removes the channel and keeps this app.
-    fn abort_handover(&mut self, dir: &Path, incoming: Option<u32>, cx: &mut Context<'_, Self>) {
-        if let Some(pid) = incoming.filter(|pid| handover::process_alive(*pid)) {
-            handover::terminate(pid);
-        }
-        let _ = std::fs::remove_dir_all(dir);
+    /// The handover was called off: this app takes clicks and writes again, and stays.
+    fn fail_handover(&mut self, cx: &mut Context<'_, Self>) {
+        handover::take_clicks_again();
         handover::set_handed_over(false);
+        self.handover.outgoing_lock = None;
+        self.handover.channel = None;
         self.handover.state = HandoverUiState::Failed;
-        self.handover.task = None;
         cx.notify();
     }
 
-    /// Starts the new copy's quiet guest: Chromium waits, the control socket waits, and the
-    /// window shows under the old one once the restored thread has loaded.
+    /// A quit while the new version still starts calls the handover off, so the new copy quits
+    /// instead of taking over. After GO the new copy goes on.
+    pub(super) fn cancel_handover_on_quit(&mut self) {
+        if handover::handed_over() {
+            return;
+        }
+        let Some(dir) = self.handover.channel.take() else {
+            return;
+        };
+        handover::cancel(&dir, handover::read_message(&dir, handover::STARTED));
+        if handover::lock_free(&dir, handover::INCOMING_LOCK) {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Starts the new copy's quiet guest: the window shows under the old one once the restored
+    /// thread has loaded, and GO commits the takeover.
     pub(crate) fn begin_quiet_guest(
         &mut self,
         mask: Option<Arc<RenderImage>>,
@@ -270,24 +296,26 @@ impl ConnApp {
         let Some(incoming) = handover::incoming() else {
             return;
         };
-        crate::runtime_warmup::hold();
         self.handover.deferred_control = Some(deferred_control);
         if let Some(mask) = mask {
             self.right_panel
                 .update(cx, |panel, cx| panel.set_handover_mask(mask, cx));
         }
         let started = Instant::now();
+        let dir = incoming.dir.as_path();
         self.handover.task = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(handover::POLL).await;
-                if !handover::process_alive(incoming.from) {
-                    let _ = this.update_in(cx, |app, window, cx| app.take_over(None, window, cx));
-                    return;
-                }
-                match this.update(cx, |app, _| app.guest_ready(started.elapsed())) {
-                    Ok(true) => break,
-                    Ok(false) => {}
-                    Err(_) => return,
+                let step = this.update_in(cx, |app, window, cx| {
+                    if app.guest_left_alone(dir, window, cx) {
+                        return None;
+                    }
+                    Some(app.guest_ready(started.elapsed()))
+                });
+                match step {
+                    Ok(Some(true)) => break,
+                    Ok(Some(false)) => {}
+                    Ok(None) | Err(_) => return,
                 }
             }
             cx.background_executor().timer(handover::SETTLE_TIME).await;
@@ -300,28 +328,49 @@ impl ConnApp {
             let ready = Pid {
                 pid: std::process::id(),
             };
-            if let Err(err) = handover::write_message(&incoming.dir, handover::READY, &ready) {
+            if let Err(err) = handover::write_message(dir, handover::READY, &ready) {
                 log::warn!("handover: could not say READY: {err}");
             }
-            let waiting_since = Instant::now();
             loop {
                 cx.background_executor().timer(handover::POLL).await;
-                if let Some(go) = handover::read_message::<Go>(&incoming.dir, handover::GO) {
-                    let _ =
-                        this.update_in(cx, |app, window, cx| app.take_over(Some(go), window, cx));
-                    return;
-                }
-                if !handover::process_alive(incoming.from) {
-                    let _ = this.update_in(cx, |app, window, cx| app.take_over(None, window, cx));
-                    return;
-                }
-                if waiting_since.elapsed() >= handover::READY_TIMEOUT {
-                    // The outgoing app gave up on this copy but did not end it.
-                    let _ = this.update(cx, |_, cx| cx.quit());
+                let go = handover::read_message::<Go>(dir, handover::GO);
+                let finished = this.update_in(cx, |app, window, cx| match go {
+                    Some(go) => {
+                        app.commit_go(&go, dir, window, cx);
+                        true
+                    }
+                    None => app.guest_left_alone(dir, window, cx),
+                });
+                if !matches!(finished, Ok(false)) {
                     return;
                 }
             }
         }));
+    }
+
+    /// The outgoing app cancelled (this copy quits), or exited without cancelling (it crashed:
+    /// this copy goes on alone, with GO if it sent one). Returns whether either happened.
+    fn guest_left_alone(
+        &mut self,
+        dir: &Path,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if !handover::cancelled(dir) {
+            let Ok(Some(lock)) = handover::try_hold_lock(dir, handover::OUTGOING_LOCK) else {
+                return false;
+            };
+            self.handover.outgoing_lock = Some(lock);
+            if !handover::cancelled(dir) {
+                let go = handover::read_message::<Go>(dir, handover::GO);
+                self.take_over(go.as_ref(), window, cx);
+                self.start_exclusive(cx);
+                return true;
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+        cx.quit();
+        true
     }
 
     /// Whether the guest has loaded what the user will see: the restored view settled and the
@@ -336,77 +385,143 @@ impl ConnApp {
         handover::is_ready(elapsed, settled, busy)
     }
 
-    /// Takes over from the outgoing app: reloads what it wrote last, applies GO's delta, makes
-    /// the window a normal one and starts what waited. `None` when the outgoing app went away
-    /// before GO: the window shows where it is, without activating.
+    /// GO came: applies it, commits under the commit lock (or quits when the outgoing app
+    /// cancelled first), takes over the window, and waits for the old process to exit.
+    fn commit_go(&mut self, go: &Go, dir: &Path, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.apply_handed_over(go, window, cx);
+        if !handover::commit(dir, std::process::id()) {
+            let _ = std::fs::remove_dir_all(dir);
+            cx.quit();
+            return;
+        }
+        self.show_taken_over(Some(go), window, cx);
+        let dir = dir.to_owned();
+        self.handover.exclusive_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                match handover::try_hold_lock(&dir, handover::OUTGOING_LOCK) {
+                    Ok(None) => cx.background_executor().timer(handover::POLL).await,
+                    held => {
+                        if let Err(err) = &held {
+                            log::warn!("handover: the channel went away ({err})");
+                        }
+                        let _ = this.update(cx, |app, cx| {
+                            app.handover.outgoing_lock = held.ok().flatten();
+                            app.start_exclusive(cx);
+                        });
+                        return;
+                    }
+                }
+            }
+        }));
+    }
+
+    /// Takes over as this copy is, after applying `go`: the window becomes a normal one, and
+    /// state writes start. Without GO it shows where it is, without activating.
     pub(super) fn take_over(
         &mut self,
-        go: Option<Go>,
+        go: Option<&Go>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         if !handover::waiting() {
             return;
         }
+        if let Some(go) = go {
+            self.apply_handed_over(go, window, cx);
+        }
+        self.show_taken_over(go, window, cx);
+    }
+
+    fn show_taken_over(
+        &mut self,
+        go: Option<&Go>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         handover::mark_taken_over();
-        if let Some(go) = &go {
-            self.reload_handed_over_state(cx);
-            self.apply_go(go, window, cx);
-        }
-        let (frame, active) = go
-            .as_ref()
-            .map_or((None, false), |go| (go.frame, go.active));
+        let (frame, active) = go.map_or((None, false), |go| (go.frame, go.active));
         handover::take_over(window, frame, active);
-        self.start_deferred_services(cx);
-        self.watch_old_process_for_cef(cx);
-        if go.is_some()
-            && let Some(incoming) = handover::incoming()
-        {
-            let done = Pid {
-                pid: std::process::id(),
-            };
-            if let Err(err) = handover::write_message(&incoming.dir, handover::DONE, &done) {
-                log::warn!("handover: could not say DONE: {err}");
-            }
-        }
-        self.handover.task = None;
         cx.notify();
     }
 
-    /// Reads the state files the outgoing app wrote after this copy started.
-    fn reload_handed_over_state(&mut self, cx: &mut Context<'_, Self>) {
+    /// Reads the state files the outgoing app wrote last, then applies GO's delta.
+    fn apply_handed_over(&mut self, go: &Go, window: &mut Window, cx: &mut Context<'_, Self>) {
         if let Some(path) = self.session_saves.path.clone() {
             let saved = crate::session_state::SessionState::load_from(&path);
             self.session_saves.adopt_written(saved);
         }
-        self.restore_saved_drafts(cx);
+        let drafts = self.restore_saved_drafts(cx);
         self.sidebar.reload_prefs();
-        self.restore_thread_panels(cx);
+        self.reload_thread_panels(cx);
+        if !go.mask_current {
+            self.right_panel
+                .update(cx, |panel, cx| panel.clear_handover_mask(cx));
+        }
+        self.session_saves.drop_pending_view();
+        self.replace_reading_positions(&go.reading_positions);
+        match go.selected_thread_id.as_deref() {
+            Some(id) if self.shell.find_thread(id).is_none() => {
+                // Not listed here yet: it opens when it arrives, and its view waits for it.
+                self.pending_restore_thread_id = None;
+                self.pending_open_thread = Some(id.to_owned());
+                self.handover.pending_go = Some(go.clone());
+                return;
+            }
+            Some(id) if self.layout.selected_thread_id.as_deref() != Some(id) => {
+                self.select_thread(id.to_owned(), cx);
+                // Leaving the old thread parked its position here; GO's wins.
+                self.replace_reading_positions(&go.reading_positions);
+            }
+            _ => {}
+        }
+        self.return_shown_thread(&go.reading_positions, cx);
+        self.apply_go_view(go, drafts.as_ref(), window, cx);
     }
 
-    /// GO's delta: the thread, where its reader is, the sidebar scroll, the focus and the
-    /// composer selection.
-    fn apply_go(&mut self, go: &Go, window: &mut Window, cx: &mut Context<'_, Self>) {
-        self.session_saves.drop_pending_view();
-        self.seed_reading_positions(&go.reading_positions);
-        let switch = go.selected_thread_id.as_ref().filter(|id| {
-            self.layout.selected_thread_id.as_deref() != Some(id.as_str())
-                && self.shell.find_thread(id).is_some()
-        });
-        if let Some(id) = switch {
-            self.select_thread(id.clone(), cx);
-        } else {
-            self.return_shown_thread(&go.reading_positions, cx);
+    /// GO's composer, sidebar scroll and focus for the thread on screen. `drafts` (the drafts
+    /// file, by composer key) replaces the live draft, which a reload does not touch.
+    fn apply_go_view(
+        &mut self,
+        go: &Go,
+        drafts: Option<&HashMap<String, DraftContent>>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(drafts) = drafts {
+            self.chat
+                .update(cx, |chat, cx| chat.replace_live_draft(drafts, window, cx));
         }
-        self.apply_view_state(go.sidebar_scroll_y, go.focused_surface, window, cx);
         if let Some(selection) = go.composer_selection.clone() {
             self.restore_saved_selection(selection, cx);
         }
+        self.apply_view_state(go.sidebar_scroll_y, go.focused_surface, window, cx);
     }
 
-    /// What the quiet guest left out: the control socket, the outbox, agent panel requests on
-    /// every connection, and preview hosting.
-    pub(super) fn start_deferred_services(&mut self, cx: &mut Context<'_, Self>) {
+    /// Applies GO's waiting view once its thread opens, or drops it when another opened.
+    pub(super) fn apply_pending_go(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(go) = &self.handover.pending_go else {
+            return;
+        };
+        let target = go.selected_thread_id.as_deref();
+        if handover::waiting() {
+            return;
+        }
+        if self.layout.selected_thread_id.as_deref() == target {
+            if let Some(go) = self.handover.pending_go.take() {
+                self.apply_go_view(&go, None, window, cx);
+            }
+        } else if self.pending_open_thread.as_deref() != target {
+            self.handover.pending_go = None;
+        }
+    }
+
+    /// The old process has exited: starts what one process at a time may hold, the control
+    /// socket, the outbox, agent panels on every connection, preview hosting and Chromium.
+    pub(super) fn start_exclusive(&mut self, cx: &mut Context<'_, Self>) {
+        handover::mark_outgoing_gone();
+        if let Some(incoming) = handover::incoming() {
+            let _ = std::fs::remove_dir_all(&incoming.dir);
+        }
         if let Some(start) = self.handover.deferred_control.take() {
             self._control_server = start();
         }
@@ -433,36 +548,16 @@ impl ConnApp {
             }
         }
         self.sync_preview_host(cx);
-    }
-
-    /// Starts Chromium once the old process exited (or [`handover::CEF_WAIT_TIMEOUT`] passed),
-    /// then lets a web panel's placeholder go once its page draws, or after
-    /// [`handover::MASK_TIMEOUT`].
-    fn watch_old_process_for_cef(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(incoming) = handover::incoming() else {
-            handover::mark_cef_released();
+        crate::runtime_warmup::release_hold(cx);
+        crate::runtime_warmup::prepare_after_launch();
+        self.right_panel.update(cx, |_, cx| cx.notify());
+        if !self.right_panel.read(cx).handover_mask_held() {
             return;
-        };
-        self.handover.cef_task = Some(cx.spawn(async move |this, cx| {
-            let waited = Instant::now();
-            while handover::process_alive(incoming.from)
-                && waited.elapsed() < handover::CEF_WAIT_TIMEOUT
-            {
-                cx.background_executor().timer(handover::CEF_POLL).await;
-            }
-            let _ = std::fs::remove_dir_all(&incoming.dir);
-            handover::mark_cef_released();
-            let released = this.update(cx, |app, cx| {
-                crate::runtime_warmup::release_hold(cx);
-                crate::runtime_warmup::prepare_after_launch();
-                app.right_panel.update(cx, |_, cx| cx.notify());
-            });
-            if released.is_err() {
-                return;
-            }
-            let released_at = Instant::now();
+        }
+        let released_at = Instant::now();
+        self.handover.exclusive_task = Some(cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(handover::CEF_POLL).await;
+                cx.background_executor().timer(handover::MASK_POLL).await;
                 let timed_out = released_at.elapsed() >= handover::MASK_TIMEOUT;
                 let held = this.update(cx, |app, cx| {
                     app.right_panel
@@ -476,10 +571,28 @@ impl ConnApp {
     }
 }
 
-/// Subscribes `connection` to agent panel requests, unless this copy is a handover guest: it
-/// subscribes at takeover ([`ConnApp::start_deferred_services`]).
+/// After a cancel: gives the new copy [`handover::CANCEL_GRACE`] to quit, ends it if it is still
+/// that same process, and removes the channel once it is gone (else the new copy does).
+async fn retire_guest(executor: BackgroundExecutor, dir: PathBuf, started: Option<Started>) {
+    for _ in 0..2 {
+        let deadline = Instant::now() + handover::CANCEL_GRACE;
+        while Instant::now() < deadline {
+            if handover::lock_free(&dir, handover::INCOMING_LOCK) {
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            executor.timer(handover::POLL).await;
+        }
+        if let Some(started) = started {
+            handover::terminate(started);
+        }
+    }
+}
+
+/// Subscribes `connection` to agent panel requests, unless this copy still waits for the old
+/// process: it subscribes then ([`ConnApp::start_exclusive`]).
 pub(super) fn serve_agent_panels(connection: &conn_client::Connection, device: String) {
-    if handover::waiting() {
+    if handover::outgoing_alive() {
         return;
     }
     #[cfg(test)]
