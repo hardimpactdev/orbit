@@ -238,7 +238,7 @@ export function App() {
       if (effect.showError) setDetailError(error);
     };
     // Reads only: opening a task wakes nothing.
-    const result = await readTaskDetail((path) => gatewayAnswer(activeBridge, path), taskId);
+    const result = await readTaskDetail((path) => gatewayAnswer(activeBridge, path), taskId, stateRef.current.detail);
     if (stale()) return;
     if (!result.ok) {
       fail(result.error);
@@ -328,7 +328,11 @@ export function App() {
       pendingActionRef.current = true;
       setPendingAction(action);
       setActionResult(null);
-      const run = await runTaskAction((method, path, body) => gatewaySend(activeBridge, method, path, body), built.request);
+      const run = await runTaskAction(
+        (method, path, body) => gatewaySend(activeBridge, method, path, body),
+        built.request,
+        shown,
+      );
       pendingActionRef.current = false;
       setPendingAction(null);
       if (!keepsAttempt(run.outcome) && actionAttemptRef.current === attempt) actionAttemptRef.current = null;

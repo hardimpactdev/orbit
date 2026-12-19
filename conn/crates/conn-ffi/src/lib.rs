@@ -5,6 +5,13 @@
 //! scaffolding generates FFI boundary code.
 
 mod approvals;
+mod brief_proposal;
+pub use brief_proposal::{
+    FfiBriefDeliverable, FfiBriefFieldError, FfiBriefFileChange, FfiBriefGuardrail,
+    FfiBriefGuardrailKind, FfiBriefProposal, FfiBriefProposalEdit, FfiBriefProposalFields,
+    FfiBriefReadiness, FfiBriefReadinessIssue, FfiBriefSubtask, brief_proposal_fields,
+    brief_proposal_revalidate,
+};
 mod coalesce;
 mod composer;
 mod core;

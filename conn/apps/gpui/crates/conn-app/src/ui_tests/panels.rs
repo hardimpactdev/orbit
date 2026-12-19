@@ -1760,7 +1760,15 @@ fn agent_panels_list_tools_rescans_local_addons_live(cx: &mut TestAppContext) {
         .and_then(|v| v.get("panels"))
         .and_then(serde_json::Value::as_array)
         .expect("addonResult.panels array");
-    assert!(panels.is_empty(), "no add-ons installed initially");
+    // No add-on is installed: only the registry-only Tasks place, unavailable until the profile
+    // registers it.
+    assert_eq!(
+        panels.len(),
+        1,
+        "no add-ons installed initially: {panels:?}"
+    );
+    assert_eq!(panels[0]["id"], crate::panels::addons::TASKS_ADDON_ID);
+    assert!(panels[0]["unavailable"].is_string(), "{panels:?}");
 
     // 2. Write a brand-new add-on manifest onto disk AFTER startup: list_tools re-scans live
     //    with zero restart and updates RightPanel's discovered add-ons!
@@ -3755,35 +3763,29 @@ fn tasks_panel_open_task_and_close_surface_clean_up_overlay_and_host(cx: &mut Te
     use std::rc::Rc;
 
     let (window, app) = mount_two_thread_app(cx);
-    let tasks_dir = tempfile::TempDir::new().expect("tempdir for tasks addon");
-    std::fs::create_dir_all(tasks_dir.path().join("dist")).expect("dist dir");
-    std::fs::write(tasks_dir.path().join("dist/index.html"), "<!doctype html>").expect("entry");
+    // Tasks as the Hub panel registry serves it: no app bundle ships a packaged copy.
     let tasks_addon = crate::panels::addons::PanelAddon {
         manifest: crate::panels::addons::PanelAddonManifest {
             id: crate::panels::addons::TASKS_ADDON_ID.to_owned(),
             name: "Tasks".to_owned(),
-            icon: Some("tasks".to_owned()),
+            icon: Some("checklist".to_owned()),
             needs_project: false,
-            entry: Some("dist/index.html".to_owned()),
-            url: None,
+            entry: None,
+            url: Some("https://tasks.orbit.test/".to_owned()),
             preview_url: None,
             orbit_project: None,
             dev_url: None,
             profile_origins: None,
             settings: None,
             order: None,
-            capabilities: vec![
-                "api.send".to_owned(),
-                "conn.events.orbit_tasks".to_owned(),
-                "conn.host.actions".to_owned(),
-            ],
+            capabilities: vec!["api.send".to_owned()],
             webmcp: true,
             tools: Vec::new(),
         },
-        root_dir: Some(std::fs::canonicalize(tasks_dir.path()).expect("canonical tasks root")),
-        entry_rel_path: Some("dist/index.html".to_owned()),
-        synced: false,
-        bundled: true,
+        root_dir: None,
+        entry_rel_path: None,
+        synced: true,
+        bundled: false,
         placeholder: None,
     };
 
@@ -3812,7 +3814,7 @@ fn tasks_panel_open_task_and_close_surface_clean_up_overlay_and_host(cx: &mut Te
     });
     render_frames(cx, window);
 
-    // Selecting `tasks-addon` normalizes to `RightPanelTab::Tasks` and mounts the bundled host.
+    // Selecting `tasks-addon` normalizes to `RightPanelTab::Tasks` and mounts the registered host.
     cx.read(|cx| {
         assert_eq!(
             app.read(cx).layout().right_panel_tab,

@@ -675,6 +675,7 @@ impl ConnApp {
                     .filter(|_| !self.rename_in_header),
                 &self.rename_input,
                 self.sidebar_filter_menu_open,
+                self.project_icon_editor.as_ref(),
                 &ThreadHoverView {
                     open_for: hover_open_for,
                     environment_label: hover_environment_label.as_deref(),
@@ -801,6 +802,11 @@ impl Render for ConnApp {
                     }
                     if app.sidebar_filter_menu_open {
                         app.sidebar_filter_menu_open = false;
+                        changed = true;
+                    }
+                    // A click outside the icon editor cancels it (no write); its own clicks
+                    // stop propagation.
+                    if app.project_icon_editor.take().is_some() {
                         changed = true;
                     }
                     changed |= app.dismiss_transient_popovers(cx);

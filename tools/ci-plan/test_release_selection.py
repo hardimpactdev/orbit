@@ -173,7 +173,7 @@ LEGAL_ELSEWHERE = ("conn/apps/server/crates/conn-preview/LICENSE.playwright",
                    "conn/apps/gpui/crates/conn-panel-files/assets/themes/ayu/LICENSE",
                    "conn/apps/gpui/vendor/gpui-pre-apple/LICENSE-APACHE",
                    "conn/apps/gpui/vendor/gpui-pre-macos/LICENSE-APACHE",
-                   "conn/apps/gpui/panels/tasks/src/assets/brand/PROVENANCE.md",
+                   "conn/apps/gpui/panels/api/src/assets/superhero/PROVENANCE.md",
                    "conn/LICENSE")
 
 

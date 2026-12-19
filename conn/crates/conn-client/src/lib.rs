@@ -2034,6 +2034,8 @@ mod redirect_tests {
             cursor: None,
             commit: None,
             path: None,
+            base_sha: None,
+            head_sha: None,
         }
     }
 

@@ -236,3 +236,48 @@ fn history_windows_preserve_legacy_queries_and_optional_newer_flag() {
         assert_eq!(serde_json::to_value(page).unwrap(), value);
     }
 }
+
+#[test]
+fn pull_request_comparisons_carry_base_and_head_and_stay_optional() {
+    use serde_json::json;
+    let (base, head) = ("a".repeat(40), "b".repeat(40));
+    let reference = json!({"projectId":"p1","repository":"a/b","number":7});
+    let with_pair = |mut value: serde_json::Value| {
+        value["baseSha"] = json!(base);
+        value["headSha"] = json!(head);
+        value
+    };
+    let diff = with_pair(reference.clone());
+    let decoded: conn_contract::PullRequestDiffInput =
+        conn_contract::from_json(diff.clone()).expect("diff input");
+    assert_eq!(decoded.base_sha.as_deref(), Some(base.as_str()));
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), diff);
+    let legacy: conn_contract::PullRequestDiffInput =
+        conn_contract::from_json(reference.clone()).expect("legacy diff input");
+    assert_eq!((legacy.base_sha, legacy.head_sha), (None, None));
+
+    let mut contents = reference.clone();
+    contents["changeType"] = json!("change");
+    contents["oldPath"] = json!("a.rs");
+    contents["newPath"] = json!("a.rs");
+    let contents = with_pair(contents);
+    let decoded: conn_contract::PullRequestDiffFileContentsInput =
+        conn_contract::from_json(contents.clone()).expect("contents input");
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), contents);
+
+    let mut review = reference;
+    review["verdict"] = json!("comment");
+    review["body"] = json!("ok");
+    review["comments"] = json!([]);
+    let review = with_pair(review);
+    let decoded: conn_contract::PullRequestSubmitReviewInput =
+        conn_contract::from_json(review.clone()).expect("review input");
+    assert_eq!(decoded.head_sha.as_deref(), Some(head.as_str()));
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), review);
+
+    let page = with_pair(json!({"patch":"","truncated":false,"nextCursor":null}));
+    let decoded: conn_contract::PullRequestDiffResult =
+        conn_contract::from_json(page.clone()).expect("diff result");
+    assert_eq!(decoded.head_sha.as_deref(), Some(head.as_str()));
+    assert_eq!(serde_json::to_value(&decoded).unwrap(), page);
+}

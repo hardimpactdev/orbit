@@ -76,11 +76,20 @@ export async function readTaskList(
 export type TaskDetailResult = { ok: true; detail: TaskDetail } | { ok: false; error: TasksError };
 
 /**
- * Opens a task: `GET /tasks/{id}`, its agents, and best-effort its Instance's descriptive
- * workspace. Only reads: opening a task never starts, wakes or changes anything, even when Hub
- * reports the task instance asleep and offers `wake`.
+ * Opens or refreshes a task: `GET /tasks/{id}`, its agents (`GET /tasks/{id}/agents`), and
+ * best-effort its Instance's descriptive workspace. Only reads: opening, refreshing or reopening a
+ * task never starts, wakes or changes anything, even when Hub reports the task instance asleep and
+ * offers `wake`.
+ *
+ * A successful `/agents` read is authoritative, an empty list included. When it fails, the agents
+ * the detail embedded stand, else the agents of `previous` (the same task as the panel shows it),
+ * so a failed read never clears an agent's attention from view.
  */
-export async function readTaskDetail(get: (path: string) => Promise<GatewayAnswer>, taskId: number): Promise<TaskDetailResult> {
+export async function readTaskDetail(
+  get: (path: string) => Promise<GatewayAnswer>,
+  taskId: number,
+  previous: TaskDetail | null = null,
+): Promise<TaskDetailResult> {
   let res: GatewayAnswer;
   let agentsRes: GatewayAnswer | null;
   try {
@@ -98,8 +107,9 @@ export async function readTaskDetail(get: (path: string) => Promise<GatewayAnswe
       error: { message: `The Orbit Gateway sent an unexpected /tasks/${taskId} response.`, status: res.status, code: null },
     };
   }
-  const agents = agentsRes && !agentsRes.error && agentsRes.body ? decodeTaskAgents(agentsRes.body) : null;
-  const withAgents = agents ? mergeTaskDetailAgents(decoded, agents) : decoded;
+  const read = agentsRes && !agentsRes.error && agentsRes.body ? decodeTaskAgents(agentsRes.body) : null;
+  const kept = decoded.agents.length === 0 && previous?.id === taskId && previous.agents.length > 0 ? previous.agents : null;
+  const withAgents = mergeTaskDetailAgents(decoded, read ?? kept);
   const [hydrated] = await hydrateTaskWorkspaces([withAgents], async (path) => {
     const answer = await get(path);
     if (answer.error) throw new Error(answer.error);
@@ -291,6 +301,7 @@ export interface TaskActionRun {
 export async function runTaskAction(
   send: GatewaySend,
   request: TaskActionRequest,
+  previous: TaskDetail | null = null,
 ): Promise<TaskActionRun> {
   let answer: GatewayAnswer;
   try {
@@ -299,7 +310,7 @@ export async function runTaskAction(
     answer = { status: 0, body: null, error: unreachableError(err).message, code: null };
   }
   const outcome = actionOutcome(request.action, answer);
-  const refreshed = await readTaskDetail((path) => send("GET", path), request.taskId);
+  const refreshed = await readTaskDetail((path) => send("GET", path), request.taskId, previous);
   return { outcome, refreshed };
 }
 
