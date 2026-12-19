@@ -142,16 +142,10 @@ impl LocalPasswordsBackend for LiveLocalPasswordsBackend {
     }
 }
 
-/// Asks the Vault bridge behind `client` for its login status on `conn_ui::RT`.
+/// Asks Vault, through `client`, for its login status on `conn_ui::RT`. A Vault the client
+/// cannot reach answers [`VaultLoginsStatus::Unavailable`].
 fn vault_status_via(client: VaultClient) -> BoxFuture<VaultLoginsResponse> {
     Box::pin(async move {
-        if !client.is_installed() {
-            return VaultLoginsResponse {
-                status: VaultLoginsStatus::Unavailable,
-                items: Vec::new(),
-                error: Some("Vault is not installed on this Mac.".to_owned()),
-            };
-        }
         let task = conn_ui::RT.spawn(async move { client.login_status().await });
         task.await.unwrap_or_else(|_| VaultLoginsResponse {
             status: VaultLoginsStatus::Error,

@@ -19,7 +19,7 @@ serde_json = { workspace = true, features = ["preserve_order"] }
 sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["process", "io-util"] }
+tokio = { workspace = true, features = ["process", "io-util", "sync", "time"] }
 url.workspace = true
 uuid = { version = "=1.18.1", features = ["v4"] }
 zeroize = { version = "=1.8.2", features = ["derive"] }
@@ -28,11 +28,18 @@ zeroize = { version = "=1.8.2", features = ["derive"] }
 security-framework = "=3.5.1"
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["fs", "process", "io-util", "rt-multi-thread", "macros"] }
+# `tests/missed_sigchld.rs` drives `VaultClient` through the fake transport.
+conn-desktop = { path = ".", features = ["test-support"] }
+tokio = { workspace = true, features = ["fs", "process", "io-util", "rt-multi-thread", "macros", "test-util"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 # Used by `tests/missed_sigchld.rs` to block SIGCHLD before starting Tokio.
 nix = { version = "=0.31.3", default-features = false, features = ["signal"] }
+
+[features]
+default = []
+# Exposes `vault::fake`, an in-process Vault transport for tests in this and dependent crates.
+test-support = []
 
 [lints]
 workspace = true

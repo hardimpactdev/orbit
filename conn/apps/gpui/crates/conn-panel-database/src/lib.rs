@@ -366,6 +366,27 @@ impl DatabasePanel {
         self.apply_vault_outcome(token, Ok(connections), cx);
     }
 
+    /// Answers Vault load `token` with a failure, as [`VaultClient::list_databases`] reports it.
+    #[doc(hidden)]
+    pub fn fail_vault_load_for_test(
+        &mut self,
+        token: u64,
+        kind: VaultErrorKind,
+        message: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.apply_vault_outcome(token, Err((kind, message.to_owned())), cx);
+    }
+
+    #[doc(hidden)]
+    pub fn vault_status_for_test(&self) -> (Option<VaultErrorKind>, Option<String>, bool) {
+        (
+            self.vault_status,
+            self.vault_error.clone(),
+            self.pending.vault_loading(),
+        )
+    }
+
     /// The answer of Vault load `token`; an older load's answer is dropped.
     fn apply_vault_outcome(
         &mut self,
@@ -385,7 +406,8 @@ impl DatabasePanel {
             Err((kind, message)) => {
                 self.vault_connections.clear();
                 self.vault_status = Some(kind);
-                self.vault_error = Some(message);
+                // An unreachable Vault holds nothing to show: the picker leaves its section out.
+                self.vault_error = (kind != VaultErrorKind::Unavailable).then_some(message);
             }
         }
         self.ensure_tables_loaded(cx);
@@ -398,14 +420,6 @@ impl DatabasePanel {
             return;
         }
         let vault = self.vault.clone();
-        if !vault.is_installed() {
-            self.pending.end_vault_loads();
-            self.vault_connections.clear();
-            self.vault_status = Some(VaultErrorKind::Unavailable);
-            self.vault_error = None;
-            self.deliver_pending(cx);
-            return;
-        }
         let token = self.pending.begin_vault_load();
         let task = conn_ui::RT.spawn(async move { vault.list_databases(allow_unlock).await });
         cx.spawn(async move |this, cx| {

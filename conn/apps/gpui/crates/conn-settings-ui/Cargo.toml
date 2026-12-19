@@ -22,6 +22,7 @@ serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+conn-desktop = { workspace = true, features = ["test-support"] }
 conn-ui = { workspace = true, features = ["test-support"] }
 futures.workspace = true
 gpui-kit = { workspace = true, features = ["test-support"] }

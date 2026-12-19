@@ -1418,6 +1418,7 @@ name = "conn-desktop"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "conn-desktop",
  "conn-orbit",
  "conn-process",
  "nix",
