@@ -125,6 +125,40 @@ final class PanelsTabTests: XCTestCase {
         XCTAssertEqual(decoded, pushed, "the restored stack keeps the panel beneath the thread")
     }
 
+    /// The native chat a live task agent opens: `awaiting_approval` responds, `asking` answers
+    /// from the composer, `errored` takes an editable follow-up; an older window is read-only.
+    func testLiveTaskAgentStatesOfferTheirInteraction() {
+        struct Card { let id: String; let stale: Bool }
+        func mode(approvals: [Card] = [], question: Card? = nil, interactive: Bool = true,
+                  readingHistory: Bool = false) -> TaskAgentChat.Mode {
+            let offer = TaskAgentChat.offer(interactive: interactive && !readingHistory, shownApprovals: approvals,
+                                            isStaleApproval: { $0.stale }, openQuestion: question,
+                                            isStaleQuestion: { $0.stale })
+            return TaskAgentChat.mode(readingHistory: readingHistory, approvalIds: offer.approvals.map(\.id),
+                                      questionId: offer.question?.id)
+        }
+        XCTAssertEqual(mode(approvals: [Card(id: "a1", stale: false)]), .approve(requestId: "a1"), "awaiting_approval")
+        XCTAssertEqual(mode(question: Card(id: "q1", stale: false)), .answer(requestId: "q1"), "asking")
+        XCTAssertEqual(mode(), .followUp, "errored")
+        XCTAssertTrue(mode().editable, "an errored agent's follow-up is editable")
+        XCTAssertEqual(mode(approvals: [Card(id: "a1", stale: true)], question: Card(id: "q1", stale: false)),
+                       .answer(requestId: "q1"), "a stale approval yields to the question")
+        XCTAssertEqual(mode(approvals: [Card(id: "a1", stale: false)], interactive: false), .followUp,
+                       "nothing is answered while disconnected")
+        XCTAssertEqual(mode(question: Card(id: "q1", stale: false), readingHistory: true), .readOnly)
+        XCTAssertFalse(TaskAgentChat.Mode.readOnly.editable)
+    }
+
+    /// Back from a live task agent returns to the Tasks tab or the pushed Tasks panel, with the
+    /// tab bar's root beneath.
+    func testBackFromALiveTaskAgentReturnsToTasks() {
+        let thread = WorkspaceRoute.thread("thread-hub", scope: "env-hub")
+        XCTAssertEqual(WorkspaceRootView.pushing(thread, onto: []), [thread], "from the embedded Tasks tab")
+        XCTAssertEqual(Array(WorkspaceRootView.pushing(thread, onto: []).dropLast()), [], "Back shows the Tasks tab")
+        let panel = WorkspaceRoute.panel(PanelsModel.tasksPanelId)
+        XCTAssertEqual(Array(WorkspaceRootView.pushing(thread, onto: [panel]).dropLast()), [panel], "Back shows the panel")
+    }
+
     func testTaskAgentOpensOnlyOnTheStoreThatHoldsItsEnvironment() {
         let primary: (environmentId: String?, fleetID: String?) = ("env-primary", "fleet-primary")
         let linked: [String: (environmentId: String?, fleetID: String?)] = [
