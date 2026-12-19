@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stitches side-by-side `Desktop design lab | Conn GPUI.app` parity comparison PNGs.
+"""Stitches side-by-side `Desktop design lab | Commander Dev.app` parity comparison PNGs.
 
 Uses macOS AppKit via `/usr/bin/swift` so zero third-party Python imaging
 packages are required on the host or inside `nick-vm`.
@@ -80,7 +80,7 @@ let subAttrs: [NSAttributedString.Key: Any] = [
 let topY = CGFloat(totalH) - pad - 34
 NSAttributedString(string: "Desktop design lab — \(title)", attributes: labelAttrs)
     .draw(at: NSPoint(x: pad, y: topY))
-NSAttributedString(string: "Conn GPUI — \(title)", attributes: labelAttrs)
+NSAttributedString(string: "Commander — \(title)", attributes: labelAttrs)
     .draw(at: NSPoint(x: pad + lw + gap, y: topY))
 NSAttributedString(string: "\(Int(lw))x\(Int(lh)) vs \(Int(rw))x\(Int(rh))", attributes: subAttrs)
     .draw(at: NSPoint(x: pad, y: topY - 22))

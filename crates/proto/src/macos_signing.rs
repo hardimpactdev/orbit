@@ -470,6 +470,11 @@ impl SignedCefRuntimeBinding {
     }
 }
 
+/// Legacy Commander `.app` directory name accepted only during the rename transition release.
+///
+/// See [`ApprovedBundle::transition_legacy_bundle_names`].
+pub const LEGACY_CONN_GPUI_BUNDLE_NAME: &str = "Conn GPUI.app";
+
 /// Closed set of approved macOS `.app` bundles in the `macos.app_sign` schema.
 ///
 /// [`Self::Station`], [`Self::ConnGpui`], and [`Self::OrbitAgent`] are operable `.app` release
@@ -481,8 +486,10 @@ impl SignedCefRuntimeBinding {
 pub enum ApprovedBundle {
     /// Station (`Conn Server.app`, `com.nckrtl.conn-server`) — operable `.app` signing target.
     Station,
-    /// Conn GPUI release bundle (`Conn GPUI.app`, `com.nckrtl.conn`) — operable `.app` signing
-    /// target gated on a Hub-verified [`SignedCefRuntimeBinding`].
+    /// Commander release bundle (`Commander.app`, `com.nckrtl.conn`) — operable `.app` signing
+    /// target gated on a Hub-verified [`SignedCefRuntimeBinding`]. The variant keeps its historical
+    /// `conn_gpui` wire name; see [`Self::transition_legacy_bundle_names`] for the legacy
+    /// directory name Technicians still accept during the rename transition.
     ConnGpui,
     /// Orbit Agent Darwin Technician bundle (`Orbit Agent.app`, `dev.hardimpact.orbit-agent`) —
     /// operable `.app` signing target (zero helpers, zero entitlements).
@@ -556,10 +563,32 @@ impl ApprovedBundle {
     pub const fn bundle_name(self) -> &'static str {
         match self {
             Self::Station => "Conn Server.app",
-            Self::ConnGpui => "Conn GPUI.app",
+            Self::ConnGpui => "Commander.app",
             Self::OrbitAgent => "Orbit Agent.app",
             Self::Orbit => "Orbit.app",
         }
+    }
+
+    /// Legacy top-level `.app` directory names a receiving Technician still accepts for this
+    /// bundle during the one-release `Conn GPUI.app` → `Commander.app` rename transition.
+    ///
+    /// The Hub always emits [`Self::bundle_name`]; only receivers (signing verifier, installer,
+    /// install receipts) consult this list so staggered Hub/Technician rollouts keep working. The
+    /// legacy name keeps the same bundle ID, Team ID, executable, helpers, and entitlements. A
+    /// later cleanup slice drops it.
+    #[must_use]
+    pub const fn transition_legacy_bundle_names(self) -> &'static [&'static str] {
+        match self {
+            Self::ConnGpui => &[LEGACY_CONN_GPUI_BUNDLE_NAME],
+            Self::Station | Self::OrbitAgent | Self::Orbit => &[],
+        }
+    }
+
+    /// Returns whether `name` is [`Self::bundle_name`] or one of
+    /// [`Self::transition_legacy_bundle_names`].
+    #[must_use]
+    pub fn accepts_bundle_name(self, name: &str) -> bool {
+        name == self.bundle_name() || self.transition_legacy_bundle_names().contains(&name)
     }
 
     /// Exact `CFBundleIdentifier` and signed CodeDirectory identifier required for this bundle.
@@ -1855,6 +1884,31 @@ mod tests {
         assert!(!ApprovedBundle::ConnGpui.matches_icon_plist_value("AppIcon"));
         assert!(!ApprovedBundle::ConnGpui.matches_icon_plist_value("Conn.png"));
         assert!(!ApprovedBundle::ConnGpui.matches_icon_plist_value(""));
+
+        // Commander ships as `Commander.app`; receivers accept legacy `Conn GPUI.app` for the
+        // rename transition release only, with no legacy names for any other bundle.
+        assert_eq!(ApprovedBundle::ConnGpui.bundle_name(), "Commander.app");
+        assert_eq!(ApprovedBundle::ConnGpui.bundle_id(), "com.nckrtl.conn");
+        assert_eq!(
+            ApprovedBundle::ConnGpui.transition_legacy_bundle_names(),
+            &[LEGACY_CONN_GPUI_BUNDLE_NAME]
+        );
+        assert_eq!(LEGACY_CONN_GPUI_BUNDLE_NAME, "Conn GPUI.app");
+        assert!(ApprovedBundle::ConnGpui.accepts_bundle_name("Commander.app"));
+        assert!(ApprovedBundle::ConnGpui.accepts_bundle_name("Conn GPUI.app"));
+        assert!(!ApprovedBundle::ConnGpui.accepts_bundle_name("Commander Dev.app"));
+        assert!(!ApprovedBundle::ConnGpui.accepts_bundle_name("Conn.app"));
+        assert!(!ApprovedBundle::ConnGpui.accepts_bundle_name("commander.app"));
+        for other in [
+            ApprovedBundle::Station,
+            ApprovedBundle::OrbitAgent,
+            ApprovedBundle::Orbit,
+        ] {
+            assert!(other.transition_legacy_bundle_names().is_empty());
+            assert!(other.accepts_bundle_name(other.bundle_name()));
+            assert!(!other.accepts_bundle_name("Conn GPUI.app"));
+            assert!(!other.accepts_bundle_name("Commander.app"));
+        }
 
         assert_eq!(ApprovedBundle::Orbit.bundle_name(), "Orbit.app");
         assert_eq!(ApprovedBundle::Orbit.bundle_id(), "dev.hardimpact.orbit");
