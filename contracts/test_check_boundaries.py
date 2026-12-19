@@ -20,8 +20,8 @@ def package(name, manifest, deps=(), source=None):
     }
 
 
-def path_dep(name, folder):
-    return {"name": name, "source": None, "path": str(ROOT / folder)}
+def path_dep(name, folder, kind=None):
+    return {"name": name, "source": None, "path": str(ROOT / folder), "kind": kind}
 
 
 class Boundaries(unittest.TestCase):
@@ -86,6 +86,36 @@ class Boundaries(unittest.TestCase):
         self.assertEqual(cb.violations(ROOT, "contracts/Cargo.toml", {"packages": [operations], "resolve": resolve}), [])
         resolve["nodes"][0]["features"] = []
         self.assertEqual(cb.violations(ROOT, "conn/Cargo.toml", {"packages": [operations], "resolve": resolve}), [])
+
+    def test_shipped_binaries_forbid_non_dev_dependencies(self):
+        gateway_normal = package(
+            "orbit-gateway",
+            "crates/gateway/Cargo.toml",
+            [path_dep("orbit-agent", "crates/agent")],
+        )
+        helper_build = package(
+            "orbit-helper",
+            "crates/helper/Cargo.toml",
+            [path_dep("orbit-gateway", "crates/gateway", kind="build")],
+        )
+        agent_normal = package(
+            "orbit-agent",
+            "crates/agent/Cargo.toml",
+            [path_dep("orbit-dns", "crates/dns")],
+        )
+        found = self.check(gateway_normal, helper_build, agent_normal)
+        self.assertEqual(len(found), 3, found)
+        self.assertIn("shipped binary crate `orbit-agent` is forbidden", found[0])
+        self.assertIn("shipped binary crate `orbit-gateway` is forbidden", found[1])
+        self.assertIn("shipped binary crate `orbit-dns` is forbidden", found[2])
+
+    def test_shipped_binaries_allow_dev_dependencies(self):
+        gateway_dev = package(
+            "orbit-gateway",
+            "crates/gateway/Cargo.toml",
+            [path_dep("orbit-agent", "crates/agent", kind="dev")],
+        )
+        self.assertEqual(self.check(gateway_dev), [])
 
 
 if __name__ == "__main__":

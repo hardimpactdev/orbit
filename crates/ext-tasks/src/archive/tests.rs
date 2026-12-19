@@ -4,7 +4,7 @@
 use chrono::Utc;
 use laravel::Application;
 
-use super::history::{Export, store_child_export, store_export};
+use super::history::{Capture, Export, store_child_export, store_export};
 use super::{Archived, archive_in_transaction};
 use crate::store::sql;
 use crate::tasks;
@@ -12,6 +12,7 @@ use crate::tasks;
 const EXPORT: Export<'static> = Export {
     messages: "[redacted messages]",
     tool_activity: "[redacted tool calls]",
+    capture: Capture::COMPLETE,
 };
 
 fn app() -> Application {
@@ -117,6 +118,7 @@ async fn task_history_storage_keeps_one_export_per_conversation_apart_from_metad
         Export {
             messages: "[newer]",
             tool_activity: "[]",
+            capture: Capture::COMPLETE,
         },
     )
     .await
@@ -256,4 +258,103 @@ async fn task_archive_races_a_late_export(_app: Application) {
         "tasks.archived"
     );
     assert_eq!(exports(20).await, 0);
+}
+
+/// Each export keeps its capture metadata: the envelope version, `complete` or `incomplete` with the reason and the
+/// omitted items, replaced with the export. An incomplete capture without a reason, an unknown status or a non-JSON
+/// omission is refused.
+#[laravel::test(app = app)]
+async fn task_history_storage_keeps_the_capture_metadata(_app: Application) {
+    use orbit_proto::rpc::TaskHistoryStatus;
+    fixture().await;
+    let metadata = async |table: &'static str| -> (i64, String, Option<String>, Option<String>) {
+        let statement = match table {
+            "parent" => {
+                "SELECT envelope_version, status, reason, omitted FROM task_conversation_exports
+                 WHERE conversation_id = ?1"
+            }
+            _ => {
+                "SELECT envelope_version, status, reason, omitted FROM task_conversation_child_exports
+                 WHERE conversation_id = ?1 AND child_thread_id = 'child-1'"
+            }
+        };
+        let rows = sql(statement).unwrap().bind(101).select().await.unwrap();
+        let row = &rows[0];
+        (
+            row.try_get(0).unwrap(),
+            row.try_get(1).unwrap(),
+            row.try_get(2).unwrap(),
+            row.try_get(3).unwrap(),
+        )
+    };
+    assert_eq!(metadata("parent").await, (1, "complete".into(), None, None));
+    let omitted = serde_json::json!({"items": 2});
+    let partial = Export {
+        messages: "[]",
+        tool_activity: "[]",
+        capture: Capture {
+            envelope_version: 1,
+            status: TaskHistoryStatus::Incomplete,
+            reason: Some("conn.unavailable: Conn did not answer the task history request"),
+            omitted: Some(&omitted),
+        },
+    };
+    store_export(101, partial).await.unwrap();
+    store_child_export(101, "env", "child-1", partial)
+        .await
+        .unwrap();
+    for table in ["parent", "child"] {
+        let (version, status, reason, omitted) = metadata(table).await;
+        assert_eq!((version, status.as_str()), (1, "incomplete"));
+        assert!(reason.unwrap().starts_with("conn.unavailable"));
+        assert_eq!(omitted.as_deref(), Some("{\"items\":2}"));
+    }
+    let unexplained = Export {
+        capture: Capture {
+            reason: None,
+            ..partial.capture
+        },
+        ..partial
+    };
+    assert_eq!(
+        store_export(100, unexplained).await.unwrap_err().code,
+        "validation_failed"
+    );
+    assert_eq!(
+        store_child_export(100, "env", "child-9", unexplained)
+            .await
+            .unwrap_err()
+            .code,
+        "validation_failed"
+    );
+    for refused in [
+        "UPDATE task_conversation_exports SET status = 'archived' WHERE conversation_id = 100",
+        "UPDATE task_conversation_exports SET omitted = 'not json' WHERE conversation_id = 100",
+        "UPDATE task_conversation_exports SET envelope_version = 0 WHERE conversation_id = 100",
+        "UPDATE task_conversation_child_exports SET status = 'incomplete', reason = NULL WHERE conversation_id = 101",
+    ] {
+        assert!(
+            sql(refused).unwrap().statement().await.is_err(),
+            "{refused}"
+        );
+    }
+    assert_eq!(metadata("parent").await.1, "incomplete");
+}
+
+/// The archive guards cover the metadata columns too: once archived, no status, reason or omission changes.
+#[laravel::test(app = app)]
+async fn task_history_storage_refuses_metadata_updates_once_archived(_app: Application) {
+    fixture().await;
+    run("UPDATE tasks SET archived_at = 't2' WHERE id = 20").await;
+    for refused in [
+        "UPDATE task_conversation_exports SET status = 'incomplete', reason = 'late' WHERE conversation_id = 200",
+        "UPDATE task_conversation_exports SET omitted = '{}' WHERE conversation_id = 200",
+        "UPDATE task_conversation_exports SET envelope_version = 2 WHERE conversation_id = 200",
+    ] {
+        let error = sql(refused).unwrap().statement().await.unwrap_err();
+        assert!(
+            error.to_string().contains("tasks.archived"),
+            "{refused}: {error}"
+        );
+    }
 }

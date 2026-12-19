@@ -22826,6 +22826,144 @@
         }
       }
     },
+    "/api/v1/tasks/{task}/history": {
+      "parameters": [
+        {
+          "name": "task",
+          "in": "path",
+          "required": true,
+          "description": "The task or subtask ID.",
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      ],
+      "get": {
+        "operationId": "task-history",
+        "summary": "Read a task's conversation history",
+        "tags": [
+          "Tasks"
+        ],
+        "description": "Reads one page of the task's attempts, oldest first: each recorded conversation of the task's agents (every first, correction and conflict round) with its temporary, redacted conversation history (message content, tool activity and the child threads captured under it) and its availability. A task reads its own agents' attempts, its subtasks' included; a subtask reads only its own agents' attempts, as its `task:show` evidence does. Another task's attempt is never read: naming one answers `404 not_found`. Each export is `archived` once `task:archive` deleted the task's history, `unavailable` when none was stored, and otherwise `complete` or `incomplete` with its `reason` and `omitted` items. Needs Gateway access, because it shows conversation content. The read is passive: it reads stored records only and never reaches the task instance or Conn.",
+        "parameters": [
+          {
+            "name": "attempt",
+            "in": "query",
+            "description": "Read only this attempt, an `attempts[].id` of the task.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum attempts to return.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 20,
+              "default": 5
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "The previous page\u2019s `meta.next_cursor` value.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of the task's attempts.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "meta"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "task_id",
+                        "archived_at",
+                        "attempts"
+                      ],
+                      "properties": {
+                        "task_id": {
+                          "type": "integer"
+                        },
+                        "archived_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time",
+                          "description": "When `task:archive` deleted the task's history (a subtask's task); `null` until then."
+                        },
+                        "attempts": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/TaskHistoryAttempt"
+                          }
+                        }
+                      }
+                    },
+                    "meta": {
+                      "type": "object",
+                      "required": [
+                        "next_cursor"
+                      ],
+                      "properties": {
+                        "next_cursor": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "Pass as `cursor` for the next page; `null` on the last one."
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The extension is off (`extension.disabled`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid task ID, `attempt`, `limit` or `cursor`, or an unknown argument (`validation_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/tasks/{task}/start": {
       "parameters": [
         {
@@ -36928,6 +37066,179 @@
           },
           "usage": {
             "$ref": "#/components/schemas/TaskUsageTotal"
+          }
+        }
+      },
+      "TaskHistoryExport": {
+        "type": "object",
+        "description": "One export's availability and content. `archived`: `task:archive` deleted the task's history, and nothing is shown. `unavailable`: no export was stored. `complete` or `incomplete`: the stored capture, in the `task.history` vocabulary; an incomplete capture names its `reason` and may describe what it left out in `omitted`.",
+        "required": [
+          "status",
+          "reason",
+          "omitted",
+          "envelope_version",
+          "exported_at",
+          "messages",
+          "tool_activity"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "complete",
+              "incomplete",
+              "unavailable",
+              "archived"
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why a capture is incomplete: a safe, fixed text. `null` otherwise."
+          },
+          "omitted": {
+            "description": "What an incomplete capture left out, as Station described it (JSON); `null` when nothing was described."
+          },
+          "envelope_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The `task.history` envelope version the export was captured with; `null` without an export."
+          },
+          "exported_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the export was stored; `null` without an export."
+          },
+          "messages": {
+            "description": "The redacted message content as Station exported it (JSON); `null` without an export or once archived."
+          },
+          "tool_activity": {
+            "description": "The redacted tool activity as Station exported it (JSON); `null` without an export or once archived."
+          }
+        }
+      },
+      "TaskHistoryAttempt": {
+        "type": "object",
+        "description": "One attempt of a task: one recorded conversation of one of its agents (a first, correction or conflict round), with its own temporary export and the child threads captured under it.",
+        "required": [
+          "id",
+          "agent_id",
+          "role",
+          "subtask_id",
+          "conn",
+          "provider",
+          "model",
+          "effort",
+          "accepted_at",
+          "history",
+          "children"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "The attempt ID, for the `attempt` argument."
+          },
+          "agent_id": {
+            "type": "integer"
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "implementer",
+              "reviewer"
+            ]
+          },
+          "subtask_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The subtask whose agent ran the attempt, or `null` for a task-wide agent."
+          },
+          "conn": {
+            "type": "object",
+            "required": [
+              "environment_id",
+              "thread_id",
+              "link"
+            ],
+            "properties": {
+              "environment_id": {
+                "type": "string"
+              },
+              "thread_id": {
+                "type": "string",
+                "description": "The conversation ID in Conn."
+              },
+              "link": {
+                "type": "string",
+                "format": "uri"
+              }
+            }
+          },
+          "provider": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "effort": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "accepted_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "history": {
+            "$ref": "#/components/schemas/TaskHistoryExport"
+          },
+          "children": {
+            "type": "array",
+            "description": "The child threads captured under the attempt, by thread; empty once archived.",
+            "items": {
+              "type": "object",
+              "required": [
+                "conn",
+                "history"
+              ],
+              "properties": {
+                "conn": {
+                  "type": "object",
+                  "required": [
+                    "environment_id",
+                    "thread_id",
+                    "link"
+                  ],
+                  "properties": {
+                    "environment_id": {
+                      "type": "string"
+                    },
+                    "thread_id": {
+                      "type": "string",
+                      "description": "The conversation ID in Conn."
+                    },
+                    "link": {
+                      "type": "string",
+                      "format": "uri"
+                    }
+                  }
+                },
+                "history": {
+                  "$ref": "#/components/schemas/TaskHistoryExport"
+                }
+              }
+            }
           }
         }
       }

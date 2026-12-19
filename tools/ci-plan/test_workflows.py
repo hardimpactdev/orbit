@@ -532,15 +532,16 @@ class WorkflowTests(unittest.TestCase):
                 for i in checkouts:
                     self.assertEqual(steps[i]["uses"], pinned)
                     self.assertEqual(steps[i]["with"], with_)
+                    self.assertEqual(steps[i]["timeout-minutes"], 1)
                 first, second, third = (steps[i] for i in checkouts)
                 self.assertNotIn("if", first)
                 self.assertIs(first["continue-on-error"], True)
-                self.assertEqual(second["if"], f"steps.{ids[0]}.outcome == 'failure'")
+                self.assertEqual(second["if"], f"steps.{ids[0]}.outcome == 'failure' || steps.{ids[0]}.outcome == 'cancelled'")
                 self.assertIs(second["continue-on-error"], True)
-                self.assertEqual(third["if"], f"steps.{ids[1]}.outcome == 'failure'")
+                self.assertEqual(third["if"], f"steps.{ids[1]}.outcome == 'failure' || steps.{ids[1]}.outcome == 'cancelled'")
                 self.assertNotIn("continue-on-error", third)
-                for wait, previous, seconds in ((steps[1], ids[0], 30), (steps[3], ids[1], 60)):
-                    self.assertEqual(wait["if"], f"steps.{previous}.outcome == 'failure'")
+                for wait, previous, seconds in ((steps[1], ids[0], 15), (steps[3], ids[1], 30)):
+                    self.assertEqual(wait["if"], f"steps.{previous}.outcome == 'failure' || steps.{previous}.outcome == 'cancelled'")
                     self.assertEqual(wait["run"], f"sleep {seconds}")
                     self.assertNotIn("continue-on-error", wait)
 

@@ -812,6 +812,19 @@ impl PageControl {
     }
 }
 
+/// What hiding a [`BrowserView`] does to its page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HiddenMode {
+    /// An ordinary background tab: Chromium is told the page is hidden, so it stops painting
+    /// and throttles the page's timers to about once a second. Audio is muted.
+    #[default]
+    Suspend,
+    /// An open web panel that is out of sight: the page stays visible to Chromium, so its
+    /// timers, event streams and script calls run as when shown. Paints are dropped and drawn
+    /// at the lowest rate, audio is muted and the page loses keyboard focus.
+    KeepRunning,
+}
+
 /// Handle to an offscreen-rendered embedded Chromium view.
 #[derive(Debug)]
 pub struct BrowserView {
@@ -1229,12 +1242,48 @@ impl BrowserView {
         self.frame_if_newer(0)
     }
 
-    /// Tells CEF whether the view is hidden so it pauses offscreen painting and mutes audio.
+    /// Hides or shows the view. A hidden view paints nothing and is muted; what else stops
+    /// follows its [`HiddenMode`].
     pub fn set_hidden(&self, hidden: bool) {
         #[cfg(target_os = "macos")]
         self.inner.set_hidden(hidden);
         #[cfg(not(target_os = "macos"))]
         let _ = hidden;
+    }
+
+    /// Sets what hiding does to the page; [`HiddenMode::Suspend`] until set. A hidden view
+    /// takes the new mode at once.
+    pub fn set_hidden_mode(&self, mode: HiddenMode) {
+        #[cfg(target_os = "macos")]
+        self.inner.set_hidden_mode(mode);
+        #[cfg(not(target_os = "macos"))]
+        let _ = mode;
+    }
+
+    /// What hiding does to the page.
+    #[must_use]
+    pub fn hidden_mode(&self) -> HiddenMode {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.hidden_mode()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            HiddenMode::Suspend
+        }
+    }
+
+    /// Whether Chromium has the page's audio muted.
+    #[must_use]
+    pub fn is_audio_muted(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.is_audio_muted()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            true
+        }
     }
 
     /// Returns `true` if the view is currently hidden.
