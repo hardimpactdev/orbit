@@ -49,6 +49,15 @@ struct Delivery {
     review: Option<FeedbackRecord>,
     comment: Option<FeedbackRecord>,
     issue: Option<Issue>,
+    /// Who acted; a synthetic delivery may name no one.
+    sender: Option<Sender>,
+}
+
+#[derive(Deserialize)]
+struct Sender {
+    /// `User`, `Bot` or `Organization`.
+    #[serde(rename = "type")]
+    kind: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -207,6 +216,25 @@ impl MergeGroup {
         (branch == base).then_some(())?;
         number.parse().ok()
     }
+}
+
+/// The pull request a person, not a bot, changed by hand on GitHub: converted to a draft, marked ready for review,
+/// added to the merge queue, reopened, or removed from the queue (`MANUAL`). Orbit acts through its App, a bot, so its
+/// own changes never count; a delivery that names no sender counts as none.
+fn touch(kind: &str, delivery: &Delivery) -> Option<u64> {
+    let person = delivery
+        .sender
+        .as_ref()
+        .and_then(|sender| sender.kind.as_deref())
+        .is_some_and(|kind| !kind.eq_ignore_ascii_case("Bot"));
+    let touched = match delivery.action.as_deref() {
+        Some("converted_to_draft" | "ready_for_review" | "enqueued" | "reopened") => true,
+        Some("dequeued") => delivery.reason.as_deref() == Some("MANUAL"),
+        _ => false,
+    };
+    (kind == "pull_request" && person && touched)
+        .then(|| delivery.pull_request.as_ref().map(|pull| pull.number))
+        .flatten()
 }
 
 fn signal(kind: &str, delivery: Delivery) -> Option<MergeEvent> {
@@ -377,17 +405,40 @@ pub(super) async fn handle(kind: &str, body: &[u8]) -> ApiResult<usize> {
     let Ok(repository) = Repository::parse(&delivery.repository.full_name) else {
         return Ok(0);
     };
-    let Some(event) = signal(kind, delivery) else {
+    let touched = touch(kind, &delivery);
+    let event = signal(kind, delivery);
+    if event.is_none() && touched.is_none() {
         return Ok(0);
-    };
+    }
     let identity = format!("github.com/{}/{}", repository.owner, repository.name);
     let projects = projects::github_app_projects(&identity).await?;
     if projects.is_empty() {
         return Ok(0);
     }
-    // Tasks ends the task whose pull request merged, with or without Factory (`task/publish-and-merge`). Its failure
-    // does not stop the merge queue's reaction to the same delivery; the delivery still answers with it afterwards.
+    // Tasks ends the task whose pull request merged, with or without Factory (`task/publish-and-merge`), and records a
+    // person's touch on its pull request. Its failure does not stop the merge queue's reaction to the same delivery;
+    // the delivery still answers with it afterwards.
     let mut tasks_failed = None;
+    if let Some(number) = touched
+        && let Ok(tasks) = laravel::resolve::<dyn TaskPullRequests>().await
+    {
+        for &project in &projects {
+            if let Err(error) = tasks.touched(project, number).await {
+                tracing::warn!(
+                    project,
+                    code = error.code,
+                    "Tasks could not record a touch on its pull request"
+                );
+                tasks_failed.get_or_insert(error);
+            }
+        }
+    }
+    let Some(event) = event else {
+        return match tasks_failed {
+            Some(error) => Err(error.into()),
+            None => Ok(0),
+        };
+    };
     if let MergeEvent::Merged {
         number,
         head,
@@ -625,5 +676,76 @@ mod tests {
             json!({"action": "edited", "pull_request": pull, "changes": {"title": {"from": "x"}}}),
         );
         assert!(retitled.is_none());
+    }
+
+    fn touched(sender: Option<&str>, action: &str, reason: Option<&str>) -> Option<u64> {
+        let mut body = json!({
+            "repository": {"full_name": "acme/shop"},
+            "action": action,
+            "pull_request": {"number": 7, "head": {"sha": SHA}},
+            "reason": reason,
+        });
+        if let Some(kind) = sender {
+            body["sender"] = json!({"login": "someone", "type": kind});
+        }
+        touch("pull_request", &serde_json::from_value(body).unwrap())
+    }
+
+    #[test]
+    fn a_person_who_changes_a_pull_request_by_hand_touches_it() {
+        for action in [
+            "converted_to_draft",
+            "ready_for_review",
+            "enqueued",
+            "reopened",
+        ] {
+            assert_eq!(touched(Some("User"), action, None), Some(7), "{action}");
+            assert_eq!(touched(Some("Bot"), action, None), None, "{action}");
+            assert_eq!(touched(Some("bot"), action, None), None, "{action}");
+            // A synthetic delivery names no sender.
+            assert_eq!(touched(None, action, None), None, "{action}");
+        }
+        assert_eq!(touched(Some("User"), "dequeued", Some("MANUAL")), Some(7));
+        assert_eq!(touched(Some("Bot"), "dequeued", Some("MANUAL")), None);
+        // GitHub's own dequeue, and changes that are no hand-off of the merge, are no touch.
+        assert_eq!(touched(Some("User"), "dequeued", Some("CI_FAILURE")), None);
+        for action in ["synchronize", "opened", "closed", "edited", "labeled"] {
+            assert_eq!(touched(Some("User"), action, None), None, "{action}");
+        }
+        let check = json!({
+            "repository": {"full_name": "acme/shop"}, "action": "reopened",
+            "sender": {"type": "User"}, "pull_request": {"number": 7, "head": {"sha": SHA}},
+        });
+        assert_eq!(
+            touch("issues", &serde_json::from_value(check).unwrap()),
+            None
+        );
+        // The merge queue's reading of the same deliveries is unchanged.
+        let pull = json!({"number": 7, "head": {"sha": SHA}});
+        let enqueued =
+            json!({"action": "enqueued", "pull_request": pull, "sender": {"type": "User"}});
+        assert!(parse("pull_request", enqueued).is_none());
+        let draft = json!({"action": "converted_to_draft", "pull_request": pull, "sender": {"type": "User"}});
+        assert!(parse("pull_request", draft).is_none());
+        let ready = parse(
+            "pull_request",
+            json!({"action": "ready_for_review", "pull_request": pull, "sender": {"type": "User"}}),
+        );
+        assert!(matches!(
+            ready,
+            Some(MergeEvent::PullRequest {
+                number: 7,
+                reopened: false,
+                ..
+            })
+        ));
+        let dequeued = parse(
+            "pull_request",
+            json!({"action": "dequeued", "pull_request": pull, "reason": "MANUAL", "sender": {"type": "User"}}),
+        );
+        assert!(matches!(
+            dequeued,
+            Some(MergeEvent::Dequeued { number: 7, .. })
+        ));
     }
 }

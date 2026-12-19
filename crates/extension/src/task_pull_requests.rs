@@ -27,4 +27,10 @@ pub trait TaskPullRequests: Send + Sync + 'static {
         merge_commit_sha: Option<String>,
         merged_at: DateTime<Utc>,
     ) -> BoxFuture<'_, HostResult<usize>>;
+
+    /// A person, not a bot, changed open pull request `number` in Project `project`'s repository on GitHub: converted
+    /// it to a draft, marked it ready for review, added it to the merge queue, reopened it, or removed it from the
+    /// queue. The open task that published it records the touch, so it is not touchless. Answers how many tasks
+    /// recorded it; a task touched before records nothing again.
+    fn touched(&self, project: i64, number: u64) -> BoxFuture<'_, HostResult<usize>>;
 }
