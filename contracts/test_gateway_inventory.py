@@ -445,7 +445,7 @@ class RealTree(unittest.TestCase):
         self.assertEqual(problems, [])
         k = inventory["counts"]["callers"]
         self.assertEqual((k["shipped_ids"], k["conn_ids"], k["orbit_ids"], k["orbit_local_ids"], k["test_only_ids"],
-                          k["allowlist_arms"]), (64, 59, 5, 2, 0, 49))
+                          k["allowlist_arms"]), (65, 60, 5, 2, 0, 50))
         self.assertEqual(k["unserved"], {"retirement-candidate": 0, "deferred": 0, "repair": 0, "test-only": 0})
         self.assertEqual(k["unserved_historical_gap"], 0)
         self.assertIsNone(k["non_calls"].get("inactive"))
@@ -455,7 +455,7 @@ class RealTree(unittest.TestCase):
         self.assertEqual(sorted(i for i, o in ops.items() if "local" in o["use"]["scopes"]), ["gateway-status", "node-show"])
         # Every allowlist arm's id also has a shipped call: no id counts as called on an arm alone.
         armed = {i for i, o in ops.items() if any(c["use"] == "declared" for c in o["callers"])}
-        self.assertEqual(len(armed), 49)
+        self.assertEqual(len(armed), 50)
         self.assertTrue(all(ops[i]["use"]["in_tree"] == "shipped" for i in armed))
         self.assertEqual(sorted(i for i, o in ops.items() if o["use"]["in_tree"] == "declared"),
                          ["conn-environment-unregister", "operation-cancel"])
@@ -470,9 +470,11 @@ class RealTree(unittest.TestCase):
             self.assertEqual(ops[served]["use"]["in_tree"], "none", served)
         # 6A-4: project:update gained its first in-tree client, conn-orbit's Project icon edit; 4E-2: task:archive,
         # the Desktop tasks panel's Archive task. 5B: task:brief-review has no in-tree client until the brief-review agent
-        # (5B-1b) calls it.
+        # (5B-1b) calls it. 5A-5b: task:create gained its first in-tree client, conn-orbit's Backlog draft Save and
+        # Save and start.
         self.assertEqual(ops["task-brief-review"]["use"]["in_tree"], "none")
-        self.assertEqual(k["no_in_tree_client_ids"], 281)
+        self.assertEqual(ops["task-create"]["use"]["in_tree"], "shipped")
+        self.assertEqual(k["no_in_tree_client_ids"], 280)
         # Every served id without an in-tree client is still reachable outside the tree, and says so.
         for o in ops.values():
             if o["use"]["in_tree"] == "none":
