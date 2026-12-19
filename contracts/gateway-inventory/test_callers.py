@@ -179,18 +179,20 @@ class RealTree(unittest.TestCase):
     def test_the_counts_separate_uses_from_permissions_and_conn_from_orbit(self):
         counts = callers.counts(self.calls, self.other)
         # 7D-9b removed the registration shell's POST /api/v1/conn/environments. 4D-2 adds the
-        # Hub-first agent link resolver's two allowlist arms and its three reads.
+        # Hub-first agent link resolver's two allowlist arms and its three reads. 5A-5b adds
+        # conn-orbit's task:create call and its allowlist arm.
         self.assertEqual((counts["allowlist_arms"], counts["use_records_in_shipped_code"],
-                          counts["use_records_test_only"]), (49, 95, 0))
+                          counts["use_records_test_only"]), (50, 96, 0))
         # 2E-26: the tasks panel sends Hub's six offered task actions.
         # 4D-5: the tasks panel reads each open task's history availability (task:history).
         # 4D-4: the tasks panel's history viewer reads one attempt's content (task:history, again).
         # 6A-4: conn-orbit sets and clears a Hub Project icon (project:update), on its own PATCH arm.
         # 4E-2: the tasks panel archives an ended task after the person confirms (task:archive).
-        self.assertEqual(counts["served_ids_called"], 64)
+        # 5A-5b: conn-orbit saves a Backlog draft, or saves and starts it (task:create).
+        self.assertEqual(counts["served_ids_called"], 65)
         # 7D-9a: the Technicians register the host Conn Server (conn-environment-register) from Orbit.
         # 7D-9b: Conn's registration shell is gone, so only Orbit calls it.
-        self.assertEqual(counts["served_ids_called_by"], {"conn": 59, "orbit": 5, "orbit_local": 2})
+        self.assertEqual(counts["served_ids_called_by"], {"conn": 60, "orbit": 5, "orbit_local": 2})
         registrations = sorted((c["source"].split(":")[0], c["method"], c["id"]) for c in self.calls
                                if c["id"] == "conn-environment-register")
         self.assertEqual(registrations, [(TECHNICIAN_REGISTER, "POST", "conn-environment-register")])
@@ -222,7 +224,7 @@ class RealTree(unittest.TestCase):
         self.assertNotIn("test-only", {s for s, _ in state.values()})
         self.assertEqual([o for o in self.other if o["kind"] == "classified"], [])
         arms = [c for c in self.calls if c["kind"] == "allowlist"]
-        self.assertEqual(len(arms), 49)
+        self.assertEqual(len(arms), 50)
         self.assertTrue(all(c["status"] == "supported" and c["id"] for c in arms))
 
 
@@ -321,7 +323,7 @@ class Mutations(unittest.TestCase):
                   "let _ = GatewayRequest::get(\"/nodes/whoami\").at_root();\n"
                   "        let mut request = GatewayRequest::get(\"/tasks\").at_root();")
         self.assertEqual(problems(self.tmp), [
-            f"undocumented Gateway call: GET /api/v1/nodes/whoami at {CLIENT}:198"])
+            f"undocumented Gateway call: GET /api/v1/nodes/whoami at {CLIENT}:199"])
 
     def test_a_path_join_in_a_new_file(self):
         self.add("conn/apps/server/crates/conn-server/src/sleeper.rs",

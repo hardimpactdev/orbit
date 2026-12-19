@@ -10,10 +10,11 @@ use serde_json::Value;
 use tokio::sync::broadcast;
 
 use super::gateway::{GatewayRequest, GatewayTransport, OrbitGateway};
+use super::submission::{self, TaskDraftSubmission, TaskSubmitError};
 use super::tasks::{
-    OrbitEnvironment, TaskDetail, TaskInsights, TaskInsightsQuery, TasksListQuery, TasksPage,
-    decode_error_envelope, decode_omega_insights, decode_task_insights, decode_tasks_page,
-    try_decode_task_detail,
+    OrbitEnvironment, TaskDetail, TaskInsights, TaskInsightsQuery, TaskSummary, TasksListQuery,
+    TasksPage, decode_error_envelope, decode_omega_insights, decode_task_insights,
+    decode_tasks_page, try_decode_task_detail,
 };
 
 /// Unified classification for Orbit Gateway errors across Tasks, Profile, Fleet, and Thread Start.
@@ -391,6 +392,46 @@ impl OrbitTasksClient {
             .chain(fleet.instances)
             .map(OrbitEnvironment::from)
             .collect())
+    }
+
+    /// Saves a Backlog draft with one `POST /api/v1/tasks`. The answer is the saved task, `201`
+    /// for a new one or `200`/`201` for a replay of the same `submission_id`.
+    ///
+    /// On [`TaskSubmitError::Unreachable`] the draft may be saved: retry with the same
+    /// `submission_id`, which answers the task the first request saved.
+    pub async fn save_task_draft(
+        &self,
+        draft: &TaskDraftSubmission,
+    ) -> Result<TaskSummary, TaskSubmitError> {
+        self.submit_draft(draft, false).await
+    }
+
+    /// Save and start: the same single `POST /api/v1/tasks` with `start: true`, so the Hub saves
+    /// the draft and records the requested start in one transaction. Requires a non-nil
+    /// `submission_id`. A Save of the same `submission_id` that already went through is answered
+    /// with that task, so switching from Save to Save and start never makes a second task.
+    pub async fn save_and_start_task(
+        &self,
+        draft: &TaskDraftSubmission,
+    ) -> Result<TaskSummary, TaskSubmitError> {
+        self.submit_draft(draft, true).await
+    }
+
+    async fn submit_draft(
+        &self,
+        draft: &TaskDraftSubmission,
+        start: bool,
+    ) -> Result<TaskSummary, TaskSubmitError> {
+        let body = submission::create_body(draft, start)?;
+        let request = GatewayRequest::post("/tasks").at_root().with_body(body);
+        let response = self
+            .transport
+            .send(request)
+            .await
+            .map_err(submission::transport_error)?;
+        let summary = submission::decode_answer(response.status, &response.body)?;
+        self.invalidate(TasksInvalidation::List);
+        Ok(summary)
     }
 
     /// Tells subscribers to read again: a NATS notice, a reconnect, or a poll tick.
@@ -1195,5 +1236,523 @@ mod tests {
         .expect("wrong project");
         assert_eq!(detail.summary.workspace, None);
         assert_eq!(detail.summary.environment(), TaskEnvironment::Unreachable);
+    }
+
+    /// Answers each request with the next scripted outcome and keeps every request it saw.
+    struct Script {
+        answers: Mutex<std::collections::VecDeque<Result<GatewayResponse, GatewayError>>>,
+        seen: Mutex<Vec<GatewayRequest>>,
+    }
+
+    impl Script {
+        fn new(answers: Vec<Result<(u16, Value), GatewayError>>) -> Arc<Self> {
+            Arc::new(Self {
+                answers: Mutex::new(
+                    answers
+                        .into_iter()
+                        .map(|answer| {
+                            answer.map(|(status, body)| GatewayResponse {
+                                status,
+                                body: body.to_string(),
+                            })
+                        })
+                        .collect(),
+                ),
+                seen: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn seen(&self) -> Vec<GatewayRequest> {
+            self.seen.lock().expect("seen").clone()
+        }
+
+        fn bodies(&self) -> Vec<Value> {
+            self.seen()
+                .iter()
+                .map(|request| {
+                    serde_json::from_str(request.body.as_deref().expect("a body")).expect("json")
+                })
+                .collect()
+        }
+    }
+
+    impl GatewayTransport for Script {
+        fn send(
+            &self,
+            request: GatewayRequest,
+        ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+            // Every submission must pass the real allowlist and body rule.
+            super::super::gateway::checked_url(&request).expect("allowed request");
+            self.seen.lock().expect("seen").push(request);
+            let answer = self
+                .answers
+                .lock()
+                .expect("answers")
+                .pop_front()
+                .expect("a scripted answer");
+            Box::pin(async move { answer })
+        }
+    }
+
+    const SUBMISSION: &str = "0b6f6c4e-3f1a-4a5e-9d63-2f4b1c0d9e7a";
+
+    fn draft() -> TaskDraftSubmission {
+        TaskDraftSubmission {
+            project_id: 7,
+            title: "Fix the demo".to_owned(),
+            brief: "Deliver it".to_owned(),
+            submission_id: Some(SUBMISSION.to_owned()),
+            ..TaskDraftSubmission::default()
+        }
+    }
+
+    fn saved(start_requested_at: Option<&str>) -> Value {
+        json!({ "data": {
+            "id": 42, "parent_id": null, "instance_id": null,
+            "project": { "id": 7, "slug": "demo", "name": "Demo", "code": "DMO" },
+            "title": "Fix the demo", "brief": "Deliver it", "status": "backlog",
+            "start_waiting": null, "start_requested_at": start_requested_at,
+            "needs_attention": false, "attention": null, "pull_request": null,
+            "deliverables": [], "subtasks": [],
+            "created_at": "2026-12-19T10:00:00Z", "updated_at": "2026-12-19T10:00:00Z"
+        }})
+    }
+
+    fn refusal(status: u16, code: &str, message: &str, details: Value) -> Value {
+        json!({ "status": status, "error": { "code": code, "message": message, "details": details } })
+    }
+
+    #[tokio::test]
+    async fn saves_a_backlog_draft_with_one_root_post() {
+        let transport = Script::new(vec![Ok((201, saved(None)))]);
+        let client = client(transport.clone());
+        let mut invalidations = client.subscribe();
+        let task = client.save_task_draft(&draft()).await.expect("saved");
+        assert_eq!(task.id, 42);
+        assert_eq!(task.status, super::super::tasks::TaskStatus::Backlog);
+        assert_eq!(task.start_requested_at, None);
+        let seen = transport.seen();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].method, super::super::gateway::GatewayMethod::Post);
+        assert_eq!(seen[0].path, "/tasks");
+        assert!(seen[0].root);
+        assert!(seen[0].query.is_empty());
+        assert_eq!(seen[0].idempotency_key, None);
+        // Optional members are left out, and Save sends no `start`.
+        assert_eq!(
+            transport.bodies()[0],
+            json!({
+                "project_id": 7, "title": "Fix the demo", "brief": "Deliver it",
+                "submission_id": SUBMISSION
+            })
+        );
+        assert_eq!(invalidations.try_recv().ok(), Some(TasksInvalidation::List));
+    }
+
+    #[tokio::test]
+    async fn sends_every_draft_member_and_saves_without_a_submission_id() {
+        let full = TaskDraftSubmission {
+            status: Some("backlog".to_owned()),
+            issue: Some(12),
+            mode: Some("interactive".to_owned()),
+            runner: Some(super::super::submission::TaskRunner {
+                node: "nick".to_owned(),
+                vm_template: "nick-vm".to_owned(),
+            }),
+            repo: Some("hardimpactdev/orbit".to_owned()),
+            base_ref: Some("main".to_owned()),
+            base_commit: Some("a03df2450f0170f2b9b9814dd66bbd9192949e86".to_owned()),
+            excluded_changes: Some(vec!["conn/notes.md".to_owned()]),
+            source_link: Some("conn:thread/abc123".to_owned()),
+            ..draft()
+        };
+        let transport = Script::new(vec![Ok((201, saved(None))), Ok((201, saved(None)))]);
+        let client = client(transport.clone());
+        client.save_task_draft(&full).await.expect("saved");
+        client
+            .save_task_draft(&TaskDraftSubmission {
+                submission_id: None,
+                ..draft()
+            })
+            .await
+            .expect("a plain Save needs no submission_id");
+        let bodies = transport.bodies();
+        assert_eq!(
+            bodies[0],
+            json!({
+                "project_id": 7, "title": "Fix the demo", "brief": "Deliver it",
+                "status": "backlog", "issue": 12, "mode": "interactive",
+                "runner": { "node": "nick", "vm_template": "nick-vm" },
+                "submission_id": SUBMISSION, "repo": "hardimpactdev/orbit",
+                "base_ref": "main", "base_commit": "a03df2450f0170f2b9b9814dd66bbd9192949e86",
+                "excluded_changes": ["conn/notes.md"], "source_link": "conn:thread/abc123"
+            })
+        );
+        for body in &bodies {
+            for key in ["parent_id", "deliverables", "subtasks", "start"] {
+                assert!(body.get(key).is_none(), "{key} in {body}");
+            }
+        }
+        assert!(bodies[1].get("submission_id").is_none());
+    }
+
+    #[tokio::test]
+    async fn save_and_start_is_one_atomic_post_with_start_true() {
+        let at = "2026-12-19T10:00:01Z";
+        let transport = Script::new(vec![Ok((201, saved(Some(at))))]);
+        let task = client(transport.clone())
+            .save_and_start_task(&draft())
+            .await
+            .expect("saved and start requested");
+        assert_eq!(task.start_requested_at.as_deref(), Some(at));
+        assert_eq!(task.status, super::super::tasks::TaskStatus::Backlog);
+        let seen = transport.seen();
+        assert_eq!(seen.len(), 1, "never a create followed by a start");
+        assert_eq!(seen[0].path, "/tasks");
+        assert_eq!(transport.bodies()[0]["start"], json!(true));
+        assert_eq!(transport.bodies()[0]["submission_id"], json!(SUBMISSION));
+    }
+
+    #[tokio::test]
+    async fn retries_and_a_switch_to_save_and_start_replay_one_submission() {
+        let at = "2026-12-19T10:00:01Z";
+        let transport = Script::new(vec![
+            Ok((201, saved(None))),
+            Ok((200, saved(None))),
+            Ok((201, saved(None))),
+            Ok((200, saved(Some(at)))),
+            Ok((201, saved(Some(at)))),
+        ]);
+        let client = client(transport.clone());
+        let first = client.save_task_draft(&draft()).await.expect("first Save");
+        let replay = client.save_task_draft(&draft()).await.expect("200 replay");
+        let replay_201 = client.save_task_draft(&draft()).await.expect("201 replay");
+        assert_eq!((first.id, replay.id, replay_201.id), (42, 42, 42));
+        let started = client
+            .save_and_start_task(&draft())
+            .await
+            .expect("Save then Save and start");
+        let started_again = client
+            .save_and_start_task(&draft())
+            .await
+            .expect("Save and start retried");
+        assert_eq!((started.id, started_again.id), (42, 42));
+        assert_eq!(started.start_requested_at.as_deref(), Some(at));
+        let bodies = transport.bodies();
+        assert_eq!(bodies.len(), 5);
+        assert!(
+            bodies
+                .iter()
+                .all(|b| b["submission_id"] == json!(SUBMISSION))
+        );
+        assert!(bodies[..3].iter().all(|b| b.get("start").is_none()));
+        assert!(bodies[3..].iter().all(|b| b["start"] == json!(true)));
+    }
+
+    #[tokio::test]
+    async fn an_ambiguous_delivery_is_unreachable_and_retries_with_the_same_submission() {
+        let transport = Script::new(vec![
+            Err(GatewayError::Timeout),
+            Err(GatewayError::Network("connection reset".to_owned())),
+            Ok((504, json!("upstream timed out"))),
+            Ok((200, saved(Some("2026-12-19T10:00:01Z")))),
+        ]);
+        let client = client(transport.clone());
+        for _ in 0..3 {
+            let error = client
+                .save_and_start_task(&draft())
+                .await
+                .expect_err("no answer");
+            assert!(
+                matches!(error, TaskSubmitError::Unreachable { .. }),
+                "{error:?}"
+            );
+            assert!(error.is_retryable());
+        }
+        let task = client
+            .save_and_start_task(&draft())
+            .await
+            .expect("the retry answers the saved task");
+        assert_eq!(task.id, 42);
+        let bodies = transport.bodies();
+        assert_eq!(bodies.len(), 4);
+        assert!(bodies.iter().all(|b| *b == bodies[0]));
+    }
+
+    #[tokio::test]
+    async fn maps_structured_refusals_to_submit_errors() {
+        use std::collections::BTreeMap;
+        let conflict = refusal(
+            409,
+            "tasks.submission_conflict",
+            "This submission_id was already used for a different request.",
+            json!({ "task_id": 41 }),
+        );
+        let validation = refusal(
+            422,
+            "validation_failed",
+            "submission_id: must be a non-nil UUID; title: is required",
+            json!({ "fields": {
+                "submission_id": ["must be a non-nil UUID"],
+                "title": ["is required", "must be a string"],
+                "brief": "is required"
+            }}),
+        );
+        let dotted = refusal(422, "validation.failed", "Bad.", json!({}));
+        let mismatch = refusal(
+            422,
+            "tasks.repository_mismatch",
+            "repo: acme/other is not the repository of Project 7.",
+            json!(null),
+        );
+        let forbidden = refusal(
+            403,
+            "node_access.required",
+            "Saving a draft with a source link needs Gateway access.",
+            json!(null),
+        );
+        let unknown_peer = refusal(403, "peer.identity_unknown", "Who?", json!(null));
+        let other_conflict = refusal(409, "extension.disabled", "Off.", json!(null));
+        let server = refusal(500, "gateway.unhandled", "Not completed.", json!(null));
+        let transport = Script::new(vec![
+            Ok((409, conflict)),
+            Ok((
+                409,
+                refusal(409, "tasks.submission_conflict", "Used.", json!({})),
+            )),
+            Ok((422, validation)),
+            Ok((422, dotted)),
+            Ok((422, mismatch)),
+            Ok((403, forbidden)),
+            Ok((403, unknown_peer)),
+            Ok((409, other_conflict)),
+            Ok((500, server)),
+            Ok((500, json!("boom"))),
+            Ok((201, json!({ "data": { "id": 1 } }))),
+            Ok((202, saved(None))),
+        ]);
+        let client = client(transport.clone());
+        let mut errors = Vec::new();
+        for _ in 0..12 {
+            errors.push(client.save_task_draft(&draft()).await.expect_err("refused"));
+        }
+        let fields = BTreeMap::from([
+            ("brief".to_owned(), "is required".to_owned()),
+            (
+                "submission_id".to_owned(),
+                "must be a non-nil UUID".to_owned(),
+            ),
+            (
+                "title".to_owned(),
+                "is required; must be a string".to_owned(),
+            ),
+        ]);
+        assert_eq!(
+            errors,
+            vec![
+                TaskSubmitError::SubmissionConflict {
+                    task_id: Some(41),
+                    message: "This submission_id was already used for a different request."
+                        .to_owned(),
+                },
+                TaskSubmitError::SubmissionConflict {
+                    task_id: None,
+                    message: "Used.".to_owned(),
+                },
+                TaskSubmitError::Validation {
+                    fields,
+                    message: "submission_id: must be a non-nil UUID; title: is required".to_owned(),
+                },
+                TaskSubmitError::Validation {
+                    fields: BTreeMap::new(),
+                    message: "Bad.".to_owned(),
+                },
+                TaskSubmitError::RepositoryMismatch {
+                    message: "repo: acme/other is not the repository of Project 7.".to_owned(),
+                },
+                TaskSubmitError::Forbidden {
+                    code: "node_access.required".to_owned(),
+                    message: "Saving a draft with a source link needs Gateway access.".to_owned(),
+                },
+                TaskSubmitError::Forbidden {
+                    code: "peer.identity_unknown".to_owned(),
+                    message: "Who?".to_owned(),
+                },
+                TaskSubmitError::Rejected {
+                    status: 409,
+                    code: Some("extension.disabled".to_owned()),
+                    message: "Off.".to_owned(),
+                },
+                TaskSubmitError::Rejected {
+                    status: 500,
+                    code: Some("gateway.unhandled".to_owned()),
+                    message: "Not completed.".to_owned(),
+                },
+                TaskSubmitError::Rejected {
+                    status: 500,
+                    code: None,
+                    message: "The Orbit Gateway answered 500.".to_owned(),
+                },
+                TaskSubmitError::Rejected {
+                    status: 201,
+                    code: None,
+                    message: "The Orbit Gateway sent an unexpected task-create response."
+                        .to_owned(),
+                },
+                TaskSubmitError::Rejected {
+                    status: 202,
+                    code: None,
+                    message: "The Orbit Gateway answered 202.".to_owned(),
+                },
+            ]
+        );
+        assert!(errors.iter().all(|error| !error.is_retryable()));
+    }
+
+    #[tokio::test]
+    async fn refuses_a_draft_the_hub_would_refuse_before_sending_it() {
+        let transport = Script::new(Vec::new());
+        let client = client(transport.clone());
+        let field_errors = |error: TaskSubmitError| match error {
+            TaskSubmitError::Validation { fields, .. } => fields,
+            other => panic!("expected validation, got {other:?}"),
+        };
+        let cases: Vec<(TaskDraftSubmission, bool, &str, &str)> = vec![
+            (
+                TaskDraftSubmission {
+                    submission_id: None,
+                    ..draft()
+                },
+                true,
+                "start",
+                "needs a submission_id, so a retry of Save and start reuses the same task",
+            ),
+            (
+                TaskDraftSubmission {
+                    submission_id: Some("00000000-0000-0000-0000-000000000000".to_owned()),
+                    ..draft()
+                },
+                true,
+                "submission_id",
+                "must be a non-nil UUID",
+            ),
+            (
+                TaskDraftSubmission {
+                    submission_id: Some("not-a-uuid".to_owned()),
+                    ..draft()
+                },
+                false,
+                "submission_id",
+                "must be a non-nil UUID",
+            ),
+            (
+                TaskDraftSubmission {
+                    submission_id: Some(format!("{{{SUBMISSION}}}")),
+                    ..draft()
+                },
+                false,
+                "submission_id",
+                "must be a non-nil UUID",
+            ),
+            (
+                TaskDraftSubmission {
+                    status: Some("todo".to_owned()),
+                    ..draft()
+                },
+                false,
+                "status",
+                "must be backlog for a draft",
+            ),
+            (
+                TaskDraftSubmission {
+                    project_id: 0,
+                    ..draft()
+                },
+                false,
+                "project_id",
+                "must be a Project id, a whole number from 1",
+            ),
+            (
+                TaskDraftSubmission {
+                    title: "   ".to_owned(),
+                    ..draft()
+                },
+                false,
+                "title",
+                "is required",
+            ),
+            (
+                TaskDraftSubmission {
+                    title: "é".repeat(161),
+                    ..draft()
+                },
+                false,
+                "title",
+                "must be at most 160 characters",
+            ),
+            (
+                TaskDraftSubmission {
+                    brief: "b".repeat(8001),
+                    ..draft()
+                },
+                false,
+                "brief",
+                "must be at most 8000 characters",
+            ),
+            (
+                TaskDraftSubmission {
+                    mode: Some("manual".to_owned()),
+                    ..draft()
+                },
+                false,
+                "mode",
+                "must be automated or interactive",
+            ),
+            (
+                TaskDraftSubmission {
+                    issue: Some(0),
+                    ..draft()
+                },
+                false,
+                "issue",
+                "must be a GitHub issue number from 1",
+            ),
+            (
+                TaskDraftSubmission {
+                    base_ref: Some("main".to_owned()),
+                    ..draft()
+                },
+                false,
+                "base_commit",
+                "is required with base_ref",
+            ),
+        ];
+        for (draft, start, field, message) in cases {
+            let result = if start {
+                client.save_and_start_task(&draft).await
+            } else {
+                client.save_task_draft(&draft).await
+            };
+            let fields = field_errors(result.expect_err("refused locally"));
+            assert_eq!(
+                fields.get(field).map(String::as_str),
+                Some(message),
+                "{draft:?}"
+            );
+        }
+        assert!(transport.seen().is_empty(), "nothing was sent");
+        // Upper-case hex and the limits themselves are accepted.
+        let edge = TaskDraftSubmission {
+            title: "é".repeat(160),
+            brief: "b".repeat(8000),
+            submission_id: Some(SUBMISSION.to_ascii_uppercase()),
+            ..draft()
+        };
+        let transport = Script::new(vec![Ok((201, saved(None)))]);
+        OrbitTasksClient::new(transport.clone())
+            .save_and_start_task(&edge)
+            .await
+            .expect("edge draft");
+        assert_eq!(transport.seen().len(), 1);
     }
 }

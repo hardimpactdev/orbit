@@ -4513,6 +4513,30 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     func writeProjectIcon(slug: String, icon: FfiOrbitProjectIcon?, expectedIconRevision: Int64?) async throws  -> FfiOrbitProjectIconWriteOutcome
     
     /**
+     * Save and start: the same single `POST /api/v1/tasks` with `start: true`, so the Hub saves
+     * the draft and records the requested start together. Requires a non-nil `submission_id`.
+     * After a Save of the same `submission_id` went through, this answers that task rather than
+     * making a second one.
+     *
+     * # Errors
+     *
+     * [`FfiTaskSubmitError`]. Only [`FfiTaskSubmitError::Unreachable`] is retryable, with the
+     * same `submission_id`.
+     */
+    func saveAndStartTask(draft: FfiTaskDraftSubmission) async throws  -> FfiTaskSummary
+    
+    /**
+     * Saves a Backlog draft with one `POST /api/v1/tasks` and answers the saved task. A retry
+     * with the same `submission_id` answers the task the first request saved.
+     *
+     * # Errors
+     *
+     * [`FfiTaskSubmitError`]. Only [`FfiTaskSubmitError::Unreachable`] is retryable, with the
+     * same `submission_id`.
+     */
+    func saveTaskDraft(draft: FfiTaskDraftSubmission) async throws  -> FfiTaskSummary
+    
+    /**
      * The confirmed scope's active cached identity: hydrated from disk or recorded from a live
      * read. `None` until the Hub and account are confirmed.
      */
@@ -5408,6 +5432,58 @@ open func writeProjectIcon(slug: String, icon: FfiOrbitProjectIcon?, expectedIco
             freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypeFfiOrbitProjectIconWriteOutcome_lift,
             errorHandler: FfiConverterTypeFfiError_lift
+        )
+}
+    
+    /**
+     * Save and start: the same single `POST /api/v1/tasks` with `start: true`, so the Hub saves
+     * the draft and records the requested start together. Requires a non-nil `submission_id`.
+     * After a Save of the same `submission_id` went through, this answers that task rather than
+     * making a second one.
+     *
+     * # Errors
+     *
+     * [`FfiTaskSubmitError`]. Only [`FfiTaskSubmitError::Unreachable`] is retryable, with the
+     * same `submission_id`.
+     */
+open func saveAndStartTask(draft: FfiTaskDraftSubmission)async throws  -> FfiTaskSummary  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_orbitcore_save_and_start_task(
+                        self.uniffiCloneHandle(),FfiConverterTypeFfiTaskDraftSubmission_lower(draft)
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeFfiTaskSummary_lift,
+            errorHandler: FfiConverterTypeFfiTaskSubmitError_lift
+        )
+}
+    
+    /**
+     * Saves a Backlog draft with one `POST /api/v1/tasks` and answers the saved task. A retry
+     * with the same `submission_id` answers the task the first request saved.
+     *
+     * # Errors
+     *
+     * [`FfiTaskSubmitError`]. Only [`FfiTaskSubmitError::Unreachable`] is retryable, with the
+     * same `submission_id`.
+     */
+open func saveTaskDraft(draft: FfiTaskDraftSubmission)async throws  -> FfiTaskSummary  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_orbitcore_save_task_draft(
+                        self.uniffiCloneHandle(),FfiConverterTypeFfiTaskDraftSubmission_lower(draft)
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeFfiTaskSummary_lift,
+            errorHandler: FfiConverterTypeFfiTaskSubmitError_lift
         )
 }
     
@@ -14228,6 +14304,168 @@ public func FfiConverterTypeFfiTaskAttention_lower(_ value: FfiTaskAttention) ->
 }
 
 
+/**
+ * One Backlog draft (mirrors [`TaskDraftSubmission`]). Optional members are left out of the
+ * request when `None`.
+ */
+public struct FfiTaskDraftSubmission: Equatable, Hashable {
+    /**
+     * The Project, from 1.
+     */
+    public var projectId: Int64
+    /**
+     * 1 to 160 characters.
+     */
+    public var title: String
+    /**
+     * 1 to 8000 characters.
+     */
+    public var brief: String
+    /**
+     * Left out, or `"backlog"`. A draft is never submitted in `todo`.
+     */
+    public var status: String?
+    public var issue: UInt32?
+    /**
+     * `"automated"` or `"interactive"`.
+     */
+    public var mode: String?
+    public var runner: FfiTaskRunner?
+    /**
+     * A non-nil UUID picked once per draft and kept across retries. Save and start requires one.
+     */
+    public var submissionId: String?
+    /**
+     * The Project's GitHub repository, `owner/name`.
+     */
+    public var repo: String?
+    /**
+     * Sent together with `base_commit`.
+     */
+    public var baseRef: String?
+    /**
+     * The full lower-case commit `base_ref` pointed to.
+     */
+    public var baseCommit: String?
+    public var excludedChanges: [String]?
+    /**
+     * A private opaque reference to where the brief came from. Needs Gateway access.
+     */
+    public var sourceLink: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The Project, from 1.
+         */projectId: Int64, 
+        /**
+         * 1 to 160 characters.
+         */title: String, 
+        /**
+         * 1 to 8000 characters.
+         */brief: String, 
+        /**
+         * Left out, or `"backlog"`. A draft is never submitted in `todo`.
+         */status: String?, issue: UInt32?, 
+        /**
+         * `"automated"` or `"interactive"`.
+         */mode: String?, runner: FfiTaskRunner?, 
+        /**
+         * A non-nil UUID picked once per draft and kept across retries. Save and start requires one.
+         */submissionId: String?, 
+        /**
+         * The Project's GitHub repository, `owner/name`.
+         */repo: String?, 
+        /**
+         * Sent together with `base_commit`.
+         */baseRef: String?, 
+        /**
+         * The full lower-case commit `base_ref` pointed to.
+         */baseCommit: String?, excludedChanges: [String]?, 
+        /**
+         * A private opaque reference to where the brief came from. Needs Gateway access.
+         */sourceLink: String?) {
+        self.projectId = projectId
+        self.title = title
+        self.brief = brief
+        self.status = status
+        self.issue = issue
+        self.mode = mode
+        self.runner = runner
+        self.submissionId = submissionId
+        self.repo = repo
+        self.baseRef = baseRef
+        self.baseCommit = baseCommit
+        self.excludedChanges = excludedChanges
+        self.sourceLink = sourceLink
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiTaskDraftSubmission: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiTaskDraftSubmission: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiTaskDraftSubmission {
+        return
+            try FfiTaskDraftSubmission(
+                projectId: FfiConverterInt64.read(from: &buf), 
+                title: FfiConverterString.read(from: &buf), 
+                brief: FfiConverterString.read(from: &buf), 
+                status: FfiConverterOptionString.read(from: &buf), 
+                issue: FfiConverterOptionUInt32.read(from: &buf), 
+                mode: FfiConverterOptionString.read(from: &buf), 
+                runner: FfiConverterOptionTypeFfiTaskRunner.read(from: &buf), 
+                submissionId: FfiConverterOptionString.read(from: &buf), 
+                repo: FfiConverterOptionString.read(from: &buf), 
+                baseRef: FfiConverterOptionString.read(from: &buf), 
+                baseCommit: FfiConverterOptionString.read(from: &buf), 
+                excludedChanges: FfiConverterOptionSequenceString.read(from: &buf), 
+                sourceLink: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiTaskDraftSubmission, into buf: inout [UInt8]) {
+        FfiConverterInt64.write(value.projectId, into: &buf)
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterString.write(value.brief, into: &buf)
+        FfiConverterOptionString.write(value.status, into: &buf)
+        FfiConverterOptionUInt32.write(value.issue, into: &buf)
+        FfiConverterOptionString.write(value.mode, into: &buf)
+        FfiConverterOptionTypeFfiTaskRunner.write(value.runner, into: &buf)
+        FfiConverterOptionString.write(value.submissionId, into: &buf)
+        FfiConverterOptionString.write(value.repo, into: &buf)
+        FfiConverterOptionString.write(value.baseRef, into: &buf)
+        FfiConverterOptionString.write(value.baseCommit, into: &buf)
+        FfiConverterOptionSequenceString.write(value.excludedChanges, into: &buf)
+        FfiConverterOptionString.write(value.sourceLink, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskDraftSubmission_lift(_ buf: RustBuffer) throws -> FfiTaskDraftSubmission {
+    return try FfiConverterTypeFfiTaskDraftSubmission.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskDraftSubmission_lower(_ value: FfiTaskDraftSubmission) -> RustBuffer {
+    return FfiConverterTypeFfiTaskDraftSubmission.lower(value)
+}
+
+
 public struct FfiTaskProject: Equatable, Hashable {
     public var id: Int64
     public var slug: String
@@ -14406,6 +14644,63 @@ public func FfiConverterTypeFfiTaskReadinessIssue_lower(_ value: FfiTaskReadines
 
 
 /**
+ * The macOS runner of an interactive task (mirrors [`TaskRunner`]).
+ */
+public struct FfiTaskRunner: Equatable, Hashable {
+    public var node: String
+    public var vmTemplate: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(node: String, vmTemplate: String) {
+        self.node = node
+        self.vmTemplate = vmTemplate
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiTaskRunner: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiTaskRunner: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiTaskRunner {
+        return
+            try FfiTaskRunner(
+                node: FfiConverterString.read(from: &buf), 
+                vmTemplate: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiTaskRunner, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.node, into: &buf)
+        FfiConverterString.write(value.vmTemplate, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskRunner_lift(_ buf: RustBuffer) throws -> FfiTaskRunner {
+    return try FfiConverterTypeFfiTaskRunner.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskRunner_lower(_ value: FfiTaskRunner) -> RustBuffer {
+    return FfiConverterTypeFfiTaskRunner.lower(value)
+}
+
+
+/**
  * Why a requested task start is waiting in Hub.
  */
 public struct FfiTaskStartWaiting: Equatable, Hashable {
@@ -14487,6 +14782,11 @@ public struct FfiTaskSummary: Equatable, Hashable {
     public var attention: FfiTaskAttention?
     public var todoReadiness: FfiTaskTodoReadiness?
     public var startWaiting: FfiTaskStartWaiting?
+    /**
+     * When Save and start (or a later start) asked for this task to start, while it waits for
+     * its Instance. `None` when no start is pending, or the Hub predates it.
+     */
+    public var startRequestedAt: String?
     public var hub: FfiHubTaskState?
     public var project: FfiTaskProject
     public var workspace: FfiTaskWorkspace?
@@ -14499,7 +14799,11 @@ public struct FfiTaskSummary: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: Int64, title: String, status: FfiTaskStatus, statusText: String, lane: FfiTaskLane, label: String?, labelTone: FfiTaskLabelTone?, cardDetail: String, instanceId: Int64?, needsAttention: Bool, attention: FfiTaskAttention?, todoReadiness: FfiTaskTodoReadiness?, startWaiting: FfiTaskStartWaiting?, hub: FfiHubTaskState?, project: FfiTaskProject, workspace: FfiTaskWorkspace?, environment: FfiTaskEnvironmentState, pullRequest: FfiTaskPullRequest?, subtaskCounts: FfiSubtaskCounts, createdAt: String, updatedAt: String, lastActivityAt: String?) {
+    public init(id: Int64, title: String, status: FfiTaskStatus, statusText: String, lane: FfiTaskLane, label: String?, labelTone: FfiTaskLabelTone?, cardDetail: String, instanceId: Int64?, needsAttention: Bool, attention: FfiTaskAttention?, todoReadiness: FfiTaskTodoReadiness?, startWaiting: FfiTaskStartWaiting?, 
+        /**
+         * When Save and start (or a later start) asked for this task to start, while it waits for
+         * its Instance. `None` when no start is pending, or the Hub predates it.
+         */startRequestedAt: String?, hub: FfiHubTaskState?, project: FfiTaskProject, workspace: FfiTaskWorkspace?, environment: FfiTaskEnvironmentState, pullRequest: FfiTaskPullRequest?, subtaskCounts: FfiSubtaskCounts, createdAt: String, updatedAt: String, lastActivityAt: String?) {
         self.id = id
         self.title = title
         self.status = status
@@ -14513,6 +14817,7 @@ public struct FfiTaskSummary: Equatable, Hashable {
         self.attention = attention
         self.todoReadiness = todoReadiness
         self.startWaiting = startWaiting
+        self.startRequestedAt = startRequestedAt
         self.hub = hub
         self.project = project
         self.workspace = workspace
@@ -14553,6 +14858,7 @@ public struct FfiConverterTypeFfiTaskSummary: FfiConverterRustBuffer {
                 attention: FfiConverterOptionTypeFfiTaskAttention.read(from: &buf), 
                 todoReadiness: FfiConverterOptionTypeFfiTaskTodoReadiness.read(from: &buf), 
                 startWaiting: FfiConverterOptionTypeFfiTaskStartWaiting.read(from: &buf), 
+                startRequestedAt: FfiConverterOptionString.read(from: &buf), 
                 hub: FfiConverterOptionTypeFfiHubTaskState.read(from: &buf), 
                 project: FfiConverterTypeFfiTaskProject.read(from: &buf), 
                 workspace: FfiConverterOptionTypeFfiTaskWorkspace.read(from: &buf), 
@@ -14579,6 +14885,7 @@ public struct FfiConverterTypeFfiTaskSummary: FfiConverterRustBuffer {
         FfiConverterOptionTypeFfiTaskAttention.write(value.attention, into: &buf)
         FfiConverterOptionTypeFfiTaskTodoReadiness.write(value.todoReadiness, into: &buf)
         FfiConverterOptionTypeFfiTaskStartWaiting.write(value.startWaiting, into: &buf)
+        FfiConverterOptionString.write(value.startRequestedAt, into: &buf)
         FfiConverterOptionTypeFfiHubTaskState.write(value.hub, into: &buf)
         FfiConverterTypeFfiTaskProject.write(value.project, into: &buf)
         FfiConverterOptionTypeFfiTaskWorkspace.write(value.workspace, into: &buf)
@@ -23045,6 +23352,167 @@ public func FfiConverterTypeFfiTaskStatus_lower(_ value: FfiTaskStatus) -> RustB
 
 
 
+/**
+ * Why a draft was not saved, or why Conn cannot tell whether it was (mirrors
+ * [`TaskSubmitError`]).
+ */
+public 
+enum FfiTaskSubmitError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
+
+    
+    
+    /**
+     * `409 tasks.submission_conflict`: this `submission_id` already saved a different request.
+     * `task_id` is the task it saved (`error.details.task_id`).
+     */
+    case SubmissionConflict(taskId: Int64?, message: String
+    )
+    /**
+     * `422 validation_failed`: one message per refused member, such as
+     * `submission_id: "must be a non-nil UUID"`. Conn also answers this before sending a draft
+     * the Hub would refuse.
+     */
+    case Validation(fields: [String: String], message: String
+    )
+    /**
+     * `422 tasks.repository_mismatch`: `repo` is not the Project's repository.
+     */
+    case RepositoryMismatch(message: String
+    )
+    /**
+     * `403` with the Hub's code, such as `node_access.required` for a source link without
+     * Gateway access.
+     */
+    case Forbidden(code: String, message: String
+    )
+    /**
+     * Any other refusal. `status` is `0` when Conn refused the request before sending it.
+     */
+    case Rejected(status: UInt16, code: String?, message: String
+    )
+    /**
+     * No answer. The draft may be saved: retry with the same `submission_id`.
+     */
+    case Unreachable(message: String
+    )
+
+    
+
+    
+
+    
+    public var errorDescription: String? {
+        String(reflecting: self)
+    }
+    
+}
+
+#if compiler(>=6)
+extension FfiTaskSubmitError: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiTaskSubmitError: FfiConverterRustBuffer {
+    typealias SwiftType = FfiTaskSubmitError
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiTaskSubmitError {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+        
+
+        
+        case 1: return .SubmissionConflict(
+            taskId: try FfiConverterOptionInt64.read(from: &buf), 
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 2: return .Validation(
+            fields: try FfiConverterDictionaryStringString.read(from: &buf), 
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 3: return .RepositoryMismatch(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 4: return .Forbidden(
+            code: try FfiConverterString.read(from: &buf), 
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 5: return .Rejected(
+            status: try FfiConverterUInt16.read(from: &buf), 
+            code: try FfiConverterOptionString.read(from: &buf), 
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 6: return .Unreachable(
+            message: try FfiConverterString.read(from: &buf)
+            )
+
+         default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiTaskSubmitError, into buf: inout [UInt8]) {
+        switch value {
+
+        
+
+        
+        
+        case let .SubmissionConflict(taskId,message):
+            writeInt(&buf, Int32(1))
+            FfiConverterOptionInt64.write(taskId, into: &buf)
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .Validation(fields,message):
+            writeInt(&buf, Int32(2))
+            FfiConverterDictionaryStringString.write(fields, into: &buf)
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .RepositoryMismatch(message):
+            writeInt(&buf, Int32(3))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .Forbidden(code,message):
+            writeInt(&buf, Int32(4))
+            FfiConverterString.write(code, into: &buf)
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .Rejected(status,code,message):
+            writeInt(&buf, Int32(5))
+            FfiConverterUInt16.write(status, into: &buf)
+            FfiConverterOptionString.write(code, into: &buf)
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .Unreachable(message):
+            writeInt(&buf, Int32(6))
+            FfiConverterString.write(message, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskSubmitError_lift(_ buf: RustBuffer) throws -> FfiTaskSubmitError {
+    return try FfiConverterTypeFfiTaskSubmitError.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTaskSubmitError_lower(_ value: FfiTaskSubmitError) -> RustBuffer {
+    return FfiConverterTypeFfiTaskSubmitError.lower(value)
+}
+
+
 
 public enum FfiTasksLiveStatus: Equatable, Hashable {
     
@@ -24739,6 +25207,30 @@ fileprivate struct FfiConverterOptionTypeFfiTaskPullRequest: FfiConverterRustBuf
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeFfiTaskPullRequest.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeFfiTaskRunner: FfiConverterRustBuffer {
+    typealias SwiftType = FfiTaskRunner?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiTaskRunner.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiTaskRunner.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -27711,6 +28203,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_write_project_icon() != 21687) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_orbitcore_save_and_start_task() != 34757) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_orbitcore_save_task_draft() != 36300) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_cached_project_identity() != 38326) {
