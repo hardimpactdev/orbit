@@ -19,17 +19,18 @@
 # `icon.icns`, the web panels in `Contents/Resources/panels`, signed with the Developer ID of
 # team `9SVJ4SYB9B` without hardened runtime (CEF loads on demand). It also carries
 # `conn-browser-panel` and `conn-database-helper` beside the app binary, so the app needs no
-# checkout to find them, and declares the URL schemes in CONN_URL_SCHEMES (`conn-dev://` by
-# default). CEF and its helper apps are not bundled: the app installs them under Application
+# checkout to find them, and declares the URL schemes in CONN_URL_SCHEMES (`orbit-dev://` and
+# `conn-dev://` by default, never the production `orbit://` or `conn://`). CEF and its helper apps are not bundled: the app installs them under Application
 # Support on first use.
 #
 # After the install the bundle is registered with LaunchServices again (`lsregister -f`), so macOS
 # knows its schemes at once. With CONN_CLAIM_URL_SCHEMES=1 it also becomes the default handler of
-# each scheme (`LSSetDefaultHandlerForURLScheme`), so `conn://` reaches this app and not an older
-# one that declares the same scheme, such as Conn Legacy. Neither step stops the install when it
+# each scheme (`LSSetDefaultHandlerForURLScheme`), so `orbit://` or `conn://` reaches this app and
+# not an older one that declares the same scheme, such as Conn Legacy. An ordinary install claims
+# nothing, so it never takes the production schemes from the installed Commander. Neither step stops the install when it
 # fails; the script says so.
 #
-#   CONN_URL_SCHEMES="conn conn-dev" scripts/dev-daily.sh   # declare and claim both
+#   CONN_URL_SCHEMES="orbit conn orbit-dev conn-dev" scripts/dev-daily.sh   # declare and claim all
 #
 # Everything is built, signed and verified in a staging folder beside the destination, then
 # exchanged with it in one atomic rename. A failed run leaves the installed app as it was. Only
@@ -46,7 +47,7 @@
 #   CONN_DEV_SIGNING_IDENTITY signing identity; `-` signs ad hoc. Default: the team's Developer ID.
 #   CONN_DEV_ENTITLEMENTS     entitlements file to sign with (default: none, as dev-hot.sh).
 #   CONN_URL_SCHEMES          space-separated URL schemes the bundle declares (default
-#                             `conn-dev`). Each is a lower-case scheme name; `http`, `https` and
+#                             `orbit-dev conn-dev`). Each is a lower-case scheme name; `http`, `https` and
 #                             `file` are refused.
 #   CONN_CLAIM_URL_SCHEMES    1 makes the installed bundle the default handler of every scheme in
 #                             CONN_URL_SCHEMES, 0 only declares them. Default: 1 when
@@ -96,7 +97,7 @@ done
 case "${CONN_URL_SCHEMES-}" in
   *$'\n'* | *$'\r'*) die "CONN_URL_SCHEMES must be one line; separate the schemes with spaces" ;;
 esac
-read -r -a URL_SCHEMES <<< "${CONN_URL_SCHEMES-conn-dev}"
+read -r -a URL_SCHEMES <<< "${CONN_URL_SCHEMES-orbit-dev conn-dev}"
 (( ${#URL_SCHEMES[@]} > 0 )) || die "CONN_URL_SCHEMES is empty; name at least one URL scheme"
 SCHEME_PATTERN='^[a-z][a-z0-9.+-]*$'
 for scheme in "${URL_SCHEMES[@]}"; do

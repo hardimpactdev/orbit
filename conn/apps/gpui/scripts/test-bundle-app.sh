@@ -338,7 +338,7 @@ else:
         assert key not in plist, f"unexpected {key} in unpinned Info.plist: {plist.get(key)!r}"
 assert plist.get("LSMinimumSystemVersion") == "27.0", f"bad LSMinimumSystemVersion: {plist.get('LSMinimumSystemVersion')!r}"
 url_types = plist.get("CFBundleURLTypes") or []
-assert len(url_types) == 1 and url_types[0].get("CFBundleURLSchemes") == ["conn"], f"bad URL schemes: {url_types!r}"
+assert len(url_types) == 1 and url_types[0].get("CFBundleURLSchemes") == ["orbit", "conn"], f"bad URL schemes: {url_types!r}"
 PY
 }
 
@@ -454,6 +454,13 @@ for profile in debug release; do
       "$repo/apps/gpui/target/$profile/$bundle/Contents/Info.plist" "$key" 2>/dev/null || true)"
     [[ "$got_name" == "$want_name" ]] || fail "$profile: $key is '$got_name', expected '$want_name'"
   done
+  # Release declares `orbit` and `conn`; dev declares only `orbit-dev` and `conn-dev`, never a
+  # production scheme.
+  want_schemes="orbit-dev conn-dev"
+  [[ "$profile" == "release" ]] && want_schemes="orbit conn"
+  got_schemes="$(python3 -c 'import pathlib, plistlib, sys; t = plistlib.loads(pathlib.Path(sys.argv[1]).read_bytes()).get("CFBundleURLTypes") or []; print("|".join(" ".join(d.get("CFBundleURLSchemes", [])) for d in t))' \
+    "$repo/apps/gpui/target/$profile/$bundle/Contents/Info.plist" 2>/dev/null || true)"
+  [[ "$got_schemes" == "$want_schemes" ]] || fail "$profile: URL schemes are '$got_schemes', expected '$want_schemes'"
   # Even if caller env had CONN_WEB_OFFICIAL_RELEASE=1, dev/default mode must explicitly unset it.
   if ! grep -qxF "${want_args}|CONN_WEB_OFFICIAL_RELEASE=<unset>" "$repo/cargo-env.log"; then
     fail "$profile: default mode leaked CONN_WEB_OFFICIAL_RELEASE: $(cat "$repo/cargo-env.log" 2>/dev/null)"
