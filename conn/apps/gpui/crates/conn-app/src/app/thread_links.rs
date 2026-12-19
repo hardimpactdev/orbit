@@ -138,6 +138,17 @@ impl ConnApp {
             }),
             thread_id: link.thread_id.clone(),
         };
+        // A link carries no task: it never wakes an asleep Instance or reaches a gone one, and
+        // opens no saved copy of it either. It says why instead.
+        if let Some(message) = link
+            .environment_id
+            .as_deref()
+            .and_then(|environment| self.passive_link_blocked(environment))
+        {
+            self.pending_open_thread = None;
+            self.show_link_refusal(message, cx);
+            return false;
+        }
         if let Some(found) = self.thread_link_directory().resolve(link) {
             // The merged shell holds linked environments' threads too: selecting is enough.
             self.pending_open_thread = None;
@@ -151,6 +162,12 @@ impl ConnApp {
             return true;
         }
         self.activate_thread(&link.thread_id, link.environment_id.as_deref(), cx)
+    }
+
+    /// Shows why a link did not open, in the chat the user clicked it in.
+    pub(super) fn show_link_refusal(&mut self, message: String, cx: &mut Context<'_, Self>) {
+        self.chat
+            .update(cx, |chat, cx| chat.set_error(Some(message), cx));
     }
 
     /// Opens a Conn link clicked in a message, or chosen from its menu: a link that names a
