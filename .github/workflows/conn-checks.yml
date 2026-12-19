@@ -87,7 +87,8 @@ jobs:
           BUNDLE: ${{ inputs.bundle }}
         run: |
           set -euo pipefail
-          mapfile -t panels < <(python3 -c 'import json, os; print("\n".join(json.loads(os.environ["PANELS"])))')
+          # One line per folder and none for an empty list, so a bundle-only run passes no empty folder.
+          mapfile -t panels < <(python3 -c 'import json, os; print("".join(f + "\n" for f in json.loads(os.environ["PANELS"])), end="")')
           args=()
           [[ "$BUNDLE" == true ]] && args+=(--bundle)
           CONN_BUN="$(command -v bun)" python3 monorepo/check.py panels "${args[@]}" -- "${panels[@]}"

@@ -8,7 +8,7 @@
   "tools": [
     {
       "name": "nodes_attach",
-      "description": "Offer this desktop's Nodes read to the panel-dev browser ID. Give the desktop ID from nodes_status to the inner agent to confirm.",
+      "description": "Offer this desktop's Nodes read to the browser ID at this panel's mounted origin. Give the desktop ID from nodes_status to the inner agent to confirm.",
       "inputSchema": {
         "type": "object",
         "properties": { "browser": { "type": "string", "format": "uuid" } },

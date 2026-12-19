@@ -15,7 +15,7 @@ function render() {
     : (status.receipt?.code ??
       status.reason ??
       {
-        connecting: "Connecting to panel-dev…",
+        connecting: "Connecting to the Nodes relay…",
         offered: "Waiting for the instance browser to confirm.",
         ready: status.receipt
           ? `Ready · last read returned ${status.receipt.count} rows`
@@ -28,14 +28,14 @@ function render() {
 }
 
 function setBridge(config) {
-  // Conn serves this bundled panel from the same ephemeral loopback origin as its bridge.
+  // The bridge is always Conn's ephemeral loopback origin. Conn serves the bundled panel from it,
+  // or hands it only to the one registered origin it mounted this panel at.
+  const url = typeof config?.url === "string" ? config.url : "";
   const next =
-    location.protocol === "http:" &&
-    location.hostname === "127.0.0.1" &&
-    config?.url === location.origin &&
+    /^http:\/\/127\.0\.0\.1:[0-9]{1,5}$/.test(url) &&
     typeof config.token === "string" &&
     /^[a-f0-9]{64}$/.test(config.token)
-      ? { url: location.origin, token: config.token }
+      ? { url, token: config.token }
       : null;
   if (relay.session && bridge?.token !== next?.token)
     relay.detach("Desktop bridge changed. Start a new pairing.");
@@ -68,7 +68,8 @@ function handleToolCall(name, args = {}) {
 
 window.__connPanel = { setBridge, setContext, setTheme, handleToolCall };
 const params = new URLSearchParams(location.search);
-if (params.has("token")) {
+// Conn puts credentials in the URL only for a loopback page; a remote page gets them in memory.
+if (params.has("token") && location.protocol === "http:") {
   setBridge({ url: params.get("bridge"), token: params.get("token") });
   history.replaceState(null, "", location.pathname);
 }

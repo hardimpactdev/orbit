@@ -116,6 +116,15 @@ pub struct OrbitPanelDescriptor {
         skip_serializing_if = "Option::is_none"
     )]
     pub orbit_project_id: Option<i64>,
+    /// Numeric ID of the Orbit Instance whose route this registration mounts. With
+    /// `orbit_project_id` it names the only Project and Instance a desktop Nodes relay offered
+    /// through this panel may target.
+    #[serde(
+        default,
+        alias = "orbit_instance_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub orbit_instance_id: Option<i64>,
     #[serde(default, alias = "needs_project")]
     pub needs_project: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -201,7 +210,7 @@ fn optional_text(value: Option<&Value>) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-/// A valid `orbitProjectId`: a JSON integer of at least 1.
+/// A valid `orbitProjectId` or `orbitInstanceId`: a JSON integer of at least 1.
 fn decode_project_id(value: Option<&Value>) -> Option<i64> {
     value?.as_i64().filter(|id| *id >= 1)
 }
@@ -255,6 +264,10 @@ pub(crate) fn decode_panel(value: &Value) -> Option<OrbitPanelDescriptor> {
         obj.get("orbitProjectId")
             .or_else(|| obj.get("orbit_project_id")),
     );
+    let orbit_instance_id = decode_project_id(
+        obj.get("orbitInstanceId")
+            .or_else(|| obj.get("orbit_instance_id")),
+    );
     let icon = optional_text(obj.get("icon"));
     let needs_project = obj
         .get("needsProject")
@@ -278,6 +291,7 @@ pub(crate) fn decode_panel(value: &Value) -> Option<OrbitPanelDescriptor> {
         preview_url,
         orbit_project,
         orbit_project_id,
+        orbit_instance_id,
         needs_project,
         platforms,
         capabilities,
@@ -321,6 +335,9 @@ pub fn panel_to_wire(panel: &OrbitPanelDescriptor) -> Value {
     }
     if let Some(id) = panel.orbit_project_id.filter(|id| *id >= 1) {
         obj.insert("orbitProjectId".to_owned(), Value::from(id));
+    }
+    if let Some(id) = panel.orbit_instance_id.filter(|id| *id >= 1) {
+        obj.insert("orbitInstanceId".to_owned(), Value::from(id));
     }
     if let Some(icon) = panel
         .icon
@@ -439,6 +456,27 @@ mod tests {
             panel.supports_platform(OrbitPanelPlatform::Desktop),
             panel.supports_platform(OrbitPanelPlatform::Mobile),
         )
+    }
+
+    #[test]
+    fn orbit_instance_id_decodes_only_positive_integers_and_round_trips() {
+        let row = panel(&json!({ "orbitProjectId": 31, "orbitInstanceId": 502 }));
+        assert_eq!(
+            (row.orbit_project_id, row.orbit_instance_id),
+            (Some(31), Some(502))
+        );
+        let wire = panel_to_wire(&row);
+        assert_eq!(wire["orbitInstanceId"], 502);
+        assert_eq!(decode_panel(&wire).as_ref(), Some(&row));
+        assert_eq!(
+            panel(&json!({ "orbit_instance_id": 9 })).orbit_instance_id,
+            Some(9)
+        );
+        for id in [json!("502"), json!(0), json!(-1), json!(5.5), json!(null)] {
+            let row = panel(&json!({ "orbitInstanceId": id }));
+            assert_eq!(row.orbit_instance_id, None, "{id}");
+            assert!(panel_to_wire(&row).get("orbitInstanceId").is_none(), "{id}");
+        }
     }
 
     #[test]
