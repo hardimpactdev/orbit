@@ -34,7 +34,7 @@ final class PanelsModel {
     @ObservationIgnored private let hostActionAuthorizer: PanelHostActionAuthorize?
     private static let projectKey = "panels.projectContext"
     /// The Tasks panel's registration ID. The Tasks tab hosts it, so the Panels tab does not list it.
-    static let tasksPanelId = "tasks-addon"
+    static let tasksPanelId = WorkspaceStartup.tasksPanelId
 
     /// Tests pass a profile loader and a bridge in place of Orbit.
     init(loader: (@Sendable () async throws -> FfiOrbitBoundProfile?)? = nil, send: PanelBridgeSend? = nil,
@@ -295,7 +295,9 @@ struct PanelHostView: View {
                         authorizeHostAction: model.authorizeHostAction,
                         onTaskAgent: onTaskAgent
                     )
-                    .ignoresSafeArea(edges: .bottom)
+                    // Only a pushed panel runs under the home indicator; an embedded one (the Tasks tab)
+                    // keeps the bottom safe area so it never covers the tab bar or takes its touches.
+                    .ignoresSafeArea(edges: embedded ? [] : .bottom)
                     overlay
                 }
                 .navigationTitle(embedded ? "" : panel.name)

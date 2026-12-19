@@ -3,7 +3,7 @@ import SwiftUI
 import UIKit
 
 /// 1:1 port of `NewTaskDraftScreen.tsx` + `DraftThreadHeader.tsx` + `DraftEnvironmentControl.tsx`.
-/// Opened directly when tapping "+" in `WorkspacePhoneBar`.
+/// Opened directly when tapping "+" (New chat) in the workspace navigation bar.
 struct NewThreadDraftView: View {
     @Bindable var store: CoreStore
     let onCreated: (String) -> Void
