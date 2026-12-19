@@ -904,6 +904,17 @@ impl<S: Resources> Host for GatewayHost<S> {
         })
     }
 
+    fn task_history<'a>(
+        &'a self,
+        environment_id: &'a str,
+        call: orbit_proto::rpc::TaskHistory,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::rpc::TaskHistoryReply>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            crate::conn_relay::history(&self.state, environment_id, &call).await
+        })
+    }
+
     fn task_receipt(
         &self,
         call: orbit_proto::rpc::TaskReceipt,

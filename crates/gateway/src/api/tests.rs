@@ -32,6 +32,28 @@ pub(crate) fn receipt_answer(params: &Value) -> Value {
     serde_json::to_value(file).unwrap()
 }
 
+/// A fake agent's answer to a `task.history` call: one complete, empty page of the asked thread, so teardown's
+/// history capture finishes at once in fixtures that do not test it.
+pub(crate) fn history_answer(params: &Value) -> Value {
+    let call: orbit_proto::rpc::TaskHistory = serde_json::from_value(params.clone()).unwrap();
+    serde_json::to_value(orbit_proto::rpc::TaskHistoryReply {
+        version: orbit_proto::conn::TASK_HISTORY_VERSION,
+        thread_id: call.thread_id,
+        delegated_from: None,
+        status: orbit_proto::rpc::TaskHistoryStatus::Complete,
+        reason: None,
+        items: Vec::new(),
+        omitted_items: 0,
+        oversized_items: Vec::new(),
+        export_next_cursor: None,
+        export_has_more: false,
+        children: Vec::new(),
+        children_next_cursor: None,
+        children_has_more: false,
+    })
+    .unwrap()
+}
+
 /// An agent's run ending as the node reports it: `turn_finished` for `run`, then the settle
 /// Conn Server answered for it, with `run` as Conn's result run, after the agent wrote `receipt`
 /// under handoff ID `run` (the fake agents answer each turn with its request ID as its run).
