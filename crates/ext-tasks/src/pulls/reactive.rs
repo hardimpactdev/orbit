@@ -12,16 +12,15 @@ use orbit_extension::{
 use orbit_proto::instance_check::Commit;
 
 use super::{
-    Author, CheckRun, CommitStatus, Error, FACTORY, Host, HostLock, HostResult, PullRequest,
-    Refusal, Repository, TASKS, TRUSTED_AUTHOR_ID, TaskReviews, auto_merge_enabled, ci_green,
-    ci_not_green, conflicted, connected_repository, dependency, enqueue, github_error, green_ci,
-    outside_task, queued, repository, resolve_services, reviewed_head, settings, state,
+    Author, CheckRun, CommitStatus, Error, Host, HostLock, HostResult, PullRequest, Refusal,
+    Repository, TASKS, TRUSTED_AUTHOR_ID, TaskReviews, auto_merge, auto_merge_enabled,
+    auto_merge_projects, ci_green, ci_not_green, conflicted, connected_repository,
+    dependency_group, enqueue, github_error, green_ci, outside_task, queued,
+    red_ci::{Checked, Red, RedCi, TrustedReviewers},
+    repository, resolve_services, reviewed_head, state,
     state::FirstCi,
 };
-use crate::{
-    feedback::{Checked, Red, RedCi},
-    github::{Review, workflow_run},
-};
+use crate::github::{Review, workflow_run};
 
 /// Refusals recorded on the task as `last_admission_refusal`: each says why its pull request is not in the queue.
 const RECORDED: [&str; 10] = [
@@ -46,7 +45,7 @@ pub(super) enum Veto {
     Later,
 }
 
-/// Refusals that mean the Factory has nothing to do here.
+/// Refusals that mean the merge queue has nothing to do here.
 const IDLE: [&str; 2] = ["extension.disabled", "source.github_app_required"];
 
 /// Check runs and commit statuses read on one head.
@@ -102,7 +101,7 @@ pub(super) async fn github_event(project: i64, event: MergeEvent) -> HostResult<
     if !conflicts_enabled(&*host).await? {
         return Ok(0);
     }
-    let auto_merge = settings::auto_merge(project).await?;
+    let auto_merge = auto_merge(&*host, project).await?;
     // Tasks already read the merge from the delivery itself: without `auto_merge` there is no group to advance.
     if !auto_merge && matches!(event, MergeEvent::Merged { .. }) {
         return Ok(0);
@@ -159,7 +158,7 @@ async fn concerned(
             let mut numbers = pulls.clone();
             // A commit status names no pull request: a red one concerns every open pull request at its head, so its
             // failure is kept however quickly a rerun turns it green.
-            if pulls.is_empty() && failed.is_some() && settings::auto_merge(project).await? {
+            if pulls.is_empty() && failed.is_some() && auto_merge(host, project).await? {
                 numbers = open_at(host, project, head).await?;
             }
             let mut standalone = Vec::new();
@@ -298,10 +297,10 @@ pub(crate) async fn reconcile_tick() -> HostResult<()> {
         return Ok(());
     }
     // A tick still running (a task lock it waits on) makes the next one skip.
-    let Ok(_tick) = host.try_lock(FACTORY, "reconcile") else {
+    let Ok(_tick) = host.try_lock(TASKS, "pulls:reconcile") else {
         return Ok(());
     };
-    let mut projects: BTreeSet<i64> = settings::auto_merge_projects().await?.into_iter().collect();
+    let mut projects: BTreeSet<i64> = auto_merge_projects(&*host).await?.into_iter().collect();
     projects.extend(reviews.published_projects().await?);
     for project in projects {
         if let Err(error) = reconcile_project(&host, &reviews, project).await {
@@ -355,7 +354,7 @@ async fn reconcile_project(
             );
         }
     }
-    if !settings::auto_merge(project).await? {
+    if !auto_merge(&**host, project).await? {
         return Ok(());
     }
     let repository = match connected_repository(&**host, project).await {
@@ -534,13 +533,13 @@ async fn reconcile_task(
             && (red.is_err()
                 || !ci.green()
                 || recorded.failed_sha.as_deref() == Some(head.as_str()))
-            && reviews.admission_refusal(task).await?.as_deref() == Some(crate::repairs::MAIN_RED)
+            && reviews.admission_refusal(task).await?.as_deref() == Some(super::repairs::MAIN_RED)
         {
             return Ok(false);
         }
     }
 
-    if !settings::auto_merge(project).await? {
+    if !auto_merge(&**host, project).await? {
         refuse(&**reviews, task, "tasks.pr_merge.auto_merge_off").await?;
         return Ok(acted);
     }
@@ -575,7 +574,7 @@ async fn red_ci(
         ),
         (None, _) => return Ok(Red::Not),
     };
-    crate::feedback::checks(RedCi {
+    super::red_ci::checks(RedCi {
         task,
         number: pull.number,
         head: &ci.head,
@@ -601,18 +600,16 @@ async fn merged(host: &dyn Host, project: i64, pull: &PullRequest) -> HostResult
     if pull.base.name != default {
         return Ok(());
     }
-    if let Ok(tasks) = laravel::resolve::<dyn TaskPullRequests>().await {
-        tasks
-            .merged(
-                project,
-                pull.number,
-                Some(default),
-                Commit::parse(&pull.head.sha),
-                pull.merge_commit_sha.clone(),
-                merged_at,
-            )
-            .await?;
-    }
+    crate::merged::PullRequests
+        .merged(
+            project,
+            pull.number,
+            Some(default),
+            Commit::parse(&pull.head.sha),
+            pull.merge_commit_sha.clone(),
+            merged_at,
+        )
+        .await?;
     Ok(())
 }
 
@@ -628,7 +625,7 @@ async fn admit_task(
 ) -> HostResult<bool> {
     let merged = pull.merged;
     let (group, lock) = loop {
-        let group = dependency::group(project, task).await?;
+        let group = dependency_group(&**host, project, task).await?;
         if merged && group.is_empty() {
             return Ok(false);
         }
@@ -642,7 +639,7 @@ async fn admit_task(
             locks.push(host.lock(TASKS, &id.to_string()).await?);
         }
         // A manual dependency Operation may have registered the group while we waited.
-        if group == dependency::group(project, task).await? {
+        if group == dependency_group(&**host, project, task).await? {
             break (group, HostLock::new(locks));
         }
     };
@@ -775,9 +772,7 @@ async fn reconcile_standalone(
         return Ok(false);
     }
     // Duplicate deliveries and the tick act on one pull request one at a time.
-    let _lock = host
-        .lock(FACTORY, &format!("pr:{project}:{number}"))
-        .await?;
+    let _lock = host.lock(TASKS, &format!("pr:{project}:{number}")).await?;
     let repository = match connected_repository(&**host, project).await {
         Err(refusal) if IDLE.contains(&refusal.code) => return Ok(false),
         repository => repository?,
@@ -857,7 +852,7 @@ async fn trusted_approval(repository: &Repository, number: u64, head: &Commit) -
         .await
         .map_err(github_error)?;
     let config = laravel::config();
-    let trusted = config.get::<crate::feedback::TrustedReviewers>();
+    let trusted = config.get::<TrustedReviewers>();
     Ok(approved(&submitted, head, |reviewer| {
         reviewer == TRUSTED_AUTHOR_ID
             || trusted
@@ -914,14 +909,14 @@ fn commit(sha: &str) -> HostResult<Commit> {
     Commit::parse(sha).ok_or_else(|| github_error(Error::Response))
 }
 
-/// Conflict rounds need Tasks and Factory, not `auto_merge`.
+/// Reactions need only Tasks: conflict and red CI rounds, feedback and vetoes go on whether or not the Factory is on.
 async fn conflicts_enabled(host: &dyn Host) -> HostResult<bool> {
-    Ok(host.extension_enabled(FACTORY).await? && host.extension_enabled(TASKS).await?)
+    host.extension_enabled(TASKS).await
 }
 
-/// Queue admission also needs the Project's `auto_merge`.
+/// Queue admission also needs the Project's `auto_merge`, which the Factory owns.
 async fn enabled(host: &dyn Host, project: i64) -> HostResult<bool> {
-    Ok(conflicts_enabled(host).await? && settings::auto_merge(project).await?)
+    Ok(conflicts_enabled(host).await? && auto_merge(host, project).await?)
 }
 
 async fn publication(

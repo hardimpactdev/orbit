@@ -241,6 +241,71 @@ pub fn is_legacy_instance_url(raw: &str) -> bool {
         .is_some_and(|port| (3800..=3999).contains(&port))
 }
 
+/// What a Hub Instance record says about reaching it right now. Fleet shows this; it never
+/// changes the record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrbitInstanceAvailability {
+    /// Active, with a Station, and awake (or with no power report).
+    Awake,
+    /// Active, with a Station, and asleep. Opening it would need an explicit wake.
+    Sleeping,
+    /// Not active on the Hub (provisioning, failed, archived, …).
+    Unavailable,
+    /// Active, but the Hub lists no Conn Station (`conn` environment) for it.
+    NoStation,
+}
+
+impl OrbitInstanceAvailability {
+    /// Short human label (`awake`, `sleeping`, `unavailable`, `no Station`).
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Awake => "awake",
+            Self::Sleeping => "sleeping",
+            Self::Unavailable => "unavailable",
+            Self::NoStation => "no Station",
+        }
+    }
+}
+
+/// One authorized Hub Instance record for the Fleet inventory, whatever its state.
+///
+/// Unlike [`OrbitServerTarget`] (connection targets only), every Instance row the Hub lists for
+/// this caller becomes one record, keyed by its stable Hub `instance_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrbitFleetInstance {
+    /// Stable, positive Hub Instance ID.
+    pub instance_id: i64,
+    pub name: String,
+    pub project_id: Option<i64>,
+    pub project_name: Option<String>,
+    pub project_slug: Option<String>,
+    pub node_name: Option<String>,
+    /// The Hub's lifecycle `status` (`active`, `provisioning`, `failed`, …).
+    pub status: String,
+    pub power_state: Option<PowerState>,
+    /// The Conn environment ID of its Station, when the Hub lists one.
+    pub environment_id: Option<String>,
+    pub availability: OrbitInstanceAvailability,
+}
+
+impl OrbitFleetInstance {
+    /// `Project / name`, or the bare name without a project.
+    #[must_use]
+    pub fn display_title(&self) -> String {
+        match self
+            .project_name
+            .as_deref()
+            .or(self.project_slug.as_deref())
+            .filter(|s| !s.is_empty())
+        {
+            Some(project) => format!("{project} / {}", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
 /// Harmonized view of Orbit Nodes and Orbit Instances available to this caller.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OrbitFleet {
@@ -248,6 +313,10 @@ pub struct OrbitFleet {
     pub instance_environment_ids: Option<std::collections::HashSet<String>>,
     /// Orbit Nodes visible in the registry, including those without a Conn Server.
     pub registry_nodes: Vec<OrbitFleetNode>,
+    /// Every authorized Hub Instance record (sleeping, unavailable and Station-less included),
+    /// sorted by Node, then title, then ID. Display only: connection targets stay in
+    /// [`Self::instances`].
+    pub inventory: Vec<OrbitFleetInstance>,
     pub nodes: Vec<OrbitServerTarget>,
     pub instances: Vec<OrbitServerTarget>,
     /// The local Node's name given to [`Self::from_targets`], for [`Self::primary_agent_node`].
@@ -295,6 +364,7 @@ impl OrbitFleet {
         Self {
             instance_environment_ids: None,
             registry_nodes: Vec::new(),
+            inventory: Vec::new(),
             nodes,
             instances,
             local_node_name: local_node_name.map(str::to_owned),
@@ -342,6 +412,14 @@ impl OrbitFleet {
         self.nodes.sort_by(|a, b| {
             deterministic_node_order(a, local).cmp(&deterministic_node_order(b, local))
         });
+    }
+
+    /// The inventory record of Hub Instance `instance_id`, whatever its state.
+    #[must_use]
+    pub fn inventory_instance(&self, instance_id: i64) -> Option<&OrbitFleetInstance> {
+        self.inventory
+            .iter()
+            .find(|record| record.instance_id == instance_id)
     }
 
     /// Looks up any Node or Instance by its Gateway `server_id`.
@@ -594,6 +672,7 @@ impl OrbitFleetClient {
             decode_instance_target(row, project_name)
         }));
         let mut fleet = OrbitFleet::from_targets(targets, local_node_name);
+        fleet.inventory = decode_instance_inventory(&instances, &project_names);
         fleet.instance_environment_ids = Some(
             instances
                 .iter()
@@ -909,6 +988,83 @@ pub(crate) fn decode_instance_target(
             power_state,
         },
     })
+}
+
+/// One Fleet inventory record for any authorized Instance row with a positive ID and a name.
+/// [`decode_instance_target`] keeps the stricter rule for what may be connected to.
+pub(crate) fn decode_instance_record(
+    row: &Value,
+    project_name: Option<&str>,
+) -> Option<OrbitFleetInstance> {
+    let instance_id = row["id"].as_i64().filter(|id| *id > 0)?;
+    let name = row["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_owned();
+    let status = row["status"].as_str().unwrap_or("unknown").to_owned();
+    let power_state = match row["power"].as_str() {
+        Some("awake") => Some(PowerState::Running),
+        Some("asleep") => Some(PowerState::Stopped),
+        _ => None,
+    };
+    let environment_id = row["conn"]["environment_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let has_station =
+        environment_id.is_some() && row["conn"]["url"].as_str().and_then(server_url).is_some();
+    let availability = if status != "active" {
+        OrbitInstanceAvailability::Unavailable
+    } else if !has_station {
+        OrbitInstanceAvailability::NoStation
+    } else if power_state == Some(PowerState::Stopped) {
+        OrbitInstanceAvailability::Sleeping
+    } else {
+        OrbitInstanceAvailability::Awake
+    };
+    Some(OrbitFleetInstance {
+        instance_id,
+        name,
+        project_id: row["project_id"].as_i64(),
+        project_name: project_name.map(str::to_owned),
+        project_slug: row["project"].as_str().map(str::to_owned),
+        node_name: row["node"].as_str().map(str::to_owned),
+        status,
+        power_state,
+        environment_id,
+        availability,
+    })
+}
+
+/// The Fleet inventory of `rows`, one record per Hub Instance ID, sorted by Node, title and ID.
+pub(crate) fn decode_instance_inventory(
+    rows: &[Value],
+    project_names: &std::collections::HashMap<i64, &str>,
+) -> Vec<OrbitFleetInstance> {
+    let mut seen = std::collections::HashSet::new();
+    let mut records: Vec<_> = rows
+        .iter()
+        .filter_map(|row| {
+            let project_name = row["project_id"]
+                .as_i64()
+                .and_then(|id| project_names.get(&id).copied());
+            decode_instance_record(row, project_name)
+        })
+        .filter(|record| seen.insert(record.instance_id))
+        .collect();
+    records.sort_by(|a, b| {
+        let key = |r: &OrbitFleetInstance| {
+            (
+                r.node_name.as_deref().unwrap_or("").to_ascii_lowercase(),
+                r.display_title().to_ascii_lowercase(),
+                r.instance_id,
+            )
+        };
+        key(a).cmp(&key(b))
+    });
+    records
 }
 
 fn invalid(path: &str) -> ProfileError {
@@ -1331,7 +1487,23 @@ mod tests {
                             "environment_id": "env-inst-42",
                             "url": "http://10.44.0.7:3800"
                         }
-                    }
+                    },
+                    {
+                        "id": 43, "project_id": 7, "project": "orbit", "node": "beast",
+                        "name": "task-43", "status": "active", "power": "asleep",
+                        "conn": {"environment_id": "env-inst-43", "url": "http://10.44.0.7:3801"}
+                    },
+                    {
+                        "id": 44, "project_id": 7, "project": "orbit", "node": "beast",
+                        "name": "task-44", "status": "failed", "power": "asleep",
+                        "conn": {"environment_id": "env-inst-44", "url": "http://10.44.0.7:3802"}
+                    },
+                    {
+                        "id": 45, "project_id": 7, "project": "orbit", "node": "mini",
+                        "name": "task-45", "status": "active", "power": "awake", "conn": null
+                    },
+                    {"id": 0, "name": "bogus", "status": "active"},
+                    {"id": 46, "name": "  ", "status": "active"}
                 ]),
                 "/projects" => serde_json::json!([{"id": 7, "name": "Orbit"}]),
                 other => panic!("unexpected path: {other}"),
@@ -1346,7 +1518,38 @@ mod tests {
             .await
             .expect("fleet");
         assert_eq!(fleet.nodes.len(), 2);
-        assert_eq!(fleet.instances.len(), 1);
+        // Connection targets keep the strict rule: active with a Station (awake or asleep).
+        let mut targets: Vec<_> = fleet
+            .instances
+            .iter()
+            .filter_map(|t| t.instance_id())
+            .collect();
+        targets.sort_unstable();
+        assert_eq!(targets, [42, 43]);
+        // The inventory holds every authorized record with a positive ID and a name.
+        let inventory: Vec<_> = fleet
+            .inventory
+            .iter()
+            .map(|r| (r.instance_id, r.availability))
+            .collect();
+        assert_eq!(
+            inventory,
+            [
+                (42, OrbitInstanceAvailability::Awake),
+                (43, OrbitInstanceAvailability::Sleeping),
+                (44, OrbitInstanceAvailability::Unavailable),
+                (45, OrbitInstanceAvailability::NoStation),
+            ]
+        );
+        let station_less = fleet.inventory_instance(45).expect("Station-less record");
+        assert_eq!(station_less.environment_id, None);
+        assert_eq!(station_less.node_name.as_deref(), Some("mini"));
+        assert_eq!(station_less.display_title(), "Orbit / task-45");
+        assert_eq!(
+            fleet.inventory_instance(44).map(|r| r.status.as_str()),
+            Some("failed")
+        );
+        assert!(fleet.inventory_instance(0).is_none());
         assert_eq!(
             fleet
                 .select_primary_agent_node(None)
@@ -1362,6 +1565,83 @@ mod tests {
             fleet
                 .find_by_server_id("env-inst-42")
                 .is_some_and(|t| t.is_instance())
+        );
+    }
+
+    #[test]
+    fn decode_instance_record_reports_availability_without_changing_targets() {
+        let row = |status: &str, power: &str, conn: Value| {
+            serde_json::json!({
+                "id": 7, "name": "main", "status": status, "power": power, "conn": conn
+            })
+        };
+        let station = serde_json::json!({"environment_id": "env-7", "url": "http://10.0.0.1:3800"});
+        let cases = [
+            (
+                row("active", "awake", station.clone()),
+                OrbitInstanceAvailability::Awake,
+                true,
+            ),
+            (
+                row("active", "asleep", station.clone()),
+                OrbitInstanceAvailability::Sleeping,
+                true,
+            ),
+            (
+                row("archived", "awake", station),
+                OrbitInstanceAvailability::Unavailable,
+                false,
+            ),
+            (
+                row("active", "awake", Value::Null),
+                OrbitInstanceAvailability::NoStation,
+                false,
+            ),
+            (
+                row(
+                    "active",
+                    "awake",
+                    serde_json::json!({"environment_id": "env-7", "url": "not a url"}),
+                ),
+                OrbitInstanceAvailability::NoStation,
+                false,
+            ),
+        ];
+        for (row, availability, connectable) in cases {
+            let record = decode_instance_record(&row, None).expect("record");
+            assert_eq!(record.availability, availability, "{row}");
+            assert_eq!(record.instance_id, 7);
+            assert_eq!(record.display_title(), "main");
+            assert_eq!(
+                decode_instance_target(&row, None).is_some(),
+                connectable,
+                "{row}"
+            );
+        }
+        assert!(
+            decode_instance_record(&serde_json::json!({"id": -3, "name": "x"}), None).is_none()
+        );
+    }
+
+    #[test]
+    fn decode_instance_inventory_dedupes_ids_and_sorts_by_node_then_title() {
+        let rows = vec![
+            serde_json::json!({"id": 3, "name": "b", "node": "mini", "status": "active"}),
+            serde_json::json!({"id": 2, "name": "z", "node": "beast", "status": "active"}),
+            serde_json::json!({"id": 1, "name": "a", "node": "mini", "status": "active"}),
+            serde_json::json!({"id": 2, "name": "dup", "node": "beast", "status": "active"}),
+        ];
+        let ids: Vec<_> = decode_instance_inventory(&rows, &Default::default())
+            .into_iter()
+            .map(|r| (r.instance_id, r.name))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                (2, "z".to_owned()),
+                (1, "a".to_owned()),
+                (3, "b".to_owned())
+            ]
         );
     }
 

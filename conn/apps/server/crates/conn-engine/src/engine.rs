@@ -3644,6 +3644,10 @@ impl Engine for SqliteEngine {
         Box::pin(async move { self.inner.read(|store| store.working_threads()).await })
     }
 
+    fn bound_folders(&self) -> BoxFuture<'_, Result<Vec<String>, String>> {
+        Box::pin(async move { self.inner.read(|store| store.bound_folders()).await })
+    }
+
     fn work_checkouts(&self) -> BoxFuture<'_, Result<Value, String>> {
         Box::pin(async move {
             self.inner

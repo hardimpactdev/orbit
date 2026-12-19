@@ -53,6 +53,8 @@ pub(crate) enum PaletteAction {
     ToggleSidebar,
     ToggleRightPanel,
     OpenPanel(RightPanelTab),
+    /// Mission Control's native Fleet view. Browsing it never connects to or wakes an Instance.
+    OpenFleet,
     SelectProject(String),
     OpenSettings,
 }
@@ -118,6 +120,12 @@ pub(crate) const BUILTIN_ACTIONS: &[ActionEntry] = &[
         keywords: "browser web preview right panel",
         shortcut: None,
         action: PaletteAction::OpenPanel(RightPanelTab::Browser),
+    },
+    ActionEntry {
+        title: "Open Fleet",
+        keywords: "fleet mission control nodes instances orbit hub",
+        shortcut: None,
+        action: PaletteAction::OpenFleet,
     },
     ActionEntry {
         title: "Open Settings",

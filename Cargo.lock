@@ -3589,6 +3589,7 @@ dependencies = [
  "laravel-rust",
  "laravel-rust-core",
  "orbit-extension",
+ "orbit-github-repository",
  "orbit-http",
  "orbit-proto",
  "reqwest",
@@ -3651,6 +3652,7 @@ dependencies = [
  "orbit-ext-ai-router",
  "orbit-extension",
  "orbit-gateway-operations",
+ "orbit-github-repository",
  "orbit-proto",
  "serde",
  "serde_json",
@@ -4115,6 +4117,20 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "orbit-github-repository"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "orbit-http",
+ "orbit-proto",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

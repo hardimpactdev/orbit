@@ -195,7 +195,7 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
     assert_eq!(commander.team_id, "9SVJ4SYB9B");
     assert_eq!(commander.certificate_class, "Developer ID Application");
     assert_eq!(commander.bundle, ApprovedBundle::ConnGpui);
-    assert_eq!(commander.bundle_name(), "Conn GPUI.app");
+    assert_eq!(commander.bundle_name(), "Commander.app");
     assert_eq!(commander.bundle_id(), "com.nckrtl.conn");
     assert_eq!(commander.executable_name(), "conn-app");
     assert_eq!(commander.source_commit_plist_key(), "OrbitSourceCommit");

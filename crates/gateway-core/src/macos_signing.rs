@@ -8,7 +8,7 @@
 //! Four closed release signing targets are operable under static Hub policy:
 //! - **Agent Station** ([`ReleaseTarget::AgentStation`], `Conn Server.app`, `.zip`,
 //!   `com.nckrtl.conn-server`)
-//! - **Commander** ([`ReleaseTarget::Commander`], `Conn GPUI.app`, `.zip`, `com.nckrtl.conn`,
+//! - **Commander** ([`ReleaseTarget::Commander`], `Commander.app`, `.zip`, `com.nckrtl.conn`,
 //!   exact four flat helpers `conn-browser-panel`, `conn-database-helper`, `conn-cef-helper`, and
 //!   `conn-cef-renderer` with `com.apple.security.cs.allow-jit` restricted exclusively to
 //!   `conn-cef-renderer`, Library Validation enabled everywhere, and gated strictly on a
@@ -222,7 +222,7 @@ pub enum ReleaseTarget {
     /// Agent Station (`Conn Server.app`, `com.nckrtl.conn-server`, no nested helpers) — operable
     /// `.app` release target.
     AgentStation,
-    /// Commander (`Conn GPUI.app`, `com.nckrtl.conn`, exact 4-helper set: `conn-browser-panel`,
+    /// Commander (`Commander.app`, `com.nckrtl.conn`, exact 4-helper set: `conn-browser-panel`,
     /// `conn-database-helper`, `conn-cef-helper`, and `conn-cef-renderer` with `allow-jit` only on
     /// `conn-cef-renderer`) — operable `.app` release target gated on a Hub-verified
     /// [`SignedCefRuntimeBinding`].
@@ -276,7 +276,7 @@ pub struct ApprovedPolicy {
     pub developer_id_ca_oid: &'static str,
     /// Required Apple Developer ID Application leaf OID.
     pub developer_id_application_oid: &'static str,
-    /// Approved protocol bundle identity (`Conn Server.app` or `Conn GPUI.app`).
+    /// Approved protocol bundle identity (`Conn Server.app`, `Commander.app`, `Orbit Agent.app`, or `Orbit.app`).
     pub bundle: ApprovedBundle,
     /// Exact approved nested helpers signed inside-out before the outer `.app`.
     pub helpers: &'static [ApprovedHelper],

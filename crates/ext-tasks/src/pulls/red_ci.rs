@@ -11,13 +11,12 @@ use orbit_extension::{
 };
 use orbit_proto::instance_check::Commit;
 
-use crate::{
-    github::{CheckRun, CommitStatus, PullRequest},
-    merge::{
-        self, Repository, TASKS, connected_repository, github_error, queued, resolve_services,
-    },
-    repairs::Shared,
+use super::{
+    Repository, TASKS, connected_repository, enabled, github_error, queued,
+    repairs::{self, Shared},
+    resolve_services,
 };
+use crate::github::{CheckRun, CommitStatus, PullRequest};
 
 /// The only App whose check runs count for red CI, as for the Required check.
 const CHECK_APP: &str = "github-actions";
@@ -27,11 +26,11 @@ pub(super) const DISPATCH: &str = "tasks.feedback_dispatch";
 
 /// Gateway-owned repository allowlist for GitHub feedback, keyed by stable account ID.
 #[derive(Clone, Debug, Default)]
-pub(super) struct TrustedReviewers(BTreeMap<String, Option<BTreeSet<u64>>>);
+pub(crate) struct TrustedReviewers(BTreeMap<String, Option<BTreeSet<u64>>>);
 
 impl TrustedReviewers {
     /// Loads `owner/repo:id,id;owner/repo:id`. Invalid or duplicate entries disable their repository.
-    pub(super) fn from_env(env: &Env) -> Self {
+    pub(crate) fn from_env(env: &Env) -> Self {
         let Some(value) = env.get::<String>(TRUSTED_REVIEWERS_ENV) else {
             return Self::default();
         };
@@ -120,7 +119,7 @@ pub(super) struct Failing<'a> {
 impl Failing<'_> {
     /// A job of its own, not a summary of other jobs, that finished red.
     pub(super) fn concrete(&self) -> bool {
-        !crate::repairs::aggregate(self.name) && self.conclusion != UNFINISHED
+        !repairs::aggregate(self.name) && self.conclusion != UNFINISHED
     }
 }
 
@@ -170,13 +169,13 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
         Shared::Own
     } else {
         let refusal = reviews.admission_refusal(red.task).await?;
-        crate::repairs::hold(&*host, &red, &failing, refusal.as_deref()).await?
+        repairs::hold(&*host, &red, &failing, refusal.as_deref()).await?
     };
     let released = match shared {
         Shared::Own => false,
         Shared::Held(hold) => {
             reviews
-                .set_admission_refusal(red.task, Some(crate::repairs::MAIN_RED.to_owned()))
+                .set_admission_refusal(red.task, Some(repairs::MAIN_RED.to_owned()))
                 .await?;
             tracing::info!(task = red.task, pr = red.number, "{hold}");
             return Ok(Red::Held);
@@ -407,7 +406,7 @@ pub(super) async fn handle(
 
 async fn apply(project: i64, number: u64, feedback: GitHubFeedback) -> HostResult<bool> {
     let (host, reviews) = resolve_services().await?;
-    merge::enabled(&*host).await?;
+    enabled(&*host).await?;
     let matches = reviews
         .published_tasks(project, TaskPublicationMatch::Number(number))
         .await?;
@@ -416,7 +415,7 @@ async fn apply(project: i64, number: u64, feedback: GitHubFeedback) -> HostResul
     };
     let task = *task;
     let lock = host.lock(TASKS, &task.to_string()).await?;
-    merge::enabled(&*host).await?;
+    enabled(&*host).await?;
     let Some(branch) = reviews
         .branch(&*host, task)
         .await?

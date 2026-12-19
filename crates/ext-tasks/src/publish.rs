@@ -132,9 +132,16 @@ pub(crate) fn schedule(host: Arc<dyn Host>, task: i64) {
                     let _ = crate::park::consider(&host, task).await;
                     return Err(error);
                 }
-                // Checks can finish before GitHub returns the PR and Tasks records its publication.
-                if let Ok(queue) = laravel::resolve::<dyn TaskMergeQueue>().await {
-                    queue.task_published(task).await?;
+                // Checks can finish before GitHub returns the PR and Tasks records its publication. A failed GitHub read
+                // leaves the pull request to the next event or reconciliation tick; the waiting task still parks.
+                if let Ok(queue) = laravel::resolve::<dyn TaskMergeQueue>().await
+                    && let Err(error) = queue.task_published(task).await
+                {
+                    tracing::warn!(
+                        task,
+                        code = error.code,
+                        "The merge queue could not look at the publication"
+                    );
                 }
                 // After the merge queue looked, so a merge round it starts holds the task lock first and nothing parks.
                 crate::park::consider(&host, task).await?;

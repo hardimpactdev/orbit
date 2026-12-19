@@ -18,18 +18,6 @@ fn database_error(_: laravel::Error) -> Refusal {
     )
 }
 
-pub(super) async fn contains(project: i64, task: i64) -> HostResult<bool> {
-    Ok(default_connection()
-        .map_err(database_error)?
-        .query("SELECT 1 FROM factory_dependency_merges WHERE project_id = ?1 AND task_id = ?2")
-        .bind(project)
-        .bind(task)
-        .scalar::<i64>()
-        .await
-        .map_err(database_error)?
-        .is_some())
-}
-
 pub(super) async fn group(project: i64, task: i64) -> HostResult<Vec<i64>> {
     default_connection()
         .map_err(database_error)?

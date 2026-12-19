@@ -12,6 +12,8 @@ pub(crate) mod thread_menu;
 pub(crate) mod tree;
 
 use conn_contract::{ProjectIconColor, ProjectProjectIcon};
+use conn_desktop::orbit::projects::{OrbitProjectIcon, ProjectIconColor as OrbitIconColor};
+use conn_desktop::orbit::{ProjectIconFace, project_icon_face};
 use conn_state::{HubProject, HubProjectIcon, OrbitFiling, ProjectShell, ShellState};
 use conn_theme::{Rgba, Tokens, color_mix_srgb};
 use gpui_kit::{Div, ParentElement as _, Styled as _, div, px};
@@ -19,132 +21,100 @@ use gpui_kit::{Div, ParentElement as _, Styled as _, div, px};
 use crate::icons;
 use crate::theme::{hsla, hsla_alpha};
 
-/// Conn's canonical 18-color project identity palette order
-/// (`packages/shared/src/projectIdentity.ts`: `ProjectIconColor.literals`).
-const PROJECT_COLOR_ORDER: [ProjectIconColor; 18] = [
-    ProjectIconColor::Gray,
-    ProjectIconColor::Red,
-    ProjectIconColor::Orange,
-    ProjectIconColor::Amber,
-    ProjectIconColor::Yellow,
-    ProjectIconColor::Lime,
-    ProjectIconColor::Green,
-    ProjectIconColor::Emerald,
-    ProjectIconColor::Teal,
-    ProjectIconColor::Cyan,
-    ProjectIconColor::Sky,
-    ProjectIconColor::Blue,
-    ProjectIconColor::Indigo,
-    ProjectIconColor::Violet,
-    ProjectIconColor::Purple,
-    ProjectIconColor::Fuchsia,
-    ProjectIconColor::Pink,
-    ProjectIconColor::Rose,
-];
-
-/// Derives Conn's 2-character uppercase project monogram (`projectIdentity.ts`).
-///
-/// Mirrors `projectMonogram` in `packages/shared/src/projectIdentity.ts`:
-/// - Splits into alphanumeric words; returns `"PR"` if none.
-/// - Takes the first character of the first word, plus:
-///   1. the first digit in the rest of the first word (e.g. `"t3code"` -> `"T3"`), or
-///   2. the first character of the last word when there are multiple words
-///      (e.g. `"conn-gpui"` -> `"CG"`), or
-///   3. the last character of the single word (e.g. `"render"` -> `"RR"`).
+/// Maps a Project icon color to a theme-derived [`Rgba`] using only `conn_theme::Tokens` (and
+/// sRGB mixes between them; zero hex literals).
 #[must_use]
-pub(crate) fn project_monogram(project_name: &str) -> String {
-    let words: Vec<&str> = project_name
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect();
-
-    let Some(first_word) = words.first() else {
-        return "PR".to_owned();
-    };
-
-    let mut glyphs = first_word.chars();
-    let Some(first) = glyphs.next() else {
-        return "PR".to_owned();
-    };
-
-    let rest: Vec<char> = glyphs.collect();
-    let second = rest
-        .iter()
-        .copied()
-        .find(|c| c.is_numeric())
-        .or_else(|| {
-            if words.len() > 1 {
-                words.last().and_then(|w| w.chars().next())
-            } else {
-                rest.last().copied()
-            }
-        })
-        .unwrap_or(first);
-
-    let mut out = String::with_capacity(2);
-    for ch in first.to_uppercase().chain(second.to_uppercase()).take(2) {
-        out.push(ch);
-    }
-    out
-}
-
-/// Deterministically hashes `project_name` onto Conn's 18-color `ProjectIconColor`
-/// palette (`packages/shared/src/projectIdentity.ts`).
-#[must_use]
-pub(crate) fn project_identity_color(project_name: &str) -> ProjectIconColor {
-    let trimmed = project_name.trim().to_ascii_lowercase();
-    let seed = if trimmed.is_empty() {
-        "project"
-    } else {
-        trimmed.as_str()
-    };
-
-    let mut index: usize = 0;
-    for ch in seed.chars() {
-        index = (index.wrapping_mul(31).wrapping_add(ch as usize)) % PROJECT_COLOR_ORDER.len();
-    }
-    PROJECT_COLOR_ORDER[index]
-}
-
-/// Maps a [`ProjectIconColor`] to a theme-derived [`Rgba`] using only
-/// `conn_theme::Tokens` (and sRGB mixes between them; zero hex literals).
-#[must_use]
-pub(crate) fn project_icon_color(color: ProjectIconColor, tokens: &Tokens) -> Rgba {
+pub(crate) fn project_icon_color(color: OrbitIconColor, tokens: &Tokens) -> Rgba {
     match color {
-        ProjectIconColor::Gray => tokens.sidebar_muted_foreground,
-        ProjectIconColor::Red => tokens.destructive,
-        ProjectIconColor::Rose => color_mix_srgb(tokens.destructive, 0.78, tokens.foreground),
-        ProjectIconColor::Pink => color_mix_srgb(tokens.destructive, 0.70, tokens.info_foreground),
-        ProjectIconColor::Orange => color_mix_srgb(tokens.warning, 0.65, tokens.destructive),
-        ProjectIconColor::Amber => tokens.warning,
-        ProjectIconColor::Yellow => tokens.warning_foreground,
-        ProjectIconColor::Lime => {
+        OrbitIconColor::Gray => tokens.sidebar_muted_foreground,
+        OrbitIconColor::Red => tokens.destructive,
+        OrbitIconColor::Rose => color_mix_srgb(tokens.destructive, 0.78, tokens.foreground),
+        OrbitIconColor::Pink => color_mix_srgb(tokens.destructive, 0.70, tokens.info_foreground),
+        OrbitIconColor::Orange => color_mix_srgb(tokens.warning, 0.65, tokens.destructive),
+        OrbitIconColor::Amber => tokens.warning,
+        OrbitIconColor::Yellow => tokens.warning_foreground,
+        OrbitIconColor::Lime => {
             color_mix_srgb(tokens.success_foreground, 0.60, tokens.warning_foreground)
         }
-        ProjectIconColor::Green | ProjectIconColor::Emerald => tokens.success_foreground,
-        ProjectIconColor::Teal => {
+        OrbitIconColor::Green | OrbitIconColor::Emerald => tokens.success_foreground,
+        OrbitIconColor::Teal => {
             color_mix_srgb(tokens.success_foreground, 0.55, tokens.info_foreground)
         }
-        ProjectIconColor::Cyan => {
+        OrbitIconColor::Cyan => {
             color_mix_srgb(tokens.info_foreground, 0.65, tokens.success_foreground)
         }
-        ProjectIconColor::Sky | ProjectIconColor::Blue => tokens.info_foreground,
-        ProjectIconColor::Indigo => {
-            color_mix_srgb(tokens.info_foreground, 0.72, tokens.destructive)
-        }
-        ProjectIconColor::Violet | ProjectIconColor::Purple => {
+        OrbitIconColor::Sky | OrbitIconColor::Blue => tokens.info_foreground,
+        OrbitIconColor::Indigo => color_mix_srgb(tokens.info_foreground, 0.72, tokens.destructive),
+        OrbitIconColor::Violet | OrbitIconColor::Purple => {
             color_mix_srgb(tokens.info_foreground, 0.52, tokens.destructive)
         }
-        ProjectIconColor::Fuchsia => {
-            color_mix_srgb(tokens.destructive, 0.60, tokens.info_foreground)
-        }
+        OrbitIconColor::Fuchsia => color_mix_srgb(tokens.destructive, 0.60, tokens.info_foreground),
     }
 }
 
-/// Deterministically picks a theme-derived accent color for a project's monogram badge.
+/// Conn's wire color as the shared rules' color; both name the same 18 colors.
+fn orbit_color(color: ProjectIconColor) -> OrbitIconColor {
+    match color {
+        ProjectIconColor::Gray => OrbitIconColor::Gray,
+        ProjectIconColor::Red => OrbitIconColor::Red,
+        ProjectIconColor::Orange => OrbitIconColor::Orange,
+        ProjectIconColor::Amber => OrbitIconColor::Amber,
+        ProjectIconColor::Yellow => OrbitIconColor::Yellow,
+        ProjectIconColor::Lime => OrbitIconColor::Lime,
+        ProjectIconColor::Green => OrbitIconColor::Green,
+        ProjectIconColor::Emerald => OrbitIconColor::Emerald,
+        ProjectIconColor::Teal => OrbitIconColor::Teal,
+        ProjectIconColor::Cyan => OrbitIconColor::Cyan,
+        ProjectIconColor::Sky => OrbitIconColor::Sky,
+        ProjectIconColor::Blue => OrbitIconColor::Blue,
+        ProjectIconColor::Indigo => OrbitIconColor::Indigo,
+        ProjectIconColor::Violet => OrbitIconColor::Violet,
+        ProjectIconColor::Purple => OrbitIconColor::Purple,
+        ProjectIconColor::Fuchsia => OrbitIconColor::Fuchsia,
+        ProjectIconColor::Pink => OrbitIconColor::Pink,
+        ProjectIconColor::Rose => OrbitIconColor::Rose,
+    }
+}
+
+/// The face an Orbit Project from the Hub shows: [`project_icon_face`] of its name, slug and
+/// icon, so a cleared icon falls back to its label's monogram exactly as on iPhone.
 #[must_use]
-pub(crate) fn project_monogram_color(project_name: &str, tokens: &Tokens) -> Rgba {
-    project_icon_color(project_identity_color(project_name), tokens)
+pub(crate) fn hub_project_face(project: &HubProject) -> ProjectIconFace {
+    let icon = project.icon.as_ref().map(|icon| match icon {
+        HubProjectIcon::Lucide { name, color } => OrbitProjectIcon::Lucide {
+            name: name.clone(),
+            color: orbit_color(*color),
+        },
+        HubProjectIcon::Emoji(emoji) => OrbitProjectIcon::Emoji {
+            emoji: emoji.clone(),
+        },
+        HubProjectIcon::Monogram { text, color } => OrbitProjectIcon::Monogram {
+            text: text.clone(),
+            color: orbit_color(*color),
+        },
+    });
+    project_icon_face(&project.name, &project.slug, icon.as_ref())
+}
+
+/// The face a Conn project shows: its explicit `project_icon` override, else its title's
+/// monogram ([`project_icon_face`]).
+#[must_use]
+pub(crate) fn conn_project_face(project: &ProjectShell) -> ProjectIconFace {
+    let icon = match &project.project_icon {
+        Some(Some(ProjectProjectIcon::Monogram(m))) => Some(OrbitProjectIcon::Monogram {
+            text: m.text.clone(),
+            color: orbit_color(m.color),
+        }),
+        Some(Some(ProjectProjectIcon::Lucide(l))) => Some(OrbitProjectIcon::Lucide {
+            name: l.name.clone(),
+            color: orbit_color(l.color),
+        }),
+        Some(Some(ProjectProjectIcon::Emoji(e))) => Some(OrbitProjectIcon::Emoji {
+            emoji: e.emoji.clone(),
+        }),
+        _ => None,
+    };
+    project_icon_face(&project.title, "", icon.as_ref())
 }
 
 /// Renders Conn's tinted project monogram tile (`ProjectMonogram.tsx`).
@@ -174,29 +144,22 @@ pub(crate) fn render_project_monogram_badge(text: &str, accent: Rgba, size_px: f
         .child(text.to_owned())
 }
 
-/// Renders Conn's automatic project monogram for a project name (`ProjectMonogram.tsx`).
+/// Renders the shared automatic monogram of a label that names no Project of its own (a
+/// Station filing's slug, `No project`, `New`).
 #[must_use]
-pub(crate) fn render_project_monogram(project_name: &str, size_px: f32, tokens: &Tokens) -> Div {
-    let text = project_monogram(project_name);
-    let accent = project_monogram_color(project_name, tokens);
-    render_project_monogram_badge(&text, accent, size_px)
+pub(crate) fn render_project_monogram(label: &str, size_px: f32, tokens: &Tokens) -> Div {
+    render_icon_face(&project_icon_face(label, "", None), size_px, tokens)
 }
 
-/// One project icon face, from a Conn project or an Orbit Project.
-#[derive(Clone, Copy)]
-enum IconFace<'a> {
-    Monogram(&'a str, ProjectIconColor),
-    Lucide(&'a str, ProjectIconColor),
-    Emoji(&'a str),
-}
-
-fn render_icon_face(face: IconFace<'_>, size_px: f32, tokens: &Tokens) -> Div {
+/// Renders one shared [`ProjectIconFace`] with native theme colors and Superhero SVG icons.
+#[must_use]
+pub(crate) fn render_icon_face(face: &ProjectIconFace, size_px: f32, tokens: &Tokens) -> Div {
     match face {
-        IconFace::Monogram(text, color) => {
-            render_project_monogram_badge(text, project_icon_color(color, tokens), size_px)
+        ProjectIconFace::Monogram { text, color } => {
+            render_project_monogram_badge(text, project_icon_color(*color, tokens), size_px)
         }
-        IconFace::Lucide(name, color) => {
-            let accent = project_icon_color(color, tokens);
+        ProjectIconFace::Lucide { name, color } => {
+            let accent = project_icon_color(*color, tokens);
             let path = icons::project_lucide_concept(name);
             div()
                 .flex()
@@ -206,7 +169,7 @@ fn render_icon_face(face: IconFace<'_>, size_px: f32, tokens: &Tokens) -> Div {
                 .flex_shrink_0()
                 .child(icons::concept(path, size_px, hsla(accent)))
         }
-        IconFace::Emoji(emoji) => {
+        ProjectIconFace::Emoji(emoji) => {
             let font_size_px = (size_px * 0.80).max(10.0);
             div()
                 .flex()
@@ -216,39 +179,15 @@ fn render_icon_face(face: IconFace<'_>, size_px: f32, tokens: &Tokens) -> Div {
                 .flex_shrink_0()
                 .text_size(px(font_size_px))
                 .line_height(px(size_px))
-                .child(emoji.to_owned())
+                .child(emoji.clone())
         }
     }
 }
 
-/// Renders Conn's `ProjectFavicon` (`ProjectFavicon.tsx`): respects explicit
-/// `project_icon` overrides (monogram, Lucide/superhero icon, emoji) and falls
-/// back to the automatic monogram derived from `project.title`.
+/// Renders Conn's `ProjectFavicon` (`ProjectFavicon.tsx`) for a Conn project.
 #[must_use]
 pub(crate) fn render_project_favicon(project: &ProjectShell, size_px: f32, tokens: &Tokens) -> Div {
-    let face = match &project.project_icon {
-        Some(Some(ProjectProjectIcon::Monogram(m))) => Some(IconFace::Monogram(&m.text, m.color)),
-        Some(Some(ProjectProjectIcon::Lucide(l))) => Some(IconFace::Lucide(&l.name, l.color)),
-        Some(Some(ProjectProjectIcon::Emoji(e))) => Some(IconFace::Emoji(&e.emoji)),
-        _ => None,
-    };
-    match face {
-        Some(face) => render_icon_face(face, size_px, tokens),
-        None => render_project_monogram(&project.title, size_px, tokens),
-    }
-}
-
-/// Renders an Orbit Project's icon from the Hub, else the monogram of its name. Kept apart from
-/// [`render_project_favicon`]: a Conn project's own icon never stands in for an Orbit Project.
-#[must_use]
-pub(crate) fn render_hub_project_icon(project: &HubProject, size_px: f32, tokens: &Tokens) -> Div {
-    let face = match &project.icon {
-        Some(HubProjectIcon::Monogram { text, color }) => IconFace::Monogram(text, *color),
-        Some(HubProjectIcon::Lucide { name, color }) => IconFace::Lucide(name, *color),
-        Some(HubProjectIcon::Emoji(emoji)) => IconFace::Emoji(emoji),
-        None => return render_project_monogram(project.label(), size_px, tokens),
-    };
-    render_icon_face(face, size_px, tokens)
+    render_icon_face(&conn_project_face(project), size_px, tokens)
 }
 
 /// The project a thread shows, for its sidebar row, menu and hover card. One resolution, so they
@@ -294,41 +233,117 @@ impl<'a> ThreadProject<'a> {
         self.label().unwrap_or("No project")
     }
 
-    /// The project's icon: the Hub's Orbit Project icon or its name's monogram, the Conn
-    /// project's icon, else the "No project" monogram.
+    /// The project's face ([`project_icon_face`]): the Hub's Orbit Project icon or its label's
+    /// monogram, the Conn project's icon, else the "No project" monogram.
+    #[must_use]
+    pub(crate) fn face(&self) -> ProjectIconFace {
+        match self {
+            Self::Conn(project) => conn_project_face(project),
+            Self::Orbit(OrbitFiling::Hub(project)) => hub_project_face(project),
+            Self::Orbit(_) | Self::None => project_icon_face(self.name(), "", None),
+        }
+    }
+
+    /// The project's icon, rendered from [`Self::face`].
     #[must_use]
     pub(crate) fn favicon(&self, size_px: f32, tokens: &Tokens) -> Div {
-        match self {
-            Self::Conn(project) => render_project_favicon(project, size_px, tokens),
-            Self::Orbit(OrbitFiling::Hub(project)) => {
-                render_hub_project_icon(project, size_px, tokens)
-            }
-            Self::Orbit(_) | Self::None => render_project_monogram(self.name(), size_px, tokens),
-        }
+        render_icon_face(&self.face(), size_px, tokens)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use conn_contract::ProjectIconColor;
+    use conn_desktop::orbit::projects::ProjectIconColor as OrbitIconColor;
+    use conn_desktop::orbit::{ProjectIconFace, project_icon_face};
+    use conn_state::{HubProject, HubProjectIcon};
 
-    use super::{project_identity_color, project_monogram};
+    use super::{conn_project_face, hub_project_face};
 
+    fn hub(name: &str, slug: &str, icon: Option<HubProjectIcon>) -> HubProject {
+        HubProject {
+            id: 7,
+            slug: slug.to_owned(),
+            name: name.to_owned(),
+            icon,
+        }
+    }
+
+    /// A Hub Project's face is the shared rules' face for its name, slug and icon, so the Mac
+    /// sidebar draws what iPhone draws.
     #[test]
-    fn project_monogram_matches_conn_identity_rules() {
-        assert_eq!(project_monogram("render"), "RR");
-        assert_eq!(project_monogram("conn"), "CN");
-        assert_eq!(project_monogram("conn-gpui"), "CG");
-        assert_eq!(project_monogram("conn-server"), "CS");
-        assert_eq!(project_monogram("hello-rust"), "HR");
-        assert_eq!(project_monogram("orbit"), "OT");
-        assert_eq!(project_monogram("t3code"), "T3");
-        assert_eq!(project_monogram("a"), "AA");
-        assert_eq!(project_monogram("   "), "PR");
+    fn sidebar_renders_shared_hub_project_icon_face() {
+        for (name, slug) in [
+            ("conn-gpui", "cg"),
+            ("", "t3code"),
+            ("Ｃｏｎｎ", "conn"),
+            ("   ", ""),
+        ] {
+            assert_eq!(
+                hub_project_face(&hub(name, slug, None)),
+                project_icon_face(name, slug, None),
+                "{name:?}/{slug:?}"
+            );
+        }
+        assert_eq!(
+            hub_project_face(&hub("", "t3code", None)),
+            ProjectIconFace::Monogram {
+                text: "T3".to_owned(),
+                color: conn_desktop::orbit::monogram::project_identity_color("t3code"),
+            },
+            "an unnamed Project falls back to its slug"
+        );
+        assert_eq!(
+            hub_project_face(&hub(
+                "Acme",
+                "acme",
+                Some(HubProjectIcon::Lucide {
+                    name: "rocket".to_owned(),
+                    color: ProjectIconColor::Teal,
+                })
+            )),
+            ProjectIconFace::Lucide {
+                name: "rocket".to_owned(),
+                color: OrbitIconColor::Teal,
+            }
+        );
+        assert_eq!(
+            hub_project_face(&hub(
+                "Acme",
+                "acme",
+                Some(HubProjectIcon::Emoji("🚀".to_owned()))
+            )),
+            ProjectIconFace::Emoji("🚀".to_owned())
+        );
+        assert_eq!(
+            hub_project_face(&hub(
+                "Acme",
+                "acme",
+                Some(HubProjectIcon::Monogram {
+                    text: "AX".to_owned(),
+                    color: ProjectIconColor::Rose,
+                })
+            )),
+            ProjectIconFace::Monogram {
+                text: "AX".to_owned(),
+                color: OrbitIconColor::Rose,
+            }
+        );
     }
 
     #[test]
-    fn project_identity_color_matches_conn_hash() {
-        assert_eq!(project_identity_color("conn"), ProjectIconColor::Yellow);
+    fn conn_project_face_falls_back_to_the_shared_monogram() {
+        let project: conn_state::ProjectShell = serde_json::from_value(serde_json::json!({
+            "id": "p", "title": "conn", "workspaceRoot": "/w", "defaultModelSelection": null,
+            "scripts": [], "createdAt": "x", "updatedAt": "x",
+        }))
+        .expect("project");
+        assert_eq!(
+            conn_project_face(&project),
+            ProjectIconFace::Monogram {
+                text: "CN".to_owned(),
+                color: OrbitIconColor::Yellow,
+            }
+        );
     }
 }

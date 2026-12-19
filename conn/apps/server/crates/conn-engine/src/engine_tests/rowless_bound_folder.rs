@@ -530,8 +530,9 @@ async fn rowless_bound_folder_pull_request_sync_is_refused_without_a_false_chang
     let sync = |id: &str, branch: Value| {
         json!({"type": "thread.pull-request.sync", "commandId": id, "threadId": "t1",
             "projectId": ROWLESS, "snapshotSequence": sequence,
+            // A bound thread's write names its folder (7D-8b), as the link sweep sends it.
             "expected": {"workspaceRoot": folder, "branch": branch, "worktreePath": null,
-                "linkedPullRequest": null, "branchPullRequest": null},
+                "linkedPullRequest": null, "branchPullRequest": null, "folderPath": folder},
             "branchPullRequest": {"projectId": ROWLESS, "repository": "o/r", "number": 1,
                 "url": "https://github.com/o/r/pull/1"}})
     };

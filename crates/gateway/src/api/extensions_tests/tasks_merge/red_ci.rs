@@ -30,7 +30,7 @@ fn repair_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
 /// The first conclusive CI result Factory kept for `task`: its head, outcome and first red check.
 async fn first_ci(task: i64) -> Option<(String, String, Option<String>)> {
     let row =
-        db::sql("SELECT head_sha, outcome, first_check FROM factory_first_ci WHERE task_id = ?1")
+        db::sql("SELECT head_sha, outcome, first_check FROM task_first_ci WHERE task_id = ?1")
             .unwrap()
             .bind(task)
             .select_one()
@@ -60,7 +60,7 @@ async fn rounds_settled(app: &Application, tasks: &[i64]) {
 /// The shared repairs as `(check_name, base_sha, task_id, finished)`, oldest first.
 async fn repairs() -> Vec<(String, String, i64, bool)> {
     db::sql(
-        "SELECT check_name, base_sha, task_id, finished_at IS NOT NULL FROM factory_main_repairs ORDER BY id",
+        "SELECT check_name, base_sha, task_id, finished_at IS NOT NULL FROM task_main_repairs ORDER BY id",
     )
     .unwrap()
     .select()
@@ -91,7 +91,7 @@ fn failure(name: &'static str) -> ActionsRun {
 #[tokio::test]
 async fn a_red_ci_brief_shows_bounded_redacted_log_tails_and_notes_a_log_github_does_not_give() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+    let app = merge_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
     app.scope(async || {
         let s = state(&app).await;
         let task = red_ci_task(&s, &github).await;
@@ -159,7 +159,7 @@ async fn a_red_ci_brief_shows_bounded_redacted_log_tails_and_notes_a_log_github_
 async fn red_ci_the_base_branch_shares_waits_for_one_shared_repair_instead_of_a_round_per_pull_request()
  {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
     app.scope(async || {
         let s = state(&app).await;
         let tasks = feedback_group(&s, &github).await.map(|(task, _)| task);
@@ -193,7 +193,7 @@ async fn red_ci_the_base_branch_shares_waits_for_one_shared_repair_instead_of_a_
 
         // A shared repair task repairs its own red CI: its pull request is never held by a repair.
         db::sql(
-            "INSERT INTO factory_main_repairs (project_id, base_branch, base_sha, check_name, task_id, created_at)
+            "INSERT INTO task_main_repairs (project_id, base_branch, base_sha, check_name, task_id, created_at)
              SELECT project_id, 'main', ?2, 'fmt', id, CURRENT_TIMESTAMP FROM tasks WHERE id = ?1",
         )
         .unwrap()
@@ -259,7 +259,7 @@ async fn cancel_repair(app: &Application, s: &TestState, repair: i64) {
 #[tokio::test]
 async fn a_finished_repair_task_ends_its_repair_so_a_later_failure_opens_a_new_one() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
     app.scope(async || {
         let s = state(&app).await;
         let tasks = feedback_group(&s, &github).await.map(|(task, _)| task);
@@ -319,7 +319,7 @@ async fn a_finished_repair_task_ends_its_repair_so_a_later_failure_opens_a_new_o
             .statement()
             .await
             .unwrap();
-        crate::extensions::reconcile_runtime("factory").await;
+        crate::extensions::reconcile_runtime("tasks").await;
         assert!(repairs().await.iter().all(|repair| repair.3));
     })
     .await;
@@ -330,7 +330,7 @@ async fn a_finished_repair_task_ends_its_repair_so_a_later_failure_opens_a_new_o
 #[tokio::test]
 async fn pull_requests_held_by_an_ended_repair_wait_for_main_to_settle_then_merge_it() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
     app.scope(async || {
         let s = state(&app).await;
         let tasks = feedback_group(&s, &github).await.map(|(task, _)| task);
@@ -398,7 +398,7 @@ async fn pull_requests_held_by_an_ended_repair_wait_for_main_to_settle_then_merg
 #[tokio::test]
 async fn an_ended_repair_releases_the_pull_requests_once_main_is_green_without_a_tick() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
     app.scope(async || {
         let s = state(&app).await;
         let tasks = feedback_group(&s, &github).await.map(|(task, _)| task);
@@ -443,13 +443,12 @@ async fn an_ended_repair_releases_the_pull_requests_once_main_is_green_without_a
             assert_ne!(admission_refusal(&s, task).await, MAIN_RED);
         }
         // Green on main marks the ended repair resolved, so it no longer counts toward the cap.
-        let resolved: Option<String> =
-            db::sql("SELECT resolved_base_sha FROM factory_main_repairs")
-                .unwrap()
-                .scalar()
-                .await
-                .unwrap()
-                .flatten();
+        let resolved: Option<String> = db::sql("SELECT resolved_base_sha FROM task_main_repairs")
+            .unwrap()
+            .scalar()
+            .await
+            .unwrap()
+            .flatten();
         assert_eq!(resolved.as_deref(), Some(BASE));
     })
     .await;
@@ -460,7 +459,7 @@ async fn an_ended_repair_releases_the_pull_requests_once_main_is_green_without_a
 #[tokio::test]
 async fn a_failure_rerun_green_starts_one_round_for_a_new_commit() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+    let app = merge_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
     app.scope(async || {
         let s = state(&app).await;
         let task = red_ci_task(&s, &github).await;
@@ -494,7 +493,7 @@ async fn a_failure_rerun_green_starts_one_round_for_a_new_commit() {
         assert_eq!(subtasks(&s, task).await.len(), 1);
         assert_eq!(operations("tasks.feedback_dispatch").await.len(), 1);
         let failed: Option<String> =
-            db::sql("SELECT failed_sha FROM factory_pull_state WHERE pull_request = 61")
+            db::sql("SELECT failed_sha FROM task_pull_state WHERE pull_request = 61")
                 .unwrap()
                 .scalar()
                 .await
@@ -562,7 +561,7 @@ async fn assert_released(s: &TestState, tasks: &[i64]) {
 }
 
 async fn resolved_base_sha() -> Option<String> {
-    db::sql("SELECT resolved_base_sha FROM factory_main_repairs")
+    db::sql("SELECT resolved_base_sha FROM task_main_repairs")
         .unwrap()
         .scalar()
         .await
@@ -575,7 +574,7 @@ async fn resolved_base_sha() -> Option<String> {
 #[tokio::test]
 async fn a_check_main_skipped_releases_held_pull_requests_without_resetting_the_repair_cap() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
     app.scope(async || {
         let s = state(&app).await;
         let (tasks, repair) = held_group(&s, &github).await;
@@ -605,7 +604,7 @@ async fn a_check_main_skipped_releases_held_pull_requests_without_resetting_the_
 #[tokio::test]
 async fn a_held_pull_request_keeps_waiting_through_a_pending_rerun_and_a_failed_read_of_main() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
     app.scope(async || {
         let s = state(&app).await;
         let (tasks, repair) = held_group(&s, &github).await;
@@ -654,7 +653,7 @@ async fn a_held_pull_request_keeps_waiting_through_a_pending_rerun_and_a_failed_
 #[tokio::test]
 async fn a_repair_that_ended_while_the_gateway_was_down_releases_held_pull_requests_at_start() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
     app.scope(async || {
         let s = state(&app).await;
         let (tasks, repair) = held_group(&s, &github).await;
@@ -676,7 +675,7 @@ async fn a_repair_that_ended_while_the_gateway_was_down_releases_held_pull_reque
             .unwrap()
             .commits
             .insert(BASE, vec![("lint", "completed", Some("success"))]);
-        crate::extensions::reconcile_runtime("factory").await;
+        crate::extensions::reconcile_runtime("tasks").await;
         rounds_started(&s, &tasks).await;
         rounds_settled(&app, &tasks).await;
         assert_released(&s, &tasks).await;
@@ -690,7 +689,7 @@ async fn a_repair_that_ended_while_the_gateway_was_down_releases_held_pull_reque
 #[tokio::test]
 async fn a_red_ci_eviction_waits_for_its_destroyed_group_before_a_veto_round() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), any_round_node_order, Some(TRUSTED));
+    let app = merge_app_with(Arc::clone(&github), any_round_node_order, Some(TRUSTED));
     app.scope(async || {
         let s = state(&app).await;
         let tasks = feedback_group(&s, &github).await.map(|(task, _)| task);
@@ -763,7 +762,7 @@ async fn a_red_ci_eviction_waits_for_its_destroyed_group_before_a_veto_round() {
 #[tokio::test]
 async fn a_merge_group_eviction_of_a_green_head_starts_one_round_from_the_group_checks() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+    let app = merge_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
     app.scope(async || {
         let s = state(&app).await;
         let task = feedback_group(&s, &github).await[0].0;
@@ -816,7 +815,7 @@ async fn a_merge_group_eviction_of_a_green_head_starts_one_round_from_the_group_
 #[tokio::test]
 async fn red_ci_on_a_head_the_task_did_not_publish_opens_no_shared_repair() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
     app.scope(async || {
         let s = state(&app).await;
         let tasks = feedback_group(&s, &github).await.map(|(task, _)| task);
@@ -844,7 +843,7 @@ async fn red_ci_on_a_head_the_task_did_not_publish_opens_no_shared_repair() {
 #[tokio::test]
 async fn red_ci_on_a_draft_is_no_first_ci_result_and_its_promotion_records_the_first() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+    let app = merge_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
     app.scope(async || {
         let s = state(&app).await;
         let task = red_ci_task(&s, &github).await;
@@ -884,7 +883,7 @@ async fn oldest_red(s: &TestState) -> Value {
 #[tokio::test]
 async fn a_red_pull_request_closed_unmerged_leaves_the_open_snapshot_and_keeps_its_veto() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+    let app = merge_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
     app.scope(async || {
         let s = state(&app).await;
         let task = red_ci_task(&s, &github).await;
@@ -899,13 +898,12 @@ async fn a_red_pull_request_closed_unmerged_leaves_the_open_snapshot_and_keeps_i
         // The group's other red pull requests are the open red work now.
         let oldest = oldest_red(&s).await;
         assert!(oldest.is_i64() && oldest != json!(task), "{oldest}");
-        let row =
-            db::sql("SELECT failed_sha, open FROM factory_pull_state WHERE pull_request = 61")
-                .unwrap()
-                .select_one()
-                .await
-                .unwrap()
-                .unwrap();
+        let row = db::sql("SELECT failed_sha, open FROM task_pull_state WHERE pull_request = 61")
+            .unwrap()
+            .select_one()
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             (
                 row.try_get::<String>(0).unwrap(),

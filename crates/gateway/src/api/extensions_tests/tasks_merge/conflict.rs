@@ -53,7 +53,7 @@ async fn attention(task: i64, reason: Option<&str>) {
 #[tokio::test]
 async fn resolve_conflicts_refuses_unsafe_rounds_on_request_and_event_without_starting_work() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), conflict_node_order, None);
+    let app = merge_app_with(Arc::clone(&github), conflict_node_order, None);
     app.scope(async || {
         let s = state(&app).await;
         let (task, _) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
@@ -135,7 +135,7 @@ async fn resolve_conflicts_refuses_unsafe_rounds_on_request_and_event_without_st
 async fn resolve_conflicts_waits_for_finish_on_an_interactive_task_then_starts_the_automated_round()
 {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), conflict_node_order, None);
+    let app = merge_app_with(Arc::clone(&github), conflict_node_order, None);
     app.scope(async || {
         let s = state(&app).await;
         let (task, _) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
@@ -194,7 +194,7 @@ fn waking_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
 async fn resolve_conflicts_wakes_a_sleeping_task_instance_then_fetches_the_base_and_sends_one_turn()
 {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), waking_node_order, None);
+    let app = merge_app_with(Arc::clone(&github), waking_node_order, None);
     app.scope(async || {
         let s = state(&app).await;
         let (task, instance) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
@@ -298,7 +298,7 @@ fn refusing_node_order(kind: &str, params: &Value) -> Result<Value, ActionError>
 #[tokio::test]
 async fn resolve_conflicts_resumes_an_undelivered_turn_with_its_own_request_id() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), refusing_node_order, None);
+    let app = merge_app_with(Arc::clone(&github), refusing_node_order, None);
     app.scope(async || {
         let s = state(&app).await;
         let (task, _) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
@@ -431,7 +431,7 @@ fn moving_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
 #[tokio::test]
 async fn resolve_conflicts_repins_a_round_whose_base_was_never_fetched() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), moving_node_order, None);
+    let app = merge_app_with(Arc::clone(&github), moving_node_order, None);
     app.scope(async || {
         let s = state(&app).await;
         let (task, _) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
@@ -533,7 +533,7 @@ fn left_base_node_order(kind: &str, params: &Value) -> Result<Value, ActionError
 #[tokio::test]
 async fn resolve_conflicts_repins_a_round_saved_under_the_earlier_instruction() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), left_base_node_order, None);
+    let app = merge_app_with(Arc::clone(&github), left_base_node_order, None);
     app.scope(async || {
         let s = state(&app).await;
         let (task, _) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
@@ -583,7 +583,7 @@ async fn resolve_conflicts_repins_a_round_saved_under_the_earlier_instruction() 
 #[tokio::test]
 async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_changes() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), conflict_node_order, None);
+    let app = merge_app_with(Arc::clone(&github), conflict_node_order, None);
     app.scope(async || {
         let s = state(&app).await;
         let (task, instance) = conflict_task(&s, &github, Some(webhook::SECRET)).await;

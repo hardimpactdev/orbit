@@ -11,6 +11,7 @@ orbit-gateway-operations.workspace = true
 orbit-proto = { path = "../proto" }
 tracing.workspace = true
 orbit-extension = { path = "../extension" }
+orbit-github-repository = { path = "../github-repository" }
 orbit-ext-ai-router = { path = "../ext-ai-router" }
 axum.workspace = true
 chrono.workspace = true

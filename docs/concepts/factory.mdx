@@ -1,14 +1,14 @@
 ---
 title: "Factory"
-description: "Gateway extension for webhook-driven auto-merge, trusted feedback, dependency scanning, maintenance rounds, Docker Process CI runners, and task delivery insights."
+description: "Gateway extension for the auto_merge policy, dependency scanning, maintenance rounds, Docker Process CI runners, and task delivery insights."
 ---
 
 **Factory** (`factory`) is an Orbit [extension](/concepts/extensions) (depending on [`tasks`](/concepts/tasks) and [`ai-router`](/concepts/ai-router)) that closes the autonomous delivery loop on top of Tasks.
 
-Factory works on the part of the [task lifecycle](/concepts/tasks#task-lifecycle) after a task's pull request opens. The task stays `waiting_for_review` with its Instance alive until the pull request merges or closes, so Factory's merge queue and trusted feedback act on a task that can still take fixup rounds. The [publish and merge flow](/concepts/tasks#while-the-pull-request-is-open) shows each reaction.
+Factory works on the part of the [task lifecycle](/concepts/tasks#task-lifecycle) after a task's pull request opens. Tasks itself reacts to its open pull requests: red CI, trusted feedback and merge conflicts start fixup rounds whether or not Factory is on. Factory adds the `auto_merge` policy that lets a reviewed, green pull request join GitHub's merge queue. The [publish and merge flow](/concepts/tasks#while-the-pull-request-is-open) shows each reaction.
 
 <Note>
-Factory is being folded into [Tasks](/concepts/tasks). One tasks extension will own every reaction to its own open pull requests (merged, closed without merging, red CI, trusted feedback and merge conflicts), and `auto_merge` and `maintenance` stay separate per-Project settings.
+Factory is being folded into [Tasks](/concepts/tasks). Tasks already owns the reactions to its own open pull requests; `auto_merge` and `maintenance` will become Tasks Project settings.
 </Note>
 
 ## Project settings: `auto_merge` and `maintenance`
@@ -20,7 +20,9 @@ Configure autonomy per Project via extension-owned Project settings on [`project
 
 ## Webhook-driven auto-merge and authorship guard
 
-- **Webhook-driven:** Factory reacts to GitHub webhook events rather than polling CI in a loop.
+The merge queue belongs to Tasks. These rules apply to every task pull request, and with `auto_merge` on its admission to GitHub's merge queue:
+
+- **Webhook-driven:** The merge queue reacts to GitHub webhook events, and reads each open task pull request again every two minutes in case a delivery was lost.
 - **Authorship guard:** The merge queue verifies that every pull request was authored by the Orbit GitHub App before touching it, so outside pull requests are never modified or merged. A merged pull request completes its task (see [task lifecycle](/concepts/tasks#the-task-instance-lives-until-the-pull-request-merges)).
 - **Trusted feedback:** A `changes_requested` review or a `/fix` comment from an account on the repository's trusted list adds a fixup subtask to the task, withdraws its pull request from the merge queue, and wakes the task's Instance so its agents address the change and push to the same pull request.
 - **Merge conflicts:** When GitHub reports `mergeable: false` for a task pull request, the node fetches the pinned base commit and the task's implementer merges it in the task's Instance before a fresh reviewer reviews the result. Conflict rounds belong to Tasks and run with `auto_merge` off too (see [Resolve merge conflicts](/concepts/tasks#resolve-merge-conflicts)); a resolved conflict joins the merge queue only through the usual admission.
