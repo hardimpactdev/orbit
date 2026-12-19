@@ -681,7 +681,11 @@ fn session_contract() -> Value {
 /// `conn.environment_asleep`.
 static REFUSE_ISSUE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn contract_answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
+fn contract_answer(
+    host: &Host,
+    kind: &str,
+    params: &Value,
+) -> Result<Value, orbit_proto::ActionError> {
     match kind {
         action::CONN_SESSION_ISSUE if REFUSE_ISSUE.load(std::sync::atomic::Ordering::SeqCst) => {
             Err(orbit_proto::ActionError::coded(
@@ -699,18 +703,41 @@ fn contract_answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::Act
             .expect("seal the held token");
             Ok(json!({"session_id": "00000000-0000-4000-8000-000000000002", "sealed": sealed}))
         }
+        // The host Node's Technician issues through its installed Conn Server's CLI.
+        action::CONN_HOST_SESSION_ISSUE => {
+            let mut h = host.lock().unwrap();
+            if let Some(code) = h.refuse_issue {
+                return Err(orbit_proto::ActionError::coded(code, "the CLI failed"));
+            }
+            let subject = params["subject"].as_str().expect("subject").to_owned();
+            h.subjects.retain(|s| *s != subject);
+            h.subjects.push(subject);
+            let sealed = orbit_proto::seal::seal(
+                params["seal_to"]
+                    .as_str()
+                    .expect("the issue carries a seal key"),
+                br#"{"token":"fixture-token"}"#,
+            )
+            .expect("seal the held token");
+            Ok(json!({"session_id": "fixture-host-session", "sealed": sealed}))
+        }
         _ => answer(kind, params),
     }
 }
 
-/// What the scripted host Conn Server answers. Every value is synthetic.
+/// What the scripted host Conn Server answers, and what its node's Technician issues. Every value is synthetic.
+#[derive(Default)]
 struct HostScript {
-    /// The status of `POST /api/auth/pairing-token`; anything but 200 refuses with it.
-    pairing: u16,
-    /// The status of `POST /api/auth/clients/revoke`.
+    /// The status of `GET /api/auth/clients`, which the Gateway's admin session must pass before an issue; 0 is 200.
+    clients: u16,
+    /// The status of `POST /api/auth/clients/revoke`; 0 is 200.
     revoke: u16,
-    /// Labels it issued sessions for, listed by `GET /api/auth/clients`.
-    labels: Vec<String>,
+    /// Set: the node's Technician refuses to issue with this code.
+    refuse_issue: Option<&'static str>,
+    /// Subjects of the sessions it holds, listed by `GET /api/auth/clients`.
+    subjects: Vec<String>,
+    /// Requests to routes it does not serve, such as `/api/auth/pairing-token` and `/oauth/token`.
+    unserved: Vec<String>,
     /// Set: the next revoke signals `entered` and waits for `resume` before it answers.
     pause: Option<(
         futures::channel::oneshot::Sender<()>,
@@ -720,46 +747,27 @@ struct HostScript {
 
 type Host = Arc<std::sync::Mutex<HostScript>>;
 
-/// A host Conn Server on a local port that answers what [`HostScript`] says.
-async fn scripted_host() -> (String, Host) {
+/// Serves `host` on a local port.
+async fn scripted_host(host: &Host) -> String {
     use axum::{
         Json, Router,
         extract::State,
         routing::{get, post},
     };
-    let host: Host = Arc::new(std::sync::Mutex::new(HostScript {
-        pairing: 200,
-        revoke: 200,
-        labels: Vec::new(),
-        pause: None,
-    }));
-    let status = |code: u16| StatusCode::from_u16(code).expect("scripted status");
+    let status = |code: u16| {
+        StatusCode::from_u16(if code == 0 { 200 } else { code }).expect("scripted status")
+    };
     let app = Router::new()
         .route(
-            "/api/auth/pairing-token",
-            post(move |State(h): State<Host>, Json(body): Json<Value>| async move {
-                let mut h = h.lock().unwrap();
-                if h.pairing != 200 {
-                    return (status(h.pairing), Json(json!({"error": "scripted"})));
-                }
-                h.labels.push(body["label"].as_str().unwrap_or_default().to_owned());
-                (StatusCode::OK, Json(json!({"credential": "fixture-credential"})))
-            }),
-        )
-        .route(
-            "/oauth/token",
-            post(|| async { Json(json!({"access_token": "fixture-token", "token_type": "Bearer"})) }),
-        )
-        .route(
             "/api/auth/clients",
-            get(|State(h): State<Host>| async move {
+            get(move |State(h): State<Host>| async move {
                 let h = h.lock().unwrap();
                 let rows: Vec<Value> = h
-                    .labels
+                    .subjects
                     .iter()
-                    .map(|label| json!({"sessionId": "fixture-host-session", "client": {"label": label}}))
+                    .map(|subject| json!({"sessionId": "fixture-host-session", "subject": subject, "client": {"label": "fixture"}}))
                     .collect();
-                Json(Value::Array(rows))
+                (status(h.clients), Json(Value::Array(rows)))
             }),
         )
         .route(
@@ -771,20 +779,24 @@ async fn scripted_host() -> (String, Host) {
                     let _ = resume.await;
                 }
                 let mut h = h.lock().unwrap();
-                if h.revoke == 200 {
-                    h.labels.clear();
+                if h.revoke == 0 {
+                    h.subjects.clear();
                 }
                 (status(h.revoke), Json(json!({})))
             }),
         )
         .route("/api/auth/logout", post(|| async { Json(json!({})) }))
-        .with_state(Arc::clone(&host));
+        .fallback(|State(h): State<Host>, method: Method, uri: axum::http::Uri| async move {
+            h.lock().unwrap().unserved.push(format!("{method} {uri}"));
+            (StatusCode::NOT_FOUND, Json(json!({"error": "not served"})))
+        })
+        .with_state(Arc::clone(host));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
-    (format!("http://127.0.0.1:{port}"), host)
+    format!("http://127.0.0.1:{port}")
 }
 
 /// The handler's answer is one its shared definition documents: Conn's own decoder reads it as a documented success or
@@ -893,12 +905,16 @@ fn assert_contract(case: &str, status: StatusCode, actual: &Value, expected: &Va
 }
 
 /// The answers Conn's clients branch on, from the real handlers of both kinds of Conn Server (an Instance's, which
-/// issues in a `conn.session_hold` Operation, and a host Node's, which issues over HTTP in the request), match
+/// issues in a `conn.session_hold` Operation, and a host Node's, whose Technician issues during the request), match
 /// `contracts/conn-session.json`, and each documented status and code is in `docs/openapi.json`.
 #[test]
 fn held_session_answers_match_the_shared_contract_fixture() {
     let dir = tempfile::tempdir().unwrap();
-    let agent = Agent::new(contract_answer);
+    let host = Host::default();
+    let agent = Agent::new({
+        let host = Arc::clone(&host);
+        move |kind, params| contract_answer(&host, kind, params)
+    });
     let app = crate::app::testing_on_changed(
         &dir.path().join("gateway.db"),
         &Encrypter::generate_key(Cipher::Aes256Cbc),
@@ -984,8 +1000,8 @@ fn held_session_answers_match_the_shared_contract_fixture() {
         assert_contract("instance failed", status, &failed, &contract["failed"]);
         REFUSE_ISSUE.store(false, std::sync::atomic::Ordering::SeqCst);
 
-        // Host Node Conn Server on `dev`: issued over HTTP during the request.
-        let (url, host) = scripted_host().await;
+        // Host Node Conn Server on `dev`: issued by dev's Technician during the request.
+        let url = scripted_host(&host).await;
         let host_session = "/api/v1/conn/environments/env-host/session";
         let register = async |url: &str| {
             conn::upsert_node_env(
@@ -1017,7 +1033,8 @@ fn held_session_answers_match_the_shared_contract_fixture() {
         );
         drop(claim);
 
-        host.lock().unwrap().pairing = 401;
+        // The admin session that would revoke it is refused, so nothing is issued.
+        host.lock().unwrap().clients = 401;
         let (status, body) = get_as(TABLET, host_session).await;
         assert_contract(
             "host admin_session_expired",
@@ -1025,7 +1042,8 @@ fn held_session_answers_match_the_shared_contract_fixture() {
             &body,
             &contract["admin_session_expired"],
         );
-        host.lock().unwrap().pairing = 500;
+        host.lock().unwrap().clients = 0;
+        host.lock().unwrap().refuse_issue = Some("conn.session_failed");
         let (status, body) = get_as(TABLET, host_session).await;
         assert_contract(
             "host session_failed",
@@ -1033,7 +1051,7 @@ fn held_session_answers_match_the_shared_contract_fixture() {
             &body,
             &contract["session_failed"],
         );
-        host.lock().unwrap().pairing = 200;
+        host.lock().unwrap().refuse_issue = None;
 
         let closed = {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1064,7 +1082,7 @@ fn held_session_answers_match_the_shared_contract_fixture() {
             &body,
             &contract["unregister_revoke_failed"],
         );
-        host.lock().unwrap().revoke = 200;
+        host.lock().unwrap().revoke = 0;
 
         // Issuing waits on the node access claim the unregistration holds, so no request can land in this window;
         // the row is written directly, as an issue that raced the revoke would leave it.
@@ -1073,9 +1091,15 @@ fn held_session_answers_match_the_shared_contract_fixture() {
         host.lock().unwrap().pause = Some((entered, resume));
         let ((status, body), ()) = futures::join!(delete(), async {
             entered_rx.await.expect("the revoke reached the server");
-            conn::insert_node_issuing(DEV, "tablet", "fixture-late", Utc::now())
-                .await
-                .unwrap();
+            conn::insert_node_issuing(
+                DEV,
+                "tablet",
+                "fixture-late",
+                "orbit-held-0123456789abcdef0123456789abcdef",
+                Utc::now(),
+            )
+            .await
+            .unwrap();
             resume_tx.send(()).expect("the revoke waits");
         });
         assert_contract(
@@ -1092,6 +1116,11 @@ fn held_session_answers_match_the_shared_contract_fixture() {
         assert_eq!(
             (status, &body),
             (StatusCode::OK, &json!({"data": {"removed": true}}))
+        );
+        assert_eq!(
+            host.lock().unwrap().unserved,
+            Vec::<String>::new(),
+            "nothing minted over HTTP"
         );
     };
     laravel::testing::__run(app.scope(flow));

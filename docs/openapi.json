@@ -9745,7 +9745,7 @@
         "tags": [
           "Conn"
         ],
-        "description": "Returns the calling node's held bearer session for a host Node's or development Instance's Conn Server (`200 OK` with `Cache-Control: no-store`), or starts `conn.session_hold` (`202 Accepted`) to mint an Instance session. A host Node's session is issued over HTTP during the request: `409 conn.admin_session_expired` when that server refuses the Gateway's admin session, `409 conn.environment_unavailable` when it cannot be reached, and `502 conn.session_failed` when it fails to issue.",
+        "description": "Returns the calling node's held bearer session for a host Node's or development Instance's Conn Server (`200 OK` with `Cache-Control: no-store`), or starts `conn.session_hold` (`202 Accepted`) to mint an Instance session. A host Node's session is issued during the request by that node's Technician, through its installed Conn Server's CLI, never through a pairing link: `409 conn.admin_session_expired` when that server refuses the Gateway's admin session that would revoke it, `409 conn.environment_unavailable` when the server or the node's Technician cannot be reached or no Conn Server on the node serves the environment, and `502 conn.session_failed` when the Technician fails to issue.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ConnEnvironmentId"
@@ -9851,7 +9851,7 @@
                     }
                   },
                   "environment_unavailable": {
-                    "summary": "The Instance is not active, or the host server cannot be reached",
+                    "summary": "The Instance is not active, or the host server or its Technician cannot be reached",
                     "value": {
                       "error": {
                         "code": "conn.environment_unavailable",
@@ -9860,7 +9860,7 @@
                     }
                   },
                   "admin_session_expired": {
-                    "summary": "The host server refused the Gateway's admin session",
+                    "summary": "The host server refused the admin session that would revoke the session",
                     "value": {
                       "error": {
                         "code": "conn.admin_session_expired",
@@ -9873,7 +9873,7 @@
             }
           },
           "502": {
-            "description": "The host Conn Server failed to issue the session (`conn.session_failed`).",
+            "description": "The host node's Technician failed to issue the session (`conn.session_failed`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -9881,11 +9881,11 @@
                 },
                 "examples": {
                   "session_failed": {
-                    "summary": "The host server failed to issue",
+                    "summary": "The host node's Technician failed to issue",
                     "value": {
                       "error": {
                         "code": "conn.session_failed",
-                        "message": "host Conn Server dev failed to issue pairing token (HTTP 500 Internal Server Error)"
+                        "message": "conn.session_failed: the host Conn Server on dev failed to issue the session"
                       }
                     }
                   }

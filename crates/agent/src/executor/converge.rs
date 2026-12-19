@@ -70,7 +70,7 @@ struct Params {
     /// The public Fleet Root CA to install in the host trust store.
     #[serde(default)]
     fleet_root_ca: Option<String>,
-    /// The verified `orbit-dns` build for the `dns` role owner ([`roles::dns::handover`]).
+    /// The verified `orbit-dns` build for the `dns` role owner ([`roles::dns::activate`]).
     #[serde(default)]
     dns: Option<orbit_proto::dns_binary::DnsBinaryPin>,
     /// The broker config the Hub sends with a converge that includes the `nats` role ([`role::parse_broker`]).
@@ -236,17 +236,15 @@ fn converge_with_hooks(
         }
         let started = Instant::now();
         let steps = roles::install(name, &plan_settings);
-        // `dns` is the port 53 handover, which starts the service only once the agent's listener let go of the port;
-        // the step runner never starts it.
+        // `dns` is the orbit-dns install, which starts the service only once a zone is saved and verifies it; the step
+        // runner never starts it.
         let applied = if name == "dns" {
-            roles::dns::apply(&plan_settings, &ctx.dns, p.dns.as_ref(), &steps).map(
-                |(report, problems)| {
-                    for problem in problems {
-                        run.problem(problem);
-                    }
-                    report
-                },
-            )
+            roles::dns::apply(&plan_settings, p.dns.as_ref(), &steps).map(|(report, problems)| {
+                for problem in problems {
+                    run.problem(problem);
+                }
+                report
+            })
         } else {
             apply_role(&plan_settings, name, &steps, &mut run)
         };
