@@ -216,9 +216,11 @@ TEAM_ID="${CONN_APPLE_TEAM_ID:-9SVJ4SYB9B}"
 
 if [[ "$PROFILE" == "release" ]]; then
   BUNDLE_ID="${CONN_BUNDLE_ID:-com.nckrtl.conn}"
+  DISPLAY_NAME="Commander"
   URL_SCHEME="conn"
 else
   BUNDLE_ID="${CONN_BUNDLE_ID:-com.nckrtl.conn.dev}"
+  DISPLAY_NAME="Commander Dev"
   URL_SCHEME="conn-dev"
 fi
 
@@ -263,7 +265,8 @@ write_info_plist() {
 <dict>
   <key>CFBundleExecutable</key><string>conn-app</string>
   <key>CFBundleIdentifier</key><string>${BUNDLE_ID}</string>
-  <key>CFBundleName</key><string>Conn GPUI</string>
+  <key>CFBundleDisplayName</key><string>${DISPLAY_NAME}</string>
+  <key>CFBundleName</key><string>${DISPLAY_NAME}</string>
   <key>CFBundleIconFile</key><string>Conn</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${short_version}</string>
