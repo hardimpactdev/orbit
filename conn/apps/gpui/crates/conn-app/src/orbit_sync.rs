@@ -54,10 +54,13 @@ pub(crate) struct ProjectSyncRead {
 
 /// The Hub and account a profile fetch confirmed, the scope of the Project identity cache.
 ///
-/// `hub` is the Gateway origin the fetch reached. `account` is the subject that Hub
-/// authenticated: the calling node `GET /conn/me` (or `PUT /conn/me/profile`) named in a
-/// successful answer. It is never a Project id, a Project's display name or anything read
-/// back from a cached session: only a live answer from the Hub confirms it.
+/// `hub` names the Hub the answering connection reached: the Gateway origin and its Fleet Root
+/// CA's key identifier, read from the TLS chain the platform verifier accepted
+/// ([`conn_desktop::orbit::hub_identity`]). Every Gateway has its own Fleet Root, so a replaced
+/// Hub is another identity even behind the same origin and for the same node name. `account` is
+/// the subject that Hub authenticated: the calling node `GET /conn/me` (or `PUT /conn/me/profile`)
+/// named in a successful answer. Neither is ever a Project id, a Project's display name or
+/// anything read back from a cached session: only a live, verified Hub answer confirms them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ConfirmedHubAccount {
     hub: String,
@@ -65,13 +68,10 @@ pub(crate) struct ConfirmedHubAccount {
 }
 
 impl ConfirmedHubAccount {
-    /// The scope a successful `/conn/me` answer from `hub` confirmed. `None` when the answer
-    /// names no node: nothing is confirmed then.
-    ///
-    /// The Hub identity is the Gateway origin plus the Orbit Node id that answer carried, when
-    /// the Hub sent one. [`HubProjectSync::set_identity`] counts a new Node id as a new Hub, and
-    /// the origin alone never changes, so the id keeps a replaced Hub's cache file from ever
-    /// being read back for its successor, in this process or the next.
+    /// The scope a successful `/conn/me` answer confirmed, `hub` being the identity of the Hub
+    /// that answered ([`OrbitProfileClient::hub_identity`]). `None` when the answer names no node:
+    /// nothing is confirmed then. An Orbit Node id the answer carries (older Gateways send one)
+    /// is part of the Hub identity too.
     #[must_use]
     pub(crate) fn of(hub: &str, confirmed_node: &OrbitNode) -> Option<Self> {
         let hub = hub.trim();
@@ -89,20 +89,22 @@ impl ConfirmedHubAccount {
         })
     }
 
+    /// The scope `client`'s successful answer naming `confirmed_node` confirmed. `None` when the
+    /// connection that answered named no Hub (no verified TLS chain with a Fleet CA key id):
+    /// the cache is then neither read nor written, and only live reads show.
+    #[must_use]
+    pub(crate) fn of_answer(
+        client: &OrbitProfileClient,
+        confirmed_node: &OrbitNode,
+    ) -> Option<Self> {
+        Self::of(&client.hub_identity()?, confirmed_node)
+    }
+
     fn scope(&self) -> conn_desktop::orbit::CacheScope {
         conn_desktop::orbit::CacheScope {
             hub_identity: self.hub.clone(),
             account_identity: self.account.clone(),
         }
-    }
-
-    /// The scope a successful answer from the live Gateway confirmed.
-    #[must_use]
-    pub(crate) fn of_live_gateway(confirmed_node: &OrbitNode) -> Option<Self> {
-        Self::of(
-            conn_desktop::orbit::gateway::DEFAULT_ORBIT_GATEWAY_URL,
-            confirmed_node,
-        )
     }
 }
 
@@ -116,10 +118,7 @@ pub(crate) struct ProjectSyncReader {
 impl ProjectSyncReader {
     /// Confirms `who` in the reader's cache, so the read that follows records its answer.
     pub(crate) fn confirm(&self, who: &ConfirmedHubAccount) {
-        self.sync.with_cache(|cache| {
-            cache.confirm_hub(&who.hub);
-            cache.confirm_account(&who.account);
-        });
+        self.sync.with_cache(|cache| confirm_scope(cache, who));
     }
 
     /// The generation this reader was started under.
@@ -135,6 +134,20 @@ impl ProjectSyncReader {
             outcome: self.sync.sync().await,
         }
     }
+}
+
+/// Confirms `who` in `cache`. When the Hub changed (replaced, or another Fleet Root behind the
+/// origin), the replaced Hub's file is revoked first: its Project ids name nothing on the new Hub,
+/// so it must never be read back. Another account on the same Hub keeps its file, as a sign-out
+/// does.
+fn confirm_scope(cache: &mut ProjectIdentityCache, who: &ConfirmedHubAccount) {
+    if let Ok(ticket) = cache.ticket()
+        && ticket.scope().hub_identity != who.hub
+    {
+        let _ = cache.revoke(&ticket);
+    }
+    cache.confirm_hub(&who.hub);
+    cache.confirm_account(&who.account);
 }
 
 /// What applying a read or an identity change did to the displayed Project identity.
@@ -269,8 +282,7 @@ impl HubProjectSync {
         }
         let cached = self.reader.as_ref().and_then(|reader| {
             reader.with_cache(|cache| {
-                cache.confirm_hub(&who.hub);
-                cache.confirm_account(&who.account);
+                confirm_scope(cache, who);
                 cache.hydrate().ok().flatten()
             })
         });
@@ -1097,13 +1109,15 @@ fn rgba_to_hex(rgba: Rgba) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }
 
-/// The scope the Hub confirmed with `node`, confirmed in `reader`'s cache before its read starts,
+/// The scope `client`'s answer naming `node` confirmed, confirmed in `reader`'s cache before its
+/// read starts,
 /// so that read records its answer for that scope.
 async fn confirm_and_read(
+    client: &OrbitProfileClient,
     node: &OrbitNode,
     reader: Option<ProjectSyncReader>,
 ) -> (Option<ConfirmedHubAccount>, Option<ProjectSyncRead>) {
-    let confirmed = ConfirmedHubAccount::of_live_gateway(node);
+    let confirmed = ConfirmedHubAccount::of_answer(client, node);
     let Some(reader) = reader else {
         return (confirmed, None);
     };
@@ -1132,7 +1146,7 @@ pub(crate) async fn fetch_orbit_profile(
         .list_fleet(Some(&node.name))
         .await
         .unwrap_or_default();
-    let (confirmed, project_sync) = confirm_and_read(&node, project_sync).await;
+    let (confirmed, project_sync) = confirm_and_read(&client, &node, project_sync).await;
     Ok(OrbitFetchResult {
         node,
         profiles,
@@ -1162,7 +1176,7 @@ pub(crate) async fn bind_and_fetch_orbit_profile(
         .list_fleet(Some(&node.name))
         .await
         .unwrap_or_default();
-    let (confirmed, project_sync) = confirm_and_read(&node, project_sync).await;
+    let (confirmed, project_sync) = confirm_and_read(&client, &node, project_sync).await;
     Ok(OrbitFetchResult {
         node,
         profiles,
@@ -1570,13 +1584,21 @@ pub(crate) mod tests {
             ProjectSyncApplied::Cleared
         ));
         assert!(sync.filings().is_none());
-        // Another Hub for the same account name is another scope too.
+        // Back to nick on the same Hub: an account switch keeps each account's file.
         shown(sync.confirm(&who("https://hub.a", "nick")));
+        // Another Hub for the same account name is another scope, and the Hub it replaced has
+        // its file revoked: coming back finds nothing until a live read records it again.
         assert!(matches!(
             sync.confirm(&who("https://hub.b", "nick")),
             ProjectSyncApplied::Cleared
         ));
-        shown(sync.confirm(&who("https://hub.a", "nick")));
+        assert!(matches!(
+            sync.confirm(&who("https://hub.a", "nick")),
+            ProjectSyncApplied::Cleared
+        ));
+        assert!(sync.filings().is_none());
+        hub.push_json(&body(&[("t1", 7)], &rocket()));
+        shown(run(&mut sync));
 
         // A 403 on project-sync clears what is shown and revokes the file.
         hub.push(refused(403));
@@ -1609,8 +1631,112 @@ pub(crate) mod tests {
         )));
     }
 
-    /// A replaced Hub (a new Orbit Node id behind the same Gateway origin and node name) never
-    /// shows its predecessor's cached identity: not after the replacement, not in a fresh process.
+    /// The `/conn/me` answers Orbit's handler is held to (`contracts/conn-me.json`).
+    const CONN_ME_CONTRACT: &str = include_str!("../../../../../../contracts/conn-me.json");
+
+    /// A Gateway answering `/conn/me` exactly as Orbit's current one does, over a connection whose
+    /// verified TLS chain named Fleet Root `fleet_ca` (`None`: no key id in the chain).
+    struct CurrentGateway {
+        fleet_ca: Option<&'static str>,
+    }
+
+    impl conn_desktop::orbit::GatewayTransport for CurrentGateway {
+        fn send(
+            &self,
+            request: conn_desktop::orbit::GatewayRequest,
+        ) -> conn_desktop::orbit::gateway::BoxFuture<
+            '_,
+            Result<GatewayResponse, conn_desktop::orbit::GatewayError>,
+        > {
+            assert_eq!(request.path, "/me");
+            let contract: Value = serde_json::from_str(CONN_ME_CONTRACT).expect("contract");
+            let body = contract["unbound"].to_string();
+            Box::pin(async move { Ok(GatewayResponse { status: 200, body }) })
+        }
+
+        fn hub_identity(&self) -> Option<String> {
+            self.fleet_ca
+                .map(|key| format!("https://gateway.orbit#fleet-ca={key}"))
+        }
+    }
+
+    /// What the profile fetch confirms from a `/conn/me` answer through `gateway`: the real
+    /// client and decoder, as `fetch_orbit_profile` reads it.
+    fn answered(gateway: CurrentGateway) -> (OrbitNode, Option<ConfirmedHubAccount>) {
+        let client = OrbitProfileClient::new(Arc::new(gateway));
+        let node = futures::executor::block_on(client.me()).expect("the contract answer decodes");
+        let who = ConfirmedHubAccount::of_answer(&client, &node);
+        (node, who)
+    }
+
+    /// Against the Gateway Orbit runs now, which sends no Node id, a replaced Hub (another Fleet
+    /// Root behind the same origin, the same node name) never shows its predecessor's cached
+    /// identity: not after the replacement, not after a transient failure, not in a fresh
+    /// process. The old Hub's file is revoked.
+    #[test]
+    fn orbit_filing_current_gateway_hub_replacement_evicts_by_fleet_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (node, hub_a) = answered(CurrentGateway {
+            fleet_ca: Some("e6a13fbd"),
+        });
+        assert_eq!(node.id, 0, "Orbit's current /conn/me sends no Node id");
+        let hub_a = hub_a.expect("the verified chain named the Hub");
+
+        let hub = Arc::new(ScriptedHub::default());
+        let mut sync = sync_with(&hub, ProjectIdentityCache::new(dir.path()));
+        assert!(!sync.set_identity(node.id));
+        assert!(matches!(sync.confirm(&hub_a), ProjectSyncApplied::Kept));
+        hub.push_json(&body(&[("t1", 7)], &rocket()));
+        shown(run(&mut sync));
+
+        // Replaced: another Fleet Root, the same origin, the same node name, still no Node id.
+        let (node, hub_b) = answered(CurrentGateway {
+            fleet_ca: Some("8f1a7f7c"),
+        });
+        let hub_b = hub_b.expect("confirmed");
+        assert_eq!(node.id, 0);
+        assert!(
+            !sync.set_identity(node.id),
+            "the Node id cannot tell the Hubs apart"
+        );
+        assert_ne!(hub_a, hub_b);
+        assert!(matches!(sync.confirm(&hub_b), ProjectSyncApplied::Cleared));
+        assert!(sync.filings().is_none());
+        hub.push(Err(conn_desktop::orbit::GatewayError::Network(
+            "down".to_owned(),
+        )));
+        assert!(matches!(run(&mut sync), ProjectSyncApplied::Kept));
+        assert!(
+            sync.filings().is_none(),
+            "a transient failure shows nothing old"
+        );
+
+        // A fresh process on the new Hub has nothing to show.
+        let mut fresh = sync_with(
+            &Arc::new(ScriptedHub::default()),
+            ProjectIdentityCache::new(dir.path()),
+        );
+        assert!(matches!(fresh.confirm(&hub_b), ProjectSyncApplied::Kept));
+        assert!(fresh.filings().is_none());
+        // And the old Hub's file is gone, not merely shadowed.
+        let mut old = sync_with(
+            &Arc::new(ScriptedHub::default()),
+            ProjectIdentityCache::new(dir.path()),
+        );
+        assert!(matches!(old.confirm(&hub_a), ProjectSyncApplied::Kept));
+        assert!(old.filings().is_none());
+    }
+
+    /// A connection whose chain named no Fleet Root confirms nothing: the cache is never used.
+    #[test]
+    fn orbit_filing_no_verified_hub_identity_confirms_nothing() {
+        let (node, who) = answered(CurrentGateway { fleet_ca: None });
+        assert_eq!(node.name, "phone");
+        assert_eq!(who, None);
+    }
+
+    /// On an older Gateway that sends Node ids, a replaced Hub (a new Orbit Node id behind the
+    /// same Gateway origin and node name) never shows its predecessor's cached identity.
     #[test]
     fn orbit_filing_hub_replacement_never_rehydrates_the_old_hubs_identity() {
         let gateway = "https://gateway.orbit";

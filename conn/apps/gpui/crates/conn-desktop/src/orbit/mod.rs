@@ -32,10 +32,10 @@ pub use conn_orbit::{
     TasksListQuery, TasksLiveStatus, TasksPage, TasksResult, ThemeSlotSource, board, client,
     decode_instance_routes, decode_panels, decode_projects, detail, documents, extract_section,
     find_project, find_project_by_name, find_project_by_slug, fixtures, fleet, follow_orbit_tasks,
-    format, gateway, insights, linked, merge_appearance, merge_device_section, merge_workspaces,
-    monogram, orbit_realtime_event, panel_to_wire, panels, parse_profile_appearance,
-    parse_profile_device_section, parse_profile_panels, profile, profile_panels_to_wire,
-    project_icon_face, projects, pull_requests, realtime, same_workspaces,
+    format, gateway, hub_identity, insights, linked, merge_appearance, merge_device_section,
+    merge_workspaces, monogram, orbit_realtime_event, panel_to_wire, panels,
+    parse_profile_appearance, parse_profile_device_section, parse_profile_panels, profile,
+    profile_panels_to_wire, project_icon_face, projects, pull_requests, realtime, same_workspaces,
     select_primary_agent_node, tasks, to_gateway_form, workspace_editor, workspace_matches_project,
 };
 pub use linked_store::{LinkedEnvironmentSettings, LinkedStore};

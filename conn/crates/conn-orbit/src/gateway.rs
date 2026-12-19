@@ -209,6 +209,13 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub trait GatewayTransport: Send + Sync {
     fn send(&self, request: GatewayRequest)
     -> BoxFuture<'_, Result<GatewayResponse, GatewayError>>;
+
+    /// The Hub the last verified connection reached: the Gateway origin and its Fleet Root CA's
+    /// key identifier ([`crate::hub_identity`]). `None` until a TLS chain the platform trusted
+    /// named one, and always for a transport that cannot tell.
+    fn hub_identity(&self) -> Option<String> {
+        None
+    }
 }
 
 impl<T: GatewayTransport + ?Sized> GatewayTransport for Arc<T> {
@@ -217,6 +224,10 @@ impl<T: GatewayTransport + ?Sized> GatewayTransport for Arc<T> {
         request: GatewayRequest,
     ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
         (**self).send(request)
+    }
+
+    fn hub_identity(&self) -> Option<String> {
+        (**self).hub_identity()
     }
 }
 
@@ -248,6 +259,23 @@ pub fn platform_tls_config() -> Result<rustls::ClientConfig, rustls::Error> {
         .with_no_client_auth())
 }
 
+/// [`http_tls_config`] whose platform verifier also records, in `seen`, the Fleet Root CA key
+/// identifier of each chain it accepted ([`crate::hub_identity::RecordingVerifier`]).
+fn recording_http_tls_config(
+    seen: crate::hub_identity::HubIdentityCell,
+) -> Result<rustls::ClientConfig, rustls::Error> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let platform = rustls_platform_verifier::Verifier::new(Arc::clone(&provider))?;
+    let verifier = crate::hub_identity::RecordingVerifier::new(Arc::new(platform), seen);
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(config)
+}
+
 pub(crate) fn http_tls_config() -> Result<rustls::ClientConfig, rustls::Error> {
     let mut config = platform_tls_config()?;
     // Workspace `reqwest` enables HTTP/1.1 (`default-features = false`); advertise ALPN `http/1.1`
@@ -262,6 +290,8 @@ pub(crate) fn http_tls_config() -> Result<rustls::ClientConfig, rustls::Error> {
 pub struct OrbitGateway {
     http: reqwest::Client,
     base_url: Url,
+    /// The Fleet Root CA key identifier of the last chain this client verified.
+    hub: crate::hub_identity::HubIdentityCell,
 }
 
 impl OrbitGateway {
@@ -283,7 +313,9 @@ impl OrbitGateway {
     /// initialize.
     pub fn with_base_url(base_url: &str) -> Result<Self, GatewayError> {
         let parsed = parse_gateway_base_url(base_url)?;
-        let tls = http_tls_config().map_err(|error| GatewayError::Network(error.to_string()))?;
+        let hub = crate::hub_identity::HubIdentityCell::default();
+        let tls = recording_http_tls_config(hub.clone())
+            .map_err(|error| GatewayError::Network(error.to_string()))?;
         let http = reqwest::Client::builder()
             .use_preconfigured_tls(tls)
             .redirect(reqwest::redirect::Policy::none())
@@ -292,7 +324,18 @@ impl OrbitGateway {
         Ok(Self {
             http,
             base_url: parsed,
+            hub,
         })
+    }
+
+    /// The Hub this client's last verified connection reached ([`GatewayTransport::hub_identity`]).
+    #[must_use]
+    pub fn hub_identity(&self) -> Option<String> {
+        let key = self.hub.get()?;
+        Some(format!(
+            "{}#fleet-ca={key}",
+            self.base_url.as_str().trim_end_matches('/')
+        ))
     }
 
     /// Normalized base origin this Gateway client targets.
@@ -336,6 +379,10 @@ impl GatewayTransport for OrbitGateway {
         request: GatewayRequest,
     ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
         Box::pin(async move { OrbitGateway::send(self, &request).await })
+    }
+
+    fn hub_identity(&self) -> Option<String> {
+        OrbitGateway::hub_identity(self)
     }
 }
 
