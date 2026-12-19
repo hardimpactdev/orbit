@@ -189,6 +189,63 @@ final class PanelsTabTests: XCTestCase {
         XCTAssertNil(host.webView.navigationDelegate)
     }
 
+    // MARK: Hosted Tasks tab
+
+    /// The Tasks tab hosts the registered `tasks-addon`; the Panels tab lists every other panel,
+    /// and the Tasks panel closes once the profile is unbound.
+    func testTasksTabHostsTasksAddonAndThePanelsTabListsTheRest() async {
+        let answers = Queue<Result<FfiOrbitBoundProfile?, Error>>([
+            .success(Self.bound([Self.panel(PanelsModel.tasksPanelId), Self.panel("board")])),
+            .success(nil),
+        ])
+        let model = PanelsModel(loader: { try answers.next().get() })
+        XCTAssertNil(model.panel(id: PanelsModel.tasksPanelId), "nothing opens before the profile is read")
+
+        await model.refresh()
+        XCTAssertEqual(model.panel(id: PanelsModel.tasksPanelId)?.url, "https://tasks-addon.orbit/app")
+        XCTAssertEqual(model.listed().map(\.id), ["board"])
+        XCTAssertEqual(model.visible().map(\.id), [PanelsModel.tasksPanelId, "board"])
+
+        await model.refresh()
+        XCTAssertNil(model.panel(id: PanelsModel.tasksPanelId), "an unbound profile's Tasks panel must close")
+    }
+
+    /// A missing, disabled (absent from the mobile list), non-HTTPS, out-of-context or unbound
+    /// Tasks registration shows why the Tasks tab cannot open it, never a blank page.
+    func testTasksTabExplainsEveryUnavailableRegistration() {
+        func reason(_ state: PanelsModel.State, _ panel: FfiOrbitPanel?) -> String? {
+            PanelHostView.unavailableReason(state: state, registration: panel).map { $0.title + ": " + $0.detail }
+        }
+        XCTAssertNil(reason(.loading, nil), "the first read shows progress")
+        XCTAssertEqual(reason(.unbound, nil), "No profile: Bind this iPhone to an Orbit profile to see its tasks.")
+        XCTAssertEqual(reason(.failed("Orbit is unavailable. Pull to try again."), nil),
+                       "Tasks unavailable: Orbit is unavailable. Pull to try again.")
+        XCTAssertEqual(reason(.loaded, nil), "Tasks unavailable: This profile has no Tasks panel enabled for iPhone.")
+        let devRoute = Self.panel(PanelsModel.tasksPanelId, url: "http://localhost:5173/")
+        XCTAssertEqual(reason(.loaded, devRoute),
+                       "Tasks unavailable: This profile’s Tasks panel has no private HTTPS route for iPhone.")
+        let needsProject = Self.panel(PanelsModel.tasksPanelId, project: 9, needsProject: true)
+        XCTAssertTrue(PanelsModel.eligible([needsProject], projectContext: 3).isEmpty)
+        XCTAssertEqual(reason(.loaded, needsProject),
+                       "Tasks unavailable: Choose the Tasks panel’s Project in the Panels tab to see its tasks.")
+    }
+
+    /// The Tasks tab keeps its identity, and a saved native task route from an older build no
+    /// longer restores (the workspace ignores a route it cannot decode).
+    func testTasksTabKeepsItsIdentityAndDropsNativeTaskRoutes() {
+        XCTAssertEqual(WorkspaceTab(rawValue: "tasks"), .tasks)
+        XCTAssertEqual(WorkspaceTab.tasks.searchPlaceholder, "Search tasks")
+        let saved = Data(#"{"task":{"_0":5}}"#.utf8)
+        XCTAssertNil(try? JSONDecoder().decode(WorkspaceRoute.self, from: saved))
+    }
+
+    /// A task agent opened from the Tasks tab (no screen pushed yet) is pushed above the tab, so
+    /// Back returns to the hosted board.
+    func testTaskAgentFromTheTasksTabPushesAboveIt() {
+        let thread = WorkspaceRoute.thread("thread_9f2c-1", scope: "")
+        XCTAssertEqual(WorkspaceRootView.pushing(thread, onto: []), [thread])
+    }
+
     func testOriginsMatchConnOrbitSerialization() {
         XCTAssertEqual(PanelOrigin.of(URL(string: "https://Tasks.Orbit:443/app")), "https://tasks.orbit")
         XCTAssertEqual(PanelOrigin.of(URL(string: "https://tasks.orbit:8443")), "https://tasks.orbit:8443")

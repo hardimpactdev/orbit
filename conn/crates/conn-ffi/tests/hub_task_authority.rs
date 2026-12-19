@@ -1,6 +1,6 @@
 //! The phone sees Hub's task actions and review approval exactly as Hub sent them: the real shared
-//! decoder reads a fake Gateway, and every iPhone projection (list summary, detail, receipt row,
-//! Tasks tab row) carries the same actions and approval identity with no local availability filter.
+//! decoder reads a fake Gateway, and every native iPhone projection (list summary and thread receipt
+//! row) carries the same actions and approval identity with no local availability filter.
 //!
 //! The assertions compare the serialized `hub` value so this file compiles against older bindings.
 
@@ -10,10 +10,9 @@
     reason = "test helpers panic as the assertion"
 )]
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use conn_ffi::{FfiPhoneTasks, FfiTaskDetail, FfiTaskSummary, phone_tasks_view, task_receipt_row};
+use conn_ffi::{FfiTaskSummary, task_receipt_row};
 use conn_orbit::OrbitTasksClient;
 use conn_orbit::gateway::{
     GatewayError, GatewayMethod, GatewayRequest, GatewayResponse, GatewayTransport,
@@ -27,7 +26,7 @@ const FIXTURE: &str = include_str!("../../conn-orbit/testdata/task_hub_review.js
 const APPROVAL: &str = "a4c2e7f1-93b8-4d6a-b5e0-2f71c8d94a3e";
 const NOW_MS: i64 = 1_797_000_000_000;
 
-/// A Gateway that answers `/tasks`, `/tasks/{id}` and `/instances`, and records every request.
+/// A Gateway that answers `/tasks` and `/instances`, and records every request.
 #[derive(Default)]
 struct FakeGateway {
     tasks: Mutex<Vec<Value>>,
@@ -57,17 +56,7 @@ impl FakeGateway {
                 }],
                 "meta": { "next_cursor": null }
             }),
-            path => {
-                let id: i64 = path
-                    .strip_prefix("/tasks/")
-                    .and_then(|id| id.parse().ok())
-                    .unwrap_or_else(|| panic!("unexpected path {path}"));
-                let task = tasks
-                    .into_iter()
-                    .find(|task| task["id"] == id)
-                    .unwrap_or_else(|| panic!("unknown task {id}"));
-                json!({ "data": task })
-            }
+            path => panic!("unexpected path {path}"),
         }
     }
 
@@ -76,9 +65,7 @@ impl FakeGateway {
             assert_eq!(request.method, GatewayMethod::Get, "{request:?}");
             assert!(request.body.is_none(), "{request:?}");
             assert!(
-                request.path == "/tasks"
-                    || request.path == "/instances"
-                    || request.path.starts_with("/tasks/"),
+                request.path == "/tasks" || request.path == "/instances",
                 "decoding never queries or wakes a task Instance: {request:?}"
             );
         }
@@ -118,45 +105,27 @@ fn expected(actions: &[&str], approval: Option<&str>) -> Value {
     })
 }
 
-/// Every phone projection of task `id`, as serialized `hub` values, after checking they agree.
-fn phone_hub(client: &OrbitTasksClient, id: i64) -> Value {
+/// The listed summary of task `id`.
+fn phone_summary(client: &OrbitTasksClient, id: i64) -> FfiTaskSummary {
     let page = block_on(client.list_tasks(&TasksListQuery::default())).expect("list tasks");
     assert_eq!(page.skipped, 0, "every row decodes");
-    let summaries: Vec<FfiTaskSummary> = page.tasks.iter().map(FfiTaskSummary::from).collect();
-    let summary = summaries
+    page.tasks
         .iter()
+        .map(FfiTaskSummary::from)
         .find(|task| task.id == id)
         .expect("listed task")
-        .clone();
-    let detail = FfiTaskDetail::from(&block_on(client.get_task(id)).expect("task detail"));
-    let receipt = task_receipt_row(summary.clone(), NOW_MS);
-    let view = phone_tasks_view(
-        FfiPhoneTasks {
-            tasks: summaries,
-            running_durations_ms: HashMap::new(),
-        },
-        summary.lane,
-        String::new(),
-        NOW_MS,
-    );
-    let row = view
-        .rows
-        .iter()
-        .find(|row| row.id == id)
-        .expect("Tasks tab row");
+}
 
+/// Every phone projection of task `id`, as serialized `hub` values, after checking they agree.
+fn phone_hub(client: &OrbitTasksClient, id: i64) -> Value {
+    let summary = phone_summary(client, id);
+    let receipt = task_receipt_row(summary.clone(), NOW_MS);
     let hub = serde_json::to_value(&summary.hub).expect("serialize hub");
-    for (name, other) in [
-        ("detail", &detail.summary.hub),
-        ("receipt row", &receipt.hub),
-        ("Tasks tab row", &row.hub),
-    ] {
-        assert_eq!(
-            serde_json::to_value(other).unwrap(),
-            hub,
-            "{name} of task {id}"
-        );
-    }
+    assert_eq!(
+        serde_json::to_value(&receipt.hub).unwrap(),
+        hub,
+        "receipt row of task {id}"
+    );
     hub
 }
 
@@ -170,16 +139,11 @@ fn phone_receives_every_hub_action_and_the_exact_approval() {
     );
 
     // Other phone facts survive the projection.
-    let detail = FfiTaskDetail::from(&block_on(client.get_task(7312)).unwrap());
-    let summary = serde_json::to_value(&detail.summary).unwrap();
+    let summary = serde_json::to_value(phone_summary(&client, 7312)).unwrap();
     assert_eq!(summary["status"], "WaitingForReview");
     assert_eq!(summary["status_text"], "Waiting for review");
     assert_eq!(summary["instance_id"], 4188);
     assert_eq!(summary["project"]["code"], "AAB");
-    assert_eq!(
-        detail.brief,
-        "Return 404, not 500, when the Project is missing."
-    );
     gateway.assert_read_only();
 }
 

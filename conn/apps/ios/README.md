@@ -37,7 +37,7 @@ scheme on the maintainer's Mac with DesignKit checked out, and keep that result 
 
 ### Hub Project identity
 
-Thread rows, thread links, Tasks and the project picker draw a Project's name and icon from
+Thread rows, thread links and the project picker draw a Project's name and icon from
 `conn-ffi`. `CoreStore` gives each scope's `ConnSession` a Project identity cache directory and
 calls `refreshProjectIdentity` at each new live connection and on foreground. A live
 `GET /conn/me` confirms the Hub and account, that scope's cached identity shows until a live
@@ -96,6 +96,16 @@ repository, pull request, base and head, placed only through the shared Rust coo
 across refreshes, failed submissions and relaunches. The review sheet sends the verdict, summary,
 comments and both commits in one Station call. A moved base or head blocks it and leaves the
 drafts where they were; they go only on a confirmed submission or an explicit discard.
+
+The Tasks tab hosts the registered `tasks-addon` panel in place (`PanelHostView`, `embedded`),
+with the same eligibility, HTTPS route, bridge and refresh as the Panels tab, which no longer lists
+it. The navigation bar's button reloads it. A missing, disabled, non-HTTPS, out-of-context or unbound
+registration shows why the tab cannot open it, and pulling down reads the profile again. The
+panel's authorized `openTaskAgent` pushes the agent's native thread above the tab, so Back
+returns to the board. iOS draws no native task board and reads no task list. While the Tasks,
+Pull requests or Panels list is on screen, `OrbitRealtimeFollower` (`SharedRows.swift`) follows
+Orbit's realtime notices. It turns pull request changes into `.orbitPullRequestsChanged` for the
+Pull requests tab and reads the panels again on a profile change.
 
 `ConnTests/PanelBridgeTests` serves panels over real TLS from a test-only Fleet Root CA
 (`ConnTests/Fixtures`). The `Conn` scheme's test pre-action

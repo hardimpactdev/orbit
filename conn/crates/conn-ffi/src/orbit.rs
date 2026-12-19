@@ -14,23 +14,13 @@ use crate::orbit_panels::{
     FfiPanelHostActionRequest, PanelBridge, bind_panel, bind_registration, check_host_action,
     check_request_bounds, mobile_panels,
 };
-use conn_orbit::board::{BoardLane, task_card_detail, tasks_board_lanes};
-use conn_orbit::detail::{
-    AgentRow, StatusTone, SubtaskLead, agent_state_text, agent_state_tone, agents_for,
-    orbit_agent_driver_kind, subtask_lead, subtask_status_text, subtask_usage_text,
-    task_status_text, task_usage,
-};
-use conn_orbit::insights::{
-    ChangeTone, INSIGHTS, InsightId, TrendPoint, format_insight_value, insight_change_text,
-    insight_change_tone, insight_change_trend, insight_result, insight_trend,
-};
+use conn_orbit::board::task_card_detail;
+use conn_orbit::detail::task_status_text;
 use conn_orbit::tasks::{
-    AgentRole, AgentState, AttentionKind, ConversationRef, Deliverable, HubTaskState,
-    ImplementerMode, InsightsPeriod, PowerState, PullRequestState, Subtask, SubtaskCounts,
-    SubtaskStatus, TaskAction, TaskAgent, TaskAttention, TaskDetail, TaskEnvironment, TaskInsights,
-    TaskInsightsQuery, TaskLabelTone, TaskLane, TaskMetrics, TaskPower, TaskProject,
+    AttentionKind, HubTaskState, PowerState, PullRequestState, SubtaskCounts, TaskAction,
+    TaskAttention, TaskEnvironment, TaskLabelTone, TaskLane, TaskPower, TaskProject,
     TaskPullRequest, TaskReadinessIssue, TaskSetup, TaskStartWaiting, TaskStation, TaskStatus,
-    TaskSummary, TaskTodoReadiness, TaskWorkspace, TasksListQuery,
+    TaskSummary, TaskTodoReadiness, TaskWorkspace,
 };
 use conn_orbit::{
     APPEARANCE_SECTION, CachedProjectSync, GatewayTransport, HeldSessionRequest,
@@ -56,7 +46,6 @@ use crate::theme::FfiAppearance;
 use crate::types::{FfiCredential, FfiError, FfiOrbitErrorReason};
 
 const CLONE_READY_TIMEOUT: Duration = Duration::from_secs(60);
-const DEFAULT_TASKS_LIMIT: u32 = 100;
 
 /// Foreign callback listener implemented in Swift to receive Orbit Gateway realtime invalidations.
 ///
@@ -824,7 +813,7 @@ pub struct FfiStartedOrbitThread {
 }
 
 // ---------------------------------------------------------------------------
-// Tasks Board, Detail, Insights & Realtime FFI types
+// Task summary, receipt & realtime FFI types
 // ---------------------------------------------------------------------------
 
 #[derive(
@@ -856,33 +845,6 @@ impl From<TaskStatus> for FfiTaskStatus {
             TaskStatus::Completed => Self::Completed,
             TaskStatus::Failed => Self::Failed,
             TaskStatus::Cancelled => Self::Cancelled,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
-pub enum FfiSubtaskStatus {
-    Todo,
-    Reserved,
-    Running,
-    Reviewing,
-    Completed,
-    Failed,
-    Cancelled,
-    Unknown,
-}
-
-impl From<SubtaskStatus> for FfiSubtaskStatus {
-    fn from(value: SubtaskStatus) -> Self {
-        match value {
-            SubtaskStatus::Todo => Self::Todo,
-            SubtaskStatus::Reserved => Self::Reserved,
-            SubtaskStatus::Running => Self::Running,
-            SubtaskStatus::Reviewing => Self::Reviewing,
-            SubtaskStatus::Completed => Self::Completed,
-            SubtaskStatus::Failed => Self::Failed,
-            SubtaskStatus::Cancelled => Self::Cancelled,
-            SubtaskStatus::Unknown => Self::Unknown,
         }
     }
 }
@@ -940,27 +902,6 @@ impl From<TaskLabelTone> for FfiTaskLabelTone {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
-pub enum FfiStatusTone {
-    Success,
-    Info,
-    Warning,
-    Destructive,
-    Muted,
-}
-
-impl From<StatusTone> for FfiStatusTone {
-    fn from(value: StatusTone) -> Self {
-        match value {
-            StatusTone::Success => Self::Success,
-            StatusTone::Info => Self::Info,
-            StatusTone::Warning => Self::Warning,
-            StatusTone::Destructive => Self::Destructive,
-            StatusTone::Muted => Self::Muted,
-        }
-    }
-}
-
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum, serde::Serialize, serde::Deserialize,
 )]
@@ -1003,63 +944,6 @@ impl From<PullRequestState> for FfiPullRequestState {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
-pub enum FfiAgentRole {
-    Implementer,
-    Reviewer,
-    Unknown,
-}
-
-impl From<AgentRole> for FfiAgentRole {
-    fn from(value: AgentRole) -> Self {
-        match value {
-            AgentRole::Implementer => Self::Implementer,
-            AgentRole::Reviewer => Self::Reviewer,
-            AgentRole::Unknown => Self::Unknown,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
-pub enum FfiAgentState {
-    Idle,
-    Working,
-    AskingForInput,
-    Done,
-    Failed,
-    Unknown,
-}
-
-impl From<AgentState> for FfiAgentState {
-    fn from(value: AgentState) -> Self {
-        match value {
-            AgentState::Idle => Self::Idle,
-            AgentState::Working => Self::Working,
-            AgentState::AskingForInput => Self::AskingForInput,
-            AgentState::Done => Self::Done,
-            AgentState::Failed => Self::Failed,
-            AgentState::Unknown => Self::Unknown,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
-pub enum FfiImplementerMode {
-    PerSubtask,
-    Shared,
-    Task,
-}
-
-impl From<ImplementerMode> for FfiImplementerMode {
-    fn from(value: ImplementerMode) -> Self {
-        match value {
-            ImplementerMode::PerSubtask => Self::PerSubtask,
-            ImplementerMode::Shared => Self::Shared,
-            ImplementerMode::Task => Self::Task,
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum, serde::Serialize, serde::Deserialize)]
 pub enum FfiTaskEnvironmentState {
     NotStarted,
@@ -1077,77 +961,6 @@ impl From<TaskEnvironment> for FfiTaskEnvironmentState {
             TaskEnvironment::Stopped => Self::Stopped,
             TaskEnvironment::Unreachable => Self::Unreachable,
             TaskEnvironment::Ready { environment_id } => Self::Ready { environment_id },
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
-pub enum FfiInsightsPeriod {
-    Day,
-    Week,
-    Month,
-}
-
-impl From<InsightsPeriod> for FfiInsightsPeriod {
-    fn from(value: InsightsPeriod) -> Self {
-        match value {
-            InsightsPeriod::Day => Self::Day,
-            InsightsPeriod::Week => Self::Week,
-            InsightsPeriod::Month => Self::Month,
-        }
-    }
-}
-
-impl From<FfiInsightsPeriod> for InsightsPeriod {
-    fn from(value: FfiInsightsPeriod) -> Self {
-        match value {
-            FfiInsightsPeriod::Day => Self::Day,
-            FfiInsightsPeriod::Week => Self::Week,
-            FfiInsightsPeriod::Month => Self::Month,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
-pub enum FfiInsightId {
-    Completed,
-    Spent,
-    Tokens,
-    Wasted,
-    Delivery,
-    FirstPass,
-    MergeWait,
-    ReviewRounds,
-}
-
-impl From<InsightId> for FfiInsightId {
-    fn from(value: InsightId) -> Self {
-        match value {
-            InsightId::Completed => Self::Completed,
-            InsightId::Spent => Self::Spent,
-            InsightId::Tokens => Self::Tokens,
-            InsightId::Wasted => Self::Wasted,
-            InsightId::Delivery => Self::Delivery,
-            InsightId::FirstPass => Self::FirstPass,
-            InsightId::MergeWait => Self::MergeWait,
-            InsightId::ReviewRounds => Self::ReviewRounds,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
-pub enum FfiChangeTone {
-    Good,
-    Bad,
-    Neutral,
-}
-
-impl From<ChangeTone> for FfiChangeTone {
-    fn from(value: ChangeTone) -> Self {
-        match value {
-            ChangeTone::Good => Self::Good,
-            ChangeTone::Bad => Self::Bad,
-            ChangeTone::Neutral => Self::Neutral,
         }
     }
 }
@@ -1505,301 +1318,6 @@ impl From<&TaskSummary> for FfiTaskSummary {
             created_at: task.created_at.clone(),
             updated_at: task.updated_at.clone(),
             last_activity_at: task.last_activity_at.clone(),
-        }
-    }
-}
-
-/// One lane on [`FfiTasksBoard`].
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct FfiTaskBoardLane {
-    pub id: FfiTaskLane,
-    pub label: String,
-    pub total: u32,
-    pub tasks: Vec<FfiTaskSummary>,
-}
-
-impl From<BoardLane<'_>> for FfiTaskBoardLane {
-    fn from(lane: BoardLane<'_>) -> Self {
-        Self {
-            id: lane.id.into(),
-            label: lane.label.to_owned(),
-            total: u32::try_from(lane.total).unwrap_or(u32::MAX),
-            tasks: lane.tasks.into_iter().map(Into::into).collect(),
-        }
-    }
-}
-
-/// One sparkline point on an [`FfiInsightCard`].
-#[derive(Clone, Debug, PartialEq, uniffi::Record)]
-pub struct FfiInsightTrendPoint {
-    pub date: String,
-    pub value: f64,
-}
-
-impl From<TrendPoint> for FfiInsightTrendPoint {
-    fn from(value: TrendPoint) -> Self {
-        Self {
-            date: value.date,
-            value: value.value,
-        }
-    }
-}
-
-/// One KPI insight card in [`FfiTaskInsightsStrip`].
-#[derive(Clone, Debug, PartialEq, uniffi::Record)]
-pub struct FfiInsightCard {
-    pub id: FfiInsightId,
-    pub label: String,
-    pub value: Option<f64>,
-    pub formatted_value: Option<String>,
-    pub change: Option<f64>,
-    pub change_text: Option<String>,
-    pub change_tone: FfiChangeTone,
-    /// `Some(true)` = down arrow, `Some(false)` = up arrow, `None` = no arrow.
-    pub trend_down: Option<bool>,
-    pub sparkline: Vec<FfiInsightTrendPoint>,
-}
-
-/// KPI strip rendered above the Tasks board.
-#[derive(Clone, Debug, PartialEq, uniffi::Record)]
-pub struct FfiTaskInsightsStrip {
-    pub period: FfiInsightsPeriod,
-    pub cards: Vec<FfiInsightCard>,
-}
-
-fn map_insights_strip(insights: &TaskInsights) -> FfiTaskInsightsStrip {
-    let cards = INSIGHTS
-        .iter()
-        .map(|spec| {
-            let result = insight_result(Some(insights), spec.id);
-            let sparkline = insight_trend(Some(insights), spec.id)
-                .unwrap_or_default()
-                .into_iter()
-                .map(Into::into)
-                .collect();
-            FfiInsightCard {
-                id: spec.id.into(),
-                label: spec.label.to_owned(),
-                value: result.value,
-                formatted_value: result.value.map(|v| format_insight_value(spec.id, v)),
-                change: result.change,
-                change_text: insight_change_text(*spec, result),
-                change_tone: insight_change_tone(*spec, result.change).into(),
-                trend_down: insight_change_trend(result.change),
-                sparkline,
-            }
-        })
-        .collect();
-    FfiTaskInsightsStrip {
-        period: insights.period.into(),
-        cards,
-    }
-}
-
-/// Query options for [`OrbitCore::tasks_board`].
-#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
-pub struct FfiTasksBoardQuery {
-    pub project_id: Option<i64>,
-    pub search_query: Option<String>,
-    pub hidden_lanes: Vec<FfiTaskLane>,
-    pub insights_period: Option<FfiInsightsPeriod>,
-    pub limit: Option<u32>,
-}
-
-/// Full Tasks board snapshot: lanes with filtered task cards plus the KPI insights strip.
-#[derive(Clone, Debug, PartialEq, uniffi::Record)]
-pub struct FfiTasksBoard {
-    pub lanes: Vec<FfiTaskBoardLane>,
-    pub skipped: u32,
-    pub has_more: bool,
-    pub insights: Option<FfiTaskInsightsStrip>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, uniffi::Record)]
-pub struct FfiTaskMetrics {
-    pub duration_ms: Option<f64>,
-    pub tokens: Option<f64>,
-    pub lines_added: Option<f64>,
-    pub lines_deleted: Option<f64>,
-}
-
-impl From<TaskMetrics> for FfiTaskMetrics {
-    fn from(value: TaskMetrics) -> Self {
-        Self {
-            duration_ms: value.duration_ms,
-            tokens: value.tokens,
-            lines_added: value.lines_added,
-            lines_deleted: value.lines_deleted,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct FfiDeliverable {
-    pub id: String,
-    pub kind: String,
-    pub description: String,
-}
-
-impl From<&Deliverable> for FfiDeliverable {
-    fn from(value: &Deliverable) -> Self {
-        Self {
-            id: value.id.clone(),
-            kind: value.kind.clone(),
-            description: value.description.clone(),
-        }
-    }
-}
-
-/// Canonical reference to a Conn conversation linked to an Orbit Task agent.
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct FfiConversationRef {
-    pub environment_id: String,
-    pub thread_id: String,
-}
-
-impl From<&ConversationRef> for FfiConversationRef {
-    fn from(value: &ConversationRef) -> Self {
-        Self {
-            environment_id: value.environment_id.clone(),
-            thread_id: value.thread_id.clone(),
-        }
-    }
-}
-
-/// One subtask on [`FfiTaskDetail`].
-#[derive(Clone, Debug, PartialEq, uniffi::Record)]
-pub struct FfiSubtask {
-    pub id: i64,
-    pub position: i64,
-    pub title: String,
-    pub brief: String,
-    pub deliverables: Vec<FfiDeliverable>,
-    pub status: FfiSubtaskStatus,
-    pub status_text: String,
-    pub tone: FfiStatusTone,
-    pub attention: Option<FfiTaskAttention>,
-    pub current_implementer_agent_id: Option<i64>,
-    pub metrics: FfiTaskMetrics,
-    pub usage_text: Option<String>,
-    pub linked_thread: Option<FfiConversationRef>,
-}
-
-fn map_subtask(task: &TaskDetail, subtask: &Subtask) -> FfiSubtask {
-    let lead = subtask_lead(task, subtask);
-    let (tone, lead_agent): (FfiStatusTone, Option<&TaskAgent>) = match lead {
-        SubtaskLead::Agent { agent, tone } => (tone.into(), Some(agent)),
-        SubtaskLead::State { tone } => (tone.into(), None),
-        SubtaskLead::Done => (FfiStatusTone::Success, None),
-        SubtaskLead::NotStarted => (FfiStatusTone::Muted, None),
-    };
-    let linked_thread = lead_agent
-        .and_then(|agent| agent.conn.as_ref())
-        .or_else(|| {
-            subtask
-                .current_implementer_agent_id
-                .and_then(|id| task.agents.iter().find(|a| a.id == id))
-                .and_then(|a| a.conn.as_ref())
-        })
-        .map(Into::into);
-    FfiSubtask {
-        id: subtask.id,
-        position: subtask.position,
-        title: subtask.title.clone(),
-        brief: subtask.brief.clone(),
-        deliverables: subtask.deliverables.iter().map(Into::into).collect(),
-        status: subtask.status.into(),
-        status_text: subtask_status_text(subtask, task).to_owned(),
-        tone,
-        attention: subtask.attention.as_ref().map(Into::into),
-        current_implementer_agent_id: subtask.current_implementer_agent_id,
-        metrics: subtask.metrics.into(),
-        usage_text: subtask_usage_text(&subtask.metrics),
-        linked_thread,
-    }
-}
-
-/// One implementer or reviewer agent row on [`FfiTaskDetail`].
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct FfiTaskAgent {
-    pub id: i64,
-    pub role: FfiAgentRole,
-    pub label: String,
-    pub subtask_ids: Vec<i64>,
-    pub current: bool,
-    pub attempt: i64,
-    pub provider: Option<String>,
-    pub driver_kind: Option<String>,
-    pub model: Option<String>,
-    pub effort: Option<String>,
-    pub state: Option<FfiAgentState>,
-    pub state_text: String,
-    pub state_tone: FfiStatusTone,
-    pub needs_input: bool,
-    pub created_at: String,
-    pub observed_at: Option<String>,
-    pub conversation: Option<FfiConversationRef>,
-}
-
-fn map_agent_row(row: AgentRow<'_>) -> FfiTaskAgent {
-    let agent = row.agent;
-    FfiTaskAgent {
-        id: agent.id,
-        role: agent.role.into(),
-        label: row.label,
-        subtask_ids: agent.subtask_ids.clone(),
-        current: agent.current,
-        attempt: agent.attempt,
-        provider: agent.provider.clone(),
-        driver_kind: orbit_agent_driver_kind(agent.provider.as_deref()),
-        model: agent.model.clone(),
-        effort: agent.effort.clone(),
-        state: agent.state.map(Into::into),
-        state_text: agent_state_text(agent).to_owned(),
-        state_tone: agent_state_tone(agent).into(),
-        needs_input: agent.needs_input,
-        created_at: agent.created_at.clone(),
-        observed_at: agent.observed_at.clone(),
-        conversation: row.conversation.map(Into::into),
-    }
-}
-
-/// Full Orbit Task detail (`GET /api/v1/conn/tasks/{id}`).
-#[derive(Clone, Debug, PartialEq, uniffi::Record)]
-pub struct FfiTaskDetail {
-    pub summary: FfiTaskSummary,
-    pub brief: String,
-    pub implementer_mode: FfiImplementerMode,
-    pub metrics: FfiTaskMetrics,
-    pub usage_text: String,
-    pub usage_description: String,
-    pub subtasks: Vec<FfiSubtask>,
-    pub agents: Vec<FfiTaskAgent>,
-}
-
-impl From<&TaskDetail> for FfiTaskDetail {
-    fn from(detail: &TaskDetail) -> Self {
-        let usage = task_usage(&detail.metrics);
-        let agents_model = agents_for(detail, None);
-        let agents = agents_model
-            .current
-            .into_iter()
-            .chain(agents_model.earlier)
-            .map(map_agent_row)
-            .collect();
-        Self {
-            summary: (&detail.summary).into(),
-            brief: detail.brief.clone(),
-            implementer_mode: detail.implementer_mode().into(),
-            metrics: detail.metrics.into(),
-            usage_text: usage.text,
-            usage_description: usage.description,
-            subtasks: detail
-                .subtasks
-                .iter()
-                .map(|sub| map_subtask(detail, sub))
-                .collect(),
-            agents,
         }
     }
 }
@@ -3184,64 +2702,6 @@ impl OrbitCore {
         }
     }
 
-    /// Reads the Orbit Tasks board (lanes + task summaries + KPI insights strip), mirroring
-    /// `conn_orbit::board` and `conn_orbit::insights`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FfiError::Orbit`] if reading the task list fails. If reading `/task-insights`
-    /// fails independently (e.g. an older Gateway), `insights` degrades gracefully to `None`.
-    pub async fn tasks_board(&self, query: FfiTasksBoardQuery) -> Result<FfiTasksBoard, FfiError> {
-        let client = self.tasks_client();
-        self.spawn_on_rt(async move {
-            let list_query = TasksListQuery {
-                project: query.project_id,
-                limit: Some(query.limit.unwrap_or(DEFAULT_TASKS_LIMIT).clamp(1, 100)),
-                ..TasksListQuery::default()
-            };
-            let insights_query = TaskInsightsQuery {
-                period: query
-                    .insights_period
-                    .map_or(InsightsPeriod::Month, Into::into),
-                project: query.project_id,
-            };
-            let (page_res, insights_res) = tokio::join!(
-                client.list_tasks(&list_query),
-                client.get_task_insights(insights_query),
-            );
-            let page = page_res.map_err(FfiError::from)?;
-            let hidden: Vec<TaskLane> = query.hidden_lanes.into_iter().map(Into::into).collect();
-            let search = query.search_query.as_deref().unwrap_or("");
-            let lanes = tasks_board_lanes(&page.tasks, search, &hidden)
-                .into_iter()
-                .map(Into::into)
-                .collect();
-            let insights = insights_res.ok().as_ref().map(map_insights_strip);
-            Ok(FfiTasksBoard {
-                lanes,
-                skipped: u32::try_from(page.skipped).unwrap_or(u32::MAX),
-                has_more: page.next_cursor.is_some(),
-                insights,
-            })
-        })
-        .await
-    }
-
-    /// Reads full detail for one Orbit Task (`GET /api/v1/conn/tasks/{task_id}`), including
-    /// subtasks, linked agent conversations, usage metrics, and pull request metadata.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
-    pub async fn task_detail(&self, task_id: i64) -> Result<FfiTaskDetail, FfiError> {
-        let client = self.tasks_client();
-        self.spawn_on_rt(async move {
-            let detail = client.get_task(task_id).await.map_err(FfiError::from)?;
-            Ok(FfiTaskDetail::from(&detail))
-        })
-        .await
-    }
-
     /// Lists projected pull requests from Orbit Hub (`GET /api/v1/pull-requests`), returning
     /// the serialized `HubPullRequestListResponse` JSON object.
     ///
@@ -4453,57 +3913,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn maps_tasks_board_insights_detail_and_error_scenarios_via_fixture_transport() {
-        let transport = Arc::new(FixtureTransport::new(FixtureScenario::Default));
-        let orbit = OrbitCore::with_transport(transport).expect("OrbitCore");
-
-        let board = futures::executor::block_on(orbit.tasks_board(FfiTasksBoardQuery {
-            project_id: None,
-            search_query: Some("#482".to_owned()),
-            hidden_lanes: vec![FfiTaskLane::Backlog],
-            insights_period: Some(FfiInsightsPeriod::Month),
-            limit: Some(50),
-        }))
-        .expect("tasks_board");
-
-        assert_eq!(board.lanes.len(), 3, "hidden Backlog lane excluded");
-        let in_progress = board
-            .lanes
-            .iter()
-            .find(|l| l.id == FfiTaskLane::InProgress)
-            .expect("InProgress lane");
-        assert_eq!(in_progress.tasks.len(), 1, "search matched task #482");
-        assert_eq!(in_progress.tasks[0].id, 482, "task 482 present");
-        assert_eq!(
-            in_progress.tasks[0].label.as_deref(),
-            Some("Working"),
-            "finer task label mapped"
-        );
-        assert_eq!(
-            in_progress.tasks[0]
-                .pull_request
-                .as_ref()
-                .map(|pr| pr.number),
-            Some(1931),
-            "PR link mapped"
-        );
-        let strip = board.insights.expect("insights strip populated");
-        assert_eq!(strip.cards.len(), 8, "all 8 KPI insight cards mapped");
-
-        let detail = futures::executor::block_on(orbit.task_detail(482)).expect("task_detail");
-        assert_eq!(detail.summary.id, 482, "detail summary mapped");
-        assert_eq!(detail.subtasks.len(), 4, "subtasks mapped in order");
-        assert!(!detail.agents.is_empty(), "agents mapped");
-        assert!(
-            detail.agents[0].conversation.is_some(),
-            "linked thread environment/thread id mapped on active agent"
-        );
-        assert_eq!(
-            detail.subtasks[0].linked_thread, detail.agents[0].conversation,
-            "subtask linked_thread resolved from implementer"
-        );
-
-        // Error scenario mapping.
+    fn maps_gateway_error_scenarios_via_fixture_transport() {
         for (scenario, expected_reason) in [
             (FixtureScenario::NotANode, FfiOrbitErrorReason::NotANode),
             (
@@ -4522,8 +3932,7 @@ pub(crate) mod tests {
             let err_orbit = OrbitCore::with_transport(Arc::new(FixtureTransport::new(scenario)))
                 .expect("error OrbitCore");
             let err =
-                futures::executor::block_on(err_orbit.tasks_board(FfiTasksBoardQuery::default()))
-                    .expect_err("expected scenario error");
+                futures::executor::block_on(err_orbit.me()).expect_err("expected scenario error");
             assert!(
                 matches!(err, FfiError::Orbit { reason, .. } if reason == expected_reason),
                 "scenario {scenario:?} expected {expected_reason:?}, got {err:?}"
