@@ -881,6 +881,73 @@ def main_push_checks(sha, *, wait=CHECKS_WAIT_SECONDS, sleep=None, now=None):
         sleep(CHECKS_POLL_SECONDS)
 
 
+# The Linux Station's producer for a release candidate (ci.yml's Release candidate job). station-linux.yml
+# builds and publishes it in its own run for the same push, so the candidate binds that run's id, attempt
+# and verified digest instead of ci.yml's (release_manifest.py EXTERNAL_PRODUCERS).
+STATION_SELECT_JOB = "Select Linux Station"
+STATION_VERIFY_JOB = "Verify Linux Station archive"
+STATION_BUILD_WAIT_SECONDS = 2 * 60 * 60
+
+
+def station_build(sha, *, wait=STATION_BUILD_WAIT_SECONDS, sleep=None, now=None, download=None):
+    """station-linux.yml's latest run and attempt for the main push of `sha`, once it has completed.
+
+    Returns {"selected": False, ...} when that attempt published nothing (the Station was not selected,
+    or publishing is off), and {"selected": True, "sha256", "asset", "run_id", "run_attempt"} only when
+    its Verify Linux Station archive job succeeded in that same attempt and the published archive's bytes
+    have the digest its sidecar states. Refuses (StationError) a failed selection, a run that never
+    completes in `wait`, and published bytes that disagree. `download(name) -> bytes` reads builds-main."""
+    if not COMMIT.fullmatch(sha or ""):
+        raise StationError(f"not a full lowercase commit: {sha!r}")
+    sleep, now = sleep or time.sleep, now or time.time
+    deadline = now() + wait
+    workflow = STATION_WORKFLOW.rsplit("/", 1)[1]
+
+    def canonical(run):
+        return (field(run, "path") == STATION_WORKFLOW and field(run, "event") == "push"
+                and field(run, "head_sha") == sha and field(run, "head_branch") == BRANCH
+                and field(run, "repository", "full_name") == STATION_REPOSITORY
+                and field(run, "head_repository", "full_name") == STATION_REPOSITORY
+                and type(field(run, "id")) is int and type(field(run, "run_number")) is int)
+
+    while True:
+        runs = [run for page in listed(pages(f"actions/workflows/{workflow}/runs?head_sha={sha}&event=push&per_page=100"))
+                for run in listed(field(page, "workflow_runs")) if canonical(run)]
+        if runs:
+            listed_run = max(runs, key=lambda run: run["run_number"])
+            run = api(f"actions/runs/{listed_run['id']}")
+            attempt = field(run, "run_attempt")
+            if not (canonical(run) and run["id"] == listed_run["id"] and type(attempt) is int and attempt >= 1):
+                raise StationError(f"{STATION_WORKFLOW} run {listed_run['id']} is not the main push run it was listed as")
+            if field(run, "status") == "completed":
+                jobs = attempt_jobs(run["id"], attempt)
+                problem = one_success(jobs, (STATION_SELECT_JOB,))
+                if problem:
+                    raise StationError(f"{STATION_WORKFLOW} run {run['id']} attempt {attempt}: {problem}")
+                found = {"run_id": run["id"], "run_attempt": attempt, "workflow": STATION_WORKFLOW}
+                if jobs.get(STATION_VERIFY_JOB) != ["success"]:
+                    return found | {"selected": False, "verify": jobs.get(STATION_VERIFY_JOB) or "absent"}
+                archive, sidecar = station_names(sha)
+                download = download or (lambda name: release_asset(MAIN, name))
+                recorded = download(sidecar)
+                data = download(archive)
+                digest = hashlib.sha256(data).hexdigest()
+                if recorded != station_sidecar(digest, archive):
+                    raise StationError(f"{sidecar} on {MAIN.tag} does not state the published archive's SHA-256 {digest}")
+                return found | {"selected": True, "sha256": digest, "asset": archive}
+        if now() >= deadline:
+            raise StationError(f"{STATION_WORKFLOW}'s main push run for {sha} has not completed after {wait} seconds")
+        sleep(CHECKS_POLL_SECONDS)
+
+
+def release_asset(channel, name, repository=None):
+    """The bytes of one asset of the channel's own release (read only)."""
+    repository = repository or os.environ["GITHUB_REPOSITORY"]
+    with tempfile.TemporaryDirectory() as folder:
+        gh("release", "download", channel.tag, "--repo", repository, "--pattern", name, "--dir", folder)
+        return (Path(folder) / name).read_bytes()
+
+
 # How far before the released commit's time a merge group run may have started (a busy queue).
 GROUP_WINDOW_DAYS = 7
 # Exact repository paths whose bytes define the Linux Station archive (the Conn Server and the
@@ -1291,12 +1358,23 @@ def main():
         writer.add_argument("--rehearsal", action="store_true")
     guard = commands.add_parser("station-checks")
     guard.add_argument("sha")
+    producer = commands.add_parser("station-build")
+    producer.add_argument("sha")
     baseline = commands.add_parser("release-base")
     baseline.add_argument("head")
     baseline.add_argument("--before", default="")
     baseline.add_argument("--promoted-sha256", default="")
     baseline.add_argument("--manifest-out", type=Path)
     args = parser.parse_args()
+    if args.command == "station-build":
+        try:
+            found = station_build(args.sha)
+        except (StationError, Malformed, subprocess.CalledProcessError, OSError, KeyError) as error:
+            detail = getattr(error, "stderr", None) or error
+            print(f"::error::Linux Station producer: {detail}", file=sys.stderr)
+            sys.exit(1)
+        print(json.dumps(found, sort_keys=True))
+        return
     if args.command == "release-base":
         def fetch(digest):
             if args.manifest_out is None:

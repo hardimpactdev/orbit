@@ -31,9 +31,13 @@ A candidate:
 
 - binds its source commit and tree, the promotion digest, version and source commit of its predecessor,
   the recipe, the CI run and attempt that built it, and the digest of its compatibility evidence;
-- lists every artifact of every platform. A selected artifact must have been built by this run's attempt
-  at this commit, with the release version and a real digest; every other artifact is the promoted entry,
-  byte for byte, including the build provenance of the release it last changed in;
+- lists every artifact of every platform. A selected artifact must have been built at this commit, with
+  the release version and a real digest, by this run's attempt or (EXTERNAL_PRODUCERS: the Linux Station)
+  by its own workflow's recorded run and attempt; every other artifact is the promoted entry, byte for
+  byte, including the build provenance of the release it last changed in;
+- lists under `pending` each selected artifact PENDING_POLICY lets CI defer (the iPhone app, which has no
+  CI producer, and an unpinned Commander bootstrap): its promoted entry is carried, and it stays pending
+  across candidates and promotions until a candidate builds it;
 - refuses a selected artifact that was not built, an unselected one that was (carry-forward is never a
   rebuild), builds or evidence from another run or attempt, a predecessor that is not an ancestor or does
   not match its promotion digest, and evidence that does not cover every artifact and required check.
@@ -88,7 +92,30 @@ ENTRY = ("component", "platform", "version", "ref", "sha256")
 BUILD = ("source_commit", "run_id", "run_attempt")
 PROVENANCE = ("repository", "workflow", "run_id", "run_attempt")
 CANDIDATE_KEYS = {"schema", "outcome", "version", "source_commit", "source_tree", "bootstrap", "previous",
-                  "recipe", "artifacts", "provenance", "evidence_sha256"}
+                  "recipe", "artifacts", "pending", "provenance", "evidence_sha256"}
+
+# Who builds each artifact a candidate can select. Every artifact of release_selection.COMPONENTS is
+# covered by exactly one of these (test_release_manifest.ProducerCoverage proves it):
+#
+# - built by ci.yml in the candidate's own run attempt: LINUX_ASSETS (release-binaries) and
+#   SIGNING_INPUT_TARGETS (apple-signing-inputs.yml's verified unsigned inputs);
+# - EXTERNAL_PRODUCERS: built and published by another workflow's run for the same push. Its build
+#   records that workflow and its own run id and attempt (github.py station-build verifies them);
+# - PENDING_POLICY: no CI producer exists, or none for this build. The candidate carries the promoted
+#   entry forward unchanged and lists the artifact under `pending` with the reason and the first
+#   candidate commit whose change still awaits a build. A pending artifact stays pending across later
+#   candidates and promotions until a candidate rebuilds it, so the change is never dropped, and release
+#   emission never stalls on an artifact CI cannot build. Contract with the Hub (7B-3): a pending entry is
+#   the promoted bytes, not a build of the candidate's source; the Hub must not present it as one, and
+#   the private producer (the iPhone app, signed on Nick's Mac) clears it by building it into a later
+#   candidate. A promoted manifest's `pending` must satisfy this same policy.
+EXTERNAL_PRODUCERS = {"station-linux-x86_64": ".github/workflows/station-linux.yml"}
+PENDING_POLICY = {
+    # iOS is built with DesignKit and signed privately on physical Nick after guest tests, never in CI.
+    "commander-ios-arm64": ("private-apple-build",),
+    # A Commander Desktop build without the approved signed CEF release tuple is never a signing input.
+    "commander-darwin-arm64": ("unpinned-cef-bootstrap",),
+}
 
 
 class ManifestError(Exception):
@@ -535,7 +562,13 @@ def verify_run(run, what: str) -> dict:
     return dict(run)
 
 
-def verify_build(build, what: str) -> None:
+def verify_build(build, what: str, name: str | None = None) -> None:
+    """A build's provenance. An external producer's build (EXTERNAL_PRODUCERS) also names its workflow."""
+    external = EXTERNAL_PRODUCERS.get(name) if name else None
+    if isinstance(build, dict) and "workflow" in build:
+        if external is None or build["workflow"] != external:
+            raise ManifestError(f"{what}: build workflow {build['workflow']!r} is not {name}'s external producer")
+        build = {key: value for key, value in build.items() if key != "workflow"}
     if not isinstance(build, dict) or set(build) != set(BUILD):
         raise ManifestError(f"{what}: build must be exactly {', '.join(BUILD)}")
     if not (isinstance(build["source_commit"], str) and COMMIT.fullmatch(build["source_commit"])):
@@ -579,17 +612,52 @@ def verified_promoted(root: Path, manifest: dict, digest: str, expected: str | N
                             "commit of an ancestor release")
     verify_entries(manifest["artifacts"], components, "promoted manifest", keys=(*ENTRY, "build"),
                    version=release_version, ref=production_ref)
+    verify_pending(manifest["pending"], components, "promoted manifest")
     for name, entry in manifest["artifacts"].items():
-        verify_build(entry["build"], f"promoted manifest: {name}")
+        verify_build(entry["build"], f"promoted manifest: {name}", name)
         if not is_ancestor(root, entry["build"]["source_commit"], source):
             raise ManifestError(f"promoted manifest: {name} was built at "
                                 f"{entry['build']['source_commit']}, not an ancestor of its source commit")
     return manifest
 
 
+def verify_pending(pending, components: dict, what: str) -> None:
+    """`pending`: artifact -> {reason, since_commit}, each allowed by PENDING_POLICY."""
+    if not isinstance(pending, dict):
+        raise ManifestError(f"{what}: pending must map artifact IDs to reasons")
+    for name, item in pending.items():
+        if name not in components or name not in PENDING_POLICY:
+            raise ManifestError(f"{what}: {name!r} may not be pending (it has a CI producer)")
+        if not (isinstance(item, dict) and set(item) == {"reason", "since_commit"}
+                and item["reason"] in PENDING_POLICY[name]
+                and isinstance(item["since_commit"], str) and COMMIT.fullmatch(item["since_commit"])):
+            raise ManifestError(f"{what}: pending {name} must be a reason the policy allows "
+                                f"({', '.join(PENDING_POLICY[name])}) and a full since_commit")
+
+
+def verified_external(builds: dict, run: dict) -> dict:
+    """The other workflows' runs a builds document binds (EXTERNAL_PRODUCERS), by artifact."""
+    external = builds.get("external", {})
+    if not isinstance(external, dict):
+        raise ManifestError("builds: external must map artifact IDs to producer runs")
+    for name, producer in external.items():
+        if name not in EXTERNAL_PRODUCERS:
+            raise ManifestError(f"builds: {name!r} has no external producer")
+        if not (isinstance(producer, dict) and set(producer) == {"workflow", "run_id", "run_attempt"}
+                and producer["workflow"] == EXTERNAL_PRODUCERS[name]
+                and all(type(producer[key]) is int and producer[key] >= 1 for key in ("run_id", "run_attempt"))):
+            raise ManifestError(f"builds: {name}'s producer must be exactly {EXTERNAL_PRODUCERS[name]}'s "
+                                "run_id and run_attempt")
+        if producer["run_id"] == run["run_id"]:
+            raise ManifestError(f"builds: {name}'s external producer cannot be the candidate's own run")
+    return external
+
+
 def verified_builds(builds: dict, candidate: str, run: dict, affected: dict, version: str,
-                    components: dict) -> dict:
-    """The selected artifacts this run's attempt built at the candidate, exactly, as manifest entries."""
+                    components: dict) -> tuple[dict, dict]:
+    """The selected artifacts built at the candidate, exactly, as manifest entries, and the selected
+    artifacts PENDING_POLICY defers (artifact -> reason). Every build comes from this run's attempt,
+    except an EXTERNAL_PRODUCERS artifact, which comes from its own workflow's recorded run and attempt."""
     if builds.get("schema") != BUILDS_SCHEMA:
         raise ManifestError(f"builds: schema is not {BUILDS_SCHEMA}")
     if builds.get("source_commit") != candidate:
@@ -600,13 +668,30 @@ def verified_builds(builds: dict, candidate: str, run: dict, affected: dict, ver
     built = builds.get("artifacts")
     if not isinstance(built, dict):
         raise ManifestError("builds: artifacts must map artifact IDs to builds")
-    missing = sorted(set(affected) - set(built))
+    external = verified_external(builds, run)
+    deferred = builds.get("deferred", {})
+    if not isinstance(deferred, dict):
+        raise ManifestError("builds: deferred must map artifact IDs to reasons")
+    for name, reason in deferred.items():
+        if reason not in PENDING_POLICY.get(name, ()):
+            raise ManifestError(f"builds: {name} cannot be deferred for {reason!r}; only "
+                                f"{sorted(PENDING_POLICY)} may be, for their policy reasons")
+        if name in built:
+            raise ManifestError(f"builds: {name} is both built and deferred")
+    unselected_deferred = sorted(set(deferred) - set(affected))
+    if unselected_deferred:
+        raise ManifestError(f"builds: {unselected_deferred} were deferred but not selected")
+    missing = sorted(set(affected) - set(built) - set(deferred))
     if missing:
-        raise ManifestError(f"builds: selected artifacts {missing} were not built by this run's attempt")
+        raise ManifestError(f"builds: selected artifacts {missing} were not built by this run's attempt "
+                            "(or their external producer), and no pending policy covers them")
     unselected = sorted(set(built) - set(affected))
     if unselected:
         raise ManifestError(f"builds: {unselected} were built but not selected; an unaffected artifact is "
                             "carried forward from the promoted release, never rebuilt")
+    unused = sorted(set(external) - set(built))
+    if unused:
+        raise ManifestError(f"builds: external producers {unused} name no build")
     entries = {}
     for name, record in sorted(built.items()):
         keys = {"version", "ref", "sha256", "source_commit", "run_id", "run_attempt"}
@@ -614,18 +699,34 @@ def verified_builds(builds: dict, candidate: str, run: dict, affected: dict, ver
             raise ManifestError(f"builds: {name} must be exactly {', '.join(sorted(keys))}")
         if record["source_commit"] != candidate:
             raise ManifestError(f"builds: {name} was built at {record['source_commit']!r}, not the candidate")
-        if (record["run_id"], record["run_attempt"]) != (run["run_id"], run["run_attempt"]):
+        producer = external.get(name, run)
+        if (record["run_id"], record["run_attempt"]) != (producer["run_id"], producer["run_attempt"]):
             raise ManifestError(f"builds: {name} comes from run {record['run_id']} attempt "
-                                f"{record['run_attempt']}, not run {run['run_id']} attempt "
-                                f"{run['run_attempt']} (mixed run attempts)")
+                                f"{record['run_attempt']}, not run {producer['run_id']} attempt "
+                                f"{producer['run_attempt']} (mixed run attempts)")
         if record["version"] != version:
             raise ManifestError(f"builds: {name} was built as {record['version']!r}, not {version}")
+        build = {key: record[key] for key in BUILD}
+        if name in external:
+            build["workflow"] = external[name]["workflow"]
         entries[name] = {**components[name], "version": version, "ref": record["ref"],
-                         "sha256": record["sha256"],
-                         "build": {key: record[key] for key in BUILD}}
+                         "sha256": record["sha256"], "build": build}
     verify_entries(entries, {name: components[name] for name in entries}, "builds",
                    keys=(*ENTRY, "build"), version=release_version, ref=production_ref)
-    return entries
+    return entries, dict(deferred)
+
+
+def next_pending(prior: dict | None, rebuilt: dict, deferred: dict, head: str) -> dict:
+    """Still pending: every earlier pending artifact this candidate did not rebuild (keeping when it first
+    became pending), and every artifact this candidate defers."""
+    if deferred and prior is None:
+        raise ManifestError(f"builds: {sorted(deferred)} cannot be deferred in the first release: there is "
+                            "no promoted entry to carry forward")
+    pending = {name: dict(item) for name, item in (prior or {}).get("pending", {}).items() if name not in rebuilt}
+    for name, reason in sorted(deferred.items()):
+        since = pending.get(name, {}).get("since_commit", head)
+        pending[name] = {"reason": reason, "since_commit": since}
+    return dict(sorted(pending.items()))
 
 
 def bootstrap_plan(root: Path, candidate: str, components: dict) -> dict:
@@ -659,7 +760,8 @@ def prepare(root: Path, *, version: str | None, builds: dict | None, run: dict,
     """Everything of a candidate except its evidence: the verified predecessor, the plan, the summary and,
     when there is a release, the version and complete artifacts (this attempt's builds plus every promoted
     entry carried forward). `version=None` takes `next_version` of the promoted release. `builds` is the
-    parsed builds document, a function of the version that returns it, or None to stop after planning."""
+    parsed builds document, a function of the version and the selected artifact IDs that returns it, or
+    None to stop after planning."""
     select, components = default_selector(select, components)
     root = Path(root).resolve()
     run = verify_run(run, "run")
@@ -683,7 +785,7 @@ def prepare(root: Path, *, version: str | None, builds: dict | None, run: dict,
                "recipe_packages": plan["changes"], "required": plan["required"],
                "rebuild": sorted(affected), "carry": sorted(set(components) - set(affected))}
     prepared = {"head": head, "prior": prior, "digest": digest, "plan": plan, "run": run,
-                "summary": summary, "version": None, "artifacts": None}
+                "summary": summary, "version": None, "artifacts": None, "pending": None}
     if not affected and not plan["recipe_changed"]:
         prepared["summary"] = summary | {"kind": "none", "reason": "no recipe change and no shipped change"}
         return prepared
@@ -700,10 +802,11 @@ def prepare(root: Path, *, version: str | None, builds: dict | None, run: dict,
     if builds is None:
         return prepared
     if callable(builds):
-        builds = builds(version)
+        builds = builds(version, sorted(affected))
     prepared["builds"] = builds
-    rebuilt = verified_builds(builds, head, run, affected, version, components)
+    rebuilt, deferred = verified_builds(builds, head, run, affected, version, components)
     prepared["artifacts"] = carry_forward(prior["artifacts"], rebuilt) if prior else rebuilt
+    prepared["pending"] = next_pending(prior, rebuilt, deferred, head)
     return prepared
 
 
@@ -721,6 +824,7 @@ def draft(root: Path, prepared: dict) -> dict:
             "source_commit": prior["source_commit"]},
         "recipe": prepared["plan"]["recipe"],
         "artifacts": prepared["artifacts"],
+        "pending": prepared["pending"],
         "required": prepared["plan"]["required"],
         "provenance": prepared["run"],
     }
@@ -732,20 +836,14 @@ def candidate(root: Path, *, version: str, builds_path: Path | None, evidence_pa
     """The production candidate manifest and how it was derived, as a JSON-safe dict:
     `{"manifest": <candidate or None>, "summary": {...}}`. Identical inputs give identical bytes."""
     root = Path(root).resolve()
-
-    def load_builds():
-        return read_json(builds_path, "builds")[0]
-
-    prepared = prepare(root, version=version, builds=None, run=run, promoted_path=promoted_path,
-                       promoted_sha256=promoted_sha256, bootstrap=bootstrap,
-                       candidate_commit=candidate_commit, select=select, components=components, export=export)
+    prepared = prepare(root, version=version, run=run, promoted_path=promoted_path,
+                       promoted_sha256=promoted_sha256, bootstrap=bootstrap, candidate_commit=candidate_commit,
+                       select=select, components=components, export=export,
+                       builds=lambda *_: read_json(builds_path, "builds")[0])
     if prepared["version"] is None:
         return {"manifest": None, "summary": prepared["summary"]}
-    select, components = default_selector(select, components)
     head, prior, plan, run = prepared["head"], prepared["prior"], prepared["plan"], prepared["run"]
-    affected = plan["affected"]
-    rebuilt = verified_builds(load_builds(), head, run, affected, version, components)
-    artifacts = carry_forward(prior["artifacts"], rebuilt) if prior else rebuilt
+    affected, artifacts = plan["affected"], prepared["artifacts"]
     proposed = {"recipe": plan["recipe"], "artifacts": artifacts}
     evidence, evidence_digest = read_json(evidence_path, "compatibility evidence")
     if evidence.get("source_commit") != head:
@@ -765,12 +863,14 @@ def candidate(root: Path, *, version: str, builds_path: Path | None, evidence_pa
             "source_commit": prior["source_commit"]},
         "recipe": plan["recipe"],
         "artifacts": artifacts,
+        "pending": prepared["pending"],
         "provenance": run,
         "evidence_sha256": evidence_digest,
     }
     kind = "bootstrap" if bootstrap else "artifacts" if affected else "recipe-only"
     return {"manifest": manifest, "summary": prepared["summary"] | {
-        "kind": kind, "version": version, "manifest_sha256": sha256(canonical(manifest))}}
+        "kind": kind, "version": version, "pending": prepared["pending"],
+        "manifest_sha256": sha256(canonical(manifest))}}
 
 
 # What a CI attempt built, as an orbit-release-builds/1 document.
@@ -786,13 +886,19 @@ LINUX_ASSETS = {
 SIGNING_INPUT_TARGETS = ("station-darwin-arm64", "technician-darwin-arm64", "commander-darwin-arm64",
                          "orbit-darwin-arm64")
 SIGNING_INPUT_REF = "apple-signing-input:"
+STATION_LINUX = "station-linux-x86_64"
+IOS = "commander-ios-arm64"
 
 
 def collect_builds(directory: Path, *, candidate: str, run: dict, version: str, repository: str,
-                   signing_inputs: dict | None = None) -> dict:
+                   signing_inputs: dict | None = None, station: dict | None = None,
+                   selected=()) -> dict:
     """The builds document of this attempt: each Linux asset of `directory` (with its `.sha256` sidecar,
     which must match its bytes) and each verified Apple signing input, all at the candidate commit and
-    from this run's attempt. A signing input from another attempt is refused (mixed run attempts)."""
+    from this run's attempt; the Linux Station that station-linux.yml's own run published for this
+    commit (`station`, from github.py station-build), bound to that run's id, attempt and digest; and,
+    for selected artifacts without a CI producer, the PENDING_POLICY deferral. A signing input from
+    another attempt is refused (mixed run attempts)."""
     run = verify_run(run, "run")
     directory = Path(directory)
     artifacts = {}
@@ -814,10 +920,19 @@ def collect_builds(directory: Path, *, candidate: str, run: dict, version: str, 
         ref = f"https://github.com/{repository}/releases/download/builds-main/{asset}@sha256:{digest}"
         artifacts[name] = {"version": version, "ref": ref, "sha256": digest, "source_commit": candidate,
                            "run_id": run["run_id"], "run_attempt": run["run_attempt"]}
+    deferred, external = {}, {}
     for name, record in sorted((signing_inputs or {}).items()):
         if name not in SIGNING_INPUT_TARGETS:
             raise ManifestError(f"builds: {name!r} is not an Apple signing-input target")
         if not record:
+            continue
+        if isinstance(record, dict) and set(record) == {"deferred"}:
+            # verify-commander ran this attempt but the build is an unpinned CEF bootstrap: never a
+            # signing input, so the promoted Commander stays and the change stays pending.
+            if record["deferred"] not in PENDING_POLICY.get(name, ()):
+                raise ManifestError(f"builds: signing input {name} cannot be deferred for {record['deferred']!r}")
+            if name in selected:
+                deferred[name] = record["deferred"]
             continue
         if not isinstance(record, dict) or set(record) != {"sha256", "artifact_id", "run_attempt"}:
             raise ManifestError(f"builds: signing input {name} must be exactly sha256, artifact_id, run_attempt")
@@ -833,7 +948,30 @@ def collect_builds(directory: Path, *, candidate: str, run: dict, version: str, 
         artifacts[name] = {"version": version, "ref": ref, "sha256": record["sha256"],
                            "source_commit": candidate, "run_id": run["run_id"],
                            "run_attempt": run["run_attempt"]}
-    return {"schema": BUILDS_SCHEMA, "source_commit": candidate, "run": run, "artifacts": artifacts}
+    if station and station.get("selected"):
+        name = STATION_LINUX
+        asset = f"orbit-station-{candidate}-linux-x86_64.tar.gz"
+        if not (set(station) == {"selected", "sha256", "asset", "run_id", "run_attempt", "workflow"}
+                and station["workflow"] == EXTERNAL_PRODUCERS[name] and station["asset"] == asset
+                and isinstance(station["sha256"], str) and SHA.fullmatch(station["sha256"])
+                and all(type(station[key]) is int and station[key] >= 1 for key in ("run_id", "run_attempt"))):
+            raise ManifestError(f"builds: the Linux Station producer must be {EXTERNAL_PRODUCERS[name]}'s verified "
+                                f"publication of {asset} (sha256, run_id, run_attempt)")
+        external[name] = {"workflow": station["workflow"], "run_id": station["run_id"],
+                          "run_attempt": station["run_attempt"]}
+        artifacts[name] = {"version": version, "sha256": station["sha256"], "source_commit": candidate,
+                           "ref": f"https://github.com/{repository}/releases/download/builds-main/{asset}"
+                                  f"@sha256:{station['sha256']}",
+                           "run_id": station["run_id"], "run_attempt": station["run_attempt"]}
+    # No CI producer at all: the iPhone app is built and signed privately on Nick's Mac.
+    if IOS in selected:
+        deferred[IOS] = PENDING_POLICY[IOS][0]
+    document = {"schema": BUILDS_SCHEMA, "source_commit": candidate, "run": run, "artifacts": artifacts}
+    if external:
+        document["external"] = external
+    if deferred:
+        document["deferred"] = dict(sorted(deferred.items()))
+    return document
 
 
 def main(argv=None) -> int:
@@ -854,6 +992,8 @@ def main(argv=None) -> int:
     ready.add_argument("--assets", type=Path, required=True, help="this attempt's downloaded release assets")
     ready.add_argument("--signing-inputs", type=Path,
                        help="JSON: verified Apple signing inputs by target (sha256, artifact_id, run_attempt)")
+    ready.add_argument("--station", type=Path,
+                       help="JSON: station-linux.yml's producer for this commit (github.py station-build)")
     ready.add_argument("--version", help="the release version (default: next patch of the promoted one)")
     ready.add_argument("--out-dir", type=Path, required=True)
     for command in (emit, ready):
@@ -888,14 +1028,17 @@ def prepare_main(root: Path, args, run: dict, export) -> int:
     candidate, and write builds.json, draft.json and summary.json (only summary.json when there is no
     release). Raises ManifestError on any refusal."""
     head = commit(root, args.candidate)
-    signing = {}
+    signing = station = None
     if args.signing_inputs is not None:
         signing, _ = read_json(args.signing_inputs, "signing inputs")
+    if args.station is not None:
+        station, _ = read_json(args.station, "Linux Station producer")
     args.out_dir.mkdir(parents=True, exist_ok=True)
     prepared = prepare(root, version=args.version, run=run, promoted_path=args.promoted,
                        promoted_sha256=args.promoted_sha256, candidate_commit=head, export=export,
-                       builds=lambda version: collect_builds(args.assets, candidate=head, run=run, version=version,
-                                                             repository=run["repository"], signing_inputs=signing))
+                       builds=lambda version, selected: collect_builds(
+                           args.assets, candidate=head, run=run, version=version, repository=run["repository"],
+                           signing_inputs=signing, station=station, selected=selected))
     if prepared["version"] is None:
         (args.out_dir / "summary.json").write_bytes(canonical(prepared["summary"]))
         sys.stdout.buffer.write(canonical(prepared["summary"]))

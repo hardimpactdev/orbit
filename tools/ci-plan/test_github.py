@@ -1,3 +1,4 @@
+import hashlib
 import inspect
 import json
 import os
@@ -2767,3 +2768,68 @@ class ReleaseBaseTests(unittest.TestCase):
             with patch.object(github, "gh", fake_gh), self.assertRaises(github.BaselineError):
                 github.fetch_promoted(digest, out, "example/orbit")
             self.assertFalse(out.exists())
+
+
+class StationBuildTests(unittest.TestCase):
+    """github.py station-build: the Linux Station producer a release candidate binds."""
+
+    SHA = "d" * 40
+
+    def run_record(self, status="completed", attempt=2, **overrides):
+        record = {"id": 777, "run_number": 12, "path": github.STATION_WORKFLOW, "event": "push",
+                  "head_sha": self.SHA, "head_branch": "main", "status": status, "run_attempt": attempt,
+                  "repository": {"full_name": github.STATION_REPOSITORY},
+                  "head_repository": {"full_name": github.STATION_REPOSITORY}}
+        record.update(overrides)
+        return record
+
+    def resolve(self, runs, jobs, assets=None, **kwargs):
+        runs = list(runs)
+        clock = {"t": 0.0}
+        archive, sidecar = github.station_names(self.SHA)
+        data = b"station bytes"
+        assets = assets if assets is not None else {
+            archive: data, sidecar: github.station_sidecar(hashlib.sha256(data).hexdigest(), archive)}
+        state = {"i": 0}
+
+        def pages(path):
+            return [{"workflow_runs": [runs[min(state["i"], len(runs) - 1)]]}]
+
+        def api(path):
+            run = runs[min(state["i"], len(runs) - 1)]
+            state["i"] += 1
+            return run
+
+        def sleep(seconds):
+            clock["t"] += seconds
+
+        with patch.object(github, "pages", pages), patch.object(github, "api", api), \
+                patch.object(github, "attempt_jobs", lambda run_id, attempt: jobs):
+            return github.station_build(self.SHA, sleep=sleep, now=lambda: clock["t"],
+                                        download=lambda name: assets[name], **kwargs)
+
+    def test_verified_publication_binds_run_attempt_and_digest(self):
+        found = self.resolve([self.run_record(status="in_progress"), self.run_record()],
+                             {"Select Linux Station": ["success"], "Verify Linux Station archive": ["success"]})
+        self.assertEqual(found, {"selected": True, "run_id": 777, "run_attempt": 2,
+                                 "workflow": github.STATION_WORKFLOW,
+                                 "sha256": hashlib.sha256(b"station bytes").hexdigest(),
+                                 "asset": f"orbit-station-{self.SHA}-linux-x86_64.tar.gz"})
+
+    def test_nothing_published_is_reported_not_invented(self):
+        found = self.resolve([self.run_record()], {"Select Linux Station": ["success"],
+                                                    "Verify Linux Station archive": ["skipped"]})
+        self.assertIs(found["selected"], False)
+
+    def test_refusals(self):
+        archive, sidecar = github.station_names(self.SHA)
+        ok_jobs = {"Select Linux Station": ["success"], "Verify Linux Station archive": ["success"]}
+        with self.assertRaisesRegex(github.StationError, "Select Linux Station"):
+            self.resolve([self.run_record()], {"Select Linux Station": ["failure"]})
+        with self.assertRaisesRegex(github.StationError, "does not state"):
+            self.resolve([self.run_record()], ok_jobs,
+                         assets={archive: b"other", sidecar: github.station_sidecar("0" * 64, archive)})
+        with self.assertRaisesRegex(github.StationError, "has not completed"):
+            self.resolve([self.run_record(status="in_progress")], ok_jobs, wait=60)
+        with self.assertRaisesRegex(github.StationError, "not a full lowercase commit"):
+            github.station_build("HEAD")

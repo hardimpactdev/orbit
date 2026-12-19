@@ -3310,7 +3310,7 @@ class WorkflowTests(unittest.TestCase):
             set(wf["on"]["workflow_call"]["outputs"]),
             {"station_attempt", "technician_attempt", "commander_attempt", "orbit_attempt",
              *(f"{target}_{key}" for target in ("station", "technician", "commander", "orbit")
-               for key in ("sha256", "artifact_id"))},
+               for key in ("sha256", "artifact_id")), "commander_cef_pin_status"},
         )
 
         # 2. Execute the real "Require same run attempt" step scripts across publish, attest-*, verify-*.
@@ -5031,3 +5031,52 @@ class PromotedBaselineWorkflowTests(unittest.TestCase):
         self.assertIn("tools/ci-plan/github.py release-base \"$GITHUB_SHA\" --before \"$PUSH_BEFORE\"", select["run"])
         self.assertIn('station.py select "$base"', select["run"])
         self.assertNotIn("base=$PUSH_BEFORE", select["run"])
+
+
+class CandidateProducerWorkflowTests(unittest.TestCase):
+    """Every selectable artifact reaches the Release candidate job: the Station from station-linux.yml's
+    own run, and an unpinned Commander as a policy deferral."""
+
+    def setUp(self):
+        self.job = load("ci.yml")["jobs"]["release-candidate"]
+        self.steps = {step.get("name"): step for step in self.job["steps"]}
+
+    def test_station_producer_is_collected_and_passed(self):
+        station = self.steps["Collect the Linux Station producer"]
+        self.assertIn('github.py station-build "$GITHUB_SHA"', station["run"])
+        self.assertIn('--station "$RUNNER_TEMP/station.json"', self.steps["Check the candidate is complete"]["run"])
+        self.assertGreaterEqual(self.job["timeout-minutes"], github.STATION_BUILD_WAIT_SECONDS // 60)
+        # A failed lookup records nothing published, never a fabricated build.
+        with tempfile.TemporaryDirectory() as folder:
+            bin_dir = Path(folder) / "bin"
+            bin_dir.mkdir()
+            (bin_dir / "python3").write_text("#!/bin/sh\nexit 1\n")
+            (bin_dir / "python3").chmod(0o755)
+            status, _, _, log = run_step(station["run"], {"PATH": f"{bin_dir}:/usr/bin:/bin",
+                                                          "RUNNER_TEMP": folder, "GITHUB_SHA": "d" * 40})
+            self.assertEqual(status, 0, log)
+            self.assertEqual((Path(folder) / "station.json").read_text().strip(), "{}")
+
+    def test_waiting_on_the_station_never_blocks_an_orbit_job(self):
+        # The candidate job is the only ci.yml job that reads station-linux.yml's run, and no job needs it.
+        jobs = load("ci.yml")["jobs"]
+        for name, job in jobs.items():
+            self.assertNotIn("release-candidate", as_list(job.get("needs")), name)
+
+    def test_signing_inputs_record_an_unpinned_commander_as_pending(self):
+        script = self.steps["Record the verified Apple signing inputs"]["run"]
+        base = {"GITHUB_RUN_ATTEMPT": "1", "STATION_SHA256": "a" * 64, "STATION_ARTIFACT_ID": "5",
+                "STATION_ATTEMPT": "1", "COMMANDER_SELECTED": "true", "COMMANDER_ATTEMPT": "1",
+                "COMMANDER_CEF_PIN_STATUS": "unpinned-bootstrap"}
+        cases = (
+            (base, {"station-darwin-arm64": {"sha256": "a" * 64, "artifact_id": "5", "run_attempt": "1"},
+                    "commander-darwin-arm64": {"deferred": "unpinned-cef-bootstrap"}}),
+            (base | {"COMMANDER_CEF_PIN_STATUS": "pinned"},
+             {"station-darwin-arm64": {"sha256": "a" * 64, "artifact_id": "5", "run_attempt": "1"}}),
+            (base | {"COMMANDER_ATTEMPT": "", "STATION_ARTIFACT_ID": ""}, {}),
+        )
+        for env, expected in cases:
+            with self.subTest(env=env), tempfile.TemporaryDirectory() as folder:
+                status, _, _, log = run_step(script, env | {"RUNNER_TEMP": folder})
+                self.assertEqual(status, 0, log)
+                self.assertEqual(json.loads((Path(folder) / "signing-inputs.json").read_text()), expected)

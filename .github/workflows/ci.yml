@@ -1974,9 +1974,12 @@ jobs:
           retention-days: 14
 
   # The release candidate of a green main push (release_manifest.py prepare). It diffs from the last
-  # successful Hub promotion, collects only this attempt's verified producers (Linux builds-main
-  # assets and their checksums, and the unsigned Apple signing inputs, never signed distributables)
-  # and refuses an incomplete candidate: a selected artifact this attempt did not build, an
+  # successful Hub promotion and collects a producer for every selectable artifact: this attempt's
+  # Linux builds-main assets and checksums and its unsigned Apple signing inputs (never signed
+  # distributables), and the Linux Station that station-linux.yml's own run for this push verified
+  # and published (bound to that run, attempt and digest). An artifact CI cannot build (the iPhone
+  # app, or an unpinned Commander bootstrap) is carried forward and stays pending under
+  # release_manifest.py's PENDING_POLICY until a candidate builds it. It refuses an incomplete candidate: a selected artifact this attempt did not build, an
   # unselected one it did, another attempt's inputs, or an invalid predecessor. It needs Required
   # checks, and neither Required checks nor Main deploy ready needs it, so the Required checks graph
   # has no cycle and a refused candidate never blocks deployment. CI emits a candidate only; the
@@ -1992,7 +1995,8 @@ jobs:
       && needs.plan.result == 'success' && needs.required.result == 'success'
       && needs.plan.outputs.release_base_kind == 'promoted'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # station-linux.yml builds after this run's Checks verdict; github.py station-build waits for it.
+    timeout-minutes: 150
     permissions:
       contents: read
       actions: read
@@ -2046,8 +2050,21 @@ jobs:
             --manifest-out "$RUNNER_TEMP/promoted.json" > "$RUNNER_TEMP/release-base"
           # The plan selected from exactly this promotion; a promotion recorded since then is a later run's.
           grep -Fx "release_base=$RELEASE_BASE" "$RUNNER_TEMP/release-base"
+      - name: Collect the Linux Station producer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # No verified Station publication for this push reads as "nothing published": prepare then
+        # refuses only if the promoted baseline selects the Linux Station (a missing build).
+        run: |
+          set -euo pipefail
+          if ! python3 tools/ci-plan/github.py station-build "$GITHUB_SHA" > "$RUNNER_TEMP/station.json"; then
+            echo "::warning::No verified Linux Station publication from the Linux Station workflow for $GITHUB_SHA"
+            echo '{}' > "$RUNNER_TEMP/station.json"
+          fi
       - name: Record the verified Apple signing inputs
         env:
+          COMMANDER_SELECTED: ${{ needs.plan.outputs.apple_sign_commander }}
+          COMMANDER_CEF_PIN_STATUS: ${{ needs.apple-signing-inputs.outputs.commander_cef_pin_status }}
           STATION_SHA256: ${{ needs.apple-signing-inputs.outputs.station_sha256 }}
           STATION_ARTIFACT_ID: ${{ needs.apple-signing-inputs.outputs.station_artifact_id }}
           STATION_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.station_attempt }}
@@ -2070,8 +2087,15 @@ jobs:
           inputs = {}
           for target, key in targets.items():
               artifact_id = os.environ.get(f"{key}_ARTIFACT_ID", "")
+              if (target == "commander-darwin-arm64" and not artifact_id
+                      and os.environ.get("COMMANDER_SELECTED") == "true"
+                      and os.environ.get("COMMANDER_CEF_PIN_STATUS") == "unpinned-bootstrap"
+                      and os.environ.get("COMMANDER_ATTEMPT") == os.environ["GITHUB_RUN_ATTEMPT"]):
+                  # Verified this attempt, but never a signing input: pending under PENDING_POLICY.
+                  inputs[target] = {"deferred": "unpinned-cef-bootstrap"}
+                  continue
               if not artifact_id:
-                  continue  # not selected, or (Commander) an unpinned bootstrap that is never a signing input
+                  continue  # not selected: prepare refuses if it was
               inputs[target] = {"sha256": os.environ.get(f"{key}_SHA256", ""), "artifact_id": artifact_id,
                                 "run_attempt": os.environ.get(f"{key}_ATTEMPT", "")}
           with open(sys.argv[1], "w", encoding="utf-8") as out:
@@ -2090,6 +2114,7 @@ jobs:
           python3 tools/ci-plan/release_manifest.py prepare \
             --promoted "$RUNNER_TEMP/promoted.json" --promoted-sha256 "$PROMOTED_SHA256" \
             --assets "$RUNNER_TEMP/assets" --signing-inputs "$RUNNER_TEMP/signing-inputs.json" \
+            --station "$RUNNER_TEMP/station.json" \
             --repository "$GITHUB_REPOSITORY" --workflow .github/workflows/ci.yml \
             --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
             --out-dir "$RUNNER_TEMP/candidate" > "$RUNNER_TEMP/candidate-summary.json" \

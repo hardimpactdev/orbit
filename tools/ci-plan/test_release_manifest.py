@@ -62,7 +62,7 @@ def promoted_manifest(repo: Path, source: str, older: str) -> dict:
             "previous": {"manifest_sha256": "a" * 64, "version": "1.2.0", "source_commit": older},
             "recipe": {"revision": revision, "path": rm.RECIPE,
                        "sha256": rm.sha256(rm.blob(repo, revision, rm.RECIPE))},
-            "artifacts": artifacts, "provenance": dict(PROMOTED_RUN), "evidence_sha256": "b" * 64}
+            "artifacts": artifacts, "pending": {}, "provenance": dict(PROMOTED_RUN), "evidence_sha256": "b" * 64}
 
 
 @contextlib.contextmanager
@@ -601,7 +601,7 @@ class PrepareInCI(unittest.TestCase):
             head = env["ids"][-1]
             with tempfile.TemporaryDirectory() as folder:
                 assets = linux_assets(Path(folder), head)
-                prepared = self.prepare(env, select, lambda version: rm.collect_builds(
+                prepared = self.prepare(env, select, lambda version, selected: rm.collect_builds(
                     assets, candidate=head, run=RUN, version=version, repository="example/orbit"))
             self.assertEqual(prepared["version"], "1.3.1")
             self.assertEqual(prepared["summary"]["base"], env["source"])
@@ -615,17 +615,37 @@ class PrepareInCI(unittest.TestCase):
             self.assertEqual(document["provenance"], RUN)
 
     def test_an_intervening_failed_push_makes_the_candidate_incomplete(self):
-        # A failed push changed the iPhone app; this push only rebuilt the Hub. The promoted baseline still
-        # selects the iPhone app, and with no build of it the candidate is refused, not silently dropped.
+        # A failed push changed the Mac Station; this push only rebuilt the Hub. The promoted baseline still
+        # selects the Mac Station, and with no verified signing input for it the candidate is refused, not
+        # silently dropped.
+        select = off.stand_in([rs.STATION_DARWIN, HUB])
+        with synthetic(("A failed", {off.ICON: fx.appended("a")}),
+                       ("B", {HUB_SOURCE: fx.appended("// b\n")})) as env:
+            head = env["ids"][-1]
+            with tempfile.TemporaryDirectory() as folder:
+                assets = linux_assets(Path(folder), head)
+                with self.assertRaisesRegex(rm.ManifestError, "were not built by this run's attempt"):
+                    self.prepare(env, select, lambda version, selected: rm.collect_builds(
+                        assets, candidate=head, run=RUN, version=version, repository="example/orbit",
+                        selected=selected))
+
+    def test_an_intervening_iphone_change_stays_pending_instead_of_stalling(self):
+        # The iPhone app has no CI producer. Its change neither stalls every later candidate nor is dropped:
+        # the promoted entry is carried and the artifact is pending since this candidate's commit.
         select = off.stand_in([rs.COMMANDER_IOS, HUB])
         with synthetic(("A failed", {IOS_SOURCE: fx.appended("// a\n")}),
                        ("B", {HUB_SOURCE: fx.appended("// b\n")})) as env:
             head = env["ids"][-1]
             with tempfile.TemporaryDirectory() as folder:
                 assets = linux_assets(Path(folder), head)
-                with self.assertRaisesRegex(rm.ManifestError, "were not built by this run's attempt"):
-                    self.prepare(env, select, lambda version: rm.collect_builds(
-                        assets, candidate=head, run=RUN, version=version, repository="example/orbit"))
+                prepared = self.prepare(env, select, lambda version, selected: rm.collect_builds(
+                    assets, candidate=head, run=RUN, version=version, repository="example/orbit",
+                    selected=selected))
+            self.assertEqual(prepared["pending"],
+                             {rs.COMMANDER_IOS: {"reason": "private-apple-build", "since_commit": head}})
+            self.assertEqual(prepared["artifacts"][rs.COMMANDER_IOS],
+                             env["manifest"]["artifacts"][rs.COMMANDER_IOS])
+            self.assertEqual(prepared["artifacts"][HUB]["build"]["run_id"], RUN["run_id"])
 
     def test_a_rerun_attempt_cannot_reuse_an_earlier_attempts_inputs(self):
         select = off.stand_in([rs.TECHNICIAN_DARWIN])
@@ -635,14 +655,14 @@ class PrepareInCI(unittest.TestCase):
             signing = {"technician-darwin-arm64": {"sha256": "d" * 64, "artifact_id": 9, "run_attempt": 1}}
             with tempfile.TemporaryDirectory() as folder:
                 with self.assertRaisesRegex(rm.ManifestError, "mixed run attempts"):
-                    self.prepare(env, select, lambda version: rm.collect_builds(
+                    self.prepare(env, select, lambda version, selected: rm.collect_builds(
                         Path(folder), candidate=head, run=rerun, version=version, repository="e/o",
                         signing_inputs=signing), run=rerun)
 
     def test_no_shipped_change_prepares_nothing(self):
         select = off.stand_in([])
         with synthetic(("docs", {"docs/notes.md": fx.appended("x\n")})) as env:
-            prepared = self.prepare(env, select, lambda version: self.fail("nothing to build"))
+            prepared = self.prepare(env, select, lambda version, selected: self.fail("nothing to build"))
             self.assertIsNone(prepared["version"])
             self.assertEqual(prepared["summary"]["kind"], "none")
 
@@ -677,3 +697,124 @@ class PrepareInCI(unittest.TestCase):
             self.assertEqual(sorted(builds["artifacts"]), [HUB])
             draft = json.loads((out / "draft.json").read_bytes())
             self.assertEqual(draft["artifacts"][HUB]["sha256"], builds["artifacts"][HUB]["sha256"])
+
+
+def producer_inputs(folder: Path, candidate: str, names) -> dict:
+    """What CI's producers would hand collect_builds for `names`: Linux assets, verified signing inputs and
+    station-linux.yml's publication."""
+    binaries = {rs.HUB: "orbit-gateway", rs.TECHNICIAN_LINUX: "orbit-agent", rs.DNS_LINUX: "orbit-dns"}
+    linux_assets(folder, candidate, [binaries[name] for name in names if name in binaries])
+    signing = {name: {"sha256": hashlib.sha256(name.encode()).hexdigest(), "artifact_id": 100 + i, "run_attempt": 1}
+               for i, name in enumerate(sorted(names)) if name in rm.SIGNING_INPUT_TARGETS}
+    station = None
+    if rs.STATION_LINUX in names:
+        station = {"selected": True, "sha256": "5" * 64, "asset": f"orbit-station-{candidate}-linux-x86_64.tar.gz",
+                   "run_id": 9001, "run_attempt": 3, "workflow": ".github/workflows/station-linux.yml"}
+    return {"signing_inputs": signing, "station": station}
+
+
+class ProducerCoverage(unittest.TestCase):
+    """Every artifact release_selection can select has a producer prepare collects, or a pending policy."""
+
+    def prepare(self, env, select, inputs, run=RUN):
+        head = env["ids"][-1]
+        return rm.prepare(env["repo"], version=None, run=run, promoted_path=env["promoted"],
+                          promoted_sha256=env["digest"], select=select, components=rs.COMPONENTS,
+                          export=off.export(True),
+                          builds=lambda version, selected: rm.collect_builds(
+                              env["scratch"] / "assets", candidate=head, run=run, version=version,
+                              repository="example/orbit", selected=selected, **inputs))
+
+    def test_every_component_is_covered(self):
+        produced = set(rm.LINUX_ASSETS) | set(rm.SIGNING_INPUT_TARGETS) | set(rm.EXTERNAL_PRODUCERS)
+        self.assertEqual(set(rs.COMPONENTS) - produced - set(rm.PENDING_POLICY), set())
+        self.assertLessEqual(produced | set(rm.PENDING_POLICY), set(rs.COMPONENTS))
+        for name in rs.COMPONENTS:
+            select = off.stand_in([name])
+            with self.subTest(name), synthetic(("change", {HUB_SOURCE: fx.appended("// x\n")})) as env:
+                head = env["ids"][-1]
+                inputs = producer_inputs(env["scratch"] / "assets", head, [name])
+                prepared = self.prepare(env, select, inputs)
+                entry = prepared["artifacts"][name]
+                if name in produced:
+                    self.assertEqual(entry["build"]["source_commit"], head)
+                    self.assertEqual(entry["version"], "1.3.1")
+                    self.assertEqual(prepared["pending"], {})
+                else:
+                    self.assertEqual(entry, env["manifest"]["artifacts"][name])
+                    self.assertEqual(set(prepared["pending"]), {name})
+
+    def test_the_linux_station_binds_its_own_workflow_run(self):
+        select = off.stand_in([rs.STATION_LINUX])
+        with synthetic(("change", {HUB_SOURCE: fx.appended("// x\n")})) as env:
+            head = env["ids"][-1]
+            inputs = producer_inputs(env["scratch"] / "assets", head, [rs.STATION_LINUX])
+            entry = self.prepare(env, select, inputs)["artifacts"][rs.STATION_LINUX]
+            self.assertEqual(entry["build"], {"source_commit": head, "run_id": 9001, "run_attempt": 3,
+                                              "workflow": ".github/workflows/station-linux.yml"})
+            self.assertTrue(entry["ref"].endswith(f"builds-main/orbit-station-{head}-linux-x86_64.tar.gz@sha256:"
+                                                  + "5" * 64))
+            bad = {
+                "workflow": dict(inputs["station"], workflow=".github/workflows/ci.yml"),
+                "asset": dict(inputs["station"], asset="orbit-station-other.tar.gz"),
+                "digest": dict(inputs["station"], sha256="nope"),
+                "own run": dict(inputs["station"], run_id=RUN["run_id"]),
+            }
+            for label, station in bad.items():
+                with self.subTest(label), self.assertRaises(rm.ManifestError):
+                    self.prepare(env, select, inputs | {"station": station})
+            # station-linux.yml published nothing for this commit: the selected Station is missing.
+            with self.assertRaisesRegex(rm.ManifestError, "were not built"):
+                self.prepare(env, select, inputs | {"station": {"selected": False, "run_id": 9001,
+                                                                "run_attempt": 3, "workflow": "x"}})
+
+    def test_an_unpinned_commander_is_pending_not_stuck(self):
+        select = off.stand_in([rs.COMMANDER_MACOS, HUB])
+        with synthetic(("change", {HUB_SOURCE: fx.appended("// x\n")})) as env:
+            head = env["ids"][-1]
+            inputs = producer_inputs(env["scratch"] / "assets", head, [HUB])
+            inputs["signing_inputs"] = {rs.COMMANDER_MACOS: {"deferred": "unpinned-cef-bootstrap"}}
+            prepared = self.prepare(env, select, inputs)
+            self.assertEqual(prepared["pending"], {rs.COMMANDER_MACOS: {"reason": "unpinned-cef-bootstrap",
+                                                                        "since_commit": head}})
+            inputs["signing_inputs"] = {rs.COMMANDER_MACOS: {"deferred": "private-apple-build"}}
+            with self.assertRaisesRegex(rm.ManifestError, "cannot be deferred"):
+                self.prepare(env, select, inputs)
+
+    def test_only_the_policy_may_defer(self):
+        head = "c" * 40
+        base = {"schema": rm.BUILDS_SCHEMA, "source_commit": head, "run": RUN, "artifacts": {}}
+        for deferred, message in (({HUB: "private-apple-build"}, "cannot be deferred"),
+                                  ({rs.COMMANDER_IOS: "unpinned-cef-bootstrap"}, "cannot be deferred"),
+                                  ({rs.COMMANDER_IOS: "private-apple-build"}, "deferred but not selected")):
+            with self.subTest(deferred=deferred), self.assertRaisesRegex(rm.ManifestError, message):
+                rm.verified_builds(base | {"deferred": deferred}, head, RUN, {HUB: ["r"]}, "1.3.1", rs.COMPONENTS)
+        with self.assertRaisesRegex(rm.ManifestError, "first release"):
+            rm.next_pending(None, {}, {rs.COMMANDER_IOS: "private-apple-build"}, head)
+
+    def test_pending_survives_promotions_until_rebuilt(self):
+        earlier = "e" * 40
+
+        def promoted_pending(manifest, repo):
+            return manifest | {"pending": {rs.COMMANDER_IOS: {"reason": "private-apple-build",
+                                                              "since_commit": earlier}}}
+
+        select = off.stand_in([HUB])
+        with synthetic(("change", {HUB_SOURCE: fx.appended("// x\n")}), tamper=promoted_pending) as env:
+            head = env["ids"][-1]
+            prepared = self.prepare(env, select, producer_inputs(env["scratch"] / "assets", head, [HUB]))
+            self.assertEqual(prepared["pending"],
+                             {rs.COMMANDER_IOS: {"reason": "private-apple-build", "since_commit": earlier}})
+        self.assertEqual(rm.next_pending({"pending": {rs.COMMANDER_IOS: {"reason": "private-apple-build",
+                                                                          "since_commit": earlier}}},
+                                         {rs.COMMANDER_IOS: {}}, {}, "c" * 40), {})
+
+    def test_a_promoted_manifest_must_respect_the_policy(self):
+        for pending in ({HUB: {"reason": "private-apple-build", "since_commit": "e" * 40}},
+                        {rs.COMMANDER_IOS: {"reason": "whatever", "since_commit": "e" * 40}},
+                        {rs.COMMANDER_IOS: {"reason": "private-apple-build"}}):
+            with self.subTest(pending=pending):
+                with synthetic(("change", {HUB_SOURCE: fx.appended("// x\n")}),
+                               tamper=lambda manifest, repo: manifest | {"pending": pending}) as env:
+                    with self.assertRaisesRegex(rm.ManifestError, "pending"):
+                        self.prepare(env, off.stand_in([HUB]), {"signing_inputs": None, "station": None})

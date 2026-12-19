@@ -99,6 +99,9 @@ on:
       commander_artifact_id:
         description: Artifact ID of the verified Commander signing input (empty for unpinned-bootstrap builds)
         value: ${{ jobs.verify-commander.outputs.artifact_id }}
+      commander_cef_pin_status:
+        description: Chromium pin status verify-commander found (pinned, or unpinned-bootstrap, which is never a signing input)
+        value: ${{ jobs.verify-commander.outputs.cef_pin_status }}
       orbit_sha256:
         description: SHA-256 of the verified unsigned Orbit ZIP
         value: ${{ jobs.verify-orbit.outputs.zip_sha256 }}
