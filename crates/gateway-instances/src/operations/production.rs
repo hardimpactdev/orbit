@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 
 use super::instances::{
     self as ops, application, finish_failed_provision_rollback, load, publish_routes, render_env,
-    secs, web_root,
+    secs, web_plan, web_root,
 };
 use super::processes as jobs;
 use super::schedules;
@@ -270,12 +270,6 @@ async fn plan(
         "access": super::attach::current_access(i, &state.domain_suffix).await.map_err(db_err)?,
         "runtime": super::instances::runtime_selection(i).await?,
     }))
-}
-
-/// The release plan's web server settings: the web root, the application folder FrankenPHP starts in, and whether it
-/// serves a static panel's build output or PHP ([`presets::web_serve`]).
-fn web_plan(root: &str, application: &str) -> Value {
-    json!({"root": root, "application": application, "serve": presets::web_serve(root)})
 }
 
 /// The `before_activation` steps a release runs in preparation: a static panel's build recipe

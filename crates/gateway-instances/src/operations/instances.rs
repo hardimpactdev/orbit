@@ -452,10 +452,16 @@ pub async fn runtime_selection(i: &Instance) -> Result<orbit_proto::runtimes::Se
 }
 
 pub fn web(i: &Instance, p: &Project) -> Value {
-    serves_web(p).then(|| web_root(i, p)).flatten().map_or(
-        Value::Null,
-        |root| json!({"root": root, "application": application(i, p)}),
-    )
+    serves_web(p)
+        .then(|| web_root(i, p))
+        .flatten()
+        .map_or(Value::Null, |root| web_plan(&root, &application(i, p)))
+}
+
+/// The web server settings every plan that carries `web` sends: the web root, the application folder FrankenPHP starts
+/// in, and whether it serves a static panel's build output or PHP ([`crate::presets::web_serve`]).
+pub fn web_plan(root: &str, application: &str) -> Value {
+    json!({"root": root, "application": application, "serve": crate::presets::web_serve(root)})
 }
 
 /// The fleet a nested Instance's create and deploy carry: its Project's; none for a plain Instance, whatever its Project
@@ -1665,8 +1671,18 @@ mod tests {
             application(&instance(Some("site")), &p),
             "/srv/workspace/site"
         );
+        assert_eq!(web(&instance(None), &p)["serve"], "php");
         // A static panel's `.env` and sources stay outside its served `dist/`.
         let p = project(Some("conn/apps/gpui/panels/tasks/dist"), "monorepo");
+        // Every plan that carries `web` (create, deploy, transfer import) serves it statically.
+        assert_eq!(
+            web(&instance(None), &p),
+            json!({
+                "root": "/srv/workspace/conn/apps/gpui/panels/tasks/dist",
+                "application": "/srv/workspace/conn/apps/gpui/panels/tasks",
+                "serve": "static",
+            })
+        );
         assert_eq!(
             application(&instance(None), &p),
             "/srv/workspace/conn/apps/gpui/panels/tasks"
