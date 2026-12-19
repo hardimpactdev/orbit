@@ -179,7 +179,7 @@ final class VideoPipeline: @unchecked Sendable {
         let configuration = ScreenCapture.configuration(width: started.0, height: started.1, fps: started.2)
         let displayID = display.id
         let queue = self.queue
-        Task {
+        Task { [weak self] in
             do {
                 try await capture.start(displayID: displayID, configuration: configuration, queue: queue)
                 queue.async { [weak self] in
@@ -210,7 +210,7 @@ final class VideoPipeline: @unchecked Sendable {
         let configuration = ScreenCapture.configuration(width: encodedWidth, height: encodedHeight, fps: request.fps)
         let generation = captureGeneration
         let queue = self.queue
-        Task {
+        Task { [weak self] in
             do {
                 try await capture.update(configuration)
             } catch {
