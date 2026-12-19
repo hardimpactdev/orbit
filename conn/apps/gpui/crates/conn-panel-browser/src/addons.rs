@@ -134,8 +134,8 @@ pub struct PanelAddon {
     pub entry_rel_path: Option<String>,
     /// Loaded from the Orbit profile.
     pub synced: bool,
-    /// Served by the profile's `builtin` driver. The app bundle ships no web panels, so Conn
-    /// itself never sets this; it stays until the profile schema drops `builtin`.
+    /// Loaded from a packaged copy. The app bundle ships no web panels and the profile has no
+    /// `builtin` driver, so Conn itself never sets this; only test fixtures do.
     pub bundled: bool,
     /// Set when this entry holds a reserved panel's place without a page to load. Such an entry
     /// never mounts: its tab shows [`PanelAddon::unavailable_reason`] instead.
@@ -155,9 +155,6 @@ pub enum PanelPlaceholder {
     /// A [`REGISTRY_PANEL_IDS`] id the known profile does not register. No packaged copy exists
     /// to fall back to, and no local folder may take the id; a profile sync can bring it.
     Unregistered,
-    /// A [`REGISTRY_PANEL_IDS`] id the known profile registers with the `builtin` driver. Conn
-    /// ships no packaged copy for it to serve; an `orbit` registration can replace the row.
-    BuiltinUnavailable,
 }
 
 impl PanelAddon {
@@ -183,10 +180,6 @@ impl PanelAddon {
                 "{name} is unavailable: the Orbit profile does not register `{}` from the Hub panel registry yet. Retry after the registration is added.",
                 self.manifest.id
             ),
-            PanelPlaceholder::BuiltinUnavailable => format!(
-                "{name} is unavailable: the Orbit profile registers `{}` with the `builtin` driver, but Conn ships no packaged panels. Register it with the `orbit` driver and its Hub panel registry address, then Retry.",
-                self.manifest.id
-            ),
         })
     }
 
@@ -196,11 +189,7 @@ impl PanelAddon {
     pub fn awaits_registration(&self) -> bool {
         matches!(
             self.placeholder,
-            Some(
-                PanelPlaceholder::ProfilePending
-                    | PanelPlaceholder::Unregistered
-                    | PanelPlaceholder::BuiltinUnavailable
-            )
+            Some(PanelPlaceholder::ProfilePending | PanelPlaceholder::Unregistered)
         )
     }
 
@@ -1115,10 +1104,11 @@ fn placeholder_for(
 }
 
 /// What serves reserved panel `reserved`'s id under a known profile. No row: the place stays
-/// [`PanelPlaceholder::Unregistered`]. A row that is off or not for desktop hides it; a `builtin`
-/// row leaves it [`PanelPlaceholder::BuiltinUnavailable`], since no packaged copy ships; an `orbit`
-/// row takes the place with its registered address or a configuration error. Nothing falls back
-/// to a packaged copy or to a local add-on with the same id.
+/// [`PanelPlaceholder::Unregistered`]. A row that is off or not for desktop hides it; an `orbit`
+/// row takes the place with its registered address or a configuration error; a row with any other
+/// driver, including a legacy `builtin` row, is unsupported and leaves it
+/// [`PanelPlaceholder::Misconfigured`]. Nothing falls back to a packaged copy or to a local add-on
+/// with the same id, and no other driver is read as `orbit`.
 fn claim_reserved_id(
     reserved: PanelAddon,
     row: Option<&ProfileRow>,
@@ -1140,9 +1130,6 @@ fn claim_reserved_id(
         return placeholder_for(&reserved, PanelPlaceholder::Hidden, Some(row));
     }
     match row.item.as_ref().map(|item| &item.driver) {
-        Some(PanelDriver::Builtin) => {
-            placeholder_for(&reserved, PanelPlaceholder::BuiltinUnavailable, Some(row))
-        }
         Some(PanelDriver::Orbit { .. }) => match registration {
             Some(descriptor) => registered_reserved_id(&reserved, descriptor, Some(row)),
             None => placeholder_for(&reserved, misconfigured_address(&id), Some(row)),
@@ -1240,13 +1227,9 @@ pub fn load_panel_catalog(profile: ProfilePanels<'_>) -> Vec<PanelAddon> {
                 else {
                     return true;
                 };
-                // An Orbit row customizes its registration. A builtin row has no packaged panel to
-                // customize: its reserved place is a placeholder, and any other id loads nothing.
-                let customizes = match item.driver {
-                    PanelDriver::Builtin => false,
-                    PanelDriver::Orbit { .. } => addon.synced,
-                };
-                if !customizes {
+                // An Orbit row customizes its registration. A row with an unsupported driver never
+                // decodes to an item, so it customizes nothing.
+                if !addon.synced {
                     return true;
                 }
                 if !item.enabled {
@@ -1263,16 +1246,15 @@ pub fn load_panel_catalog(profile: ProfilePanels<'_>) -> Vec<PanelAddon> {
                 addon.manifest.needs_project = item.needs_project;
                 addon.manifest.settings.clone_from(&item.settings);
                 addon.manifest.order = item.order;
-                if let PanelDriver::Orbit { dev, .. } = &item.driver {
-                    addon.manifest.profile_origins = Some(item.driver.registered_origins());
-                    addon.manifest.dev_url = dev
-                        .as_ref()
-                        .and_then(|dev| dev.get("url"))
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::trim)
-                        .filter(|url| is_valid_panel_url(url))
-                        .map(str::to_owned);
-                }
+                let PanelDriver::Orbit { dev, .. } = &item.driver;
+                addon.manifest.profile_origins = Some(item.driver.registered_origins());
+                addon.manifest.dev_url = dev
+                    .as_ref()
+                    .and_then(|dev| dev.get("url"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|url| is_valid_panel_url(url))
+                    .map(str::to_owned);
                 true
             });
         }
@@ -1361,14 +1343,7 @@ pub fn build_tool_catalog_with_live(
             .cloned()
             .unwrap_or_else(|| addon.manifest.tools.clone());
         entries.push(PanelToolCatalogEntry {
-            source: if addon.bundled {
-                "builtin"
-            } else if addon.synced {
-                "orbit"
-            } else {
-                "local"
-            }
-            .into(),
+            source: if addon.synced { "orbit" } else { "local" }.into(),
             id: addon.manifest.id.clone(),
             name: addon.manifest.name.clone(),
             needs_project: addon.manifest.needs_project,
@@ -2668,7 +2643,7 @@ mod tests {
     }
 
     #[test]
-    fn profile_rows_take_over_reserved_panel_ids_and_builtin_rows_leave_them_unavailable() {
+    fn profile_rows_take_over_reserved_panel_ids_and_legacy_builtin_rows_leave_them_unsupported() {
         use serde_json::json;
         let temp = TempDir::new().unwrap();
         let user = temp.path().join("user");
@@ -2720,9 +2695,11 @@ mod tests {
             [
                 ("radar", "orbit"),
                 ("orbit", "orbit"),
+                // Unsupported rows customize nothing, not even the order: unordered places sort
+                // by id.
                 ("api-addon", "orbit"),
-                ("mcp-addon", "orbit"),
-                ("gateway-migration", "local")
+                ("gateway-migration", "local"),
+                ("mcp-addon", "orbit")
             ]
         );
         assert!(
@@ -2734,25 +2711,26 @@ mod tests {
             Some("https://panel-dev.conn-radar.test")
         );
         assert_eq!(catalog[1].url.as_deref(), Some("http://127.0.0.1:5199"));
-        assert_eq!(catalog[4].url.as_deref(), Some("http://127.0.0.1:5189"));
+        assert_eq!(catalog[3].url.as_deref(), Some("http://127.0.0.1:5189"));
         assert!(
             catalog[0]
                 .tools
                 .iter()
                 .any(|tool| tool.name == "radar_refresh")
         );
-        // A builtin row under a reserved id: no packaged copy ships and the local folder with the
-        // same id never stands in. The place stays unavailable with a Retry.
+        // A legacy `builtin` row under a reserved id is an unsupported driver: it is never read
+        // as `orbit`, and the local folder with the same id never stands in. The place stays
+        // unavailable and names the driver Conn cannot load.
         assert!(ready_mcp_addon(&addons).is_none());
-        for (index, id) in [(2, API_CLIENT_ADDON_ID), (3, MCP_ADDON_ID)] {
+        for (index, id) in [(2, API_CLIENT_ADDON_ID), (4, MCP_ADDON_ID)] {
             let addon = &addons[index];
             assert_eq!(addon.manifest.id, id);
-            assert_eq!(
-                addon.placeholder,
-                Some(PanelPlaceholder::BuiltinUnavailable),
-                "{id}"
+            assert!(
+                matches!(addon.placeholder, Some(PanelPlaceholder::Misconfigured(_))),
+                "{id}: {:?}",
+                addon.placeholder
             );
-            assert!(addon.awaits_registration(), "{id}: offers Retry");
+            assert!(!addon.awaits_registration(), "{id}: the row must change");
             assert!(!addon.bundled, "{id}");
             assert_eq!(addon.root_dir, None, "{id}: never the local folder");
             assert_eq!(addon.external_url(), None, "{id}");
@@ -2760,14 +2738,19 @@ mod tests {
             assert!(addon.manifest.tools.is_empty(), "{id}");
             let reason = catalog[index].unavailable.as_deref().unwrap_or_default();
             assert!(
-                reason.contains("`builtin`") && reason.contains(id) && reason.contains("Retry"),
+                reason.contains("`builtin` driver")
+                    && reason.contains(id)
+                    && reason.contains("`orbit`"),
                 "{reason}"
             );
         }
         let api = &addons[2];
         assert_eq!(api.manifest.name, "Custom API", "the row names the place");
-        assert!(api.manifest.needs_project);
         assert_eq!(api.manifest.settings, None, "nothing to customize");
+        assert_eq!(
+            api.manifest.order, None,
+            "an unsupported row customizes nothing"
+        );
         assert_eq!(api.manifest.icon.as_deref(), Some("webhook"));
         rows[2]["enabled"] = json!(false);
         assert!(find_addon("api-addon", &load(&rows)).is_none());
@@ -2852,7 +2835,6 @@ mod tests {
         Misconfigured,
         Hidden,
         Unregistered,
-        BuiltinUnavailable,
     }
 
     fn served(addons: &[PanelAddon], id: &str) -> Served {
@@ -2872,7 +2854,6 @@ mod tests {
             Some(PanelPlaceholder::Misconfigured(_)) => Served::Misconfigured,
             Some(PanelPlaceholder::Hidden) => Served::Hidden,
             Some(PanelPlaceholder::Unregistered) => Served::Unregistered,
-            Some(PanelPlaceholder::BuiltinUnavailable) => Served::BuiltinUnavailable,
         }
     }
 
@@ -2943,12 +2924,12 @@ mod tests {
                     Served::Hidden,
                 ),
                 (
-                    "builtin row: no packaged copy ships",
-                    json!([{"id":id,"driver":"builtin","name":"Board"}]),
-                    Served::BuiltinUnavailable,
+                    "stale builtin row: an unsupported driver, never read as orbit",
+                    json!([{"id":id,"driver":"builtin","name":"Board","url":registered}]),
+                    Served::Misconfigured,
                 ),
                 (
-                    "disabled builtin row",
+                    "disabled stale builtin row",
                     json!([{"id":id,"driver":"builtin","enabled":false}]),
                     Served::Hidden,
                 ),
@@ -2972,9 +2953,15 @@ mod tests {
                         let entry = listed.expect("listed with its error");
                         let reason = entry.unavailable.expect("error stated");
                         assert!(reason.contains(id), "{case}: {reason}");
+                        assert_ne!(entry.source, "builtin", "{case}: never packaged");
                         assert!(entry.tools.is_empty());
                         assert!(reachable.is_some());
                         assert_eq!(addon.external_url(), None, "{case}: nothing loads");
+                        assert!(addon.manifest.capabilities.is_empty(), "{case}");
+                        if case.contains("builtin") {
+                            assert!(reason.contains("`builtin` driver"), "{case}: {reason}");
+                            assert_eq!(addon.manifest.name, "Board", "{case}: row names it");
+                        }
                     }
                     Served::Registered(_) => {
                         let entry = listed.unwrap();
@@ -2983,7 +2970,7 @@ mod tests {
                         assert_eq!(addon.manifest.name, source.name, "keeps the source name");
                         assert_eq!(addon.icon_path(), addon_icon_path(source.icon.as_deref()));
                     }
-                    Served::Unregistered | Served::BuiltinUnavailable => {
+                    Served::Unregistered => {
                         let entry = listed.expect("listed with why it is unavailable");
                         let reason = entry.unavailable.expect("reason stated");
                         assert!(
@@ -2995,10 +2982,6 @@ mod tests {
                         assert!(addon.awaits_registration(), "{case}: offers a Retry");
                         assert_eq!(addon.external_url(), None, "{case}: nothing loads");
                         assert!(addon.manifest.capabilities.is_empty(), "{case}");
-                        if expected == Served::BuiltinUnavailable {
-                            assert!(reason.contains("`builtin`"), "{case}: {reason}");
-                            assert_eq!(addon.manifest.name, "Board", "{case}: row names it");
-                        }
                     }
                     Served::Pending => unreachable!(),
                 }
