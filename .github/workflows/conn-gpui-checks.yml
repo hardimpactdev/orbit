@@ -694,11 +694,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-        with:
-          bun-version-file: conn/apps/gpui/panels/tasks/package.json
-
       - name: Chromium runtime and Mini signing script tests
         run: |
           set -euo pipefail
@@ -710,7 +705,7 @@ jobs:
       - name: Bundle assembly script tests
         run: |
           set -euo pipefail
-          CONN_BUN="$(command -v bun)" conn/apps/gpui/scripts/test-bundle-app.sh
+          conn/apps/gpui/scripts/test-bundle-app.sh
 
   # The caller sees one result for this workflow. Each requested job must have run and passed.
   checks:

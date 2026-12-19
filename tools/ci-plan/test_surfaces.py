@@ -68,11 +68,11 @@ class SelectorTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
-        panels = self.root / "conn/apps/gpui/panels"
-        for panel in PANELS + ["apps/gpui/panels/nodes-relay"]:
+        for panel in PANELS:
             (self.root / "conn" / panel).mkdir(parents=True)
             (self.root / "conn" / panel / "package.json").write_text("{}")
-        (panels / "bundled-panels.txt").write_text("# bundled\n" + "\n".join(PANELS) + "\n")
+        # A panel folder without package.json has no Bun check of its own.
+        (self.root / "conn/apps/gpui/panels/nodes-relay/src").mkdir(parents=True)
         self.graphs = Graphs(documents(self.root), self.root)
         self.loads = 0
 
@@ -435,11 +435,15 @@ class SelectorTests(unittest.TestCase):
     def test_sdk_host_panels_starter_overlay_and_docs(self):
         self.assertTrue(self.select("conn/apps/server/helpers/sdk-host/package-lock.json").server)
         result = self.select("conn/apps/gpui/panels/tasks/src/x.ts")
-        self.assertEqual((result.panels, result.bundle, result.gpui), ({"apps/gpui/panels/tasks"}, True, False))
+        self.assertEqual((result.panels, result.gpui, result.full), ({"apps/gpui/panels/tasks"}, False, []))
+        # Its own Bun checks only (plus the Gateway caller scan); no desktop build or bundle.
+        self.assertIn("conn-checks", result.jobs())
+        self.assertNotIn("conn-gpui", result.jobs())
+        self.assertNotIn("conn_bundle", result.conn_jobs())
+        # Every hosted panel package is found on disk, with no bundle manifest to list it.
+        self.assertEqual(set(surfaces.panel_folders(self.root)), set(PANELS))
         result = self.select("conn/apps/gpui/panels/nodes-relay/src/x.ts")
-        self.assertEqual(result.panels, {"apps/gpui/panels/nodes-relay"})
-        for path in ("conn/apps/gpui/panels/bundled-panels.txt", "conn/apps/gpui/scripts/stage-panels.sh"):
-            self.assertEqual(self.select(path).panels, set(PANELS))
+        self.assertEqual((result.panels, result.full), (set(), []))
         self.assertTrue(self.select("conn/tools/panel-starter/src/main.ts").panel_starter)
         result = self.select("conn/apps/gpui/crates/conn-panel-browser/src/overlay.js")
         self.assertTrue(result.overlay and result.gpui)
@@ -463,7 +467,6 @@ class SelectorTests(unittest.TestCase):
                 self.assertFalse(result.full)
                 self.assertTrue(result.gpui)
                 self.assertIn("apps/gpui/panels/api", result.panels)
-                self.assertTrue(result.bundle)
                 # A panel manifest is a caller scan input (a panel's own Gateway routes).
                 self.assertEqual(result.jobs(), {"conn-gpui", "conn-checks", "tooling"})
         result = self.select("conn/apps/gpui/panels/tasks/icon.svg")

@@ -270,6 +270,8 @@ HTTP commands and MCP tool calls share the same Activity input rules. Each comma
 | [`annotation:claim`](/api/annotations/claim) | `POST /api/v1/annotations/{annotation}/claim` | Claim a todo Hub annotation for a thread. HTTP only. |
 | [`annotation:reassign`](/api/annotations/reassign) | `POST /api/v1/annotations/{annotation}/reassign` | Move a Hub annotation to another owner thread at an expected revision. HTTP only. |
 | [`annotation:delete`](/api/annotations/delete) | `DELETE /api/v1/annotations/{annotation}` | Remove a Hub annotation and keep its tombstone. HTTP only. |
+| [`annotation:screenshot:upload`](/api/annotations/screenshot-upload) | `PUT /api/v1/annotations/{annotation}/screenshot` | Stream a Hub annotation's one screenshot, at most 8 MiB of PNG, JPEG or WebP. HTTP only. |
+| [`annotation:screenshot:download`](/api/annotations/screenshot-download) | `GET /api/v1/annotations/{annotation}/screenshot` | Download a Hub annotation's screenshot. HTTP only. |
 
 ### Databases
 

@@ -935,6 +935,11 @@ void uniffi_conn_ffi_fn_free_orbitcore(uint64_t handle, RustCallStatus *_Nonnull
 uint64_t uniffi_conn_ffi_fn_constructor_orbitcore_new(RustBuffer gateway_url, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_RESOLVE_AGENT_LINK
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_RESOLVE_AGENT_LINK
+uint64_t uniffi_conn_ffi_fn_method_orbitcore_resolve_agent_link(uint64_t ptr, RustBuffer target
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_BOUND_PROFILE
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_BOUND_PROFILE
 uint64_t uniffi_conn_ffi_fn_method_orbitcore_bound_profile(uint64_t ptr
@@ -1215,9 +1220,9 @@ void uniffi_conn_ffi_fn_method_connsession_close_thread(uint64_t ptr, RustBuffer
 RustBuffer uniffi_conn_ffi_fn_method_connsession_confirmed_account(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_CONNECT_ENVIRONMENT
-#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_CONNECT_ENVIRONMENT
-void uniffi_conn_ffi_fn_method_connsession_connect_environment(uint64_t ptr, RustBuffer environment_id, RustCallStatus *_Nonnull out_status
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_CONNECT_AGENT_LINK
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_CONNECT_AGENT_LINK
+int8_t uniffi_conn_ffi_fn_method_connsession_connect_agent_link(uint64_t ptr, RustBuffer environment_id, RustBuffer disposition, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_CONNECT_PRIMARY_AGENT
@@ -1233,6 +1238,11 @@ RustBuffer uniffi_conn_ffi_fn_method_connsession_core(uint64_t ptr, RustCallStat
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_EDITABLE_PROJECT_ICONS
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_EDITABLE_PROJECT_ICONS
 RustBuffer uniffi_conn_ffi_fn_method_connsession_editable_project_icons(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_FOLLOW_AGENT_LINK
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_FOLLOW_AGENT_LINK
+RustBuffer uniffi_conn_ffi_fn_method_connsession_follow_agent_link(uint64_t ptr, RustBuffer environment_id, RustBuffer disposition, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_FOLLOW_ENVIRONMENT
@@ -1263,11 +1273,6 @@ uint64_t uniffi_conn_ffi_fn_method_connsession_linked_nodes(uint64_t ptr, RustBu
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_OFFLINE_READER
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_OFFLINE_READER
 RustBuffer uniffi_conn_ffi_fn_method_connsession_offline_reader(uint64_t ptr, RustCallStatus *_Nonnull out_status
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_OPEN_LINK
-#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_OPEN_LINK
-RustBuffer uniffi_conn_ffi_fn_method_connsession_open_link(uint64_t ptr, RustBuffer environment_id, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_OPEN_THREAD
@@ -2369,6 +2374,12 @@ uint16_t uniffi_conn_ffi_checksum_method_offlinereader_outline(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_RESOLVE_AGENT_LINK
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_RESOLVE_AGENT_LINK
+uint16_t uniffi_conn_ffi_checksum_method_orbitcore_resolve_agent_link(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_BOUND_PROFILE
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_BOUND_PROFILE
 uint16_t uniffi_conn_ffi_checksum_method_orbitcore_bound_profile(void
@@ -2651,9 +2662,9 @@ uint16_t uniffi_conn_ffi_checksum_method_connsession_confirmed_account(void
     
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_CONNECT_ENVIRONMENT
-#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_CONNECT_ENVIRONMENT
-uint16_t uniffi_conn_ffi_checksum_method_connsession_connect_environment(void
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_CONNECT_AGENT_LINK
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_CONNECT_AGENT_LINK
+uint16_t uniffi_conn_ffi_checksum_method_connsession_connect_agent_link(void
     
 );
 #endif
@@ -2672,6 +2683,12 @@ uint16_t uniffi_conn_ffi_checksum_method_connsession_core(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_EDITABLE_PROJECT_ICONS
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_EDITABLE_PROJECT_ICONS
 uint16_t uniffi_conn_ffi_checksum_method_connsession_editable_project_icons(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_FOLLOW_AGENT_LINK
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_FOLLOW_AGENT_LINK
+uint16_t uniffi_conn_ffi_checksum_method_connsession_follow_agent_link(void
     
 );
 #endif
@@ -2708,12 +2725,6 @@ uint16_t uniffi_conn_ffi_checksum_method_connsession_linked_nodes(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_OFFLINE_READER
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_OFFLINE_READER
 uint16_t uniffi_conn_ffi_checksum_method_connsession_offline_reader(void
-    
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_OPEN_LINK
-#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_OPEN_LINK
-uint16_t uniffi_conn_ffi_checksum_method_connsession_open_link(void
     
 );
 #endif

@@ -727,15 +727,13 @@ fn right_panel_rounds_its_leading_corner_only_at_the_window_edge(cx: &mut TestAp
 #[cfg(all(target_os = "macos", feature = "panel-api"))]
 #[test]
 fn loaded_web_frame_follows_the_right_panel_card_corners() {
-    use crate::panels::addons::{
-        API_CLIENT_ADDON_ID, set_test_bundled_panels_dir, stage_bundled_api_client,
-    };
+    use crate::panels::addons::{API_CLIENT_ADDON_ID, set_test_panels_dir};
     use crate::panels::shots;
     use gpui_kit::{RenderImage, px};
     use std::sync::Arc;
 
     let temp = tempfile::tempdir().unwrap();
-    let _bundle = set_test_bundled_panels_dir(Some(stage_bundled_api_client(temp.path())));
+    let _user = set_test_panels_dir(temp.path().join("user-panels"));
     let mut ctx = headless_shot_context();
     let theme = conn_theme::theme_by_id("dark-ocean").unwrap();
     let tokens = conn_theme::Tokens::derive(&theme);
@@ -750,6 +748,10 @@ fn loaded_web_frame_follows_the_right_panel_card_corners() {
             app.set_shell(kitchen_sink_shell(), cx);
             app.learn_primary_environment_for_test("env-a", cx);
             app.select_thread("thread-selected", cx);
+            app.apply_orbit_profile_fetch_for_test(
+                super::hosted_panels_fetch(&[API_CLIENT_ADDON_ID]),
+                cx,
+            );
             app.add_right_panel_tab(
                 conn_state::RightPanelTab::Addon(API_CLIENT_ADDON_ID.into()),
                 cx,
@@ -990,17 +992,19 @@ fn drags_past_the_page_edges(
 #[cfg(feature = "panel-api")]
 #[gpui_kit::test]
 fn an_addon_drag_past_the_page_edge_keeps_its_signed_position(cx: &mut TestAppContext) {
-    use crate::panels::addons::{
-        API_CLIENT_ADDON_ID, set_test_bundled_panels_dir, stage_bundled_api_client,
-    };
+    use crate::panels::addons::{API_CLIENT_ADDON_ID, set_test_panels_dir};
 
     let temp = tempfile::tempdir().unwrap();
-    let _bundle = set_test_bundled_panels_dir(Some(stage_bundled_api_client(temp.path())));
+    let _user = set_test_panels_dir(temp.path().join("user-panels"));
     let (window, app) = mount_two_thread_app(cx);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.learn_primary_environment_for_test("env-a", cx);
             app.select_thread("thread-selected", cx);
+            app.apply_orbit_profile_fetch_for_test(
+                super::hosted_panels_fetch(&[API_CLIENT_ADDON_ID]),
+                cx,
+            );
             app.add_right_panel_tab(
                 conn_state::RightPanelTab::Addon(API_CLIENT_ADDON_ID.into()),
                 cx,
@@ -1761,15 +1765,26 @@ fn agent_panels_list_tools_rescans_local_addons_live(cx: &mut TestAppContext) {
         .and_then(|v| v.get("panels"))
         .and_then(serde_json::Value::as_array)
         .expect("addonResult.panels array");
-    // No add-on is installed: only the registry-only Tasks place, unavailable until the profile
-    // registers it.
-    assert_eq!(
-        panels.len(),
-        1,
-        "no add-ons installed initially: {panels:?}"
-    );
-    assert_eq!(panels[0]["id"], crate::panels::addons::TASKS_ADDON_ID);
-    assert!(panels[0]["unavailable"].is_string(), "{panels:?}");
+    // No add-on is installed: only the five registry-only places, each unavailable with a Retry
+    // until the profile registers it. No packaged copy stands in.
+    let mut ids: Vec<_> = panels.iter().filter_map(|p| p["id"].as_str()).collect();
+    ids.sort_unstable();
+    let mut reserved = crate::panels::addons::RESERVED_PANEL_IDS.to_vec();
+    reserved.sort_unstable();
+    assert_eq!(ids, reserved, "no add-ons installed initially: {panels:?}");
+    for panel in panels {
+        assert!(
+            panel["unavailable"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("Retry")),
+            "{panel:?}"
+        );
+        assert_ne!(panel["source"], "builtin", "{panel:?}");
+        assert!(
+            panel["tools"].as_array().is_some_and(Vec::is_empty),
+            "{panel:?}"
+        );
+    }
 
     // 2. Write a brand-new add-on manifest onto disk AFTER startup: list_tools re-scans live
     //    with zero restart and updates RightPanel's discovered add-ons!
@@ -2014,9 +2029,7 @@ async fn a_cold_linked_panel_call_survives_selecting_its_thread(cx: &mut TestApp
 #[cfg(feature = "panel-api")]
 #[gpui_kit::test]
 async fn parked_web_pages_protect_loading_and_running_calls(cx: &mut TestAppContext) {
-    use crate::panels::addons::{
-        API_CLIENT_ADDON_ID, set_test_bundled_panels_dir, stage_bundled_api_client,
-    };
+    use crate::panels::addons::{API_CLIENT_ADDON_ID, set_test_panels_dir};
     use crate::panels::web_panel::{TestPanelPages, ToolCallContextScope, WebPanelContext};
     use conn_preview_driver::{Cdp, CdpFuture, EventListener, Subscription};
     use conn_state::{PanelOwner, RightPanelTab};
@@ -2044,8 +2057,16 @@ async fn parked_web_pages_protect_loading_and_running_calls(cx: &mut TestAppCont
 
     cx.executor().allow_parking();
     let temp = tempfile::tempdir().unwrap();
-    let _bundle = set_test_bundled_panels_dir(Some(stage_bundled_api_client(temp.path())));
+    let _user = set_test_panels_dir(temp.path().join("user-panels"));
     let (window, app) = mount_two_thread_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.apply_orbit_profile_fetch_for_test(
+                super::hosted_panels_fetch(&[API_CLIENT_ADDON_ID]),
+                cx,
+            );
+        });
+    });
     let mut pages = Vec::new();
     let mut replies = Vec::new();
     for index in 0..10 {
@@ -2108,9 +2129,7 @@ async fn parked_web_pages_protect_loading_and_running_calls(cx: &mut TestAppCont
 #[cfg(feature = "panel-api")]
 #[gpui_kit::test]
 fn open_hidden_web_panels_are_never_evicted(cx: &mut TestAppContext) {
-    use crate::panels::addons::{
-        API_CLIENT_ADDON_ID, set_test_bundled_panels_dir, stage_bundled_api_client,
-    };
+    use crate::panels::addons::{API_CLIENT_ADDON_ID, set_test_panels_dir};
     use crate::panels::web_panel::{TestPanelPages, WebPanelContext};
     use conn_preview_driver::{Cdp, CdpFuture, EventListener, Subscription};
     use conn_state::{PanelOwner, PanelSurface, RightPanelTab};
@@ -2127,7 +2146,7 @@ fn open_hidden_web_panels_are_never_evicted(cx: &mut TestAppContext) {
 
     cx.executor().allow_parking();
     let temp = tempfile::tempdir().unwrap();
-    let _bundle = set_test_bundled_panels_dir(Some(stage_bundled_api_client(temp.path())));
+    let _user = set_test_panels_dir(temp.path().join("user-panels"));
     let (window, app) = mount_two_thread_app(cx);
     cx.update(|cx| {
         cx.set_global(TestPanelPages {
@@ -2138,6 +2157,10 @@ fn open_hidden_web_panels_are_never_evicted(cx: &mut TestAppContext) {
     let api = RightPanelTab::Addon(API_CLIENT_ADDON_ID.into());
     cx.update(|cx| {
         app.update(cx, |app, cx| {
+            app.apply_orbit_profile_fetch_for_test(
+                super::hosted_panels_fetch(&[API_CLIENT_ADDON_ID]),
+                cx,
+            );
             app.select_thread("thread-selected", cx);
             app.select_right_panel_tab(api.clone(), cx);
         });
@@ -2479,27 +2502,15 @@ fn agent_panels_call_tool_validates_and_routes_to_target_panel(cx: &mut TestAppC
     });
 }
 
-/// With the packaged MCP add-on installed, `mcp_connect` / `mcp_call` save or select the server
-/// natively without connecting and go to the add-on once; the native panel never connects.
+/// With the MCP add-on registered, `mcp_connect` / `mcp_call` save or select the server natively
+/// without connecting and go to the add-on once; the native panel never connects.
 #[cfg(feature = "panel-mcp")]
 #[gpui_kit::test]
 fn legacy_mcp_actions_prepare_natively_and_run_once_in_the_mcp_addon(cx: &mut TestAppContext) {
     use conn_state::RightPanelTab;
     let temp = tempfile::TempDir::new().expect("tempdir");
-    let resources = temp.path().join("Conn.app/Contents/Resources/panels");
-    let addon_dir = resources.join("mcp-addon");
-    std::fs::create_dir_all(addon_dir.join("dist")).expect("dist dir");
-    std::fs::write(addon_dir.join("dist/index.html"), "<!doctype html>").expect("entry");
-    std::fs::write(
-        addon_dir.join("conn-panel.json"),
-        r#"{ "id": "mcp-addon", "name": "MCP", "entry": "dist/index.html",
-             "capabilities": ["api.send"],
-             "tools": [ { "name": "connect_server" }, { "name": "call_tool" } ] }"#,
-    )
-    .expect("manifest");
     let store_file = temp.path().join("mcp.json");
     let _user = crate::panels::addons::set_test_panels_dir(temp.path().join("user-panels"));
-    let _bundle = crate::panels::addons::set_test_bundled_panels_dir(Some(resources));
     let _store = conn_mcp_client::disk::set_test_store_path(store_file.clone());
 
     let (window, app) = mount_two_thread_app(cx);
@@ -2508,6 +2519,18 @@ fn legacy_mcp_actions_prepare_natively_and_run_once_in_the_mcp_addon(cx: &mut Te
             app.set_scratch_project_for_test(Some("proj-other"));
             app.learn_primary_environment_for_test("env-a", cx);
             app.select_thread("thread-selected", cx);
+            app.apply_orbit_profile_fetch_for_test(
+                crate::orbit_sync::tests::panel_fetch(
+                    1,
+                    2,
+                    json!([{
+                        "id": "mcp-addon", "driver": "orbit", "url": "https://mcp.orbit.test/",
+                        "capabilities": ["api.send"],
+                        "tools": [ { "name": "connect_server" }, { "name": "call_tool" } ]
+                    }]),
+                ),
+                cx,
+            );
         });
     });
     cx.update(|cx| {
@@ -2852,7 +2875,6 @@ fn legacy_mcp_actions_refuse_an_mcp_addon_registration_without_the_bridge(cx: &m
     let temp = tempfile::TempDir::new().expect("tempdir");
     let store_file = temp.path().join("mcp.json");
     let _user = crate::panels::addons::set_test_panels_dir(temp.path().join("user-panels"));
-    let _bundle = crate::panels::addons::set_test_bundled_panels_dir(None);
     let _store = conn_mcp_client::disk::set_test_store_path(store_file.clone());
 
     let (window, app) = mount_two_thread_app(cx);

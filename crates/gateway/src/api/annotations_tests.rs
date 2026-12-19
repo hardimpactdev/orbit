@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use crate::api::tests::{GatewayRequests, record_serving};
 use crate::db::{self, conn as cdb, projects::ProjectTarget};
 
-const MAC: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 20));
-const POLAR: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 21));
+pub(super) const MAC: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 20));
+pub(super) const POLAR: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 21));
 
 async fn send(
     app: &Application,
@@ -39,7 +39,7 @@ async fn send(
 }
 
 /// An intake body for `thread` of `env-inst`, captured in `env-inst`.
-fn capture(thread: &str, capture_id: &str, comment: &str, host: &str) -> Value {
+pub(super) fn capture(thread: &str, capture_id: &str, comment: &str, host: &str) -> Value {
     json!({
         "environment_id": "env-inst",
         "thread_id": thread,
@@ -53,7 +53,11 @@ fn capture(thread: &str, capture_id: &str, comment: &str, host: &str) -> Value {
     })
 }
 
-async fn create(app: &Application, key: Option<&str>, body: Value) -> (StatusCode, Value) {
+pub(super) async fn create(
+    app: &Application,
+    key: Option<&str>,
+    body: Value,
+) -> (StatusCode, Value) {
     send(
         app,
         MAC,
@@ -65,7 +69,7 @@ async fn create(app: &Application, key: Option<&str>, body: Value) -> (StatusCod
     .await
 }
 
-async fn list(app: &Application, ip: IpAddr, query: &str) -> (StatusCode, Value) {
+pub(super) async fn list(app: &Application, ip: IpAddr, query: &str) -> (StatusCode, Value) {
     send(
         app,
         ip,
@@ -101,16 +105,16 @@ async fn reassign(app: &Application, id: &Value, body: Value) -> (StatusCode, Va
     .await
 }
 
-async fn remove(app: &Application, id: &Value, thread: &str) -> (StatusCode, Value) {
+pub(super) async fn remove(app: &Application, id: &Value, thread: &str) -> (StatusCode, Value) {
     let uri = format!("/api/v1/annotations/{id}?environment_id=env-inst&thread_id={thread}");
     send(app, MAC, Method::DELETE, &uri, None, None).await
 }
 
-async fn project_id(slug: &str) -> i64 {
+pub(super) async fn project_id(slug: &str) -> i64 {
     db::projects::get_project(slug).await.unwrap().unwrap().id
 }
 
-async fn fleet() {
+pub(super) async fn fleet() {
     record_serving().await;
     let now = Utc::now();
     for (node, ip) in [
@@ -205,6 +209,18 @@ async fn intake_resolves_its_target_numbers_and_replays_once(app: Application) {
                 "annotation:delete",
                 "DELETE",
                 "/api/v1/annotations/{annotation}",
+                false
+            ),
+            (
+                "annotation:screenshot:upload",
+                "PUT",
+                "/api/v1/annotations/{annotation}/screenshot",
+                false
+            ),
+            (
+                "annotation:screenshot:download",
+                "GET",
+                "/api/v1/annotations/{annotation}/screenshot",
                 false
             ),
         ]

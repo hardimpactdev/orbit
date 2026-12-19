@@ -1,0 +1,78 @@
+sequenceDiagram
+  %% command: annotation:screenshot:upload
+  %% kind: annotation.screenshot
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=policy tone=blue
+  %% lane S icon=server pill=files tone=green
+  %% lane D icon=database pill=records tone=purple
+  participant C as HTTP<br/>calling node
+  participant G as Gateway<br/>orbit-gateway
+  participant S as Screenshot store<br/>data_dir/annotation-assets
+  participant D as Database<br/>annotations · tombstones · annotation_assets
+  C->>G: Upload or download an annotation's screenshot<br/>/api/v1/annotations/{annotation}/screenshot
+  %%> Requests:
+  %%> - `PUT /annotations/{annotation}/screenshot?environment_id&thread_id` (`annotation:screenshot:upload`): the image itself as the body, its type in `Content-Type`
+  %%> - `GET /annotations/{annotation}/screenshot?environment_id&thread_id` (`annotation:screenshot:download`): the bytes, so a consuming Station keeps a local copy
+  %%> - HTTP only; the owner is `(environment_id, thread_id)`
+  Note over G: Check the query, the type and the owner's access<br/>owner · Content-Type · environment · Project
+  %%> Requirements:
+  %%> - a registered WireGuard peer with a grant to at least one node (`403 peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`)
+  %%> - an owner query of `environment_id` and `thread_id` only (`422 validation.failed`)
+  %%> - an upload declares `image/png`, `image/jpeg` or `image/webp` (`415 annotation_asset.unsupported_type`)
+  %%> - the environment is registered (`404 not_found`) and the caller is its serving node or holds a direct grant to it (`403 node_access.required`)
+  G->>D: Read the annotation for its owner thread<br/>annotations · annotation_tombstones
+  alt the owner thread removed it
+    G--xC: 409 annotation.removed<br/>takes and serves no screenshot
+  else no such annotation, or another thread's
+    G--xC: 404 not_found<br/>the same answer for both
+  else the caller no longer reaches its Project
+    G--xC: 403 node_access.required
+  else PUT: upload
+    G->>S: Stream into a temp file<br/>count · SHA-256 · header · trailer
+    %%> What it does:
+    %%> - the body is read as it arrives and never buffered whole; the Gateway's 2 MiB request limit and the buffered idempotency path do not apply
+    %%> - each chunk is counted and hashed; the chunk that would pass 8 MiB (8,388,608 bytes) is refused before it is written
+    %%> - the format and dimensions come from the image's own header: PNG `IHDR` (with its CRC), JPEG `SOFn`, WebP `VP8 `/`VP8L`/`VP8X`; no image library reads the bytes
+    %%> - the image must end whole: PNG `IEND`, JPEG `EOI`, or exactly the WebP `RIFF` length
+    alt refused
+      G--xC: 413 · 415 · 422 · 400<br/>the temp file is removed
+      %%> Errors:
+      %%> - `413 annotation_asset.too_large`: past 8 MiB
+      %%> - `415 annotation_asset.unsupported_type`: no PNG, JPEG or WebP signature
+      %%> - `422 annotation_asset.empty`, `annotation_asset.truncated`, `annotation_asset.malformed`, `annotation_asset.type_mismatch` (the bytes are another type than declared)
+      %%> - `400 annotation_asset.unreadable`: the upload broke off; a dropped upload removes its temp file too
+      %%> - `503 annotation_asset.store_unavailable`: the Hub could not write the file
+    else whole
+      G->>D: Check access, owner and removal again, then publish in one transaction<br/>annotation_assets
+      %%> What it does:
+      %%> - the environment and Project access, the owner thread and the tombstone are read again in the transaction that publishes, so an annotation moved or removed while the bytes streamed is refused and leaves no file
+      alt the annotation holds the same SHA-256
+        G-->>C: 200 OK replay<br/>the stored screenshot · meta.replayed
+        %%> What it does:
+        %%> - the retry's bytes are discarded; nothing is stored twice and no `Idempotency-Key` is needed (a valid one is accepted and not stored)
+      else it holds another screenshot
+        G--xC: 409 annotation_asset.conflict<br/>a screenshot is never replaced
+      else none yet
+        G->>S: Rename into place and sync<br/>annotation_id/random name
+        G->>D: Insert the metadata<br/>storage key · SHA-256 · bytes · type · width · height
+        G-->>C: 201 Created<br/>sha256 · bytes · mime · width · height
+      end
+    end
+  else GET: download
+    G->>D: Read the screenshot's row<br/>annotation_assets
+    alt no screenshot
+      G--xC: 404 not_found
+    else the file is gone or not its recorded size
+      G--xC: 404 annotation_asset.unavailable<br/>the row stays as it is
+      %%> Errors:
+      %%> - Hub backups hold the database, not the files: after a database-only restore the metadata answers and the bytes do not
+    else
+      S-->>C: 200 OK<br/>the bytes · Content-Type · ETag = SHA-256
+    end
+  end
+  %%> Never reveals:
+  %%> - another thread's annotation or screenshot, or where the Hub keeps a file
+  %%> - image bytes anywhere but the download: an annotation and its list carry `screenshot` metadata only
+  %%> Activity:
+  %%> - Activity records the command with the method and the literal path; never the bytes

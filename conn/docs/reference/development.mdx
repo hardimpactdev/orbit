@@ -61,9 +61,6 @@ cd apps/gpui
 # Layer 1: fmt, clippy (-D warnings), headless #[gpui_kit::test] render & input tests
 scripts/check.sh
 
-# Build & stage bundled Bun web panels into Contents/Resources/panels/
-scripts/stage-panels.sh target/debug/bundled-panels
-
 # Layer 2: live E2E suite against a seeded disposable :3891 conn-server
 scripts/e2e.py
 ```

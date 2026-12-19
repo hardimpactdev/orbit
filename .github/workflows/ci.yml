@@ -72,7 +72,6 @@ jobs:
       conn_typescript: ${{ steps.plan.outputs.conn_typescript }}
       conn_decode_check: ${{ steps.plan.outputs.conn_decode_check }}
       conn_panels: ${{ steps.plan.outputs.conn_panels }}
-      conn_bundle: ${{ steps.plan.outputs.conn_bundle }}
       conn_panel_starter: ${{ steps.plan.outputs.conn_panel_starter }}
       conn_overlay: ${{ steps.plan.outputs.conn_overlay }}
       conn_docs: ${{ steps.plan.outputs.conn_docs }}
@@ -1238,7 +1237,6 @@ jobs:
     uses: ./.github/workflows/conn-checks.yml
     with:
       panels: ${{ needs.plan.outputs.conn_panels }}
-      bundle: ${{ needs.plan.outputs.conn_bundle == 'true' }}
       panel_starter: ${{ needs.plan.outputs.conn_panel_starter == 'true' }}
       overlay: ${{ needs.plan.outputs.conn_overlay == 'true' }}
       typescript: ${{ needs.plan.outputs.conn_typescript == 'true' }}

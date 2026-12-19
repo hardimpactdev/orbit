@@ -42,7 +42,7 @@ fn waits_for_input(subtask: &Subtask, implementer: Option<&TaskAgent>) -> bool {
         .as_ref()
         .is_some_and(|a| a.kind == AttentionKind::Question)
         || implementer.is_some_and(|agent| {
-            agent.needs_input || agent.state == Some(AgentState::AskingForInput)
+            agent.needs_input || agent.state.is_some_and(AgentState::needs_attention)
         })
 }
 
@@ -53,7 +53,10 @@ pub fn subtask_status_text(subtask: &Subtask, task: &TaskDetail) -> &'static str
         current_implementer(task, subtask)
     };
     if waits_for_input(subtask, implementer) {
-        return "Needs input";
+        return match implementer {
+            Some(agent) if agent.state == Some(AgentState::AwaitingApproval) => "Awaiting approval",
+            _ => "Needs input",
+        };
     }
     if task.summary.status == TaskStatus::WaitingForReview
         && subtask.status == SubtaskStatus::Reviewing
@@ -280,6 +283,7 @@ pub fn agent_state_text(agent: &TaskAgent) -> &'static str {
     match agent.state {
         Some(AgentState::Working) => "Working",
         Some(AgentState::AskingForInput) => "Needs input",
+        Some(AgentState::AwaitingApproval) => "Awaiting approval",
         Some(AgentState::Idle) => "Idle",
         Some(AgentState::Done) => "Done",
         Some(AgentState::Failed) => "Failed",
@@ -289,7 +293,7 @@ pub fn agent_state_text(agent: &TaskAgent) -> &'static str {
 }
 
 pub fn agent_state_tone(agent: &TaskAgent) -> StatusTone {
-    if agent.needs_input || agent.state == Some(AgentState::AskingForInput) {
+    if agent.needs_input || agent.state.is_some_and(AgentState::needs_attention) {
         return StatusTone::Warning;
     }
     match agent.state {
@@ -683,6 +687,37 @@ mod tests {
         );
         let ticket = fresh_observer.begin_read();
         assert!(fresh_observer.finish_read(ticket, Ok(task)).is_some());
+    }
+
+    #[test]
+    fn awaiting_approval_reads_as_attention() {
+        let mut task = fixture(482);
+        let subtask = task.subtasks[1].clone();
+        let implementer = task
+            .agents
+            .iter_mut()
+            .find(|a| {
+                a.role == AgentRole::Implementer && a.current && a.subtask_ids.contains(&subtask.id)
+            })
+            .expect("current implementer");
+        implementer.needs_input = false;
+        implementer.state = Some(AgentState::AwaitingApproval);
+        let agent = implementer.clone();
+        assert_eq!(agent_state_text(&agent), "Awaiting approval");
+        assert_eq!(agent_state_tone(&agent), StatusTone::Warning);
+        assert_eq!(subtask_status_text(&subtask, &task), "Awaiting approval");
+        assert_eq!(
+            lead_kind(subtask_lead(&task, &subtask)),
+            ("agent", Some(StatusTone::Warning))
+        );
+        // `needs_input` still wins the label.
+        let mut asking = agent;
+        asking.needs_input = true;
+        assert_eq!(agent_state_text(&asking), "Needs input");
+        asking.needs_input = false;
+        asking.state = Some(AgentState::AskingForInput);
+        assert_eq!(agent_state_text(&asking), "Needs input");
+        assert_eq!(agent_state_tone(&asking), StatusTone::Warning);
     }
 
     #[test]

@@ -184,7 +184,7 @@ impl PullRequestThreadsLoader {
     }
 
     /// Fails unless the pull request still compares the pinned pair.
-    async fn ensure_revision(
+    pub(crate) async fn ensure_revision(
         &self,
         source: &PullRequestDiffSource,
     ) -> Result<(), ReviewThreadError> {
@@ -489,6 +489,56 @@ fn anchor(
         PullRequestDiffSide::Left => ReviewSide::Left,
         PullRequestDiffSide::Right => ReviewSide::Right,
     };
+    anchor_position(patch, file_id, file, ReviewLinePosition { line, side })
+}
+
+/// One pinned file, ready to locate review lines on it many times over.
+pub(crate) struct PinnedFile {
+    patch: ReviewPatch,
+    file_id: ReviewFileId,
+}
+
+impl PinnedFile {
+    pub(crate) fn new(source: &PullRequestDiffSource, file: &DiffFile) -> Self {
+        Self {
+            patch: ReviewPatch {
+                revision: ReviewRevision::new(&source.base_sha, &source.head_sha),
+                truncated: false,
+                omitted_file_stats: Vec::new(),
+                approximate: false,
+                files: vec![file.clone()],
+            },
+            file_id: ReviewFileId::of(file),
+        }
+    }
+
+    /// The one row that holds `position`, confirmed by [`map_review_coordinates`]. Threads and
+    /// new inline drafts share this rule: exactly one row, mapped back to the same
+    /// `line`/`side`.
+    pub(crate) fn locate(
+        &self,
+        position: ReviewLinePosition,
+    ) -> Result<ThreadAnchor, UnplacedReason> {
+        let file = self
+            .patch
+            .files
+            .first()
+            .ok_or(UnplacedReason::LineNotInDiff)?;
+        anchor_position(&self.patch, &self.file_id, file, position)
+    }
+
+    pub(crate) fn file(&self) -> Option<&DiffFile> {
+        self.patch.files.first()
+    }
+}
+
+fn anchor_position(
+    patch: &ReviewPatch,
+    file_id: &ReviewFileId,
+    file: &DiffFile,
+    position: ReviewLinePosition,
+) -> Result<ThreadAnchor, UnplacedReason> {
+    let ReviewLinePosition { line, side } = position;
     let mut rows = file.hunks.iter().enumerate().flat_map(|(h, hunk)| {
         hunk.lines
             .iter()
@@ -513,7 +563,6 @@ fn anchor(
         },
     )
     .map_err(UnplacedReason::Refused)?;
-    let position = ReviewLinePosition { line, side };
     if coordinates.end != position || coordinates.start.is_some() {
         return Err(UnplacedReason::LineNotInDiff);
     }
@@ -642,6 +691,15 @@ impl ReviewThreadsState {
         self.generation += 1;
         self.pending.clear();
         self.load = ThreadsLoad::Loading;
+        ThreadsTicket {
+            generation: self.generation,
+        }
+    }
+
+    /// The current generation, for a refresh that follows a write made outside this state (a
+    /// submitted review). Its result is applied with [`Self::finish_load`].
+    #[must_use]
+    pub fn ticket(&self) -> ThreadsTicket {
         ThreadsTicket {
             generation: self.generation,
         }

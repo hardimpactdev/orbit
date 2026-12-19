@@ -25,6 +25,25 @@ expect("orbit://thread/env-1/thread-2", thread)
 expect("conn://thread/env-1/thread-2", thread)
 expect("t3-thread://v2/env-1/thread-2", thread)
 
+// A task agent's link names its task, agent and attempt in the query, in either spelling.
+let agent = ThreadLink(environmentId: "env-1", threadId: "thread-2", taskId: 42, agentId: 7, attemptId: 3)
+expect("orbit://thread/env-1/thread-2?taskId=42&agentId=7&attemptId=3", agent)
+expect("conn://thread/env-1/thread-2?task_id=42&agent_id=7&attempt_id=3", agent)
+expect("t3-thread://v2/env-1/thread-2?taskId=42&agent_id=7&attemptId=3", agent)
+expect("orbit://thread/env-1/thread-2?taskId=42", ThreadLink(environmentId: "env-1", threadId: "thread-2", taskId: 42))
+// Unrelated query keys leave a bare link bare.
+expect("orbit://thread/env-1/thread-2?from=chat", thread)
+
+// An unreadable task identity is refused, never opened as a bare link that skips Hub.
+for text in [
+    "orbit://thread/env-1/thread-2?taskId=0", "orbit://thread/env-1/thread-2?taskId=-4",
+    "orbit://thread/env-1/thread-2?taskId=abc", "orbit://thread/env-1/thread-2?taskId=",
+    "orbit://thread/env-1/thread-2?taskId", "orbit://thread/env-1/thread-2?taskId=1&task_id=2",
+    "orbit://thread/env-1/thread-2?taskId=1&agentId=x", "conn://thread/env-1/thread-2?attempt_id=1.5",
+] {
+    expect(text, nil)
+}
+
 // Malformed paths, other hosts and other schemes.
 for text in [
     "orbit://thread/env-1", "orbit://thread/env-1/thread-2/extra", "orbit://thread//thread-2",

@@ -10,6 +10,12 @@
 //! - `POST /annotations/{annotation}/reassign` (`annotation:reassign`): moves an annotation to another owner thread
 //!   at an expected revision, ending any claim.
 //! - `DELETE /annotations/{annotation}` (`annotation:delete`): removes an annotation and keeps its tombstone.
+//! - `PUT /annotations/{annotation}/screenshot` (`annotation:screenshot:upload`): streams the annotation's one
+//!   screenshot, at most 8 MiB of PNG, JPEG or WebP, into the Hub's screenshot store
+//!   ([`orbit_gateway_core::objects::screenshots`]), outside the buffered JSON and idempotency path. The same bytes
+//!   again (the same SHA-256) replay the stored screenshot; other bytes are a conflict, never a replacement.
+//! - `GET /annotations/{annotation}/screenshot` (`annotation:screenshot:download`): the screenshot's bytes, so a
+//!   consuming Station can keep a local copy. Every other answer carries its metadata only, never bytes.
 //!
 //! Every request names its owner thread, `(environment_id, thread_id)`, and needs the direct access edge to the
 //! environment's serving node ([`access::thread_filing_access`]); the capture's environment and a reassignment's new
@@ -17,14 +23,22 @@
 //! ([`access::allows_project`]), and a list leaves out the Projects the caller does not reach. A row another thread
 //! owns answers exactly as a row that does not exist: no count, error, replay or conflict names it.
 
+use std::time::Duration;
+
 use axum::{
     Extension, Json,
-    extract::{Path, Query, rejection::JsonRejection},
-    http::{HeaderMap, StatusCode},
+    body::Body,
+    extract::{
+        Path, Query,
+        rejection::{JsonRejection, QueryRejection},
+    },
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use chrono::Utc;
 use laravel::container::Inject;
+use laravel::http::middleware::{LimitBody, Timeout};
+use orbit_gateway_core::objects::screenshots::{Attach, Fetch, IngestError, Mime};
 use orbit_gateway_instances::api::annotations::{self as resolver, Resolution, TargetLookup};
 use orbit_gateway_operations::{NODE_ACCESS_REQUIRED, NOT_FOUND};
 use serde::Deserialize;
@@ -36,9 +50,10 @@ use crate::{
     access::{self, Caller, EnvironmentAccess},
     db::{
         self,
+        annotation_assets::{self as asset_db, Asset, Standing},
         annotations::{
             self as adb, Annotation, Attempts, Binding, Capture, Filter, Intake, NewAnnotation,
-            Owner, Reassign, Removal, RequestKey, Status, Transition,
+            NoTasks, Owner, Reassign, Removal, RequestKey, Status, Transition,
         },
     },
 };
@@ -48,6 +63,11 @@ pub const LIST: &str = "annotation:list";
 pub const CLAIM: &str = "annotation:claim";
 pub const REASSIGN: &str = "annotation:reassign";
 pub const DELETE: &str = "annotation:delete";
+pub const SCREENSHOT_UPLOAD: &str = "annotation:screenshot:upload";
+pub const SCREENSHOT_DOWNLOAD: &str = "annotation:screenshot:download";
+
+/// How long one screenshot upload may take: 8 MiB over a slow link, well past the framework's 30 seconds.
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
 pub fn routes(route: &mut super::Api<'_>) {
     route.post(CREATE, "/annotations", create);
@@ -60,6 +80,22 @@ pub fn routes(route: &mut super::Api<'_>) {
     route.http_only(REASSIGN);
     route.delete(DELETE, "/annotations/{annotation}", delete);
     route.http_only(DELETE);
+    // The upload streams: the store's 8 MiB ceiling bounds the body, not the framework's 2 MiB buffer.
+    route
+        .put(
+            SCREENSHOT_UPLOAD,
+            "/annotations/{annotation}/screenshot",
+            upload_screenshot,
+        )
+        .middleware(LimitBody::none())
+        .middleware(Timeout::after(UPLOAD_TIMEOUT));
+    route.http_only(SCREENSHOT_UPLOAD);
+    route.get(
+        SCREENSHOT_DOWNLOAD,
+        "/annotations/{annotation}/screenshot",
+        download_screenshot,
+    );
+    route.http_only(SCREENSHOT_DOWNLOAD);
 }
 
 /// The longest environment or thread ID accepted, as for thread filings.
@@ -352,8 +388,19 @@ fn annotation_id(raw: &str) -> ApiResult<i64> {
 /// The lookup field names a capture's payload keeps besides `details`.
 const CONTEXT_FIELDS: [&str; 3] = ["origin", "app_bundle_id", "panel_id"];
 
+/// A screenshot's metadata as the API answers it: never its bytes or where the Hub keeps them.
+fn screenshot_view(asset: &Asset) -> Value {
+    json!(asset)
+}
+
+/// An annotation as the API answers it, with its screenshot's metadata when it has one.
+async fn shown(a: &Annotation) -> ApiResult<Value> {
+    let screenshot = asset_db::get(a.id, &a.owner).await?;
+    Ok(view(a, screenshot.as_ref()))
+}
+
 /// An annotation as the API answers it.
-fn view(a: &Annotation) -> Value {
+fn view(a: &Annotation, screenshot: Option<&Asset>) -> Value {
     let mut capture = json!({
         "environment_id": a.capture_environment_id,
         "capture_id": a.capture_id,
@@ -383,6 +430,7 @@ fn view(a: &Annotation) -> Value {
             "thread_id": thread,
             "claimed_at": a.claimed_at,
         })),
+        "screenshot": screenshot.map(screenshot_view),
         "completed_at": a.completed_at,
         "created_at": a.created_at,
         "updated_at": a.updated_at,
@@ -444,13 +492,21 @@ async fn create(
             binding: request.binding,
         };
         let attempts = TaskAttempts::current().await?;
-        Ok(adb::intake(&new, key.as_ref(), &attempts, Utc::now()).await?)
+        let intake = adb::intake(&new, key.as_ref(), &attempts, Utc::now()).await?;
+        // A new annotation has no screenshot yet; a replay shows the one it has now.
+        let screenshot = match &intake {
+            Intake::Replayed(a) => asset_db::get(a.id, &a.owner).await?,
+            _ => None,
+        };
+        Ok((intake, screenshot))
     })
     .await?;
+    let (intake, screenshot) = intake;
     Ok(match intake {
-        Intake::Created(a) => (StatusCode::CREATED, data(view(&a))).into_response(),
+        Intake::Created(a) => (StatusCode::CREATED, data(view(&a, None))).into_response(),
         Intake::Replayed(a) => {
-            Json(json!({"data": view(&a), "meta": {"replayed": true}})).into_response()
+            Json(json!({"data": view(&a, screenshot.as_ref()), "meta": {"replayed": true}}))
+                .into_response()
         }
         Intake::Moved => {
             return Err(ApiError::conflict(
@@ -540,6 +596,7 @@ async fn list(
         }
         let attempts = TaskAttempts::current().await?;
         let rows = adb::list(&owner, Filter { project_id, status }, &attempts).await?;
+        let screenshots = asset_db::of_owner(&owner).await?;
         // Rows in a Project the caller no longer reaches are left out, not counted.
         let mut reached = std::collections::BTreeMap::new();
         let mut shown = Vec::with_capacity(rows.len());
@@ -554,7 +611,7 @@ async fn list(
                 }
             };
             if allowed {
-                shown.push(view(&row));
+                shown.push(view(&row, screenshots.get(&row.id)));
             }
         }
         Ok(shown)
@@ -583,7 +640,7 @@ async fn owned(
     raw: &str,
     id: i64,
     owner: &Owner,
-    attempts: &TaskAttempts,
+    attempts: &impl Attempts,
 ) -> ApiResult<Annotation> {
     let Some(annotation) = adb::get(id, owner, attempts).await? else {
         return Err(not_found(raw));
@@ -629,7 +686,7 @@ async fn claim(
         let attempts = TaskAttempts::current().await?;
         owned(&state, &caller, &raw, id, &owner, &attempts).await?;
         match adb::claim(id, &owner, &claimant, &attempts, Utc::now()).await? {
-            Transition::Done(a) => Ok(view(&a)),
+            Transition::Done(a) => shown(&a).await,
             Transition::NotFound => Err(not_found(&raw)),
             Transition::Conflict(status) => Err(ApiError::conflict(
                 "annotation.not_claimable",
@@ -721,7 +778,7 @@ async fn reassign(
         let attempts = TaskAttempts::current().await?;
         owned(&state, &caller, &raw, id, &from, &attempts).await?;
         match adb::reassign(id, &from, expected, &to, binding, &attempts, Utc::now()).await? {
-            Reassign::Reassigned(a) => Ok(view(&a)),
+            Reassign::Reassigned(a) => shown(&a).await,
             Reassign::NotFound => Err(not_found(&raw)),
             Reassign::Stale(a) => Err(ApiError::conflict(
                 "annotation.revision_conflict",
@@ -741,11 +798,8 @@ struct OwnerQuery {
     thread_id: Option<String>,
 }
 
-async fn delete(
-    Extension(caller): Extension<Caller>,
-    Path(raw): Path<String>,
-    query: Result<Query<OwnerQuery>, axum::extract::rejection::QueryRejection>,
-) -> ApiResult {
+/// The owner thread a removal or a screenshot request names in its query.
+fn owner_query(query: Result<Query<OwnerQuery>, QueryRejection>) -> ApiResult<Owner> {
     let Ok(Query(query)) = query else {
         return Err(ApiError::validation(
             "query",
@@ -753,15 +807,23 @@ async fn delete(
         ));
     };
     let mut errors = Vec::new();
-    let owner = match owner(
+    match owner(
         query.environment_id.as_deref(),
         query.thread_id.as_deref(),
         ("environment_id", "thread_id"),
         &mut errors,
     ) {
-        Some(owner) if errors.is_empty() => owner,
-        _ => return Err(ApiError::validation_errors(errors)),
-    };
+        Some(owner) if errors.is_empty() => Ok(owner),
+        _ => Err(ApiError::validation_errors(errors)),
+    }
+}
+
+async fn delete(
+    Extension(caller): Extension<Caller>,
+    Path(raw): Path<String>,
+    query: Result<Query<OwnerQuery>, QueryRejection>,
+) -> ApiResult {
+    let owner = owner_query(query)?;
     let id = annotation_id(&raw)?;
     let removed = super::transaction(async || {
         require_environment(&caller, &owner.environment_id).await?;
@@ -773,6 +835,182 @@ async fn delete(
     })
     .await?;
     Ok(data(json!({ "removed": removed })))
+}
+
+/// Refuses unless `owner` holds the live annotation `id` and `caller` reaches its environment and Project. A removed
+/// annotation takes and serves no screenshot.
+async fn screenshot_access(
+    state: &AppState,
+    caller: &Caller,
+    raw: &str,
+    id: i64,
+    owner: &Owner,
+) -> ApiResult<()> {
+    require_environment(caller, &owner.environment_id).await?;
+    match asset_db::standing(id, owner).await? {
+        Standing::Owned => {}
+        Standing::Removed => return Err(removed(raw)),
+        Standing::NotFound => return Err(not_found(raw)),
+    }
+    owned(state, caller, raw, id, owner, &NoTasks).await?;
+    Ok(())
+}
+
+fn removed(id: &str) -> ApiError {
+    ApiError::conflict(
+        "annotation.removed",
+        format!("Annotation {id} was removed; its screenshot is neither taken nor served."),
+    )
+}
+
+/// The refusal for an upload the store did not take. Only a storage failure is logged; none repeats the bytes.
+fn ingest_refused(error: &IngestError) -> ApiError {
+    let status = match error {
+        IngestError::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+        IngestError::Unrecognized => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        IngestError::Read(_) => StatusCode::BAD_REQUEST,
+        IngestError::Store(e) => {
+            tracing::error!(err = %e, "store annotation screenshot");
+            return ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                error.code(),
+                "The screenshot could not be stored.",
+            );
+        }
+        IngestError::Empty
+        | IngestError::Truncated
+        | IngestError::Malformed(..)
+        | IngestError::Mismatch { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+    };
+    ApiError::new(status, error.code(), error.to_string())
+}
+
+const CONTENT_TYPE_RULE: &str = "Content-Type must be image/png, image/jpeg or image/webp.";
+
+async fn upload_screenshot(
+    state: Inject<AppState>,
+    Extension(caller): Extension<Caller>,
+    Path(raw): Path<String>,
+    query: Result<Query<OwnerQuery>, QueryRejection>,
+    headers: HeaderMap,
+    body: Body,
+) -> ApiResult<Response> {
+    let owner = owner_query(query)?;
+    let id = annotation_id(&raw)?;
+    let declared = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(Mime::parse)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "annotation_asset.unsupported_type",
+                CONTENT_TYPE_RULE,
+            )
+        })?;
+    // Refused before a byte is stored; checked again where the screenshot is published.
+    super::transaction(async || screenshot_access(&state, &caller, &raw, id, &owner).await).await?;
+    let staged = state
+        .screenshots
+        .ingest(declared, body.into_data_stream())
+        .await
+        .map_err(|e| ingest_refused(&e))?;
+    // The annotation may have moved, or the caller lost its access, while the bytes streamed: checked again in the
+    // transaction that publishes. A removed or missing annotation is the store's own answer.
+    let still_allowed = async || -> ApiResult<()> {
+        require_environment(&caller, &owner.environment_id).await?;
+        if let Some(annotation) = adb::get(id, &owner, &NoTasks).await? {
+            require_project(&state, &caller, annotation.project_id).await?;
+        }
+        Ok(())
+    };
+    let mut refused = None;
+    let attached = state
+        .screenshots
+        .attach_admitted(id, &owner, staged, Utc::now(), async || {
+            still_allowed().await.map_err(|e| {
+                refused = Some(e);
+                laravel::Error::msg("refused")
+            })
+        })
+        .await;
+    if let Some(error) = refused {
+        return Err(error);
+    }
+    Ok(match attached? {
+        Attach::Created(asset) => {
+            (StatusCode::CREATED, data(screenshot_view(&asset))).into_response()
+        }
+        Attach::Replayed(asset) => {
+            Json(json!({"data": screenshot_view(&asset), "meta": {"replayed": true}}))
+                .into_response()
+        }
+        Attach::Conflict => {
+            return Err(ApiError::conflict(
+                "annotation_asset.conflict",
+                format!(
+                    "Annotation {raw} already has another screenshot; a screenshot is never replaced."
+                ),
+            ));
+        }
+        Attach::Removed => return Err(removed(&raw)),
+        Attach::NotFound => return Err(not_found(&raw)),
+    })
+}
+
+async fn download_screenshot(
+    state: Inject<AppState>,
+    Extension(caller): Extension<Caller>,
+    Path(raw): Path<String>,
+    query: Result<Query<OwnerQuery>, QueryRejection>,
+) -> ApiResult<Response> {
+    let owner = owner_query(query)?;
+    let id = annotation_id(&raw)?;
+    let fetched = super::transaction(async || {
+        screenshot_access(&state, &caller, &raw, id, &owner).await?;
+        Ok(state.screenshots.open(id, &owner).await?)
+    })
+    .await?;
+    let (asset, file) = match fetched {
+        Fetch::Found { asset, file } => (asset, file),
+        Fetch::Unavailable(_) => {
+            return Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "annotation_asset.unavailable",
+                format!(
+                    "Annotation {raw}'s screenshot is recorded, but its file is not on this Hub, such as after a database-only restore."
+                ),
+            ));
+        }
+        Fetch::NotFound => {
+            return Err(ApiError::refusal(
+                &NOT_FOUND,
+                format!("Annotation {raw} has no screenshot."),
+            ));
+        }
+    };
+    let body = Body::from_stream(tokio_util::io::ReaderStream::new(file));
+    let mut response = body.into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(asset.mime.as_str()),
+    );
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(asset.bytes));
+    headers.insert(
+        header::ETAG,
+        HeaderValue::from_str(&format!("\"{}\"", asset.sha256))
+            .expect("a hex digest is a header value"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-cache"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    Ok(response)
 }
 
 #[cfg(test)]

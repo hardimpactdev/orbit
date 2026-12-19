@@ -5449,6 +5449,324 @@
         }
       }
     },
+    "/api/v1/annotations/{annotation}/screenshot": {
+      "get": {
+        "operationId": "annotation-screenshot-download",
+        "summary": "Download an annotation's screenshot",
+        "tags": [
+          "Annotations"
+        ],
+        "description": "Answers the owner thread's annotation's screenshot as its bytes, so a consuming Station can keep a local copy; every other answer carries the screenshot's metadata only (`screenshot` on an annotation). Needs the owner environment's direct access edge and the annotation's Project; a removed annotation serves nothing. `ETag` is the quoted SHA-256 of the bytes. Hub backups hold the database, not screenshot files: a screenshot whose file is gone, such as after a database-only restore, answers `404 annotation_asset.unavailable` and its metadata stays as it is. HTTP only, never an MCP tool.",
+        "parameters": [
+          {
+            "name": "annotation",
+            "in": "path",
+            "required": true,
+            "description": "The annotation's ID. An ID another thread owns answers exactly as one that does not exist.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "example": 12
+          },
+          {
+            "name": "environment_id",
+            "in": "query",
+            "required": true,
+            "description": "The owner thread's Conn environment. The caller must be its serving node or hold a direct grant to that node.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          },
+          {
+            "name": "thread_id",
+            "in": "query",
+            "required": true,
+            "description": "The owner thread, unique only within its environment. Only this thread's annotations are read or changed.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The screenshot's bytes, in its stored type.",
+            "headers": {
+              "ETag": {
+                "description": "The bytes' SHA-256 in lowercase hex, quoted.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^\"[0-9a-f]{64}\"$"
+                }
+              },
+              "Cache-Control": {
+                "schema": {
+                  "type": "string",
+                  "const": "private, no-cache"
+                },
+                "description": "Shared caches never keep it; a client revalidates against the ETag before reusing a copy."
+              }
+            },
+            "content": {
+              "image/png": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/jpeg": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "image/webp": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of the owner environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found: the environment is unknown, the owner thread holds no such annotation, or it has no screenshot (`not_found`; another thread's annotation answers the same); or its screenshot is recorded but the file is not on this Hub (`annotation_asset.unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The owner thread removed the annotation (`annotation.removed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      },
+      "put": {
+        "operationId": "annotation-screenshot-upload",
+        "summary": "Upload an annotation's screenshot",
+        "tags": [
+          "Annotations"
+        ],
+        "description": "Streams the owner thread's annotation's one screenshot into the Hub's screenshot store, a directory beside the Gateway database (`<data_dir>/annotation-assets/`), never the expiring transfer object store. The body is the image itself, at most 8 MiB (8,388,608 bytes), read as it arrives and never buffered whole: the Gateway's 2 MiB request limit does not apply. `Content-Type` declares `image/png`, `image/jpeg` or `image/webp`; the Gateway reads the format and the dimensions from the image's own header (PNG `IHDR`, JPEG `SOFn`, WebP `VP8 `/`VP8L`/`VP8X`), refuses a declared type the bytes do not match, and refuses an image that ends before its trailer (PNG `IEND`, JPEG `EOI`, WebP `RIFF` length). A refused or cut upload leaves no file. The same access as reading the annotation is checked before the first byte is stored and again, with the annotation's ownership and removal, in the transaction that publishes it. An annotation holds one screenshot and it is never replaced: the same bytes again (the same SHA-256) answer the stored screenshot with `meta.replayed` and store nothing, so a retry needs no `Idempotency-Key` (a valid one is accepted and not stored); other bytes are `409 annotation_asset.conflict`. Hub backups hold the screenshot's metadata, not its file. HTTP only, never an MCP tool. Activity keeps no input.",
+        "parameters": [
+          {
+            "name": "annotation",
+            "in": "path",
+            "required": true,
+            "description": "The annotation's ID. An ID another thread owns answers exactly as one that does not exist.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "example": 12
+          },
+          {
+            "name": "environment_id",
+            "in": "query",
+            "required": true,
+            "description": "The owner thread's Conn environment. The caller must be its serving node or hold a direct grant to that node.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          },
+          {
+            "name": "thread_id",
+            "in": "query",
+            "required": true,
+            "description": "The owner thread, unique only within its environment. Only this thread's annotations are read or changed.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "The image's bytes.",
+          "content": {
+            "image/png": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "image/jpeg": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            },
+            "image/webp": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "A replay: the annotation already holds these bytes. The stored screenshot; nothing was stored again.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "meta"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/AnnotationScreenshot"
+                    },
+                    "meta": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "replayed"
+                      ],
+                      "properties": {
+                        "replayed": {
+                          "type": "boolean",
+                          "const": true
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "The stored screenshot's metadata, as the Gateway measured it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/AnnotationScreenshot"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The upload broke off before its body ended (`annotation_asset.unreadable`). Nothing was stored.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of the owner environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found (`not_found`): the environment is unknown, or the owner thread holds no such annotation and never removed it. Another thread's annotation answers the same.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict: the annotation already holds a screenshot with another SHA-256 (`annotation_asset.conflict`), or the owner thread removed the annotation (`annotation.removed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Larger than 8 MiB (`annotation_asset.too_large`), refused at the chunk that passes it. Nothing was stored.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "`Content-Type` is missing or not `image/png`, `image/jpeg` or `image/webp`, or the bytes carry no PNG, JPEG or WebP signature (`annotation_asset.unsupported_type`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The image is refused: an empty body (`annotation_asset.empty`), one that ends before its header or trailer (`annotation_asset.truncated`), a malformed header such as a bad PNG `IHDR` CRC or a zero dimension (`annotation_asset.malformed`), or bytes of another type than declared (`annotation_asset.type_mismatch`). A malformed owner query is `validation.failed`. Nothing was stored.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The Hub could not write the screenshot (`annotation_asset.store_unavailable`). Nothing was stored.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/instances/resolve": {
       "get": {
         "operationId": "instance-resolve",
@@ -38764,6 +39082,7 @@
           "owner",
           "binding",
           "claim",
+          "screenshot",
           "completed_at",
           "created_at",
           "updated_at"
@@ -38902,6 +39221,17 @@
               }
             }
           },
+          "screenshot": {
+            "description": "The annotation's screenshot's metadata, `null` without one. Never its bytes: `annotation:screenshot:download` serves them.",
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AnnotationScreenshot"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "completed_at": {
             "type": [
               "string",
@@ -38914,6 +39244,55 @@
             "format": "date-time"
           },
           "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "AnnotationScreenshot": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "annotation_id",
+          "sha256",
+          "bytes",
+          "mime",
+          "width",
+          "height",
+          "created_at"
+        ],
+        "description": "A Hub annotation's screenshot as the Gateway measured it while the upload streamed, never what the client declared. Never its bytes or where the Hub keeps them.",
+        "properties": {
+          "annotation_id": {
+            "type": "integer"
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "The bytes' SHA-256, lowercase hex. The same bytes uploaded again replay this screenshot."
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 8388608
+          },
+          "mime": {
+            "type": "string",
+            "enum": [
+              "image/png",
+              "image/jpeg",
+              "image/webp"
+            ]
+          },
+          "width": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "height": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "created_at": {
             "type": "string",
             "format": "date-time"
           }

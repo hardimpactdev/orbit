@@ -11,6 +11,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::OfflineReader;
+use crate::agent_links::FfiAgentLinkDisposition;
 use crate::core::{ConnCore, CoreListener};
 use crate::orbit::{
     FfiOrbitConnectFailure, FfiOrbitConnectOutcome, FfiOrbitSession, OrbitCore,
@@ -25,12 +26,15 @@ use crate::types::{
 /// The cache directory's record of which server (identity) its contents belong to.
 const IDENTITY_FILE: &str = "identity";
 
-/// How long a link keeps trying a woken Instance: 12 tries, 5 s apart.
+/// How long a link keeps trying an Instance that is still coming up: 12 tries, 5 s apart.
 const LINK_TRIES: u32 = 12;
 const LINK_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 /// The headline of a rejected sign-in: a definitive outcome, shown even while connecting.
 const AUTH_REJECTED: &str = "The server rejected this iPhone's sign-in.";
+/// A link reached an Instance Orbit lists asleep. Links never wake one.
+const LINK_ASLEEP: &str =
+    "That thread's Instance is asleep. Conn doesn't wake it from a link; start its task in Orbit.";
 const IDENTITY_CHANGED: &str =
     "This server's identity changed. Sign out and connect again to replace its saved connection.";
 
@@ -39,8 +43,42 @@ const IDENTITY_CHANGED: &str =
 pub enum FfiSessionTarget {
     /// The primary `agent`-role Node, found through Orbit.
     PrimaryAgent,
-    /// One Orbit environment (a linked scope).
-    Environment { environment_id: String, wake: bool },
+    /// One Orbit environment (a linked scope). `from_link`: a link opened it, so Orbit's fleet
+    /// must list the environment awake now. A link never wakes an Instance: a task-agent link
+    /// opens only once Hub confirmed it live, and a bare thread link only reaches one already up.
+    Environment {
+        environment_id: String,
+        from_link: bool,
+    },
+}
+
+/// Where a resolved link opens: [`FfiLinkRoute`], or nowhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum FfiAgentLinkRoute {
+    /// In this session: the link's environment is this session's known identity.
+    Here,
+    /// In the link environment's own scope ([`ConnSession::connect_agent_link`]).
+    Elsewhere,
+    /// Nowhere: Hub answered history or refused the caller. Nothing was connected, woken or
+    /// contacted.
+    Held,
+}
+
+/// The environment a resolved link may connect, or `None` when it opens no Station at all.
+///
+/// Only a fresh Hub `Live` answer (its own environment, never the link's) or a bare thread link
+/// that names no task ([`FfiAgentLinkDisposition::NotTaskAgent`]) connects. `History` and
+/// `Revoked` never reach a session, so they never reach [`ConnSession::run_link`].
+#[must_use]
+pub(crate) fn agent_link_environment<'a>(
+    link_environment_id: &'a str,
+    disposition: &'a FfiAgentLinkDisposition,
+) -> Option<&'a str> {
+    match disposition {
+        FfiAgentLinkDisposition::Live { link } => Some(link.environment_id.as_str()),
+        FfiAgentLinkDisposition::NotTaskAgent => Some(link_environment_id),
+        FfiAgentLinkDisposition::History { .. } | FfiAgentLinkDisposition::Revoked { .. } => None,
+    }
 }
 
 /// Where a thread link opens.
@@ -463,12 +501,13 @@ impl<C: SessionCore> Machine<C> {
         self.begin(FfiSessionTarget::PrimaryAgent, Recover::Allowed)
     }
 
-    /// A linked scope opened for an Orbit environment.
+    /// A linked scope opened for an Orbit environment by a link. The fleet must list it awake;
+    /// it is never woken.
     pub(crate) fn connect_environment(&mut self, environment_id: String) -> Effects<C> {
         self.begin(
             FfiSessionTarget::Environment {
                 environment_id,
-                wake: true,
+                from_link: true,
             },
             Recover::Allowed,
         )
@@ -478,7 +517,7 @@ impl<C: SessionCore> Machine<C> {
         self.begin(
             FfiSessionTarget::Environment {
                 environment_id,
-                wake: false,
+                from_link: false,
             },
             Recover::Allowed,
         )
@@ -590,6 +629,36 @@ impl<C: SessionCore> Machine<C> {
             Vec::new()
         };
         (route, fx)
+    }
+
+    /// A link Hub resolved (or a bare thread link) arrived: [`Self::open_link`] for the
+    /// environment [`agent_link_environment`] allows, and nothing at all for history or a refusal.
+    pub(crate) fn follow_agent_link(
+        &mut self,
+        environment_id: &str,
+        disposition: &FfiAgentLinkDisposition,
+    ) -> (FfiAgentLinkRoute, Effects<C>) {
+        let Some(environment_id) = agent_link_environment(environment_id, disposition) else {
+            return (FfiAgentLinkRoute::Held, Vec::new());
+        };
+        let (route, fx) = self.open_link(environment_id);
+        let route = match route {
+            FfiLinkRoute::Here => FfiAgentLinkRoute::Here,
+            FfiLinkRoute::Elsewhere => FfiAgentLinkRoute::Elsewhere,
+        };
+        (route, fx)
+    }
+
+    /// A linked scope opened for a resolved link: [`Self::connect_environment`] for the
+    /// environment [`agent_link_environment`] allows, and nothing for history or a refusal.
+    pub(crate) fn connect_agent_link(
+        &mut self,
+        environment_id: &str,
+        disposition: &FfiAgentLinkDisposition,
+    ) -> Effects<C> {
+        agent_link_environment(environment_id, disposition)
+            .map(|environment_id| self.connect_environment(environment_id.to_owned()))
+            .unwrap_or_default()
     }
 
     /// The user opened a thread. Like the app, a scope shows one thread at a time, so another
@@ -1189,9 +1258,9 @@ impl ConnSession {
             }
             FfiSessionTarget::Environment {
                 environment_id,
-                wake,
+                from_link,
             } => {
-                if wake {
+                if from_link {
                     self.run_link(id, environment_id).await;
                 } else {
                     // A saved Orbit session reconnects only with the held session the Hub
@@ -1222,7 +1291,9 @@ impl ConnSession {
         }
     }
 
-    /// Finds the link's environment in the fleet, wakes it if it sleeps, then connects.
+    /// Finds the link's environment in the fleet and connects to it. It never wakes an Instance:
+    /// one Orbit lists asleep fails at once, with nothing sent to it. Only a fresh Hub `Live`
+    /// answer or a bare thread link reaches here ([`agent_link_environment`]).
     async fn run_link(&self, id: u64, environment_id: String) {
         let fail = |err: &FfiError| match orbit_connect_failure(
             err,
@@ -1261,18 +1332,9 @@ impl ConnSession {
             });
             return;
         };
-        if let Some(instance_id) = target.instance_id
-            && target.power_state == Some(crate::orbit::FfiOrbitPowerState::Stopped)
-            && let Err(err) = self.orbit.wake_instance(instance_id).await
-        {
-            let (message, detail) = fail(&err);
-            self.step(|m| {
-                if is_transient(&err) {
-                    m.start_failed_transient(id, message, detail)
-                } else {
-                    m.start_failed(id, message, detail)
-                }
-            });
+        if target.power_state == Some(crate::orbit::FfiOrbitPowerState::Stopped) {
+            // A link is no grant to wake it: Hub's Live answer would have said it was awake.
+            self.step(|m| m.start_failed(id, LINK_ASLEEP.to_owned(), None));
             return;
         }
         let listener = self.listener_for(id, target.instance_id);
@@ -1734,22 +1796,40 @@ impl ConnSession {
         }
     }
 
-    /// Where a link for `environment_id` opens: here only when it is this session's already
-    /// known server (trying again if its last attempt failed); otherwise in that environment's
-    /// own scope.
-    pub fn open_link(&self, environment_id: String) -> FfiLinkRoute {
-        let mut route = FfiLinkRoute::Elsewhere;
+    /// Where a link resolved by [`OrbitCore::resolve_agent_link`] opens, for the link's
+    /// `environment_id`: here only when the environment it may connect is this session's already
+    /// known server (trying again if its last attempt failed); otherwise in that environment's own
+    /// scope ([`Self::connect_agent_link`]). `History` and `Revoked` are
+    /// [`FfiAgentLinkRoute::Held`]: nothing is connected, woken or contacted.
+    pub fn follow_agent_link(
+        &self,
+        environment_id: String,
+        disposition: FfiAgentLinkDisposition,
+    ) -> FfiAgentLinkRoute {
+        let mut route = FfiAgentLinkRoute::Held;
         self.step(|m| {
-            let (r, fx) = m.open_link(&environment_id);
+            let (r, fx) = m.follow_agent_link(&environment_id, &disposition);
             route = r;
             fx
         });
         route
     }
 
-    /// A linked scope's session connects to its Orbit environment.
-    pub fn connect_environment(&self, environment_id: String) {
-        self.step(|m| m.connect_environment(environment_id));
+    /// A linked scope's session connects to the environment a resolved link may connect. It
+    /// never wakes an Instance, and does nothing for `History` or `Revoked`. Returns whether it
+    /// started connecting.
+    pub fn connect_agent_link(
+        &self,
+        environment_id: String,
+        disposition: FfiAgentLinkDisposition,
+    ) -> bool {
+        let mut started = false;
+        self.step(|m| {
+            let fx = m.connect_agent_link(&environment_id, &disposition);
+            started = !fx.is_empty();
+            fx
+        });
+        started
     }
 
     /// The user opened this thread (closing the scope's other one); it stays subscribed across
@@ -2015,7 +2095,7 @@ mod tests {
     fn link() -> FfiSessionTarget {
         FfiSessionTarget::Environment {
             environment_id: "inst-7".to_owned(),
-            wake: true,
+            from_link: true,
         }
     }
 
@@ -3088,7 +3168,7 @@ mod tests {
                 1,
                 FfiSessionTarget::Environment {
                     environment_id: "inst-7".to_owned(),
-                    wake: false
+                    from_link: false
                 }
             )],
             "a linked environment reconnects to itself, not the primary agent"
@@ -3135,7 +3215,7 @@ mod tests {
                 1,
                 FfiSessionTarget::Environment {
                     environment_id: "env-b".to_owned(),
-                    wake: true
+                    from_link: true
                 }
             )],
             "B connects in its own scope"
@@ -3503,7 +3583,10 @@ mod tests {
             Some(cache.path().join("thread-cache")),
             recorder.clone(),
         );
-        session.connect_environment("env-refused".to_owned());
+        assert!(session.connect_agent_link(
+            "env-refused".to_owned(),
+            FfiAgentLinkDisposition::NotTaskAgent
+        ));
         assert!(
             recorder.wait_for(|s| matches!(s.phase, FfiSessionPhase::Failed { .. })),
             "a refused held session ends as failed"
@@ -3566,7 +3649,10 @@ mod tests {
             Some(dir.clone()),
             recorder.clone(),
         );
-        session.connect_environment("node-new".to_owned());
+        assert!(
+            session
+                .connect_agent_link("node-new".to_owned(), FfiAgentLinkDisposition::NotTaskAgent)
+        );
         assert!(
             recorder.wait_for(|s| s.offline_ready),
             "the new Node's cache opens"
@@ -3814,7 +3900,9 @@ mod tests {
         session.restore(Some(saved(&url, Some("env-b"), Some("env-b"))));
         assert!(recorder.wait_for(|s| matches!(s.phase, FfiSessionPhase::Failed { .. })));
         // Following a link to B, which the Hub no longer lists, keeps the saved bearer home.
-        session.connect_environment("env-b".to_owned());
+        assert!(
+            session.connect_agent_link("env-b".to_owned(), FfiAgentLinkDisposition::NotTaskAgent)
+        );
         assert!(
             recorder.wait_for(|s| matches!(
                 &s.phase,
@@ -3937,5 +4025,233 @@ mod tests {
         );
         assert_eq!(opens(&fx), vec!["t2"], "same server: the thread stays");
         assert!(m.state().has_connected, "and so does the workspace");
+    }
+
+    // -- resolved task-agent links (4D-3) ------------------------------------
+
+    use crate::agent_links::{
+        FfiAgentLinkHistory, FfiAgentLinkHistoryReason, FfiAgentLinkHistoryState,
+        FfiAgentLinkRevocation, FfiAgentLinkRevocationReason, FfiAgentLinkRole, FfiLiveAgentLink,
+    };
+
+    fn history_disposition(state: FfiAgentLinkHistoryState) -> FfiAgentLinkDisposition {
+        FfiAgentLinkDisposition::History {
+            history: FfiAgentLinkHistory {
+                task_id: 42,
+                reason: FfiAgentLinkHistoryReason::Asleep,
+                agent_id: Some(7),
+                attempt_id: Some(3),
+                conversation: None,
+                state,
+                detail: None,
+            },
+        }
+    }
+
+    fn revoked_disposition() -> FfiAgentLinkDisposition {
+        FfiAgentLinkDisposition::Revoked {
+            revocation: FfiAgentLinkRevocation {
+                task_id: 42,
+                reason: FfiAgentLinkRevocationReason::AccessRequired,
+                message: "Access to this Instance was revoked.".to_owned(),
+            },
+        }
+    }
+
+    fn live_disposition(environment_id: &str) -> FfiAgentLinkDisposition {
+        FfiAgentLinkDisposition::Live {
+            link: FfiLiveAgentLink {
+                task_id: 42,
+                agent_id: Some(7),
+                role: Some(FfiAgentLinkRole::Implementer),
+                environment_id: environment_id.to_owned(),
+                thread_id: "thread-impl".to_owned(),
+            },
+        }
+    }
+
+    /// Every History state and Revoked: the dispositions that must never reach a Station.
+    fn held_dispositions() -> Vec<FfiAgentLinkDisposition> {
+        vec![
+            history_disposition(FfiAgentLinkHistoryState::Available),
+            history_disposition(FfiAgentLinkHistoryState::Incomplete),
+            history_disposition(FfiAgentLinkHistoryState::Unavailable),
+            history_disposition(FfiAgentLinkHistoryState::Archived),
+            revoked_disposition(),
+        ]
+    }
+
+    #[test]
+    fn history_and_revoked_links_never_start_a_link_attempt() {
+        for disposition in held_dispositions() {
+            // A session that already knows the link's environment, and failed its last attempt:
+            // an ordinary link would retry it here.
+            let mut known = Machine::<FakeCore>::new();
+            let _ = known.connect_environment("inst-7".to_owned());
+            let _ = known.start_failed(1, "lost".to_owned(), None);
+            let (route, fx) = known.follow_agent_link("inst-7", &disposition);
+            assert_eq!(route, FfiAgentLinkRoute::Held, "{disposition:?}");
+            assert!(fx.is_empty(), "{disposition:?} retries nothing: {fx:?}");
+
+            // A fresh linked scope: nothing starts, so `run_link` never runs.
+            let mut scope = Machine::<FakeCore>::new();
+            assert!(
+                scope.connect_agent_link("inst-7", &disposition).is_empty(),
+                "{disposition:?} starts no attempt"
+            );
+            assert!(
+                matches!(scope.state().phase, FfiSessionPhase::Idle { .. }),
+                "{disposition:?} leaves the scope idle"
+            );
+        }
+    }
+
+    #[test]
+    fn a_live_link_connects_hubs_environment_and_a_bare_link_its_own() {
+        let mut scope = Machine::<FakeCore>::new();
+        assert_eq!(
+            starts(&scope.connect_agent_link("env-stale", &live_disposition("env-hub"))),
+            vec![(
+                1,
+                FfiSessionTarget::Environment {
+                    environment_id: "env-hub".to_owned(),
+                    from_link: true,
+                }
+            )],
+            "Live connects the environment Hub confirmed, never the link's own"
+        );
+        assert_eq!(
+            scope
+                .follow_agent_link("env-hub", &live_disposition("env-hub"))
+                .0,
+            FfiAgentLinkRoute::Here,
+            "and keeps its later links"
+        );
+
+        let mut bare = Machine::<FakeCore>::new();
+        assert_eq!(
+            starts(&bare.connect_agent_link("env-b", &FfiAgentLinkDisposition::NotTaskAgent)),
+            vec![(
+                1,
+                FfiSessionTarget::Environment {
+                    environment_id: "env-b".to_owned(),
+                    from_link: true,
+                }
+            )],
+            "a bare thread link opens as an ordinary thread link"
+        );
+        assert_eq!(
+            Machine::<FakeCore>::new()
+                .follow_agent_link("env-b", &FfiAgentLinkDisposition::NotTaskAgent)
+                .0,
+            FfiAgentLinkRoute::Elsewhere
+        );
+    }
+
+    /// A Gateway that records every request and answers none of them: any request at all means
+    /// a link reached the fleet, a wake or a Station session.
+    fn recording_gateway() -> (Arc<MockGateway>, Arc<Mutex<Vec<String>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let gateway = MockGateway::new(move |req| {
+            log.lock()
+                .expect("seen")
+                .push(format!("{:?} {}", req.method, req.path));
+            Err(conn_orbit::gateway::GatewayError::Network(
+                "ECONNREFUSED".to_owned(),
+            ))
+        });
+        (gateway, seen)
+    }
+
+    #[test]
+    fn history_and_revoked_links_send_nothing_through_a_session() {
+        let (gateway, seen) = recording_gateway();
+        let recorder = Arc::new(Recorder::default());
+        let cache = tempfile::tempdir().expect("cache dir");
+        let session = ConnSession::with_orbit(
+            OrbitCore::with_transport(gateway).expect("orbit"),
+            Some(cache.path().join("thread-cache")),
+            recorder.clone(),
+        );
+        for disposition in held_dispositions() {
+            assert_eq!(
+                session.follow_agent_link("inst-7".to_owned(), disposition.clone()),
+                FfiAgentLinkRoute::Held,
+                "{disposition:?}"
+            );
+            assert!(
+                !session.connect_agent_link("inst-7".to_owned(), disposition.clone()),
+                "{disposition:?} starts nothing"
+            );
+        }
+        // `run_link` would read the fleet first; give a stray attempt time to show.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            seen.lock().expect("seen").is_empty(),
+            "no fleet read, wake or Station session: {:?}",
+            seen.lock().expect("seen")
+        );
+        assert!(session.core().is_none(), "no connection");
+        assert!(
+            recorder
+                .states
+                .lock()
+                .expect("states")
+                .iter()
+                .all(|s| !matches!(s.phase, FfiSessionPhase::Connecting { .. })),
+            "the session never started connecting"
+        );
+    }
+
+    #[test]
+    fn a_link_to_an_asleep_instance_never_wakes_it() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let gateway = MockGateway::new(move |req| {
+            log.lock()
+                .expect("seen")
+                .push(format!("{:?} {}", req.method, req.path));
+            match req.path.as_str() {
+                "/nodes" | "/projects" => Ok(GatewayResponse {
+                    status: 200,
+                    body: json!({"data":[]}).to_string(),
+                }),
+                "/instances" => Ok(GatewayResponse {
+                    status: 200,
+                    body: json!({"data":[{
+                        "id":42,"name":"asleep","status":"active","power":"asleep",
+                        "conn":{"environment_id":"env-asleep","url":"http://127.0.0.1:9"},
+                    }]})
+                    .to_string(),
+                }),
+                other => panic!("a link must not reach {other}"),
+            }
+        });
+        let recorder = Arc::new(Recorder::default());
+        let cache = tempfile::tempdir().expect("cache dir");
+        let session = ConnSession::with_orbit(
+            OrbitCore::with_transport(gateway).expect("orbit"),
+            Some(cache.path().join("thread-cache")),
+            recorder.clone(),
+        );
+        assert!(session.connect_agent_link(
+            "env-asleep".to_owned(),
+            FfiAgentLinkDisposition::NotTaskAgent
+        ));
+        assert!(
+            recorder.wait_for(|s| matches!(
+                &s.phase,
+                FfiSessionPhase::Failed { message, .. } if message == LINK_ASLEEP
+            )),
+            "a bare link to an asleep Instance fails without waking it"
+        );
+        let seen = seen.lock().expect("seen");
+        assert!(
+            seen.iter()
+                .all(|r| r.starts_with("Get ") && !r.contains("/wake") && !r.contains("/session")),
+            "passive fleet reads only, no wake or Station session: {seen:?}"
+        );
+        assert!(session.core().is_none(), "no connection");
     }
 }

@@ -917,6 +917,20 @@ fn row_center(cx: &mut TestAppContext, window: AnyWindowHandle, label: &str) -> 
     }
 }
 
+/// A profile fetch registering each of `ids` as the Hub panel registry serves it: the source
+/// package's manifest at `https://<id>.orbit.test/`. The app bundle ships no web panels.
+fn hosted_panels_fetch(ids: &[&str]) -> crate::orbit_sync::OrbitFetchResult {
+    crate::orbit_sync::tests::panel_fetch(
+        1,
+        2,
+        serde_json::Value::Array(
+            ids.iter()
+                .map(|id| crate::panels::addons::hosted_panel_row_for_test(id))
+                .collect(),
+        ),
+    )
+}
+
 /// Two projects, one thread each that the panel tests switch between.
 fn mount_two_thread_app(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConnApp>) {
     let (window, app) = mount_app(cx);

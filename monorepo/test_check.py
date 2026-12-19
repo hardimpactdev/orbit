@@ -772,7 +772,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 result = select(path)
                 self.assertEqual(heavy(result), {"conn-checks"})
                 self.assertTrue(result.typescript)
-                self.assertFalse(result.contracts or result.gateway_api or result.panels or result.bundle
+                self.assertFalse(result.contracts or result.gateway_api or result.panels
                                  or result.full or result.unknown)
                 self.assertEqual(result.conn_jobs()["conn_typescript"], True)
         orbit, _ = check.selection(files)
@@ -1019,7 +1019,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
             self.assertEqual(part.full, [], part.unknown[:5])
             union.core |= part.core
             for name in ("gpui", "server", "server_release", "gateway_api", "panel_starter",
-                         "overlay", "conn_docs", "ios", "tooling", "bundle", "macos_ipc", "static_php"):
+                         "overlay", "conn_docs", "ios", "tooling", "macos_ipc", "static_php"):
                 setattr(union, name, getattr(union, name) or getattr(part, name))
             union.panels |= part.panels
         reference = surfaces.everything(ROOT, "reference")
@@ -1028,7 +1028,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
         self.assertEqual("" in union.core, "" in reference.core)
         self.assertTrue(set(reference.panels) <= union.panels)
         for name in ("gpui", "server", "server_release", "gateway_api", "panel_starter",
-                     "overlay", "conn_docs", "ios", "tooling", "bundle", "macos_ipc", "static_php"):
+                     "overlay", "conn_docs", "ios", "tooling", "macos_ipc", "static_php"):
             self.assertEqual(getattr(union, name), getattr(reference, name), name)
 
     def test_checkout_attributes_run_every_conn_check_but_not_every_orbit_check(self):
@@ -1609,10 +1609,13 @@ class LocalSteps(unittest.TestCase):
         groups = {g for g, _ in steps}
         self.assertTrue({"orbit-docs", "orbit-swamp", "api-contract", "orbit"} <= groups)
 
-    def test_panel_change_builds_that_panel_and_the_bundle(self):
+    def test_panel_change_checks_that_panel_and_stages_no_bundle(self):
         steps, info = selected("conn/apps/gpui/panels/tasks/src/lib/omega.ts")
         self.assertEqual(info["panels"], ["apps/gpui/panels/tasks"])
-        self.assertIn(("conn-panels", "stage bundled panels"), steps)
+        for script in ("install", "typecheck", "test", "build"):
+            self.assertIn(("conn-panels", f"apps/gpui/panels/tasks: {script}"), steps)
+        # Commander.app ships no panels, so nothing stages them.
+        self.assertFalse(any("stage" in label or "bundle" in label for _, label in steps), steps)
 
     def test_panel_scripts_find_the_pinned_bun_first(self):
         os.environ["CONN_BUN"] = "/opt/bun-pinned/bin/bun"

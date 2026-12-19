@@ -320,9 +320,6 @@ if [[ "$UNSIGNED" == "1" ]]; then
   trap 'exit 129' HUP
 
   # Build every prerequisite before staging or touching any output path.
-  PANEL_CACHE="$STAGE_WORK/bundled-panels"
-  "$ROOT/scripts/stage-panels.sh" "$PANEL_CACHE"
-
   HELPER_BUILD=(
     cargo build --locked --release
     -p conn-browser-panel -p conn-database
@@ -365,7 +362,6 @@ if [[ "$UNSIGNED" == "1" ]]; then
   cmp -s "$STAGE_APP/Contents/MacOS/conn-cef-helper" "$STAGE_APP/Contents/MacOS/conn-cef-renderer" \
     || die "conn-cef-helper and conn-cef-renderer bytes must be identical pre-sign"
   cp "$ROOT/icons/Conn.icns" "$STAGE_APP/Contents/Resources/Conn.icns"
-  "$ROOT/scripts/stage-panels.sh" --publish "$PANEL_CACHE" "$STAGE_APP/Contents/Resources/panels"
   write_info_plist "$STAGE_APP"
 
   # Enforce macos.app_sign bundle containment and policy invariants before packaging.
@@ -434,8 +430,6 @@ fi
 unset CONN_WEB_OFFICIAL_RELEASE
 
 # Build every prerequisite before touching the bundle, so a failed build leaves a working app.
-PANEL_CACHE="$ROOT/target/$PROFILE/bundled-panels"
-"$ROOT/scripts/stage-panels.sh" "$PANEL_CACHE"
 # The declarative browser is the default, so every bundle ships its out-of-process child.
 # `conn-browser-panel` lives in the repo-root workspace and builds into its target dir.
 BROWSER_PANEL_BUILD=(cargo build -p conn-browser-panel)
@@ -484,7 +478,8 @@ fi
 cp "$BROWSER_PANEL_BIN" "$APP/Contents/MacOS/conn-browser-panel"
 mkdir -p "$APP/Contents/Resources"
 cp "$ROOT/icons/Conn.icns" "$APP/Contents/Resources/Conn.icns"
-"$ROOT/scripts/stage-panels.sh" --publish "$PANEL_CACHE" "$APP/Contents/Resources/panels"
+# Web panels load from Orbit, not the bundle: drop a panel tree an earlier build left here.
+rm -rf "$APP/Contents/Resources/panels"
 write_info_plist "$APP"
 
 pick_signing_identity() {

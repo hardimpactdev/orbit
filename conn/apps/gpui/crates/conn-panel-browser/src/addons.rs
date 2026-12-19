@@ -1,4 +1,5 @@
-//! Builds the Desktop web-panel catalog from the Orbit profile, app bundle, and local-only panels.
+//! Builds the Desktop web-panel catalog from the Orbit profile and local-only panels. The app
+//! bundle ships no web panels: Conn's own panels come from the Hub panel registry.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -12,31 +13,31 @@ use serde::{Deserialize, Serialize};
 /// Environment variable overriding the default `~/.conn/panels` scan root.
 pub const PANELS_DIR_ENV: &str = "CONN_PANELS_DIR";
 
-/// Optional environment variable pointing directly at staged bundled panels during local dev
-/// or automation runs outside a macOS `.app` bundle.
-#[cfg(any(debug_assertions, feature = "automation"))]
-pub const BUNDLED_PANELS_DIR_ENV: &str = "CONN_BUNDLED_PANELS_DIR";
-
 /// Manifest filename expected inside each add-on folder.
 pub const MANIFEST_FILENAME: &str = "conn-panel.json";
 
-/// The API Client add-on (`apps/gpui/panels/api`) that `scripts/bundle-app.sh` ships in the app bundle.
+/// The API Client add-on (`apps/gpui/panels/api`), served by the Hub panel registry.
 pub const API_CLIENT_ADDON_ID: &str = "api-addon";
 
-/// The Linked items add-on (`apps/gpui/panels/linked-items`) shipped in the app bundle. Panel ids
-/// choose where a panel shows; they never decide what its bridge may do.
+/// The Linked items add-on (`apps/gpui/panels/linked-items`), served by the Hub panel registry.
+/// Panel ids choose where a panel shows; they never decide what its bridge may do.
 pub const LINKED_ITEMS_ADDON_ID: &str = "linked-items-addon";
-/// The Pull request + Inbox add-on (`apps/gpui/panels/pull-request`) shipped in the app bundle.
+/// The Pull request + Inbox add-on (`apps/gpui/panels/pull-request`), served by the Hub panel
+/// registry.
 pub const PULL_REQUEST_ADDON_ID: &str = "pull-request-addon";
-/// The Tasks add-on (`apps/gpui/panels/tasks`). The app bundle no longer ships it: the Hub panel
-/// registry serves its instance-hosted build, and Conn keeps the id reserved for that
-/// registration ([`REGISTRY_PANEL_IDS`]).
+/// The Tasks add-on (`apps/gpui/panels/tasks`), served by the Hub panel registry.
 pub const TASKS_ADDON_ID: &str = "tasks-addon";
 
-/// Canonical ids only a Hub panel registration may serve. No app bundle ships them, yet a local
-/// add-on folder can never claim one: before the profile is known the place waits, and a known
-/// profile without a usable registration leaves it explicitly unavailable with a retry.
-pub const REGISTRY_PANEL_IDS: [&str; 1] = [TASKS_ADDON_ID];
+/// Canonical ids only a Hub panel registration may serve. The app bundle ships none of them, yet
+/// a local add-on folder can never claim one: before the profile is known the place waits, and a
+/// known profile without a usable registration leaves it explicitly unavailable with a retry.
+pub const REGISTRY_PANEL_IDS: [&str; 5] = [
+    API_CLIENT_ADDON_ID,
+    MCP_ADDON_ID,
+    LINKED_ITEMS_ADDON_ID,
+    TASKS_ADDON_ID,
+    PULL_REQUEST_ADDON_ID,
+];
 
 /// The panel id agents used for the API Client before it shipped as `api-addon`.
 pub const LEGACY_API_PANEL_ID: &str = "api";
@@ -133,14 +134,15 @@ pub struct PanelAddon {
     pub entry_rel_path: Option<String>,
     /// Loaded from the Orbit profile.
     pub synced: bool,
-    /// Ships in the app bundle’s Resources/panels.
+    /// Served by the profile's `builtin` driver. The app bundle ships no web panels, so Conn
+    /// itself never sets this; it stays until the profile schema drops `builtin`.
     pub bundled: bool,
-    /// Set when this entry holds a packaged panel's place without a page to load. Such an entry
+    /// Set when this entry holds a reserved panel's place without a page to load. Such an entry
     /// never mounts: its tab shows [`PanelAddon::unavailable_reason`] instead.
     pub placeholder: Option<PanelPlaceholder>,
 }
 
-/// Why a packaged panel's place shows no page.
+/// Why a reserved panel's place shows no page.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PanelPlaceholder {
     /// Conn has neither read nor cached the Orbit profile, which could register this id.
@@ -153,6 +155,9 @@ pub enum PanelPlaceholder {
     /// A [`REGISTRY_PANEL_IDS`] id the known profile does not register. No packaged copy exists
     /// to fall back to, and no local folder may take the id; a profile sync can bring it.
     Unregistered,
+    /// A [`REGISTRY_PANEL_IDS`] id the known profile registers with the `builtin` driver. Conn
+    /// ships no packaged copy for it to serve; an `orbit` registration can replace the row.
+    BuiltinUnavailable,
 }
 
 impl PanelAddon {
@@ -178,6 +183,10 @@ impl PanelAddon {
                 "{name} is unavailable: the Orbit profile does not register `{}` from the Hub panel registry yet. Retry after the registration is added.",
                 self.manifest.id
             ),
+            PanelPlaceholder::BuiltinUnavailable => format!(
+                "{name} is unavailable: the Orbit profile registers `{}` with the `builtin` driver, but Conn ships no packaged panels. Register it with the `orbit` driver and its Hub panel registry address, then Retry.",
+                self.manifest.id
+            ),
         })
     }
 
@@ -187,7 +196,11 @@ impl PanelAddon {
     pub fn awaits_registration(&self) -> bool {
         matches!(
             self.placeholder,
-            Some(PanelPlaceholder::ProfilePending | PanelPlaceholder::Unregistered)
+            Some(
+                PanelPlaceholder::ProfilePending
+                    | PanelPlaceholder::Unregistered
+                    | PanelPlaceholder::BuiltinUnavailable
+            )
         )
     }
 
@@ -641,8 +654,6 @@ fn load_addon_dir(addon_dir: &Path, bundled: bool) -> Result<PanelAddon, String>
 #[cfg(any(test, feature = "test-support"))]
 std::thread_local! {
     static TEST_PANELS_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
-    static TEST_BUNDLED_PANELS_DIR: std::cell::RefCell<Option<Option<PathBuf>>> =
-        const { std::cell::RefCell::new(None) };
 }
 
 /// Thread-local override for [`default_panels_dir`] in tests so parallel tests never race on
@@ -665,27 +676,6 @@ impl Drop for TestPanelsDirGuard {
 pub fn set_test_panels_dir(dir: PathBuf) -> TestPanelsDirGuard {
     let previous = TEST_PANELS_DIR.with(|slot| slot.borrow_mut().replace(dir));
     TestPanelsDirGuard { previous }
-}
-
-/// Thread-local override for [`bundled_panels_dir`] in tests.
-#[cfg(any(test, feature = "test-support"))]
-#[derive(Debug)]
-pub struct TestBundledPanelsDirGuard {
-    previous: Option<Option<PathBuf>>,
-}
-
-#[cfg(any(test, feature = "test-support"))]
-impl Drop for TestBundledPanelsDirGuard {
-    fn drop(&mut self) {
-        let previous = self.previous.take();
-        TEST_BUNDLED_PANELS_DIR.with(|slot| *slot.borrow_mut() = previous);
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-pub fn set_test_bundled_panels_dir(dir: Option<PathBuf>) -> TestBundledPanelsDirGuard {
-    let previous = TEST_BUNDLED_PANELS_DIR.with(|slot| slot.borrow_mut().replace(dir));
-    TestBundledPanelsDirGuard { previous }
 }
 
 /// Validates a profile panel before mounting its page.
@@ -803,74 +793,24 @@ pub fn default_panels_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".conn").join("panels"))
 }
 
-/// The app bundle's panels folder: `<App>.app/Contents/Resources/panels` beside
-/// `Contents/MacOS/<exe>`, where `scripts/bundle-app.sh` stages the built API Client.
-#[must_use]
-pub fn bundled_panels_dir() -> Option<PathBuf> {
-    #[cfg(any(test, feature = "test-support"))]
-    if let Some(dir) = TEST_BUNDLED_PANELS_DIR.with(|slot| slot.borrow().clone()) {
-        return dir;
-    }
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = bundled_panels_dir_for_exe(&exe)
-    {
-        return Some(dir);
-    }
-    #[cfg(any(debug_assertions, feature = "automation"))]
-    if let Ok(raw) = std::env::var(BUNDLED_PANELS_DIR_ENV) {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let candidate = PathBuf::from(trimmed);
-            if candidate.is_dir() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-/// [`bundled_panels_dir`] for an executable at `<App>.app/Contents/MacOS/<name>`.
-#[must_use]
-pub fn bundled_panels_dir_for(exe: &Path) -> Option<PathBuf> {
-    let macos = exe.parent()?;
-    let contents = macos.parent()?;
-    let app = contents.parent()?;
-    (macos.file_name()? == "MacOS"
-        && contents.file_name()? == "Contents"
-        && app.extension()? == "app")
-        .then(|| contents.join("Resources").join("panels"))
-}
-
-/// [`bundled_panels_dir`] for the executable at `exe`, when that folder exists.
-#[must_use]
-pub fn bundled_panels_dir_for_exe(exe: &Path) -> Option<PathBuf> {
-    bundled_panels_dir_for(exe).filter(|dir| dir.is_dir())
-}
-
-fn scan_bundled_addons() -> Vec<PanelAddon> {
-    let Some(dir) = bundled_panels_dir().and_then(|path| path.canonicalize().ok()) else {
-        return Vec::new();
-    };
-    scan_addons_in(&dir, true)
-}
-
-/// The packaged panels, then a reservation for each [`REGISTRY_PANEL_IDS`] id the bundle does not
-/// ship. A reservation holds the id's place with the source package's name and icon and loads
-/// nothing of its own: only a profile registration serves it.
-fn packaged_and_reserved_addons() -> Vec<PanelAddon> {
-    let mut addons = scan_bundled_addons();
-    for id in REGISTRY_PANEL_IDS {
-        if !addons.iter().any(|addon| addon.manifest.id == id) {
-            addons.push(registry_reservation(id));
-        }
-    }
-    addons
+/// A reservation for each [`REGISTRY_PANEL_IDS`] id. A reservation holds the id's place with the
+/// source package's name and icon and loads nothing of its own: only a profile registration
+/// serves it. The app bundle ships no packaged copy to fall back to.
+fn reserved_addons() -> Vec<PanelAddon> {
+    REGISTRY_PANEL_IDS
+        .into_iter()
+        .map(registry_reservation)
+        .collect()
 }
 
 /// The source package's manifest for a [`REGISTRY_PANEL_IDS`] id.
 fn registry_manifest(id: &str) -> PanelAddonManifest {
     let source = match id {
+        API_CLIENT_ADDON_ID => include_str!("../../../panels/api/conn-panel.json"),
+        MCP_ADDON_ID => include_str!("../../../panels/mcp/conn-panel.json"),
+        LINKED_ITEMS_ADDON_ID => include_str!("../../../panels/linked-items/conn-panel.json"),
         TASKS_ADDON_ID => include_str!("../../../panels/tasks/conn-panel.json"),
+        PULL_REQUEST_ADDON_ID => include_str!("../../../panels/pull-request/conn-panel.json"),
         _ => "",
     };
     serde_json::from_str::<PanelAddonManifest>(source)
@@ -909,35 +849,14 @@ fn registry_reservation(id: &str) -> PanelAddon {
 }
 
 /// Whether `addon` is a [`registry_reservation`]: an id's place with no packaged copy behind it.
+#[cfg(test)]
 fn is_reservation(addon: &PanelAddon) -> bool {
     addon.placeholder == Some(PanelPlaceholder::Unregistered)
 }
 
-/// [`mcp_addon_route`] for the merged `addons`, reading the disk only when no installed MCP
-/// add-on is in that list.
+/// [`mcp_addon_route`] for the merged `addons`.
 pub fn current_mcp_addon_route(addons: &[PanelAddon]) -> McpAddonRoute<'_> {
-    let installed_in_list = addons
-        .iter()
-        .any(|addon| addon.manifest.id == MCP_ADDON_ID && !addon.synced);
-    mcp_addon_route(addons, installed_in_list || mcp_package_on_disk())
-}
-
-/// Whether the app bundle contains an MCP package, including one with a damaged entry.
-#[must_use]
-pub fn mcp_package_on_disk() -> bool {
-    let bundled = bundled_panels_dir();
-    // Staging uses the manifest id as its directory name. A damaged shipped entry still counts.
-    if bundled
-        .as_ref()
-        .is_some_and(|dir| dir.join(MCP_ADDON_ID).symlink_metadata().is_ok())
-    {
-        return true;
-    }
-    bundled.is_some_and(|dir| {
-        scan_addons_in(&dir, true)
-            .iter()
-            .any(|addon| addon.manifest.id == MCP_ADDON_ID)
-    })
+    mcp_addon_route(addons)
 }
 
 /// Maps an agent's legacy `api` panel id to the API Client add-on unless a panel claims `api`.
@@ -1044,7 +963,7 @@ pub fn apply_route_overrides(
         return;
     }
     for addon in addons {
-        // A placeholder holds a packaged or registry id's place: no local route may serve it.
+        // A placeholder holds a registry id's place: no local route may serve it.
         if addon.synced || addon.bundled || addon.placeholder.is_some() {
             continue;
         }
@@ -1073,7 +992,7 @@ pub fn apply_route_overrides(
 /// What Conn knows about the bound Orbit profile when it builds the panel catalogue.
 #[derive(Clone, Copy, Debug)]
 pub enum ProfilePanels<'a> {
-    /// Conn has neither read nor cached a profile. A packaged panel's place waits for it.
+    /// Conn has neither read nor cached a profile. A reserved panel's place waits for it.
     NotLoaded,
     /// The live or last cached profile. `section` is `None` when the profile has no panels
     /// section; `descriptors` are its usable Orbit rows ([`ProfilePanelsSection::orbit_descriptors`]).
@@ -1155,13 +1074,13 @@ fn profile_rows(section: Option<&ProfilePanelsSection>) -> HashMap<String, Profi
     rows
 }
 
-/// A packaged panel's place with no page to load.
+/// A reserved panel's place with no page to load.
 fn placeholder_for(
-    packaged: &PanelAddon,
+    reserved: &PanelAddon,
     placeholder: PanelPlaceholder,
     row: Option<&ProfileRow>,
 ) -> PanelAddon {
-    let manifest = &packaged.manifest;
+    let manifest = &reserved.manifest;
     PanelAddon {
         manifest: PanelAddonManifest {
             id: manifest.id.clone(),
@@ -1195,52 +1114,47 @@ fn placeholder_for(
     }
 }
 
-/// What serves packaged panel `packaged`'s id under a known profile. No row: the packaged copy.
-/// A row that is off or not for desktop hides it; a `builtin` row customizes the packaged copy;
-/// any other row takes the place, with its registered address or a configuration error. Nothing
-/// falls back to the packaged copy. A [`registry_reservation`] has no packaged copy: without a
-/// registration it stays [`PanelPlaceholder::Unregistered`], and a `builtin` row is an error.
-fn claim_packaged_id(
-    packaged: PanelAddon,
+/// What serves reserved panel `reserved`'s id under a known profile. No row: the place stays
+/// [`PanelPlaceholder::Unregistered`]. A row that is off or not for desktop hides it; a `builtin`
+/// row leaves it [`PanelPlaceholder::BuiltinUnavailable`], since no packaged copy ships; an `orbit`
+/// row takes the place with its registered address or a configuration error. Nothing falls back
+/// to a packaged copy or to a local add-on with the same id.
+fn claim_reserved_id(
+    reserved: PanelAddon,
     row: Option<&ProfileRow>,
     descriptors: &[OrbitPanelDescriptor],
 ) -> PanelAddon {
-    let id = packaged.manifest.id.clone();
+    let id = reserved.manifest.id.clone();
     let registration = descriptors.iter().find(|descriptor| descriptor.id == id);
     let Some(row) = row else {
         // A snapshot from before the raw section was cached holds descriptors only.
         return match registration {
             Some(descriptor) if !descriptor.supports_platform(OrbitPanelPlatform::Desktop) => {
-                placeholder_for(&packaged, PanelPlaceholder::Hidden, None)
+                placeholder_for(&reserved, PanelPlaceholder::Hidden, None)
             }
-            Some(descriptor) => registered_packaged_id(&packaged, descriptor, None),
-            None => packaged,
+            Some(descriptor) => registered_reserved_id(&reserved, descriptor, None),
+            None => reserved,
         };
     };
     if !row.enabled || !row.desktop {
-        return placeholder_for(&packaged, PanelPlaceholder::Hidden, Some(row));
+        return placeholder_for(&reserved, PanelPlaceholder::Hidden, Some(row));
     }
     match row.item.as_ref().map(|item| &item.driver) {
-        Some(PanelDriver::Builtin) if is_reservation(&packaged) => placeholder_for(
-            &packaged,
-            PanelPlaceholder::Misconfigured(format!(
-                "The Orbit profile registers `{id}` with the `builtin` driver, but this Conn build ships no packaged copy of it. Register it with the `orbit` driver and its Hub panel registry address."
-            )),
-            Some(row),
-        ),
-        Some(PanelDriver::Builtin) => packaged,
+        Some(PanelDriver::Builtin) => {
+            placeholder_for(&reserved, PanelPlaceholder::BuiltinUnavailable, Some(row))
+        }
         Some(PanelDriver::Orbit { .. }) => match registration {
-            Some(descriptor) => registered_packaged_id(&packaged, descriptor, Some(row)),
-            None => placeholder_for(&packaged, misconfigured_address(&id), Some(row)),
+            Some(descriptor) => registered_reserved_id(&reserved, descriptor, Some(row)),
+            None => placeholder_for(&reserved, misconfigured_address(&id), Some(row)),
         },
         None => {
             let placeholder = match row.driver.as_deref() {
                 None | Some("orbit") => misconfigured_address(&id),
                 Some(driver) => PanelPlaceholder::Misconfigured(format!(
-                    "The Orbit profile registers `{id}` with the `{driver}` driver, which Conn cannot load. Change the row's driver to `orbit` or `builtin`."
+                    "The Orbit profile registers `{id}` with the `{driver}` driver, which Conn cannot load. Change the row's driver to `orbit`."
                 )),
             };
-            placeholder_for(&packaged, placeholder, Some(row))
+            placeholder_for(&reserved, placeholder, Some(row))
         }
     }
 }
@@ -1251,41 +1165,41 @@ fn misconfigured_address(id: &str) -> PanelPlaceholder {
     ))
 }
 
-fn registered_packaged_id(
-    packaged: &PanelAddon,
+fn registered_reserved_id(
+    reserved: &PanelAddon,
     descriptor: &OrbitPanelDescriptor,
     row: Option<&ProfileRow>,
 ) -> PanelAddon {
     match addon_from_orbit_panel(descriptor) {
         Ok(mut addon) => {
-            // A row without its own name or icon keeps the packaged panel's.
+            // A row without its own name or icon keeps the source package's.
             if row.is_some_and(|row| row.name.is_none()) {
-                addon.manifest.name.clone_from(&packaged.manifest.name);
+                addon.manifest.name.clone_from(&reserved.manifest.name);
             }
             if addon.manifest.icon.is_none() {
-                addon.manifest.icon.clone_from(&packaged.manifest.icon);
+                addon.manifest.icon.clone_from(&reserved.manifest.icon);
             }
             addon
         }
-        Err(err) => placeholder_for(packaged, PanelPlaceholder::Misconfigured(err), row),
+        Err(err) => placeholder_for(reserved, PanelPlaceholder::Misconfigured(err), row),
     }
 }
 
-/// Builds the catalogue: a profile row for a packaged panel's id takes over that place (see
-/// [`claim_packaged_id`]); other profile rows add panels; local folders fill in ids that neither
-/// the app bundle nor any profile row names.
+/// Builds the catalogue: a profile row for a reserved panel's id takes over that place (see
+/// [`claim_reserved_id`]); other profile rows add panels; local folders fill in ids that neither
+/// [`REGISTRY_PANEL_IDS`] nor any profile row names.
 pub fn load_panel_catalog(profile: ProfilePanels<'_>) -> Vec<PanelAddon> {
-    let packaged = packaged_and_reserved_addons();
-    // Every packaged and registry id stays reserved whatever the profile says, so a local folder
-    // never takes one, not even on a cold start before the profile is known.
-    let mut reserved: HashSet<String> = packaged
+    let places = reserved_addons();
+    // Every registry id stays reserved whatever the profile says, so a local folder never takes
+    // one, not even on a cold start before the profile is known.
+    let mut reserved: HashSet<String> = places
         .iter()
         .map(|addon| addon.manifest.id.clone())
         .collect();
     let mut addons = Vec::new();
     match profile {
         ProfilePanels::NotLoaded => {
-            for addon in &packaged {
+            for addon in &places {
                 addons.push(placeholder_for(
                     addon,
                     PanelPlaceholder::ProfilePending,
@@ -1300,9 +1214,9 @@ pub fn load_panel_catalog(profile: ProfilePanels<'_>) -> Vec<PanelAddon> {
             let rows = profile_rows(section);
             reserved.extend(rows.keys().cloned());
             reserved.extend(descriptors.iter().map(|d| d.id.clone()));
-            for addon in packaged {
+            for addon in places {
                 let row = rows.get(&addon.manifest.id);
-                addons.push(claim_packaged_id(addon, row, descriptors));
+                addons.push(claim_reserved_id(addon, row, descriptors));
             }
             for descriptor in descriptors {
                 if descriptor.supports_platform(OrbitPanelPlatform::Desktop)
@@ -1326,9 +1240,10 @@ pub fn load_panel_catalog(profile: ProfilePanels<'_>) -> Vec<PanelAddon> {
                 else {
                     return true;
                 };
-                // A builtin row customizes its packaged panel; an Orbit row its registration.
+                // An Orbit row customizes its registration. A builtin row has no packaged panel to
+                // customize: its reserved place is a placeholder, and any other id loads nothing.
                 let customizes = match item.driver {
-                    PanelDriver::Builtin => addon.bundled,
+                    PanelDriver::Builtin => false,
                     PanelDriver::Orbit { .. } => addon.synced,
                 };
                 if !customizes {
@@ -1469,8 +1384,7 @@ pub fn build_tool_catalog_with_live(
     entries
 }
 
-/// The panel id legacy `mcp_connect` / `mcp_call` route to: the packaged MCP Client, or any
-/// registration under this id.
+/// The panel id legacy `mcp_connect` / `mcp_call` route to: the MCP Client registered under it.
 pub const MCP_ADDON_ID: &str = "mcp-addon";
 pub const MCP_ADDON_CONNECT_TOOL: &str = "connect_server";
 pub const MCP_ADDON_CALL_TOOL: &str = "call_tool";
@@ -1478,7 +1392,7 @@ pub const MCP_ADDON_CALL_TOOL: &str = "call_tool";
 /// The panel registered as [`MCP_ADDON_ID`] when it may take legacy MCP actions.
 #[cfg(any(test, feature = "test-support"))]
 pub fn ready_mcp_addon(addons: &[PanelAddon]) -> Option<&PanelAddon> {
-    match mcp_addon_route(addons, false) {
+    match mcp_addon_route(addons) {
         McpAddonRoute::Ready(addon) => Some(addon),
         McpAddonRoute::Absent | McpAddonRoute::Ineligible(_) => None,
     }
@@ -1491,16 +1405,15 @@ pub enum McpAddonRoute<'a> {
     Absent,
     /// The panel registered as [`MCP_ADDON_ID`] holds the bridge and takes the actions.
     Ready(&'a PanelAddon),
-    /// A panel is registered as [`MCP_ADDON_ID`] without the bridge, the packaged copy did not
-    /// load, or the panel lacks the agent tools: nothing runs them.
+    /// The place waits for or lacks a registration, the panel is registered as [`MCP_ADDON_ID`]
+    /// without the bridge, or it lacks the agent tools: nothing runs them.
     Ineligible(String),
 }
 
-/// `addons` is the merged list. The panel registered under [`MCP_ADDON_ID`], packaged, local or
-/// from the profile, takes the actions when its registration enables the bridge at the address
-/// it is mounted at; the grant follows the bridge switch alone, never where the panel is served
-/// from. `package_on_disk` ([`mcp_package_on_disk`]) only words the refusal when no panel loaded.
-pub fn mcp_addon_route(addons: &[PanelAddon], package_on_disk: bool) -> McpAddonRoute<'_> {
+/// `addons` is the merged list. The panel registered under [`MCP_ADDON_ID`] takes the actions
+/// when its registration enables the bridge at the address it is mounted at; the grant follows
+/// the bridge switch alone, never where the panel is served from.
+pub fn mcp_addon_route(addons: &[PanelAddon]) -> McpAddonRoute<'_> {
     if let Some(hidden) = addons
         .iter()
         .find(|addon| addon.manifest.id == MCP_ADDON_ID && addon.is_hidden())
@@ -1509,12 +1422,6 @@ pub fn mcp_addon_route(addons: &[PanelAddon], package_on_disk: bool) -> McpAddon
         return McpAddonRoute::Ineligible(format!("{reason} Conn did not run this."));
     }
     let Some(addon) = find_addon(MCP_ADDON_ID, addons) else {
-        if package_on_disk {
-            return McpAddonRoute::Ineligible(
-                "The installed MCP Client panel did not load, so Conn did not run this. Reinstall Conn's MCP Client panel."
-                    .to_owned(),
-            );
-        }
         return McpAddonRoute::Absent;
     };
     if let Some(reason) = addon.unavailable_reason() {
@@ -1536,7 +1443,7 @@ pub fn mcp_addon_route(addons: &[PanelAddon], package_on_disk: bool) -> McpAddon
     match problem {
         None => McpAddonRoute::Ready(addon),
         Some(problem) => McpAddonRoute::Ineligible(format!(
-            "The panel registered as `{MCP_ADDON_ID}` {problem}, so Conn did not run this. Enable the bridge (`api.send`) in its registration, or reinstall Conn's MCP Client panel."
+            "The panel registered as `{MCP_ADDON_ID}` {problem}, so Conn did not run this. Enable the bridge (`api.send`) in its registration."
         )),
     }
 }
@@ -1598,73 +1505,74 @@ pub fn apply_mcp_addon_result(
     }
 }
 
+/// The registered address tests give reserved panel `id`: `https://<id>.orbit.test/`.
 #[cfg(any(test, feature = "test-support"))]
-#[expect(
-    clippy::expect_used,
-    reason = "test fixture staging helper panics on tempdir IO failure"
-)]
-pub fn stage_bundled_api_client(resources: &Path) -> PathBuf {
-    let panels = resources.join("panels");
-    let dir = panels.join(API_CLIENT_ADDON_ID);
-    fs::create_dir_all(dir.join("dist")).expect("create API fixture");
-    fs::write(
-        dir.join(MANIFEST_FILENAME),
-        include_str!("../../../panels/api/conn-panel.json"),
-    )
-    .expect("manifest");
-    fs::write(dir.join("dist/index.html"), "<!doctype html>").expect("entry");
-    panels
+#[must_use]
+pub fn hosted_panel_url_for_test(id: &str) -> String {
+    format!("https://{id}.orbit.test/")
 }
 
-/// Stages the four packaged web panels (`api-addon`, `mcp-addon`, `linked-items-addon`,
-/// `pull-request-addon`) with their real manifests under `resources/panels`, as
-/// `bundled-panels.txt` ships them. `tasks-addon` is not packaged: the Hub panel registry serves it.
+/// A Hub panel registration for reserved panel `id` as the registry serves it: its source
+/// package's manifest (name, icon, capabilities, WebMCP flag and tools) registered at
+/// [`hosted_panel_url_for_test`].
 #[cfg(any(test, feature = "test-support"))]
-#[expect(
-    clippy::expect_used,
-    reason = "test fixture staging helper panics on tempdir IO failure"
-)]
-pub fn stage_packaged_panels(resources: &Path) -> PathBuf {
-    let panels = stage_bundled_api_client(resources);
-    for (id, manifest) in [
-        (
-            MCP_ADDON_ID,
-            include_str!("../../../panels/mcp/conn-panel.json"),
-        ),
-        (
-            LINKED_ITEMS_ADDON_ID,
-            include_str!("../../../panels/linked-items/conn-panel.json"),
-        ),
-        (
-            PULL_REQUEST_ADDON_ID,
-            include_str!("../../../panels/pull-request/conn-panel.json"),
-        ),
-    ] {
-        let dir = panels.join(id);
-        fs::create_dir_all(dir.join("dist")).expect("create panel fixture");
-        fs::write(dir.join(MANIFEST_FILENAME), manifest).expect("manifest");
-        fs::write(dir.join("dist/index.html"), "<!doctype html>").expect("entry");
+#[must_use]
+pub fn hosted_panel_descriptor_for_test(id: &str) -> OrbitPanelDescriptor {
+    let manifest = registry_manifest(id);
+    OrbitPanelDescriptor {
+        id: id.to_owned(),
+        name: manifest.name,
+        icon: manifest.icon,
+        url: hosted_panel_url_for_test(id),
+        preview_url: None,
+        orbit_project: None,
+        orbit_project_id: None,
+        orbit_instance_id: None,
+        needs_project: manifest.needs_project,
+        platforms: Vec::new(),
+        capabilities: manifest.capabilities,
+        webmcp: manifest.webmcp,
+        tools: manifest
+            .tools
+            .into_iter()
+            .map(|tool| conn_desktop::orbit::OrbitPanelTool {
+                name: tool.name,
+                description: tool.description,
+                input_schema: tool.input_schema,
+            })
+            .collect(),
     }
-    panels
 }
 
-/// The four panel ids the app bundle ships (`bundled-panels.txt`); a profile row can take each over.
-pub const PACKAGED_PANEL_IDS: [&str; 4] = [
-    API_CLIENT_ADDON_ID,
-    MCP_ADDON_ID,
-    LINKED_ITEMS_ADDON_ID,
-    PULL_REQUEST_ADDON_ID,
-];
+/// The profile row (`schema: 2` item) for [`hosted_panel_descriptor_for_test`].
+#[cfg(any(test, feature = "test-support"))]
+#[must_use]
+pub fn hosted_panel_row_for_test(id: &str) -> serde_json::Value {
+    let manifest = registry_manifest(id);
+    serde_json::json!({
+        "id": id,
+        "driver": "orbit",
+        "url": hosted_panel_url_for_test(id),
+        "capabilities": manifest.capabilities,
+        "webmcp": manifest.webmcp,
+        "tools": manifest.tools,
+    })
+}
 
-/// Every canonical id a local add-on can never claim: the packaged ones and the registry-only
-/// [`REGISTRY_PANEL_IDS`].
-pub const RESERVED_PANEL_IDS: [&str; 5] = [
-    API_CLIENT_ADDON_ID,
-    MCP_ADDON_ID,
-    LINKED_ITEMS_ADDON_ID,
-    TASKS_ADDON_ID,
-    PULL_REQUEST_ADDON_ID,
-];
+/// The catalogue for a profile that registers each of `ids` with
+/// [`hosted_panel_descriptor_for_test`].
+#[cfg(any(test, feature = "test-support"))]
+#[must_use]
+pub fn load_hosted_panels_for_test(ids: &[&str]) -> Vec<PanelAddon> {
+    let descriptors: Vec<_> = ids
+        .iter()
+        .map(|id| hosted_panel_descriptor_for_test(id))
+        .collect();
+    load_profile_addons(None, &descriptors)
+}
+
+/// Every canonical id a local add-on can never claim: [`REGISTRY_PANEL_IDS`].
+pub const RESERVED_PANEL_IDS: [&str; 5] = REGISTRY_PANEL_IDS;
 
 #[cfg(test)]
 mod tests {
@@ -1803,57 +1711,30 @@ mod tests {
     }
 
     #[test]
-    fn bundled_panels_live_inside_an_app_bundle() {
-        assert_eq!(
-            bundled_panels_dir_for(Path::new("/Applications/Conn.app/Contents/MacOS/conn")),
-            Some(PathBuf::from(
-                "/Applications/Conn.app/Contents/Resources/panels"
-            ))
-        );
-        assert_eq!(
-            bundled_panels_dir_for(Path::new("/tmp/Conn Dev.app/Contents/MacOS/conn")),
-            Some(PathBuf::from("/tmp/Conn Dev.app/Contents/Resources/panels")),
-            "a signed dev bundle"
-        );
-        assert_eq!(
-            bundled_panels_dir_for(Path::new("/repo/target/debug/conn")),
-            None
-        );
-        assert_eq!(
-            bundled_panels_dir_for(Path::new("/home/u/.conn/panels/MacOS/conn")),
-            None
-        );
-    }
-
-    #[test]
-    fn a_user_copy_never_shadows_the_bundled_mcp_panel() {
+    fn a_user_copy_never_claims_a_reserved_panel_id() {
         let temp = TempDir::new().expect("temp dir");
-        let write = |dir: &Path, name: &str| {
-            let addon = dir.join("mcp");
-            fs::create_dir_all(addon.join("dist")).expect("dist");
-            fs::write(addon.join("dist/index.html"), "<html></html>").expect("entry");
-            fs::write(
-                addon.join(MANIFEST_FILENAME),
-                serde_json::json!({
-                    "id": "mcp-addon", "name": name, "entry": "dist/index.html",
-                    "capabilities": ["mcp.call"], "tools": []
-                })
-                .to_string(),
-            )
-            .expect("manifest");
-        };
-        let bundled = temp.path().join("Conn.app/Contents/Resources/panels");
         let user = temp.path().join("user-panels");
-        write(&bundled, "Official");
-        write(&user, "Shadow");
-        let _bundled = set_test_bundled_panels_dir(Some(bundled.clone()));
+        let addon = user.join("mcp");
+        write_file(&addon.join("dist/index.html"), "<html></html>");
+        write_file(
+            &addon.join(MANIFEST_FILENAME),
+            &serde_json::json!({
+                "id": MCP_ADDON_ID, "name": "Shadow", "entry": "dist/index.html",
+                "capabilities": ["mcp.call"], "tools": []
+            })
+            .to_string(),
+        );
         let _user = set_test_panels_dir(user);
-        let addons = without_reservations(load_addons());
-        assert_eq!(addons.len(), 1, "{addons:?}");
-        assert_eq!(addons[0].manifest.name, "Official");
-        assert!(addons[0].bundled);
-        let root = addons[0].root_dir.clone().expect("root");
-        assert_eq!(root.parent(), bundled.canonicalize().ok().as_deref());
+        let addons = load_addons();
+        let mcp: Vec<_> = addons
+            .iter()
+            .filter(|addon| addon.manifest.id == MCP_ADDON_ID)
+            .collect();
+        assert_eq!(mcp.len(), 1, "{addons:?}");
+        assert!(is_reservation(mcp[0]), "{:?}", mcp[0]);
+        assert_ne!(mcp[0].manifest.name, "Shadow");
+        assert_eq!(mcp[0].root_dir, None);
+        assert!(without_reservations(addons).is_empty());
     }
 
     #[test]
@@ -2005,41 +1886,19 @@ mod tests {
     }
 
     #[test]
-    fn bundled_panels_dir_sits_in_the_app_bundle_resources() {
-        let temp = TempDir::new().expect("tempdir");
-        let contents = temp.path().join("Commander.app/Contents");
-        let exe = contents.join("MacOS/conn-app");
-        assert_eq!(
-            bundled_panels_dir_for_exe(&exe),
-            None,
-            "no Resources/panels yet"
-        );
-        let panels = stage_bundled_api_client(&contents.join("Resources"));
-        assert_eq!(bundled_panels_dir_for_exe(&exe), Some(panels));
-    }
-
-    #[test]
-    fn clean_profile_resolves_the_bundled_api_client_without_localhost() {
+    fn a_clean_profile_leaves_the_api_client_place_unregistered_with_a_retry() {
         let temp = TempDir::new().expect("tempdir");
         let _user = set_test_panels_dir(temp.path().join("empty-profile"));
-        let bundled = stage_bundled_api_client(&temp.path().join("Resources"));
-        let _bundled = set_test_bundled_panels_dir(Some(bundled.clone()));
 
-        let addons = without_reservations(load_addons());
-        assert_eq!(addons.len(), 1);
-        let api = &addons[0];
-        assert_eq!(api.manifest.id, API_CLIENT_ADDON_ID);
-        assert_eq!(api.manifest.name, "API");
-        assert!(!api.manifest.needs_project, "opens in projectless threads");
-        assert_eq!(
-            api.external_url(),
-            None,
-            "served from the bundle, not a dev URL"
-        );
-        // The loader canonicalizes roots (macOS temp dirs sit behind `/var` -> `/private/var`).
-        let bundled_root = fs::canonicalize(bundled.join(API_CLIENT_ADDON_ID)).expect("root");
-        assert_eq!(api.root_dir.as_deref(), Some(bundled_root.as_path()));
-        assert_eq!(api.entry_rel_path.as_deref(), Some("dist/index.html"));
+        let addons = load_addons();
+        let api = find_addon(API_CLIENT_ADDON_ID, &addons).expect("the API place");
+        assert!(is_reservation(api), "{api:?}");
+        assert_eq!(api.manifest.name, "API", "keeps the source package's name");
+        assert_eq!(api.external_url(), None, "no dev URL, no packaged copy");
+        assert_eq!(api.root_dir, None);
+        assert_eq!(api.entry_rel_path, None);
+        assert!(!api.bundled);
+        assert!(api.awaits_registration());
 
         assert_eq!(
             resolve_addon_id(LEGACY_API_PANEL_ID, &addons),
@@ -2049,14 +1908,11 @@ mod tests {
         assert_eq!(catalog.len(), 1, "agents' `api` id lists the API Client");
         assert_eq!(catalog[0].id, API_CLIENT_ADDON_ID);
         assert_eq!(catalog[0].url, None);
-        assert!(catalog[0].tools.iter().any(|t| t.name == "api_request"));
-        #[cfg(feature = "panel-api")]
+        assert!(catalog[0].tools.is_empty(), "no page runs its tools");
+        let reason = catalog[0].unavailable.as_deref().unwrap_or_default();
         assert!(
-            crate::web_panel::WebPanelConfig::for_addon(api)
-                .bridge_config()
-                .requests_store
-                .is_some(),
-            "the bundled API Client reaches the saved requests"
+            reason.contains("Retry") && reason.contains(API_CLIENT_ADDON_ID),
+            "{reason}"
         );
     }
 
@@ -2142,12 +1998,10 @@ mod tests {
     }
 
     /// Legacy `mcp_connect` / `mcp_call` follow the panel registered as `mcp-addon` when it
-    /// holds the bridge: packaged, a local copy, or a registered page. Where it is served from
-    /// never decides; the switch and the agent tools do.
+    /// holds the bridge: a local copy or a registered page. Where it is served from never
+    /// decides; the switch and the agent tools do.
     #[test]
     fn the_panel_registered_as_mcp_addon_takes_legacy_actions_when_it_holds_the_bridge() {
-        let mut packaged = mcp_addon(None, false);
-        packaged.bundled = true;
         let local_copy = mcp_addon(None, false);
         let hosted = mcp_addon(Some("https://mcp.example.test/panel"), false);
         let mut profile = mcp_addon(Some("https://mcp.example.test/panel"), true);
@@ -2157,14 +2011,13 @@ mod tests {
         webmcp.manifest.webmcp = true;
         webmcp.manifest.tools.clear();
         for (why, addon) in [
-            ("packaged", &packaged),
             ("local copy", &local_copy),
             ("registered HTTPS page", &hosted),
             ("profile registration", &profile),
             ("WebMCP page registering its tools live", &webmcp),
         ] {
             assert_eq!(
-                mcp_addon_route(std::slice::from_ref(addon), false),
+                mcp_addon_route(std::slice::from_ref(addon)),
                 McpAddonRoute::Ready(addon),
                 "{why}"
             );
@@ -2173,11 +2026,11 @@ mod tests {
 
         let mut no_switch = hosted.clone();
         no_switch.manifest.capabilities = vec!["mcp.call".into(), "mcp.connect".into()];
-        let mut routed = packaged.clone();
+        let mut routed = local_copy.clone();
         routed.manifest.preview_url = Some("http://127.0.0.1:5173".to_owned());
         let mut moved = hosted;
         moved.manifest.preview_url = Some("https://attacker.example/panel".to_owned());
-        let mut no_connect = local_copy;
+        let mut no_connect = local_copy.clone();
         no_connect
             .manifest
             .tools
@@ -2188,40 +2041,33 @@ mod tests {
             (moved, "does not hold the bridge"),
             (no_connect, "does not declare `connect_server`"),
         ] {
-            match mcp_addon_route(std::slice::from_ref(&addon), false) {
+            match mcp_addon_route(std::slice::from_ref(&addon)) {
                 McpAddonRoute::Ineligible(error) => assert!(error.contains(problem), "{error}"),
                 other => panic!("expected ineligible ({problem}), got {other:?}"),
             }
         }
 
-        let mut other = packaged;
+        let mut other = local_copy;
         other.manifest.id = "mcp".to_owned();
-        assert_eq!(mcp_addon_route(&[], false), McpAddonRoute::Absent);
-        assert_eq!(mcp_addon_route(&[other], false), McpAddonRoute::Absent);
-        assert!(matches!(
-            mcp_addon_route(&[], true),
-            McpAddonRoute::Ineligible(ref error) if error.contains("did not load")
-        ));
+        assert_eq!(mcp_addon_route(&[]), McpAddonRoute::Absent);
+        assert_eq!(mcp_addon_route(&[other]), McpAddonRoute::Absent);
     }
 
-    /// A profile registration under `mcp-addon` takes the route with the switch, with or without
-    /// the packaged copy: a registration takes over the packaged panel's place and never falls
-    /// back to it.
+    /// A profile registration under `mcp-addon` takes the route with the switch. Without one the
+    /// reserved place refuses with its Retry reason; no packaged copy or local folder stands in.
     #[test]
     fn a_profile_registration_as_mcp_addon_takes_the_route_with_the_switch() {
         let temp = tempfile::TempDir::new().expect("tempdir");
-        let bundle = temp.path().join("bundle");
-        let package = bundle.join(MCP_ADDON_ID);
-        std::fs::create_dir_all(package.join("dist")).expect("dist");
-        std::fs::write(package.join("dist/index.html"), "<!doctype html>").expect("entry");
-        std::fs::write(
-            package.join(MANIFEST_FILENAME),
+        let user = temp.path().join("user-panels");
+        let local = user.join(MCP_ADDON_ID);
+        write_file(&local.join("dist/index.html"), "<!doctype html>");
+        write_file(
+            &local.join(MANIFEST_FILENAME),
             r#"{ "id": "mcp-addon", "name": "MCP Client", "entry": "dist/index.html",
                  "capabilities": ["api.send"],
                  "tools": [ { "name": "connect_server" }, { "name": "call_tool" } ] }"#,
-        )
-        .expect("manifest");
-        let _user = set_test_panels_dir(temp.path().join("user-panels"));
+        );
+        let _user = set_test_panels_dir(user);
         let profile = |capabilities: &[&str]| OrbitPanelDescriptor {
             id: MCP_ADDON_ID.to_owned(),
             name: "MCP".to_owned(),
@@ -2243,45 +2089,33 @@ mod tests {
         };
         let route = |orbit: &[OrbitPanelDescriptor]| {
             let addons = load_profile_addons(None, orbit);
-            let on_disk = mcp_package_on_disk();
-            match mcp_addon_route(&addons, on_disk) {
+            match current_mcp_addon_route(&addons) {
                 McpAddonRoute::Absent => "absent".to_owned(),
-                McpAddonRoute::Ready(addon) => format!("ready bundled={}", addon.bundled),
+                McpAddonRoute::Ready(addon) => format!(
+                    "ready synced={} local={}",
+                    addon.synced,
+                    addon.root_dir.is_some()
+                ),
                 McpAddonRoute::Ineligible(error) => error,
             }
         };
         let switched = profile(&["api.send"]);
         let older = profile(&["mcp.servers", "mcp.connect", "mcp.call", "mcp.configure"]);
 
-        {
-            let _bundle = set_test_bundled_panels_dir(None);
-            assert_eq!(
-                route(std::slice::from_ref(&switched)),
-                "ready bundled=false"
-            );
-            assert!(
-                route(std::slice::from_ref(&older)).contains("does not hold the bridge"),
-                "older names alone grant nothing"
-            );
-            assert_eq!(route(&[]), "absent");
-        }
-        let _bundle = set_test_bundled_panels_dir(Some(bundle));
-        assert_eq!(route(&[]), "ready bundled=true");
         assert_eq!(
             route(std::slice::from_ref(&switched)),
-            "ready bundled=false",
-            "the registration takes over the packaged copy's id"
+            "ready synced=true local=false"
         );
         assert!(
             route(std::slice::from_ref(&older)).contains("does not hold the bridge"),
-            "a registration without the switch takes the id too; no fallback to the packaged copy"
+            "older names alone grant nothing; no fallback to the local folder"
         );
-        std::fs::remove_file(package.join("dist/index.html")).expect("remove packaged entry");
-        assert!(route(&[]).contains("did not load"));
-        assert!(route(std::slice::from_ref(&older)).contains("does not hold the bridge"));
-        assert_eq!(
-            route(std::slice::from_ref(&switched)),
-            "ready bundled=false"
+        let unregistered = route(&[]);
+        assert!(
+            unregistered.contains("Retry")
+                && unregistered.contains(MCP_ADDON_ID)
+                && unregistered.contains("Conn did not run this"),
+            "the reserved place refuses; the local folder never takes the id: {unregistered}"
         );
     }
 
@@ -2552,7 +2386,6 @@ mod tests {
     fn preview_url_override_does_not_register_its_own_origin() {
         use serde_json::json;
         let temp = TempDir::new().unwrap();
-        let _bundled = set_test_bundled_panels_dir(None);
         let _user = set_test_panels_dir(temp.path().to_owned());
         let api_send = crate::web_bridge::CAPABILITY_API_SEND;
         let bridge = Some(("http://127.0.0.1:54321", "tok-secret"));
@@ -2734,7 +2567,6 @@ mod tests {
     fn profile_panels_report_the_reset_destination_and_grant_the_bridge_on_the_active_route() {
         use serde_json::json;
         let temp = TempDir::new().unwrap();
-        let _bundled = set_test_bundled_panels_dir(None);
         let _user = set_test_panels_dir(temp.path().to_owned());
         let api_send = crate::web_bridge::CAPABILITY_API_SEND;
         let section = conn_desktop::orbit::parse_profile_panels(&json!({"schema":2,"items":[
@@ -2836,18 +2668,10 @@ mod tests {
     }
 
     #[test]
-    fn profile_rows_take_over_packaged_panel_ids_and_builtin_rows_customize_them() {
+    fn profile_rows_take_over_reserved_panel_ids_and_builtin_rows_leave_them_unavailable() {
         use serde_json::json;
         let temp = TempDir::new().unwrap();
         let user = temp.path().join("user");
-        let bundled = stage_bundled_api_client(&temp.path().join("Resources"));
-        let mcp = bundled.join(MCP_ADDON_ID);
-        write_file(
-            &mcp.join(MANIFEST_FILENAME),
-            include_str!("../../../panels/mcp/conn-panel.json"),
-        );
-        write_file(&mcp.join("dist/index.html"), "<!doctype html>");
-        let _bundled = set_test_bundled_panels_dir(Some(bundled));
         let _user = set_test_panels_dir(user.clone());
         for id in [
             "orbit",
@@ -2856,6 +2680,7 @@ mod tests {
             "unknown",
             "broken",
             "api-addon",
+            "mcp-addon",
             "gateway-migration",
         ] {
             write_file(
@@ -2895,10 +2720,14 @@ mod tests {
             [
                 ("radar", "orbit"),
                 ("orbit", "orbit"),
-                ("api-addon", "builtin"),
-                ("mcp-addon", "builtin"),
+                ("api-addon", "orbit"),
+                ("mcp-addon", "orbit"),
                 ("gateway-migration", "local")
             ]
+        );
+        assert!(
+            catalog.iter().all(|entry| entry.source != "builtin"),
+            "nothing is served from a packaged copy"
         );
         assert_eq!(
             catalog[0].url.as_deref(),
@@ -2912,24 +2741,38 @@ mod tests {
                 .iter()
                 .any(|tool| tool.name == "radar_refresh")
         );
-        assert!(ready_mcp_addon(&addons).is_some());
+        // A builtin row under a reserved id: no packaged copy ships and the local folder with the
+        // same id never stands in. The place stays unavailable with a Retry.
+        assert!(ready_mcp_addon(&addons).is_none());
+        for (index, id) in [(2, API_CLIENT_ADDON_ID), (3, MCP_ADDON_ID)] {
+            let addon = &addons[index];
+            assert_eq!(addon.manifest.id, id);
+            assert_eq!(
+                addon.placeholder,
+                Some(PanelPlaceholder::BuiltinUnavailable),
+                "{id}"
+            );
+            assert!(addon.awaits_registration(), "{id}: offers Retry");
+            assert!(!addon.bundled, "{id}");
+            assert_eq!(addon.root_dir, None, "{id}: never the local folder");
+            assert_eq!(addon.external_url(), None, "{id}");
+            assert!(addon.manifest.capabilities.is_empty(), "{id}");
+            assert!(addon.manifest.tools.is_empty(), "{id}");
+            let reason = catalog[index].unavailable.as_deref().unwrap_or_default();
+            assert!(
+                reason.contains("`builtin`") && reason.contains(id) && reason.contains("Retry"),
+                "{reason}"
+            );
+        }
         let api = &addons[2];
-        assert_eq!(api.manifest.name, "Custom API");
+        assert_eq!(api.manifest.name, "Custom API", "the row names the place");
         assert!(api.manifest.needs_project);
-        assert_eq!(api.manifest.settings.as_ref().unwrap()["view"], "saved");
+        assert_eq!(api.manifest.settings, None, "nothing to customize");
         assert_eq!(api.manifest.icon.as_deref(), Some("webhook"));
-        assert_eq!(api.manifest.capabilities, ["api.send"]);
-        assert!(
-            api.manifest
-                .tools
-                .iter()
-                .any(|tool| tool.name == "api_request")
-        );
-        assert_eq!(api.external_url(), None);
         rows[2]["enabled"] = json!(false);
         assert!(find_addon("api-addon", &load(&rows)).is_none());
-        // An Orbit row under the packaged id takes over its place: the registered address loads,
-        // not the packaged copy, and a local folder with that id stays ignored.
+        // An Orbit row under the reserved id takes over its place: the registered address loads,
+        // and a local folder with that id stays ignored.
         rows[2] = json!({"id":"api-addon","driver":"orbit","url":"https://shadow.test"});
         let addons = load(&rows);
         let api = find_addon("api-addon", &addons).unwrap();
@@ -3001,15 +2844,15 @@ mod tests {
         assert_eq!(merged[0].tools[0].name, "dynamic_tool");
     }
 
-    /// What one packaged id resolves to under each profile state.
+    /// What one reserved id resolves to under each profile state.
     #[derive(Debug, PartialEq)]
     enum Served {
-        Packaged,
         Registered(String),
         Pending,
         Misconfigured,
         Hidden,
         Unregistered,
+        BuiltinUnavailable,
     }
 
     fn served(addons: &[PanelAddon], id: &str) -> Served {
@@ -3022,13 +2865,14 @@ mod tests {
             1,
             "one entry per id"
         );
+        assert!(!addon.bundled, "{id}: no packaged copy ships");
         match &addon.placeholder {
-            None if addon.bundled => Served::Packaged,
             None => Served::Registered(addon.external_url().expect("registered address")),
             Some(PanelPlaceholder::ProfilePending) => Served::Pending,
             Some(PanelPlaceholder::Misconfigured(_)) => Served::Misconfigured,
             Some(PanelPlaceholder::Hidden) => Served::Hidden,
             Some(PanelPlaceholder::Unregistered) => Served::Unregistered,
+            Some(PanelPlaceholder::BuiltinUnavailable) => Served::BuiltinUnavailable,
         }
     }
 
@@ -3041,141 +2885,144 @@ mod tests {
     }
 
     #[test]
-    fn a_profile_row_decides_what_serves_a_packaged_panel_id() {
+    fn a_profile_row_decides_what_serves_each_reserved_panel_id() {
         use serde_json::json;
         let temp = TempDir::new().unwrap();
         let user = temp.path().join("user");
-        let _bundled =
-            set_test_bundled_panels_dir(Some(stage_packaged_panels(&temp.path().join("Res"))));
         let _user = set_test_panels_dir(user.clone());
-        // A local folder under the same id never shadows a profile row, nor the packaged copy.
-        write_file(
-            &user.join(TASKS_ADDON_ID).join(MANIFEST_FILENAME),
-            &json!({"id":TASKS_ADDON_ID,"name":"Local","devUrl":"http://127.0.0.1:5189"})
-                .to_string(),
-        );
-        let id = TASKS_ADDON_ID;
-        let registered = "https://tasks.orbit.test/";
-        for (case, rows, expected) in [
-            (
-                "registration present",
-                json!([{"id":id,"driver":"orbit","url":registered,"webmcp":true}]),
-                Served::Registered(registered.to_owned()),
-            ),
-            ("no row", json!([]), Served::Unregistered),
-            (
-                "disabled row",
-                json!([{"id":id,"driver":"orbit","url":registered,"enabled":false}]),
-                Served::Hidden,
-            ),
-            (
-                "row not for desktop",
-                json!([{"id":id,"driver":"orbit","url":registered,"platforms":["mobile"]}]),
-                Served::Hidden,
-            ),
-            (
-                "row with no address",
-                json!([{"id":id,"driver":"orbit"}]),
-                Served::Misconfigured,
-            ),
-            (
-                "row with an unusable address",
-                json!([{"id":id,"driver":"orbit","url":"http://tasks.example"}]),
-                Served::Misconfigured,
-            ),
-            (
-                "row with a driver Conn cannot load",
-                json!([{"id":id,"driver":"future","url":registered}]),
-                Served::Misconfigured,
-            ),
-            (
-                "disabled row with no address",
-                json!([{"id":id,"driver":"orbit","enabled":false}]),
-                Served::Hidden,
-            ),
-            (
-                "builtin row: no packaged copy to customize",
-                json!([{"id":id,"driver":"builtin","name":"Board"}]),
-                Served::Misconfigured,
-            ),
-        ] {
-            let addons = catalog_with(&rows);
-            assert_eq!(served(&addons, id), expected, "{case}");
-            let addon = addons.iter().find(|a| a.manifest.id == id).unwrap();
-            let listed = build_tool_catalog(&addons, None)
-                .into_iter()
-                .find(|entry| entry.id == id);
-            let reachable = find_addon(id, &addons);
-            match expected {
-                Served::Hidden => {
-                    assert!(listed.is_none(), "{case}: agents do not list it");
-                    assert!(reachable.is_none(), "{case}: agents cannot reach it");
-                    assert!(addon.is_hidden());
-                }
-                Served::Misconfigured => {
-                    let entry = listed.expect("listed with its error");
-                    let reason = entry.unavailable.expect("error stated");
-                    assert!(reason.contains(id), "{case}: {reason}");
-                    assert!(entry.tools.is_empty());
-                    assert!(reachable.is_some());
-                    assert_eq!(addon.external_url(), None, "{case}: nothing loads");
-                    assert_eq!(addon.root_dir, None, "{case}: never the packaged copy");
-                }
-                Served::Packaged => {
-                    let entry = listed.unwrap();
-                    assert_eq!(entry.source, "builtin");
-                    assert!(entry.unavailable.is_none());
-                    assert!(addon.root_dir.is_some());
-                }
-                Served::Registered(_) => {
-                    let entry = listed.unwrap();
-                    assert_eq!(entry.source, "orbit");
-                    assert!(entry.webmcp, "webmcp from the row reaches the catalogue");
-                    assert_eq!(addon.manifest.name, "Tasks", "keeps the packaged name");
-                    assert_eq!(addon.icon_path(), "superhero/checklist.svg");
-                    assert_eq!(addon.root_dir, None);
-                }
-                Served::Unregistered => {
-                    let entry = listed.expect("listed with why it is unavailable");
-                    let reason = entry.unavailable.expect("reason stated");
-                    assert!(reason.contains("Hub panel registry"), "{case}: {reason}");
-                    assert_eq!(
-                        entry.source, "local",
-                        "{case}: neither packaged nor registered"
-                    );
-                    assert!(entry.tools.is_empty());
-                    assert!(addon.awaits_registration(), "{case}: offers a Retry");
-                    assert_eq!(addon.external_url(), None, "{case}: nothing loads");
-                    assert_eq!(addon.root_dir, None, "{case}: never the local folder");
-                }
-                Served::Pending => unreachable!(),
-            }
+        for id in RESERVED_PANEL_IDS {
+            // A local folder under the same id never shadows a profile row or the reservation.
+            write_file(
+                &user.join(id).join(MANIFEST_FILENAME),
+                &json!({"id":id,"name":"Local","devUrl":"http://127.0.0.1:5189"}).to_string(),
+            );
+            write_file(&user.join(id).join("dist/index.html"), "<!doctype html>");
         }
-        // A builtin row customizes a packaged copy.
-        let pr = PULL_REQUEST_ADDON_ID;
-        let addons = catalog_with(&json!([{"id":pr,"driver":"builtin","name":"Board"}]));
-        assert_eq!(find_addon(pr, &addons).unwrap().manifest.name, "Board");
-        // The other packaged ids keep their packaged copies.
-        let addons = catalog_with(&json!([{"id":id,"driver":"orbit","url":registered}]));
-        for other in PACKAGED_PANEL_IDS.into_iter().filter(|other| *other != id) {
-            assert_eq!(served(&addons, other), Served::Packaged, "{other}");
+        for id in RESERVED_PANEL_IDS {
+            let source = registry_manifest(id);
+            assert_ne!(
+                source.name, id,
+                "{id}: the source package's manifest is embedded"
+            );
+            let registered = format!("https://{id}.orbit.test/");
+            for (case, rows, expected) in [
+                (
+                    "registration present",
+                    json!([{"id":id,"driver":"orbit","url":registered,"webmcp":true}]),
+                    Served::Registered(registered.clone()),
+                ),
+                ("no row", json!([]), Served::Unregistered),
+                (
+                    "disabled row",
+                    json!([{"id":id,"driver":"orbit","url":registered,"enabled":false}]),
+                    Served::Hidden,
+                ),
+                (
+                    "row not for desktop",
+                    json!([{"id":id,"driver":"orbit","url":registered,"platforms":["mobile"]}]),
+                    Served::Hidden,
+                ),
+                (
+                    "row with no address",
+                    json!([{"id":id,"driver":"orbit"}]),
+                    Served::Misconfigured,
+                ),
+                (
+                    "row with an unusable address",
+                    json!([{"id":id,"driver":"orbit","url":"http://tasks.example"}]),
+                    Served::Misconfigured,
+                ),
+                (
+                    "row with a driver Conn cannot load",
+                    json!([{"id":id,"driver":"future","url":registered}]),
+                    Served::Misconfigured,
+                ),
+                (
+                    "disabled row with no address",
+                    json!([{"id":id,"driver":"orbit","enabled":false}]),
+                    Served::Hidden,
+                ),
+                (
+                    "builtin row: no packaged copy ships",
+                    json!([{"id":id,"driver":"builtin","name":"Board"}]),
+                    Served::BuiltinUnavailable,
+                ),
+                (
+                    "disabled builtin row",
+                    json!([{"id":id,"driver":"builtin","enabled":false}]),
+                    Served::Hidden,
+                ),
+            ] {
+                let case = format!("{id}: {case}");
+                let addons = catalog_with(&rows);
+                assert_eq!(served(&addons, id), expected, "{case}");
+                let addon = addons.iter().find(|a| a.manifest.id == id).unwrap();
+                assert_eq!(addon.root_dir, None, "{case}: never the local folder");
+                let listed = build_tool_catalog(&addons, None)
+                    .into_iter()
+                    .find(|entry| entry.id == id);
+                let reachable = find_addon(id, &addons);
+                match expected {
+                    Served::Hidden => {
+                        assert!(listed.is_none(), "{case}: agents do not list it");
+                        assert!(reachable.is_none(), "{case}: agents cannot reach it");
+                        assert!(addon.is_hidden());
+                    }
+                    Served::Misconfigured => {
+                        let entry = listed.expect("listed with its error");
+                        let reason = entry.unavailable.expect("error stated");
+                        assert!(reason.contains(id), "{case}: {reason}");
+                        assert!(entry.tools.is_empty());
+                        assert!(reachable.is_some());
+                        assert_eq!(addon.external_url(), None, "{case}: nothing loads");
+                    }
+                    Served::Registered(_) => {
+                        let entry = listed.unwrap();
+                        assert_eq!(entry.source, "orbit");
+                        assert!(entry.webmcp, "webmcp from the row reaches the catalogue");
+                        assert_eq!(addon.manifest.name, source.name, "keeps the source name");
+                        assert_eq!(addon.icon_path(), addon_icon_path(source.icon.as_deref()));
+                    }
+                    Served::Unregistered | Served::BuiltinUnavailable => {
+                        let entry = listed.expect("listed with why it is unavailable");
+                        let reason = entry.unavailable.expect("reason stated");
+                        assert!(
+                            reason.contains("Hub panel registry") && reason.contains("Retry"),
+                            "{case}: {reason}"
+                        );
+                        assert_ne!(entry.source, "builtin", "{case}: never packaged");
+                        assert!(entry.tools.is_empty());
+                        assert!(addon.awaits_registration(), "{case}: offers a Retry");
+                        assert_eq!(addon.external_url(), None, "{case}: nothing loads");
+                        assert!(addon.manifest.capabilities.is_empty(), "{case}");
+                        if expected == Served::BuiltinUnavailable {
+                            assert!(reason.contains("`builtin`"), "{case}: {reason}");
+                            assert_eq!(addon.manifest.name, "Board", "{case}: row names it");
+                        }
+                    }
+                    Served::Pending => unreachable!(),
+                }
+            }
+            // One id's registration serves nothing for the others.
+            let addons = catalog_with(&json!([{"id":id,"driver":"orbit","url":registered}]));
+            for other in RESERVED_PANEL_IDS.into_iter().filter(|other| *other != id) {
+                assert_eq!(served(&addons, other), Served::Unregistered, "{other}");
+            }
         }
     }
 
     #[test]
-    fn before_the_profile_is_known_packaged_ids_wait_and_a_cached_profile_decides() {
+    fn before_the_profile_is_known_reserved_ids_wait_and_a_cached_profile_decides() {
         use serde_json::json;
         let temp = TempDir::new().unwrap();
         let user = temp.path().join("user");
-        let _bundled =
-            set_test_bundled_panels_dir(Some(stage_packaged_panels(&temp.path().join("Res"))));
         let _user = set_test_panels_dir(user.clone());
         write_file(
             &user.join("local-only").join(MANIFEST_FILENAME),
             &json!({"id":"local-only","name":"Local","devUrl":"http://127.0.0.1:5189"}).to_string(),
         );
 
-        // No profile cached: every packaged and registry id waits, nothing loads, and agents
+        // No profile cached: every registry id waits, nothing loads, and agents
         // learn why.
         let addons = load_panel_catalog(ProfilePanels::NotLoaded);
         for id in RESERVED_PANEL_IDS {
@@ -3192,7 +3039,7 @@ mod tests {
         }
         assert!(
             matches!(
-                mcp_addon_route(&addons, true),
+                mcp_addon_route(&addons),
                 McpAddonRoute::Ineligible(reason) if reason.contains("has not loaded yet")
             ),
             "mcp_connect and mcp_call wait for the profile too"
@@ -3213,34 +3060,25 @@ mod tests {
             served(&addons, TASKS_ADDON_ID),
             Served::Registered("https://tasks.orbit.test/".to_owned())
         );
-        assert_eq!(served(&addons, PULL_REQUEST_ADDON_ID), Served::Packaged);
+        assert_eq!(served(&addons, PULL_REQUEST_ADDON_ID), Served::Unregistered);
 
-        // A cached profile without a panels section serves every packaged copy; Tasks, which
-        // no bundle ships, stays unavailable.
+        // A cached profile without a panels section registers nothing: every reserved place is
+        // unavailable with a Retry, since no packaged copy ships.
         let addons = load_panel_catalog(ProfilePanels::Known {
             section: None,
             descriptors: &[],
         });
-        for id in PACKAGED_PANEL_IDS {
-            assert_eq!(served(&addons, id), Served::Packaged, "{id}");
+        for id in RESERVED_PANEL_IDS {
+            assert_eq!(served(&addons, id), Served::Unregistered, "{id}");
         }
-        assert_eq!(served(&addons, TASKS_ADDON_ID), Served::Unregistered);
     }
 
     #[test]
-    fn a_local_addon_never_claims_the_registry_only_tasks_packaged_id() {
+    fn a_local_addon_never_claims_the_registry_only_tasks_id() {
         use serde_json::json;
         let temp = TempDir::new().unwrap();
         let user = temp.path().join("user");
-        let _bundled =
-            set_test_bundled_panels_dir(Some(stage_packaged_panels(&temp.path().join("Res"))));
         let _user = set_test_panels_dir(user.clone());
-        // The bundle no longer ships Tasks.
-        assert!(
-            !scan_bundled_addons()
-                .iter()
-                .any(|addon| addon.manifest.id == TASKS_ADDON_ID)
-        );
         // An untrusted local folder claims the id with a page and a bridge grant.
         write_file(
             &user.join(TASKS_ADDON_ID).join(MANIFEST_FILENAME),
@@ -3346,8 +3184,6 @@ mod tests {
     fn a_change_of_what_serves_an_id_never_counts_as_the_same_host() {
         use serde_json::json;
         let temp = TempDir::new().unwrap();
-        let _bundled =
-            set_test_bundled_panels_dir(Some(stage_packaged_panels(&temp.path().join("Res"))));
         let _user = set_test_panels_dir(temp.path().join("user"));
         let id = TASKS_ADDON_ID;
         let states = [
@@ -3356,6 +3192,7 @@ mod tests {
             catalog_with(&json!([{"id":id,"driver":"orbit","url":"https://a.test/"}])),
             catalog_with(&json!([{"id":id,"driver":"orbit","url":"https://b.test/"}])),
             catalog_with(&json!([{"id":id,"driver":"orbit"}])),
+            catalog_with(&json!([{"id":id,"driver":"builtin"}])),
             catalog_with(
                 &json!([{"id":id,"driver":"orbit","url":"https://a.test/","enabled":false}]),
             ),
@@ -3375,11 +3212,9 @@ mod tests {
     }
 
     #[test]
-    fn a_registered_packaged_id_with_webmcp_lists_live_tools_and_their_hints() {
+    fn a_registered_reserved_id_with_webmcp_lists_live_tools_and_their_hints() {
         use serde_json::json;
         let temp = TempDir::new().unwrap();
-        let _bundled =
-            set_test_bundled_panels_dir(Some(stage_packaged_panels(&temp.path().join("Res"))));
         let _user = set_test_panels_dir(temp.path().join("user"));
         let addons = catalog_with(&json!([
             {"id":TASKS_ADDON_ID,"driver":"orbit","url":"https://tasks.orbit.test/","webmcp":true}

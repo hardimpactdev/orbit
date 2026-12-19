@@ -76,6 +76,7 @@ pub(crate) mod header;
 #[cfg(feature = "panel-web-toolbar")]
 use conn_panel_web_toolbar as web_toolbar;
 pub(crate) mod mission_control;
+mod pull_request_review;
 mod task_agent_overlay;
 pub(crate) use conn_panel_terminal as terminal;
 pub(crate) use conn_panel_terminal::target as terminal_target;
@@ -552,6 +553,10 @@ pub struct RightPanel {
     /// environment's connection.
     #[cfg(test)]
     pull_request_definitions_for_test: Option<diff::PullRequestDefinitionLookup>,
+    /// Tests submit pull request reviews through this instead of the live Orbit Hub;
+    /// without it they have no Hub client.
+    #[cfg(test)]
+    pull_request_review_for_test: Option<diff::PullRequestReviewClient>,
     device: Option<Entity<DevicePanel>>,
     /// Environments the Device panel probes for Mac VM screens, handed over when it mounts.
     screen_candidates: Vec<device::ScreenCandidate>,
@@ -825,6 +830,8 @@ impl RightPanel {
             pull_request_threads_for_test: None,
             #[cfg(test)]
             pull_request_definitions_for_test: None,
+            #[cfg(test)]
+            pull_request_review_for_test: None,
             device: None,
             screen_candidates: Vec::new(),
             server_config: None,
@@ -3139,11 +3146,14 @@ impl RightPanel {
             new_path: target.file.new_path.clone(),
             binary: target.file.binary,
         };
+        let reviews = self.pull_request_review_client();
         self.ensure_diff(cx)
             .update(cx, |p, cx| {
-                p.open_pull_request_review(source, loader, threads, cx)
+                p.open_pull_request_review(source, loader, threads, cx)?;
+                p.set_pull_request_review_client(reviews, cx);
+                Ok(())
             })
-            .map_err(|_| {
+            .map_err(|_: diff::InvalidPullRequestSource| {
                 PullRequestCodeRefusal::Invalid("file paths do not match the change type")
             })?;
         // A second request while the first shows keeps the first caller to return to.
@@ -3183,6 +3193,15 @@ impl RightPanel {
                 Some(diff::PullRequestThreadsLoader::station(connection)),
             )
         })
+    }
+
+    /// Where the shown pull request file submits reviews: Orbit Hub's review route on the
+    /// shared `conn-orbit` client. The Hub project is looked up from the pull request itself.
+    fn pull_request_review_client(&self) -> Option<diff::PullRequestReviewClient> {
+        #[cfg(test)]
+        return self.pull_request_review_for_test.clone();
+        #[cfg(not(test))]
+        pull_request_review::HubReviews::live()
     }
 
     /// The threads a pull request file may resolve definitions in: the shown thread, when its
@@ -3304,6 +3323,23 @@ impl RightPanel {
         loader: diff::PullRequestThreadsLoader,
     ) {
         self.pull_request_threads_for_test = Some(loader);
+    }
+
+    /// Submits pull request reviews through `client` instead of the live Orbit Hub, for tests.
+    #[cfg(test)]
+    pub(crate) fn set_pull_request_review_for_test(
+        &mut self,
+        client: diff::PullRequestReviewClient,
+    ) {
+        self.pull_request_review_for_test = Some(client);
+    }
+
+    /// A review client on `transport` through the app's real Hub adapter, for tests.
+    #[cfg(test)]
+    pub(crate) fn hub_reviews_over_for_test(
+        transport: std::sync::Arc<dyn conn_desktop::orbit::GatewayTransport>,
+    ) -> diff::PullRequestReviewClient {
+        pull_request_review::HubReviews::over(transport)
     }
 
     /// Resolves pull request definitions through `lookup` as the owning environment's
@@ -4465,6 +4501,9 @@ impl RightPanel {
                 if let Some(id) = task_id {
                     self.selected_task_id = Some(*id);
                 }
+                // The overlay holds while Hub is asked. When Hub reports an active agent (asking,
+                // awaiting approval, failed), the app closes it and opens the thread in the
+                // editable Commander chat instead (`ConnApp::open_task_agent`).
                 self.task_agent_overlay = Some(TaskAgentOverlayState {
                     task_id: *task_id,
                     title: agent_label
@@ -4812,23 +4851,7 @@ mod right_panel_bridge_tests {
         });
 
         let temp = tempfile::TempDir::new().expect("tempdir");
-        let bundled = temp.path().join("bundled");
-        let pr_dir = bundled.join(addons::PULL_REQUEST_ADDON_ID);
-        std::fs::create_dir_all(pr_dir.join("dist")).expect("mkdir");
-        std::fs::write(pr_dir.join("dist/index.html"), "<!doctype html>").expect("write html");
-        std::fs::write(
-            pr_dir.join("conn-panel.json"),
-            json!({
-                "id": addons::PULL_REQUEST_ADDON_ID,
-                "name": "Pull request",
-                "entry": "dist/index.html",
-                "capabilities": ["api.send"]
-            })
-            .to_string(),
-        )
-        .expect("write manifest");
         let _user = addons::set_test_panels_dir(temp.path().join("user"));
-        let _bundled = addons::set_test_bundled_panels_dir(Some(bundled));
 
         let (conn_a, _ev_a) = conn_client::Connection::start(
             conn_client::ServerConfig {
@@ -4853,7 +4876,14 @@ mod right_panel_bridge_tests {
 
         let window = cx.update(|cx| {
             cx.open_window(gpui_kit::WindowOptions::default(), |window, cx| {
-                let panel = cx.new(|cx| RightPanel::new(tokens.clone(), None, window, cx));
+                let panel = cx.new(|cx| {
+                    let mut panel = RightPanel::new(tokens.clone(), None, window, cx);
+                    // The Pull request panel as the Hub panel registry serves it.
+                    panel.set_addons_for_test(Arc::from(addons::load_hosted_panels_for_test(&[
+                        addons::PULL_REQUEST_ADDON_ID,
+                    ])));
+                    panel
+                });
                 cx.subscribe(&panel, move |_, event: &RightPanelEvent, _| {
                     if matches!(event, RightPanelEvent::SendPrompt(_)) {
                         prompts_clone.fetch_add(1, Ordering::SeqCst);
@@ -5050,13 +5080,13 @@ mod right_panel_bridge_tests {
             conn_ui::theme::apply_kit_theme(&tokens, cx);
         });
         let store = tempfile::tempdir().unwrap();
-        let _bundle = addons::set_test_bundled_panels_dir(Some(addons::stage_bundled_api_client(
-            store.path(),
-        )));
         for responds in [true, false] {
             let (ack, waiting) = tokio::sync::watch::channel(false);
             let (panel, _) = cx.add_window_view(|window, cx| {
                 let mut panel = RightPanel::new(tokens.clone(), None, window, cx);
+                panel.set_addons_for_test(Arc::from(addons::load_hosted_panels_for_test(&[
+                    addons::API_CLIENT_ADDON_ID,
+                ])));
                 let context = panel.web_panel_context_for_addon(addons::API_CLIENT_ADDON_ID);
                 let addon = addons::find_addon(addons::API_CLIENT_ADDON_ID, &panel.addons).unwrap();
                 let mut config = web_panel::WebPanelConfig::for_addon(addon);
@@ -5090,6 +5120,7 @@ mod right_panel_bridge_tests {
                 reqwest::Client::new()
                     .get(format!("{bridge_url}/api/requests"))
                     .bearer_auth(&bridge_token)
+                    .header("Origin", "https://api-addon.orbit.test")
                     .timeout(Duration::from_secs(10))
                     .send()
                     .await
@@ -5340,11 +5371,11 @@ mod right_panel_bridge_tests {
             conn_ui::theme::apply_kit_theme(&tokens, cx);
         });
         let store = tempfile::tempdir().expect("tempdir");
-        let _bundle = addons::set_test_bundled_panels_dir(Some(addons::stage_bundled_api_client(
-            store.path(),
-        )));
         let (panel, _) = cx.add_window_view(|window, cx| {
             let mut panel = RightPanel::new(tokens.clone(), None, window, cx);
+            panel.set_addons_for_test(Arc::from(addons::load_hosted_panels_for_test(&[
+                addons::API_CLIENT_ADDON_ID,
+            ])));
             panel.set_owner(Some(PanelOwner::new("env-a", "thread-a")), cx);
             sync_same_thread(&mut panel, cx);
             let context = panel.web_panel_context_for_addon(addons::API_CLIENT_ADDON_ID);
@@ -5383,6 +5414,7 @@ mod right_panel_bridge_tests {
                 client
                     .get(format!("{bridge_url}/api/requests"))
                     .bearer_auth(&bridge_token)
+                    .header("Origin", "https://api-addon.orbit.test")
                     .send()
                     .await
                     .expect("requests get")
