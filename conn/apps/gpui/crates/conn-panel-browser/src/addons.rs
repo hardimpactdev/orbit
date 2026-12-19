@@ -17,11 +17,11 @@ pub const PANELS_DIR_ENV: &str = "CONN_PANELS_DIR";
 pub const MANIFEST_FILENAME: &str = "conn-panel.json";
 
 /// The API Client add-on (`apps/gpui/panels/api`), served by the Hub panel registry.
-pub const API_CLIENT_ADDON_ID: &str = "api-addon";
+pub const API_CLIENT_ADDON_ID: &str = conn_state::API_ADDON_ID;
 
 /// The Linked items add-on (`apps/gpui/panels/linked-items`), served by the Hub panel registry.
 /// Panel ids choose where a panel shows; they never decide what its bridge may do.
-pub const LINKED_ITEMS_ADDON_ID: &str = "linked-items-addon";
+pub const LINKED_ITEMS_ADDON_ID: &str = conn_state::LINKED_ITEMS_ADDON_ID;
 /// The Pull request + Inbox add-on (`apps/gpui/panels/pull-request`), served by the Hub panel
 /// registry.
 pub const PULL_REQUEST_ADDON_ID: &str = "pull-request-addon";
@@ -1385,7 +1385,7 @@ pub fn build_tool_catalog_with_live(
 }
 
 /// The panel id legacy `mcp_connect` / `mcp_call` route to: the MCP Client registered under it.
-pub const MCP_ADDON_ID: &str = "mcp-addon";
+pub const MCP_ADDON_ID: &str = conn_state::MCP_ADDON_ID;
 pub const MCP_ADDON_CONNECT_TOOL: &str = "connect_server";
 pub const MCP_ADDON_CALL_TOOL: &str = "call_tool";
 

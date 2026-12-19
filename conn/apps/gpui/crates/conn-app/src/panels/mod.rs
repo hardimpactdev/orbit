@@ -122,12 +122,6 @@ use crate::a11y::ConnA11yExt as _;
 /// Whether a right-panel surface is compiled into this build.
 #[must_use]
 pub(crate) const fn is_tab_enabled(tab: &RightPanelTab) -> bool {
-    if matches!(
-        tab,
-        RightPanelTab::Api | RightPanelTab::Mcp | RightPanelTab::LinkedItems
-    ) {
-        return false;
-    }
     #[cfg(not(feature = "panel-database"))]
     if matches!(tab, RightPanelTab::Database) {
         return false;
@@ -151,16 +145,12 @@ fn offered_addon<'a>(addons: &'a [addons::PanelAddon], id: &str) -> Option<&'a a
 }
 
 /// The web panel a native surface shows: Tasks shows `tasks-addon`, Pull request and the
-/// Pull requests inbox show `pull-request-addon`, and the retired native API, MCP and Linked
-/// items surfaces their add-ons.
+/// Pull requests inbox show `pull-request-addon`, and an add-on tab shows its own add-on.
 #[must_use]
 pub(crate) fn surface_addon_id(tab: &RightPanelTab) -> Option<&str> {
     Some(match tab {
         RightPanelTab::Tasks => addons::TASKS_ADDON_ID,
         RightPanelTab::PullRequests => addons::PULL_REQUEST_ADDON_ID,
-        RightPanelTab::Api => addons::API_CLIENT_ADDON_ID,
-        RightPanelTab::Mcp => addons::MCP_ADDON_ID,
-        RightPanelTab::LinkedItems => addons::LINKED_ITEMS_ADDON_ID,
         RightPanelTab::Addon(id) => id.as_str(),
         _ => return None,
     })
@@ -1969,9 +1959,6 @@ impl RightPanel {
         let visible = self.surface_visible
             && !(id == addons::TASKS_ADDON_ID && self.tasks_page_covered())
             && (matches!(&self.tab, RightPanelTab::Addon(active_id) if active_id == id)
-                || (self.tab == RightPanelTab::Api && id == addons::API_CLIENT_ADDON_ID)
-                || (self.tab == RightPanelTab::Mcp && id == addons::MCP_ADDON_ID)
-                || (self.tab == RightPanelTab::LinkedItems && id == addons::LINKED_ITEMS_ADDON_ID)
                 || (self.tab == RightPanelTab::Tasks && id == addons::TASKS_ADDON_ID)
                 || (id == addons::PULL_REQUEST_ADDON_ID
                     && self.tab == RightPanelTab::PullRequests));
@@ -3577,10 +3564,6 @@ impl RightPanel {
             let show = self.surface_visible
                 && !(is_tasks && self.tasks_page_covered())
                 && (matches!(&self.tab, RightPanelTab::Addon(active_id) if active_id == id)
-                    || (self.tab == RightPanelTab::Api && id == addons::API_CLIENT_ADDON_ID)
-                    || (self.tab == RightPanelTab::Mcp && id == addons::MCP_ADDON_ID)
-                    || (self.tab == RightPanelTab::LinkedItems
-                        && id == addons::LINKED_ITEMS_ADDON_ID)
                     || (is_tasks && self.tab == RightPanelTab::Tasks)
                     || (is_pull_request && self.tab == RightPanelTab::PullRequests));
             host.update(cx, |p, cx| p.set_visible(show, cx));
@@ -3681,11 +3664,6 @@ impl RightPanel {
         cx: &mut Context<'_, Self>,
     ) {
         let tab = match tab {
-            RightPanelTab::Api => RightPanelTab::Addon(addons::API_CLIENT_ADDON_ID.to_owned()),
-            RightPanelTab::Mcp => RightPanelTab::Addon(addons::MCP_ADDON_ID.to_owned()),
-            RightPanelTab::LinkedItems => {
-                RightPanelTab::Addon(addons::LINKED_ITEMS_ADDON_ID.to_owned())
-            }
             RightPanelTab::Addon(id) if id == addons::TASKS_ADDON_ID => RightPanelTab::Tasks,
             RightPanelTab::Addon(id) if id == addons::PULL_REQUEST_ADDON_ID => {
                 RightPanelTab::PullRequests
@@ -4108,16 +4086,6 @@ impl Render for RightPanel {
                         }
                     }
                 }
-                RightPanelTab::Api => {
-                    match self.ensure_addon_host(addons::API_CLIENT_ADDON_ID, window, cx) {
-                        Some(host) => host.into_any_element(),
-                        None => self.missing_addon_state(
-                            addons::API_CLIENT_ADDON_ID,
-                            "The API panel add-on is not installed.",
-                            cx,
-                        ),
-                    }
-                }
                 #[cfg(feature = "panel-database")]
                 RightPanelTab::Database => self.ensure_database(window, cx).into_any_element(),
                 #[cfg(not(feature = "panel-database"))]
@@ -4126,28 +4094,8 @@ impl Render for RightPanel {
                     "The Database panel is not enabled in this build.",
                 )
                 .into_any_element(),
-                RightPanelTab::Mcp => {
-                    match self.ensure_addon_host(addons::MCP_ADDON_ID, window, cx) {
-                        Some(host) => host.into_any_element(),
-                        None => self.missing_addon_state(
-                            addons::MCP_ADDON_ID,
-                            "The MCP panel add-on is not installed.",
-                            cx,
-                        ),
-                    }
-                }
                 RightPanelTab::Tasks => self.render_tasks_surface(window, cx),
                 RightPanelTab::PullRequests => self.render_pull_request_surface(true, window, cx),
-                RightPanelTab::LinkedItems => {
-                    match self.ensure_addon_host(addons::LINKED_ITEMS_ADDON_ID, window, cx) {
-                        Some(host) => host.into_any_element(),
-                        None => self.missing_addon_state(
-                            addons::LINKED_ITEMS_ADDON_ID,
-                            "The Linked items panel add-on is not installed.",
-                            cx,
-                        ),
-                    }
-                }
                 RightPanelTab::Device => self.ensure_device(window, cx).into_any_element(),
                 RightPanelTab::Addon(id) => {
                     let id = id.clone();
@@ -4216,8 +4164,7 @@ impl RightPanel {
         }
         #[cfg(feature = "panel-mcp")]
         {
-            let is_mcp_surface = (self.tab == RightPanelTab::Mcp
-                || matches!(&self.tab, RightPanelTab::Addon(id) if id == addons::MCP_ADDON_ID))
+            let is_mcp_surface = matches!(&self.tab, RightPanelTab::Addon(id) if id == addons::MCP_ADDON_ID)
                 && matches!(
                     addons::current_mcp_addon_route(&self.addons),
                     addons::McpAddonRoute::Ready(_)

@@ -874,17 +874,7 @@ impl ConnApp {
         });
         let primary_config = std::sync::Arc::clone(&self.server_config);
         if let Some(modal) = &self.settings_modal {
-            let shells = self
-                .shell
-                .projects
-                .iter()
-                .filter(|p| p.archived_at.is_none())
-                .cloned()
-                .collect();
-            modal.update(cx, |modal, cx| {
-                modal.set_project_shells(shells, cx);
-                modal.set_server_config(primary_config, cx);
-            });
+            modal.update(cx, |modal, cx| modal.set_server_config(primary_config, cx));
         }
         cx.notify();
     }

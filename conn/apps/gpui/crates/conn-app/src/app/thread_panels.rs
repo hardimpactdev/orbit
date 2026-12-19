@@ -357,15 +357,13 @@ impl ConnApp {
     }
 }
 
-/// Normalizes retired native panel tabs persisted in older `thread-panels.json` files to their
-/// bundled web-panel add-on equivalents, adjusting each thread's `active` index on deduplication.
+/// Normalizes panel tabs persisted in older `thread-panels.json` files, adjusting each thread's
+/// `active` index on deduplication. The retired `"api"`, `"mcp"` and `"linked-items"` tabs
+/// already decode as their add-ons (`RightPanelTab::from_serialized_str`); this drops the
+/// duplicates that leaves and folds the Tasks and Pull request add-ons into their built-ins.
 fn normalize_retired_panel_tabs(saved: &mut SavedThreadPanels) {
     use conn_state::{RightPanelTab, SavedSurface};
 
-    let api_addon = RightPanelTab::Addon(crate::panels::addons::API_CLIENT_ADDON_ID.to_owned());
-    let mcp_addon = RightPanelTab::Addon(crate::panels::addons::MCP_ADDON_ID.to_owned());
-    let linked_items_addon =
-        RightPanelTab::Addon(crate::panels::addons::LINKED_ITEMS_ADDON_ID.to_owned());
     let tasks_addon = RightPanelTab::Addon(crate::panels::addons::TASKS_ADDON_ID.to_owned());
     let pull_request_addon =
         RightPanelTab::Addon(crate::panels::addons::PULL_REQUEST_ADDON_ID.to_owned());
@@ -375,13 +373,7 @@ fn normalize_retired_panel_tabs(saved: &mut SavedThreadPanels) {
         let mut out = Vec::with_capacity(thread.tabs.len());
         for (old_idx, mut surface) in thread.tabs.drain(..).enumerate() {
             if let SavedSurface::Panel { ref mut tab } = surface {
-                if *tab == RightPanelTab::Api {
-                    *tab = api_addon.clone();
-                } else if *tab == RightPanelTab::Mcp {
-                    *tab = mcp_addon.clone();
-                } else if *tab == RightPanelTab::LinkedItems {
-                    *tab = linked_items_addon.clone();
-                } else if *tab == tasks_addon {
+                if *tab == tasks_addon {
                     *tab = RightPanelTab::Tasks;
                 } else if *tab == pull_request_addon {
                     *tab = RightPanelTab::PullRequests;
@@ -449,6 +441,11 @@ mod tests {
     use super::*;
     use conn_state::{RightPanelTab, SavedSurface, SavedThreadPanel};
 
+    /// A tab as an older panels file saved it.
+    fn legacy_tab(raw: &str) -> RightPanelTab {
+        RightPanelTab::from_serialized_str(raw).expect("legacy tab decodes")
+    }
+
     fn saved_with(tabs: Vec<SavedSurface>, active: Option<usize>) -> SavedThreadPanels {
         SavedThreadPanels {
             version: SavedThreadPanels::VERSION,
@@ -471,13 +468,13 @@ mod tests {
         let mut saved = saved_with(
             vec![
                 SavedSurface::Panel {
-                    tab: RightPanelTab::Api,
+                    tab: legacy_tab("api"),
                 },
                 SavedSurface::Panel {
                     tab: api_addon.clone(),
                 },
                 SavedSurface::Panel {
-                    tab: RightPanelTab::Api,
+                    tab: legacy_tab("api"),
                 },
                 SavedSurface::Panel {
                     tab: RightPanelTab::Diff,
@@ -508,7 +505,7 @@ mod tests {
                 },
                 SavedSurface::Panel { tab: api_addon },
                 SavedSurface::Panel {
-                    tab: RightPanelTab::Api,
+                    tab: legacy_tab("api"),
                 },
             ],
             Some(2),
@@ -522,7 +519,7 @@ mod tests {
         let mut saved_mcp = saved_with(
             vec![
                 SavedSurface::Panel {
-                    tab: RightPanelTab::Mcp,
+                    tab: legacy_tab("mcp"),
                 },
                 SavedSurface::Panel {
                     tab: mcp_addon.clone(),
@@ -551,7 +548,7 @@ mod tests {
         let mut saved_linked = saved_with(
             vec![
                 SavedSurface::Panel {
-                    tab: RightPanelTab::LinkedItems,
+                    tab: legacy_tab("linked-items"),
                 },
                 SavedSurface::Panel {
                     tab: linked_addon.clone(),
@@ -633,6 +630,59 @@ mod tests {
     }
 
     #[test]
+    fn retired_tabs_restore_as_one_canonical_addon_across_restarts() {
+        for (legacy, id) in [
+            ("api", crate::panels::addons::API_CLIENT_ADDON_ID),
+            ("mcp", crate::panels::addons::MCP_ADDON_ID),
+            ("linked-items", crate::panels::addons::LINKED_ITEMS_ADDON_ID),
+        ] {
+            let canonical = RightPanelTab::Addon(id.to_owned());
+            // An older app saved the retired built-in string next to the add-on.
+            let current = saved_with(
+                vec![
+                    SavedSurface::Panel {
+                        tab: canonical.clone(),
+                    },
+                    SavedSurface::Panel {
+                        tab: RightPanelTab::Files,
+                    },
+                    SavedSurface::Panel {
+                        tab: canonical.clone(),
+                    },
+                ],
+                Some(2),
+            )
+            .to_json();
+            let addon_json = format!("\"addon:{id}\"");
+            let legacy_json = current.replacen(&addon_json, &format!("\"{legacy}\""), 1);
+            assert_ne!(
+                legacy_json, current,
+                "fixture names the legacy `{legacy}` tab"
+            );
+
+            let mut first = SavedThreadPanels::from_json(&legacy_json).expect("legacy file loads");
+            normalize_retired_panel_tabs(&mut first);
+            let expected = vec![
+                SavedSurface::Panel {
+                    tab: canonical.clone(),
+                },
+                SavedSurface::Panel {
+                    tab: RightPanelTab::Files,
+                },
+            ];
+            assert_eq!(first.threads[0].tabs, expected, "legacy `{legacy}`");
+            assert_eq!(first.threads[0].active, Some(0));
+
+            // The next restart reads what this one wrote: the same single add-on identity.
+            let written = first.to_json();
+            assert!(!written.contains(&format!("\"{legacy}\"")));
+            let mut second = SavedThreadPanels::from_json(&written).expect("saved file loads");
+            normalize_retired_panel_tabs(&mut second);
+            assert_eq!(second, first);
+        }
+    }
+
+    #[test]
     fn normalize_retired_panel_tabs_preserves_duplicate_browser_tabs() {
         let mut saved = saved_with(
             vec![
@@ -645,7 +695,7 @@ mod tests {
                     url: Some("http://localhost:3000".into()),
                 },
                 SavedSurface::Panel {
-                    tab: RightPanelTab::Api,
+                    tab: legacy_tab("api"),
                 },
             ],
             Some(3),

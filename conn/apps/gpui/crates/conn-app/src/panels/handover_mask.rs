@@ -97,9 +97,6 @@ impl RightPanel {
     /// The web panel add-on the active tab shows, if any.
     fn shown_addon_id(&self) -> Option<&str> {
         match &self.tab {
-            RightPanelTab::Api => Some(addons::API_CLIENT_ADDON_ID),
-            RightPanelTab::Mcp => Some(addons::MCP_ADDON_ID),
-            RightPanelTab::LinkedItems => Some(addons::LINKED_ITEMS_ADDON_ID),
             RightPanelTab::Tasks if self.task_agent_overlay.is_none() => {
                 Some(addons::TASKS_ADDON_ID)
             }
