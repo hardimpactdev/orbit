@@ -25,6 +25,15 @@ spec = importlib.util.spec_from_file_location("callers", HERE / "callers.py")
 callers = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(callers)
 
+
+def line_of(rel: str, needle: str) -> int:
+    """1-based line of the only line in the checked-in `rel` that contains `needle`."""
+    lines = [n for n, text in enumerate((ROOT / rel).read_text().splitlines(), 1) if needle in text]
+    if len(lines) != 1:
+        raise AssertionError(f"expected one line containing {needle!r} in {rel}, found {lines}")
+    return lines[0]
+
+
 CLIENT = "conn/crates/conn-orbit/src/client.rs"
 GATEWAY = "conn/crates/conn-orbit/src/gateway.rs"
 TOOLBAR = "conn/apps/gpui/crates/conn-web-toolbar/src/orbit.rs"
@@ -311,11 +320,15 @@ class Mutations(unittest.TestCase):
                                  "conn/apps/server/crates/conn-server/src/sleeper.rs:2"])
 
     def test_a_new_allowlist_arm(self):
-        self.edit(GATEWAY, '(Get, Some(["environments", id, "session"])) => is_key(id),',
-                  '(Get, Some(["environments", id, "session"])) => is_key(id),\n'
+        anchor = '(Get, Some(["environments", id, "session"])) => is_key(id),'
+        # The planted arm lands on the line after the anchor; derive it so edits above the
+        # allowlist in gateway.rs do not move a hard-coded line number.
+        site = line_of(GATEWAY, anchor) + 1
+        self.edit(GATEWAY, anchor,
+                  anchor + '\n'
                   '        (Delete, Some(["profiles", id])) => is_orbit_id(id),')
         self.assertEqual(problems(self.tmp), [
-            f"undocumented Gateway call: DELETE /api/v1/conn/profiles/{{}} at {GATEWAY}:424"])
+            f"undocumented Gateway call: DELETE /api/v1/conn/profiles/{{}} at {GATEWAY}:{site}"])
 
     def test_a_changed_method_is_a_new_call(self):
         self.edit(TOOLBAR, 'GatewayRequest::get("/instances/resolve")',
