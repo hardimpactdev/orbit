@@ -217,6 +217,38 @@ pub fn create_annotation(project_id: &str, annotation: AnnotationCapture) -> Que
     }))
 }
 
+/// Who made a pin: the live thread or the unsent draft it came from. One enum makes the two
+/// identities mutually exclusive, so a create never names both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnnotationSource {
+    /// Sent as `sourceThreadId`.
+    Thread(String),
+    /// Sent as `sourceDraftId`. Station moves the pin onto the thread launched with the
+    /// same `sourceDraftId`.
+    Draft(String),
+}
+
+/// `annotations.create` for a pin made in `owner`. Like [`create_annotation`] it queues
+/// nowhere and leaves the legacy `threadId` unset.
+#[must_use]
+pub fn create_owned_annotation(
+    project_id: &str,
+    annotation: AnnotationCapture,
+    owner: AnnotationSource,
+) -> QueueRequest {
+    let (source_thread_id, source_draft_id) = match owner {
+        AnnotationSource::Thread(id) => (Some(id), None),
+        AnnotationSource::Draft(id) => (None, Some(id)),
+    };
+    QueueRequest::CreateAnnotation(Box::new(AnnotationCreateInput {
+        project_id: project_id.to_owned(),
+        annotation,
+        thread_id: None,
+        source_thread_id,
+        source_draft_id,
+    }))
+}
+
 /// The request for `change` to annotation `id` of `project_id`. Claim takes the claiming
 /// thread, `thread_id`, and is `None` without one (a new-thread draft has no thread yet).
 /// Release and Complete act on any claim, so they ignore it.
