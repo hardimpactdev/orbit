@@ -93,6 +93,24 @@ pub struct ExpandedInstance {
     pub expanded_devices: BTreeMap<String, BTreeMap<String, String>>,
 }
 
+/// Which run of the container is current: `Some` with its recorded start time while it is `Running`, `None` when it
+/// is stopped, frozen or absent. A start changes the time, so a value recorded for one run never matches the next.
+pub fn running_since(project: &str, name: &str) -> Result<Option<String>, String> {
+    let read = orbit_incus::instance_read(&InstanceQuery {
+        last_used_at: true,
+        ..InstanceQuery::new(project, name, 30).map_err(incus_error)?
+    })
+    .map_err(incus_error)?;
+    Ok(match read {
+        InstanceRead::Present {
+            status,
+            last_used_at,
+            ..
+        } if status == "Running" => Some(last_used_at.unwrap_or_default()),
+        _ => None,
+    })
+}
+
 /// The container and its effective devices, including devices inherited from its profiles.
 pub fn read(project: &str, name: &str) -> Result<Option<ExpandedInstance>, String> {
     let read = orbit_incus::instance_read(&InstanceQuery {

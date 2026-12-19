@@ -7,7 +7,7 @@ use std::{
 };
 
 use chrono::Utc;
-use orbit_ext_ai_router::TaskPolicy;
+use orbit_ext_ai_router::{InstanceCredentials, TaskPolicy};
 use orbit_extension::{
     AgentHomeFile, Host, HostLock, HostResult, INSTANCE_TASK_CAPACITY_REACHED, OperationFacts,
     OperationOutput, OperationStatus, Refusal, RestrictedClone,
@@ -196,7 +196,9 @@ pub(crate) async fn policy_allows(host: &dyn Host, task: i64, model: &str) -> Ho
 
 /// Before a relay request: the guard must allow the request's frozen model. A guard from the role models takes it
 /// beside the models it already allows, so a turn still running keeps its own, with the same request limit and count.
-/// A fixed allowlist refuses it (`tasks.model_not_allowed`).
+/// A fixed allowlist refuses it (`tasks.model_not_allowed`). The task Instance must then hold its own active AI Router
+/// credential ([`InstanceCredentials::ready`]): every turn, the first one of a fresh, reused or recovered start
+/// included, goes out only through here, so no agent starts on an Instance that cannot reach its models.
 pub(crate) async fn allow_dispatch(host: &dyn Host, task: i64, model: &str) -> HostResult<()> {
     let Some(instance) = instance_of(task).await? else {
         return Ok(());
@@ -204,7 +206,9 @@ pub(crate) async fn allow_dispatch(host: &dyn Host, task: i64, model: &str) -> H
     if let Some(refusal) = fixed_refusal(host, task, instance, model).await? {
         return Err(refusal);
     }
-    TaskPolicy::allow(host, instance, model).await
+    TaskPolicy::allow(host, instance, model).await?;
+    // After the guard is reconciled, so the credential's guard tag is the one this turn runs under.
+    InstanceCredentials::ready(host, instance).await
 }
 
 async fn group(id: i64) -> HostResult<Row> {
@@ -1504,6 +1508,17 @@ pub(crate) async fn close(worker: &Arc<dyn Host>, id: i64, end: End) -> HostResu
         queue::wake(worker, &node).await;
     }
     crate::relay::changed(&**worker).await;
+    // A shared repair of a red base branch ends with its task, so a later failure of the same check opens a new one.
+    if let Err(error) = crate::PullRequestReactions
+        .finish_repairs(&**worker, task.project_id)
+        .await
+    {
+        tracing::warn!(
+            project = task.project_id,
+            code = error.code,
+            "Could not end the Project's finished shared repairs"
+        );
+    }
     if let Ok(listener) =
         laravel::resolve::<dyn orbit_extension::task_groups::TaskGroupFinished>().await
         && let Err(error) = listener
@@ -1539,8 +1554,8 @@ async fn remove(host: &dyn Host, task: &Row, instance: i64, end: End) -> HostRes
     Ok(())
 }
 
-/// Flags a merged task whose Instance could not be removed; `task:complete`, the next Gateway start, the end of a park
-/// or wake that held the Instance, and the automatic retry ([`crate::retries`]) retry it.
+/// Flags a merged task whose Instance could not be removed; `task:complete`, the end of a park or wake that held the
+/// Instance, and the automatic retry ([`crate::retries`]), with its backoff and budget, retry it. Nothing else does.
 async fn cleanup_failed(id: i64, error: &Refusal) -> HostResult<()> {
     let message = format!(
         "The pull request merged, but the task Instance could not be removed: {} Use task:complete to retry.",

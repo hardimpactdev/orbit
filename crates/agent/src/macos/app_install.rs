@@ -28,7 +28,7 @@
 //!    RAII staging cleanup, and sanitized [`AppInstallReceipt`] return.
 
 use std::collections::BTreeSet;
-use std::ffi::CString;
+use std::ffi::{CString, OsStr};
 use std::fs::{self, File};
 use std::future::Future;
 use std::io::{self, Read as _, Write as _};
@@ -751,6 +751,27 @@ async fn execute_install(
             ));
         }
 
+        // Rename transition: the primary name (`Commander.app`) is newly claimed, so refuse to
+        // replace a bundle there unless this Technician manages it or it verifies as the exact
+        // approved identity (bundle ID + Team ID).
+        if guards_unrelated_destination(pre_order.app)
+            && is_real_directory(&pre_live_path)
+            && existing_record
+                .as_ref()
+                .is_none_or(|rec| rec.install_path != pre_live_str)
+            && !is_verified_app_identity(
+                &pre_live_path,
+                &pre_order,
+                pre_verifier.as_ref(),
+                &pre_controls,
+            )
+        {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                "refusing to replace an unrelated app occupying the destination path",
+            ));
+        }
+
         let staging = StagingGuard::create(&pre_env.staging_root())?;
         Ok(PreDownloadDecision::Proceed {
             staging,
@@ -838,11 +859,19 @@ async fn execute_install(
                 )
             })?;
         }
+        let legacy_app_path = managed_legacy_app_path(
+            &post_env,
+            &dest_dir,
+            &post_order,
+            verifier.as_ref(),
+            &post_controls,
+        );
         swap_with_rollback(
             &post_env,
             &dest_dir,
             &staged_app_path,
             &live_app_path,
+            legacy_app_path.as_deref(),
             &post_order,
             user_owner,
             verifier.as_ref(),
@@ -896,6 +925,73 @@ async fn execute_install(
     // Always clean up staging directory on a blocking thread before returning.
     staging.cleanup().await;
     install_result?
+}
+
+/// Returns whether `app` has rename-transition legacy names, so its newly claimed primary install
+/// path must not silently replace an unrelated bundle.
+fn guards_unrelated_destination(app: ApprovedMacApp) -> bool {
+    !app.transition_legacy_app_names().is_empty()
+}
+
+/// Returns whether the existing bundle at `app_path` passes deep signature verification and
+/// carries exactly the order's approved bundle ID and Team ID (Developer ID, hardened runtime).
+///
+/// Version and commit are deliberately not compared: this identifies an older managed copy of the
+/// same app, not the release being installed.
+fn is_verified_app_identity(
+    app_path: &Path,
+    order: &AppInstallOrder,
+    verifier: &dyn BundleVerifier,
+    controls: &RunControls,
+) -> bool {
+    if verifier.codesign_verify(app_path, true, controls).is_err() {
+        return false;
+    }
+    let Ok(details) = verifier.codesign_details(app_path, controls) else {
+        return false;
+    };
+    if verify_signature_details(&details, &order.expected_bundle_id).is_err() {
+        return false;
+    }
+    verifier
+        .read_info_plist_xml(app_path, controls)
+        .ok()
+        .and_then(|xml| parse_top_level_plist_values(&xml).ok())
+        .is_some_and(|plist| {
+            plist.strings.get("CFBundleIdentifier").map(String::as_str)
+                == Some(order.expected_bundle_id.as_str())
+        })
+}
+
+/// Rename transition (removed with the legacy names in a later cleanup slice): returns the legacy
+/// bundle path (for example `/Applications/Conn GPUI.app`) beside the primary destination when it
+/// is a real directory this Technician installed (its install record names that exact path) and it
+/// still verifies as the approved identity. Such a bundle is retired atomically by
+/// [`swap_with_rollback`] so the host never keeps two `com.nckrtl.conn` apps.
+///
+/// Anything else at a legacy path (symlink, unmanaged copy, or a foreign app) is left untouched.
+fn managed_legacy_app_path(
+    env: &InstallEnv,
+    dest_dir: &Path,
+    order: &AppInstallOrder,
+    verifier: &dyn BundleVerifier,
+    controls: &RunControls,
+) -> Option<PathBuf> {
+    let legacy_names = order.app.transition_legacy_app_names();
+    if legacy_names.is_empty() {
+        return None;
+    }
+    let record = read_installed_record(&env.receipt_path(order.app))?;
+    if record.app != order.app || record.install_scope != order.install_scope {
+        return None;
+    }
+    legacy_names.iter().find_map(|name| {
+        let path = dest_dir.join(name);
+        (path.to_str() == Some(record.install_path.as_str())
+            && is_real_directory(&path)
+            && is_verified_app_identity(&path, order, verifier, controls))
+        .then_some(path)
+    })
 }
 
 /// Verifies a staged or live `.app` bundle against every policy requirement in `order`:
@@ -1134,12 +1230,34 @@ fn verify_regular_nonempty_file(path: &Path, label: &str) -> Result<(), ActionEr
     Ok(())
 }
 
+/// Returns the approved top-level directory the archive is rooted at: [`ApprovedMacApp::app_name`]
+/// or a [`ApprovedMacApp::transition_legacy_app_names`] entry (for example the legacy
+/// `Conn GPUI.app` payload a not-yet-upgraded Hub still emits during the `Commander.app` rename).
+///
+/// Only the first entry is peeked; [`validate_zip_entry_name`] then holds every entry to the
+/// returned root. An unknown root falls back to the primary name so validation reports it.
+fn resolve_payload_root(archive: &mut ZipArchive<File>, app: ApprovedMacApp) -> &'static str {
+    let first_name = archive
+        .file_names()
+        .next()
+        .and_then(Result::ok)
+        .map(std::borrow::Cow::into_owned)
+        .unwrap_or_default();
+    let first_root = first_name.split('/').next().unwrap_or_default();
+    app.transition_legacy_app_names()
+        .iter()
+        .copied()
+        .find(|legacy| *legacy == first_root)
+        .unwrap_or_else(|| app.app_name())
+}
+
 /// Hardened two-pass ZIP extractor for macOS `.app` bundles.
 ///
 /// Enforces:
 /// - Plain ZIP starting at offset 0 (no prepended polyglot junk)
 /// - Entry count `1..=MAX_APP_ARCHIVE_ENTRIES` and actual extracted bytes `<= MAX_APP_EXTRACTED_BYTES`
-/// - Exact single top-level `<app_name>/` directory; rejects `..`, `.`, absolute paths,
+/// - Exact single top-level `<app_name>/` directory (or, during the rename transition release, a
+///   legacy name, staged as `<app_name>`); rejects `..`, `.`, absolute paths,
 ///   backslashes, control chars, duplicate entries, `__MACOSX`, `._*`, `.DS_Store`, encrypted
 ///   entries, and special device/FIFO/socket file types
 /// - Two-pass extraction: directories and regular files are extracted first (never traversing
@@ -1190,8 +1308,11 @@ pub(crate) fn extract_hardened_app_zip(
         ));
     }
 
-    let expected_root = app.app_name();
-    let app_root = extract_root.join(expected_root);
+    // The payload root is `app.app_name()` or, during the rename transition release only, one
+    // of `app.transition_legacy_app_names()`. Either way the bundle is staged (and installed)
+    // under the primary name: the code signature does not cover the bundle directory name.
+    let expected_root = resolve_payload_root(&mut archive, app);
+    let app_root = extract_root.join(app.app_name());
     fs::DirBuilder::new()
         .mode(0o755)
         .create(&app_root)
@@ -1360,7 +1481,7 @@ pub(crate) fn extract_hardened_app_zip(
         verify_symlink_chain_contained(&app_root, rel_segments)?;
     }
 
-    // Confirm `extract_root` contains strictly one top-level entry: `expected_root`.
+    // Confirm `extract_root` contains strictly one top-level entry: the staged primary-name root.
     let mut top_entries = Vec::new();
     for item in fs::read_dir(extract_root).map_err(|_| {
         ActionError::coded(
@@ -1376,7 +1497,7 @@ pub(crate) fn extract_hardened_app_zip(
         })?;
         top_entries.push(entry.file_name());
     }
-    if top_entries.len() != 1 || top_entries[0] != expected_root {
+    if top_entries.len() != 1 || top_entries[0] != app.app_name() {
         return Err(ActionError::coded(
             error_code::ARCHIVE_INVALID,
             "archive did not extract to exact single expected .app bundle",
@@ -1709,13 +1830,18 @@ impl Drop for SiblingDirGuard {
 /// Always ensures the replacement of `live_app_path` uses instantaneous same-mount `rename(2)`:
 /// when `staged_app_path` or `rollback_app_root` is on a different filesystem (`dev()`) than
 /// `dest_dir`, copies are completed **before** moving `live_app_path` so an `ENOSPC` or crash
-/// never leaves `/Applications/Conn GPUI.app` missing.
+/// never leaves `/Applications/Commander.app` missing.
+///
+/// When `legacy_app_path` names a verified managed legacy bundle (rename transition, see
+/// [`managed_legacy_app_path`]), it is moved aside right after the new bundle lands, restored if
+/// that move or post-swap verification fails, and retained as the rollback copy on success.
 #[allow(clippy::too_many_arguments)]
 fn swap_with_rollback(
     env: &InstallEnv,
     dest_dir: &Path,
     staged_app_path: &Path,
     live_app_path: &Path,
+    legacy_app_path: Option<&Path>,
     order: &AppInstallOrder,
     user_owner: Option<(u32, u32)>,
     verifier: &dyn BundleVerifier,
@@ -1859,6 +1985,39 @@ fn swap_with_rollback(
         guard.disarm();
     }
 
+    // 3b. Rename transition: move the verified managed legacy bundle aside (same directory, so an
+    //     instantaneous rename). On failure undo step 3 so the legacy app stays the only install.
+    let mut legacy_aside: Option<SiblingDirGuard> = None;
+    if let Some(legacy) = legacy_app_path {
+        let aside = dest_dir.join(format!(".orbit-app-legacy-{}", Uuid::new_v4().simple()));
+        if let Err(err) = fs::rename(legacy, &aside) {
+            let failed_sibling =
+                dest_dir.join(format!(".orbit-app-failed-{}", Uuid::new_v4().simple()));
+            let _failed_guard = SiblingDirGuard::new(failed_sibling.clone());
+            if fs::rename(live_app_path, &failed_sibling).is_err() {
+                let _ = fs::remove_dir_all(live_app_path);
+            }
+            let restored = restore_same_mount_backup(
+                sibling_old.as_mut(),
+                same_mount_backup.as_deref(),
+                rollback_slot_dir.as_deref(),
+                live_app_path,
+            );
+            return Err(ActionError::coded(
+                error_code::SWAP_FAILED,
+                format!(
+                    "failed to retire legacy app bundle ({err}); {}",
+                    if restored {
+                        "new install withdrawn and legacy app left in place"
+                    } else {
+                        "rollback restoration failed"
+                    }
+                ),
+            ));
+        }
+        legacy_aside = Some(SiblingDirGuard::new(aside));
+    }
+
     // 4. Post-swap deep signature re-verification; restore previous app instantaneously on failure.
     let post_verify = verifier
         .codesign_verify(live_app_path, true, controls)
@@ -1869,6 +2028,16 @@ fn swap_with_rollback(
         });
 
     if let Err(verify_err) = post_verify {
+        let legacy_restored = match (legacy_aside.as_mut(), legacy_app_path) {
+            (Some(guard), Some(legacy)) => {
+                let restored = fs::rename(guard.path(), legacy).is_ok();
+                // Never delete the aside copy: if it could not move back it is the only legacy
+                // install left and must survive for manual recovery.
+                guard.disarm();
+                restored
+            }
+            _ => true,
+        };
         let failed_sibling =
             dest_dir.join(format!(".orbit-app-failed-{}", Uuid::new_v4().simple()));
         let _failed_guard = SiblingDirGuard::new(failed_sibling.clone());
@@ -1886,7 +2055,7 @@ fn swap_with_rollback(
             format!(
                 "post-swap signature verification failed ({}); {}",
                 verify_err.message(),
-                if restored {
+                if restored && legacy_restored {
                     "previous app restored via automatic rollback"
                 } else {
                     "no prior app to restore or rollback failed"
@@ -1895,10 +2064,41 @@ fn swap_with_rollback(
         ));
     }
 
+    // 4b. Rename transition: retain the retired legacy bundle as this install's rollback copy.
+    //     Whatever is not moved into a rollback slot is removed when the guard drops.
+    if let (Some(guard), Some(legacy_name)) = (
+        legacy_aside.as_ref(),
+        legacy_app_path.and_then(Path::file_name),
+    ) && rollback_slot_dir.is_none()
+    {
+        retain_legacy_rollback_copy(&rollback_app_root, guard.path(), legacy_name);
+    }
+    drop(legacy_aside);
+
     // 5. Prune older rollback directories, keeping at most MAX_ROLLBACK_COPIES (1).
     //    `sibling_old` (if cross-mount) drops cleanly here while `rollback_app` remains retained.
     prune_rollback_dirs(&rollback_app_root, MAX_ROLLBACK_COPIES);
     Ok(())
+}
+
+/// Moves a retired legacy bundle into a fresh rollback slot under its legacy directory name.
+/// Best effort: the new install is already verified, so a failure (including a cross-mount
+/// rollback root) only drops the legacy rollback copy.
+fn retain_legacy_rollback_copy(rollback_app_root: &Path, aside: &Path, legacy_name: &OsStr) {
+    if ensure_private_dir(rollback_app_root, error_code::SWAP_FAILED).is_err() {
+        return;
+    }
+    let slot_dir = rollback_app_root.join(format!(
+        "{:016}-{:.8}",
+        Utc::now().timestamp_millis().max(0),
+        Uuid::new_v4().simple()
+    ));
+    if fs::DirBuilder::new().mode(0o700).create(&slot_dir).is_err() {
+        return;
+    }
+    if fs::rename(aside, slot_dir.join(legacy_name)).is_err() {
+        let _ = fs::remove_dir_all(&slot_dir);
+    }
 }
 
 fn restore_same_mount_backup(
@@ -2213,7 +2413,7 @@ mod tests {
 
     fn valid_codesign_details(identifier: &str) -> String {
         format!(
-            "Executable=/Applications/Conn GPUI.app/Contents/MacOS/conn-app\n\
+            "Executable=/Applications/Commander.app/Contents/MacOS/conn-app\n\
              Identifier={identifier}\n\
              Format=app bundle with Mach-O thin (arm64)\n\
              CodeDirectory v=20500 size=1024 flags=0x10000(runtime) hashes=10+7 location=embedded\n\
@@ -2226,6 +2426,24 @@ mod tests {
     }
 
     fn build_commander_zip(
+        version: &str,
+        commit: &str,
+        cef: Option<&SignedCefRuntimeBinding>,
+        include_framework_symlink: bool,
+    ) -> (Vec<u8>, String) {
+        build_commander_zip_rooted(
+            ApprovedMacApp::Commander.app_name(),
+            version,
+            commit,
+            cef,
+            include_framework_symlink,
+        )
+    }
+
+    /// Builds a Commander release ZIP under top-level `root` (primary `Commander.app` or the
+    /// legacy rename-transition `Conn GPUI.app`).
+    fn build_commander_zip_rooted(
+        root: &str,
         version: &str,
         commit: &str,
         cef: Option<&SignedCefRuntimeBinding>,
@@ -2244,68 +2462,65 @@ mod tests {
                 .compression_method(CompressionMethod::Deflated)
                 .unix_permissions(0o755);
 
-            zip.add_directory("Conn GPUI.app/", dir_opts).unwrap();
-            zip.add_directory("Conn GPUI.app/Contents/", dir_opts)
+            zip.add_directory(format!("{root}/"), dir_opts).unwrap();
+            zip.add_directory(format!("{root}/Contents/"), dir_opts)
                 .unwrap();
-            zip.add_directory("Conn GPUI.app/Contents/MacOS/", dir_opts)
+            zip.add_directory(format!("{root}/Contents/MacOS/"), dir_opts)
                 .unwrap();
-            zip.add_directory("Conn GPUI.app/Contents/Resources/", dir_opts)
+            zip.add_directory(format!("{root}/Contents/Resources/"), dir_opts)
                 .unwrap();
-            zip.start_file("Conn GPUI.app/Contents/Info.plist", file_opts)
+            zip.start_file(format!("{root}/Contents/Info.plist"), file_opts)
                 .unwrap();
             zip.write_all(build_info_plist("com.nckrtl.conn", version, commit, cef).as_bytes())
                 .unwrap();
-            zip.start_file("Conn GPUI.app/Contents/Resources/Conn.icns", file_opts)
+            zip.start_file(format!("{root}/Contents/Resources/Conn.icns"), file_opts)
                 .unwrap();
             zip.write_all(b"icns-conn-fixture").unwrap();
 
-            zip.start_file("Conn GPUI.app/Contents/MacOS/conn-app", exec_opts)
+            zip.start_file(format!("{root}/Contents/MacOS/conn-app"), exec_opts)
                 .unwrap();
             zip.write_all(format!("#!/bin/sh\necho {commit}\n").as_bytes())
                 .unwrap();
 
             for helper in ApprovedMacApp::Commander.expected_helpers() {
-                zip.start_file(
-                    format!("Conn GPUI.app/{}", helper.relative_path()),
-                    exec_opts,
-                )
-                .unwrap();
+                zip.start_file(format!("{root}/{}", helper.relative_path()), exec_opts)
+                    .unwrap();
                 zip.write_all(format!("helper-{}-{commit}", helper.identifier()).as_bytes())
                     .unwrap();
             }
 
             if include_framework_symlink {
-                zip.add_directory("Conn GPUI.app/Contents/Frameworks/", dir_opts)
+                zip.add_directory(format!("{root}/Contents/Frameworks/"), dir_opts)
                     .unwrap();
                 zip.add_directory(
-                    "Conn GPUI.app/Contents/Frameworks/Sample.framework/",
+                    format!("{root}/Contents/Frameworks/Sample.framework/"),
                     dir_opts,
                 )
                 .unwrap();
                 zip.add_directory(
-                    "Conn GPUI.app/Contents/Frameworks/Sample.framework/Versions/",
+                    format!("{root}/Contents/Frameworks/Sample.framework/Versions/"),
                     dir_opts,
                 )
                 .unwrap();
                 zip.add_directory(
-                    "Conn GPUI.app/Contents/Frameworks/Sample.framework/Versions/A/",
+                    format!("{root}/Contents/Frameworks/Sample.framework/Versions/A/"),
                     dir_opts,
                 )
                 .unwrap();
                 zip.start_file(
-                    "Conn GPUI.app/Contents/Frameworks/Sample.framework/Versions/A/Sample",
+                    format!("{root}/Contents/Frameworks/Sample.framework/Versions/A/Sample"),
                     exec_opts,
                 )
                 .unwrap();
                 zip.write_all(b"sample-framework-binary").unwrap();
                 zip.add_symlink(
-                    "Conn GPUI.app/Contents/Frameworks/Sample.framework/Versions/Current",
+                    format!("{root}/Contents/Frameworks/Sample.framework/Versions/Current"),
                     "A",
                     SimpleFileOptions::default(),
                 )
                 .unwrap();
                 zip.add_symlink(
-                    "Conn GPUI.app/Contents/Frameworks/Sample.framework/Sample",
+                    format!("{root}/Contents/Frameworks/Sample.framework/Sample"),
                     "Versions/Current/Sample",
                     SimpleFileOptions::default(),
                 )
@@ -2390,6 +2605,8 @@ mod tests {
         running: AtomicBool,
         bad_team_id: AtomicBool,
         bundle_id_override: Mutex<Option<String>>,
+        /// Bundles that report a foreign signing identity (an unrelated app at that path).
+        foreign_paths: Mutex<Vec<PathBuf>>,
         verify_calls: Mutex<Vec<(PathBuf, bool)>>,
     }
 
@@ -2402,6 +2619,7 @@ mod tests {
                 running: AtomicBool::new(false),
                 bad_team_id: AtomicBool::new(false),
                 bundle_id_override: Mutex::new(None),
+                foreign_paths: Mutex::new(Vec::new()),
                 verify_calls: Mutex::new(Vec::new()),
             }
         }
@@ -2472,6 +2690,17 @@ mod tests {
                     override_id.unwrap_or_else(|| ApprovedMacApp::Commander.bundle_id().to_owned())
                 }
             };
+            let id_owned = if self
+                .foreign_paths
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|p| p == target)
+            {
+                "com.example.unrelated".to_owned()
+            } else {
+                id_owned
+            };
             let mut details = valid_codesign_details(&id_owned);
             if self.bad_team_id.load(Ordering::SeqCst) {
                 details = details.replace(TRUSTED_TEAM_ID, "BADTEAM999");
@@ -2536,7 +2765,7 @@ mod tests {
             requests: Arc::clone(&requests),
         };
 
-        let live_app = env.system_applications_dir.join("Conn GPUI.app");
+        let live_app = env.system_applications_dir.join("Commander.app");
         let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
         verifier.running.store(true, Ordering::SeqCst);
 
@@ -2672,7 +2901,7 @@ mod tests {
         let (base_url, server) = spawn_archive_server(router).await;
         let requests = Arc::new(AtomicUsize::new(0));
         let fetcher = LocalHttpTestFetcher { base_url, requests };
-        let live_app = env.system_applications_dir.join("Conn GPUI.app");
+        let live_app = env.system_applications_dir.join("Commander.app");
         let verifier = Arc::new(FakeVerifier::new(live_app));
 
         // 1. Redirect refused & secret query param never leaked in error.
@@ -2732,7 +2961,7 @@ mod tests {
         let cases: &[(&str, ZipBuilder)] = &[
             ("path_traversal", |zip| {
                 zip.start_file(
-                    "Conn GPUI.app/Contents/../../escape.txt",
+                    "Commander.app/Contents/../../escape.txt",
                     SimpleFileOptions::default(),
                 )
                 .unwrap();
@@ -2740,7 +2969,7 @@ mod tests {
             }),
             ("escaping_relative_symlink", |zip| {
                 zip.add_symlink(
-                    "Conn GPUI.app/Contents/evil_link",
+                    "Commander.app/Contents/evil_link",
                     "../../etc/passwd",
                     SimpleFileOptions::default(),
                 )
@@ -2748,7 +2977,7 @@ mod tests {
             }),
             ("absolute_symlink", |zip| {
                 zip.add_symlink(
-                    "Conn GPUI.app/Contents/abs_link",
+                    "Commander.app/Contents/abs_link",
                     "/etc/passwd",
                     SimpleFileOptions::default(),
                 )
@@ -2756,13 +2985,13 @@ mod tests {
             }),
             ("chained_escaping_symlink", |zip| {
                 zip.add_symlink(
-                    "Conn GPUI.app/Contents/link_a",
+                    "Commander.app/Contents/link_a",
                     "sub/link_b",
                     SimpleFileOptions::default(),
                 )
                 .unwrap();
                 zip.add_symlink(
-                    "Conn GPUI.app/Contents/sub/link_b",
+                    "Commander.app/Contents/sub/link_b",
                     "../../../outside",
                     SimpleFileOptions::default(),
                 )
@@ -2772,25 +3001,25 @@ mod tests {
                 // Each individual symlink stays lexically inside the bundle, but resolving
                 // `link_a -> sub/link_b/..` follows `sub/link_b -> ..` (Contents) then `..` (app_root).
                 zip.start_file(
-                    "Conn GPUI.app/Contents/Info.plist",
+                    "Commander.app/Contents/Info.plist",
                     SimpleFileOptions::default(),
                 )
                 .unwrap();
                 zip.write_all(b"<plist/>").unwrap();
                 zip.start_file(
-                    "Conn GPUI.app/Contents/MacOS/conn-app",
+                    "Commander.app/Contents/MacOS/conn-app",
                     SimpleFileOptions::default().unix_permissions(0o755),
                 )
                 .unwrap();
                 zip.write_all(b"bin").unwrap();
                 zip.add_symlink(
-                    "Conn GPUI.app/Contents/sub/link_b",
+                    "Commander.app/Contents/sub/link_b",
                     "..",
                     SimpleFileOptions::default(),
                 )
                 .unwrap();
                 zip.add_symlink(
-                    "Conn GPUI.app/Contents/link_a",
+                    "Commander.app/Contents/link_a",
                     "sub/link_b/..",
                     SimpleFileOptions::default(),
                 )
@@ -2798,7 +3027,7 @@ mod tests {
             }),
             ("appledouble_macosx", |zip| {
                 zip.start_file(
-                    "__MACOSX/Conn GPUI.app/._Info.plist",
+                    "__MACOSX/Commander.app/._Info.plist",
                     SimpleFileOptions::default(),
                 )
                 .unwrap();
@@ -2869,7 +3098,7 @@ mod tests {
             requests: Arc::new(AtomicUsize::new(0)),
         };
 
-        let live_app = env.system_applications_dir.join("Conn GPUI.app");
+        let live_app = env.system_applications_dir.join("Commander.app");
         let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
 
         // Install v1 cleanly.
@@ -2953,7 +3182,7 @@ mod tests {
             requests: Arc::new(AtomicUsize::new(0)),
         };
 
-        let live_app = env.system_applications_dir.join("Conn GPUI.app");
+        let live_app = env.system_applications_dir.join("Commander.app");
         let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
 
         // 1. Install v1 cleanly.
@@ -3040,7 +3269,7 @@ mod tests {
             "rollback retention must keep at most 1 prior copy"
         );
         let retained_exec =
-            fs::read_to_string(rollback_slots[0].join("Conn GPUI.app/Contents/MacOS/conn-app"))
+            fs::read_to_string(rollback_slots[0].join("Commander.app/Contents/MacOS/conn-app"))
                 .unwrap();
         assert!(
             retained_exec.contains(COMMIT_V2),
@@ -3060,7 +3289,7 @@ mod tests {
             requests: Arc::clone(&requests),
         };
         let verifier = Arc::new(FakeVerifier::new(
-            env.system_applications_dir.join("Conn GPUI.app"),
+            env.system_applications_dir.join("Commander.app"),
         ));
 
         let err = run_with_deps(
@@ -3213,7 +3442,7 @@ mod tests {
             .user_home_dir
             .as_ref()
             .unwrap()
-            .join("Applications/Conn GPUI.app");
+            .join("Applications/Commander.app");
         let verifier = Arc::new(FakeVerifier::new(user_apps_app.clone()));
 
         // Order expects CEF binding, archive lacks CEF plist keys -> VERIFY_FAILED.
@@ -3292,12 +3521,12 @@ mod tests {
                         .compression_method(CompressionMethod::Deflated)
                         .unix_permissions(0o755);
 
-                    zip.add_directory("Conn GPUI.app/", dir_opts).unwrap();
-                    zip.add_directory("Conn GPUI.app/Contents/", dir_opts)
+                    zip.add_directory("Commander.app/", dir_opts).unwrap();
+                    zip.add_directory("Commander.app/Contents/", dir_opts)
                         .unwrap();
-                    zip.add_directory("Conn GPUI.app/Contents/MacOS/", dir_opts)
+                    zip.add_directory("Commander.app/Contents/MacOS/", dir_opts)
                         .unwrap();
-                    zip.add_directory("Conn GPUI.app/Contents/Resources/", dir_opts)
+                    zip.add_directory("Commander.app/Contents/Resources/", dir_opts)
                         .unwrap();
 
                     let mut plist = build_info_plist("com.nckrtl.conn", "0.5.0", COMMIT_V1, None);
@@ -3315,22 +3544,22 @@ mod tests {
                             );
                         }
                     }
-                    zip.start_file("Conn GPUI.app/Contents/Info.plist", file_opts)
+                    zip.start_file("Commander.app/Contents/Info.plist", file_opts)
                         .unwrap();
                     zip.write_all(plist.as_bytes()).unwrap();
-                    zip.start_file("Conn GPUI.app/Contents/MacOS/conn-app", exec_opts)
+                    zip.start_file("Commander.app/Contents/MacOS/conn-app", exec_opts)
                         .unwrap();
                     zip.write_all(b"#!/bin/sh\necho v1\n").unwrap();
                     for helper in ApprovedMacApp::Commander.expected_helpers() {
                         zip.start_file(
-                            format!("Conn GPUI.app/{}", helper.relative_path()),
+                            format!("Commander.app/{}", helper.relative_path()),
                             exec_opts,
                         )
                         .unwrap();
                         zip.write_all(b"helper").unwrap();
                     }
                     if let Some(bytes) = icon_bytes {
-                        zip.start_file("Conn GPUI.app/Contents/Resources/Conn.icns", file_opts)
+                        zip.start_file("Commander.app/Contents/Resources/Conn.icns", file_opts)
                             .unwrap();
                         zip.write_all(bytes).unwrap();
                     }
@@ -3412,7 +3641,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let env = test_env(&dir);
-        let live_app = env.system_applications_dir.join("Conn GPUI.app");
+        let live_app = env.system_applications_dir.join("Commander.app");
         let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
 
         for (label, file, bytes, sha, expected_code) in [
@@ -4245,6 +4474,411 @@ mod tests {
             b"icns-orbit-v1"
         );
 
+        server.abort();
+    }
+
+    // ---- Rename transition: `Conn GPUI.app` -> `Commander.app` (drop with the legacy names) ----
+
+    const LEGACY_APP: &str = orbit_proto::macos_signing::LEGACY_CONN_GPUI_BUNDLE_NAME;
+
+    async fn serve_release_zips(
+        zips: Vec<(&'static str, Vec<u8>)>,
+    ) -> (
+        LocalHttpTestFetcher,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let mut router = Router::new();
+        for (route, bytes) in zips {
+            let payload = Arc::new(bytes);
+            router = router.route(
+                route,
+                get(move || {
+                    let body = (*payload).clone();
+                    async move { (StatusCode::OK, body) }
+                }),
+            );
+        }
+        let (base_url, server) = spawn_archive_server(router).await;
+        let requests = Arc::new(AtomicUsize::new(0));
+        let fetcher = LocalHttpTestFetcher {
+            base_url,
+            requests: Arc::clone(&requests),
+        };
+        (fetcher, requests, server)
+    }
+
+    /// Simulates a host a pre-transition Technician managed: a verified `Conn GPUI.app` beside the
+    /// primary destination plus an install record naming that exact legacy path.
+    fn seed_managed_legacy_install(env: &InstallEnv, commit: &str) -> PathBuf {
+        let legacy_app = env.system_applications_dir.join(LEGACY_APP);
+        seed_bundle_at(&legacy_app, LEGACY_APP, commit);
+        let record = InstalledAppRecord {
+            app: ApprovedMacApp::Commander,
+            source_commit: commit.into(),
+            release_version: "0.4.0".into(),
+            archive_sha256: "0".repeat(64),
+            install_path: legacy_app.to_str().unwrap().to_owned(),
+            install_scope: MacAppInstallScope::Applications,
+            installed_at: Utc::now(),
+        };
+        orbit_atomic_file::publish_file(
+            &env.receipt_path(ApprovedMacApp::Commander),
+            &serde_json::to_vec_pretty(&record).unwrap(),
+            0o600,
+        )
+        .unwrap();
+        legacy_app
+    }
+
+    /// Materializes a Commander bundle (from a `root`-rooted release ZIP) at `dest`.
+    fn seed_bundle_at(dest: &Path, root: &str, commit: &str) {
+        let scratch = tempfile::tempdir().unwrap();
+        let (zip, _) = build_commander_zip_rooted(root, "0.4.0", commit, None, false);
+        let archive = scratch.path().join("seed.zip");
+        fs::write(&archive, zip).unwrap();
+        let staged = extract_hardened_app_zip(
+            &archive,
+            &scratch.path().join("x"),
+            ApprovedMacApp::Commander,
+        )
+        .unwrap();
+        fs::rename(staged, dest).unwrap();
+    }
+
+    fn main_exec_text(app: &Path) -> String {
+        fs::read_to_string(app.join("Contents/MacOS/conn-app")).unwrap()
+    }
+
+    fn hidden_siblings(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+            .filter(|name| name.starts_with(".orbit-app-"))
+            .collect()
+    }
+
+    fn read_record(env: &InstallEnv) -> InstalledAppRecord {
+        read_installed_record(&env.receipt_path(ApprovedMacApp::Commander)).expect("record")
+    }
+
+    /// (a) A new Hub's `Commander.app` payload and (b) a legacy Hub's `Conn GPUI.app` payload both
+    /// install at the primary `Commander.app` destination; any other root is still refused.
+    #[tokio::test]
+    async fn installs_commander_app_and_legacy_conn_gpui_app_payloads_at_commander_app() {
+        let cef = sample_cef_binding();
+        let (new_zip, new_sha) =
+            build_commander_zip_rooted("Commander.app", "0.5.0", COMMIT_V1, Some(&cef), true);
+        let (legacy_zip, legacy_sha) =
+            build_commander_zip_rooted(LEGACY_APP, "0.5.1", COMMIT_V2, Some(&cef), true);
+        let new_len = new_zip.len() as u64;
+        let legacy_len = legacy_zip.len() as u64;
+        let (fetcher, _requests, server) =
+            serve_release_zips(vec![("/new.zip", new_zip), ("/legacy.zip", legacy_zip)]).await;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let env = test_env(&tmp);
+        let live_app = env.system_applications_dir.join("Commander.app");
+        let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
+
+        // (a) New Hub + updated Technician.
+        let order = make_order(
+            "0.5.0",
+            COMMIT_V1,
+            new_len,
+            &new_sha,
+            Some(cef.clone()),
+            "new.zip",
+        );
+        let out = run_with_deps(
+            &env,
+            &fetcher,
+            verifier.clone(),
+            &serde_json::to_value(&order).unwrap(),
+            &RunControls::default(),
+        )
+        .await
+        .expect("Commander.app payload installs");
+        let receipt: AppInstallReceipt = serde_json::from_value(out).unwrap();
+        assert_eq!(receipt.install_path, live_app.to_str().unwrap());
+        assert!(main_exec_text(&live_app).contains(COMMIT_V1));
+
+        // (b) Legacy Hub payload during the transition: installed as Commander.app, never as
+        // `Conn GPUI.app`, replacing the managed Commander.app with rollback.
+        let order = make_order(
+            "0.5.1",
+            COMMIT_V2,
+            legacy_len,
+            &legacy_sha,
+            Some(cef),
+            "legacy.zip",
+        );
+        let out = run_with_deps(
+            &env,
+            &fetcher,
+            verifier,
+            &serde_json::to_value(&order).unwrap(),
+            &RunControls::default(),
+        )
+        .await
+        .expect("legacy Conn GPUI.app payload installs during the rename transition");
+        let receipt: AppInstallReceipt = serde_json::from_value(out).unwrap();
+        assert_eq!(receipt.install_path, live_app.to_str().unwrap());
+        assert_eq!(receipt.previous_commit.as_deref(), Some(COMMIT_V1));
+        assert!(main_exec_text(&live_app).contains(COMMIT_V2));
+        assert!(!env.system_applications_dir.join(LEGACY_APP).exists());
+        assert!(hidden_siblings(&env.system_applications_dir).is_empty());
+        server.abort();
+
+        // Every other root, and archives mixing roots, are refused at extraction.
+        for bad_root in [
+            "Commander Dev.app",
+            "commander.app",
+            "Conn.app",
+            "Conn Server.app",
+        ] {
+            let scratch = tempfile::tempdir().unwrap();
+            let (zip, _) = build_commander_zip_rooted(bad_root, "0.5.0", COMMIT_V1, None, false);
+            let archive = scratch.path().join("a.zip");
+            fs::write(&archive, zip).unwrap();
+            let err = extract_hardened_app_zip(
+                &archive,
+                &scratch.path().join("x"),
+                ApprovedMacApp::Commander,
+            )
+            .expect_err(bad_root);
+            assert_eq!(err.code(), error_code::ARCHIVE_INVALID, "{bad_root}");
+        }
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut mixed, _) =
+            build_commander_zip_rooted(LEGACY_APP, "0.5.0", COMMIT_V1, None, false);
+        {
+            let mut writer = ZipWriter::new_append(Cursor::new(&mut mixed)).unwrap();
+            writer
+                .start_file(
+                    "Commander.app/Contents/extra.txt",
+                    SimpleFileOptions::default(),
+                )
+                .unwrap();
+            writer.write_all(b"x").unwrap();
+            writer.finish().unwrap();
+        }
+        let archive = scratch.path().join("mixed.zip");
+        fs::write(&archive, mixed).unwrap();
+        let err = extract_hardened_app_zip(
+            &archive,
+            &scratch.path().join("x"),
+            ApprovedMacApp::Commander,
+        )
+        .expect_err("mixed roots");
+        assert_eq!(err.code(), error_code::ARCHIVE_INVALID);
+        // Legacy names are Commander-only.
+        assert!(
+            ApprovedMacApp::Station
+                .transition_legacy_app_names()
+                .is_empty()
+        );
+    }
+
+    /// (c) A verified managed `/Applications/Conn GPUI.app` upgrades to `/Applications/Commander.app`:
+    /// one `com.nckrtl.conn` bundle remains, the record moves, the legacy bundle becomes the
+    /// rollback copy, and a post-swap failure restores the legacy app untouched.
+    #[tokio::test]
+    async fn upgrades_verified_managed_legacy_conn_gpui_app_with_rollback() {
+        let cef = sample_cef_binding();
+        let (zip, sha) =
+            build_commander_zip_rooted("Commander.app", "0.5.0", COMMIT_V2, Some(&cef), false);
+        let zip_len = zip.len() as u64;
+        let (fetcher, _requests, server) = serve_release_zips(vec![("/v2.zip", zip)]).await;
+        let order = make_order("0.5.0", COMMIT_V2, zip_len, &sha, Some(cef), "v2.zip");
+        let params = serde_json::to_value(&order).unwrap();
+
+        // Rollback: post-swap verification fails -> legacy app restored, no Commander.app,
+        // record still names the legacy path.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let env = test_env(&tmp);
+            let legacy_app = seed_managed_legacy_install(&env, COMMIT_V1);
+            let live_app = env.system_applications_dir.join("Commander.app");
+            let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
+            verifier
+                .fail_live_verify_after_swap
+                .store(true, Ordering::SeqCst);
+            let err = run_with_deps(&env, &fetcher, verifier, &params, &RunControls::default())
+                .await
+                .expect_err("post-swap verify failure must roll back");
+            assert_eq!(err.code(), error_code::VERIFY_FAILED);
+            assert!(!live_app.exists(), "new Commander.app must be withdrawn");
+            assert!(main_exec_text(&legacy_app).contains(COMMIT_V1));
+            assert_eq!(read_record(&env).install_path, legacy_app.to_str().unwrap());
+            assert!(hidden_siblings(&env.system_applications_dir).is_empty());
+        }
+
+        // Upgrade succeeds.
+        let tmp = tempfile::tempdir().unwrap();
+        let env = test_env(&tmp);
+        let legacy_app = seed_managed_legacy_install(&env, COMMIT_V1);
+        let live_app = env.system_applications_dir.join("Commander.app");
+        let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
+        let out = run_with_deps(
+            &env,
+            &fetcher,
+            verifier.clone(),
+            &params,
+            &RunControls::default(),
+        )
+        .await
+        .expect("managed legacy Conn GPUI.app upgrades to Commander.app");
+        let receipt: AppInstallReceipt = serde_json::from_value(out).unwrap();
+        assert_eq!(receipt.outcome, AppInstallOutcome::Installed);
+        assert_eq!(receipt.install_path, live_app.to_str().unwrap());
+        assert_eq!(receipt.previous_commit.as_deref(), Some(COMMIT_V1));
+        assert!(main_exec_text(&live_app).contains(COMMIT_V2));
+        assert!(!legacy_app.exists(), "legacy Conn GPUI.app must be retired");
+        assert_eq!(read_record(&env).install_path, live_app.to_str().unwrap());
+        assert!(hidden_siblings(&env.system_applications_dir).is_empty());
+        // The legacy bundle was identity-verified before it was retired.
+        assert!(
+            verifier
+                .verify_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(path, deep)| path == &legacy_app && *deep)
+        );
+        // Retained as the single rollback copy under its legacy name.
+        let slots: Vec<PathBuf> = fs::read_dir(env.rollback_app_root(ApprovedMacApp::Commander))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(slots.len(), 1);
+        assert!(main_exec_text(&slots[0].join(LEGACY_APP)).contains(COMMIT_V1));
+
+        // Replay is unchanged and leaves the host alone.
+        let out = run_with_deps(&env, &fetcher, verifier, &params, &RunControls::default())
+            .await
+            .expect("replay");
+        let receipt: AppInstallReceipt = serde_json::from_value(out).unwrap();
+        assert_eq!(receipt.outcome, AppInstallOutcome::Unchanged);
+        server.abort();
+    }
+
+    /// (c) Unrelated apps are never overwritten or deleted at either path.
+    #[tokio::test]
+    async fn refuses_to_replace_or_delete_unrelated_apps_at_commander_or_legacy_path() {
+        let cef = sample_cef_binding();
+        let (zip, sha) =
+            build_commander_zip_rooted("Commander.app", "0.5.0", COMMIT_V2, Some(&cef), false);
+        let zip_len = zip.len() as u64;
+        let (fetcher, requests, server) = serve_release_zips(vec![("/v2.zip", zip)]).await;
+        let params = serde_json::to_value(make_order(
+            "0.5.0",
+            COMMIT_V2,
+            zip_len,
+            &sha,
+            Some(cef),
+            "v2.zip",
+        ))
+        .unwrap();
+
+        // 1. Foreign app at /Applications/Commander.app (not managed): refused before download.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let env = test_env(&tmp);
+            let live_app = env.system_applications_dir.join("Commander.app");
+            fs::create_dir_all(live_app.join("Contents")).unwrap();
+            fs::write(
+                live_app.join("Contents/marker"),
+                b"someone else's Commander",
+            )
+            .unwrap();
+            let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
+            verifier
+                .foreign_paths
+                .lock()
+                .unwrap()
+                .push(live_app.clone());
+            let before = requests.load(Ordering::SeqCst);
+            let err = run_with_deps(&env, &fetcher, verifier, &params, &RunControls::default())
+                .await
+                .expect_err("unrelated Commander.app must not be replaced");
+            assert_eq!(err.code(), error_code::POLICY_VIOLATION);
+            assert_eq!(requests.load(Ordering::SeqCst), before, "no download");
+            assert_eq!(
+                fs::read(live_app.join("Contents/marker")).unwrap(),
+                b"someone else's Commander"
+            );
+        }
+
+        // 2. Unmanaged `Conn GPUI.app` (no record) is left untouched; install proceeds.
+        // 3. Managed record but the legacy bundle fails identity verification: left untouched.
+        for managed in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let env = test_env(&tmp);
+            let legacy_app = if managed {
+                seed_managed_legacy_install(&env, COMMIT_V1)
+            } else {
+                let path = env.system_applications_dir.join(LEGACY_APP);
+                seed_bundle_at(&path, LEGACY_APP, COMMIT_V1);
+                path
+            };
+            let live_app = env.system_applications_dir.join("Commander.app");
+            let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
+            if managed {
+                verifier
+                    .foreign_paths
+                    .lock()
+                    .unwrap()
+                    .push(legacy_app.clone());
+            }
+            run_with_deps(&env, &fetcher, verifier, &params, &RunControls::default())
+                .await
+                .unwrap_or_else(|err| panic!("install (managed={managed}): {err:?}"));
+            assert!(main_exec_text(&live_app).contains(COMMIT_V2));
+            assert!(
+                main_exec_text(&legacy_app).contains(COMMIT_V1),
+                "unverified or unmanaged legacy app must not be deleted (managed={managed})"
+            );
+            assert!(hidden_siblings(&env.system_applications_dir).is_empty());
+        }
+
+        // 4. A symlink at the legacy path is never followed or removed.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let env = test_env(&tmp);
+            let target = tmp.path().join("elsewhere.app");
+            fs::create_dir_all(&target).unwrap();
+            let legacy_app = seed_managed_legacy_install(&env, COMMIT_V1);
+            fs::remove_dir_all(&legacy_app).unwrap();
+            std::os::unix::fs::symlink(&target, &legacy_app).unwrap();
+            let live_app = env.system_applications_dir.join("Commander.app");
+            let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
+            run_with_deps(&env, &fetcher, verifier, &params, &RunControls::default())
+                .await
+                .expect("install proceeds");
+            assert!(
+                fs::symlink_metadata(&legacy_app)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert!(target.is_dir());
+        }
+
+        // 5. A verified (identity-matching) but unmanaged Commander.app is a prior copy of this
+        //    app and is replaced with rollback.
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let env = test_env(&tmp);
+            let live_app = env.system_applications_dir.join("Commander.app");
+            seed_bundle_at(&live_app, "Commander.app", COMMIT_V1);
+            let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
+            run_with_deps(&env, &fetcher, verifier, &params, &RunControls::default())
+                .await
+                .expect("verified Commander.app is replaced");
+            assert!(main_exec_text(&live_app).contains(COMMIT_V2));
+        }
         server.abort();
     }
 }

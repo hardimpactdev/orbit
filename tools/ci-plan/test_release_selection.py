@@ -550,6 +550,10 @@ class ScenarioTests(unittest.TestCase):
                            {TECHNICIAN_LINUX, TECHNICIAN_DARWIN})
         self.assertSelects(select("crates/dns/tests/standalone.rs"), set())
 
+    def test_broker_handoff_selects_the_hub_and_technicians(self):
+        # The Hub runs the handoff in-process for a local agentless broker; the Technician runs it on managed nodes.
+        self.assertSelects(select("crates/broker-handoff/src/lib.rs"), HUB_AND_TECHNICIANS, HUB_AND_TECHNICIANS)
+
     def test_shared_runtime_selects_its_real_dependents(self):
         self.assertSelects(select("crates/proto/src/lib.rs"), HUB_AND_TECHNICIANS, HUB_AND_TECHNICIANS)
         # The wire types both products build: the Hub, the agent (through orbit-proto), Station and both
@@ -760,6 +764,37 @@ class StationLinuxOfflineTests(unittest.TestCase):
         # A check-coverage fallback alone (every check, warm) is no release input.
         self.assertFalse(rs._station_verdict(rs.Result(), [], surfaces.Selection(full=["no check"]))["selected"])
         self.assertEqual(rs.STATION_WORKFLOWS, (".github/workflows/conn-server-release.yml",))
+
+
+class RehearsalSwitchTests(unittest.TestCase):
+    """builds-rehearsal is its own switch: the production release a main push would make follows
+    builds-main alone, whatever the rehearsal switch says."""
+
+    PATH = ".github/workflows/station-linux.yml"  # placed without Cargo, and selects the Linux Station
+
+    def select_with(self, main, rehearsal):
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            switches = Path(folder) / "publishing.json"
+            switches.write_text(json.dumps({"builds-main": main, "builds-rehearsal": rehearsal,
+                                            "static-php": False, "core-yaml-nightly": False}))
+            with mock.patch.object(rs.publishing, "FILE", switches):
+                return rs.select(ROOT, [self.PATH])
+
+    def test_rehearsal_on_with_builds_main_off_releases_nothing_to_production(self):
+        result = self.select_with(main=False, rehearsal=True)
+        self.assertEqual(result["uncertainties"], [])
+        self.assertTrue(result["station_linux"]["selected"])
+        self.assertFalse(result["current_publish"])
+        self.assertNotIn(STATION_LINUX, result["current_releases"])
+
+    def test_the_rehearsal_switch_never_changes_the_production_selection(self):
+        for main in (True, False):
+            with self.subTest(builds_main=main):
+                off, on = self.select_with(main, False), self.select_with(main, True)
+                for key in ("current_releases", "current_publish", "artifacts", "station_linux"):
+                    self.assertEqual(off[key], on[key], key)
+                self.assertEqual(STATION_LINUX in on["current_releases"], main)
 
 
 @real_graph

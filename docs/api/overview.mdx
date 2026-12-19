@@ -260,6 +260,12 @@ HTTP commands and MCP tool calls share the same Activity input rules. Each comma
 | [`route:destroy`](/api/route/destroy) | `DELETE /api/v1/routes/{route}` | Withdraw a Route from the web proxy and delete it. |
 | [`route:converge`](/api/route/converge) | `POST /api/v1/routes/converge` | Run a web proxy converge for every Route served by a node. |
 
+### Annotations
+
+| Endpoint | Method & Path | Summary |
+| --- | --- | --- |
+| [`annotation:resolve-target`](/api/annotations/resolve-target) | `POST /api/v1/annotations/resolve-target` | Resolve a captured HTTPS origin to the Project and Instance the caller may annotate. HTTP only. |
+
 ### Databases
 
 | Endpoint | Method & Path | Summary |

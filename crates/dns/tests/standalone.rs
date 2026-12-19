@@ -1,4 +1,5 @@
-//! The `orbit-dns` executable on loopback: a temporary zone file, a port the kernel picks, and upstreams the test
+//! The `orbit-dns` executable on loopback: a temporary zone file, ports the kernel picks (`127.0.0.2` and `127.0.0.3`
+//! stand in for a LAN address), and upstreams the test
 //! owns (a fake resolver on loopback, a closed port, or an injected `resolv.conf`). Nothing here reads the host's
 //! `/run/systemd/resolve/resolv.conf` or reaches a public resolver.
 //!
@@ -60,17 +61,18 @@ impl Drop for Server {
 }
 
 impl Server {
+    /// The server on `127.0.0.1` and ports the kernel picks, once it serves its first address.
     fn start(zone: &Path, extra: &[&str]) -> Self {
+        let mut server = Self::spawn(zone, 0, extra);
+        server.port = server.serving().port();
+        server
+    }
+
+    /// The server on `127.0.0.1` and `port` (0: the kernel picks one per address), before it serves.
+    fn spawn(zone: &Path, port: u16, extra: &[&str]) -> Self {
         let mut child = Command::new(BIN)
-            .args([
-                "--zone",
-                zone.to_str().unwrap(),
-                "--listen",
-                "127.0.0.1",
-                "--port",
-                "0",
-            ])
-            .args(["--poll-interval-ms", "20"])
+            .args(["--zone", zone.to_str().unwrap(), "--listen", "127.0.0.1"])
+            .args(["--port", &port.to_string(), "--poll-interval-ms", "20"])
             .args(extra)
             .env("RUST_LOG", "info")
             .stdout(Stdio::null())
@@ -86,21 +88,20 @@ impl Server {
                 }
             }
         });
-        let mut server = Self {
-            child,
-            lines,
-            port: 0,
-        };
-        let serving = server.wait_for("private DNS serving");
-        let address = serving
+        Self { child, lines, port }
+    }
+
+    /// The address of the next listener the server logs as serving.
+    fn serving(&self) -> SocketAddr {
+        self.wait_for("private DNS serving")
             .split("address=")
             .nth(1)
             .unwrap()
             .split_whitespace()
             .next()
-            .unwrap();
-        server.port = address.parse::<SocketAddr>().unwrap().port();
-        server
+            .unwrap()
+            .parse()
+            .unwrap()
     }
 
     /// The next logged line containing `needle`.
@@ -125,11 +126,13 @@ fn question(name: &str, kind: RecordType) -> Vec<u8> {
 }
 
 fn ask_udp_from(from: &str, port: u16, name: &str, kind: RecordType) -> Message {
+    ask_udp_at(from, SocketAddr::from(([127, 0, 0, 1], port)), name, kind)
+}
+
+fn ask_udp_at(from: &str, to: SocketAddr, name: &str, kind: RecordType) -> Message {
     let socket = UdpSocket::bind((from, 0)).unwrap();
     socket.set_read_timeout(Some(WAIT)).unwrap();
-    socket
-        .send_to(&question(name, kind), ("127.0.0.1", port))
-        .unwrap();
+    socket.send_to(&question(name, kind), to).unwrap();
     let mut buffer = [0u8; 4096];
     let read = socket.recv(&mut buffer).unwrap();
     Message::from_vec(&buffer[..read]).unwrap()
@@ -140,7 +143,11 @@ fn ask(port: u16, name: &str, kind: RecordType) -> Message {
 }
 
 fn ask_tcp(port: u16, name: &str, kind: RecordType) -> Message {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    ask_tcp_at(SocketAddr::from(([127, 0, 0, 1], port)), name, kind)
+}
+
+fn ask_tcp_at(to: SocketAddr, name: &str, kind: RecordType) -> Message {
+    let mut stream = TcpStream::connect(to).unwrap();
     stream.set_read_timeout(Some(WAIT)).unwrap();
     let query = question(name, kind);
     stream
@@ -348,6 +355,137 @@ fn no_answering_upstream_is_servfail() {
     );
     let reply = ask_tcp(server.port, "example.com.", RecordType::A);
     assert_eq!(reply.metadata.response_code, ResponseCode::ServFail);
+    drop(server);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A loopback port free on UDP and TCP when it is picked.
+fn free_port() -> u16 {
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = udp.local_addr().unwrap().port();
+    drop(std::net::TcpListener::bind(("127.0.0.1", port)).unwrap());
+    port
+}
+
+#[test]
+fn serves_the_wireguard_and_lan_addresses_over_udp_and_tcp() {
+    let dir = temp_dir("lan");
+    let zone = dir.join("dns.json");
+    publish(
+        &zone,
+        &ZONE.replace(
+            r#""listen":"10.6.0.1""#,
+            r#""listen":"10.6.0.1","lan":"127.0.0.2""#,
+        ),
+    );
+    let server = Server::spawn(&zone, 0, &[]);
+    let (mut wireguard, mut lan) = (None, None);
+    for _ in 0..2 {
+        let address = server.serving();
+        match address.ip().to_string().as_str() {
+            "127.0.0.1" => wireguard = Some(address),
+            "127.0.0.2" => lan = Some(address),
+            other => panic!("serving an unexpected address {other}"),
+        }
+    }
+    let (wireguard, lan) = (wireguard.unwrap(), lan.unwrap());
+    for at in [wireguard, lan] {
+        for reply in [
+            ask_udp_at("127.0.0.1", at, "gateway.orbit.", RecordType::A),
+            ask_tcp_at(at, "gateway.orbit.", RecordType::A),
+        ] {
+            assert!(reply.metadata.authoritative);
+            assert_eq!(addresses(&reply), vec![("10.6.0.2".to_string(), 30)]);
+        }
+    }
+
+    // Without `lan` the LAN listener is retired; the WireGuard one serves the new zone.
+    publish(&zone, &ZONE.replace("gateway.orbit", "docs.orbit"));
+    server.wait_for("zone loaded");
+    let retired = server.wait_for("private DNS retired");
+    assert!(retired.contains(&format!("address={lan}")), "{retired}");
+    let refused = TcpStream::connect(lan).unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+    assert_eq!(
+        addresses(&ask_tcp_at(wireguard, "docs.orbit.", RecordType::A)),
+        vec![("10.6.0.2".to_string(), 30)]
+    );
+    drop(server);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_lan_bind_failure_keeps_the_last_valid_config() {
+    let dir = temp_dir("lan-busy");
+    let zone = dir.join("dns.json");
+    publish(&zone, ZONE);
+    let port = free_port();
+    let server = Server::spawn(&zone, port, &[]);
+    assert_eq!(server.serving().port(), port);
+
+    // A listening TCP socket on the LAN address and the server's port: its bind fails, whatever SO_REUSEADDR says.
+    let _busy = std::net::TcpListener::bind(("127.0.0.3", port)).unwrap();
+    let docs = ZONE.replace("gateway.orbit", "docs.orbit");
+    publish(
+        &zone,
+        &docs.replace(
+            r#""listen":"10.6.0.1""#,
+            r#""listen":"10.6.0.1","lan":"127.0.0.3""#,
+        ),
+    );
+    let failed = server.wait_for("private DNS listen failed");
+    assert!(failed.contains("keeping the last valid config"), "{failed}");
+    for reply in [
+        ask(port, "gateway.orbit.", RecordType::A),
+        ask_tcp(port, "gateway.orbit.", RecordType::A),
+    ] {
+        assert_eq!(addresses(&reply), vec![("10.6.0.2".to_string(), 30)]);
+    }
+
+    // The next change of the file, without `lan`, loads.
+    publish(&zone, &docs);
+    server.wait_for("zone loaded");
+    assert_eq!(
+        addresses(&ask(port, "docs.orbit.", RecordType::A)),
+        vec![("10.6.0.2".to_string(), 30)]
+    );
+    assert!(
+        server
+            .lines
+            .try_iter()
+            .all(|line| !line.contains("private DNS serving")),
+        "the first listener throughout"
+    );
+    drop(server);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reloads_offline_with_no_upstream_reachable() {
+    let dir = temp_dir("offline");
+    let zone = dir.join("dns.json");
+    publish(&zone, ZONE);
+    let closed = UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .to_string();
+    let server = Server::start(
+        &zone,
+        &["--upstream", &closed, "--upstream-timeout-ms", "300"],
+    );
+    publish(&zone, &ZONE.replace("gateway.orbit", "docs.orbit"));
+    server.wait_for("zone loaded");
+    assert_eq!(
+        addresses(&ask(server.port, "docs.orbit.", RecordType::A)),
+        vec![("10.6.0.2".to_string(), 30)]
+    );
+    assert_eq!(
+        ask_tcp(server.port, "gateway.orbit.", RecordType::A)
+            .metadata
+            .response_code,
+        ResponseCode::ServFail
+    );
     drop(server);
     let _ = fs::remove_dir_all(&dir);
 }

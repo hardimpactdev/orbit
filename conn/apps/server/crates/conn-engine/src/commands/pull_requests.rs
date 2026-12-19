@@ -120,11 +120,17 @@ pub(super) fn thread_pull_request_sync(tx: &mut Tx<'_>, command: Value) -> Outco
         && tx.thread_latest_sequence(&thread_id)?
             > command["snapshotSequence"].as_u64().unwrap_or(0);
     let same = |field: &str| thread.get(field).unwrap_or(&Value::Null) == &expected[field];
-    let changed = project.is_none_or(|p| p["workspaceRoot"] != expected["workspaceRoot"])
+    // A thread bound to its own folder needs no project row to work. Without one, the lookup
+    // had no project checkout to read, which is not a change of the thread: it is refused as
+    // such, after the thread's own revision guards.
+    let rowless_bound = project.is_none() && crate::directory::is_bound(&thread);
+    let changed = (!rowless_bound
+        && project.is_none_or(|p| p["workspaceRoot"] != expected["workspaceRoot"]))
         || newer
         || thread["projectId"] != command["projectId"]
         || !same("branch")
         || !same("worktreePath")
+        || !same_folder(&thread, expected)
         || !crate::pull_requests::linked_equal(
             thread.get("linkedPullRequest"),
             expected.get("linkedPullRequest"),
@@ -138,6 +144,12 @@ pub(super) fn thread_pull_request_sync(tx: &mut Tx<'_>, command: Value) -> Outco
             "Thread {thread_id} changed before pull request discovery."
         ));
     }
+    if rowless_bound {
+        return reject(format!(
+            "Thread {thread_id} works in its own folder and project {project_id} is not \
+             registered here, so it has no project checkout for pull request discovery."
+        ));
+    }
     let now = tx.now().to_owned();
     let updated = crate::pull_requests::decide_branch_sync(&thread, &command, &now);
     let cid = command["commandId"].as_str().map(str::to_owned);
@@ -147,6 +159,13 @@ pub(super) fn thread_pull_request_sync(tx: &mut Tx<'_>, command: Value) -> Outco
             .payload_instance(),
     )?;
     Ok(vec![])
+}
+
+/// Whether the lookup read the thread's own folder binding: both absent, or the same path. A
+/// write for a legacy thread names none; one for a bound thread names its folder.
+fn same_folder(thread: &Value, expected: &Value) -> bool {
+    let field = crate::directory::FOLDER_FIELD;
+    thread.get(field).unwrap_or(&Value::Null) == expected.get(field).unwrap_or(&Value::Null)
 }
 
 fn is_settled_or_archived(thread: &Value) -> bool {

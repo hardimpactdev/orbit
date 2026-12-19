@@ -8,14 +8,15 @@
 #   scripts/bundle-app.sh --unsigned-release --version <semver> --commit <40-hex-sha> [--cef-version <cef> --cef-archive-sha256 <64-hex> --cef-archive-bytes <int>] [--out <dir>] [--zip <archive.zip>]
 #   scripts/bundle-app.sh release --unsigned --version <semver> --commit <40-hex-sha> [--cef-version <cef> --cef-archive-sha256 <64-hex> --cef-archive-bytes <int>] [--out <dir>] [--zip <archive.zip>]
 #
-# Default mode signs the assembled `Conn GPUI.app` locally (`--timestamp=none`, no hardened
-# runtime). With `--install` (or `CONN_INSTALL_APPLICATIONS=1`), it installs the signed bundle
-# to `/Applications/Conn GPUI.app` so sandboxed macOS apps like Vault (`Vault --conn-bridge`)
+# Default mode signs the assembled bundle locally (`--timestamp=none`, no hardened runtime):
+# `Commander.app` for `release` and `Commander Dev.app` for `debug`, so release and dev bundles
+# never share a path. With `--install` (or `CONN_INSTALL_APPLICATIONS=1`), it installs the signed
+# bundle to `/Applications/<bundle>` so sandboxed macOS apps like Vault (`Vault --conn-bridge`)
 # can verify its code signature on disk. Override signing with `CONN_DEV_SIGNING_IDENTITY`
 # (`-` forces ad-hoc signing).
 #
 # Unsigned release assembly (`--unsigned-release` or `release --unsigned`) builds a clean,
-# unsigned `Conn GPUI.app` (`CFBundleIdentifier=com.nckrtl.conn`, URL scheme `conn`) in a fresh
+# unsigned `Commander.app` (`CFBundleIdentifier=com.nckrtl.conn`, URL scheme `conn`) in a fresh
 # staging tree for Orbit's `macos.app_sign` signing contract:
 #   - requires the `release` profile, an approved semver `--version`, and an exact 40-character
 #     lowercase hex `--commit`, and refuses `--install` or non-release `CONN_BUNDLE_ID`;
@@ -32,7 +33,7 @@
 #   - never runs `codesign` or `security` and guarantees no `Contents/_CodeSignature`;
 #   - normalizes Unix modes (`0755` dirs and approved executables, `0644` all other files) and
 #     rejects symlinks, AppleDouble/resource-fork entries, and disallowed nested bundles/dylibs;
-#   - writes `<out>/Conn GPUI.app` (default `target/release/unsigned`) and/or packages a clean
+#   - writes `<out>/Commander.app` (default `target/release/unsigned`) and/or packages a clean
 #     resource-fork-free ZIP at `--zip <archive.zip>` via
 #     `ditto -c -k --keepParent --norsrc --noextattr --noacl`.
 set -euo pipefail
@@ -210,17 +211,21 @@ BIN="$TARGET_DIR/$PROFILE/conn-app"
 if [[ ! -x "$BIN" && "$TARGET_DIR" != "$ROOT/target" && -x "$ROOT/target/$PROFILE/conn-app" ]]; then
   BIN="$ROOT/target/$PROFILE/conn-app"
 fi
-BUNDLE_NAME="Conn GPUI.app"
-APP="$ROOT/target/$PROFILE/$BUNDLE_NAME"
 TEAM_ID="${CONN_APPLE_TEAM_ID:-9SVJ4SYB9B}"
 
 if [[ "$PROFILE" == "release" ]]; then
   BUNDLE_ID="${CONN_BUNDLE_ID:-com.nckrtl.conn}"
+  DISPLAY_NAME="Commander"
   URL_SCHEME="conn"
 else
   BUNDLE_ID="${CONN_BUNDLE_ID:-com.nckrtl.conn.dev}"
+  DISPLAY_NAME="Commander Dev"
   URL_SCHEME="conn-dev"
 fi
+# The bundle directory follows the visible name: `Commander.app` (release, the name Orbit signs
+# and installs) or `Commander Dev.app` (debug).
+BUNDLE_NAME="${DISPLAY_NAME}.app"
+APP="$ROOT/target/$PROFILE/$BUNDLE_NAME"
 
 [[ -x "$BIN" ]] || { echo "missing $BIN; build conn-app first" >&2; exit 1; }
 
@@ -263,7 +268,8 @@ write_info_plist() {
 <dict>
   <key>CFBundleExecutable</key><string>conn-app</string>
   <key>CFBundleIdentifier</key><string>${BUNDLE_ID}</string>
-  <key>CFBundleName</key><string>Conn GPUI</string>
+  <key>CFBundleDisplayName</key><string>${DISPLAY_NAME}</string>
+  <key>CFBundleName</key><string>${DISPLAY_NAME}</string>
   <key>CFBundleIconFile</key><string>Conn</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${short_version}</string>
@@ -497,7 +503,7 @@ fi
 codesign --force --sign "$IDENTITY" --identifier "$BUNDLE_ID" --timestamp=none "$APP"
 
 if [[ "$INSTALL" == "1" ]]; then
-  DEST="/Applications/Conn GPUI.app"
+  DEST="/Applications/$BUNDLE_NAME"
   rm -rf "$DEST"
   ditto "$APP" "$DEST"
   echo "$DEST"

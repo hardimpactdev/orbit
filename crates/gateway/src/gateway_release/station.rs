@@ -16,7 +16,7 @@
 //!   dispatch time; raw SigV4 query signatures are NEVER persisted to SQLite (`operations`,
 //!   `operation_steps`, `activities`) or emitted in logs.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, Read as _};
 use std::path::{Component, Path, PathBuf};
@@ -26,6 +26,7 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use chrono::{DateTime, TimeDelta, Utc};
+use orbit_gateway_core::converge::{StationRollout, station_rollout};
 use orbit_gateway_core::db::{self, Status, activities::NewActivity};
 #[cfg(test)]
 use orbit_gateway_core::locks::ResourceKind;
@@ -42,6 +43,14 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::github::release::{Binary, CHECK_TIMEOUT, Download, Platform};
+
+/// The oldest Linux Station commit Hub may pin, mirror or roll back to: the merge of PR #540, the first `main`
+/// commit whose Conn Server carries the complete saved-folder reader and launch stack.
+///
+/// Station artifacts are commit-addressed, so the floor is a commit identity, never a version: a Station is at or
+/// above the floor only when its commit equals this one or descends from it on `refs/heads/main`. Conn Server's
+/// Cargo version (`0.7.7`) stays the same across rolling builds and never satisfies the floor on its own.
+pub(crate) const STATION_FLOOR_COMMIT: &str = "a89625ca6d5dfee7b1d223e574b3644ee67f89e4";
 
 /// Presigned GET URL validity window minted at `node.converge` dispatch time (35 minutes).
 pub(crate) const STATION_PRESIGN_TTL_SECS: u64 = 35 * 60;
@@ -62,6 +71,9 @@ const BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
 const BUSY_RETRY_DELAY: Duration = Duration::from_secs(30);
 /// Retry delay after a transient GitHub or S3 error.
 const SOURCE_ERROR_RETRY_DELAY: Duration = Duration::from_secs(60);
+/// Delay before re-reading a node whose Station rollout waits on the Technician: a deferred Conn
+/// Server, or a fresh report that cannot show the Station.
+const OBSERVE_RETRY_DELAY: Duration = Duration::from_secs(60);
 
 /// Process-local single-flight coordinator for background Linux Station sync & rollout.
 ///
@@ -170,6 +182,76 @@ static COORDINATOR: OnceLock<ReconcileCoordinator> = OnceLock::new();
 
 fn coordinator() -> &'static ReconcileCoordinator {
     COORDINATOR.get_or_init(ReconcileCoordinator::new)
+}
+
+/// Process-local floor verdicts per Station commit: whether it is [`STATION_FLOOR_COMMIT`] or descends from it on
+/// `refs/heads/main`. Ancestry on protected `main` is immutable, so a verdict never expires; only a definite answer
+/// is cached, never a lookup error.
+fn floor_verdicts() -> &'static Mutex<HashMap<String, bool>> {
+    static VERDICTS: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    VERDICTS.get_or_init(Mutex::default)
+}
+
+/// The known floor verdict for `commit`: `Some(true)` at or above [`STATION_FLOOR_COMMIT`], `Some(false)` below it,
+/// `None` when not yet verified.
+fn floor_verdict(commit: &str) -> Option<bool> {
+    if commit == STATION_FLOOR_COMMIT {
+        return Some(true);
+    }
+    floor_verdicts()
+        .lock()
+        .expect("station floor verdict lock")
+        .get(commit)
+        .copied()
+}
+
+fn record_floor_verdict(commit: &str, at_or_above: bool) {
+    floor_verdicts()
+        .lock()
+        .expect("station floor verdict lock")
+        .insert(commit.to_owned(), at_or_above);
+}
+
+/// Whether `commit` is at or above [`STATION_FLOOR_COMMIT`], asking `meets_floor` (commit ancestry on `main`) only
+/// when no verdict is cached, and caching a definite answer. A lookup error caches nothing.
+async fn check_floor<F, Fut>(commit: &str, meets_floor: &mut F) -> Result<bool, String>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<bool, String>>,
+{
+    if let Some(verdict) = floor_verdict(commit) {
+        return Ok(verdict);
+    }
+    let verdict = meets_floor(commit.to_owned()).await?;
+    record_floor_verdict(commit, verdict);
+    Ok(verdict)
+}
+
+/// Production floor check: `commit` equals [`STATION_FLOOR_COMMIT`] or descends from it on `refs/heads/main`.
+async fn station_meets_floor(
+    github_api: &str,
+    release: &super::Service,
+    commit: &str,
+) -> Result<bool, String> {
+    if commit == STATION_FLOOR_COMMIT {
+        return Ok(true);
+    }
+    time::timeout(
+        CHECK_TIMEOUT,
+        release
+            .source
+            .is_same_or_descendant_on_main(github_api, commit, STATION_FLOOR_COMMIT),
+    )
+    .await
+    .unwrap_or(Err(crate::github::GitHubError::Unavailable))
+    .map_err(|err| err.to_string())
+}
+
+fn below_floor_message(commit: &str) -> String {
+    format!(
+        "station.below_floor: refusing to pin or roll back to Linux Station {commit}: it is not {STATION_FLOOR_COMMIT} \
+         (the reader-capable Station floor) or a descendant of it on main"
+    )
 }
 
 /// Signals any in-flight Linux Station reconciler that a relevant GitHub webhook arrived.
@@ -289,6 +371,11 @@ pub(crate) enum StationPinError {
     NotPublished,
     /// The active Linux Station publication row does not form a valid Station identity.
     InvalidPublication(String),
+    /// The active Linux Station commit is older than [`STATION_FLOOR_COMMIT`]: Hub never pins it.
+    BelowFloor(String),
+    /// Hub could not verify that the active Linux Station commit is at or above
+    /// [`STATION_FLOOR_COMMIT`] (GitHub unavailable), so it pins nothing this time.
+    FloorUnverified(String),
     /// Storage configuration, the publication ledger or presigning failed.
     Failed(String),
 }
@@ -300,14 +387,24 @@ impl StationPinError {
             Self::StorageUnconfigured => "station.storage_unconfigured",
             Self::NotPublished => "station.not_published",
             Self::InvalidPublication(_) => "station.invalid_publication",
+            Self::BelowFloor(_) => "station.below_floor",
+            Self::FloorUnverified(_) => "station.floor_unverified",
             Self::Failed(_) => "station.pin_failed",
         }
     }
 
-    /// Whether Gateway simply has no active Linux Station release to offer, as opposed to a
-    /// fault reading or signing one.
+    /// Whether Gateway simply has no verified, floor-satisfying Linux Station release to offer, as
+    /// opposed to a fault reading or signing one. The converge then carries no `station`: existing
+    /// Instances keep their installed Station and a new Instance fails with
+    /// `conn.station_release_missing`.
     pub(crate) fn is_unavailable(&self) -> bool {
-        matches!(self, Self::StorageUnconfigured | Self::NotPublished)
+        matches!(
+            self,
+            Self::StorageUnconfigured
+                | Self::NotPublished
+                | Self::BelowFloor(_)
+                | Self::FloorUnverified(_)
+        )
     }
 }
 
@@ -324,6 +421,12 @@ impl std::fmt::Display for StationPinError {
                 f,
                 "station.invalid_publication: active Linux Station publication {revision} is invalid"
             ),
+            Self::BelowFloor(commit) => f.write_str(&below_floor_message(commit)),
+            Self::FloorUnverified(commit) => write!(
+                f,
+                "station.floor_unverified: Linux Station {commit} is not yet verified to be at or above the \
+                 reader-capable Station floor {STATION_FLOOR_COMMIT}"
+            ),
             Self::Failed(message) => write!(f, "station.pin_failed: {message}"),
         }
     }
@@ -336,17 +439,32 @@ impl std::error::Error for StationPinError {}
 ///
 /// Returns [`StationPinError::StorageUnconfigured`] when UpCloud S3 storage is not configured and
 /// [`StationPinError::NotPublished`] when no Linux Station has been published yet: never a silent
-/// empty result.
+/// empty result. The active commit must be at or above [`STATION_FLOOR_COMMIT`] by commit ancestry:
+/// [`StationPinError::BelowFloor`] when it predates the floor, [`StationPinError::FloorUnverified`]
+/// when its ancestry cannot be verified right now.
 ///
 /// Called strictly at `node.converge` dispatch time so raw SigV4 query signatures are NEVER stored
 /// in SQLite (`operations`, `operation_steps`, `activities`) or emitted in logs.
-pub(crate) async fn mint_active_station_pin() -> Result<StationPin, StationPinError> {
-    mint_active_station_pin_at(Utc::now()).await
+pub(crate) async fn mint_active_station_pin(
+    github_api: &str,
+) -> Result<StationPin, StationPinError> {
+    mint_active_station_pin_at(Utc::now(), async |commit| {
+        let release = super::service()
+            .await
+            .map_err(|err| format!("load Gateway release service: {err}"))?;
+        station_meets_floor(github_api, &release, &commit).await
+    })
+    .await
 }
 
-pub(crate) async fn mint_active_station_pin_at(
+pub(crate) async fn mint_active_station_pin_at<F, Fut>(
     now: DateTime<Utc>,
-) -> Result<StationPin, StationPinError> {
+    mut meets_floor: F,
+) -> Result<StationPin, StationPinError>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<bool, String>>,
+{
     let cfg = config::load_config()
         .await
         .map_err(|err| StationPinError::Failed(format!("load release artifact storage: {err}")))?
@@ -361,6 +479,14 @@ pub(crate) async fn mint_active_station_pin_at(
     let identity = record
         .station_identity()
         .ok_or_else(|| StationPinError::InvalidPublication(record.revision.clone()))?;
+    match check_floor(&identity.commit, &mut meets_floor).await {
+        Ok(true) => {}
+        Ok(false) => return Err(StationPinError::BelowFloor(identity.commit)),
+        Err(err) => {
+            tracing::warn!(commit = %identity.commit, %err, "could not verify Linux Station against its floor");
+            return Err(StationPinError::FloorUnverified(identity.commit));
+        }
+    }
     let http =
         http_client().map_err(|err| StationPinError::Failed(format!("build S3 client: {err}")))?;
     let presigned = cfg
@@ -644,11 +770,34 @@ pub(crate) struct ReconcileReport {
     pub skipped_busy: Vec<String>,
     pub skipped_offline: Vec<String>,
     pub skipped_backoff: Vec<String>,
+    /// Nodes whose host runs the active Station while a running Instance's Conn Server still
+    /// waits for an idle restart onto it.
+    pub deferred: Vec<String>,
+    /// Nodes whose fresh report cannot show the Station (an unreadable install or an unknown state).
+    pub skipped_unknown: Vec<String>,
+    /// Where each eligible `app-dev` node stands against the active Station this pass.
+    pub states: BTreeMap<String, StationRollout>,
     pub retry_after: Option<Duration>,
     pub errors: Vec<String>,
     /// The active release was not promoted because a selected or carried-forward retained
     /// artifact is not fetchable from S3.
     pub promotion_refused: bool,
+}
+
+impl ReconcileReport {
+    /// Whether the active Station has reached every eligible `app-dev` node: each is verified
+    /// current, with no running Instance deferred on an older Station. A matching host digest alone
+    /// never completes the rollout.
+    pub fn complete(&self) -> bool {
+        self.active_commit.is_some()
+            && !self.promotion_refused
+            && self.states.values().all(|s| *s == StationRollout::Current)
+    }
+
+    /// How many eligible nodes are in `state`.
+    fn count(&self, state: StationRollout) -> usize {
+        self.states.values().filter(|s| **s == state).count()
+    }
 }
 
 fn current_time(fixed_now: Option<DateTime<Utc>>) -> DateTime<Utc> {
@@ -720,6 +869,7 @@ async fn reconcile_once(
         },
         |verified| publish_and_prune_linux_station(gateway, &storage_cfg, &http, verified, None),
         |record| verify_station_retained_owned(&storage_cfg, &http, record),
+        async |commit| station_meets_floor(&gateway.github_api, release, &commit).await,
     )
     .await;
 
@@ -731,7 +881,11 @@ async fn reconcile_once(
             errors = ?report.errors,
             "linux station sync completed with non-fatal warnings"
         );
-    } else if report.mirrored_commit.is_some() || !report.admitted_operations.is_empty() {
+    } else if report.mirrored_commit.is_some()
+        || !report.admitted_operations.is_empty()
+        || !report.deferred.is_empty()
+        || !report.skipped_unknown.is_empty()
+    {
         tracing::info!(
             active_commit = ?report.active_commit,
             mirrored_commit = ?report.mirrored_commit,
@@ -739,6 +893,13 @@ async fn reconcile_once(
             skipped_converged = report.skipped_converged.len(),
             skipped_busy = report.skipped_busy.len(),
             skipped_offline = report.skipped_offline.len(),
+            current = report.count(StationRollout::Current),
+            deferred = report.count(StationRollout::Deferred),
+            missing = report.count(StationRollout::Missing),
+            outdated = report.count(StationRollout::Outdated),
+            failed = report.count(StationRollout::Failed),
+            unknown = report.count(StationRollout::Unknown),
+            rollout_complete = report.complete(),
             "linux station sync completed"
         );
     }
@@ -839,7 +1000,13 @@ async fn publish_and_prune_linux_station(
 /// Before promoting the active Linux Station to any node, `verify_retained` must confirm that the
 /// selected release and every carried-forward retained release are fetchable from S3. Any
 /// unfetchable artifact refuses the promotion for this pass with a visible error.
-pub(crate) async fn reconcile_with<F1, F2, F3, F4, Fut1, Fut2, Fut3, Fut4>(
+///
+/// `meets_floor` answers whether a commit is [`STATION_FLOOR_COMMIT`] or descends from it on
+/// `main`. A discovered candidate below the floor is never mirrored, and an active publication
+/// below the floor (a rollback past it) is never promoted: both are refused with
+/// `station.below_floor`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn reconcile_with<F1, F2, F3, F4, F5, Fut1, Fut2, Fut3, Fut4, Fut5>(
     gateway: &AppState,
     backoff: &Mutex<RolloutBackoff>,
     fixed_now: Option<DateTime<Utc>>,
@@ -847,8 +1014,11 @@ pub(crate) async fn reconcile_with<F1, F2, F3, F4, Fut1, Fut2, Fut3, Fut4>(
     download_station: F2,
     mut publish_station: F3,
     mut verify_retained: F4,
+    mut meets_floor: F5,
 ) -> ReconcileReport
 where
+    F5: FnMut(String) -> Fut5,
+    Fut5: Future<Output = Result<bool, String>>,
     F1: FnOnce(Option<String>) -> Fut1,
     Fut1: Future<Output = Result<Option<String>, String>>,
     F2: FnOnce(String, PathBuf) -> Fut2,
@@ -872,41 +1042,68 @@ where
         }
     };
 
-    // 1. Discover any newer green Linux Station commit on `builds-main`.
+    // 1. Discover any newer green Linux Station commit on `builds-main`. A candidate below the
+    //    reader-capable floor is never mirrored, so it can never become active.
     let previous_commit = active.as_ref().map(|r| r.revision.clone());
-    match newer_station(previous_commit.clone()).await {
+    let candidate = match newer_station(previous_commit.clone()).await {
         Ok(Some(commit)) if previous_commit.as_deref() != Some(commit.as_str()) => {
-            match mirror_candidate(&commit, download_station, &mut publish_station).await {
-                Ok(Some(record)) => {
-                    report.mirrored_commit = Some(commit);
-                    active = Some(record);
-                }
-                Ok(None) => {
-                    report.errors.push(format!(
-                        "station archive for {commit} vanished before download"
-                    ));
-                    merge_retry(&mut report.retry_after, SOURCE_ERROR_RETRY_DELAY);
-                }
-                Err(err) => {
+            match check_floor(&commit, &mut meets_floor).await {
+                Ok(true) => Some(commit),
+                Ok(false) => {
+                    let message = below_floor_message(&commit);
                     record_sync_audit(
                         &commit,
                         "failed",
-                        Some("station.sync_failed"),
-                        Some(&err),
-                        json!({"stage": "mirror"}),
+                        Some("station.below_floor"),
+                        Some(&message),
+                        json!({"stage": "mirror", "floor": STATION_FLOOR_COMMIT}),
                     )
                     .await;
-                    report.errors.push(err);
+                    report.errors.push(message);
+                    None
+                }
+                Err(err) => {
+                    report.errors.push(format!(
+                        "station.floor_unverified: check Linux Station {commit} against floor {STATION_FLOOR_COMMIT}: {err}"
+                    ));
                     merge_retry(&mut report.retry_after, SOURCE_ERROR_RETRY_DELAY);
+                    None
                 }
             }
         }
-        Ok(_) => {}
+        Ok(_) => None,
         Err(err) => {
             report
                 .errors
                 .push(format!("inspect builds-main for Linux Station: {err}"));
             merge_retry(&mut report.retry_after, SOURCE_ERROR_RETRY_DELAY);
+            None
+        }
+    };
+    if let Some(commit) = candidate {
+        match mirror_candidate(&commit, download_station, &mut publish_station).await {
+            Ok(Some(record)) => {
+                report.mirrored_commit = Some(commit);
+                active = Some(record);
+            }
+            Ok(None) => {
+                report.errors.push(format!(
+                    "station archive for {commit} vanished before download"
+                ));
+                merge_retry(&mut report.retry_after, SOURCE_ERROR_RETRY_DELAY);
+            }
+            Err(err) => {
+                record_sync_audit(
+                    &commit,
+                    "failed",
+                    Some("station.sync_failed"),
+                    Some(&err),
+                    json!({"stage": "mirror"}),
+                )
+                .await;
+                report.errors.push(err);
+                merge_retry(&mut report.retry_after, SOURCE_ERROR_RETRY_DELAY);
+            }
         }
     }
 
@@ -923,7 +1120,36 @@ where
     report.active_commit = Some(identity.commit.clone());
     let target_digest = identity.digest();
 
-    // 2. Refuse promotion unless the selected release and every carried-forward retained release
+    // 2. Refuse to promote, or roll back to, an active Linux Station below the reader-capable
+    //    floor: the floor is the commit identity [`STATION_FLOOR_COMMIT`], never a version.
+    match check_floor(&identity.commit, &mut meets_floor).await {
+        Ok(true) => {}
+        Ok(false) => {
+            let message = below_floor_message(&identity.commit);
+            record_sync_audit(
+                &identity.commit,
+                "failed",
+                Some("station.below_floor"),
+                Some(&message),
+                json!({"stage": "promote", "floor": STATION_FLOOR_COMMIT}),
+            )
+            .await;
+            report.errors.push(message);
+            report.promotion_refused = true;
+            return report;
+        }
+        Err(err) => {
+            report.errors.push(format!(
+                "station.floor_unverified: refusing to promote Linux Station {} until it is verified against floor {STATION_FLOOR_COMMIT}: {err}",
+                identity.commit
+            ));
+            report.promotion_refused = true;
+            merge_retry(&mut report.retry_after, SOURCE_ERROR_RETRY_DELAY);
+            return report;
+        }
+    }
+
+    // 3. Refuse promotion unless the selected release and every carried-forward retained release
     //    are still fetchable from S3, so no node is pointed at, or falls back to, a missing archive.
     let retained = match config::list_active_publications(&artifact_key).await {
         Ok(records) => records,
@@ -963,7 +1189,7 @@ where
         return report;
     }
 
-    // 3. Roll out active Linux Station via scoped `node.converge` (`roles: ["app-dev"]`, `full: false`)
+    // 4. Roll out active Linux Station via scoped `node.converge` (`roles: ["app-dev"]`, `full: false`)
     //    to online drifted Linux `app-dev` nodes.
     let nodes = match db::list_nodes(None, i64::MAX as usize).await {
         Ok(nodes) => nodes,
@@ -990,17 +1216,39 @@ where
         let observed = gateway
             .node_states
             .fresh(&node.name, current_time(fixed_now));
-        if observed
-            .as_ref()
-            .and_then(|s| s.station.as_deref())
-            .is_some_and(|digest| digest == target_digest)
-        {
-            backoff
-                .lock()
-                .expect("station backoff lock")
-                .clear_node(&node.name);
-            report.skipped_converged.push(node.name);
-            continue;
+        let station = station_rollout(&target_digest, observed.as_ref());
+        report.states.insert(node.name.clone(), station);
+        match station {
+            StationRollout::Current => {
+                backoff
+                    .lock()
+                    .expect("station backoff lock")
+                    .clear_node(&node.name);
+                report.skipped_converged.push(node.name);
+                continue;
+            }
+            // The host runs the active Station; the Technician restarts each busy or unprobed
+            // Conn Server on its own idle sweep, never on a converge, so Hub only watches.
+            StationRollout::Deferred => {
+                backoff
+                    .lock()
+                    .expect("station backoff lock")
+                    .clear_node(&node.name);
+                report.deferred.push(node.name);
+                merge_retry(&mut report.retry_after, OBSERVE_RETRY_DELAY);
+                continue;
+            }
+            // A fresh report that cannot show the Station gives a converge nothing to compare;
+            // without a fresh report the converge below refreshes it, as before.
+            StationRollout::Unknown if observed.is_some() => {
+                report.skipped_unknown.push(node.name);
+                merge_retry(&mut report.retry_after, OBSERVE_RETRY_DELAY);
+                continue;
+            }
+            StationRollout::Unknown
+            | StationRollout::Missing
+            | StationRollout::Outdated
+            | StationRollout::Failed => {}
         }
 
         if !gateway.presence.is_online(&node.name) {
@@ -1032,16 +1280,17 @@ where
                     continue;
                 }
                 Ok(Some(op)) => {
-                    // Operation finished, yet `observed.station` still does not match
-                    // `target_digest` (either the converge failed, or an older pre-PR-#363 agent
-                    // succeeded while ignoring `params.station`). Apply exponential backoff so Hub
-                    // never spin-loops converging the node.
+                    // Operation finished, yet the node is still missing, outdated or failed
+                    // against `target_digest` (the converge or an Instance restart failed, or an
+                    // older pre-PR-#363 agent succeeded while ignoring `params.station`). Apply
+                    // exponential backoff so Hub never spin-loops converging the node.
                     if op.status == Status::Succeeded {
                         tracing::debug!(
                             node = %node.name,
                             operation_id = %op.id,
                             commit = %identity.commit,
-                            "station converge succeeded without advancing NodeState.station; applying backoff"
+                            station = station.as_str(),
+                            "station converge succeeded without making the node's Station current; applying backoff"
                         );
                     }
                     let delay = backoff
@@ -1252,6 +1501,9 @@ mod tests {
     };
     use orbit_proto::action;
     use orbit_proto::state::{NodeState, RoleState};
+    use orbit_proto::station::{
+        InstanceStation, InstanceStationState, StationInstall, StationObservation,
+    };
     use serde_json::json;
     use sha2::{Digest as _, Sha256};
 
@@ -1371,6 +1623,16 @@ mod tests {
         station_digest: Option<String>,
         now: DateTime<Utc>,
     ) {
+        record_node_observation(state, node, station_digest, None, now);
+    }
+
+    fn record_node_observation(
+        state: &crate::api::tests::TestState,
+        node: &str,
+        station_digest: Option<String>,
+        station_observation: Option<StationObservation>,
+        now: DateTime<Utc>,
+    ) {
         state.node_states.record(
             NodeState {
                 apt_auto_upgrades_disabled: None,
@@ -1380,6 +1642,8 @@ mod tests {
                 time: None,
                 dns: None,
                 wireguard_peer: None,
+                wireguard: None,
+                broker: None,
                 instance_power: Default::default(),
                 node: node.into(),
                 observed_at: now,
@@ -1400,6 +1664,7 @@ mod tests {
                 pki: None,
                 runtimes: None,
                 station: station_digest,
+                station_observation,
                 bridge_address: None,
                 apt_repositories: Default::default(),
                 firewall: Some(orbit_proto::firewall::FirewallState {
@@ -1624,7 +1889,7 @@ mod tests {
 
         // Unconfigured S3: mint_active_station_pin reports the named unavailable outcome.
         assert_eq!(
-            mint_active_station_pin_at(now).await,
+            mint_active_station_pin_at(now, async |_| Ok(true)).await,
             Err(StationPinError::StorageUnconfigured)
         );
 
@@ -1734,6 +1999,7 @@ mod tests {
                 .map_err(|e| e.to_string())
             },
             async |_| Ok(()),
+            async |_| Ok(true),
         )
         .await;
 
@@ -1871,6 +2137,7 @@ mod tests {
             async |_, _| unreachable!(),
             |_| async { unreachable!() },
             async |_| Ok(()),
+            async |_| Ok(true),
         )
         .await;
         assert_eq!(r1.admitted_operations.len(), 1);
@@ -1887,6 +2154,7 @@ mod tests {
             async |_, _| unreachable!(),
             |_| async { unreachable!() },
             async |_| Ok(()),
+            async |_| Ok(true),
         )
         .await;
         assert!(r2.admitted_operations.is_empty());
@@ -1902,6 +2170,7 @@ mod tests {
             async |_, _| unreachable!(),
             |_| async { unreachable!() },
             async |_| Ok(()),
+            async |_| Ok(true),
         )
         .await;
         assert!(r3.admitted_operations.is_empty());
@@ -1932,10 +2201,342 @@ mod tests {
             async |_, _| unreachable!(),
             |_| async { unreachable!() },
             async |_| Ok(()),
+            async |_| Ok(true),
         )
         .await;
         assert_eq!(r4.admitted_operations.len(), 1);
         let _ = finished(&state, &r4.admitted_operations[0].1.to_string()).await;
+    }
+
+    fn observation(
+        install: StationInstall,
+        active: &str,
+        instances: &[(u64, InstanceStationState, &str)],
+    ) -> StationObservation {
+        StationObservation {
+            install,
+            active: Some(active.to_owned()),
+            instances: instances
+                .iter()
+                .map(|(id, state, target)| {
+                    (
+                        *id,
+                        InstanceStation {
+                            state: *state,
+                            target: Some((*target).to_owned()),
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// Runs one rollout pass at `at` against the already active publication, with no discovery.
+    async fn rollout_pass(
+        state: &crate::api::tests::TestState,
+        backoff: &Mutex<RolloutBackoff>,
+        at: DateTime<Utc>,
+    ) -> ReconcileReport {
+        reconcile_with(
+            state,
+            backoff,
+            Some(at),
+            async |_| Ok(None),
+            async |_, _| unreachable!(),
+            |_| async { unreachable!() },
+            async |_| Ok(()),
+            async |_| Ok(true),
+        )
+        .await
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn rollout_separates_station_states_and_never_completes_while_instances_are_deferred(
+        app: Application,
+    ) {
+        use orbit_gateway_core::converge::StationRollout as R;
+
+        let state = test_state(&app).await;
+        let now = Utc::now();
+        let commit = commit_sha(0xa1);
+        seed_s3_storage_config("https://s3.nl-ams1.upcloudobjects.com").await;
+        let active = seed_station_publication(&commit, '1', 2048, now).await;
+        let target = active.station_identity().unwrap().digest();
+        let release = active.archive_sha256.clone();
+        let older = "9".repeat(64);
+        let older_digest = StationIdentity {
+            commit: commit_sha(0xb2),
+            sha256: older.clone(),
+            bytes: 2048,
+        }
+        .digest();
+
+        let nodes = [
+            "dev-current",
+            "dev-legacy",
+            "dev-deferred",
+            "dev-probe",
+            "dev-unavailable",
+            "dev-missing",
+            "dev-outdated",
+            "dev-mismatched",
+            "dev-failed",
+            "dev-stale",
+        ];
+        for node in nodes {
+            insert_node_with_roles(node, "linux", &[("app-dev", "active")]).await;
+        }
+        // Only the nodes Hub must not converge are online, so no converge is admitted.
+        for node in [
+            "dev-current",
+            "dev-legacy",
+            "dev-deferred",
+            "dev-probe",
+            "dev-unavailable",
+        ] {
+            crate::presence::test_seen(node, "0.1.0", now)
+                .await
+                .unwrap();
+        }
+        let current = |instances: &[(u64, InstanceStationState, &str)]| {
+            Some(observation(StationInstall::Current, &release, instances))
+        };
+        record_node_observation(
+            &state,
+            "dev-current",
+            Some(target.clone()),
+            current(&[(1, InstanceStationState::Current, &release)]),
+            now,
+        );
+        // An older Technician: no observation, judged by its verified digest alone.
+        record_node_state(&state, "dev-legacy", Some(target.clone()), now);
+        // Mixed: the host digest matches, one Instance is current and another still busy.
+        record_node_observation(
+            &state,
+            "dev-deferred",
+            Some(target.clone()),
+            current(&[
+                (1, InstanceStationState::Current, &release),
+                (2, InstanceStationState::DeferredBusy, &release),
+            ]),
+            now,
+        );
+        record_node_observation(
+            &state,
+            "dev-probe",
+            Some(target.clone()),
+            current(&[(3, InstanceStationState::DeferredProbeFailed, &release)]),
+            now,
+        );
+        record_node_observation(
+            &state,
+            "dev-unavailable",
+            Some(target.clone()),
+            Some(observation(StationInstall::Unavailable, &release, &[])),
+            now,
+        );
+        record_node_observation(
+            &state,
+            "dev-missing",
+            None,
+            Some(StationObservation {
+                install: StationInstall::Missing,
+                active: None,
+                instances: BTreeMap::new(),
+            }),
+            now,
+        );
+        // Desired/actual mismatch: the node verified and runs an older Station.
+        record_node_observation(
+            &state,
+            "dev-outdated",
+            Some(older_digest),
+            Some(observation(StationInstall::Current, &older, &[])),
+            now,
+        );
+        // The verified digest matches, but the host actually runs another release.
+        record_node_observation(
+            &state,
+            "dev-mismatched",
+            Some(target.clone()),
+            Some(observation(StationInstall::Mismatched, &older, &[])),
+            now,
+        );
+        // The idle restart onto the active Station failed.
+        record_node_observation(
+            &state,
+            "dev-failed",
+            Some(target.clone()),
+            current(&[(4, InstanceStationState::Failed, &release)]),
+            now,
+        );
+        // A matching digest reported too long ago proves nothing.
+        record_node_observation(
+            &state,
+            "dev-stale",
+            Some(target.clone()),
+            current(&[]),
+            now - TimeDelta::seconds(orbit_proto::state::STATE_FRESH_SECS + 1),
+        );
+
+        let backoff = Mutex::new(RolloutBackoff::default());
+        let r1 = rollout_pass(&state, &backoff, now).await;
+        assert!(r1.errors.is_empty(), "{:?}", r1.errors);
+        assert!(r1.admitted_operations.is_empty());
+        let expected = BTreeMap::from([
+            ("dev-current".to_owned(), R::Current),
+            ("dev-legacy".to_owned(), R::Current),
+            ("dev-deferred".to_owned(), R::Deferred),
+            ("dev-probe".to_owned(), R::Deferred),
+            ("dev-unavailable".to_owned(), R::Unknown),
+            ("dev-missing".to_owned(), R::Missing),
+            ("dev-outdated".to_owned(), R::Outdated),
+            ("dev-mismatched".to_owned(), R::Outdated),
+            ("dev-failed".to_owned(), R::Failed),
+            ("dev-stale".to_owned(), R::Unknown),
+        ]);
+        assert_eq!(r1.states, expected);
+        // Nodes are visited in name order.
+        assert_eq!(r1.skipped_converged, vec!["dev-current", "dev-legacy"]);
+        assert_eq!(r1.deferred, vec!["dev-deferred", "dev-probe"]);
+        assert_eq!(r1.skipped_unknown, vec!["dev-unavailable"]);
+        // Missing, outdated, failed and stale nodes still want a converge; they are offline here.
+        assert_eq!(
+            r1.skipped_offline,
+            vec![
+                "dev-failed",
+                "dev-mismatched",
+                "dev-missing",
+                "dev-outdated",
+                "dev-stale"
+            ]
+        );
+        assert_eq!(r1.retry_after, Some(OBSERVE_RETRY_DELAY));
+        assert!(!r1.complete());
+
+        // Only deferred Instances remain: the host digest matches everywhere, yet the rollout is
+        // not complete until each deferred Conn Server restarts.
+        for node in [
+            "dev-unavailable",
+            "dev-missing",
+            "dev-outdated",
+            "dev-mismatched",
+            "dev-failed",
+            "dev-stale",
+        ] {
+            record_node_state(&state, node, Some(target.clone()), now);
+        }
+        let r2 = rollout_pass(&state, &backoff, now).await;
+        assert!(
+            r2.states
+                .values()
+                .all(|s| matches!(s, R::Current | R::Deferred))
+        );
+        assert_eq!(r2.deferred, vec!["dev-deferred", "dev-probe"]);
+        assert!(!r2.complete());
+
+        // Deferred recovery: the Technician's idle sweep restarts both Conn Servers.
+        record_node_observation(
+            &state,
+            "dev-deferred",
+            Some(target.clone()),
+            current(&[
+                (1, InstanceStationState::Current, &release),
+                (2, InstanceStationState::Current, &release),
+            ]),
+            now,
+        );
+        record_node_observation(&state, "dev-probe", Some(target.clone()), current(&[]), now);
+        let r3 = rollout_pass(&state, &backoff, now).await;
+        assert!(r3.deferred.is_empty());
+        assert_eq!(r3.retry_after, None);
+        assert_eq!(r3.skipped_converged.len(), nodes.len());
+        assert!(r3.complete());
+    }
+
+    /// A Technician whose converge installs the pinned Station but whose idle restart of
+    /// Instance 5's Conn Server keeps failing.
+    fn with_failed_restart_station_agent() -> Application {
+        crate::app::testing_with(|state| {
+            let agent = crate::bus::fake::Agent::new(|kind, params| match kind {
+                action::NODE_CONVERGE => {
+                    let identity = params
+                        .get("station")
+                        .and_then(|v| serde_json::from_value::<StationPin>(v.clone()).ok())
+                        .map(|pin| pin.identity)
+                        .expect("station pin");
+                    Ok(json!({
+                        "roles": {"app-dev": {"status": "converged"}},
+                        "state": {
+                            "node": "dev-restart",
+                            "observed_at": Utc::now(),
+                            "roles": {"app-dev": {"planned": "p", "applied": "p", "drift": []}},
+                            "tools": {},
+                            "settings": "s",
+                            "role_settings": orbit_proto::RoleSettings::default().digest(),
+                            "station": identity.digest(),
+                            "station_observation": {
+                                "install": "current",
+                                "active": identity.sha256,
+                                "instances": {"5": {"state": "failed", "target": identity.sha256}},
+                            },
+                        }
+                    }))
+                }
+                action::ROUTE_CADDY_CONVERGE => Ok(json!({"applied": true})),
+                other => panic!("unexpected action {other}"),
+            });
+            state.bus = Arc::new(
+                crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+            );
+        })
+    }
+
+    #[laravel::test(app = with_failed_restart_station_agent)]
+    async fn rollout_backs_off_a_node_whose_instance_restart_keeps_failing(app: Application) {
+        let state = test_state(&app).await;
+        let agent = state.bus.agent().expect("fake agent");
+        let now = Utc::now();
+        let commit = commit_sha(0xc3);
+        seed_s3_storage_config("https://s3.nl-ams1.upcloudobjects.com").await;
+        let active = seed_station_publication(&commit, '3', 2048, now).await;
+        let target = active.station_identity().unwrap().digest();
+        let release = active.archive_sha256.clone();
+        insert_node_with_roles("dev-restart", "linux", &[("app-dev", "active")]).await;
+        db::record_seal_key("dev-restart", &agent.seal_key("dev-restart"))
+            .await
+            .unwrap();
+        crate::presence::test_seen("dev-restart", "0.1.0", now)
+            .await
+            .unwrap();
+        // The host digest matches, but the idle restart of Instance 5 failed.
+        record_node_observation(
+            &state,
+            "dev-restart",
+            Some(target),
+            Some(observation(
+                StationInstall::Current,
+                &release,
+                &[(5, InstanceStationState::Failed, &release)],
+            )),
+            now,
+        );
+
+        let backoff = Mutex::new(RolloutBackoff::default());
+        let r1 = rollout_pass(&state, &backoff, now).await;
+        assert_eq!(
+            r1.states["dev-restart"],
+            orbit_gateway_core::converge::StationRollout::Failed
+        );
+        assert_eq!(r1.admitted_operations.len(), 1, "{:?}", r1.errors);
+        let _ = finished(&state, &r1.admitted_operations[0].1.to_string()).await;
+
+        // The converge finished, yet the Instance still reports the failed restart: back off.
+        let r2 = rollout_pass(&state, &backoff, now + TimeDelta::seconds(5)).await;
+        assert!(r2.admitted_operations.is_empty());
+        assert_eq!(r2.skipped_backoff, vec!["dev-restart"]);
+        assert_eq!(r2.retry_after, Some(BACKOFF_INITIAL));
+        assert!(!r2.complete());
     }
 
     fn seed_station_publication(
@@ -1971,7 +2572,7 @@ mod tests {
 
         // Even with a recorded publication, unconfigured storage is a named error, never `Ok(None)`.
         seed_station_publication(&commit_sha(0x21), '3', 1024, now).await;
-        let err = mint_active_station_pin_at(now)
+        let err = mint_active_station_pin_at(now, async |_| Ok(true))
             .await
             .expect_err("unconfigured S3 storage must not mint a pin");
         assert_eq!(err, StationPinError::StorageUnconfigured);
@@ -1986,7 +2587,7 @@ mod tests {
     #[laravel::test(app = crate::app::testing)]
     async fn mint_active_station_pin_errors_visibly_when_nothing_is_published(_app: Application) {
         seed_s3_storage_config("https://s3.nl-ams1.upcloudobjects.com").await;
-        let err = mint_active_station_pin_at(Utc::now())
+        let err = mint_active_station_pin_at(Utc::now(), async |_| Ok(true))
             .await
             .expect_err("no publication must not mint a pin");
         assert_eq!(err, StationPinError::NotPublished);
@@ -2036,6 +2637,7 @@ mod tests {
                         Ok(())
                     }
                 },
+                async |_| Ok(true),
             )
             .await;
             (report, checked.into_inner().unwrap())
@@ -2094,6 +2696,207 @@ mod tests {
         assert_eq!(report.admitted_operations.len(), 1);
         let done = finished(&state, &report.admitted_operations[0].1.to_string()).await;
         assert_eq!(done["status"], "succeeded", "{done}");
+    }
+
+    #[tokio::test]
+    async fn station_floor_is_a_commit_identity_never_a_version() {
+        // The floor is the reader-complete merge of PR #540, addressed by its full commit.
+        assert_eq!(
+            STATION_FLOOR_COMMIT,
+            "a89625ca6d5dfee7b1d223e574b3644ee67f89e4"
+        );
+        assert!(super::super::install::is_hex(STATION_FLOOR_COMMIT, 40));
+
+        // The floor commit itself satisfies the floor without asking GitHub.
+        let mut never = async |_: String| -> Result<bool, String> {
+            panic!("the floor commit needs no ancestry lookup")
+        };
+        assert_eq!(
+            check_floor(STATION_FLOOR_COMMIT, &mut never).await,
+            Ok(true)
+        );
+
+        // Any other commit is decided by ancestry alone: Conn Server's unchanged `0.7.7` version
+        // plays no part, so a build that reports `0.7.7` but predates the floor is refused.
+        let below = commit_sha(0x51);
+        let asked = StdMutex::new(0);
+        let mut ancestry = async |commit: String| {
+            *asked.lock().unwrap() += 1;
+            assert_eq!(commit, below);
+            Ok(false)
+        };
+        assert_eq!(check_floor(&below, &mut ancestry).await, Ok(false));
+        assert_eq!(check_floor(&below, &mut ancestry).await, Ok(false));
+        assert_eq!(*asked.lock().unwrap(), 1, "a definite verdict is cached");
+
+        // A lookup error is never cached and never satisfies the floor.
+        let unknown = commit_sha(0x52);
+        let mut unavailable =
+            async |_: String| -> Result<bool, String> { Err("github unavailable".into()) };
+        assert!(check_floor(&unknown, &mut unavailable).await.is_err());
+        assert_eq!(floor_verdict(&unknown), None);
+
+        // Both floor outcomes leave the converge without a pin, visibly and by name.
+        for (err, code) in [
+            (
+                StationPinError::BelowFloor(below.clone()),
+                "station.below_floor",
+            ),
+            (
+                StationPinError::FloorUnverified(unknown.clone()),
+                "station.floor_unverified",
+            ),
+        ] {
+            assert_eq!(err.code(), code);
+            assert!(err.is_unavailable());
+            let text = err.to_string();
+            assert!(text.starts_with(code), "{text}");
+            assert!(text.contains(STATION_FLOOR_COMMIT), "{text}");
+        }
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn mint_active_station_pin_refuses_active_release_below_floor(_app: Application) {
+        let now = Utc::now();
+        seed_s3_storage_config("https://s3.nl-ams1.upcloudobjects.com").await;
+
+        // Ancestry unavailable: no pin, and the verdict stays unknown for the next attempt.
+        let unverified = commit_sha(0x61);
+        seed_station_publication(&unverified, '6', 1024, now - TimeDelta::hours(2)).await;
+        let err = mint_active_station_pin_at(now, async |_| Err("github unavailable".into()))
+            .await
+            .expect_err("an unverified commit must not be pinned");
+        assert_eq!(err, StationPinError::FloorUnverified(unverified.clone()));
+        assert!(err.is_unavailable());
+
+        // An active release below the floor (rolled back past it) is refused by name.
+        let below = commit_sha(0x62);
+        seed_station_publication(&below, '7', 1024, now - TimeDelta::hours(1)).await;
+        let err = mint_active_station_pin_at(now, async |commit| {
+            assert_eq!(commit, below);
+            Ok(false)
+        })
+        .await
+        .expect_err("a Station below the floor must not be pinned");
+        assert_eq!(err, StationPinError::BelowFloor(below.clone()));
+        assert_eq!(err.code(), "station.below_floor");
+
+        // A release at or above the floor is pinned.
+        let above = commit_sha(0x63);
+        seed_station_publication(&above, '8', 1024, now).await;
+        let pin = mint_active_station_pin_at(now, async |_| Ok(true))
+            .await
+            .expect("a Station at or above the floor is pinned");
+        assert_eq!(pin.identity.commit, above);
+    }
+
+    #[laravel::test(app = with_station_agent)]
+    async fn reconcile_rejects_mirroring_or_rolling_back_below_station_floor(app: Application) {
+        let state = test_state(&app).await;
+        let agent = state.bus.agent().expect("fake agent");
+        let now = Utc::now();
+        let floor_ok = commit_sha(0x71);
+        let rollback = commit_sha(0x72);
+        let candidate = commit_sha(0x73);
+
+        seed_s3_storage_config("https://s3.nl-ams1.upcloudobjects.com").await;
+        insert_node_with_roles("dev-drifted", "linux", &[("app-dev", "active")]).await;
+        db::record_seal_key("dev-drifted", &agent.seal_key("dev-drifted"))
+            .await
+            .unwrap();
+        crate::presence::test_seen("dev-drifted", "0.1.0", now)
+            .await
+            .unwrap();
+        record_node_state(&state, "dev-drifted", None, now);
+
+        // A reader-capable release is retained, then an older pre-floor artifact becomes the
+        // newest active publication: a rollback past the floor.
+        seed_station_publication(&floor_ok, '9', 1024, now - TimeDelta::hours(1)).await;
+        seed_station_publication(&rollback, 'a', 1024, now).await;
+
+        let floor = |commit: String| {
+            let below = [rollback.clone(), candidate.clone()];
+            async move { Ok(!below.contains(&commit)) }
+        };
+        let backoff = Mutex::new(RolloutBackoff::default());
+        let report = reconcile_with(
+            &state,
+            &backoff,
+            Some(now),
+            async |previous| {
+                assert_eq!(previous.as_deref(), Some(rollback.as_str()));
+                // Discovery offers a green build that predates the floor.
+                Ok(Some(candidate.clone()))
+            },
+            async |_, _| panic!("a candidate below the floor is never downloaded"),
+            |_| async { panic!("a candidate below the floor is never published") },
+            async |_| Ok(()),
+            floor,
+        )
+        .await;
+
+        assert_eq!(report.mirrored_commit, None);
+        assert_eq!(report.active_commit.as_deref(), Some(rollback.as_str()));
+        assert!(report.promotion_refused);
+        assert!(report.admitted_operations.is_empty(), "{report:?}");
+        for commit in [&candidate, &rollback] {
+            assert!(
+                report
+                    .errors
+                    .iter()
+                    .any(|e| e.starts_with("station.below_floor") && e.contains(commit.as_str())),
+                "{:?}",
+                report.errors
+            );
+        }
+        assert!(
+            agent.runs().iter().all(|r| r.kind != action::NODE_CONVERGE),
+            "no converge may roll a node back below the floor"
+        );
+        let audited =
+            db::sql("SELECT COUNT(*) FROM activities WHERE error_code = 'station.below_floor'")
+                .unwrap()
+                .select_one()
+                .await
+                .unwrap()
+                .expect("count row");
+        let audited: i64 = audited.try_get(0).unwrap();
+        assert_eq!(audited, 2);
+
+        // The cached verdict keeps the converge path from pinning the rolled-back release.
+        assert_eq!(
+            mint_active_station_pin_at(now, async |_: String| -> Result<bool, String> {
+                panic!("verdict is cached")
+            })
+            .await,
+            Err(StationPinError::BelowFloor(rollback.clone()))
+        );
+
+        // An ancestry lookup failure refuses the promotion too, and retries.
+        let unverified = commit_sha(0x74);
+        seed_station_publication(&unverified, 'b', 1024, now + TimeDelta::seconds(1)).await;
+        let report = reconcile_with(
+            &state,
+            &backoff,
+            Some(now),
+            async |_| Ok(None),
+            async |_, _| unreachable!(),
+            |_| async { unreachable!() },
+            async |_| Ok(()),
+            async |_| Err("github unavailable".to_owned()),
+        )
+        .await;
+        assert!(report.promotion_refused);
+        assert!(report.admitted_operations.is_empty(), "{report:?}");
+        assert_eq!(report.retry_after, Some(SOURCE_ERROR_RETRY_DELAY));
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.starts_with("station.floor_unverified") && e.contains(&unverified)),
+            "{:?}",
+            report.errors
+        );
     }
 
     #[test]

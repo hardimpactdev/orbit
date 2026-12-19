@@ -16,6 +16,8 @@ mod mailpit;
 pub mod node_services;
 pub mod power;
 pub use power::{sleep_for_task, wake_for_task};
+#[cfg(test)]
+mod annotation_resolve_tests;
 mod production;
 mod promote;
 mod rename;
@@ -65,6 +67,7 @@ pub fn routes(route: &mut super::Api<'_>) {
         &orbit_gateway_operations::instance_resolve::OPERATION,
         resolve::resolve,
     );
+    super::annotations::routes(route);
     route.get("instance:show", "/instances/{instance}", show);
     route.delete("instance:destroy", "/instances/{instance}", destroy);
     route.post("instance:deploy", "/instances/{instance}/deploy", deploy);

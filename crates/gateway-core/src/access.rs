@@ -606,6 +606,9 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
         "project-destinations/resolve" if matches!(*method, Method::GET | Method::HEAD) => {
             Scope::Collection
         }
+        // A captured origin names no Project or Instance before the lookup: admission needs any access, then the
+        // handler checks the resolved Project and Instance in its read transaction. Only POST: no GET or HEAD rule.
+        "annotations/resolve-target" if *method == Method::POST => Scope::Collection,
         // The bulk sync snapshot holds only what the caller reaches: the handler filters every row by the caller's own
         // node and grants, so admission needs only an authenticated peer.
         "project-sync" if matches!(*method, Method::GET | Method::HEAD) => Scope::Peer,

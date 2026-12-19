@@ -105,6 +105,9 @@ struct Pull {
     #[serde(default)]
     merged: bool,
     merged_at: Option<DateTime<Utc>>,
+    /// The commit GitHub's merge created on the base branch; GitHub also fills it with a test merge while open.
+    #[serde(default)]
+    merge_commit_sha: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -219,6 +222,11 @@ fn signal(kind: &str, delivery: Delivery) -> Option<MergeEvent> {
                 check.conclusion.as_deref(),
                 Some("success" | "neutral" | "skipped")
             );
+            // A CI run completes dozens of jobs per push. Their suite's `check_suite` delivery, once per suite, reads
+            // a green head; a green job alone would read every pull request at that head again for nothing.
+            if kind == "check_run" && green {
+                return None;
+            }
             // A red check run is named, so its first failure is kept even if a rerun turns it green before the read.
             let failed = (kind == "check_run"
                 && matches!(
@@ -324,6 +332,7 @@ fn signal(kind: &str, delivery: Delivery) -> Option<MergeEvent> {
                 number: pull.number,
                 head: pull.head.sha,
                 merged_at: pull.merged_at,
+                merge_commit_sha: pull.merge_commit_sha,
             })
         }
         ("merge_group", Some("checks_requested")) => Some(MergeEvent::MergeGroup {
@@ -377,12 +386,13 @@ pub(super) async fn handle(kind: &str, body: &[u8]) -> ApiResult<usize> {
         return Ok(0);
     }
     // Tasks ends the task whose pull request merged, with or without Factory (`task/publish-and-merge`). Its failure
-    // does not stop the Factory's handling of the same delivery; the delivery still answers with it afterwards.
+    // does not stop the merge queue's reaction to the same delivery; the delivery still answers with it afterwards.
     let mut tasks_failed = None;
     if let MergeEvent::Merged {
         number,
         head,
         merged_at,
+        merge_commit_sha,
     } = &event
         && let Ok(tasks) = laravel::resolve::<dyn TaskPullRequests>().await
     {
@@ -396,6 +406,7 @@ pub(super) async fn handle(kind: &str, body: &[u8]) -> ApiResult<usize> {
                     *number,
                     base.clone(),
                     Some(head.clone()),
+                    merge_commit_sha.clone(),
                     merged_at.unwrap_or_else(Utc::now),
                 )
                 .await
@@ -409,6 +420,7 @@ pub(super) async fn handle(kind: &str, body: &[u8]) -> ApiResult<usize> {
             }
         }
     }
+    // Tasks registers the only `TaskMergeQueue`, so each delivery reaches one consumer, with or without Factory.
     let queue = laravel::resolve::<dyn TaskMergeQueue>().await?;
     let mut started = 0;
     for project in projects {
@@ -451,6 +463,43 @@ mod tests {
     }
 
     #[test]
+    fn a_merged_pull_request_carries_its_merge_commit() {
+        let merge = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let closed = |pull: Value| {
+            parse(
+                "pull_request",
+                json!({"action": "closed", "pull_request": pull}),
+            )
+        };
+        let merged = closed(json!({
+            "number": 7, "head": {"sha": SHA}, "merged": true, "merged_at": "2026-12-18T10:00:00Z",
+            "merge_commit_sha": merge,
+        }));
+        assert!(
+            matches!(&merged, Some(MergeEvent::Merged { number: 7, head, merge_commit_sha: Some(commit), .. })
+                if head.as_str() == SHA && commit == merge),
+            "{merged:?}"
+        );
+        // GitHub may leave it out; the merge still counts, without it.
+        let without =
+            closed(json!({"number": 7, "head": {"sha": SHA}, "merged": true, "merged_at": null}));
+        assert!(
+            matches!(
+                &without,
+                Some(MergeEvent::Merged {
+                    merge_commit_sha: None,
+                    ..
+                })
+            ),
+            "{without:?}"
+        );
+        // Closed unmerged: no merge, whatever test merge commit GitHub kept.
+        assert!(
+            closed(json!({"number": 7, "head": {"sha": SHA}, "merge_commit_sha": merge})).is_none()
+        );
+    }
+
+    #[test]
     fn pushes_and_red_checks_are_read_for_conflicts_but_never_as_green() {
         let push = parse("push", json!({"ref": "refs/heads/main", "after": SHA}));
         assert!(
@@ -475,14 +524,39 @@ mod tests {
             check("failure"),
             Some(MergeEvent::Checks { green: false, .. })
         ));
+        // A green job is left to its suite's single delivery; a red one is read at once.
+        for green in ["success", "neutral", "skipped"] {
+            assert!(check(green).is_none(), "{green}");
+        }
+        let suite = |conclusion: &str| {
+            parse(
+                "check_suite",
+                json!({"action": "completed", "check_suite": {"head_sha": SHA, "conclusion": conclusion}}),
+            )
+        };
         assert!(matches!(
-            check("skipped"),
+            suite("success"),
             Some(MergeEvent::Checks { green: true, .. })
+        ));
+        assert!(matches!(
+            suite("failure"),
+            Some(MergeEvent::Checks { green: false, .. })
+        ));
+        assert!(matches!(
+            parse(
+                "check_run",
+                json!({"action": "completed", "check_run": {"head_sha": SHA}})
+            ),
+            Some(MergeEvent::Checks { green: false, .. })
         ));
         let status = |state: &str| parse("status", json!({"state": state, "sha": SHA}));
         assert!(matches!(
             status("error"),
             Some(MergeEvent::Checks { green: false, .. })
+        ));
+        assert!(matches!(
+            status("success"),
+            Some(MergeEvent::Checks { green: true, .. })
         ));
         assert!(status("pending").is_none());
 

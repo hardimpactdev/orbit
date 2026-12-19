@@ -415,6 +415,8 @@ async fn serve() -> anyhow::Result<()> {
     config.validate()?;
     // An active staged hub switch decides the broker over ORBIT_NATS_URL until it is confirmed or rolled back.
     let switch_store = hub_switch::Store::in_state_dir(&config.roles.state);
+    // The broker observation resolves the effective broker from this and the switch state on every read.
+    let bootstrap_nats_url = config.nats_url.clone();
     // A staged broker handoff keeps serving or pulling across restarts, with or without a broker to dial.
     executor::hub_switch::resume_broker_handoff(&config.roles);
     let hub_switch_active = match hub_switch::startup(
@@ -571,6 +573,9 @@ async fn serve() -> anyhow::Result<()> {
     // The orders running now; the agent's own restart also waits for the background host changes
     // that hold it.
     let running = executor::bus::Running::default();
+    // Each running Instance's Station reconciliation outcome, which the observer reports.
+    let deferred_stations =
+        std::sync::Arc::new(orbit_agent::conn_guest::DeferredStationSet::default());
     tokio::spawn(observer::state::run(
         js,
         orbit_proto::kv::node_state_subject(&config.subject_prefix, &config.node),
@@ -579,6 +584,12 @@ async fn serve() -> anyhow::Result<()> {
         session_key.clone(),
         changed.clone(),
         running.clone(),
+        std::sync::Arc::clone(&deferred_stations),
+        observer::state::Broker::new(
+            &bootstrap_nats_url,
+            hub_switch::Store::in_state_dir(&config.roles.state),
+            client.clone(),
+        ),
     ));
     // A seed download the last run cut off left its archive behind; no order runs yet.
     executor::instance::sweep_seed_archives(&config.roles.state);
@@ -611,9 +622,7 @@ async fn serve() -> anyhow::Result<()> {
         running: running.clone(),
         hibernation: config.hibernation.clone(),
         recent_use: std::sync::Arc::new(wake::idle::RecentUse::default()),
-        deferred_stations: std::sync::Arc::new(
-            orbit_agent::conn_guest::DeferredStationSet::default(),
-        ),
+        deferred_stations,
     };
     let journal = executor::journal::Journal::open(&journal_dir)
         .with_context(|| format!("open the results journal {}", journal_dir.display()))?;

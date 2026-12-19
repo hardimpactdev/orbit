@@ -236,8 +236,7 @@ fn draft_workspace_strategy(draft: &DraftThreadState) -> serde_json::Value {
 }
 
 /// Why an agent's panel request reached Conn before the primary server said who it is.
-pub(crate) const PRIMARY_NOT_READY: &str =
-    "Conn is still connecting to this server, so it did not open the panel. Try again in a moment.";
+pub(crate) const PRIMARY_NOT_READY: &str = "Commander is still connecting to this server, so it did not open the panel. Try again in a moment.";
 
 /// The connection an agent's panel request came from.
 pub(super) enum PanelOrigin {
@@ -1022,6 +1021,10 @@ impl ConnApp {
                     app.open_task_agent(&environment, &thread, window, cx);
                 }
                 crate::panels::RightPanelEvent::CloseTaskAgent => app.close_task_agent(cx),
+                // Navigation only: the Mission Control tab, never a connect or wake.
+                crate::panels::RightPanelEvent::ShowFleet => {
+                    app.select_right_panel_tab(RightPanelTab::Tasks, cx);
+                }
                 crate::panels::RightPanelEvent::BrowserTitleChanged => cx.notify(),
                 // A page navigates rarely; the save writes only when the layout changed.
                 crate::panels::RightPanelEvent::BrowserAddressChanged => {

@@ -5,6 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -17,6 +18,18 @@ BASE = "c8d75c4cbb968243f7651da029c0cff11e3a92b2"
 MERGE = "4a16d9c60b3fe88376e286d2547ebaf6b90d620f"
 BRANCH = "refactor/rust-agent-cli-staging"
 QUOTED = "example%3Arefactor%2Frust-agent-cli-staging"
+# The evidence #118 left on main: its merge commit and merged tree, main before it (the first
+# parent) and that tree, and the pull request's head (the second parent) and its tree.
+PR118 = {
+    "number": 118,
+    "merge": "1411c46aaa06f7f09f224efb309a8723d86d4ade",
+    "tree": "3b0983935d0ce2d8b865a804870d4b9b6554b58c",
+    "base": "eac0b50b72d9d9ad11ed421658a7bf81d9f54b18",
+    "base_tree": "1e8f1a07939e4599276fcfd98e8594781d62ed4f",
+    "head": "b65ec82269cb54ebac9576db6237203145a9a29d",
+    "head_tree": "e16a3e3ec4efb6ec680195b4fb6cb7fa5ca8b415",
+    "branch": "task-35-8692c98c471a48e9ac7d12269401c2b8",
+}
 
 
 class GitHubTests(unittest.TestCase):
@@ -25,7 +38,7 @@ class GitHubTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         switches = Path(directory.name) / "publishing.json"
-        switches.write_text('{"builds-main": true, "static-php": false, "core-yaml-nightly": false}')
+        switches.write_text('{"builds-main": true, "builds-rehearsal": false, "static-php": false, "core-yaml-nightly": false}')
         patcher = patch.object(github.publishing, "FILE", switches)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -34,7 +47,7 @@ class GitHubTests(unittest.TestCase):
         sha = "a" * 40
         with tempfile.TemporaryDirectory() as directory:
             off = Path(directory) / "publishing.json"
-            off.write_text('{"builds-main": false, "static-php": false, "core-yaml-nightly": false}')
+            off.write_text('{"builds-main": false, "builds-rehearsal": false, "static-php": false, "core-yaml-nightly": false}')
             with (patch.object(github.publishing, "FILE", off),
                   patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
                   patch.object(github.subprocess, "run") as run,
@@ -67,7 +80,8 @@ class GitHubTests(unittest.TestCase):
                     head_changes=None, merge_changes=None, base_missing=(), head_branch=BRANCH,
                     pulls=False, head_is_tree=False, artifact_digest=None, expired=False,
                     calls=None, attempt=None, branch_pulls=((132,),), pull=None, events=("merged",),
-                    parents=None, merge_tree=None, parent_tree=None, failing=None, job_rows=None):
+                    parents=None, merge_tree=None, parent_tree=None, failing=None, job_rows=None,
+                    group_parents=None):
         """main at `base_tree`, and one CI run of #132 (head HEAD on BRANCH) with one tree proof artifact.
 
         By default the run is the evidence #132 left: its attempt records ci.yml's local calls at
@@ -81,11 +95,14 @@ class GitHubTests(unittest.TestCase):
                  **self.trees_for(head_tree, {**main, **(head_changes or {})})}
         if not head_is_tree:
             trees.update(self.trees_for(tree, {**main, **(merge_changes or {})}))
-        commits = {HEAD: {"tree": {"sha": head_tree}},
-                   BASE: {"tree": {"sha": parent_tree or base_tree}},
-                   MERGE: {"tree": {"sha": merge_tree or tree},
+        # A merge group's commit (HEAD when head_is_tree) is built on main (BASE), its first parent.
+        commits = {HEAD: {"sha": HEAD, "tree": {"sha": head_tree},
+                          "parents": [{"sha": sha} for sha in (group_parents or (BASE, "e" * 40))]},
+                   BASE: {"sha": BASE, "tree": {"sha": parent_tree or base_tree}},
+                   MERGE: {"sha": MERGE, "tree": {"sha": merge_tree or tree},
                            "parents": [{"sha": sha} for sha in (parents or (BASE, HEAD))]},
-                   "landed-sha": {"tree": {"sha": landed_tree or tree}}}
+                   "e" * 40: {"sha": "e" * 40, "tree": {"sha": "3" * 40}},
+                   "landed-sha": {"sha": "landed-sha", "tree": {"sha": landed_tree or tree}}}
         run = {"id": 42, "event": event, "path": path, "run_attempt": 2, "head_sha": HEAD,
                "head_branch": head_branch, "head_repository": {"full_name": head} if head else None,
                "pull_requests": [{"number": 132}] if pulls is True else (pulls or [])}
@@ -255,6 +272,158 @@ class GitHubTests(unittest.TestCase):
         self.assertFalse(self.proved(**{**group, "head_is_tree": False}))
         self.assertFalse(self.proved(**{**group, "head_branch": "gh-readonly-queue/release/pr-7-abc"}))
         self.assertFalse(self.proved(**{**group, "head_changes": {github.WORKFLOW: "forged"}}))
+
+    GROUP = {"event": "merge_group", "head": None, "head_is_tree": True,
+             "head_branch": "gh-readonly-queue/main/pr-7-abc"}
+
+    def test_a_merge_group_proves_only_against_its_first_parents_tree(self):
+        # The queue built the group's commit on main (BASE): the base tree it tested is BASE's tree.
+        self.assertTrue(self.proved(**self.GROUP))
+        self.assertTrue(self.proved(**self.GROUP, group_parents=(BASE,)))
+        for label, state in [
+            ("first parent of another tree", {"parent_tree": "3" * 40}),
+            ("another commit as the first parent", {"group_parents": ("e" * 40, BASE)}),
+            ("the base only as a later parent", {"group_parents": (HEAD, BASE)}),
+        ]:
+            with self.subTest(label):
+                state = {**self.GROUP, **state}
+                self.assertFalse(self.proved(**state))
+                self.assertEqual(self.lookup(**state), ["proved=false"])
+
+    def lookup_group(self, commits=(), run=None):
+        """`github.py proof` for the merge group run, with GitHub's commit answers changed per sha."""
+        tree, base_tree, api, pages = self.fake_github(**self.GROUP)
+        commits = dict(commits)
+
+        def changed(route, *args):
+            answer = api(route, *args)
+            sha = route.removeprefix("git/commits/")
+            if route.startswith("git/commits/") and sha in commits:
+                return commits[sha](answer)
+            if route == "actions/runs/42" and run:
+                return run(answer)
+            return answer
+
+        with (patch.object(sys, "argv", ["github.py", "proof", tree, base_tree, self.DIGEST]),
+              patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+              patch.object(github, "api", side_effect=changed),
+              patch.object(github, "pages", side_effect=pages),
+              patch("builtins.print") as printed):
+            github.main()
+        return [call.args[0] for call in printed.call_args_list
+                if call.args and call.kwargs.get("file") is not sys.stderr]
+
+    def test_malformed_merge_group_evidence_is_unproved(self):
+        self.assertEqual(self.lookup_group(), ["proved=true"])
+        drop = lambda key: lambda c: {k: v for k, v in c.items() if k != key}  # noqa: E731
+        for label, state in [
+            ("head sha null", {"run": lambda r: {**r, "head_sha": None}}),
+            ("head sha short", {"run": lambda r: {**r, "head_sha": HEAD[:12]}}),
+            ("head sha upper case", {"run": lambda r: {**r, "head_sha": HEAD.upper()}}),
+            ("head branch null", {"run": lambda r: {**r, "head_branch": None}}),
+            ("head branch of another queue", {"run": lambda r: {**r, "head_branch": "gh-readonly-queue/mainx/pr-7"}}),
+            ("commit not an object", {"commits": {HEAD: lambda c: [c]}}),
+            ("commit of another sha", {"commits": {HEAD: lambda c: {**c, "sha": "e" * 40}}}),
+            ("commit without its sha", {"commits": {HEAD: drop("sha")}}),
+            ("commit without a tree", {"commits": {HEAD: drop("tree")}}),
+            ("commit tree null", {"commits": {HEAD: lambda c: {**c, "tree": None}}}),
+            ("commit tree sha numeric", {"commits": {HEAD: lambda c: {**c, "tree": {"sha": 1}}}}),
+            ("parents missing", {"commits": {HEAD: drop("parents")}}),
+            ("parents null", {"commits": {HEAD: lambda c: {**c, "parents": None}}}),
+            ("parents an object", {"commits": {HEAD: lambda c: {**c, "parents": {"sha": BASE}}}}),
+            ("parents empty", {"commits": {HEAD: lambda c: {**c, "parents": []}}}),
+            ("first parent not an object", {"commits": {HEAD: lambda c: {**c, "parents": [BASE]}}}),
+            ("first parent without a sha", {"commits": {HEAD: lambda c: {**c, "parents": [{}]}}}),
+            ("first parent sha short", {"commits": {HEAD: lambda c: {**c, "parents": [{"sha": BASE[:12]}]}}}),
+            ("a later parent malformed", {"commits": {HEAD: lambda c: {**c, "parents": [{"sha": BASE}, None]}}}),
+            ("first parent commit of another sha", {"commits": {BASE: lambda c: {**c, "sha": "e" * 40}}}),
+            ("first parent commit without its sha", {"commits": {BASE: drop("sha")}}),
+            ("first parent commit without a tree", {"commits": {BASE: drop("tree")}}),
+            ("first parent commit not an object", {"commits": {BASE: lambda c: None}}),
+        ]:
+            with self.subTest(label):
+                self.assertEqual(self.lookup_group(**state), ["proved=false"])
+
+    def test_an_error_reading_merge_group_evidence_is_never_a_proof(self):
+        for route in (f"git/commits/{HEAD}", f"git/commits/{BASE}"):
+            with self.subTest(route):
+                self.assertEqual(self.lookup(**self.GROUP, failing=route), ["proved=false"])
+
+    def pr118_github(self, *, event="pull_request", base_tree=None, landed=None, parents=None):
+        """main at #118's first parent, and one CI run of #118 that recorded its merged tree's proof.
+
+        As a pull_request run, the attempt records ci.yml's local calls at the merge GitHub then
+        landed; as a merge_group run, the queue's commit is that merge, built on main."""
+        number, merge, tree, head = PR118["number"], PR118["merge"], PR118["tree"], PR118["head"]
+        claimed_base = base_tree or PR118["base_tree"]
+        main = {name: f"main:{name}" for name in github.TRUSTED}
+        trees = {**self.trees_for(PR118["base_tree"], main), **self.trees_for(tree, main),
+                 **self.trees_for(PR118["head_tree"], main)}
+        commits = {
+            merge: {"sha": merge, "tree": {"sha": tree},
+                    "parents": [{"sha": sha} for sha in (parents or (PR118["base"], head))]},
+            PR118["base"]: {"sha": PR118["base"], "tree": {"sha": PR118["base_tree"]}},
+            head: {"sha": head, "tree": {"sha": PR118["head_tree"]}},
+        }
+        group = event == "merge_group"
+        run = {"id": 42, "event": event, "path": github.WORKFLOW, "run_attempt": 1,
+               "head_sha": merge if group else head,
+               "head_branch": f"gh-readonly-queue/main/pr-{number}-{PR118['base']}" if group else PR118["branch"],
+               "head_repository": None if group else {"full_name": "example/orbit"}, "pull_requests": []}
+        recorded = {**run, "referenced_workflows": [
+            {"path": f"example/orbit/.github/workflows/macos-ipc.yml@{merge}", "sha": merge,
+             "ref": f"refs/pull/{number}/merge"}]}
+        pull = {"number": number, "merge_commit_sha": landed or merge,
+                "base": {"ref": "main", "repo": {"full_name": "example/orbit"}},
+                "head": {"ref": PR118["branch"], "sha": head, "repo": {"full_name": "example/orbit"}}}
+
+        def api(route, *args):
+            if route == "actions/runs/42":
+                return run
+            if route == "actions/runs/42/attempts/1":
+                return recorded
+            if route == f"pulls/{number}":
+                return pull
+            if route.startswith("git/commits/"):
+                return commits[route.removeprefix("git/commits/")]
+            if route.startswith("git/trees/"):
+                return {"tree": [{"path": name, "sha": sha}
+                                 for name, sha in trees[route.removeprefix("git/trees/")].items()]}
+            raise AssertionError(route)
+
+        name = github.proof_name(tree, claimed_base, self.DIGEST)
+
+        def pages(route):
+            if route.startswith("actions/artifacts?"):
+                self.assertIn(f"name={name}", route)
+                return [{"artifacts": [{"expired": False, "name": name, "workflow_run": {"id": 42}}]}]
+            if route.startswith("pulls?"):
+                self.assertEqual(route, f"pulls?state=all&head=example%3A{PR118['branch']}&per_page=100")
+                return [[{"number": number}]]
+            if route == f"issues/{number}/events?per_page=100":
+                return [[{"event": "merged"}, {"event": "closed"}]]
+            self.assertIn("/attempts/1/jobs", route)
+            return [{"jobs": [{"name": github.CHECK, "conclusion": "success"}]}]
+
+        with (patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+              patch.object(github, "api", side_effect=api),
+              patch.object(github, "pages", side_effect=pages)):
+            return github.proved(tree, claimed_base, self.DIGEST)
+
+    def test_pr_118_merged_tree_proves_only_against_its_first_parents_tree(self):
+        # #118 merged as 1411c46a: tree 3b098393 on main at eac0b50b (tree 1e8f1a07) and head b65ec822.
+        self.assertTrue(self.pr118_github())
+        self.assertTrue(self.pr118_github(event="merge_group"))
+        for event in ("pull_request", "merge_group"):
+            with self.subTest(event, claim="the head's tree as the base"):
+                # The second parent's tree is not the base #118 was tested against.
+                self.assertFalse(self.pr118_github(event=event, base_tree=PR118["head_tree"]))
+            with self.subTest(event, claim="the merged tree as its own base"):
+                self.assertFalse(self.pr118_github(event=event, base_tree=PR118["tree"]))
+            with self.subTest(event, claim="parents swapped"):
+                self.assertFalse(self.pr118_github(event=event, parents=(PR118["head"], PR118["base"])))
+        with self.subTest("landed as another commit"):
+            self.assertFalse(self.pr118_github(landed=PR118["head"]))
 
     def test_a_forged_or_foreign_proof_does_not_prove_the_tree(self):
         for label, state in [
@@ -474,6 +643,50 @@ class GitHubTests(unittest.TestCase):
               patch.object(github, "pages", side_effect=with_broken_first)):
             self.assertTrue(github.proved(tree, base_tree, self.DIGEST))
 
+    def test_a_malformed_later_page_after_a_valid_first_page_is_unproved(self):
+        # Every listing is read whole: a valid first page never stands for pages GitHub answered malformed.
+        tree, base_tree, api, pages = self.fake_github()
+        for label, prefix, later in [
+            ("artifacts: page not an object", "actions/artifacts?", "artifacts"),
+            ("artifacts: listing null", "actions/artifacts?", {"artifacts": None}),
+            ("artifacts: listing an object", "actions/artifacts?", {"artifacts": {}}),
+            ("artifacts: listing missing", "actions/artifacts?", {}),
+            ("pull requests: page an object", "pulls?", {"number": 140}),
+            ("pull requests: page null", "pulls?", None),
+            ("issue events: page an object", "issues/", {"event": "base_ref_changed"}),
+            ("issue events: an unnamed event", "issues/", [{"event": None}]),
+            ("jobs: listing null", "actions/runs/42/attempts/2/jobs", {"jobs": None}),
+            ("jobs: page not an object", "actions/runs/42/attempts/2/jobs", []),
+        ]:
+            for group in (False, True):
+                if group and prefix in ("pulls?", "issues/"):
+                    continue
+                with self.subTest(label, merge_group=group):
+                    state = self.GROUP if group else {}
+                    tree, base_tree, api, pages = self.fake_github(**state)
+
+                    def paged(route, pages=pages, prefix=prefix, later=later):
+                        answer = pages(route)
+                        return [*answer, later] if route.startswith(prefix) else answer
+
+                    with (patch.object(sys, "argv", ["github.py", "proof", tree, base_tree, self.DIGEST]),
+                          patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+                          patch.object(github, "api", side_effect=api),
+                          patch.object(github, "pages", side_effect=paged),
+                          patch("builtins.print") as printed):
+                        with self.assertRaises(github.Malformed):
+                            github.proved(tree, base_tree, self.DIGEST)
+                        github.main()
+                    self.assertEqual([c.args[0] for c in printed.call_args_list
+                                      if c.args and c.kwargs.get("file") is not sys.stderr], ["proved=false"])
+        # A valid later page still leaves the genuine proof standing.
+        tree, base_tree, api, pages = self.fake_github()
+        with (patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+              patch.object(github, "api", side_effect=api),
+              patch.object(github, "pages", side_effect=lambda route: [*pages(route), {"artifacts": []}]
+                           if route.startswith("actions/artifacts?") else pages(route))):
+            self.assertTrue(github.proved(tree, base_tree, self.DIGEST))
+
     def test_listings_that_are_not_lists_are_unproved(self):
         # Read as empty, a listing would hide a sibling pull request or a retarget: the lookup ends instead.
         for label, prefix in [("pull requests from the branch", "pulls?"), ("issue events", "issues/")]:
@@ -664,7 +877,7 @@ class GitHubTests(unittest.TestCase):
                   patch.object(github.subprocess, "run"),
                   patch.object(github, "upload") as upload):
                 github.publish(directory, sha, [package])
-                upload.assert_called_once_with("example/orbit", checksum, None)
+                upload.assert_called_once_with("example/orbit", checksum, None, channel=github.MAIN)
                 self.assertEqual(checksum.read_text(), f"{digest}  {name}\n")
 
     def test_asset_names_accept_agent_darwin_and_reject_gateway_and_dns_darwin(self):
@@ -1067,10 +1280,10 @@ class StationPublisherTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.tmp = Path(directory.name)
         switches = self.tmp / "publishing.json"
-        switches.write_text('{"builds-main": true, "static-php": false, "core-yaml-nightly": false}')
+        switches.write_text('{"builds-main": true, "builds-rehearsal": false, "static-php": false, "core-yaml-nightly": false}')
         for patcher in (patch.object(github.publishing, "FILE", switches),
                         patch.dict(os.environ, STATION_ENV),
-                        patch.object(github, "rolling_release", lambda repo, sha: 7),
+                        patch.object(github, "rolling_release", lambda repo, sha, channel=github.MAIN: 7),
                         patch.object(github, "upload_url", lambda release_id, name, label:
                                      f"https://uploads.github.com/repos/x/releases/7/assets?name={name}&label={label}")):
             patcher.start()
@@ -1228,7 +1441,7 @@ class StationPublisherTests(unittest.TestCase):
                     self.run_publish(release, folder)
                 self.assertEqual(release.writes, [])
         off = self.tmp / "off.json"
-        off.write_text('{"builds-main": false, "static-php": false, "core-yaml-nightly": false}')
+        off.write_text('{"builds-main": false, "builds-rehearsal": false, "static-php": false, "core-yaml-nightly": false}')
         with patch.object(github.publishing, "FILE", off):
             release = FakeRelease()
             folder, _ = self.stage()
@@ -2046,6 +2259,416 @@ class BatchProofChainingTests(unittest.TestCase):
                 patch.object(github, "proved", return_value=True),
             ):
                 self.assertFalse(github.proved_batch(root, shas[3], shas[0], combined_digest))
+
+    def test_chained_steps_need_merge_group_runs_built_on_the_previous_step(self):
+        """Through the real proof lookup, each step's merge group run must be the step commit itself,
+        on a gh-readonly-queue/main branch, whose first parent's tree is the previous step's tree."""
+        import hashlib
+        import plan as ci_plan
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            shas = self._make_repo(root, 3)
+
+            def git(*args):
+                return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True,
+                                      text=True).stdout.strip()
+
+            def commit(sha):
+                parents = git("rev-list", "--parents", "-n", "1", sha).split()[1:]
+                return {"sha": sha, "tree": {"sha": git("rev-parse", f"{sha}^{{tree}}")},
+                        "parents": [{"sha": parent} for parent in parents]}
+
+            def outputs(orbit, _sel):
+                digest = hashlib.sha256(",".join(orbit).encode()).hexdigest()[:16]
+                return {"clean": False, "plan_digest": digest, "selected": json.dumps([f"job-{n}" for n in orbit])}
+
+            combined = outputs(["f1.txt", "f2.txt"], None)["plan_digest"]
+
+            def lookup(change_commit=None, later_page=None, branch="gh-readonly-queue/main/pr-7-x"):
+                runs = {}
+                for run_id, sha in enumerate(shas[1:], start=100):
+                    step = outputs([f"f{run_id - 99}.txt"], None)["plan_digest"]
+                    parent_tree = commit(f"{sha}~1")["tree"]["sha"]
+                    name = github.proof_name(commit(sha)["tree"]["sha"], parent_tree, step)
+                    runs[name] = {"id": run_id, "event": "merge_group", "path": github.WORKFLOW, "run_attempt": 1,
+                                  "head_sha": sha, "head_branch": branch, "head_repository": None}
+                by_id = {run["id"]: run for run in runs.values()}
+
+                def api(route, *args):
+                    if route.startswith("actions/runs/"):
+                        return by_id[int(route.removeprefix("actions/runs/"))]
+                    if route.startswith("git/commits/"):
+                        sha = route.removeprefix("git/commits/")
+                        answer = commit(sha)
+                        return change_commit(sha, answer) if change_commit else answer
+                    raise AssertionError(route)
+
+                def pages(route):
+                    if route.startswith("actions/artifacts?name="):
+                        name = route.removeprefix("actions/artifacts?name=").split("&")[0]
+                        run = runs.get(name)
+                        first = {"artifacts": [{"expired": False, "name": name, "workflow_run": {"id": run["id"]}}]
+                                 if run else []}
+                        return [first, later_page] if later_page is not None else [first]
+                    if "/jobs" in route:
+                        return [{"jobs": [{"name": github.CHECK, "conclusion": "success"}]}]
+                    raise AssertionError(route)
+
+                with (
+                    patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+                    patch.object(github, "trusted_value", side_effect=lambda tree, path, entries=None: f"obj:{path}"),
+                    patch.object(ci_plan, "plan_paths", side_effect=lambda _r, changed, base=None: (sorted(changed), base)),
+                    patch.object(ci_plan, "outputs", side_effect=outputs),
+                    patch.object(github, "api", side_effect=api),
+                    patch.object(github, "pages", side_effect=pages),
+                ):
+                    return github.proved_batch(root, shas[2], shas[0], combined)
+
+            self.assertTrue(lookup())
+            self.assertTrue(lookup(later_page={"artifacts": []}))
+            # The second step's group claims a first parent whose tree is not the first step's tree.
+            other = shas[0]
+            self.assertFalse(lookup(change_commit=lambda sha, c: {**c, "parents": [{"sha": other}]}
+                                    if sha == shas[2] else c))
+            # A step's commit or its first parent answered malformed.
+            self.assertFalse(lookup(change_commit=lambda sha, c: {**c, "parents": None} if sha == shas[1] else c))
+            self.assertFalse(lookup(change_commit=lambda sha, c: {**c, "sha": shas[0]} if sha == shas[2] else c))
+            self.assertFalse(lookup(change_commit=lambda sha, c: {k: v for k, v in c.items() if k != "tree"}
+                                    if sha == shas[0] else c))
+            # A group of another queue never proves a step.
+            self.assertFalse(lookup(branch="gh-readonly-queue/release/pr-7-x"))
+            # A malformed later page of a step's artifacts ends the batch lookup unproved.
+            with self.assertRaises(github.Malformed):
+                lookup(later_page={"artifacts": None})
+
+
+class TwoReleases:
+    """GitHub with both rolling releases, faked at the `gh` boundary so release-ID lookup, asset
+    listing, uploads, deletes, the Station lock and creation all run through github.py's own code.
+    Every write records the tag of the release it touched."""
+
+    def __init__(self, repo="hardimpactdev/orbit"):
+        self.repo = repo
+        self.releases = {}  # tag -> {"id", "rows"}
+        self.writes = []  # (tag, action, name)
+        self.next_id = 5000
+        self.created = []
+        self.wrong_tag = None  # serve this tag_name on every lookup
+
+    def release(self, tag):
+        if tag not in self.releases:
+            self.next_id += 1
+            self.releases[tag] = {"id": self.next_id, "rows": []}
+        return self.releases[tag]
+
+    def add(self, tag, name, data, state="uploaded", created_at="2026-12-16T00:00:00Z", label=""):
+        self.next_id += 1
+        self.release(tag)["rows"].append({
+            "id": self.next_id, "name": name, "state": state, "label": label, "created_at": created_at,
+            "digest": "sha256:" + github.hashlib.sha256(data).hexdigest(), "data": data})
+        return self.next_id
+
+    def by_id(self, release_id):
+        return next((tag, r) for tag, r in self.releases.items() if r["id"] == release_id)
+
+    def names(self, tag):
+        return sorted(row["name"] for row in self.releases.get(tag, {"rows": []})["rows"])
+
+    def snapshot(self, tag):
+        return [dict(row) for row in self.releases.get(tag, {"rows": []})["rows"]]
+
+    def gh(self, *args, input_text=None):
+        args = list(args)
+        prefix = f"repos/{self.repo}/"
+        if args[:2] == ["release", "create"]:
+            self.created.append((args[2], args[args.index("--title") + 1], args[args.index("--notes") + 1]))
+            self.release(args[2])
+            return ""
+        if args[:2] == ["release", "upload"]:
+            tag, path = args[2], Path(args[-1])
+            if tag not in self.releases:
+                raise subprocess.CalledProcessError(1, "gh", stderr="release not found (HTTP 404)")
+            if any(row["name"] == path.name for row in self.releases[tag]["rows"]):
+                raise subprocess.CalledProcessError(1, "gh", stderr="already_exists (HTTP 422)")
+            self.writes.append((tag, "upload", path.name))
+            self.add(tag, path.name, path.read_bytes())
+            return ""
+        if args[:3] == ["api", "--method", "DELETE"]:
+            asset_id = int(args[3].rsplit("/", 1)[1])
+            for tag, release in self.releases.items():
+                row = next((row for row in release["rows"] if row["id"] == asset_id), None)
+                if row is not None:
+                    release["rows"].remove(row)
+                    self.writes.append((tag, "delete", row["name"]))
+                    return ""
+            raise subprocess.CalledProcessError(1, "gh", stderr="Not Found (HTTP 404)")
+        if args[:3] == ["api", "--method", "POST"]:
+            url = args[5]
+            release_id = int(url.split("/releases/", 1)[1].split("/", 1)[0])
+            query = dict(part.split("=", 1) for part in url.split("?", 1)[1].split("&"))
+            tag, release = self.by_id(release_id)
+            if any(row["name"] == query["name"] for row in release["rows"]):
+                raise subprocess.CalledProcessError(1, "gh", stderr="already_exists (HTTP 422)")
+            self.writes.append((tag, "lock", query["label"]))
+            self.add(tag, query["name"], Path(args[7]).read_bytes(), label=query["label"],
+                     created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+            return "{}"
+        if args[0] == "api" and args[1].startswith(prefix):
+            path = args[1][len(prefix):]
+            if path.startswith("releases/tags/"):
+                tag = path.removeprefix("releases/tags/")
+                if tag not in self.releases:
+                    raise subprocess.CalledProcessError(1, "gh", stderr="Not Found (HTTP 404)")
+                return json.dumps({"id": self.releases[tag]["id"], "tag_name": self.wrong_tag or tag})
+            if path.endswith("/assets?per_page=100"):
+                _, release = self.by_id(int(path.split("/")[1]))
+                return json.dumps([[{k: v for k, v in row.items() if k != "data"} for row in release["rows"]]])
+            if path.startswith("releases/"):
+                release_id = int(path.split("/")[1])
+                return json.dumps({"upload_url": f"https://uploads.github.com/{prefix}releases/{release_id}"
+                                                 "/assets{?name,label}"})
+        raise AssertionError(f"unexpected gh call {args}")
+
+
+class RehearsalChannelTests(unittest.TestCase):
+    """builds-rehearsal: its own fixed tag and its own switch. Turning it on never enables or stands
+    in for builds-main, and a rehearsal never reads, writes or prunes a builds-main asset."""
+
+    SHA = "a" * 40
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.tmp = Path(directory.name)
+        self.switches(main=True, rehearsal=False)
+        for patcher in (patch.dict(os.environ, STATION_ENV | {"GITHUB_SHA": self.SHA}),
+                        patch.object(github.time, "sleep", lambda seconds: None)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def switches(self, *, main, rehearsal):
+        path = self.tmp / f"publishing-{main}-{rehearsal}.json"
+        path.write_text(json.dumps({"builds-main": main, "builds-rehearsal": rehearsal,
+                                    "static-php": False, "core-yaml-nightly": False}))
+        patcher = patch.object(github.publishing, "FILE", path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def fleet(self):
+        """Both releases exist; builds-main already holds this commit's Gateway pair and a full
+        retention window, so any cross-channel read, retry or prune would show."""
+        fake = TwoReleases()
+        gateway = f"orbit-gateway-{self.SHA}-linux-x86_64"
+        main_bytes = b"production gateway"
+        fake.add(github.TAG, gateway, main_bytes)
+        fake.add(github.TAG, f"{gateway}.sha256",
+                 f"{github.hashlib.sha256(main_bytes).hexdigest()}  {gateway}\n".encode())
+        for i in range(github.KEEP_BUILDS + 3):
+            name = f"orbit-gateway-{i:040x}-linux-x86_64"
+            fake.add(github.TAG, name, b"old", created_at=f"2026-11-{i + 1:02}T00:00:00Z")
+            fake.add(github.TAG, f"{name}.sha256", b"old", created_at=f"2026-11-{i + 1:02}T00:00:00Z")
+        archive, sidecar = github.station_names(self.SHA)
+        fake.add(github.TAG, archive, b"production station")
+        fake.add(github.TAG, sidecar, b"production sidecar")
+        fake.release(github.REHEARSAL_TAG)
+        return fake, gateway
+
+    def stage_gateway(self, data=b"rehearsal gateway"):
+        folder = Path(tempfile.mkdtemp(dir=self.tmp))
+        name = f"orbit-gateway-{self.SHA}-linux-x86_64"
+        (folder / name).write_bytes(data)
+        (folder / f"{name}.sha256").write_text(f"{github.hashlib.sha256(data).hexdigest()}  {name}\n")
+        return folder
+
+    def stage_station(self, data=b"rehearsal station"):
+        folder = Path(tempfile.mkdtemp(dir=self.tmp))
+        archive, sidecar = github.station_names(self.SHA)
+        (folder / archive).write_bytes(data)
+        (folder / sidecar).write_bytes(github.station_sidecar(github.hashlib.sha256(data).hexdigest(), archive))
+        return folder
+
+    def test_the_two_channels_are_fixed_and_distinct(self):
+        self.assertEqual((github.MAIN.tag, github.MAIN.switch), ("builds-main", "builds-main"))
+        self.assertEqual((github.REHEARSAL.tag, github.REHEARSAL.switch), ("builds-rehearsal", "builds-rehearsal"))
+        self.assertEqual(github.TAG, "builds-main")
+        self.assertEqual(github.REHEARSAL_TAG, "builds-rehearsal")
+        self.assertIn("builds-rehearsal", github.publishing.PUBLISHERS)
+        self.assertIs(github.channel_for(False), github.MAIN)
+        self.assertIs(github.channel_for(True), github.REHEARSAL)
+        # Production defaults: every publisher targets builds-main unless told otherwise.
+        for function in (github.publish, github.station_publish, github.station_prune, github.rolling_release,
+                         github.upload, github.station_actions, github.download_url):
+            self.assertIs(inspect.signature(function).parameters["channel"].default, github.MAIN, function)
+
+    def test_the_checked_in_rehearsal_switch_is_off(self):
+        checked_in = Path(github.publishing.__file__).resolve().parent / "publishing.json"
+        self.assertFalse(github.publishing.load(checked_in)["builds-rehearsal"])
+
+    def test_rehearsal_refuses_before_any_read_or_write_while_its_own_switch_is_off(self):
+        # builds-main on does not authorize a rehearsal.
+        fake, _ = self.fleet()
+        before = fake.snapshot(github.TAG)
+        with patch.object(github, "gh", fake.gh):
+            for label, call in (
+                    ("publish", lambda: github.publish(self.stage_gateway(), self.SHA, ["orbit-gateway"],
+                                                       channel=github.REHEARSAL)),
+                    ("station-publish", lambda: github.station_publish(self.stage_station(), self.SHA,
+                                                                       channel=github.REHEARSAL)),
+                    ("station-prune", lambda: github.station_prune(self.SHA, channel=github.REHEARSAL))):
+                with self.subTest(label):
+                    with self.assertRaisesRegex(github.publishing.PublishingError, "builds-rehearsal is off"):
+                        call()
+        self.assertEqual(fake.writes, [])
+        self.assertEqual(fake.created, [])
+        self.assertEqual(fake.snapshot(github.TAG), before)
+
+    def test_rehearsal_on_never_enables_builds_main(self):
+        self.switches(main=False, rehearsal=True)
+        fake, _ = self.fleet()
+        before = fake.snapshot(github.TAG)
+        with patch.object(github, "gh", fake.gh):
+            for label, call in (
+                    ("publish", lambda: github.publish(self.stage_gateway(), self.SHA, ["orbit-gateway"])),
+                    ("station-publish", lambda: github.station_publish(self.stage_station(), self.SHA)),
+                    ("station-prune", lambda: github.station_prune(self.SHA)),
+                    ("explicit main", lambda: github.publish(self.stage_gateway(), self.SHA, ["orbit-gateway"],
+                                                             channel=github.MAIN))):
+                with self.subTest(label):
+                    with self.assertRaisesRegex(github.publishing.PublishingError, "builds-main is off"):
+                        call()
+        self.assertEqual(fake.writes, [])
+        self.assertEqual(fake.snapshot(github.TAG), before)
+
+    def test_a_forged_channel_cannot_borrow_the_rehearsal_switch_for_builds_main(self):
+        self.switches(main=False, rehearsal=True)
+        forged = github.Channel(github.TAG, "builds-rehearsal", "Main builds", github.NOTES)
+        fake, _ = self.fleet()
+        with patch.object(github, "gh", fake.gh):
+            with self.assertRaisesRegex(github.publishing.PublishingError, "unknown release channel"):
+                github.publish(self.stage_gateway(), self.SHA, ["orbit-gateway"], channel=forged)
+            with self.assertRaisesRegex(github.publishing.PublishingError, "unknown release channel"):
+                github.station_publish(self.stage_station(), self.SHA, channel=forged)
+        self.assertEqual(fake.writes, [])
+
+    def test_rehearsal_publish_uploads_retries_and_prunes_only_builds_rehearsal(self):
+        self.switches(main=True, rehearsal=True)
+        fake, gateway = self.fleet()
+        before = fake.snapshot(github.TAG)
+        # A full rehearsal retention window plus three older pairs, all on builds-rehearsal.
+        for i in range(github.KEEP_BUILDS + 3):
+            name = f"orbit-gateway-{i + 100:040x}-linux-x86_64"
+            fake.add(github.REHEARSAL_TAG, name, b"r", created_at=f"2026-10-{i + 1:02}T00:00:00Z")
+            fake.add(github.REHEARSAL_TAG, f"{name}.sha256", b"r", created_at=f"2026-10-{i + 1:02}T00:00:00Z")
+        with patch.object(github, "gh", fake.gh):
+            github.publish(self.stage_gateway(), self.SHA, ["orbit-gateway"], channel=github.REHEARSAL)
+        self.assertEqual(fake.snapshot(github.TAG), before)
+        self.assertEqual({tag for tag, _, _ in fake.writes}, {github.REHEARSAL_TAG})
+        # Its own bytes, not production's: builds-main's published pair was neither read nor reused.
+        self.assertEqual(fake.writes[:2], [(github.REHEARSAL_TAG, "upload", gateway),
+                                           (github.REHEARSAL_TAG, "upload", f"{gateway}.sha256")])
+        rehearsal_rows = {row["name"]: row for row in fake.snapshot(github.REHEARSAL_TAG)}
+        self.assertEqual(rehearsal_rows[gateway]["data"], b"rehearsal gateway")
+        self.assertEqual(len([w for w in fake.writes if w[1] == "delete"]), 8)  # 24 complete pairs, keep 20
+        self.assertTrue(all(w[2].startswith("orbit-gateway-") and w[2] != gateway
+                            for w in fake.writes if w[1] == "delete"))
+
+        # A retry pairs the checksum with the rehearsal release's own published digest.
+        rehearsal_digest = rehearsal_rows[gateway]["digest"]
+        release = fake.releases[github.REHEARSAL_TAG]
+        release["rows"] = [row for row in release["rows"] if row["name"] != f"{gateway}.sha256"]
+        fake.writes.clear()
+        folder = self.stage_gateway(b"different rebuilt bytes")
+        with patch.object(github, "gh", fake.gh):
+            github.publish(folder, self.SHA, ["orbit-gateway"], channel=github.REHEARSAL)
+        self.assertEqual(fake.writes, [(github.REHEARSAL_TAG, "upload", f"{gateway}.sha256")])
+        self.assertEqual((folder / f"{gateway}.sha256").read_text(),
+                         f"{rehearsal_digest.removeprefix('sha256:')}  {gateway}\n")
+        self.assertEqual(fake.snapshot(github.TAG), before)
+
+    def test_production_publish_ignores_rehearsal_assets(self):
+        self.switches(main=True, rehearsal=True)
+        fake, gateway = self.fleet()
+        # Remove production's checksum: production must finish its pair from builds-main's own digest,
+        # never the rehearsal release's identically named asset.
+        main = fake.releases[github.TAG]
+        main["rows"] = [row for row in main["rows"] if row["name"] != f"{gateway}.sha256"]
+        fake.add(github.REHEARSAL_TAG, gateway, b"rehearsal gateway")
+        fake.add(github.REHEARSAL_TAG, f"{gateway}.sha256", b"rehearsal sidecar")
+        rehearsal_before = fake.snapshot(github.REHEARSAL_TAG)
+        folder = self.stage_gateway(b"rebuild")
+        with patch.object(github, "gh", fake.gh):
+            github.publish(folder, self.SHA, ["orbit-gateway"])
+        self.assertEqual(fake.snapshot(github.REHEARSAL_TAG), rehearsal_before)
+        self.assertEqual({tag for tag, _, _ in fake.writes}, {github.TAG})
+        production = github.hashlib.sha256(b"production gateway").hexdigest()
+        self.assertEqual((folder / f"{gateway}.sha256").read_text(), f"{production}  {gateway}\n")
+
+    def test_rehearsal_station_publish_and_prune_stay_on_builds_rehearsal(self):
+        self.switches(main=True, rehearsal=True)
+        fake, _ = self.fleet()
+        archive, sidecar = github.station_names(self.SHA)
+        history = [self.SHA] + [f"{i + 1:040x}" for i in range(github.KEEP_BUILDS + 2)]
+        for commit in history[1:]:
+            for name in github.station_names(commit):
+                fake.add(github.REHEARSAL_TAG, name, b"r")
+                fake.add(github.TAG, name, b"m")
+        before = fake.snapshot(github.TAG)
+        with patch.object(github, "gh", fake.gh), patch.object(github, "first_parent_history", lambda sha: history):
+            # builds-main already has this commit's pair with other bytes; a rehearsal ignores it.
+            digest = github.station_publish(self.stage_station(), self.SHA, channel=github.REHEARSAL)
+            removed = github.station_prune(self.SHA, channel=github.REHEARSAL)
+        self.assertEqual(digest, github.hashlib.sha256(b"rehearsal station").hexdigest())
+        self.assertEqual(fake.snapshot(github.TAG), before)
+        self.assertEqual({tag for tag, _, _ in fake.writes}, {github.REHEARSAL_TAG})
+        self.assertIn(archive, fake.names(github.REHEARSAL_TAG))
+        self.assertIn(sidecar, fake.names(github.REHEARSAL_TAG))
+        self.assertEqual(len(removed), 6)  # 23 complete pairs, keep 20
+        self.assertNotIn(github.STATION_LOCK, fake.names(github.REHEARSAL_TAG))
+        self.assertNotIn(github.STATION_LOCK, fake.names(github.TAG))
+
+        # The same pair on builds-main with other bytes still refuses production: immutability holds per channel.
+        with patch.object(github, "gh", fake.gh):
+            with self.assertRaisesRegex(github.StationError, "immutable"):
+                github.station_publish(self.stage_station(), self.SHA)
+        self.assertEqual(fake.snapshot(github.TAG), before)
+
+    def test_rolling_release_creates_and_resolves_only_its_own_tag(self):
+        self.switches(main=True, rehearsal=True)
+        fake = TwoReleases()
+        fake.release(github.TAG)
+        with patch.object(github, "gh", fake.gh):
+            rehearsal_id = github.rolling_release(fake.repo, self.SHA, channel=github.REHEARSAL)
+            main_id = github.rolling_release(fake.repo, self.SHA)
+        self.assertEqual(fake.created, [(github.REHEARSAL_TAG, "Rehearsal builds", github.REHEARSAL_NOTES)])
+        self.assertEqual(rehearsal_id, fake.releases[github.REHEARSAL_TAG]["id"])
+        self.assertEqual(main_id, fake.releases[github.TAG]["id"])
+        self.assertNotEqual(rehearsal_id, main_id)
+        fake.wrong_tag = github.TAG
+        with patch.object(github, "gh", fake.gh), self.assertRaisesRegex(ValueError, "for tag builds-rehearsal"):
+            github.rolling_release(fake.repo, self.SHA, channel=github.REHEARSAL)
+
+    def test_download_urls_name_their_own_release(self):
+        name = github.station_names(self.SHA)[0]
+        self.assertEqual(github.download_url(name),
+                         f"https://github.com/hardimpactdev/orbit/releases/download/builds-main/{name}")
+        self.assertEqual(github.download_url(name, github.REHEARSAL),
+                         f"https://github.com/hardimpactdev/orbit/releases/download/builds-rehearsal/{name}")
+
+    def test_the_command_line_defaults_to_builds_main_and_opts_in_with_rehearsal(self):
+        cases = [
+            (["publish", "assets", self.SHA, '["orbit-gateway"]'], "publish", github.MAIN),
+            (["publish", "assets", self.SHA, '["orbit-gateway"]', "--rehearsal"], "publish", github.REHEARSAL),
+            (["station-publish", "dir", self.SHA], "station_publish", github.MAIN),
+            (["station-publish", "dir", self.SHA, "--rehearsal"], "station_publish", github.REHEARSAL),
+            (["station-prune", self.SHA], "station_prune", github.MAIN),
+            (["station-prune", self.SHA, "--rehearsal"], "station_prune", github.REHEARSAL),
+        ]
+        for argv, target, channel in cases:
+            with self.subTest(argv), patch.object(sys, "argv", ["github.py", *argv]), \
+                    patch.object(github, target, return_value=[]) as called, patch("builtins.print"):
+                github.main()
+                self.assertIs(called.call_args.kwargs["channel"], channel)
 
 
 if __name__ == "__main__":

@@ -2106,7 +2106,7 @@ enum ClickTarget {
 }
 
 /// Renders plain multi-line user text while turning embedded thread links (`conn://thread/...`,
-/// `t3-thread://...`), `file://...` URLs, and Markdown file/thread links into inline chips.
+/// `orbit://thread/...`, `t3-thread://...`), `file://...` URLs, and Markdown file/thread links into inline chips.
 pub fn render_plain_with_inline_links(
     id: &str,
     text: &str,
@@ -2138,8 +2138,8 @@ pub fn render_plain_with_inline_links(
 }
 
 /// Parses one line of plain user text into inline spans, recognizing Markdown thread/file links,
-/// bare `file://` URLs, and bare `conn://thread/...` / `t3-thread://...` links without invoking
-/// full Markdown block syntax.
+/// bare `file://` URLs, and bare `conn://thread/...` / `orbit://thread/...` / `t3-thread://...`
+/// links without invoking full Markdown block syntax.
 fn parse_plain_inline_spans(line: &str, workspace_root: Option<&str>) -> Vec<InlineSpan> {
     let mut out = Vec::new();
     let mut plain_start = 0;
@@ -4698,7 +4698,7 @@ mod tests {
             menu_targets(&ranges, &targets),
             vec![(
                 0..4,
-                LinkMenuTarget::Thread("conn://thread/env-1/thr-1".to_owned())
+                LinkMenuTarget::Thread("orbit://thread/env-1/thr-1".to_owned())
             )]
         );
     }

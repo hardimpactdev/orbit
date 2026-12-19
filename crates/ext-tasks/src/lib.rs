@@ -3,7 +3,11 @@
 //!
 //! - Routes, relative to `/api/v1`: `GET /tasks` (`task:list`), `POST /tasks` (`task:create`), `GET /tasks/{task}`
 //!   (`task:show`), `PATCH /tasks/{task}` (`task:update`) and `DELETE /tasks/{task}` (`task:destroy`).
+//! - Archive: `POST /tasks/{task}/archive` (`task:archive`) deletes an ended task's temporary conversation history and
+//!   keeps its results; see [`archive`].
 //! - Agents: `GET /tasks/{task}/agents` (`task:agent:list`).
+//! - History: `GET /tasks/{task}/history` (`task:history`) pages a task's attempts with their temporary conversation
+//!   history and its availability; see [`evidence::history`].
 //! - Role models: `PUT /tasks/{task}/models/{role}` (`task:model-set`); see [`roles`].
 //! - Lifecycle: `POST /tasks/{task}/start`, `/cancel`, `/complete`, `/request-changes` (`task:request-changes`),
 //!   `/resolve-conflicts` (`task:resolve-conflicts`) and `/wake` (`task:wake`).
@@ -12,6 +16,16 @@
 //! - A Project with tasks that have not ended cannot be destroyed (`project.has_task_groups`); otherwise its task
 //!   history goes with it.
 
+mod archive;
+/// The migration that creates `task_attention_events`, for the tests of its backfill.
+#[cfg(test)]
+#[expect(dead_code, reason = "the tests run only its backfill again")]
+#[expect(
+    clippy::duplicate_mod,
+    reason = "the tests read the backfill from the migration itself, which `tasks_migrations` also loads"
+)]
+#[path = "../database/migrations/2026_12_18_950700_create_task_attention_events_and_touchless.rs"]
+mod attention_migration;
 mod brief;
 mod check;
 mod conflict;
@@ -29,6 +43,7 @@ mod model;
 mod park;
 mod pricing;
 mod publish;
+mod pulls;
 mod queue;
 mod receipt;
 mod relay;
@@ -56,6 +71,9 @@ use orbit_extension::{Api, Caller, Extension, Host, HostResult, Refusal, Registr
 use serde_json::{Map, Value, json};
 
 pub use model::{AgentScope, AttentionReason, TaskMode, TaskOrchestration};
+pub use pulls::PullRequestReactions;
+
+use orbit_github_repository as github;
 
 const SLUG: &str = "tasks";
 
@@ -77,6 +95,10 @@ impl Extension for Tasks {
         &["ai-router"]
     }
 
+    fn configure(&self, config: &mut laravel::config::Config, env: &laravel::config::Env) {
+        config.set(pulls::TrustedReviewers::from_env(env));
+    }
+
     fn live_event_types(&self) -> orbit_extension::live::EventTypes {
         orbit_extension::live::EventTypes {
             fleet: &[tasks::CREATED, tasks::UPDATED, tasks::DELETED],
@@ -89,8 +111,10 @@ impl Extension for Tasks {
         route.post("task:create", "/tasks", create_route);
         route.get("task:show", "/tasks/{task}", show_route);
         route.get("task:agent:list", "/tasks/{task}/agents", agents_route);
+        route.get("task:history", "/tasks/{task}/history", history_route);
         route.patch("task:update", "/tasks/{task}", update_route);
         route.delete("task:destroy", "/tasks/{task}", destroy_route);
+        route.post("task:archive", "/tasks/{task}/archive", archive_route);
         route.post("task:start", "/tasks/{task}/start", start_route);
         route.post("task:turn", "/tasks/{task}/turns", turn_route);
         route.post("task:finish", "/tasks/{task}/finish", finish_route);
@@ -144,6 +168,19 @@ impl Extension for Tasks {
                 lifecycle::flag_stranded(&*host).await?;
                 // A merge recorded before the restart ends its task now, also one whose end the restart cut off.
                 merged::reconcile().await?;
+                // A shared repair whose task ended while the Gateway was down ends now.
+                PullRequestReactions.reconcile_repairs().await?;
+                // A release that settled while no Gateway listened (`gateway.release` swaps this very process) verifies
+                // or flags the merged tasks it concerns now, in the background: it asks GitHub.
+                let deployments = std::sync::Arc::clone(&host);
+                laravel::task::spawn(async move {
+                    if let Err(error) = merged::reconcile_deployments(&*deployments).await {
+                        tracing::warn!(
+                            code = error.code,
+                            "Could not reconcile merged tasks with settled releases"
+                        );
+                    }
+                });
                 // A task that entered `todo` just before a restart, before its start was queued, queues now.
                 lifecycle::queue_unqueued(&*host).await?;
                 // Requested starts that waited across, or were cut off by, a Gateway restart try again once; admission decides
@@ -182,7 +219,7 @@ impl Extension for Tasks {
     }
 
     fn scheduled_work(&self) -> &'static [ScheduledWork] {
-        static WORK: [ScheduledWork; 2] = [
+        static WORK: [ScheduledWork; 3] = [
             ScheduledWork {
                 period: workflow::ACTIVE_TURN_RECONCILE_PERIOD,
                 tick: || Box::pin(workflow::reconcile_active_turns_tick()),
@@ -190,6 +227,14 @@ impl Extension for Tasks {
             ScheduledWork {
                 period: retries::PERIOD,
                 tick: || Box::pin(retries::scheduled()),
+            },
+            ScheduledWork {
+                // Read every open task pull request, and with `auto_merge` every open pull request, again. Webhooks
+                // drive every live change; this safety net picks up a dropped webhook, a mergeability GitHub computed
+                // later or a missed `merge_group.destroyed` within ten minutes, so it spends little of the App's
+                // hourly GitHub rate limit.
+                period: pulls::RECONCILE_PERIOD,
+                tick: || Box::pin(PullRequestReactions.reconcile_tick()),
             },
         ];
         &WORK
@@ -244,6 +289,19 @@ impl Extension for Tasks {
         })
     }
 
+    fn deployment_settled<'a>(
+        &'a self,
+        event: &'a orbit_extension::DeploymentSettled,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async move {
+            let host: std::sync::Arc<dyn Host> = laravel::resolve::<dyn Host>()
+                .await
+                .map_err(database_error)?
+                .into();
+            merged::deployment_settled(&*host, event).await
+        })
+    }
+
     /// A destroyed task Instance frees its host's VM slot and wakes the host's queue (`task/slot-release`). This covers a
     /// standalone `instance:destroy` of a clone whose rollback destroy failed and left its slot held.
     fn teardown_instance(&self, instance: i64) -> BoxFuture<'_, HostResult<()>> {
@@ -286,6 +344,10 @@ impl Extension for Tasks {
         ));
         services.instance_as::<dyn orbit_extension::task_pull_requests::TaskPullRequests>(
             std::sync::Arc::new(merged::PullRequests),
+        );
+        // The only `TaskMergeQueue`: the Gateway's webhook dispatch, publication, conflict rounds and wakes all reach it.
+        services.instance_as::<dyn orbit_extension::task_merge::TaskMergeQueue>(
+            std::sync::Arc::new(PullRequestReactions),
         );
     }
 
@@ -513,6 +575,20 @@ async fn agents_route(Path(task): Path<String>) -> HostResult<Json<Value>> {
     Ok(data(workflow::list(tasks::task_id(&json!(task))?).await?))
 }
 
+/// `task:history` reads stored records only, after the caller's Gateway access is checked.
+async fn history_route(
+    RequestExtension(caller): RequestExtension<Caller>,
+    host: Inject<dyn Host>,
+    Path(task): Path<String>,
+    query: Result<Query<Map<String, Value>>, QueryRejection>,
+) -> HostResult<Json<Value>> {
+    let id = tasks::task_id(&json!(task))?;
+    let Query(query) = query.map_err(|e| validation(e.body_text()))?;
+    let args = evidence::history::Args::parse(&query)?;
+    let authorized = evidence::history::authorize(&*host, &caller).await?;
+    Ok(Json(evidence::history::read(authorized, id, &args).await?))
+}
+
 async fn update_route(
     host: Inject<dyn Host>,
     Path(task): Path<String>,
@@ -529,6 +605,26 @@ async fn update_route(
 
 async fn destroy_route(Path(task): Path<String>) -> Result<Json<Value>, Refusal> {
     Ok(data(tasks::destroy(tasks::task_id(&json!(task))?).await?))
+}
+
+/// `task:archive` answers the archived task as `task:show` does.
+async fn archive_route(
+    RequestExtension(caller): RequestExtension<Caller>,
+    host: Inject<dyn Host>,
+    Path(task): Path<String>,
+) -> HostResult<Json<Value>> {
+    let id = tasks::task_id(&json!(task))?;
+    archive::archive(&*host, id).await?;
+    Ok(data(
+        tasks::read(
+            tasks::Reader {
+                host: &*host,
+                caller: &caller,
+            },
+            id,
+        )
+        .await?,
+    ))
 }
 
 async fn start_route(
@@ -646,7 +742,14 @@ mod tests {
         let mut migrations = test_migrations();
         migrations.add(Tasks.migrations());
         Application::configure()
-            .replace_env(Env::from_iter([("APP_ENV", "testing".to_owned())]))
+            .replace_env(Env::from_iter([
+                ("APP_ENV", "testing".to_owned()),
+                // Seals the AI Router credentials a test records.
+                (
+                    "APP_KEY",
+                    laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc),
+                ),
+            ]))
             .with_config(|config, _| {
                 config
                     .database
@@ -726,6 +829,284 @@ mod tests {
         assert!(store::clear(id, Utc::now()).await.unwrap());
         assert!(store::get(id).await.unwrap().unwrap().attention.is_none());
         assert!(!store::clear(id, Utc::now()).await.unwrap());
+    }
+
+    /// Each task's `task_attention_events`, oldest first: reason, message, and whether it is still open.
+    async fn attention_events(task: i64) -> Vec<(String, Option<String>, bool)> {
+        store::sql(
+            "SELECT reason, message, cleared_at IS NULL FROM task_attention_events WHERE task_id = ?1 ORDER BY id",
+        )
+        .unwrap()
+        .bind(task)
+        .select()
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row.try_get(0).unwrap(),
+                row.try_get(1).unwrap(),
+                row.try_get(2).unwrap(),
+            )
+        })
+        .collect()
+    }
+
+    #[laravel::test(app = app)]
+    async fn attention_flags_are_kept_as_events_that_open_and_close_with_the_flag(
+        _app: Application,
+    ) {
+        laravel::db::default_connection()
+            .unwrap()
+            .query("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')")
+            .statement()
+            .await
+            .unwrap();
+        let id = task(None).await;
+        let subtask = task(Some((id, 1))).await;
+        let event = |reason: &str, message: Option<&str>, open: bool| {
+            (reason.to_owned(), message.map(str::to_owned), open)
+        };
+
+        store::flag(
+            id,
+            AttentionReason::AgentQuestion,
+            Some("Which?"),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        // The same reason again opens no second event; its message follows the flag.
+        store::flag(
+            id,
+            AttentionReason::AgentQuestion,
+            Some("Which table?"),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            attention_events(id).await,
+            [event("agent_question", Some("Which table?"), true)]
+        );
+
+        // Another reason closes the open event and opens its own.
+        store::flag(id, AttentionReason::TurnFailed, None, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            attention_events(id).await,
+            [
+                event("agent_question", Some("Which table?"), false),
+                event("turn_failed", None, true)
+            ]
+        );
+        assert!(store::clear(id, Utc::now()).await.unwrap());
+        assert!(attention_events(id).await.iter().all(|(_, _, open)| !open));
+
+        // A clear on a held merge shows `pull_request_merged` again, as an open event of its own.
+        store::sql("UPDATE tasks SET merge_held_at = ?2 WHERE id = ?1")
+            .unwrap()
+            .bind(id)
+            .bind(store::ts(Utc::now()))
+            .statement()
+            .await
+            .unwrap();
+        store::flag(id, AttentionReason::AgentQuestion, None, Utc::now())
+            .await
+            .unwrap();
+        assert!(store::clear(id, Utc::now()).await.unwrap());
+        let events = attention_events(id).await;
+        assert_eq!(
+            events[2..],
+            [
+                event("agent_question", None, false),
+                event("pull_request_merged", Some(crate::merged::HELD), true)
+            ]
+        );
+        // The merge's own flag stays through a clear, and its event stays open.
+        assert!(!store::clear(id, Utc::now()).await.unwrap());
+        assert_eq!(attention_events(id).await.len(), 4);
+
+        // The end of the task closes it. A subtask has no attention and no events.
+        store::end(id, crate::model::TaskStatus::Completed, Utc::now())
+            .await
+            .unwrap();
+        assert!(attention_events(id).await.iter().all(|(_, _, open)| !open));
+        assert!(
+            !store::flag(subtask, AttentionReason::Approval, None, Utc::now())
+                .await
+                .unwrap()
+        );
+        assert_eq!(attention_events(subtask).await, Vec::new());
+    }
+
+    /// Each event's reason and when it was cleared.
+    async fn attention_clears(task: i64) -> Vec<(String, Option<String>)> {
+        store::sql(
+            "SELECT reason, cleared_at FROM task_attention_events WHERE task_id = ?1 ORDER BY id",
+        )
+        .unwrap()
+        .bind(task)
+        .select()
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| (row.try_get(0).unwrap(), row.try_get(1).unwrap()))
+        .collect()
+    }
+
+    async fn run(statement: &'static str, task: i64, at: &str) {
+        store::sql(statement)
+            .unwrap()
+            .bind(task)
+            .bind(at)
+            .statement()
+            .await
+            .unwrap();
+    }
+
+    #[laravel::test(app = app)]
+    async fn an_ended_task_never_keeps_an_open_attention_event(_app: Application) {
+        laravel::db::default_connection()
+            .unwrap()
+            .query("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')")
+            .statement()
+            .await
+            .unwrap();
+        let ended = "2026-12-18 10:00:00+00:00";
+        let reason =
+            |reason: &str, cleared: Option<&str>| (reason.to_owned(), cleared.map(str::to_owned));
+
+        // An end that leaves the reason in place closes its event at `ended_at`.
+        let only_ended = task(None).await;
+        store::flag(only_ended, AttentionReason::TurnFailed, None, Utc::now())
+            .await
+            .unwrap();
+        run(
+            "UPDATE tasks SET ended_at = ?2, status = 'failed' WHERE id = ?1",
+            only_ended,
+            ended,
+        )
+        .await;
+        assert_eq!(
+            attention_clears(only_ended).await,
+            [reason("turn_failed", Some(ended))]
+        );
+
+        // A new reason in the statement that ends the task is recorded closed at once.
+        let changed = task(None).await;
+        store::flag(changed, AttentionReason::TurnFailed, None, Utc::now())
+            .await
+            .unwrap();
+        run(
+            "UPDATE tasks SET ended_at = ?2, attention_reason = 'check_failed', updated_at = ?2 WHERE id = ?1",
+            changed,
+            ended,
+        )
+        .await;
+        assert_eq!(
+            attention_clears(changed).await,
+            [
+                reason("turn_failed", Some(ended)),
+                reason("check_failed", Some(ended))
+            ]
+        );
+        // So is a reason raised on a task that already ended, and the same reason again opens nothing.
+        run(
+            "UPDATE tasks SET attention_reason = 'agent_question', updated_at = ?2 WHERE id = ?1",
+            changed,
+            ended,
+        )
+        .await;
+        run(
+            "UPDATE tasks SET attention_message = 'again', updated_at = ?2 WHERE id = ?1",
+            changed,
+            ended,
+        )
+        .await;
+        assert_eq!(
+            attention_clears(changed).await.last(),
+            Some(&reason("agent_question", Some(ended)))
+        );
+        assert_eq!(attention_clears(changed).await.len(), 3);
+
+        // A task recorded already ended and flagged gets a closed event.
+        let inserted: i64 = store::sql(
+            "INSERT INTO tasks (project_id, title, brief, status, attention_reason, attention_since, ended_at,
+                                created_at, updated_at)
+             VALUES (1, 't', 'b', 'failed', 'check_failed', ?1, ?1, ?1, ?1) RETURNING id",
+        )
+        .unwrap()
+        .bind(ended)
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            attention_clears(inserted).await,
+            [reason("check_failed", Some(ended))]
+        );
+
+        // The backfill: a flagged open task's event is open, an ended one's closed at its end, a subtask has none.
+        let open = task(None).await;
+        let subtask = task(Some((open, 1))).await;
+        store::flag(open, AttentionReason::AgentQuestion, None, Utc::now())
+            .await
+            .unwrap();
+        run(
+            "UPDATE tasks SET attention_reason = 'approval', updated_at = ?2 WHERE id = ?1",
+            subtask,
+            ended,
+        )
+        .await;
+        store::sql("DELETE FROM task_attention_events")
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+        store::sql(crate::attention_migration::BACKFILL)
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+        assert_eq!(
+            attention_clears(open).await,
+            [reason("agent_question", None)]
+        );
+        assert_eq!(
+            attention_clears(inserted).await,
+            [reason("check_failed", Some(ended))]
+        );
+        assert_eq!(
+            attention_clears(only_ended).await,
+            [reason("turn_failed", Some(ended))]
+        );
+        assert_eq!(attention_clears(subtask).await, Vec::new());
+    }
+
+    #[laravel::test(app = app)]
+    async fn tasks_created_after_the_migration_are_tracked_for_touchless(_app: Application) {
+        laravel::db::default_connection()
+            .unwrap()
+            .query("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')")
+            .statement()
+            .await
+            .unwrap();
+        let id = task(None).await;
+        let tracked: (bool, bool) = {
+            let row = store::sql(
+                "SELECT track_touchless = 1, external_commit = 1 FROM tasks WHERE id = ?1",
+            )
+            .unwrap()
+            .bind(id)
+            .select_one()
+            .await
+            .unwrap()
+            .unwrap();
+            (row.try_get(0).unwrap(), row.try_get(1).unwrap())
+        };
+        assert_eq!(tracked, (true, false));
     }
 
     /// A `todo` task with a requested start, as a macOS start that asked for its copy is.

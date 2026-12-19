@@ -20,15 +20,20 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hmac::{Hmac, Mac};
+use orbit_agent_vpn::health::Tunnel;
 use orbit_proto::{
     HEARTBEAT_INTERVAL_SECS,
     state::{
-        DnsObservation, KernelObservation, NodeState, RoleState, STATE_INTERVAL_SECS,
-        TimeObservation,
+        BrokerConnectionState, BrokerObservation, DnsObservation, KernelObservation, NodeState,
+        RoleState, STATE_INTERVAL_SECS, TimeObservation, WireGuardInterfaceState,
+        WireGuardObservation, WireGuardPeerObservation,
     },
 };
 use sha2::{Digest, Sha256};
 
+use orbit_proto::station::{StationInstall, StationObservation};
+
+use crate::executor::roles::runtime::ActiveStation;
 use crate::executor::roles::{self, Settings, check};
 use crate::executor::{
     firewall,
@@ -93,6 +98,8 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
             (r.clone(), state)
         })
         .collect();
+    let (station, station_observation) =
+        observe_station_at(Path::new(&roles::runtime::root(s)), s.station.as_ref());
     NodeState {
         apt_auto_upgrades_disabled: Some(crate::host_maintenance::apt_auto_upgrades_disabled()),
         fleet_root_ca_sha256: Some(fleet_root_ca::observed_sha256(&Files::system(), &s.prefix)),
@@ -118,10 +125,18 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         role_settings: Some(s.role_settings_digest()),
         pki: s.pki.as_ref().map(orbit_proto::pki::NodePki::digest),
         runtimes: Some(s.runtimes().digest()),
-        station: observed_station(s),
+        station,
+        station_observation: Some(station_observation),
         bridge_address: bridge_address(s),
         firewall: firewall::observe(s),
         wireguard_peer: orbit_agent_vpn::observe(s.wireguard_interface(), &s.prefix),
+        wireguard: Some(wireguard(
+            s.wireguard_interface(),
+            orbit_agent_vpn::tunnel(s.wireguard_interface(), &s.prefix),
+            observed_at,
+        )),
+        // The observer's loop adds the live client state ([`Broker::observe`]).
+        broker: None,
         apt_repositories: super::packages::apt_repositories(&s.prefix),
         instance_power: match instance_power(s) {
             Ok(power) => power,
@@ -133,23 +148,207 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
     }
 }
 
+fn timestamp(at: chrono::DateTime<chrono::Utc>) -> String {
+    at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// The tunnel observation from the kernel's answer for `interface`. A kernel that could not be read leaves the state
+/// unknown (null), never a failure.
+fn wireguard(
+    interface: &str,
+    tunnel: std::io::Result<Tunnel>,
+    observed_at: chrono::DateTime<chrono::Utc>,
+) -> WireGuardObservation {
+    let (interface_state, peers) = match tunnel {
+        Ok(Tunnel::Up { peers, .. }) => (
+            Some(WireGuardInterfaceState::Up),
+            Some(
+                peers
+                    .into_iter()
+                    .map(|peer| WireGuardPeerObservation {
+                        public_key: peer.public_key,
+                        last_handshake_at: peer
+                            .last_handshake
+                            .filter(|at| !at.is_zero())
+                            .and_then(|at| {
+                                chrono::DateTime::from_timestamp(
+                                    i64::try_from(at.as_secs()).ok()?,
+                                    at.subsec_nanos(),
+                                )
+                            })
+                            .map(timestamp),
+                        rx_bytes: Some(peer.rx_bytes),
+                        tx_bytes: Some(peer.tx_bytes),
+                    })
+                    .collect(),
+            ),
+        ),
+        Ok(Tunnel::Down) => (Some(WireGuardInterfaceState::Down), None),
+        Ok(Tunnel::Missing) => (Some(WireGuardInterfaceState::Missing), None),
+        Err(error) => {
+            tracing::debug!(%error, "read the WireGuard tunnel");
+            (None, None)
+        }
+    };
+    WireGuardObservation {
+        interface: Some(interface.to_owned()),
+        interface_state,
+        peers,
+        observed_at: Some(timestamp(observed_at)),
+    }
+}
+
+/// The broker the agent connects to, without credentials, and its client's live connection state.
+///
+/// The target is worked out on each read: a hub switch moves the running client to another broker
+/// (`executor::hub_switch`) without a restart, so the URL the agent started with is not enough.
+#[derive(Clone)]
+pub struct Broker {
+    /// `ORBIT_NATS_URL` as the agent read it at start, before any hub switch decided the broker.
+    bootstrap: String,
+    switch: crate::hub_switch::Store,
+    state: Arc<dyn Fn() -> BrokerConnectionState + Send + Sync>,
+}
+
+impl Broker {
+    /// The broker of `client`: `bootstrap` unless the hub switch in `switch` decides another.
+    pub fn new(
+        bootstrap: &str,
+        switch: crate::hub_switch::Store,
+        client: async_nats::Client,
+    ) -> Self {
+        Self::with_state(bootstrap, switch, move || match client.connection_state() {
+            async_nats::connection::State::Connected => BrokerConnectionState::Connected,
+            async_nats::connection::State::Disconnected => BrokerConnectionState::Disconnected,
+            async_nats::connection::State::Pending => BrokerConnectionState::Pending,
+        })
+    }
+
+    fn with_state(
+        bootstrap: &str,
+        switch: crate::hub_switch::Store,
+        state: impl Fn() -> BrokerConnectionState + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            bootstrap: bootstrap.to_owned(),
+            switch,
+            state: Arc::new(state),
+        }
+    }
+
+    /// The effective broker now, as the hub switch decides it at start and while the agent runs. An unreadable
+    /// switch state leaves the target unknown rather than naming a broker that may be retired.
+    fn target(&self) -> Option<String> {
+        match self.switch.load() {
+            Ok(switch) => broker_target(crate::hub_switch::effective_nats_url(
+                &self.bootstrap,
+                switch.as_ref(),
+            )),
+            Err(error) => {
+                tracing::debug!(
+                    error = format!("{error:#}"),
+                    "read the hub switch for the broker target"
+                );
+                None
+            }
+        }
+    }
+
+    /// The connection as it is now. Reads the hub switch file, so it runs off the async runtime.
+    fn observe(&self, at: chrono::DateTime<chrono::Utc>) -> BrokerObservation {
+        BrokerObservation {
+            state: Some((self.state)()),
+            target: self.target(),
+            observed_at: Some(timestamp(at)),
+        }
+    }
+}
+
+/// The NATS server list `url` (comma separated) as `scheme://host:port` entries: no userinfo, token, path, query or
+/// fragment survives. An entry that does not parse is left out rather than echoed; `None` when none parses.
+fn broker_target(url: &str) -> Option<String> {
+    let servers: Vec<String> = url
+        .split(',')
+        .map(str::trim)
+        .filter(|server| !server.is_empty())
+        .filter_map(|server| server.parse::<async_nats::ServerAddr>().ok())
+        .filter(|server| !server.host().is_empty())
+        .map(|server| {
+            let host = server.host();
+            let host = if host.contains(':') {
+                format!("[{host}]")
+            } else {
+                host.to_owned()
+            };
+            format!("{}://{host}:{}", server.scheme(), server.port())
+        })
+        .collect();
+    (!servers.is_empty()).then(|| servers.join(","))
+}
+
 /// Truthfully reports the active Station identity digest only when `<state>/station.json` holds
 /// a valid identity AND `<runtime_root>/conn-server/current` resolves to that identity's archive digest
 /// folder on disk with all required Station files present.
-pub(crate) fn observed_station(s: &Settings) -> Option<String> {
-    observed_station_at(Path::new(&roles::runtime::root(s)), s.station.as_ref())
-}
-
+#[cfg(test)]
 fn observed_station_at(
     runtime_root: &Path,
     station: Option<&orbit_proto::station::StationIdentity>,
 ) -> Option<String> {
-    let identity = station?;
-    if identity.validate().is_err() {
-        return None;
+    observe_station_at(runtime_root, station).0
+}
+
+/// The host Station as [`NodeState::station`] and [`NodeState::station_observation`] report it: the verified
+/// identity's digest only when it is the complete active install, and the install state with the release ID
+/// `current` actually names. The observation's `instances` are left for [`with_instance_stations`].
+fn observe_station_at(
+    runtime_root: &Path,
+    station: Option<&orbit_proto::station::StationIdentity>,
+) -> (Option<String>, StationObservation) {
+    let verified = station.filter(|identity| identity.validate().is_ok());
+    let (install, active) = match roles::runtime::inspect_active_station(runtime_root) {
+        ActiveStation::Missing => (StationInstall::Missing, None),
+        ActiveStation::Corrupt => (StationInstall::Corrupt, None),
+        ActiveStation::Unavailable => (StationInstall::Unavailable, None),
+        ActiveStation::Active { id, .. } => {
+            let install = if verified.is_some_and(|identity| identity.sha256 == id) {
+                StationInstall::Current
+            } else {
+                StationInstall::Mismatched
+            };
+            (install, Some(id))
+        }
+    };
+    let digest = verified
+        .filter(|_| install == StationInstall::Current)
+        .map(orbit_proto::station::StationIdentity::digest);
+    (
+        digest,
+        StationObservation {
+            install,
+            active,
+            instances: BTreeMap::new(),
+        },
+    )
+}
+
+/// Adds the reconciliation outcome of each running Instance's Conn Server, which only the running Technician knows,
+/// to `state`'s Station observation. Only outcomes from a container run that is still current are reported.
+pub(crate) fn with_instance_stations(
+    state: NodeState,
+    stations: &orbit_agent::conn_guest::DeferredStationSet,
+) -> NodeState {
+    with_instance_stations_using(state, stations, crate::executor::instance::running_since)
+}
+
+pub(crate) fn with_instance_stations_using(
+    mut state: NodeState,
+    stations: &orbit_agent::conn_guest::DeferredStationSet,
+    running_since: impl FnMut(&str, &str) -> Result<Option<String>, String>,
+) -> NodeState {
+    if let Some(observation) = state.station_observation.as_mut() {
+        observation.instances = stations.observations(running_since);
     }
-    let (active_id, _) = roles::runtime::active_station(runtime_root)?;
-    (active_id == identity.sha256).then(|| identity.digest())
+    state
 }
 
 fn instance_power(s: &Settings) -> Result<BTreeMap<u64, orbit_proto::PowerState>, String> {
@@ -242,9 +441,14 @@ fn content(state: &NodeState) -> String {
         &state.apt_repositories,
         &state.role_settings,
         &state.runtimes,
-        &state.station,
+        (&state.station, &state.station_observation),
         &state.firewall,
         &state.wireguard_peer,
+        // Handshake times, byte counters and sampling times advance on every read: only the facts count.
+        (
+            state.wireguard.as_ref().map(WireGuardObservation::facts),
+            state.broker.as_ref().map(BrokerObservation::facts),
+        ),
         &state.instance_power,
     ))
     .expect("state serializes");
@@ -342,7 +546,9 @@ impl DriftBackoff {
 }
 
 /// Puts the node's state on its key subject `subject` on change and every [`STATE_INTERVAL`]. `changed`
-/// wakes it after an action.
+/// wakes it after an action; `broker` adds the agent's live NATS connection to each read. `stations` holds the Station
+/// reconciliation outcome of each running Instance.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     js: async_nats::jetstream::Context,
     subject: String,
@@ -351,6 +557,8 @@ pub async fn run(
     key: SessionKey,
     changed: Arc<tokio::sync::Notify>,
     running: crate::executor::bus::Running,
+    stations: Arc<orbit_agent::conn_guest::DeferredStationSet>,
+    broker: Broker,
 ) {
     let settings = Arc::new(settings);
     let mut sender = Sender::default();
@@ -385,8 +593,15 @@ pub async fn run(
         if !woken && !sender.stale(read_at) && last_stamp.as_ref() == Some(&now_stamp) {
             continue;
         }
-        let (s, n, k) = (settings.clone(), node.clone(), key.clone());
-        let state = match tokio::task::spawn_blocking(move || observe(&s, &n, &k)).await {
+        let (s, n, k, b) = (settings.clone(), node.clone(), key.clone(), broker.clone());
+        let st = stations.clone();
+        let state = match tokio::task::spawn_blocking(move || {
+            let mut state = with_instance_stations(observe(&s, &n, &k), &st);
+            state.broker = Some(b.observe(chrono::Utc::now()));
+            state
+        })
+        .await
+        {
             Ok(state) => state,
             Err(err) => {
                 tracing::warn!(%err, "read node state");
@@ -646,8 +861,15 @@ mod tests {
             bytes: 2048,
         };
 
+        let install = |station: Option<&orbit_proto::station::StationIdentity>| {
+            let observation = observe_station_at(&root, station).1;
+            (observation.install, observation.active)
+        };
+
         // Nothing installed on disk -> None even if station.json has an identity.
         assert_eq!(observed_station_at(&root, Some(&identity)), None);
+        assert_eq!(install(Some(&identity)), (StationInstall::Missing, None));
+        assert_eq!(install(None), (StationInstall::Missing, None));
 
         // Install complete Station tree under `<root>/conn-server/<sha256>`.
         let dir = root.join("conn-server").join(&digest);
@@ -671,22 +893,368 @@ mod tests {
 
         // Still None until `current` symlink points to the digest folder.
         assert_eq!(observed_station_at(&root, Some(&identity)), None);
+        assert_eq!(install(Some(&identity)), (StationInstall::Missing, None));
 
-        symlink(&digest, root.join("conn-server/current")).unwrap();
+        // A `current` that is not a link, or links outside the release folders, is corrupt, not missing.
+        let current = root.join("conn-server/current");
+        fs::create_dir(&current).unwrap();
+        assert_eq!(install(Some(&identity)), (StationInstall::Corrupt, None));
+        fs::remove_dir(&current).unwrap();
+        symlink(format!("../{digest}"), &current).unwrap();
+        assert_eq!(install(Some(&identity)), (StationInstall::Corrupt, None));
+        fs::remove_file(&current).unwrap();
+
+        symlink(&digest, &current).unwrap();
         assert_eq!(
             observed_station_at(&root, Some(&identity)),
             Some(identity.digest())
         );
+        assert_eq!(
+            install(Some(&identity)),
+            (StationInstall::Current, Some(digest.clone()))
+        );
 
-        // If `station.json` names a different archive than `current`, report None (drift!).
+        // If `station.json` names a different archive than `current`, report None (drift!), and the release that
+        // is actually active.
         let other = orbit_proto::station::StationIdentity {
             sha256: "c".repeat(64),
             ..identity.clone()
         };
         assert_eq!(observed_station_at(&root, Some(&other)), None);
+        assert_eq!(
+            install(Some(&other)),
+            (StationInstall::Mismatched, Some(digest.clone()))
+        );
+        // No (or an invalid) persisted identity: the active release is not a verified one.
+        assert_eq!(
+            install(None),
+            (StationInstall::Mismatched, Some(digest.clone()))
+        );
+        let invalid = orbit_proto::station::StationIdentity {
+            bytes: 0,
+            ..identity.clone()
+        };
+        assert_eq!(observed_station_at(&root, Some(&invalid)), None);
+        assert_eq!(
+            install(Some(&invalid)),
+            (StationInstall::Mismatched, Some(digest.clone()))
+        );
 
-        // If a required file is removed from disk, report None (truthful drift!).
+        // If a required file is removed from disk, report None (truthful drift!): the install is corrupt.
         fs::remove_file(dir.join("sdk-host/index.mjs")).unwrap();
         assert_eq!(observed_station_at(&root, Some(&identity)), None);
+        assert_eq!(install(Some(&identity)), (StationInstall::Corrupt, None));
+    }
+
+    #[test]
+    fn instance_station_outcomes_join_the_observed_station_only_for_their_container_run() {
+        use orbit_proto::station::{InstanceStation, InstanceStationState};
+
+        let stations = orbit_agent::conn_guest::DeferredStationSet::default();
+        let outcome = |state| {
+            Some(InstanceStation {
+                state,
+                target: Some("0.7.7".into()),
+            })
+        };
+        let run = |r: &str| Some(r.to_owned());
+        // 1: deferred in the run still current. 2: failed, then the container stopped (or hibernated).
+        // 3: failed, then the container restarted. 4: recorded when its run could not be read.
+        // 5: deferred, but the container cannot be read now.
+        stations.observe(
+            "p",
+            "instance-1",
+            outcome(InstanceStationState::DeferredBusy),
+            run("a"),
+        );
+        stations.observe(
+            "p",
+            "instance-2",
+            outcome(InstanceStationState::Failed),
+            run("a"),
+        );
+        stations.observe(
+            "p",
+            "instance-3",
+            outcome(InstanceStationState::Failed),
+            run("a"),
+        );
+        stations.observe(
+            "p",
+            "instance-4",
+            outcome(InstanceStationState::DeferredProbeFailed),
+            None,
+        );
+        stations.observe(
+            "p",
+            "instance-5",
+            outcome(InstanceStationState::DeferredBusy),
+            run("a"),
+        );
+        let containers = |_: &str, name: &str| match name {
+            "instance-1" | "instance-4" => Ok(run("a")),
+            "instance-2" => Ok(None),
+            "instance-3" => Ok(run("b")),
+            _ => Err("incus unreachable".to_owned()),
+        };
+
+        let s = settings("stations");
+        let state = observe(&s, "n1", &SessionKey::new().unwrap());
+        // `observe` reads the host install only; the running Technician adds each Instance's outcome.
+        assert!(
+            state
+                .station_observation
+                .as_ref()
+                .unwrap()
+                .instances
+                .is_empty()
+        );
+        let before = content(&state);
+        let state = with_instance_stations_using(state, &stations, containers);
+        let instances = &state.station_observation.as_ref().unwrap().instances;
+        let states: Vec<_> = instances.iter().map(|(id, o)| (*id, o.state)).collect();
+        assert_eq!(
+            states,
+            [
+                (1, InstanceStationState::DeferredBusy),
+                (4, InstanceStationState::DeferredProbeFailed),
+                // An unreadable container keeps its outcome: a failed read never hides a deferred Conn Server.
+                (5, InstanceStationState::DeferredBusy),
+            ]
+        );
+        // A changed outcome is a changed state, so the observer publishes it.
+        assert_ne!(content(&state), before);
+
+        // The stale outcomes are gone for good, even once the container answers the old run again.
+        let again = stations.observations(|_, _| Ok(run("a")));
+        assert_eq!(again.keys().copied().collect::<Vec<_>>(), [1, 4, 5]);
+        fs::remove_dir_all(&s.state).unwrap();
+    }
+
+    fn at(rfc3339: &str) -> chrono::DateTime<chrono::Utc> {
+        rfc3339.parse().unwrap()
+    }
+
+    fn peer(
+        key: &str,
+        handshake: Option<u64>,
+        rx: u64,
+        tx: u64,
+    ) -> orbit_agent_vpn::health::PeerTraffic {
+        orbit_agent_vpn::health::PeerTraffic {
+            public_key: key.into(),
+            last_handshake: handshake.map(Duration::from_secs),
+            rx_bytes: rx,
+            tx_bytes: tx,
+        }
+    }
+
+    #[test]
+    fn wireguard_reports_every_hub_peer_and_unknown_when_unreadable() {
+        let now = at("2026-12-18T00:00:30Z");
+        let up = wireguard(
+            "orbit",
+            Ok(Tunnel::Up {
+                listen_port: 51820,
+                peers: vec![
+                    peer("E", Some(1_797_552_000), 10, 20),
+                    peer("F", None, 0, 0),
+                ],
+            }),
+            now,
+        );
+        assert_eq!(up.interface.as_deref(), Some("orbit"));
+        assert_eq!(up.interface_state, Some(WireGuardInterfaceState::Up));
+        assert_eq!(up.observed_at.as_deref(), Some("2026-12-18T00:00:30Z"));
+        let peers = up.peers.unwrap();
+        assert_eq!(peers.len(), 2);
+        assert_eq!(peers[0].public_key, "E");
+        assert_eq!(
+            peers[0].last_handshake_at.as_deref(),
+            Some("2026-12-18T00:00:00Z")
+        );
+        assert_eq!((peers[0].rx_bytes, peers[0].tx_bytes), (Some(10), Some(20)));
+        // No handshake yet is reported as missing, not as a failure.
+        assert_eq!(peers[1].last_handshake_at, None);
+
+        let down = wireguard("orbit", Ok(Tunnel::Down), now);
+        assert_eq!(down.interface_state, Some(WireGuardInterfaceState::Down));
+        assert_eq!(down.peers, None);
+        let missing = wireguard("orbit", Ok(Tunnel::Missing), now);
+        assert_eq!(
+            missing.interface_state,
+            Some(WireGuardInterfaceState::Missing)
+        );
+        let unreadable = wireguard("orbit", Err(std::io::Error::other("netlink")), now);
+        assert_eq!(unreadable.interface_state, None);
+        assert_eq!(unreadable.peers, None);
+    }
+
+    #[test]
+    fn broker_target_strips_credentials_tokens_and_paths() {
+        assert_eq!(
+            broker_target("nats://10.6.0.1:4222").as_deref(),
+            Some("nats://10.6.0.1:4222")
+        );
+        for url in [
+            "nats://user:sekret-pass@10.6.0.1:4222",
+            "nats://sekret-token@10.6.0.1:4222/sekret-path?token=sekret-query#sekret",
+        ] {
+            let target = broker_target(url).unwrap();
+            assert_eq!(target, "nats://10.6.0.1:4222");
+            assert!(!target.contains("sekret"), "{target}");
+        }
+        assert_eq!(
+            broker_target("tls://a:b@hub.orbit:4443, nats://[fd00::1]:4222,::not a url::")
+                .as_deref(),
+            Some("tls://hub.orbit:4443,nats://[fd00::1]:4222")
+        );
+        // A bare host takes the default scheme and port, and garbage is never echoed.
+        assert_eq!(
+            broker_target("10.6.0.1").as_deref(),
+            Some("nats://10.6.0.1:4222")
+        );
+        assert_eq!(broker_target("http://sekret@x:1"), None);
+        assert_eq!(broker_target(""), None);
+    }
+
+    #[test]
+    fn broker_reports_the_injected_live_state_without_secrets() {
+        let state = Arc::new(std::sync::Mutex::new(BrokerConnectionState::Connected));
+        let shared = Arc::clone(&state);
+        let switch = tempfile::tempdir().unwrap();
+        let store = crate::hub_switch::Store::in_state_dir(switch.path());
+        let broker = Broker::with_state(
+            "nats://node:SUAsekretseed@10.6.0.1:4222",
+            store,
+            move || *shared.lock().unwrap(),
+        );
+        let now = at("2026-12-18T00:00:30Z");
+        let observed = broker.observe(now);
+        assert_eq!(observed.state, Some(BrokerConnectionState::Connected));
+        assert_eq!(observed.target.as_deref(), Some("nats://10.6.0.1:4222"));
+        assert_eq!(
+            observed.observed_at.as_deref(),
+            Some("2026-12-18T00:00:30Z")
+        );
+        let body = serde_json::to_string(&observed).unwrap();
+        assert!(
+            !body.contains("sekret") && !body.contains("node:"),
+            "{body}"
+        );
+        *state.lock().unwrap() = BrokerConnectionState::Disconnected;
+        assert_eq!(
+            broker.observe(now).state,
+            Some(BrokerConnectionState::Disconnected)
+        );
+    }
+
+    #[test]
+    fn counter_and_timestamp_changes_alone_do_not_publish() {
+        let switch = tempfile::tempdir().unwrap();
+        let mut sender = Sender::default();
+        let now = Instant::now();
+        let mut state: NodeState = serde_json::from_value(serde_json::json!({
+            "node": "n1", "observed_at": "2026-12-18T00:00:00Z",
+            "roles": {}, "tools": {}, "settings": "",
+        }))
+        .unwrap();
+        let read = |handshake, rx, at_secs: i64| {
+            wireguard(
+                "orbit",
+                Ok(Tunnel::Up {
+                    listen_port: 51820,
+                    peers: vec![
+                        peer("E", handshake, rx, rx * 3),
+                        peer("F", Some(1_797_552_000), rx, rx),
+                    ],
+                }),
+                at("2026-12-18T00:00:00Z") + chrono::TimeDelta::seconds(at_secs),
+            )
+        };
+        let broker = Broker::with_state(
+            "nats://10.6.0.1:4222",
+            crate::hub_switch::Store::new(switch.path().join("none")),
+            || BrokerConnectionState::Connected,
+        );
+        state.wireguard = Some(read(Some(1_797_552_000), 100, 0));
+        state.broker = Some(broker.observe(at("2026-12-18T00:00:00Z")));
+        sender.sent(&state, now);
+
+        // Newer handshakes, more traffic, later samples: the same facts.
+        state.observed_at += chrono::TimeDelta::seconds(10);
+        state.wireguard = Some(read(Some(1_797_552_120), 9_000_000, 10));
+        state.broker = Some(broker.observe(at("2026-12-18T00:00:10Z")));
+        assert!(!sender.due(&state, now));
+
+        // A changed broker state, a peer's first handshake or a downed interface is published.
+        let mut changed = state.clone();
+        changed.broker.as_mut().unwrap().state = Some(BrokerConnectionState::Disconnected);
+        assert!(sender.due(&changed, now));
+        let mut changed = state.clone();
+        changed.wireguard = Some(read(None, 0, 10));
+        assert!(sender.due(&changed, now));
+        let mut changed = state.clone();
+        changed.wireguard = Some(wireguard(
+            "orbit",
+            Ok(Tunnel::Down),
+            at("2026-12-18T00:00:10Z"),
+        ));
+        assert!(sender.due(&changed, now));
+        let mut changed = state;
+        changed.wireguard = None;
+        assert!(sender.due(&changed, now));
+    }
+
+    /// A hub switch moves the running client to another broker without a restart: the target follows the switch
+    /// file on each read, and a rollback or an unreadable file never leaves the retired broker reported.
+    #[test]
+    fn broker_target_follows_a_live_hub_switch() {
+        use orbit_proto::hub_switch::{
+            HubEndpoints, HubSwitchPhase, HubSwitchPrepare, HubSwitchState,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::hub_switch::Store::in_state_dir(dir.path());
+        const PRIOR: &str = "nats://10.9.0.1:4222";
+        let broker = Broker::with_state(PRIOR, store.clone(), || BrokerConnectionState::Connected);
+        let now = chrono::Utc::now();
+        assert_eq!(broker.observe(now).target.as_deref(), Some(PRIOR));
+
+        let mut switch = HubSwitchState::new(
+            HubSwitchPrepare {
+                operation_id: uuid::Uuid::from_u128(42),
+                step_id: "relocate-nats".into(),
+                destination: HubEndpoints::nats("nats://node:sekret@10.9.0.2:4222"),
+                deadline: now + chrono::TimeDelta::seconds(300),
+                wireguard_hub: None,
+            },
+            HubEndpoints::nats(PRIOR),
+            now,
+        );
+        let write = |state: &HubSwitchState| {
+            std::fs::write(store.path(), serde_json::to_vec(state).unwrap()).unwrap();
+        };
+        // Prepared moves nothing yet.
+        write(&switch);
+        assert_eq!(broker.observe(now).target.as_deref(), Some(PRIOR));
+        for phase in [HubSwitchPhase::Switched, HubSwitchPhase::Confirmed] {
+            switch.phase = phase;
+            write(&switch);
+            let observed = broker.observe(now);
+            assert_eq!(
+                observed.target.as_deref(),
+                Some("nats://10.9.0.2:4222"),
+                "{phase:?}"
+            );
+            assert!(!serde_json::to_string(&observed).unwrap().contains("sekret"));
+        }
+        // A state file that cannot be read leaves the target unknown.
+        std::fs::write(store.path(), b"not json").unwrap();
+        assert_eq!(broker.observe(now).target, None);
+        assert_eq!(
+            broker.observe(now).state,
+            Some(BrokerConnectionState::Connected)
+        );
     }
 }

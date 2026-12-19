@@ -8,7 +8,7 @@ import { Board } from "@/components/Board";
 import { TaskDetailView } from "@/components/TaskDetailView";
 import { DEFAULT_BOARD_SETTINGS } from "@/lib/board";
 import { decodeTaskDetail, decodeTaskRow } from "@/lib/omega";
-import type { TaskDetail, TaskSummary } from "@/types";
+import type { TaskDetail, TaskSummary, TasksDetailTab } from "@/types";
 
 const params = new URLSearchParams(window.location.search);
 
@@ -98,6 +98,47 @@ const RAW_TASKS: Record<string, unknown>[] = [
   { id: 112, title: "Failed task", status: "failed" },
   { id: 113, title: "Done: merged", status: "completed", pull_request: pr(4200, { state: "merged" }) },
   { id: 114, title: "Cancelled task", status: "cancelled" },
+  {
+    id: 115,
+    title: "Sleeping: implementer paused, instance asleep",
+    status: "running",
+    hub: { power: "asleep", setup: "ready", station: "unavailable", instance_state: "asleep", instance_id: 915, available_actions: ["wake", "cancel"] },
+  },
+  {
+    id: 116,
+    title: "Blocked: review limit reached",
+    status: "running",
+    attention: { reason: "review_limit", message: "Changes requested three times", since: ago(40) },
+    hub: { power: "awake", setup: "ready", station: "usable", instance_state: "awake", instance_id: 916, available_actions: ["start", "cancel"] },
+  },
+  {
+    id: 117,
+    title: "Waiting: node offline",
+    status: "running",
+    attention: { reason: "node_offline", message: "beast stopped answering", since: ago(6) },
+    hub: { power: "unknown", setup: "unknown", station: "unknown", instance_state: "unknown", instance_id: null, available_actions: [] },
+  },
+  {
+    id: 118,
+    title: "Backlog: brief not ready",
+    status: "backlog",
+    todo_readiness: { ready: false, issues: [{ code: "tasks.brief_invalid", message: "The brief has no Problem section." }] },
+    hub: { power: "unknown", setup: "unknown", station: "unknown", instance_state: "unassigned", instance_id: null, available_actions: [] },
+  },
+  {
+    id: 119,
+    title: "Merge refused",
+    status: "waiting_for_review",
+    pull_request: pr(4244),
+    last_admission_refusal: "required check lint is failing",
+  },
+  { id: 120, title: "A status this version does not know", status: "paused" },
+  {
+    id: 121,
+    title: "Evidence this version does not know",
+    status: "running",
+    hub: { power: "hibernating", setup: "ready", station: "unavailable", instance_state: "migrating", instance_id: 921, available_actions: [] },
+  },
 ];
 
 const TASKS: TaskSummary[] = RAW_TASKS.map((row, index) =>
@@ -156,7 +197,7 @@ function detailFor(id: number): TaskDetail | null {
 
 export function StatusFixture() {
   const [taskId, setTaskId] = useState(() => Number(params.get("task")) || 109);
-  const [tab, setTab] = useState<"brief" | "subtasks" | "agents">("subtasks");
+  const [tab, setTab] = useState<TasksDetailTab>("subtasks");
   const detail = detailFor(taskId);
   const noop = () => {};
   return (

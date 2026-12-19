@@ -922,3 +922,50 @@ fn only_a_confined_docker_endpoint_can_use_a_private_grant_through_the_host_floo
         assert_eq!(packet.verdict(&policy, "forward"), V::Accept);
     }
 }
+
+#[test]
+fn lan_dns_opens_udp_and_tcp_53_only_from_the_source_lan_subnet() {
+    let mut policy = HostPolicy::enforce();
+    let lan = std::net::Ipv4Addr::new(192, 168, 6, 10);
+    policy.lan_dns.push(lan);
+    policy.lan_dns.push(lan);
+    policy
+        .lan_dns
+        .push(std::net::Ipv4Addr::new(203, 0, 113, 10));
+    let rules = floor_after("input", &policy);
+    let dns: Vec<_> = rules
+        .iter()
+        .filter(|(comment, _, _)| comment == "floor:lan-dns")
+        .collect();
+    assert_eq!(
+        dns.len(),
+        2,
+        "UDP and TCP, once, and never for a public address"
+    );
+    for (protocol, (_, exprs, action)) in [Protocol::Udp, Protocol::Tcp].into_iter().zip(&dns) {
+        assert_eq!(*action, Action::Accept);
+        assert!(exprs.contains(&cmp(CmpOp::EQ, [protocol.number()])));
+        assert!(exprs.contains(&cmp(CmpOp::EQ, 53u16.to_be_bytes())));
+        assert!(
+            exprs.contains(&cmp(CmpOp::EQ, [192, 168, 6, 0])),
+            "source /24"
+        );
+        assert!(exprs.contains(&cmp(CmpOp::EQ, lan.octets())), "destination");
+        assert!(
+            exprs.iter().any(|e| matches!(e, Expr::Bitwise { .. })),
+            "the source is masked to its subnet: {exprs:?}"
+        );
+    }
+    // No other rule admits port 53: WAN stays closed.
+    assert!(
+        !rules
+            .iter()
+            .filter(|(comment, _, _)| comment != "floor:lan-dns")
+            .any(|(_, exprs, _)| exprs.contains(&cmp(CmpOp::EQ, 53u16.to_be_bytes()))),
+        "only the LAN subnet reaches port 53"
+    );
+    let round: HostPolicy = serde_json::from_value(serde_json::to_value(&policy).unwrap()).unwrap();
+    assert_eq!(round, policy);
+    let legacy = serde_json::to_value(HostPolicy::enforce()).unwrap();
+    assert!(legacy.get("lan_dns").is_none(), "absent when empty");
+}

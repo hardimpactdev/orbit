@@ -1,0 +1,917 @@
+use orbit_gateway_test_support::github::{TEST_KEY, store_app, store_app_with_secret};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::{HeaderMap, header::AUTHORIZATION},
+    routing::{get, post},
+};
+use chrono::{TimeDelta, Utc};
+use orbit_extension::{Host, task_merge::TaskMergeQueue};
+use orbit_proto::{
+    ActionError, action,
+    conn::{Event, Observation, ReceiptFile},
+    rpc,
+};
+
+use super::*;
+use crate::{
+    api::tests::{SERVING_NODE, assert_operations_hold_none_of, record_serving},
+    bus,
+    db::{self, instances},
+};
+
+#[path = "tasks_merge/webhook.rs"]
+mod webhook;
+
+#[path = "tasks_merge/conflict.rs"]
+mod conflict;
+
+#[path = "tasks_merge/reconcile.rs"]
+mod reconcile;
+
+#[path = "tasks_merge/red_ci.rs"]
+mod red_ci;
+
+const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const MOVED: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const PENDING: &str = "cccccccccccccccccccccccccccccccccccccccc";
+const WRONG_CHECK: &str = "dddddddddddddddddddddddddddddddddddddddd";
+const BRANCH: &str = "task-1-d3b88a7cb0954fe7adfe94c539c4aec2";
+const TOKEN: &str = "ghs_factory_merge";
+/// The merge-queue token GitHub mints once [`TOKEN`] is revoked.
+const REFRESHED: &str = "ghs_factory_merge_refreshed";
+const READ_TOKEN: &str = "ghs_factory_read";
+const BASE: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+/// A synthetic merge group commit.
+const GROUP: &str = "ffffffffffffffffffffffffffffffffffffffff";
+const ACTIONS_TOKEN: &str = "ghs_factory_actions";
+/// The first job ID the fixture gives a run with a log.
+const JOB: u64 = 9000;
+const BUILD_NODE: &str = "factory-build";
+
+/// A GitHub Actions run as `(name, status, conclusion)`.
+type ActionsRun = (&'static str, &'static str, Option<&'static str>);
+
+#[derive(Default)]
+struct GitHub {
+    pulls: HashMap<u64, Value>,
+    queued: Vec<u64>,
+    moved_green: bool,
+    failing_ci: bool,
+    /// GitHub refuses each dequeue while set.
+    dequeue_fails: bool,
+    /// GitHub Actions runs on every head, as `(name, status, conclusion)`, after the fixture's own run.
+    actions: Vec<ActionsRun>,
+    ci_reads: usize,
+    /// The live tip of `main`, when it moved past [`BASE`].
+    tip: Option<&'static str>,
+    /// Submitted reviews by pull request number.
+    reviews: HashMap<u64, Value>,
+    /// GitHub Actions runs on [`BASE`] and [`GROUP`], which have none of [`GitHub::actions`].
+    commits: HashMap<&'static str, Vec<ActionsRun>>,
+    /// Job logs by check name: a run whose name has one reports a job. `Err` is the status GitHub answers instead.
+    logs: BTreeMap<&'static str, Result<String, u16>>,
+    /// GitHub fails each read of [`BASE`]'s check runs while set.
+    base_fails: bool,
+    /// Every request GitHub answered, as `METHOD /path`.
+    requests: Vec<String>,
+    /// Tokens GitHub refuses with `401`.
+    revoked: Vec<&'static str>,
+}
+
+type MockGitHub = Arc<Mutex<GitHub>>;
+
+fn app() -> Application {
+    merge_app(MockGitHub::default())
+}
+
+fn merge_app(github: MockGitHub) -> Application {
+    merge_app_with(github, node_order, None)
+}
+
+fn merge_app_with(
+    github: MockGitHub,
+    node_order: fn(&str, &Value) -> Result<Value, ActionError>,
+    reviewers: Option<&'static str>,
+) -> Application {
+    let routes = Router::new()
+        .route(
+            "/repos/acme/probe-project/installation",
+            get(|headers: HeaderMap| async move {
+                app_auth(&headers);
+                Json(json!({"id": 5, "app_id": 77, "app_slug": "orbit-acme"}))
+            }),
+        )
+        .route("/app/installations/5/access_tokens", post(mint))
+        .route("/repos/acme/probe-project/pulls", get(open_pulls))
+        .route("/repos/acme/probe-project/pulls/{number}", get(pull))
+        .route(
+            "/repos/acme/probe-project/pulls/{number}/reviews",
+            get(pull_reviews),
+        )
+        .route("/users/{login}", get(bot))
+        .route("/repos/acme/probe-project/commits/{reference}", get(tip))
+        .route(
+            "/repos/acme/probe-project/commits/{sha}/check-runs",
+            get(checks),
+        )
+        .route(
+            "/repos/acme/probe-project/commits/{sha}/status",
+            get(statuses),
+        )
+        .route("/graphql", post(graphql))
+        .route(
+            "/repositories/1",
+            get(|headers: HeaderMap| async move {
+                assert_eq!(headers[AUTHORIZATION], format!("Bearer {ACTIONS_TOKEN}"));
+                Json(json!({"id": 1, "full_name": "acme/probe-project"}))
+            }),
+        )
+        .route("/repositories/1/actions/jobs/{job}/logs", get(job_log))
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&github),
+            record_request,
+        ))
+        .with_state(github);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+    tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let builder = crate::app::testing_builder(move |state| {
+        state.github_api = api.clone().into();
+        state.bus = Arc::new(
+            bus::Bus::new(state.nats.clone(), &state.subject_prefix)
+                .with_agent(bus::fake::Agent::new(node_order)),
+        );
+    });
+    crate::app::testing_mcp_from(builder.with_envs(
+        reviewers.map(|value| (orbit_extension::task_merge::TRUSTED_REVIEWERS_ENV, value)),
+    ))
+}
+
+async fn record_request(
+    State(github): State<MockGitHub>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let line = format!("{} {}", request.method(), request.uri().path());
+    let token = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    let revoked = {
+        let mut github = github.lock().unwrap();
+        github.requests.push(line);
+        token.is_some_and(|token| github.revoked.contains(&token))
+    };
+    if revoked {
+        let refused = Json(json!({"message": "Bad credentials"}));
+        return (axum::http::StatusCode::UNAUTHORIZED, refused).into_response();
+    }
+    next.run(request).await
+}
+
+/// The requests GitHub answered since the last call.
+fn requests(github: &MockGitHub) -> Vec<String> {
+    std::mem::take(&mut github.lock().unwrap().requests)
+}
+
+fn app_auth(headers: &HeaderMap) {
+    assert!(
+        headers[AUTHORIZATION]
+            .to_str()
+            .unwrap()
+            .starts_with("Bearer ey")
+    );
+}
+
+fn token_auth(headers: &HeaderMap) {
+    let token = headers[AUTHORIZATION].to_str().unwrap();
+    assert!(
+        [TOKEN, REFRESHED]
+            .map(|token| format!("Bearer {token}"))
+            .contains(&token.to_owned()),
+        "{token}"
+    );
+}
+
+async fn mint(
+    State(github): State<MockGitHub>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    app_auth(&headers);
+    if let Some(ids) = body.get("repository_ids") {
+        assert_eq!(ids, &json!([1]));
+        assert_eq!(body["permissions"], json!({"actions": "read"}));
+        return Json(json!({
+            "token": ACTIONS_TOKEN, "permissions": {"actions": "read", "metadata": "read"},
+            "repositories": [{"id": 1}],
+            "expires_at": (Utc::now() + TimeDelta::minutes(55)).to_rfc3339()
+        }));
+    }
+    assert_eq!(body["repositories"], json!(["probe-project"]));
+    let permissions = &body["permissions"];
+    let token = if permissions["contents"] == "read" {
+        READ_TOKEN
+    } else {
+        assert_eq!(
+            permissions,
+            &json!({
+                "checks": "read", "contents": "write", "pull_requests": "write", "statuses": "read"
+            })
+        );
+        if github.lock().unwrap().revoked.contains(&TOKEN) {
+            REFRESHED
+        } else {
+            TOKEN
+        }
+    };
+    Json(json!({
+        "token": token, "permissions": permissions,
+        "expires_at": (Utc::now() + TimeDelta::minutes(55)).to_rfc3339()
+    }))
+}
+
+fn app_bot() -> Value {
+    json!({"id": 18, "login": "orbit-acme[bot]", "type": "Bot"})
+}
+
+async fn bot(Path(login): Path<String>, headers: HeaderMap) -> Json<Value> {
+    token_auth(&headers);
+    assert_eq!(login, "orbit-acme[bot]");
+    Json(app_bot())
+}
+
+fn pull_json(number: u64, branch: &str) -> Value {
+    let repo = json!({"id": 1, "full_name": "acme/probe-project"});
+    json!({
+        "number": number, "node_id": format!("PR_{number}"), "user": app_bot(),
+        "head": {"sha": HEAD, "ref": branch, "repo": repo},
+        "base": {"sha": BASE, "ref": "main", "repo": repo},
+        "state": "open", "draft": false, "merged": false, "mergeable": null
+    })
+}
+
+async fn pull(
+    State(github): State<MockGitHub>,
+    Path(number): Path<u64>,
+    headers: HeaderMap,
+) -> Json<Value> {
+    token_auth(&headers);
+    if let Some(pull) = github.lock().unwrap().pulls.get(&number) {
+        return Json(pull.clone());
+    }
+    let mut pr = pull_json(number, BRANCH);
+    match number {
+        42 | 49 => {}
+        43 => pr["head"]["sha"] = json!(MOVED),
+        44 => pr["user"] = json!({"id": 19, "login": "alice", "type": "User"}),
+        45 => pr["head"]["ref"] = json!("other-branch"),
+        46 => pr["head"]["repo"] = json!({"id": 2, "full_name": "alice/probe-project"}),
+        47 => pr["head"]["sha"] = json!(PENDING),
+        48 => pr["head"]["sha"] = json!(WRONG_CHECK),
+        50 => pr["user"]["id"] = json!(19),
+        _ => panic!("unexpected pull request {number}"),
+    }
+    Json(pr)
+}
+
+/// Every open pull request the fixture serves from [`GitHub::pulls`].
+async fn open_pulls(State(github): State<MockGitHub>, headers: HeaderMap) -> Json<Value> {
+    token_auth(&headers);
+    let github = github.lock().unwrap();
+    let mut open: Vec<_> = github
+        .pulls
+        .values()
+        .filter(|pull| pull["state"] == "open")
+        .cloned()
+        .collect();
+    open.sort_by_key(|pull| pull["number"].as_u64());
+    Json(Value::Array(open))
+}
+
+async fn pull_reviews(
+    State(github): State<MockGitHub>,
+    Path(number): Path<u64>,
+    headers: HeaderMap,
+) -> Json<Value> {
+    token_auth(&headers);
+    Json(
+        github
+            .lock()
+            .unwrap()
+            .reviews
+            .get(&number)
+            .cloned()
+            .unwrap_or_else(|| json!([])),
+    )
+}
+
+/// The live tip of the default branch, which a conflict round compares with the base GitHub computed against.
+async fn tip(
+    State(github): State<MockGitHub>,
+    Path(reference): Path<String>,
+    headers: HeaderMap,
+) -> Json<Value> {
+    token_auth(&headers);
+    // Every branch the fixture serves has the same tip: a retargeted pull request is refused by its name.
+    assert!(
+        matches!(reference.as_str(), "main" | "release"),
+        "{reference}"
+    );
+    Json(json!({"sha": github.lock().unwrap().tip.unwrap_or(BASE)}))
+}
+
+async fn checks(
+    State(github): State<MockGitHub>,
+    Path(sha): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    token_auth(&headers);
+    let mut github = github.lock().unwrap();
+    github.ci_reads += 1;
+    if sha == BASE && github.base_fails {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    let actions = match sha.as_str() {
+        BASE | GROUP => github
+            .commits
+            .get(sha.as_str())
+            .cloned()
+            .unwrap_or_default(),
+        HEAD | MOVED | PENDING | WRONG_CHECK => github.actions.clone(),
+        _ => panic!("unexpected commit {sha}"),
+    };
+    let checked = if sha == WRONG_CHECK { HEAD } else { &sha };
+    let mut runs = vec![
+        json!({"name": "build", "head_sha": checked, "status": "completed", "conclusion": "success"}),
+    ];
+    runs.extend(actions.iter().map(|(name, status, conclusion)| {
+        let mut run = json!({
+            "name": name, "head_sha": checked, "status": status, "conclusion": conclusion,
+            "app": {"id": 15368, "slug": "github-actions"}
+        });
+        if let Some(job) = job_id(&github, name) {
+            run["id"] = json!(job);
+            run["details_url"] = json!(format!(
+                "https://github.com/acme/probe-project/actions/runs/7/job/{job}"
+            ));
+        }
+        run
+    }));
+    Ok(Json(json!({"total_count": runs.len(), "check_runs": runs})))
+}
+
+async fn statuses(
+    State(github): State<MockGitHub>,
+    Path(sha): Path<String>,
+    headers: HeaderMap,
+) -> Json<Value> {
+    token_auth(&headers);
+    assert!(matches!(
+        sha.as_str(),
+        HEAD | MOVED | PENDING | WRONG_CHECK | BASE | GROUP
+    ));
+    let mut github = github.lock().unwrap();
+    github.ci_reads += 1;
+    let status = if matches!(sha.as_str(), BASE | GROUP) {
+        "success"
+    } else if github.failing_ci {
+        "failure"
+    } else if sha == PENDING || (sha == MOVED && !github.moved_green) {
+        "pending"
+    } else {
+        "success"
+    };
+    Json(json!({"sha": sha, "total_count": 1, "statuses": [
+        {"context": "test", "state": status}
+    ]}))
+}
+
+/// The job the fixture's run named `name` reports, when it has a log.
+fn job_id(github: &GitHub, name: &str) -> Option<u64> {
+    let index = github.logs.keys().position(|logged| *logged == name)?;
+    Some(JOB + u64::try_from(index).unwrap())
+}
+
+async fn job_log(
+    State(github): State<MockGitHub>,
+    Path(job): Path<u64>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    assert_eq!(headers[AUTHORIZATION], format!("Bearer {ACTIONS_TOKEN}"));
+    let github = github.lock().unwrap();
+    let index = usize::try_from(job - JOB).unwrap();
+    match github.logs.values().nth(index).cloned() {
+        Some(Ok(log)) => log.into_response(),
+        Some(Err(status)) => (
+            axum::http::StatusCode::from_u16(status).unwrap(),
+            Json(json!({"message": "unavailable"})),
+        )
+            .into_response(),
+        None => panic!("unexpected job {job}"),
+    }
+}
+
+async fn graphql(
+    State(github): State<MockGitHub>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    token_auth(&headers);
+    let query = body["query"].as_str().unwrap();
+    let mut github = github.lock().unwrap();
+    if query.contains("query QueueEntry") {
+        let number = pr_number(&body["variables"]["id"]);
+        let head = github
+            .pulls
+            .get(&number)
+            .map_or(HEAD, |pr| pr["head"]["sha"].as_str().unwrap());
+        let entry = github
+            .queued
+            .contains(&number)
+            .then(|| json!({"id": format!("MQ_{number}")}));
+        return Json(json!({"data":{"node":{"headRefOid": head, "mergeQueueEntry": entry}}}));
+    }
+    if query.contains("dequeuePullRequest") {
+        if github.dequeue_fails {
+            return Json(json!({"errors":[{"message":"dequeue refused"}]}));
+        }
+        let number = pr_number(&body["variables"]["id"]);
+        let before = github.queued.len();
+        github.queued.retain(|&pr| pr != number);
+        assert_eq!(github.queued.len(), before - 1);
+        return Json(
+            json!({"data":{"dequeuePullRequest":{"mergeQueueEntry":{"id": format!("MQ_{number}")}}}}),
+        );
+    }
+    assert!(query.contains("enqueuePullRequest"));
+    let input = &body["variables"]["input"];
+    let number = pr_number(&input["pullRequestId"]);
+    match number {
+        42 => assert_eq!(input["expectedHeadOid"], HEAD),
+        49 => return Json(json!({"errors":[{"message":"head changed before enqueue"}]})),
+        61..=63 | 70..=79 => {
+            let pull = &github.pulls[&number];
+            assert_ne!(pull["mergeable"], false);
+            assert_eq!(input["expectedHeadOid"], pull["head"]["sha"]);
+            assert!(!github.queued.contains(&number));
+            github.queued.push(number);
+        }
+        _ => panic!("an ineligible PR reached the queue: {number}"),
+    }
+    Json(json!({"data":{"enqueuePullRequest":{"mergeQueueEntry":{"id": format!("MQ_{number}")}}}}))
+}
+
+fn pr_number(id: &Value) -> u64 {
+    id.as_str()
+        .unwrap()
+        .strip_prefix("PR_")
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+async fn task(project: i64, branch: &str, node: &str) -> (i64, i64) {
+    let now = Utc::now();
+    let instance = instances::insert(
+        &instances::NewInstance {
+            project_id: project,
+            node: node.into(),
+            worker_node: None,
+            name: branch.into(),
+            branch: Some(branch.into()),
+            root: None,
+            domain: None,
+            source_instance_id: None,
+            environment: Map::new(),
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    instances::restrict_guest(instance.id).await.unwrap();
+    instances::set_status(instance.id, "active", now)
+        .await
+        .unwrap();
+    let task: i64 = db::sql(
+        "INSERT INTO tasks (project_id, title, brief, status, created_at, updated_at)
+         VALUES (?1, 'test', 'test', 'waiting_for_review', ?2, ?2) RETURNING id",
+    )
+    .unwrap()
+    .bind(project)
+    .bind(db::ts(now))
+    .scalar()
+    .await
+    .unwrap()
+    .unwrap();
+    db::sql("INSERT INTO task_instances (task_id, name, instance_id) VALUES (?1, ?2, ?3)")
+        .unwrap()
+        .bind(task)
+        .bind(branch)
+        .bind(instance.id)
+        .statement()
+        .await
+        .unwrap();
+    db::sql(
+        "INSERT INTO task_agents (id, task_id, scope_id, role, scope, provider, model, effort, state, created_at)
+         VALUES (?1, ?1, ?1, 'reviewer', 'per_task_group', 'codex', 'test', 'high', 'idle', ?2)",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(db::ts(now))
+    .statement()
+    .await
+    .unwrap();
+    for head in [HEAD, PENDING, WRONG_CHECK] {
+        approve(task, head).await;
+    }
+    (task, instance.id)
+}
+
+/// Records the task reviewer's approval of `head`.
+async fn approve(task: i64, head: &str) {
+    db::sql(
+        "INSERT INTO task_handoffs (task_id, work_id, agent_id, run_id, kind, commit_sha, receipt, created_at)
+         VALUES (?1, ?1, ?1, ?2, 'review', ?2, ?3, ?4)",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(head)
+    .bind(json!({
+        "verdict": "approved", "commit": head, "blocking_findings": [],
+        "title": "Ready", "body": "Reviewed"
+    }).to_string())
+    .bind(db::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+}
+
+async fn run(app: &Application, queue: &dyn TaskMergeQueue, task: i64, pr: u64) -> db::Operation {
+    let operation = queue.start(task, pr).await.unwrap();
+    assert_eq!(operation.kind, "tasks.pr_merge");
+    app.resolve::<dyn Host>()
+        .await
+        .wait_operation(operation.id, Duration::from_secs(5))
+        .await
+        .unwrap();
+    db::get_operation(operation.id).await.unwrap().unwrap()
+}
+
+#[laravel::test(app = app)]
+async fn tasks_pr_merge_checks_task_authorship_review_and_ci_before_enqueuing(app: Application) {
+    let s = state(&app).await;
+    let queue = app.resolve::<dyn TaskMergeQueue>().await;
+    let project = create_project(&s).await;
+    record_serving().await;
+    let (task, _) = task(project, BRANCH, SERVING_NODE).await;
+    store_app(TEST_KEY).await;
+    assert_eq!(
+        queue.start(task, 42).await.unwrap_err().code,
+        "extension.disabled"
+    );
+    enable_factory(&s).await;
+    assert_eq!(
+        queue.start(task, 0).await.unwrap_err().code,
+        "tasks.pr_merge.outside_task"
+    );
+    let op = run(&app, &*queue, task, 42).await;
+    assert_eq!(
+        op.error_code.as_deref(),
+        Some("tasks.pr_merge.auto_merge_off")
+    );
+    assert_eq!(
+        patch_project(&s, json!({"auto_merge": "on"})).await.0,
+        StatusCode::OK
+    );
+
+    for (pr, code) in [
+        (43, "review_required"),
+        (44, "outside_author"),
+        (45, "outside_task"),
+        (46, "outside_task"),
+        (47, "ci_not_green"),
+        (48, "github"),
+        (49, "github"),
+        (50, "outside_author"),
+    ] {
+        let op = run(&app, &*queue, task, pr).await;
+        assert_eq!(op.status, db::Status::Failed, "{pr}");
+        assert_eq!(
+            op.error_code.unwrap(),
+            format!("tasks.pr_merge.{code}"),
+            "{pr}"
+        );
+    }
+    let op = run(&app, &*queue, task, 42).await;
+    assert_eq!(op.status, db::Status::Succeeded);
+    assert_operations_hold_none_of(&[TOKEN, "Reviewed"]).await;
+
+    for path in [
+        "/api/v1/tasks/1/pr-merge",
+        "/api/v1/tasks/1/dependency-merge",
+        "/api/v1/projects/probe-project/pr-merge",
+    ] {
+        assert_eq!(
+            call(&s, Method::POST, path, None).await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+    let tools = tool_names(&s).await;
+    assert!(
+        !tools
+            .iter()
+            .any(|name| name.contains("pr-merge") || name.contains("dependency-merge"))
+    );
+}
+
+fn node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
+    match kind {
+        action::INSTANCE_TASK_MERGE_BASE => {
+            assert_eq!(params["commit"], HEAD);
+            assert_eq!(params["base"], BASE);
+            assert_eq!(params["base_branch"], "main");
+            assert_eq!(params["source_token"], READ_TOKEN);
+            Ok(Value::Null)
+        }
+        action::INSTANCE_CHECK => {
+            assert_eq!(params["candidate_commit"], MOVED);
+            assert_eq!(params["merge_round"]["head"], HEAD);
+            assert_eq!(params["merge_round"]["base"], BASE);
+            Ok(json!({"exit_code": 0, "output": ""}))
+        }
+        rpc::kind::TASK_RECEIPT => Ok(crate::api::tests::receipt_answer(params)),
+        rpc::kind::TASK_TURN => {
+            let prompt = params["prompt"].as_str().unwrap();
+            let role = if prompt.starts_with("Independently review") {
+                assert!(prompt.contains(MOVED));
+                "reviewer"
+            } else {
+                assert!(prompt.contains(BASE));
+                "implementer"
+            };
+            assert!(!prompt.contains(READ_TOKEN));
+            Ok(json!({"thread_id": role, "run_id": params["request_id"]}))
+        }
+        rpc::kind::TASK_METRICS => Ok(json!({"usage":{"Err":""}, "line_diff":{"Err":""}})),
+        _ => panic!("unexpected order {kind}"),
+    }
+}
+
+async fn group(s: &TestState, github: &MockGitHub, secret: Option<&str>) -> [(i64, i64); 3] {
+    let project = create_project(s).await;
+    enable_factory(s).await;
+    assert_eq!(
+        patch_project(s, json!({"auto_merge": "on", "default_branch": "main"}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    store_app_with_secret(TEST_KEY, secret).await;
+    db::insert_node(BUILD_NODE, "10.44.0.42", &["app-dev".into()], Utc::now())
+        .await
+        .unwrap();
+    let mut group = Vec::new();
+    for number in 61..=63 {
+        let branch = format!("{BRANCH}-{number}");
+        let (task, instance) = task(project, &branch, BUILD_NODE).await;
+        publication(task, number, HEAD).await;
+        github
+            .lock()
+            .unwrap()
+            .pulls
+            .insert(number, pull_json(number, &branch));
+        group.push((task, instance));
+    }
+    group.try_into().unwrap()
+}
+
+async fn publication(task: i64, number: u64, head: &str) {
+    db::sql("INSERT INTO task_publications (task_id, pull_request) VALUES (?1, ?2)
+             ON CONFLICT (task_id) DO UPDATE SET pull_request = excluded.pull_request")
+        .unwrap()
+        .bind(task)
+        .bind(json!({"number": number, "url": format!("https://github.com/acme/probe-project/pull/{number}"), "commit": head}).to_string())
+        .statement()
+        .await
+        .unwrap();
+}
+
+async fn settled(app: &Application, id: uuid::Uuid, task: i64) -> db::Operation {
+    let host = app.resolve::<dyn Host>().await;
+    host.wait_operation(id, Duration::from_secs(5))
+        .await
+        .unwrap();
+    crate::api::tests::task_settled(app, task).await;
+    db::get_operation(id).await.unwrap().unwrap()
+}
+
+async fn advance(app: &Application, tasks: &[i64]) -> db::Operation {
+    let queue = app.resolve::<dyn TaskMergeQueue>().await;
+    let op = queue.start_dependency_merge(tasks.to_vec()).await.unwrap();
+    assert_eq!(op.kind, "tasks.dependency_merge");
+    settled(app, op.id, tasks[0]).await
+}
+
+fn close(github: &MockGitHub, number: u64, merged: bool) {
+    let mut github = github.lock().unwrap();
+    let pull = github.pulls.get_mut(&number).unwrap();
+    pull["state"] = json!("closed");
+    pull["merged"] = json!(merged);
+}
+
+#[tokio::test]
+async fn tasks_dependency_merge_advances_only_after_confirmed_merges() {
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        let tasks = group(&s, &github, None).await.map(|(task, _)| task);
+        let queue = app.resolve::<dyn TaskMergeQueue>().await;
+        let host = app.resolve::<dyn Host>().await;
+        db::sql("DELETE FROM task_publications WHERE task_id = ?1")
+            .unwrap()
+            .bind(tasks[2])
+            .statement()
+            .await
+            .unwrap();
+
+        let lock = host.try_lock("tasks", &tasks[1].to_string()).unwrap();
+        assert_eq!(
+            queue
+                .start_dependency_merge(tasks.to_vec())
+                .await
+                .unwrap_err()
+                .code,
+            "extension.busy"
+        );
+        drop(lock);
+
+        assert_eq!(advance(&app, &tasks).await.status, db::Status::Succeeded);
+        assert_eq!(advance(&app, &tasks).await.status, db::Status::Succeeded);
+        assert_eq!(github.lock().unwrap().queued, [61]);
+
+        let op = settled(&app, queue.start(tasks[1], 62).await.unwrap().id, tasks[1]).await;
+        assert_eq!(
+            op.error_code.as_deref(),
+            Some("tasks.pr_merge.dependency_group")
+        );
+        let op = advance(&app, &tasks[1..]).await;
+        assert_eq!(
+            op.error_code.as_deref(),
+            Some("tasks.dependency_merge.invalid_group")
+        );
+        assert_eq!(github.lock().unwrap().queued, [61]);
+
+        close(&github, 61, true);
+        assert_eq!(advance(&app, &tasks).await.status, db::Status::Succeeded);
+        assert_eq!(github.lock().unwrap().queued, [61, 62]);
+
+        close(&github, 62, true);
+        let op = advance(&app, &tasks).await;
+        assert_eq!(
+            op.error_code.as_deref(),
+            Some("tasks.dependency_merge.unpublished")
+        );
+        assert_eq!(github.lock().unwrap().queued, [61, 62]);
+
+        publication(tasks[2], 63, HEAD).await;
+        assert_eq!(advance(&app, &tasks).await.status, db::Status::Succeeded);
+        close(&github, 63, true);
+        assert_eq!(advance(&app, &tasks).await.status, db::Status::Succeeded);
+        assert_eq!(github.lock().unwrap().queued, [61, 62, 63]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn tasks_dependency_merge_blocks_after_upstream_closes_unmerged() {
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let tasks = group(&state(&app).await, &github, None)
+            .await
+            .map(|(task, _)| task);
+        assert_eq!(advance(&app, &tasks).await.status, db::Status::Succeeded);
+        close(&github, 61, false);
+
+        let op = advance(&app, &tasks).await;
+        assert_eq!(op.status, db::Status::Failed);
+        assert_eq!(
+            op.error_code.as_deref(),
+            Some("tasks.dependency_merge.closed_unmerged")
+        );
+        assert_eq!(github.lock().unwrap().queued, [61]);
+    })
+    .await;
+}
+
+async fn observe(s: &TestState, instance: i64, thread: &str, receipt: Value) {
+    let turn = s
+        .bus
+        .agent()
+        .unwrap()
+        .runs()
+        .into_iter()
+        .rfind(|run| run.kind == rpc::kind::TASK_TURN)
+        .unwrap();
+    let run = turn.params["request_id"].as_str().unwrap();
+    let envelope = Observation {
+        instance_id: u64::try_from(instance).unwrap(),
+        thread_id: thread.into(),
+        event_id: format!("finished-{run}"),
+        project_id: "fixture".into(),
+        delegated: false,
+        initial: false,
+        occurred_at: Utc::now(),
+        event: Event::TurnFinished { run_id: run.into() },
+    };
+    crate::api::tests::finish_run(
+        BUILD_NODE,
+        &envelope,
+        run,
+        ReceiptFile::Present(receipt.to_string()),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn tasks_conflict_round_requires_new_check_receipt_and_green_ci() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), webhook::conflict_node_order, None);
+    app.scope(async || {
+        let s = state(&app).await;
+        let (task, instance) = webhook::conflict_task(&s, &github, None).await;
+        let tasks: Vec<i64> = db::sql("SELECT id FROM tasks WHERE parent_id IS NULL ORDER BY id")
+            .unwrap().select().await.unwrap()
+            .iter().map(|row| row.try_get(0).unwrap()).collect();
+        let node = s.bus.agent().unwrap();
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
+
+        // The merge queue never admits a conflicted pull request, and never starts a round itself.
+        let refused = advance(&app, &tasks).await;
+        assert_eq!(refused.error_code.as_deref(), Some("tasks.pr_merge.conflict"));
+        assert!(node.runs().is_empty());
+
+        let path = format!("/api/v1/tasks/{task}/resolve-conflicts");
+        let (status, body) = call(&s, Method::POST, &path, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let round = body["data"]["id"].as_str().unwrap().parse().unwrap();
+        assert_eq!(settled(&app, round, task).await.status, db::Status::Succeeded);
+        assert_eq!(
+            node.runs().iter().map(|run| run.kind.as_str()).collect::<Vec<_>>(),
+            [action::INSTANCE_TASK_MERGE_BASE, rpc::kind::TASK_TURN]
+        );
+        // The round revoked the published head's approval for merging.
+        assert_eq!(advance(&app, &tasks).await.error_code.as_deref(), Some("tasks.pr_merge.review_required"));
+
+        // Exercise the new remote head before its review receipt arrives.
+        {
+            let mut github = github.lock().unwrap();
+            let pull = github.pulls.get_mut(&61).unwrap();
+            pull["head"]["sha"] = json!(MOVED);
+            pull["mergeable"] = json!(true);
+        }
+        assert_eq!(advance(&app, &tasks).await.error_code.as_deref(), Some("tasks.pr_merge.review_required"));
+        observe(&s, instance, "implementer", json!({
+            "candidate_commit": MOVED, "check_results": [], "verification_summary": "Merged the default branch"
+        })).await;
+        let check = db::sql("SELECT id FROM operations WHERE kind = 'tasks.check'")
+            .unwrap().scalar::<String>().await.unwrap().unwrap();
+        assert_eq!(settled(&app, check.parse().unwrap(), task).await.status, db::Status::Succeeded);
+        assert_eq!(advance(&app, &tasks).await.error_code.as_deref(), Some("tasks.pr_merge.review_required"));
+        assert!(github.lock().unwrap().queued.is_empty());
+
+        node.hold_kind(action::INSTANCE_SLEEP_FROZEN);
+        observe(&s, instance, "reviewer", json!({
+            "commit": MOVED, "verdict": "approved", "blocking_findings": [],
+            "title": "Ready after conflict resolution", "body": "Reviewed"
+        })).await;
+        // The push did not reach the bundle store in this fixture, but the head landed: record it without pushing.
+        webhook::flagged_publication(&app, &s, task).await;
+        webhook::park_refused(&app, task, instance).await;
+        let (status, body) = call(&s, Method::POST, &path, None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let id = body["data"]["id"].as_str().unwrap().parse().unwrap();
+        assert_eq!(settled(&app, id, task).await.result.unwrap()["outcome"], "already_published");
+
+        // With auto_merge on, the repaired head still needs ordinary admission: green CI on the new head.
+        assert_eq!(advance(&app, &tasks).await.error_code.as_deref(), Some("tasks.pr_merge.ci_not_green"));
+        github.lock().unwrap().moved_green = true;
+        assert_eq!(advance(&app, &tasks).await.status, db::Status::Succeeded);
+        assert_eq!(github.lock().unwrap().queued, [61]);
+        assert_operations_hold_none_of(&[TOKEN, READ_TOKEN]).await;
+    }).await;
+}

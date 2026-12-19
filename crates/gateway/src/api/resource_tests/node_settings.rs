@@ -286,33 +286,26 @@ async fn relocate_refuses_conflicting_target_roles_with_node_role_conflict(app: 
     }
 }
 
-/// `vpn` moves only through its own playbook, which refuses a fleet with no converged VPN before anything is recorded.
-/// `dns` has no relocation and stays refused as before; `nats` moves through its own playbook (`relocate::nats`).
+/// `vpn` and `dns` move only through their own playbooks, which refuse a fleet with no converged VPN before anything
+/// is recorded; `nats` moves through its own playbook (`relocate::nats`).
 #[laravel::test(app = crate::app::testing)]
-async fn relocate_admits_vpn_only_through_its_playbook(app: Application) {
+async fn relocate_admits_vpn_and_dns_only_through_their_playbooks(app: Application) {
     let state = state(&app).await;
     node("vpn-src", &["vpn", "dns", "nats"]).await;
     node("vpn-dst", &[]).await;
 
-    let (status, res) = relocate(&state, "vpn-dst", "vpn", json!({"force": true})).await;
-    assert_ne!(status, StatusCode::ACCEPTED, "{res}");
-    assert_ne!(
-        res["error"]["details"]["role"],
-        json!(["Role [vpn] is protected from generic mutation."]),
-        "{res}"
-    );
-    for role in ["dns"] {
+    for role in ["vpn", "dns"] {
         let (status, res) = relocate(&state, "vpn-dst", role, json!({"force": true})).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{role}: {res}");
-        assert_eq!(res["error"]["code"], "validation.failed");
-        assert_eq!(
+        assert_ne!(status, StatusCode::ACCEPTED, "{role}: {res}");
+        assert_ne!(
             res["error"]["details"]["role"],
-            json!([format!(
-                "Role [{role}] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn."
-            )]),
-            "{role}"
+            json!([format!("Role [{role}] is protected from generic mutation.")]),
+            "{role}: {res}"
         );
     }
+    let (status, res) = relocate(&state, "vpn-dst", "dns", json!({"force": true})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(res["error"]["code"], "vpn.hub_missing", "{res}");
     assert!(
         db::list_operations(&db::OperationFilter::default(), 10)
             .await
@@ -546,6 +539,8 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
             time: None,
             dns: None,
             wireguard_peer: None,
+            wireguard: None,
+            broker: None,
             instance_power: Default::default(),
             node: "beast-clear".into(),
             observed_at: Utc::now(),
@@ -567,6 +562,7 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
             pki: None,
             runtimes: None,
             station: None,
+            station_observation: None,
             bridge_address: None,
             apt_repositories: Default::default(),
             firewall: None,
@@ -666,6 +662,8 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
             time: None,
             dns: None,
             wireguard_peer: None,
+            wireguard: None,
+            broker: None,
             instance_power: Default::default(),
             node: "beast-clear".into(),
             observed_at: Utc::now(),
@@ -697,6 +695,7 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
             pki: None,
             runtimes: None,
             station: None,
+            station_observation: None,
             bridge_address: None,
             apt_repositories: Default::default(),
             firewall: None,
@@ -1182,7 +1181,7 @@ async fn hub_gateway_relocate_is_refused_with_or_without_force_before_any_operat
         assert_eq!(
             reply["error"]["details"]["role"],
             json!([
-                "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn."
+                "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn, dns."
             ]),
             "{body}"
         );

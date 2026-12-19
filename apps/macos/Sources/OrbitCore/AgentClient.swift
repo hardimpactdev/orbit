@@ -12,14 +12,14 @@ public enum AgentClientError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .socketUnavailable(let path): "Orbit daemon socket not found at \(path)"
-        case .untrustedPeer(let msg): "Cannot verify Orbit daemon: \(msg)"
+        case .socketUnavailable(let path): "Technician socket not found at \(path)"
+        case .untrustedPeer(let msg): "Cannot verify the Technician: \(msg)"
         case .ioFailed(let msg): "IPC I/O failed: \(msg)"
         case .daemonError(let msg): msg
-        case .gatewayUnreachable(let msg): "Can't reach gateway.orbit: \(msg)"
+        case .gatewayUnreachable(let msg): "Can't reach the Hub at gateway.orbit: \(msg)"
         case .endpointUnavailable(let msg): msg
         case .unrecognizedIP(let msg):
-            msg ?? "This Mac is not registered on the Gateway."
+            msg ?? "This Mac is not registered on the Hub."
         }
     }
 }
@@ -68,7 +68,7 @@ public struct AgentClient: Sendable {
         }
         if http.statusCode == 404 {
             throw AgentClientError.endpointUnavailable(
-                "Gateway at \(gatewayBaseURL.host ?? "gateway.orbit") does not expose /api/v1/nodes/whoami yet."
+                "The Hub at \(gatewayBaseURL.host ?? "gateway.orbit") does not expose /api/v1/nodes/whoami yet."
             )
         }
         guard (200 ..< 300).contains(http.statusCode) else {
@@ -310,7 +310,7 @@ public struct AgentClient: Sendable {
                 throw AgentClientError.ioFailed("read: \(String(cString: strerror(errno)))")
             }
             guard n > 0 else {
-                throw AgentClientError.ioFailed("daemon closed the socket before replying")
+                throw AgentClientError.ioFailed("Technician closed the socket before replying")
             }
             response.append(contentsOf: chunk[0 ..< n])
             if chunk[0 ..< n].contains(0x0A) { break }
@@ -320,7 +320,7 @@ public struct AgentClient: Sendable {
         if env.ok, let value = env.data {
             return value
         }
-        throw AgentClientError.daemonError(env.error ?? "unknown daemon error")
+        throw AgentClientError.daemonError(env.error ?? "unknown Technician error")
     }
 }
 

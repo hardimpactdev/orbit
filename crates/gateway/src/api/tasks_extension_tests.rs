@@ -765,6 +765,277 @@ async fn the_mcp_tools_answer_the_api_json(app: Application) {
     assert_eq!(refused["error"]["code"], "tasks.not_a_subtask");
 }
 
+/// `task:archive` over HTTP and MCP answers the task as `task:show` does, with `archived_at`; it refuses a task that
+/// has not ended, a subtask and a held task, repeats without change, and publishes exactly one `task.updated` after
+/// the commit, naming the task only.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn task_archive_answers_like_task_show_over_http_and_mcp_and_publishes_once(
+    app: Application,
+) {
+    let (s, project) = ready(&app).await;
+    let (_, created) = create(
+        &s,
+        json!({"project_id": project, "title": "Archive", "brief": "b", "subtasks": [
+            {"title": "a", "brief": "x"}, {"title": "b", "brief": "x"}]}),
+    )
+    .await;
+    let id = created["data"]["id"].clone();
+    let subtask = created["data"]["subtasks"][0]["id"].clone();
+    assert_eq!(created["data"]["archived_at"], Value::Null);
+    let archive = format!("{T}/{id}/archive");
+
+    let (status, body) = call(&s, Method::POST, &archive, None).await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "tasks.not_archivable")
+    );
+    let (status, body) = call(&s, Method::POST, &format!("{T}/{subtask}/archive"), None).await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "tasks.subtask_lifecycle")
+    );
+    let (status, body) = call(&s, Method::POST, &format!("{T}/99999/archive"), None).await;
+    assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "not_found"));
+
+    db::sql("UPDATE tasks SET status = 'cancelled' WHERE id = ?1")
+        .unwrap()
+        .bind(id.as_i64().unwrap())
+        .statement()
+        .await
+        .unwrap();
+    wake_updates(&app).await;
+    // Another step holding the task refuses the archive and changes nothing.
+    let host = app.resolve::<dyn orbit_extension::Host>().await;
+    let held = host.try_lock("tasks", &id.to_string()).unwrap();
+    let (status, body) = call(&s, Method::POST, &archive, None).await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "extension.busy")
+    );
+    drop(held);
+    assert_eq!(show(&s, &id).await["archived_at"], Value::Null);
+    assert!(wake_updates(&app).await.is_empty());
+
+    let (status, body) = call(&s, Method::POST, &archive, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let archived_at = body["data"]["archived_at"].clone();
+    assert!(archived_at.is_string(), "{body}");
+    assert_eq!(body["data"], show(&s, &id).await);
+    let updates = wake_updates(&app).await;
+    assert_eq!(updates.len(), 1, "{updates:?}");
+    assert_eq!(updates[0]["type"], "task.updated");
+    assert_eq!(updates[0]["id"], id);
+    // The event names the task only: no conversation text.
+    assert_eq!(updates[0]["data"], json!({"task_id": id}));
+
+    let (repeated, error) = tool(&s, "task-archive", json!({"task": id})).await;
+    assert!(!error, "{repeated}");
+    assert_eq!(repeated, body);
+    let (status, again) = call(&s, Method::POST, &archive, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(again["data"]["archived_at"], archived_at);
+    assert!(
+        wake_updates(&app).await.is_empty(),
+        "a repeat publishes nothing"
+    );
+}
+
+/// `task:history` over HTTP and MCP answers the same page of an ended task's attempts with their stored exports and
+/// availability, keeps a subtask to its own agents and never shows a sibling task's attempt, refuses a caller without
+/// Gateway access, starts no Operation, and answers `archived` with no content once the task is archived.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn task_show_evidence_of_an_ended_task_has_attempt_history_over_http_and_mcp(
+    app: Application,
+) {
+    let (s, project) = ready(&app).await;
+    let (_, created) = create(
+        &s,
+        json!({"project_id": project, "title": "History", "brief": "b", "subtasks": [
+            {"title": "a", "brief": "x"}, {"title": "b", "brief": "x"}]}),
+    )
+    .await;
+    let (_, sibling) = create(
+        &s,
+        json!({"project_id": project, "title": "Sibling", "brief": "b"}),
+    )
+    .await;
+    let id = created["data"]["id"].as_i64().unwrap();
+    let subtask = created["data"]["subtasks"][0]["id"].as_i64().unwrap();
+    let sibling = sibling["data"]["id"].as_i64().unwrap();
+    db::sql("UPDATE tasks SET status = 'cancelled' WHERE id IN (?1, ?2)")
+        .unwrap()
+        .bind(id)
+        .bind(sibling)
+        .statement()
+        .await
+        .unwrap();
+    let agent = async |task: i64, scope: i64, kind: &str, role: &str| -> i64 {
+        db::sql(
+            "INSERT INTO task_agents (task_id, scope_id, role, scope, provider, model, effort, state, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'codex', 'test-model', 'high', 'done', '2026-01-01 00:00:00+00:00') RETURNING id",
+        )
+        .unwrap()
+        .bind(task)
+        .bind(scope)
+        .bind(role)
+        .bind(kind)
+        .scalar::<i64>()
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    let conversation = async |agent: i64, thread: &str| -> i64 {
+        db::sql(
+            "INSERT INTO task_agent_conversations (agent_id, environment_id, conversation_id, provider, model)
+             VALUES (?1, 'env-1', ?2, 'codex', 'test-model') RETURNING id",
+        )
+        .unwrap()
+        .bind(agent)
+        .bind(thread)
+        .scalar::<i64>()
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    let implementer = agent(id, subtask, "per_subtask", "implementer").await;
+    let reviewer = agent(id, id, "per_task_group", "reviewer").await;
+    let other = agent(sibling, sibling, "per_task_group", "reviewer").await;
+    let first = conversation(implementer, "impl-1").await;
+    let second = conversation(implementer, "impl-2").await;
+    let review = conversation(reviewer, "rev-1").await;
+    let foreign = conversation(other, "sibling-1").await;
+    for (attempt, status, reason) in [
+        (first, "complete", None),
+        (
+            second,
+            "incomplete",
+            Some("conn.unavailable: Conn did not answer the task history request"),
+        ),
+        (foreign, "complete", None),
+    ] {
+        db::sql(
+            "INSERT INTO task_conversation_exports
+                (conversation_id, messages, tool_activity, exported_at, envelope_version, status, reason, omitted)
+             VALUES (?1, '[{\"text\":\"hi\"}]', '[]', '2026-01-01 00:00:00+00:00', 1, ?2, ?3, ?4)",
+        )
+        .unwrap()
+        .bind(attempt)
+        .bind(status)
+        .bind(reason)
+        .bind(reason.map(|_| "{\"items\":1}"))
+        .statement()
+        .await
+        .unwrap();
+    }
+    db::sql(
+        "INSERT INTO task_conversation_child_exports
+            (conversation_id, environment_id, child_thread_id, messages, tool_activity, exported_at)
+         VALUES (?1, 'env-1', 'child-1', '[]', '[]', '2026-01-01 00:00:00+00:00')",
+    )
+    .unwrap()
+    .bind(second)
+    .statement()
+    .await
+    .unwrap();
+    let operations = || async {
+        db::sql("SELECT count(*) FROM operations")
+            .unwrap()
+            .scalar::<i64>()
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let before = operations().await;
+
+    let history = format!("{T}/{id}/history");
+    let (status, body) = call(&s, Method::GET, &history, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let attempts = body["data"]["attempts"].as_array().unwrap();
+    let ids: Vec<i64> = attempts.iter().map(|a| a["id"].as_i64().unwrap()).collect();
+    assert_eq!(
+        ids,
+        [first, second, review],
+        "the sibling's attempt stays out"
+    );
+    assert_eq!(attempts[0]["history"]["status"], "complete");
+    assert_eq!(attempts[0]["history"]["messages"][0]["text"], "hi");
+    assert_eq!(attempts[0]["subtask_id"], subtask);
+    assert_eq!(attempts[1]["history"]["status"], "incomplete");
+    assert_eq!(attempts[1]["history"]["omitted"], json!({"items": 1}));
+    assert_eq!(attempts[1]["children"][0]["conn"]["thread_id"], "child-1");
+    assert_eq!(attempts[2]["history"]["status"], "unavailable");
+    assert_eq!(attempts[2]["subtask_id"], Value::Null);
+    assert_eq!(body["meta"]["next_cursor"], Value::Null);
+    let (mcp, error) = tool(&s, "task-history", json!({"task": id})).await;
+    assert!(!error, "{mcp}");
+    assert_eq!(mcp, body);
+
+    let (status, page) = call(&s, Method::GET, &format!("{history}?limit=2"), None).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["data"]["attempts"].as_array().unwrap().len(), 2);
+    let cursor = page["meta"]["next_cursor"].as_str().unwrap().to_owned();
+    let (rest, error) = tool(
+        &s,
+        "task-history",
+        json!({"task": id, "limit": 2, "cursor": cursor}),
+    )
+    .await;
+    assert!(!error, "{rest}");
+    assert_eq!(rest["data"]["attempts"][0]["id"], review);
+
+    let (status, own) = call(&s, Method::GET, &format!("{T}/{subtask}/history"), None).await;
+    assert_eq!(status, StatusCode::OK, "{own}");
+    assert_eq!(own["data"]["attempts"].as_array().unwrap().len(), 2);
+    for (task, attempt) in [(id, foreign), (subtask, review), (sibling, first)] {
+        let (status, refused) = call(
+            &s,
+            Method::GET,
+            &format!("{T}/{task}/history?attempt={attempt}"),
+            None,
+        )
+        .await;
+        assert_eq!(
+            (status, code(&refused)),
+            (StatusCode::NOT_FOUND, "not_found")
+        );
+    }
+    let (status, refused) = call(&s, Method::GET, &format!("{history}?limit=21"), None).await;
+    assert_eq!(
+        (status, code(&refused)),
+        (StatusCode::UNPROCESSABLE_ENTITY, "validation_failed")
+    );
+
+    db::insert_node("outsider", "10.44.0.82", &[], chrono::Utc::now())
+        .await
+        .unwrap();
+    db::access::set_address("outsider", Some("10.44.0.82"))
+        .await
+        .unwrap();
+    let response = s
+        .app
+        .request(Method::GET, history.clone())
+        .with_ip(std::net::Ipv4Addr::new(10, 44, 0, 82))
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(operations().await, before, "reads start no Operation");
+
+    let (status, _) = call(&s, Method::POST, &format!("{T}/{id}/archive"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let (archived, error) = tool(&s, "task-history", json!({"task": id})).await;
+    assert!(!error, "{archived}");
+    assert!(archived["data"]["archived_at"].is_string(), "{archived}");
+    for attempt in archived["data"]["attempts"].as_array().unwrap() {
+        assert_eq!(attempt["history"]["status"], "archived");
+        assert_eq!(attempt["history"]["messages"], Value::Null);
+        assert_eq!(attempt["children"], json!([]));
+    }
+    let (_, untouched) = call(&s, Method::GET, &format!("{T}/{sibling}/history"), None).await;
+    assert_eq!(
+        untouched["data"]["attempts"][0]["history"]["status"],
+        "complete"
+    );
+}
+
 async fn lifecycle_done(
     app: &Application,
     operation: &Value,
@@ -5194,7 +5465,7 @@ async fn task_wake_replays_a_cut_off_wake_after_a_restart_and_a_new_request_star
 mod conn_relay;
 
 #[path = "tasks_publish_tests.rs"]
-mod publish;
+mod tasks_publish_tests;
 
 #[path = "tasks_runner_tests.rs"]
 mod runner;
@@ -5212,7 +5483,7 @@ mod linux_placement;
 mod interactive;
 
 #[path = "tasks_request_changes_tests.rs"]
-mod request_changes;
+mod tasks_request_changes_tests;
 
 #[path = "tasks_merged_tests.rs"]
 mod merged;
@@ -5272,6 +5543,8 @@ async fn a_promotion_or_rollback_resumes_starts_its_old_default_held(app: Applic
             time: None,
             dns: None,
             wireguard_peer: None,
+            wireguard: None,
+            broker: None,
             instance_power: Default::default(),
             node: "dev".into(),
             observed_at: chrono::Utc::now(),
@@ -5291,6 +5564,7 @@ async fn a_promotion_or_rollback_resumes_starts_its_old_default_held(app: Applic
             pki: None,
             runtimes: None,
             station: None,
+            station_observation: None,
             bridge_address: None,
             apt_repositories: Default::default(),
             firewall: None,

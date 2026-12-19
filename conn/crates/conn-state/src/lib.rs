@@ -35,6 +35,7 @@ pub mod providers;
 mod question;
 mod queue;
 mod review_comment;
+pub mod review_coordinates;
 mod scheduled;
 mod settled_shelf;
 mod shell;
@@ -97,7 +98,7 @@ pub use crate::drafts::{
     ProjectDraftSlots, Retarget, keeps_displaced_draft, persists_across_restart, project_draft_key,
     retarget_draft,
 };
-pub use crate::hub_filings::{HubFiling, HubFilings, HubProject, HubProjectIcon};
+pub use crate::hub_filings::{HubFiling, HubFilings, HubFilingsOrigin, HubProject, HubProjectIcon};
 pub use crate::layout::{
     BrowserTabId, CHAT_BESIDE_PANEL_MIN_WIDTH, LayoutState, MAIN_CONTENT_MIN_WIDTH, PanelSurface,
     RIGHT_PANEL_DEFAULT_WIDTH, RIGHT_PANEL_MAX_WIDTH, RIGHT_PANEL_MIN_WIDTH, RightPanelTab,
@@ -106,7 +107,10 @@ pub use crate::layout::{
 };
 pub use crate::mcp_sign_in::McpSignIns;
 pub use crate::orbit_document::{OrbitDocumentRef, orbit_document_header};
-pub use crate::orbit_task::{ThreadTaskLinks, is_orbit_task_create_tool, orbit_task_create_row};
+pub use crate::orbit_task::{
+    ThreadTaskLinks, is_brief_proposal_tool, is_orbit_task_create_tool, orbit_task_brief_proposal,
+    orbit_task_create_row,
+};
 pub use crate::order_keys::{
     OrderAssignment, SidebarOrder, order_key_between, plan_reorder, sort_active, sort_pinned,
     spread_order_keys, top_of_pinned_run_key,

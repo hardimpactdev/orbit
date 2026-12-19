@@ -942,6 +942,27 @@ async fn ensure_vpn(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     ] {
         tx.query(statement).statement().await?;
     }
+    ensure_dns_applied(tx).await
+}
+
+/// What the `dns` holder last applied through `dns.converge` (`vpn.dns_applied`), kept apart from the hub's
+/// `applied_input`. Idempotent, so a `vpn` table this schema creates later gets it too.
+pub(crate) async fn ensure_dns_applied(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    let has_vpn = tx
+        .query("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'vpn'")
+        .scalar::<i64>()
+        .await?
+        .is_some();
+    let has_column = tx
+        .query("SELECT 1 FROM pragma_table_info('vpn') WHERE name = 'dns_applied'")
+        .scalar::<i64>()
+        .await?
+        .is_some();
+    if has_vpn && !has_column {
+        tx.query("ALTER TABLE vpn ADD COLUMN dns_applied TEXT")
+            .statement()
+            .await?;
+    }
     Ok(())
 }
 

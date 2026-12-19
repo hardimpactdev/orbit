@@ -34,13 +34,27 @@ impl Names<'_> {
     }
 }
 
-/// The web server's settings: the web root and the application folder FrankenPHP starts in. A development Instance
-/// without a web root is a frontend app: FrankenPHP serves it from its dev server.
+/// The web server's settings: the web root, the application folder FrankenPHP starts in, and what serves the root. A
+/// development Instance without a web root is a frontend app: FrankenPHP serves it from its dev server.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Web {
     #[serde(default)]
     pub root: Option<String>,
     pub application: String,
+    #[serde(default)]
+    pub serve: Serve,
+}
+
+/// What serves a web root (the Gateway's `presets::web_serve`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Serve {
+    /// A PHP app: PHP for every path FrankenPHP does not find as a file.
+    #[default]
+    Php,
+    /// A static panel's build output `dist/`: files only, no PHP, the SPA's `index.html` for every other path. The
+    /// application folder that holds `.env`, the sources and the lockfile is its parent, outside the root.
+    Static,
 }
 
 /// Which container FrankenPHP serves.
@@ -70,6 +84,10 @@ pub fn web_config(web: &Web, proxy: &str, mode: Mode) -> Result<String, String> 
         ));
     }
     match (&web.root, mode) {
+        (Some(root), _) if web.serve == Serve::Static => {
+            let root = root.replace('\\', "\\\\").replace('"', "\\\"");
+            site.push_str(&STATIC_SITE.replace("__ORBIT_ROOT__", &root));
+        }
         (Some(root), _) => {
             let root = root.replace('\\', "\\\\").replace('"', "\\\"");
             let assets = if mode == Mode::Production {
@@ -117,6 +135,43 @@ const PROD_ASSET_CACHE_HEADERS: &str = r#"    @vite_assets {
         file
     }
     header @static_assets ?Cache-Control "public, max-age=86400"
+"#;
+
+/// A static panel's `dist/`: nothing outside the root is reachable and no PHP runs. Vite's fingerprinted `/assets/*`
+/// never change under their names, so they are immutable; every other response, `index.html` and the SPA's navigation
+/// fallback included, revalidates, so a new release shows at the next load. The readiness path answers with the
+/// build's `index.html`, so a release whose build wrote none never becomes ready. Dot files are hidden. These headers
+/// belong to this site only: a PHP app's `/assets/*` are not fingerprinted ([`PROD_ASSET_CACHE_HEADERS`]).
+const STATIC_SITE: &str = r#"    root * "__ORBIT_ROOT__"
+    @fingerprinted {
+        path /assets/*
+        file
+    }
+    header @fingerprinted Cache-Control "public, max-age=31536000, immutable"
+    @revalidate {
+        not {
+            path /assets/*
+            file
+        }
+    }
+    header @revalidate Cache-Control "no-cache"
+    handle /up {
+        rewrite * /index.html
+        file_server {
+            hide .*
+        }
+    }
+    handle /assets/* {
+        file_server {
+            hide .*
+        }
+    }
+    handle {
+        try_files {path} /index.html
+        file_server {
+            hide .*
+        }
+    }
 "#;
 
 /// The PHP app: HTTPS facts for a request the node's Caddy forwarded, PHP for everything.
@@ -190,6 +245,7 @@ mod tests {
         Web {
             root: Some("/srv/workspace/public".into()),
             application: "/srv/workspace".into(),
+            serve: Serve::Php,
         }
     }
 
@@ -197,6 +253,16 @@ mod tests {
         Web {
             root: None,
             application: "/srv/workspace".into(),
+            serve: Serve::Php,
+        }
+    }
+
+    /// A static panel: the Tasks panel's Vite build output, its application folder the parent.
+    fn panel() -> Web {
+        Web {
+            root: Some("/srv/workspace/conn/apps/gpui/panels/tasks/dist".into()),
+            application: "/srv/workspace/conn/apps/gpui/panels/tasks".into(),
+            serve: Serve::Static,
         }
     }
 
@@ -206,6 +272,30 @@ mod tests {
         }
     }
 ";
+
+    /// Vite's HMR client opens `wss://<domain>/__orbit/vite/` (the preset's `--base`). `reverse_proxy` forwards a
+    /// websocket upgrade as is, so the dev server block must match that path and keep `Connection`, `Upgrade` and the
+    /// `Sec-WebSocket-*` headers, and nothing may answer the path before it.
+    fn assert_hmr_upgrade_passes(c: &str) {
+        // The presets' `--base=/__orbit/vite/` (`vite_runs_the_projects_own_vite`).
+        assert_eq!(DEV_SERVER_PATH, "/__orbit/vite");
+        let block = c
+            .find("handle /__orbit/vite*")
+            .expect("the dev server block");
+        assert!(
+            c[..block]
+                .lines()
+                .all(|l| !l.trim_start().starts_with("handle")),
+            "nothing answers /__orbit/vite/ before the dev server: {c}"
+        );
+        for removed in [
+            "header_up -Connection",
+            "header_up -Upgrade",
+            "header_up -Sec-WebSocket",
+        ] {
+            assert!(!c.contains(removed), "{removed}: {c}");
+        }
+    }
 
     #[test]
     fn a_development_container_proxies_the_dev_server_path() {
@@ -217,6 +307,7 @@ mod tests {
         assert!(c.contains(VITE_BLOCK), "{c}");
         // The dev server path comes before PHP, so Laravel never sees it.
         assert!(c.find("/__orbit/vite*").unwrap() < c.find("php_server").unwrap());
+        assert_hmr_upgrade_passes(&c);
         assert!(!c.contains("__ORBIT_"));
         assert!(
             !c.contains("immutable"),
@@ -240,6 +331,7 @@ mod tests {
 "
         ));
         assert!(!c.contains("php_server") && !c.contains("root *"), "{c}");
+        assert_hmr_upgrade_passes(&c);
 
         let prod = web_config(&php(), "10.253.0.1", Mode::Production).unwrap();
         assert!(
@@ -260,6 +352,105 @@ mod tests {
         assert!(web_config(&frontend(), "10.253.0.1", Mode::Production).is_err());
     }
 
+    #[test]
+    fn panel_static_build_revalidates_html_and_caches_fingerprinted_assets_immutably() {
+        let web: Web = serde_json::from_value(serde_json::json!({
+            "root": "/srv/workspace/conn/apps/gpui/panels/tasks/dist",
+            "application": "/srv/workspace/conn/apps/gpui/panels/tasks",
+            "serve": "static",
+        }))
+        .unwrap();
+        assert_eq!(web.serve, Serve::Static);
+        let c = web_config(&web, "10.253.0.1", Mode::Production).unwrap();
+        assert!(!c.contains("__ORBIT_"), "{c}");
+
+        // Only `dist/` is served: one root, no PHP, nothing outside it, dot files hidden.
+        let roots: Vec<_> = c
+            .lines()
+            .filter(|l| l.trim_start().starts_with("root "))
+            .collect();
+        assert_eq!(
+            roots,
+            ["    root * \"/srv/workspace/conn/apps/gpui/panels/tasks/dist\""],
+            "{c}"
+        );
+        assert!(!c.contains("php_server") && !c.contains("php "), "{c}");
+        assert!(!c.contains("5173") && !c.contains("reverse_proxy"), "{c}");
+        assert_eq!(
+            c.matches("file_server {\n            hide .*\n        }")
+                .count(),
+            3,
+            "every file server hides dot files such as .env and .git: {c}"
+        );
+        assert!(!c.contains(".env") && !c.contains("/src"), "{c}");
+        // The application folder (`.env`, sources, lockfile, `.git` above it) is outside the root.
+        let root = web.root.as_deref().unwrap();
+        assert!(!web.application.starts_with(&format!("{root}/")) && web.application != root);
+
+        // Fingerprinted Vite assets are immutable; HTML and the SPA fallback revalidate.
+        assert!(
+            c.contains(
+                "    @fingerprinted {\n        path /assets/*\n        file\n    }\n    header @fingerprinted Cache-Control \"public, max-age=31536000, immutable\"\n"
+            ),
+            "{c}"
+        );
+        assert!(
+            c.contains(
+                "    @revalidate {\n        not {\n            path /assets/*\n            file\n        }\n    }\n    header @revalidate Cache-Control \"no-cache\"\n"
+            ),
+            "{c}"
+        );
+        assert!(c.contains("try_files {path} /index.html"), "{c}");
+        assert!(
+            !c.contains("/build/assets") && !c.contains("max-age=86400"),
+            "{c}"
+        );
+        // Readiness answers with the build's `index.html`, so a build that wrote none never serves.
+        assert!(
+            c.contains("    handle /up {\n        rewrite * /index.html\n"),
+            "{c}"
+        );
+        assert_eq!(orbit_proto::production::HEALTH_PATH, "/up");
+
+        // A development Instance of the same panel keeps its dev server path first.
+        let dev = web_config(&panel(), "10.253.0.1", Mode::Development).unwrap();
+        assert!(dev.find("/__orbit/vite*").unwrap() < dev.find("@fingerprinted").unwrap());
+    }
+
+    #[test]
+    fn php_app_assets_stay_mutable_one_day_cache() {
+        // A plan without `serve` is a PHP app.
+        let web: Web = serde_json::from_value(serde_json::json!({
+            "root": "/srv/workspace/public",
+            "application": "/srv/workspace",
+        }))
+        .unwrap();
+        assert_eq!(web.serve, Serve::Php);
+        let c = web_config(&web, "10.253.0.1", Mode::Production).unwrap();
+        assert!(c.contains("php_server"), "{c}");
+        // `/assets/x.css` is a plain `public/assets` file: one day, never immutable.
+        let assets = c.find("@static_assets {").expect("static asset matcher");
+        let block = &c[assets..c[assets..].find('}').unwrap() + assets];
+        assert!(!block.contains("not path /assets"), "{block}");
+        assert!(block.contains("path *.css"), "{block}");
+        assert!(
+            c.contains("header @static_assets ?Cache-Control \"public, max-age=86400\""),
+            "{c}"
+        );
+        // Only Laravel's fingerprinted `/build/assets/*` are immutable.
+        let immutable: Vec<_> = c.lines().filter(|l| l.contains("immutable")).collect();
+        assert_eq!(
+            immutable,
+            ["    header @vite_assets ?Cache-Control \"public, max-age=31536000, immutable\""],
+            "{c}"
+        );
+        assert!(
+            !c.contains("path /assets/*") && !c.contains("@fingerprinted"),
+            "{c}"
+        );
+        assert!(!c.contains("no-cache") && !c.contains("try_files"), "{c}");
+    }
+
     /// FrankenPHP accepts every rendered configuration (`frankenphp adapt`). Runs where `ORBIT_TEST_FRANKENPHP` names a
     /// FrankenPHP binary, such as a node's `/opt/<prefix>-runtime/current/php/8.5/bin/frankenphp`.
     #[test]
@@ -272,6 +463,7 @@ mod tests {
             ("dev", php(), Mode::Development),
             ("frontend", frontend(), Mode::Development),
             ("prod", php(), Mode::Production),
+            ("panel", panel(), Mode::Production),
         ] {
             let path = dir.path().join(format!("{label}.Caddyfile"));
             std::fs::write(&path, web_config(&web, "10.253.0.1", mode).unwrap()).unwrap();

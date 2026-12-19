@@ -82,7 +82,7 @@ fn add_panel_menu_fits_at_the_right_window_edge(cx: &mut TestAppContext) {
             app.read(cx).right_panel_tabs().active(),
             Some(&PanelSurface::File("document-8.md".into()))
         );
-        window.click("right-panel-add-Tasks", cx);
+        window.click("right-panel-add-Mission Control", cx);
         assert_eq!(
             app.read(cx).right_panel_tabs().active(),
             Some(&PanelSurface::Kind(RightPanelTab::Tasks))

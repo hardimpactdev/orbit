@@ -33,6 +33,7 @@ const TARGET_PARAMS: &[(&str, &str)] = &[
     ("process", "process"),
     ("route", "route"),
     ("project", "project"),
+    ("task", "task"),
     ("cluster", "cluster"),
     ("database", "database_connection"),
     ("database_connection", "database_connection"),
@@ -406,6 +407,29 @@ mod tests {
         assert_eq!(out["name"], "web");
         assert_eq!(out["public_key"], "ssh-ed25519 AAAA");
         assert_eq!(out["apiKey"], "[REDACTED]");
+    }
+
+    #[test]
+    fn a_task_route_targets_its_task() {
+        let params = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect()
+        };
+        assert_eq!(
+            target("/api/v1/tasks/{task}/start", &params(&[("task", "42")])),
+            Some(("task", "42".to_owned()))
+        );
+        assert_eq!(
+            target(
+                "/api/v1/tasks/{task}/models/{role}",
+                &params(&[("task", "42"), ("role", "reviewer")])
+            ),
+            Some(("task", "42".to_owned()))
+        );
+        assert!(TARGET_PARAMS.contains(&("task", "task")));
+        assert!(super::super::activity::TARGET_KINDS.contains(&"task"));
     }
 
     #[test]

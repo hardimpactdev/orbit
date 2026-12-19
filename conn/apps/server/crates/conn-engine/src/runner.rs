@@ -30,6 +30,9 @@ use crate::lock;
 use crate::store::{Draft, Instance};
 use crate::streaming::AssistantStreaming;
 
+/// Where a thread works, or why its stored record names no usable directory.
+type ResolvedDirectory = Result<crate::directory::ThreadDirectory, String>;
+
 fn is_subagent(thread: &Value) -> bool {
     thread["lineage"]["relationshipToParent"] == "subagent" || thread["delegatedFrom"].is_object()
 }
@@ -812,20 +815,23 @@ impl Inner {
             let tid = thread_id.clone();
             let loaded = inner
                 .read(
-                    move |store| -> Result<Option<(Value, Option<Value>)>, String> {
+                    move |store| -> Result<Option<(Value, ResolvedDirectory)>, String> {
                         let Some(thread) = store.thread_record(&tid)? else {
                             return Ok(None);
                         };
-                        let project = thread["projectId"]
-                            .as_str()
-                            .map(|pid| store.project(pid))
-                            .transpose()?
-                            .flatten();
-                        Ok(Some((thread, project)))
+                        // A bound thread pre-warms in its own folder: no project row is read.
+                        let dir = crate::directory::resolve_with(&thread, |pid| {
+                            Ok::<_, String>(
+                                store
+                                    .project(pid)?
+                                    .and_then(|p| p["workspaceRoot"].as_str().map(str::to_owned)),
+                            )
+                        })?;
+                        Ok(Some((thread, dir)))
                     },
                 )
                 .await;
-            let Ok(Some((thread, project))) = loaded else {
+            let Ok(Some((thread, dir))) = loaded else {
                 return;
             };
             if !thread["archivedAt"].is_null() || !thread["deletedAt"].is_null() {
@@ -857,11 +863,7 @@ impl Inner {
             else {
                 return;
             };
-            let project_root = project
-                .as_ref()
-                .and_then(|p| p["workspaceRoot"].as_str())
-                .map(str::to_owned);
-            let Ok(dir) = crate::directory::resolve(&thread, project_root) else {
+            let Ok(dir) = dir else {
                 return;
             };
             if let crate::directory::ThreadDirectory::Folder(path) = &dir
@@ -1159,14 +1161,14 @@ impl Inner {
                     let message = tx
                         .entity(&tid, "messages", message_id)?
                         .unwrap_or(Value::Null);
-                    let project = tx.project(thread["projectId"].as_str().unwrap_or_default())?;
-                    let project_root = project
-                        .as_ref()
-                        .and_then(|p| p["workspaceRoot"].as_str())
-                        .map(str::to_owned);
                     // The one resolver: a malformed or conflicting binding fails the turn here,
-                    // before any provider or folder work.
-                    let directory = crate::directory::resolve(&thread, project_root)?;
+                    // before any provider or folder work. A bound thread reads no project row.
+                    let directory = crate::directory::resolve_with(&thread, |pid| {
+                        Ok::<_, String>(
+                            tx.project(pid)?
+                                .and_then(|p| p["workspaceRoot"].as_str().map(str::to_owned)),
+                        )
+                    })??;
                     let cwd = directory.cwd().map(str::to_owned);
                     let folder = directory.folder().map(str::to_owned);
                     let worktree = match directory {
@@ -4318,21 +4320,19 @@ impl Inner {
                             return Ok(None);
                         };
                         let thread = tx.thread(&tid)?;
-                        let project = match &thread {
-                            Some(t) => tx.project(t["projectId"].as_str().unwrap_or_default())?,
-                            None => None,
+                        let root_of = |pid: &str| -> Result<Option<String>, String> {
+                            Ok(tx
+                                .project(pid)?
+                                .and_then(|p| p["workspaceRoot"].as_str().map(str::to_owned)))
                         };
-                        let project_root = project
-                            .as_ref()
-                            .and_then(|p| p["workspaceRoot"].as_str())
-                            .map(str::to_owned);
-                        // A bound folder is no managed checkout: nothing refreshes it.
+                        // A bound folder is no managed checkout: nothing refreshes it, and no
+                        // project row is read for it.
                         let cwd = match &thread {
-                            Some(t) => match crate::directory::resolve(t, project_root) {
+                            Some(t) => match crate::directory::resolve_with(t, root_of)? {
                                 Ok(crate::directory::ThreadDirectory::Folder(_)) | Err(_) => None,
                                 Ok(directory) => directory.cwd().map(str::to_owned),
                             },
-                            None => project_root,
+                            None => None,
                         };
                         Ok(Some((run, cwd)))
                     })();

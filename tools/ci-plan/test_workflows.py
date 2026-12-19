@@ -494,6 +494,25 @@ class WorkflowTests(unittest.TestCase):
                     self.assertNotIn("sparse-checkout", step.get("with", {}), name)
                     self.assertNotIn("filter", step.get("with", {}), name)
 
+    def test_no_workflow_uses_a_sparse_or_blobless_checkout(self):
+        # The same promisor fetch failed station-linux-build.yml's archive checkout (run 50391713552)
+        # after ci.yml's gate jobs stopped using it: no checkout in any workflow may be sparse or
+        # blob-less. The raw text is checked too, so no other step (a run script) adds one.
+        checkouts = 0
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            text = path.read_text()
+            with self.subTest(path.name):
+                self.assertNotIn("sparse-checkout", text)
+                self.assertNotIn("blob:none", text)
+            for job_name, job in (load(path.name).get("jobs") or {}).items():
+                for step in job.get("steps") or []:
+                    if str(step.get("uses", "")).startswith("actions/checkout@"):
+                        checkouts += 1
+                        with self.subTest(path.name, job=job_name):
+                            self.assertFalse({"sparse-checkout", "sparse-checkout-cone-mode", "filter"}
+                                             & set(step.get("with") or {}))
+        self.assertGreater(checkouts, 0)
+
     def test_plan_and_gate_jobs_retry_checkout_with_backoff(self):
         pinned = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
         expected_with = {
@@ -513,15 +532,16 @@ class WorkflowTests(unittest.TestCase):
                 for i in checkouts:
                     self.assertEqual(steps[i]["uses"], pinned)
                     self.assertEqual(steps[i]["with"], with_)
+                    self.assertEqual(steps[i]["timeout-minutes"], 1)
                 first, second, third = (steps[i] for i in checkouts)
                 self.assertNotIn("if", first)
                 self.assertIs(first["continue-on-error"], True)
-                self.assertEqual(second["if"], f"steps.{ids[0]}.outcome == 'failure'")
+                self.assertEqual(second["if"], f"steps.{ids[0]}.outcome == 'failure' || steps.{ids[0]}.outcome == 'cancelled'")
                 self.assertIs(second["continue-on-error"], True)
-                self.assertEqual(third["if"], f"steps.{ids[1]}.outcome == 'failure'")
+                self.assertEqual(third["if"], f"steps.{ids[1]}.outcome == 'failure' || steps.{ids[1]}.outcome == 'cancelled'")
                 self.assertNotIn("continue-on-error", third)
-                for wait, previous, seconds in ((steps[1], ids[0], 30), (steps[3], ids[1], 60)):
-                    self.assertEqual(wait["if"], f"steps.{previous}.outcome == 'failure'")
+                for wait, previous, seconds in ((steps[1], ids[0], 15), (steps[3], ids[1], 30)):
+                    self.assertEqual(wait["if"], f"steps.{previous}.outcome == 'failure' || steps.{previous}.outcome == 'cancelled'")
                     self.assertEqual(wait["run"], f"sleep {seconds}")
                     self.assertNotIn("continue-on-error", wait)
 
@@ -2712,12 +2732,9 @@ class WorkflowTests(unittest.TestCase):
             s for s in load("conn-server-checks.yml")["jobs"]["check"]["steps"]
             if str(s.get("uses", "")).startswith("actions/checkout@")
         )
-        sparse = checkout["with"]["sparse-checkout"]
-        for entry in sparse.split():
-            self.assertTrue((ROOT / entry.strip("/")).exists(), entry)
-        # The release tools' runner rules read every workflow (workflows.test.mjs fails on a missing one).
-        self.assertIn("/.github/workflows/", sparse.split())
-        self.assertEqual([e for e in sparse.split() if e.startswith("/.github/")], ["/.github/workflows/"])
+        # The whole tree, so the release tools' runner rules read every workflow
+        # (workflows.test.mjs fails on a missing one).
+        self.assertNotIn("sparse-checkout", checkout["with"])
 
     def test_conn_cargo_runs_inside_its_workspace(self):
         # Cargo reads .cargo/config.toml and rustup reads rust-toolchain.toml from the current
@@ -3401,7 +3418,7 @@ class WorkflowTests(unittest.TestCase):
                 mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "hardimpactdev/orbit"}),
                 mock.patch.object(github, "rolling_release", return_value=77),
                 mock.patch.object(github, "assets", return_value=[]),
-                mock.patch.object(github, "upload", side_effect=lambda *a: first_uploaded.append(a[1].name)),
+                mock.patch.object(github, "upload", side_effect=lambda *a, **k: first_uploaded.append(a[1].name)),
             ):
                 github.publish(assets_dir, sha, ["orbit-agent"])
             self.assertEqual(first_uploaded, [linux_name, f"{linux_name}.sha256"])
@@ -3428,7 +3445,7 @@ class WorkflowTests(unittest.TestCase):
                     mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "hardimpactdev/orbit"}),
                     mock.patch.object(github, "rolling_release", return_value=77),
                     mock.patch.object(github, "assets", return_value=existing),
-                    mock.patch.object(github, "upload", side_effect=lambda *a: uploaded.append(a)),
+                    mock.patch.object(github, "upload", side_effect=lambda *a, **k: uploaded.append(a)),
                     mock.patch.object(github, "gh") as gh_mock,
                 ):
                     github.publish(assets_dir, sha, ["orbit-agent"])
@@ -3751,9 +3768,13 @@ class WorkflowTests(unittest.TestCase):
                 zip_name = f"conn-gpui-{version}-macos-arm64-unsigned.zip"
                 plist_obj = {
                     "CFBundleIdentifier": "com.nckrtl.conn",
+                    "CFBundleName": "Conn GPUI" if mutate == "legacy_bundle_name" else "Commander",
+                    "CFBundleDisplayName": "Commander Dev" if mutate == "dev_display_name" else "Commander",
                     "CFBundleShortVersionString": version,
                     "OrbitSourceCommit": sha,
                 }
+                if mutate == "missing_bundle_name":
+                    del plist_obj["CFBundleName"]
                 if pin_status == "pinned" and mutate != "pinned_missing_cef_keys":
                     plist_obj["OrbitCefVersion"] = sample_cef_version
                     plist_obj["OrbitCefArchiveSha256"] = "0" * 64 if mutate == "pinned_wrong_cef_sha" else sample_cef_sha
@@ -3770,24 +3791,28 @@ class WorkflowTests(unittest.TestCase):
                 elif pin_status == "unpinned-bootstrap" and mutate == "unpinned_extra_cef_key":
                     plist_obj["OrbitCefExtra"] = "unexpected"
                 plist_bytes = plistlib.dumps(plist_obj)
+                # Hub emits only `Commander.app`; the legacy root is a rejection fixture.
+                app = "Conn GPUI.app" if mutate == "legacy_app_root" else "Commander.app"
                 buf = io.BytesIO()
                 with zipfile.ZipFile(buf, "w") as zf:
-                    zf.writestr("Conn GPUI.app/Contents/Info.plist", plist_bytes)
-                    zf.writestr("Conn GPUI.app/Contents/MacOS/conn-app", b"app")
-                    zf.writestr("Conn GPUI.app/Contents/MacOS/conn-browser-panel", b"browser")
+                    zf.writestr(f"{app}/Contents/Info.plist", plist_bytes)
+                    zf.writestr(f"{app}/Contents/MacOS/conn-app", b"app")
+                    zf.writestr(f"{app}/Contents/MacOS/conn-browser-panel", b"browser")
                     if mutate != "missing_cef_helper":
-                        zf.writestr("Conn GPUI.app/Contents/MacOS/conn-cef-helper", b"cef-bin")
+                        zf.writestr(f"{app}/Contents/MacOS/conn-cef-helper", b"cef-bin")
                     if mutate != "missing_cef_renderer":
                         zf.writestr(
-                            "Conn GPUI.app/Contents/MacOS/conn-cef-renderer",
+                            f"{app}/Contents/MacOS/conn-cef-renderer",
                             b"cef-different" if mutate == "mismatched_cef_bytes" else b"cef-bin",
                         )
                     if mutate != "missing_helper":
-                        zf.writestr("Conn GPUI.app/Contents/MacOS/conn-database-helper", b"db")
+                        zf.writestr(f"{app}/Contents/MacOS/conn-database-helper", b"db")
                     if mutate == "extra_macos_bin":
-                        zf.writestr("Conn GPUI.app/Contents/MacOS/rogue", b"rogue")
+                        zf.writestr(f"{app}/Contents/MacOS/rogue", b"rogue")
                     if mutate == "codesig":
-                        zf.writestr("Conn GPUI.app/Contents/_CodeSignature/CodeResources", b"sig")
+                        zf.writestr(f"{app}/Contents/_CodeSignature/CodeResources", b"sig")
+                    if mutate == "stray_top_level_entry":
+                        zf.writestr("README.txt", b"stray")
                 zip_bytes = buf.getvalue()
                 (verified / zip_name).write_bytes(zip_bytes)
                 zip_sha = sha256_bytes(zip_bytes)
@@ -3841,6 +3866,11 @@ class WorkflowTests(unittest.TestCase):
             ("unpinned_extra_cef_key", "unpinned-bootstrap"),
             ("unpinned_empty_release_tag", "unpinned-bootstrap"),
             ("unknown_pin_status", "pinned"),
+            ("legacy_app_root", "pinned"),
+            ("stray_top_level_entry", "pinned"),
+            ("legacy_bundle_name", "pinned"),
+            ("dev_display_name", "pinned"),
+            ("missing_bundle_name", "pinned"),
         ):
             with self.subTest(commander_negative=bad):
                 proc, _ = run_commander(bad, pin_status=status)
@@ -4463,11 +4493,12 @@ class StationWorkflowTests(unittest.TestCase):
         for name in ("Checkout", "Setup Rust", "Install musl tools", "Setup Node"):
             self.assertEqual(archive[name]["uses"] if "uses" in archive[name] else archive[name]["run"],
                              release_linux[name]["uses"] if "uses" in release_linux[name] else release_linux[name]["run"], name)
-        sparse = archive["Checkout"]["with"]["sparse-checkout"]
-        for folder in ("/conn/apps/server/", "/contracts/gateway-operations/", "/contracts/github-pr/"):
-            self.assertIn(folder, sparse)
+        # The whole tree: a sparse checkout implies --filter=blob:none, whose promisor fetch has no retry.
+        self.assertNotIn("sparse-checkout", archive["Checkout"]["with"])
+        # The archive's identity covers the server, the contracts it builds and this workflow;
         # conn-server no longer builds orbit-target-notices (managed mode removed in 2D-3).
-        self.assertNotIn("/contracts/target-notices/", sparse)
+        self.assertEqual(github.STATION_INPUT_PATHS, ("conn/apps/server", "contracts/gateway-operations",
+                                                      "contracts/github-pr", ".github/workflows/station-linux-build.yml"))
         self.assertEqual(archive["Setup Rust"]["with"]["targets"], "x86_64-unknown-linux-musl")
         self.assertIn("cargo metadata --locked", archive["Version and commit epoch"]["run"])
         self.assertIn("git log -1 --format=%ct HEAD", archive["Version and commit epoch"]["run"])
@@ -4868,7 +4899,7 @@ class StationWorkflowTests(unittest.TestCase):
             status, *_ = run_step(script, {"SHA256": published, "BUILD_SHA256": built})
             self.assertEqual(status == 0, ok)
         checkout = next(s for s in verify["steps"] if s.get("uses", "").startswith("actions/checkout@"))
-        self.assertEqual(checkout["with"]["sparse-checkout"].strip(), "/conn/apps/server/tools/release/")
+        self.assertNotIn("sparse-checkout", checkout["with"])
         self.assertEqual(steps["Setup Node"]["with"]["node-version"], load("conn-server-release.yml")["env"]["NODE_VERSION"])
 
     def test_retention_runs_only_after_verification_with_full_history(self):

@@ -10,8 +10,10 @@ use std::net::IpAddr;
 
 use chrono::{DateTime, Utc};
 pub use orbit_gateway_operations::{
-    DnsObservation, KernelObservation, MAX_HEALTHY_OFFSET_MICROS, ObservedUdpEndpoint,
-    TimeObservation, TimeSourceKind,
+    BrokerConnectionState, BrokerHealth, BrokerObservation, DnsObservation, HealthReason,
+    HealthStatus, KernelObservation, MAX_HEALTHY_OFFSET_MICROS, ObservedUdpEndpoint,
+    TimeObservation, TimeSourceKind, WireGuardHealth, WireGuardInterfaceState,
+    WireGuardObservation, WireGuardPeerHealth, WireGuardPeerObservation,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -46,7 +48,8 @@ pub const STATE_FRESH_SECS: i64 = 75;
 ///
 /// Every serialized report also carries `known_roles`: the [`crate::ROLES`] of the `orbit-proto` the agent was built
 /// with ([`KnownRoles`]). The Gateway reads it from the same bytes to send a newer role (`dns`) only to an agent that
-/// accepts it; an agent from before the field sends none.
+/// accepts it; an agent from before the field sends none. `capabilities` ([`crate::CAPABILITIES`]) works the same way
+/// for newer orders such as `dns.converge`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(remote = "Self")]
 pub struct NodeState {
@@ -107,6 +110,10 @@ pub struct NodeState {
     /// The [`crate::station::StationIdentity::digest`] of the active Station installed on this node, when pinned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub station: Option<String>,
+    /// The host Station install state, its actual active release and each running Instance's reconciliation outcome,
+    /// from a Technician that reports them. [`Self::station`] stays the digest of the verified active release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub station_observation: Option<crate::station::StationObservation>,
     /// The IPv4 address of the node's Instance bridge (no prefix length), when the node has one. The Gateway compares
     /// it with the bridge address the websocket listener and each database server last bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -117,6 +124,13 @@ pub struct NodeState {
     /// The peer tunnel and split DNS currently matching a successful WireGuard converge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wireguard_peer: Option<WireGuardPeerState>,
+    /// The WireGuard tunnel's live handshakes and traffic, from an agent that reports it. An observation only: it is
+    /// never converge evidence (that is [`Self::wireguard_peer`]) and its counters never trigger a publish.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wireguard: Option<WireGuardObservation>,
+    /// The agent's NATS broker connection and its credential-free target, from an agent that reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker: Option<BrokerObservation>,
     /// Power of the routed development Instances and any other Instances the node keeps asleep.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub instance_power: BTreeMap<u64, crate::PowerState>,
@@ -135,10 +149,12 @@ impl Serialize for NodeState {
             #[serde(flatten, serialize_with = "fields")]
             state: &'a NodeState,
             known_roles: &'static [&'static str],
+            capabilities: &'static [&'static str],
         }
         Report {
             state: self,
             known_roles: crate::ROLES,
+            capabilities: crate::CAPABILITIES,
         }
         .serialize(serializer)
     }
@@ -156,9 +172,18 @@ impl<'de> Deserialize<'de> for NodeState {
 pub struct KnownRoles {
     #[serde(default)]
     pub known_roles: Option<Vec<String>>,
+    /// The agent's [`crate::CAPABILITIES`]; empty for an agent built before reports carried them.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 impl KnownRoles {
+    /// Whether the agent said it can do `capability` ([`crate::CAPABILITIES`]).
+    #[must_use]
+    pub fn supports(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|c| c == capability)
+    }
+
     /// Whether the agent said it accepts `role`.
     #[must_use]
     pub fn knows(&self, role: &str) -> bool {
@@ -275,6 +300,8 @@ mod tests {
             time: None,
             dns: None,
             wireguard_peer: None,
+            wireguard: None,
+            broker: None,
             node: "n1".into(),
             observed_at: Utc::now(),
             roles: BTreeMap::new(),
@@ -292,6 +319,7 @@ mod tests {
             pki: None,
             runtimes: None,
             station: None,
+            station_observation: None,
             bridge_address: None,
             firewall: None,
             instance_power: BTreeMap::new(),
@@ -346,6 +374,18 @@ mod tests {
             serde_json::from_value::<NodeState>(legacy).unwrap(),
             original
         );
+    }
+
+    #[test]
+    fn reports_announce_dns_converge_and_an_older_agent_does_not() {
+        let report = serde_json::to_value(state()).unwrap();
+        let known: KnownRoles = serde_json::from_value(report.clone()).unwrap();
+        assert!(known.supports(crate::DNS_CONVERGE_CAPABILITY));
+        let mut legacy = report;
+        legacy.as_object_mut().unwrap().remove("capabilities");
+        let known: KnownRoles = serde_json::from_value(legacy).unwrap();
+        assert!(!known.supports(crate::DNS_CONVERGE_CAPABILITY));
+        assert!(known.knows("dns"), "roles and capabilities are read apart");
     }
 
     #[test]
@@ -476,6 +516,159 @@ mod tests {
         s.station = Some(id.digest());
         let report = serde_json::to_value(&s).unwrap();
         assert_eq!(report["station"], id.digest());
+        assert!(report.get("station_observation").is_none());
         assert_eq!(serde_json::from_value::<NodeState>(report).unwrap(), s);
+
+        // An older Technician's report: `station` but no `station_observation`, `known_roles` or `capabilities`.
+        let older: NodeState = serde_json::from_value(serde_json::json!({
+            "node": "n1",
+            "observed_at": "2026-01-01T00:00:00Z",
+            "roles": {},
+            "tools": {},
+            "settings": "s",
+            "station": id.digest(),
+        }))
+        .unwrap();
+        assert_eq!(older.station.as_deref(), Some(id.digest().as_str()));
+        assert_eq!(older.station_observation, None);
+    }
+
+    #[test]
+    fn station_observation_round_trips_and_tolerates_newer_states() {
+        use crate::station::{
+            InstanceStation, InstanceStationState, StationInstall, StationObservation,
+        };
+
+        let mut s = state();
+        s.station_observation = Some(StationObservation {
+            install: StationInstall::Mismatched,
+            active: Some("0.7.7".into()),
+            instances: BTreeMap::from([
+                (
+                    7,
+                    InstanceStation {
+                        state: InstanceStationState::DeferredBusy,
+                        target: Some("0.7.7".into()),
+                    },
+                ),
+                (
+                    8,
+                    InstanceStation {
+                        state: InstanceStationState::Failed,
+                        target: None,
+                    },
+                ),
+            ]),
+        });
+        let mut report = serde_json::to_value(&s).unwrap();
+        assert_eq!(report["station_observation"]["install"], "mismatched");
+        assert_eq!(
+            report["station_observation"]["instances"]["7"],
+            serde_json::json!({"state": "deferred_busy", "target": "0.7.7"})
+        );
+        assert_eq!(
+            serde_json::from_value::<NodeState>(report.clone()).unwrap(),
+            s
+        );
+
+        // States a newer Technician adds decode as unknown instead of failing the whole report.
+        report["station_observation"]["install"] = "quarantined".into();
+        report["station_observation"]["instances"]["7"]["state"] = "draining".into();
+        let back = serde_json::from_value::<NodeState>(report).unwrap();
+        let observation = back.station_observation.unwrap();
+        assert_eq!(observation.install, StationInstall::Unknown);
+        assert_eq!(
+            observation.instances[&7].state,
+            InstanceStationState::Unknown
+        );
+    }
+
+    fn network_health() -> (WireGuardObservation, BrokerObservation) {
+        (
+            WireGuardObservation {
+                interface: Some("orbit".into()),
+                interface_state: Some(WireGuardInterfaceState::Up),
+                peers: Some(vec![
+                    WireGuardPeerObservation {
+                        public_key: "EEEE".into(),
+                        last_handshake_at: Some("2026-12-18T00:00:00Z".into()),
+                        rx_bytes: Some(10),
+                        tx_bytes: Some(20),
+                    },
+                    WireGuardPeerObservation {
+                        public_key: "FFFF".into(),
+                        last_handshake_at: None,
+                        rx_bytes: Some(0),
+                        tx_bytes: Some(0),
+                    },
+                ]),
+                observed_at: Some("2026-12-18T00:00:01Z".into()),
+            },
+            BrokerObservation {
+                state: Some(BrokerConnectionState::Connected),
+                target: Some("nats://10.6.0.1:4222".into()),
+                observed_at: Some("2026-12-18T00:00:01Z".into()),
+            },
+        )
+    }
+
+    #[test]
+    fn network_health_is_absent_in_reports_from_older_agents() {
+        let s = state();
+        let older = serde_json::to_value(&s).unwrap();
+        assert!(older.get("wireguard").is_none());
+        assert!(older.get("broker").is_none());
+        let decoded = serde_json::from_value::<NodeState>(older).unwrap();
+        assert_eq!(decoded.wireguard, None);
+        assert_eq!(decoded.broker, None);
+        assert_eq!(decoded, s);
+    }
+
+    #[test]
+    fn network_health_round_trips_and_older_hubs_ignore_it() {
+        let mut s = state();
+        let (wireguard, broker) = network_health();
+        s.wireguard = Some(wireguard);
+        s.broker = Some(broker);
+        let report = serde_json::to_value(&s).unwrap();
+        assert_eq!(report["wireguard"]["peers"][0]["rx_bytes"], 10);
+        assert_eq!(report["broker"]["state"], "connected");
+        assert_eq!(
+            serde_json::from_value::<NodeState>(report.clone()).unwrap(),
+            s
+        );
+
+        // A Hub built before these fields decodes the same bytes into its own NodeState, which has no such
+        // fields; serde drops unknown keys, so the report still decodes and the older fields are intact.
+        #[derive(Deserialize)]
+        struct OlderHubState {
+            node: String,
+            observed_at: DateTime<Utc>,
+            roles: BTreeMap<String, RoleState>,
+            tools: BTreeMap<String, BTreeMap<String, String>>,
+            settings: String,
+            #[serde(default)]
+            wireguard_peer: Option<WireGuardPeerState>,
+        }
+        let older: OlderHubState = serde_json::from_value(report).unwrap();
+        assert_eq!(older.node, s.node);
+        assert_eq!(older.observed_at, s.observed_at);
+        assert_eq!(older.roles, s.roles);
+        assert_eq!(older.tools, s.tools);
+        assert_eq!(older.settings, s.settings);
+        assert_eq!(older.wireguard_peer, None);
+    }
+
+    #[test]
+    fn partial_network_health_decodes_unknowns_as_null() {
+        let mut report = serde_json::to_value(state()).unwrap();
+        report["wireguard"] = serde_json::json!({"interface": "orbit"});
+        report["broker"] = serde_json::json!({});
+        let decoded = serde_json::from_value::<NodeState>(report).unwrap();
+        let wireguard = decoded.wireguard.unwrap();
+        assert_eq!(wireguard.interface.as_deref(), Some("orbit"));
+        assert_eq!(wireguard.interface_state, None);
+        assert_eq!(wireguard.peers, None);
+        assert_eq!(decoded.broker.unwrap(), BrokerObservation::default());
     }
 }

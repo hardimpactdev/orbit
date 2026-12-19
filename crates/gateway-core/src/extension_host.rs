@@ -254,6 +254,11 @@ pub fn outside_transaction() -> HostResult<()> {
 pub trait Resources: Send + Sync + 'static {
     fn github_queue_access(&self, project: i64) -> BoxFuture<'_, HostResult<GitHubQueueAccess>>;
 
+    fn refresh_github_queue_access(
+        &self,
+        project: i64,
+    ) -> BoxFuture<'_, HostResult<GitHubQueueAccess>>;
+
     fn github_contents_access(
         &self,
         project: i64,
@@ -266,6 +271,15 @@ pub trait Resources: Send + Sync + 'static {
         job: u64,
         max_bytes: usize,
     ) -> BoxFuture<'_, HostResult<String>>;
+
+    fn commit_is_ancestor<'a>(
+        &'a self,
+        project: i64,
+        ancestor: &'a str,
+        descendant: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<bool>>>;
+
+    fn gateway_release_projects(&self) -> BoxFuture<'_, HostResult<Vec<i64>>>;
 
     fn github_runner_registration<'a>(
         &'a self,
@@ -381,6 +395,13 @@ impl<S: Resources> Host for GatewayHost<S> {
         self.resources.github_queue_access(project)
     }
 
+    fn refresh_github_queue_access(
+        &self,
+        project: i64,
+    ) -> BoxFuture<'_, HostResult<GitHubQueueAccess>> {
+        self.resources.refresh_github_queue_access(project)
+    }
+
     fn github_contents_access(
         &self,
         project: i64,
@@ -402,6 +423,32 @@ impl<S: Resources> Host for GatewayHost<S> {
     ) -> BoxFuture<'_, HostResult<String>> {
         self.resources
             .github_job_log_tail(project, repository_id, job, max_bytes)
+    }
+
+    fn commit_is_ancestor<'a>(
+        &'a self,
+        project: i64,
+        ancestor: &'a str,
+        descendant: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<bool>>> {
+        if ancestor == descendant {
+            return Box::pin(async { Ok(Some(true)) });
+        }
+        self.resources
+            .commit_is_ancestor(project, ancestor, descendant)
+    }
+
+    fn gateway_release_projects(&self) -> BoxFuture<'_, HostResult<Vec<i64>>> {
+        self.resources.gateway_release_projects()
+    }
+
+    fn recent_settled_deployments(
+        &self,
+    ) -> BoxFuture<'_, HostResult<Vec<orbit_extension::DeploymentSettled>>> {
+        Box::pin(async {
+            outside_transaction()?;
+            db::deployments::recent_settled().await.map_err(db_error)
+        })
     }
 
     fn github_runner_registration<'a>(

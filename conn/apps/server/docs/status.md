@@ -448,6 +448,65 @@ because a silent dead socket would otherwise hold its session forever. Proof: se
 `a_suspended_client_stays_connected` (failed with 1001 before), `disconnect_stops_every_stream`,
 `a_dead_peer_is_cleaned_up_on_a_failed_write`, `accepted_sockets_get_keepalive`.
 
+## Station Files, VCS and the checkout guard without a project row (Phase 7D-8b part 1, 2026-12-19)
+
+Since 7D-8a a thread bound to its own folder runs with no Station project row. Station's
+Files, assets, review and checkout guard now serve such a thread too. A binding authorizes
+its own verified folder and what is under it. It never authorizes the parent repository, a
+sibling checkout, a link out of the folder, an archived thread's writes, or an automatic pull.
+
+- `WorkingThread` carries the stored `folderPath` (`folder_path`). The checkout guard matches a
+  busy bound thread by its folder alone, never by its project id. The folder is busy for a
+  checkout when git names the same repository root for it, as a monorepo package does. A folder
+  in an independent worktree, or in its own repository nested in the checkout, is not. When
+  the folder fails its disk check (gone, moved, replaced by a link), its stored path decides:
+  inside the checkout it blocks, outside it does not.
+- `Engine::bound_folders` lists the well-formed bindings of live and archived threads.
+  `review.*` admits a cwd inside one of them after `verify_folder`. `assets.createUrl` serves a
+  `project-favicon` for such a cwd with no project row and no `faviconPath` override. The
+  override lookup stays optional only once the root is authorized on its own.
+- `projects.writeFile` (`known_workspaces`) and the thread root (`root_of`) use
+  `directory::resolve_with`. Writes still reach only live threads' verified folders.
+- An explicit `vcs.pull` works in a bound folder. Background auto-pull and the
+  `worktreeSubmodules` preference still need the exact registered project root.
+
+Proof: `cargo test -p conn-server rowless_files_vcs_guard_`. It covers two rowless folders
+with the same file names and branch, live and archived reads, writes refused for the archived
+thread and outside the folder, favicons and review refused for the parent and a sibling, a link
+out of the folder, a retargeted and a missing folder, explicit pull with auto-pull off, busy
+package, nested repository and independent worktree threads on a real engine, and an
+unverifiable folder matched by its path. The existing `checkout_guard::`, Files and VCS tests
+stay green. PR link sync and read filters are part 2.
+
+## Pull request links and reads without a project row (Phase 7D-8b part 2, 2026-12-19)
+
+The pull request link sweep now tells bound folders apart and never borrows a repository. A
+local folder or its Git remotes never grant GitHub credentials or repository access. Only the
+thread's registered project does.
+
+- A bound thread's branch group (`BranchGroup`) is keyed by its folder too. Two folders with
+  the same project, branch and files are two lookups. Unbound keys are unchanged.
+- A bound thread's branch lookup reads its own folder after `directory::bound_folder`. It
+  never falls back to the project's checkout. The folder's Git remotes must name the
+  project's repository on the project's host. A moved folder, a symlink swapped in, a plain
+  folder or a checkout of another repository is not looked up, and its saved pull request stays.
+- The branch write (`thread.pull-request.sync`) names the folder it read in
+  `expected.folderPath`, an optional contract field. The engine refuses the write when the
+  thread's binding differs, as a change of the thread.
+- A thread whose project has no row is not looked up, and its links are not read. Before, a
+  link read fell back to another project on the same host (`Panel::resolve`). Now the link
+  waits on the slow cadence, as for a host this server cannot read. Legacy projects keep their
+  host fallback.
+- Linked threads, older settled pages, counts, search and the archived shell read the thread
+  records and their stored `projectId`, not project rows. Explicit `projectIds` filters keep
+  working for a project with no row.
+
+Proof: `cargo test -p conn-pull-requests rowless_pr_links_` (two folders with one branch, no
+borrowed repository, unauthorized and retargeted folders, linked threads live and archived)
+and `cargo test -p conn-engine rowless_pr_links_` (a write for another folder refused; paging,
+cursor, counts, search and archived reads without a project row). The existing
+`link_sync::`, `directory_binding::`, `older_settled` and link sweep tests stay green.
+
 ## PR comparison bound to exact base and head (Phase 6F-2, 2026-12-18)
 
 Station's pull request reads and review writes now bind to one `(baseSha, headSha)` pair.

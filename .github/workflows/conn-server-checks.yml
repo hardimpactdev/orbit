@@ -161,19 +161,7 @@ jobs:
         with:
           clean: true
           persist-credentials: false
-          # rustfmt reads conn/rustfmt.toml; tools/check.sh reads the workflows' toolchain pin and
-          # runs the release tools' tests over every workflow (the runner rules' whole inventory);
-          # conn-server builds orbit-github-pr and, through conn-gateway-api,
-          # orbit-gateway-operations from contracts/ (neither inherits from contracts/Cargo.toml);
-          # `gateway-api --check` reads Orbit's docs/openapi.json.
-          sparse-checkout: |
-            /conn/rustfmt.toml
-            /.github/workflows/
-            /conn/apps/server/
-            /contracts/gateway-operations/
-            /contracts/github-pr/
-            /docs/openapi.json
-          sparse-checkout-cone-mode: false
+          # A full checkout: a sparse one is blob-less, and its promisor fetch has no retry.
 
       - name: Isolate self-hosted work and temp directories
         if: runner.environment != 'github-hosted'

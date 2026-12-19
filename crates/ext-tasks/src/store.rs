@@ -82,6 +82,25 @@ pub(crate) struct Row {
     pub merged_at: Option<DateTime<Utc>>,
     /// Why the Factory merge queue last refused the task's pull request, until it is queued.
     pub admission_refusal: Option<String>,
+    /// When `task:archive` deleted the task's temporary conversation history. Orbit never sets it by itself.
+    pub archived_at: Option<DateTime<Utc>>,
+    /// Post-merge deployment verification (`crate::merged`), boxed so a task row stays small.
+    pub deploy: Box<Deploy>,
+}
+
+/// What became of a merged task's commit in its Project's live release (`crate::merged`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Deploy {
+    /// The commit GitHub's merge created on the default branch; `None` for a task merged before it was recorded.
+    pub merge_commit_sha: Option<String>,
+    /// When a verified live release containing it settled; cleared by a rollback.
+    pub deployed_at: Option<DateTime<Utc>>,
+    /// The release commit the outcome is about.
+    pub commit: Option<String>,
+    /// `gateway_release:<id>` or `deployment:<id>`.
+    pub release_id: Option<String>,
+    /// `verified`, `failed` or `rolled_back`.
+    pub outcome: Option<String>,
 }
 
 fn row(r: &SqlRow) -> Result<Row> {
@@ -125,6 +144,14 @@ fn row(r: &SqlRow) -> Result<Row> {
         updated_at: parse_time(&r.try_get::<String>(16)?)?,
         merged_at: opt_time(r, 21)?,
         admission_refusal: r.try_get(22)?,
+        archived_at: opt_time(r, 23)?,
+        deploy: Box::new(Deploy {
+            merge_commit_sha: r.try_get(24)?,
+            deployed_at: opt_time(r, 25)?,
+            commit: r.try_get(26)?,
+            release_id: r.try_get(27)?,
+            outcome: r.try_get(28)?,
+        }),
     })
 }
 
@@ -133,7 +160,8 @@ macro_rules! select {
     ($tail:literal) => {
         sql(concat!(
             "SELECT id, project_id, parent_id, position, title, brief, status, deliverables, issue, \
-             attention_reason, attention_message, attention_since, ready_at, started_at, ended_at, created_at, updated_at, pr_mode, runner_node, runner_template, mode, merged_at, admission_refusal \
+             attention_reason, attention_message, attention_since, ready_at, started_at, ended_at, created_at, updated_at, pr_mode, runner_node, runner_template, mode, merged_at, admission_refusal, archived_at, \
+             merge_commit_sha, deployed_at, deploy_commit, deploy_release_id, deploy_outcome \
              FROM tasks ",
             $tail
         ))
@@ -399,7 +427,9 @@ pub(crate) async fn set_orchestration(
     Ok(())
 }
 
-/// Marks a task as needing attention. A task that already needs attention keeps the time it first did.
+/// Marks a task as needing attention. A task that already needs attention keeps the time it first did. A trigger on
+/// `tasks` records the flag in `task_attention_events` in the same statement: a new reason closes the open event and
+/// opens one, and the same reason again opens no second one.
 pub(crate) async fn flag(
     task: i64,
     reason: AttentionReason,
@@ -423,6 +453,7 @@ pub(crate) async fn flag(
 /// Clears a task's attention. Returns whether it changed. A merge's own flags stay until the task ends
 /// (`crate::merged`): `pull_request_merged` and `cleanup_failed` are never cleared here, and clearing another reason on
 /// a task whose merge is held shows `pull_request_merged` again, so an agent's finished turn cannot hide the hold.
+/// The same trigger closes the cleared reason's open event, and opens a `pull_request_merged` one when the hold shows.
 pub(crate) async fn clear(task: i64, now: DateTime<Utc>) -> Result<bool> {
     Ok(sql(
         "UPDATE tasks SET
@@ -839,6 +870,7 @@ pub(crate) async fn provisioned(task: i64, instance: i64, now: DateTime<Utc>) ->
     Ok(())
 }
 
+/// Ends a task with `status`, clearing its attention, which closes its open `task_attention_events` row.
 pub(crate) async fn end(
     task: i64,
     status: crate::model::TaskStatus,

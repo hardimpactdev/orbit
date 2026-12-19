@@ -1,7 +1,7 @@
 //! CEF helper subprocess entry points on macOS.
 //!
 //! - Official signed builds launch flat standalone helpers staged in
-//!   `Conn GPUI.app/Contents/MacOS/` (`conn-cef-helper` with zero entitlements,
+//!   `Commander.app/Contents/MacOS/` (`conn-cef-helper` with zero entitlements,
 //!   `conn-cef-renderer` with `allow-jit` only), entering through
 //!   [`run_standalone_helper`].
 //! - Development builds continue to re-exec the host binary inside ad-hoc

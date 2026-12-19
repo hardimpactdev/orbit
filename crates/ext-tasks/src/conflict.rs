@@ -293,11 +293,16 @@ fn silent(refusal: &Refusal) -> bool {
 async fn merge_queue() -> HostResult<Arc<dyn TaskMergeQueue>> {
     Ok(laravel::resolve::<dyn TaskMergeQueue>()
         .await
-        .map_err(|_| refuse("extension.disabled", "The factory extension is disabled."))?
+        .map_err(|_| {
+            refuse(
+                "extension.disabled",
+                "The tasks merge queue is not registered.",
+            )
+        })?
         .into())
 }
 
-/// Reads the pull request through Factory's reader, which checks its repository and its App author.
+/// Reads the pull request through the merge queue's reader, which checks its repository and its App author.
 pub(crate) async fn read(project: i64, number: u64) -> HostResult<LivePullRequest> {
     match merge_queue().await?.conflict_pull(project, number).await {
         Ok(live) => Ok(live),
@@ -780,12 +785,17 @@ pub(crate) async fn request(host: Arc<dyn Host>, id: i64) -> HostResult<Response
     }
 }
 
-/// A signed GitHub event or the Factory's periodic reconciliation that names, or may concern, the task's pull request
+/// A signed GitHub event or the merge queue's periodic reconciliation that names, or may concern, the task's pull request
 /// `number`. Refusals change nothing. An unknown mergeability starts nothing: the next event or reconciliation tick
-/// reads the pull request again.
-pub(crate) async fn event(host: Arc<dyn Host>, id: i64, number: u64) -> HostResult<ConflictCheck> {
+/// reads the pull request again. `mergeable` is what the caller just read: only a conflict there costs another read.
+pub(crate) async fn event(
+    host: Arc<dyn Host>,
+    id: i64,
+    number: u64,
+    mergeable: Option<bool>,
+) -> HostResult<ConflictCheck> {
     // `check` lets go of the task lock before it answers.
-    Ok(match check(host, id, number).await? {
+    Ok(match check(host, id, number, mergeable).await? {
         Ok(check) => check,
         Err(live) => {
             tracing::debug!(
@@ -806,6 +816,7 @@ async fn check(
     host: Arc<dyn Host>,
     id: i64,
     number: u64,
+    mergeable: Option<bool>,
 ) -> HostResult<Result<ConflictCheck, LivePullRequest>> {
     let lock = host.lock(SLUG, &id.to_string()).await?;
     if !host.extension_enabled(SLUG).await? {
@@ -825,6 +836,10 @@ async fn check(
         } else {
             ConflictCheck::None
         }));
+    }
+    // A clean or unknown mergeability starts no round: the live read would answer the same.
+    if mergeable != Some(false) {
+        return Ok(Ok(ConflictCheck::None));
     }
     let plan = match admissible(&*host, &task, Some(number)).await {
         Ok(Ok(plan)) => plan,

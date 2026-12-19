@@ -417,6 +417,8 @@ async fn report(state: &TestState, installed: &[&str]) {
             time: None,
             dns: None,
             wireguard_peer: None,
+            wireguard: None,
+            broker: None,
             instance_power: Default::default(),
             node: "n".into(),
             observed_at: Utc::now(),
@@ -439,6 +441,7 @@ async fn report(state: &TestState, installed: &[&str]) {
             pki: crate::pki::reported("n").await,
             runtimes: None,
             station: None,
+            station_observation: None,
             // The bridge its websocket record and database server bind ([`fleet`]).
             bridge_address: Some("10.253.0.1".into()),
             apt_repositories: Default::default(),
@@ -861,7 +864,7 @@ fn node_add_across_a_restart(
         Ok(match kind {
             action::ROLE_ADD => json!({"role": params["role"]}),
             action::VPN_CONVERGE => json!({
-                "wireguard": {"public_key": HUB_KEY}, "dns": {"digest": "a".repeat(64)}
+                "wireguard": {"public_key": HUB_KEY}, "dns": {"digest": orbit_gateway_core::vpn_zone::expected_digest(kind, params).unwrap_or_default()}
             }),
             action::NODE_WIREGUARD_CONVERGE => json!({"public_key": PEER_KEY}),
             _ => json!({}),

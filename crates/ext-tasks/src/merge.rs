@@ -168,13 +168,22 @@ impl TaskReviews for Reviews {
         })
     }
 
+    fn admission_refusal(&self, task: i64) -> BoxFuture<'_, HostResult<Option<String>>> {
+        Box::pin(async move {
+            Ok(store::get(task)
+                .await?
+                .and_then(|task| task.admission_refusal))
+        })
+    }
+
     fn conflict_event(
         &self,
         host: Arc<dyn Host>,
         task: i64,
         number: u64,
+        mergeable: Option<bool>,
     ) -> BoxFuture<'_, HostResult<ConflictCheck>> {
-        Box::pin(conflict::event(host, task, number))
+        Box::pin(conflict::event(host, task, number, mergeable))
     }
 
     fn admits_feedback<'a>(

@@ -70,6 +70,9 @@ mod folder_launch;
 #[path = "engine_tests/folder_identity.rs"]
 mod folder_identity;
 
+#[path = "engine_tests/rowless_bound_folder.rs"]
+mod rowless_bound_folder;
+
 const ROOT: &str = "/tmp/conn-engine-project";
 
 struct TempDb(PathBuf);
@@ -7206,6 +7209,7 @@ async fn working_threads_include_archived_runs_and_skip_idle_threads() {
         title: "New thread".into(),
         project_id: project_id(),
         worktree_path: None,
+        folder_path: None,
     };
     assert_eq!(
         engine.working_threads().await.unwrap(),

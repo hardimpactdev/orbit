@@ -435,6 +435,12 @@ pub async fn rebind_bridge_into(
 
 /// Installs the role with the destination node's settings and PKI.
 pub async fn install_role(state: &AppState, node: &str, role: &str) -> JobResult {
+    install_role_step(state, node, role, role).await
+}
+
+/// [`install_role`] as the job's step `step`: a job that installs the same role twice, such as a `dns` relocation
+/// that hands port 53 over once the zone is there, gives each send its own order id.
+pub async fn install_role_step(state: &AppState, node: &str, role: &str, step: &str) -> JobResult {
     let Some(record) = load_node(node).await? else {
         return Err(format!("role {role}: node was removed").into());
     };
@@ -469,7 +475,15 @@ pub async fn install_role(state: &AppState, node: &str, role: &str) -> JobResult
     {
         params["nats"] = json!(broker);
     }
-    send_step(state, node, action::ROLE_ADD, role, params)
+    // `dns` installs with the destination's own `orbit-dns` pin, so a cold DNS-only install moves port 53 to the
+    // service at once; without a verified build the node keeps its in-process private DNS.
+    if role == "dns"
+        && let Some(dns_pin) = state.hooks.dns_pin
+        && let Some(pin) = dns_pin(state, node).await
+    {
+        params["dns"] = pin;
+    }
+    send_step(state, node, action::ROLE_ADD, step, params)
         .await
         .map_err(|e| e.map_message(|text| format!("role {role}: {text}")))
 }

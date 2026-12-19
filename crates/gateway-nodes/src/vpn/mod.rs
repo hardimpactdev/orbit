@@ -1,4 +1,16 @@
 //! WireGuard peer and private DNS state sent by the Gateway to the fleet.
+//!
+//! Two publishers, each with its own lock and applied state:
+//!
+//! - The WireGuard publisher sends `vpn.converge` to the `vpn` hub ([`publish_claimed`]) and the peer policy to every
+//!   node.
+//! - The DNS publisher sends the canonical zone ([`canonical_zone`]) to the active `dns` role holder in `dns.converge`
+//!   ([`publish_dns_to`]), for its WireGuard address and its recorded `lan_ip`. Its applied state is keyed by the
+//!   destination, the listen addresses, the zone and the agent release, and the digest the agent answers must be the
+//!   one the Hub expects.
+//!
+//! An agent that has not reported the `dns.converge` capability still gets the zone inside `vpn.converge` when it is
+//! both hub and `dns` holder, so no node loses private DNS during a rolling upgrade.
 
 mod address;
 pub use orbit_gateway_core::vpn_zone as zone;
@@ -89,7 +101,9 @@ struct HubInput {
     address: String,
     listen_port: u16,
     peers: Vec<store::Peer>,
-    dns: zone::Zone,
+    /// Only for a hub that is the `dns` holder and has not reported `dns.converge`: the older agent's DNS path.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dns: Option<zone::Zone>,
 }
 
 #[derive(Serialize)]
@@ -136,7 +150,8 @@ const PUBLIC_CHECK_NAME: &str = "example.com";
 #[derive(Deserialize)]
 struct HubReply {
     wireguard: KeyReply,
-    dns: DnsReply,
+    #[serde(default)]
+    dns: Option<DnsReply>,
 }
 
 #[derive(Deserialize)]
@@ -169,15 +184,32 @@ pub fn serving(state: &AppState) -> Option<zone::Serving> {
     })
 }
 
-async fn desired(
+/// The canonical zone and the records it came from, read in one snapshot.
+struct ZoneSnapshot {
+    zone: zone::Zone,
+    nodes: Vec<db::Node>,
+    imported_peers: Vec<store::Peer>,
+    routes: Vec<store::PrivateRoute>,
+    clusters: Vec<db::clusters::Cluster>,
+}
+
+/// The canonical private DNS zone, the one both publishers send: `gateway.orbit` from the serving identity, node and
+/// imported records, private Routes, requester LAN overrides, Router answers and direct-cluster answers.
+pub async fn canonical_zone(
     settings: &store::Settings,
-    hub_name: Option<&str>,
     serving: Option<zone::Serving>,
-) -> db::Result<Desired> {
+) -> db::Result<zone::Zone> {
+    Ok(zone_snapshot(settings, serving).await?.zone)
+}
+
+async fn zone_snapshot(
+    settings: &store::Settings,
+    serving: Option<zone::Serving>,
+) -> db::Result<ZoneSnapshot> {
     let mut nodes = db::list_nodes(None, usize::MAX >> 1).await?;
     let removing = store::removing_nodes().await?;
     nodes.retain(|node| !removing.contains(&node.name));
-    let mut imported_peers = store::peers().await?;
+    let imported_peers = store::peers().await?;
     let routes = store::private_routes().await?;
     let clusters = db::clusters::list().await?;
     // A member of an active Cluster answers its private names only through the Cluster's stored answers: its Router's,
@@ -218,6 +250,27 @@ async fn desired(
         imported: store::imported().await?,
         serving,
     });
+    Ok(ZoneSnapshot {
+        zone: dns,
+        nodes,
+        imported_peers,
+        routes,
+        clusters,
+    })
+}
+
+async fn desired(
+    settings: &store::Settings,
+    hub_name: Option<&str>,
+    serving: Option<zone::Serving>,
+) -> db::Result<Desired> {
+    let ZoneSnapshot {
+        zone: dns,
+        nodes,
+        mut imported_peers,
+        routes,
+        clusters,
+    } = zone_snapshot(settings, serving).await?;
     let domains = peer_domains(
         [settings.domain.as_str(), "orbit"]
             .into_iter()
@@ -522,12 +575,15 @@ async fn publish_claimed(state: &AppState, push: Push) -> JobResult {
             "The VPN has too many peers or an address outside its network.",
         ));
     }
+    // The older agent's path: a hub that holds `dns` and has not reported `dns.converge` gets the zone here.
+    let carries_dns = dns_inside_vpn_converge(state, &hub.node.name).await?;
     let input = params(HubInput {
         address: hub.address.to_string(),
         listen_port: hub.settings.listen_port,
         peers: desired.peers,
-        dns: desired.zone,
+        dns: carries_dns.then_some(desired.zone),
     })?;
+    let expected_dns = zone::expected_digest(action::VPN_CONVERGE, &input);
     let digest = digest(&input)?;
     if push == Push::Changed && hub.settings.applied_input.as_deref() == Some(&digest) {
         return Ok(json!({"skipped": "vpn.unchanged"}));
@@ -546,20 +602,319 @@ async fn publish_claimed(state: &AppState, push: Push) -> JobResult {
             "The hub reply is missing its public key or DNS digest.",
         )
     })?;
-    if result.dns.digest.len() != 64 || !result.dns.digest.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(JobError::coded(
-            "vpn.reply_invalid",
-            "The hub reply has an invalid DNS digest.",
-        ));
-    }
+    let dns_digest = match (expected_dns, &result.dns) {
+        (Some(expected), Some(reply)) => {
+            check_dns_digest(&reply.digest, &expected, &hub.node.name)?;
+            Some(expected)
+        }
+        (Some(_), None) => {
+            return Err(JobError::coded(
+                "vpn.reply_invalid",
+                "The hub reply is missing its DNS digest.",
+            ));
+        }
+        (None, _) => None,
+    };
     db::transaction(async |_| {
         record_key(&hub.node.name, &result.wireguard.public_key).await?;
-        store::set_converged(&result.dns.digest, &digest, Utc::now()).await
+        match &dns_digest {
+            Some(dns) => store::set_converged(dns, &digest, Utc::now()).await,
+            None => store::set_hub_converged(&digest, Utc::now()).await,
+        }
     })
     .await
     .map_err(db_err)?;
     out["hub"] = json!(hub.node.name);
     Ok(out)
+}
+
+/// Whether `vpn.converge` to `hub` carries the zone: only when the hub is the active `dns` holder and its agent has not
+/// reported `dns.converge`. Any other hub never serves the zone, so separate VPN and DNS owners stay separate.
+async fn dns_inside_vpn_converge(state: &AppState, hub: &str) -> Result<bool, JobError> {
+    let owner = store::active_dns_owner().await.map_err(db_err)?;
+    Ok(owner.is_ok_and(|owner| owner.node == hub) && !supports_dns_converge(state, hub))
+}
+
+/// Whether `node`'s agent said it carries out `dns.converge` ([`orbit_proto::DNS_CONVERGE_CAPABILITY`]), in its last
+/// state report. An agent that never said is an older one: it gets DNS only inside `vpn.converge`.
+pub fn supports_dns_converge(state: &AppState, node: &str) -> bool {
+    state
+        .node_states
+        .known_roles(node)
+        .supports(orbit_proto::DNS_CONVERGE_CAPABILITY)
+}
+
+/// Refuses a reply whose zone digest is not the digest of the envelope the Hub sent: the agent saved another zone.
+fn check_dns_digest(got: &str, expected: &str, node: &str) -> Result<(), JobError> {
+    if got.len() != 64 || !got.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(JobError::coded(
+            "vpn.reply_invalid",
+            "The reply has an invalid DNS digest.",
+        ));
+    }
+    if !got.eq_ignore_ascii_case(expected) {
+        return Err(JobError::coded(
+            "dns.digest_mismatch",
+            format_args!("Node {node} saved another private DNS zone than the one sent."),
+        ));
+    }
+    Ok(())
+}
+
+/// Where the DNS publisher sends the zone: a `dns` role holder, its WireGuard address and its optional LAN address.
+/// Explicit so a relocation can stage a candidate before it holds the role.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsDestination {
+    pub node: String,
+    pub listen: Ipv4Addr,
+    pub lan: Option<Ipv4Addr>,
+}
+
+impl DnsDestination {
+    /// The active `dns` holder, at its WireGuard address and recorded `lan_ip`.
+    ///
+    /// # Errors
+    ///
+    /// `dns.owner_missing`, `dns.owner_ambiguous`, or `dns.owner_address_missing` without a WireGuard address.
+    pub async fn active() -> Result<Self, JobError> {
+        let owner = dns_owner().await?;
+        let Some(listen) = owner.wireguard_ip else {
+            return Err(JobError::coded(
+                "dns.owner_address_missing",
+                format_args!("The dns node {} has no WireGuard address.", owner.node),
+            ));
+        };
+        Ok(Self {
+            node: owner.node,
+            listen,
+            lan: owner.lan_ip.filter(|lan| *lan != listen),
+        })
+    }
+
+    fn published(&self, zone: zone::Zone) -> zone::Published {
+        zone::Published {
+            listen: IpAddr::V4(self.listen),
+            lan: self.lan.map(IpAddr::V4),
+            zone,
+        }
+    }
+}
+
+/// One DNS publication at a time, apart from hub sends.
+async fn claim_dns(state: &AppState) -> Claim {
+    state
+        .locks
+        .claim([Key::new(ResourceKind::VpnSend, "dns")], None)
+        .await
+        .expect("an untimed DNS claim waits until free")
+}
+
+/// Publishes the canonical zone to `destination` in `dns.converge`. Skips (`dns.unchanged`) when the applied key, made
+/// of the destination, its addresses, the zone and the agent release, is the one recorded, unless `force`. The reply's
+/// digest must be the digest of what was sent. Never touches the hub's applied input or its convergence.
+///
+/// # Errors
+///
+/// `dns.agent_unsupported` when the agent has not reported `dns.converge`; the order's error; `vpn.reply_invalid` or
+/// `dns.digest_mismatch` for a wrong reply.
+pub async fn publish_dns_to(
+    state: &AppState,
+    destination: &DnsDestination,
+    force: bool,
+) -> JobResult {
+    if !supports_dns_converge(state, &destination.node) {
+        return Err(JobError::coded(
+            "dns.agent_unsupported",
+            format_args!(
+                "The agent on {} does not carry out dns.converge yet.",
+                destination.node
+            ),
+        ));
+    }
+    let snapshot = db::transaction(async |_| {
+        let Some(settings) = store::settings().await? else {
+            return Ok(None);
+        };
+        let zone = canonical_zone(&settings, serving(state)).await?;
+        let release = db::get_node(&destination.node)
+            .await?
+            .and_then(|node| node.version);
+        Ok(Some((zone, release, store::dns_applied().await?)))
+    })
+    .await
+    .map_err(db_err)?;
+    let Some((zone, release, applied)) = snapshot else {
+        return Ok(json!({"skipped": "vpn.inactive"}));
+    };
+    let published = destination.published(zone);
+    let expected = published.digest();
+    let key = digest(&json!({
+        "node": destination.node,
+        "published": expected,
+        "release": release,
+    }))?;
+    if !force && applied.as_deref() == Some(&key) {
+        return Ok(json!({"skipped": "dns.unchanged", "node": destination.node}));
+    }
+    let mut out = operations::send_step(
+        state,
+        &destination.node,
+        action::DNS_CONVERGE,
+        &key[..32],
+        params(&published)?,
+    )
+    .await?;
+    let reply: DnsReply = serde_json::from_value(out.clone()).map_err(|_| {
+        JobError::coded(
+            "vpn.reply_invalid",
+            "The dns node reply is missing its DNS digest.",
+        )
+    })?;
+    check_dns_digest(&reply.digest, &expected, &destination.node)?;
+    store::set_dns_applied(&key, &expected)
+        .await
+        .map_err(db_err)?;
+    out["node"] = json!(destination.node);
+    Ok(out)
+}
+
+/// Stages the canonical zone on a `dns` relocation's target, which does not hold the role yet: `dns.converge` as the
+/// job's step `step`, under the DNS claim, so no other publication interleaves. The reply's digest must be the digest
+/// of the whole zone sent (records, suffixes and every requester-specific answer). Records nothing as applied: the
+/// active holder's applied key stays, and the first publication after the cutover sends the zone again.
+///
+/// # Errors
+///
+/// `dns.agent_unsupported`, `vpn.hub_missing` without VPN settings, the order's error, `vpn.reply_invalid` or
+/// `dns.digest_mismatch`.
+pub async fn publish_dns_candidate(
+    state: &AppState,
+    destination: &DnsDestination,
+    step: &str,
+) -> JobResult {
+    if !supports_dns_converge(state, &destination.node) {
+        return Err(JobError::coded(
+            "dns.agent_unsupported",
+            format_args!(
+                "The agent on {} does not carry out dns.converge yet.",
+                destination.node
+            ),
+        ));
+    }
+    let _claim = claim_dns(state).await;
+    let zone = db::transaction(async |_| {
+        let Some(settings) = store::settings().await? else {
+            return Ok(None);
+        };
+        canonical_zone(&settings, serving(state)).await.map(Some)
+    })
+    .await
+    .map_err(db_err)?
+    .ok_or_else(|| JobError::coded("vpn.hub_missing", "Configure a VPN before moving its DNS."))?;
+    let published = destination.published(zone);
+    let expected = published.digest();
+    let mut out = operations::send_step(
+        state,
+        &destination.node,
+        action::DNS_CONVERGE,
+        step,
+        params(&published)?,
+    )
+    .await?;
+    let reply: DnsReply = serde_json::from_value(out.clone()).map_err(|_| {
+        JobError::coded(
+            "vpn.reply_invalid",
+            "The dns node reply is missing its DNS digest.",
+        )
+    })?;
+    check_dns_digest(&reply.digest, &expected, &destination.node)?;
+    out["node"] = json!(destination.node);
+    out["requesters"] = json!(published.zone.requesters.len());
+    Ok(out)
+}
+
+/// After a `dns` relocation's cutover: publishes the zone to the new holder and resends every managed Linux peer its
+/// full peer input, whose default resolver is now the new holder's WireGuard address; an explicit `dns_server_override`
+/// stays as it is ([`peer_input`]). Fails unless every managed Linux VPN peer took its input: an offline peer or a
+/// failed one would still resolve at the source the relocation retires next.
+///
+/// # Errors
+///
+/// The hub's or DNS publisher's error, or `dns.resolver_unconverged` naming the peers that did not converge.
+pub async fn converge_after_dns_move(state: &AppState) -> JobResult {
+    let mut out = publish(state, Push::Explicit).await?;
+    let hub = store::active_hub().await.map_err(db_err)?;
+    let mut missing = Vec::new();
+    for node in db::list_nodes(None, usize::MAX >> 1)
+        .await
+        .map_err(db_err)?
+    {
+        if !node.agent
+            || node.platform != "linux"
+            || node.wireguard_ip.is_none()
+            || hub.as_deref() == Some(node.name.as_str())
+            || db::node_removal::claimed(&node.name)
+                .await
+                .map_err(db_err)?
+        {
+            continue;
+        }
+        let converged = &out["peers_converged"][&node.name];
+        if converged.is_null() || converged.get("error").is_some() {
+            missing.push(node.name);
+        }
+    }
+    if !missing.is_empty() {
+        return Err(JobError::coded(
+            "dns.resolver_unconverged",
+            format_args!(
+                "Peers {} did not take the new private resolver; bring them online and send the request again.",
+                missing.join(", ")
+            ),
+        ));
+    }
+    out["resolver"] = json!(default_resolver().await.map_err(db_err)?);
+    Ok(out)
+}
+
+/// Publishes the private DNS to the active `dns` holder, the claim held: in `dns.converge` when its agent supports it,
+/// else inside `vpn.converge` when it is also the hub (an older agent). An automatic push (`Changed`) waits for the
+/// first explicit converge and skips while no single node holds `dns`.
+async fn publish_dns_claimed(state: &AppState, push: Push) -> JobResult {
+    let settings = store::settings().await.map_err(db_err)?;
+    if push == Push::Changed && settings.as_ref().is_none_or(|s| s.converged_at.is_none()) {
+        return Ok(json!({"skipped": "vpn.inactive"}));
+    }
+    let destination = match DnsDestination::active().await {
+        Ok(destination) => destination,
+        Err(error) if push == Push::Changed => {
+            return Ok(json!({"skipped": error.code()}));
+        }
+        Err(error) => return Err(error),
+    };
+    if supports_dns_converge(state, &destination.node) {
+        return publish_dns_to(state, &destination, push == Push::Explicit).await;
+    }
+    let hub = store::active_hub().await.map_err(db_err)?;
+    if hub.as_deref() == Some(destination.node.as_str()) {
+        // The older agent's DNS path: the hub's own converge carries the zone.
+        let mut out = publish_hub(state, Push::Changed).await?;
+        out["via"] = json!(action::VPN_CONVERGE);
+        return Ok(out);
+    }
+    Err(JobError::coded(
+        "dns.agent_unsupported",
+        format_args!(
+            "The dns node {} runs an agent without dns.converge and is not the VPN hub: update its agent.",
+            destination.node
+        ),
+    ))
+}
+
+/// [`publish_dns_claimed`] under the DNS claim.
+async fn publish_dns(state: &AppState, push: Push) -> JobResult {
+    let _claim = claim_dns(state).await;
+    publish_dns_claimed(state, push).await
 }
 
 /// Keep both the node table and the imported peer table unique.
@@ -698,7 +1053,12 @@ async fn converge_peer(state: &AppState, node: &str, mode: PeerConverge) -> JobR
 }
 
 async fn publish(state: &AppState, push: Push) -> JobResult {
-    let mut out = publish_hub(state, push).await?;
+    // The hub first: an older hub that is the `dns` holder takes the zone in its own converge. The DNS publisher runs
+    // even when the hub cannot take orders, so a DNS-only change still reaches the `dns` holder.
+    let hub_update = publish_hub(state, push).await;
+    let dns = publish_dns(state, push).await;
+    let mut out = hub_update?;
+    out["dns_update"] = dns?;
     if out["skipped"] == "vpn.inactive" {
         return Ok(out);
     }
@@ -786,11 +1146,25 @@ pub async fn request(state: &AppState) -> db::Result<Option<Operation>> {
     .map(Some)
 }
 
-/// Queue a push after a record commits. It has its own Operation so DNS failure does not roll back committed work.
+/// Queue a push after a record commits. It has its own Operation so DNS failure does not roll back committed work. The
+/// Operation runs on the hub, or on the `dns` holder when no hub is there: DNS-only changes reconcile either way.
 pub async fn refresh(state: &AppState) {
     let result = async {
-        if let Some(hub) = hub().await?.filter(|h| h.settings.converged_at.is_some()) {
-            operations::start(state, &hub.node.name, KIND, json!({}), |s| async move {
+        if store::settings()
+            .await?
+            .is_none_or(|s| s.converged_at.is_none())
+        {
+            return Ok(());
+        }
+        let node = match hub().await? {
+            Some(hub) => Some(hub.node.name),
+            None => store::active_dns_owner()
+                .await?
+                .ok()
+                .map(|owner| owner.node),
+        };
+        if let Some(node) = node {
+            operations::start(state, &node, KIND, json!({}), |s| async move {
                 publish(&s, Push::Changed).await
             })
             .await?;
@@ -813,15 +1187,34 @@ pub async fn refresh_after_commit() -> db::Result<()> {
     .await
 }
 
+/// Cluster DNS changes need a converged VPN and a single active `dns` holder that can take the zone: through
+/// `dns.converge`, or, for an older agent, as the converged hub. The hub need not take orders otherwise.
 pub async fn cluster_dns_ready() -> Result<(), JobError> {
-    if hub()
+    cluster_dns_ready_for(None).await
+}
+
+async fn cluster_dns_ready_for(state: Option<&AppState>) -> Result<(), JobError> {
+    if store::settings()
         .await
         .map_err(db_err)?
-        .is_none_or(|h| h.settings.converged_at.is_none())
+        .is_none_or(|s| s.converged_at.is_none())
     {
         return Err(JobError::coded(
             "vpn.hub_missing",
             "Converge the VPN before switching Cluster DNS.",
+        ));
+    }
+    let destination = DnsDestination::active().await?;
+    if let Some(state) = state
+        && !supports_dns_converge(state, &destination.node)
+        && hub()
+            .await
+            .map_err(db_err)?
+            .is_none_or(|hub| hub.node.name != destination.node)
+    {
+        return Err(JobError::coded(
+            "vpn.hub_missing",
+            "The dns node takes private DNS only as the converged VPN hub until its agent supports dns.converge.",
         ));
     }
     Ok(())
@@ -860,16 +1253,16 @@ pub(crate) fn validate_direct_dns(answer: &zone::DirectAnswer) -> Result<(), Job
 
 /// Publish the whole zone, including direct answers for detached Nodes.
 pub(crate) async fn publish_cluster_dns(state: &AppState) -> JobResult {
-    let _claim = claim(state).await;
-    cluster_dns_ready().await?;
-    publish_claimed(state, Push::Changed).await
+    let _claim = claim_dns(state).await;
+    cluster_dns_ready_for(Some(state)).await?;
+    publish_dns_claimed(state, Push::Changed).await
 }
 
 /// Synchronous hook used after the candidate Router serves its sites, before the DNS grace period.
 pub async fn cluster_dns_switch(state: &AppState, answer: &zone::ClusterAnswer) -> JobResult {
     validate_cluster_dns(answer)?;
-    let _claim = claim(state).await;
-    cluster_dns_ready().await?;
+    let _claim = claim_dns(state).await;
+    cluster_dns_ready_for(Some(state)).await?;
     let now = Utc::now();
     db::transaction(async |_| {
         // The Router's answer replaces any direct answers in the same snapshot.
@@ -878,15 +1271,15 @@ pub async fn cluster_dns_switch(state: &AppState, answer: &zone::ClusterAnswer) 
     })
     .await
     .map_err(db_err)?;
-    publish_claimed(state, Push::Changed).await
+    publish_dns_claimed(state, Push::Changed).await
 }
 
 /// Publishes a Cluster's proved direct answers in place of its Router's, in one hub update. Call only after every
 /// name passed its probes: this is the only writer of direct answers.
 pub async fn cluster_dns_direct(state: &AppState, answer: &zone::DirectAnswer) -> JobResult {
     validate_direct_dns(answer)?;
-    let _claim = claim(state).await;
-    cluster_dns_ready().await?;
+    let _claim = claim_dns(state).await;
+    cluster_dns_ready_for(Some(state)).await?;
     let now = Utc::now();
     db::transaction(async |_| {
         store::delete_cluster_answer(answer.cluster_id).await?;
@@ -894,7 +1287,7 @@ pub async fn cluster_dns_direct(state: &AppState, answer: &zone::DirectAnswer) -
     })
     .await
     .map_err(db_err)?;
-    publish_claimed(state, Push::Changed).await
+    publish_dns_claimed(state, Push::Changed).await
 }
 
 /// A Cluster's stored answers: its Router's, and its proved direct ones.
@@ -920,8 +1313,8 @@ pub async fn cluster_dns_restore(
     cluster: i64,
     answers: &StoredAnswers,
 ) -> JobResult {
-    let _claim = claim(state).await;
-    cluster_dns_ready().await?;
+    let _claim = claim_dns(state).await;
+    cluster_dns_ready_for(Some(state)).await?;
     let now = Utc::now();
     db::transaction(async |_| {
         match &answers.0 {
@@ -937,20 +1330,20 @@ pub async fn cluster_dns_restore(
     })
     .await
     .map_err(db_err)?;
-    publish_claimed(state, Push::Changed).await
+    publish_dns_claimed(state, Push::Changed).await
 }
 
 /// Synchronous hook used to restore member answers before withdrawing a Cluster Router.
 pub async fn cluster_dns_withdraw(state: &AppState, cluster: i64) -> JobResult {
-    let _claim = claim(state).await;
-    cluster_dns_ready().await?;
+    let _claim = claim_dns(state).await;
+    cluster_dns_ready_for(Some(state)).await?;
     db::transaction(async |_| {
         store::delete_cluster_answer(cluster).await?;
         store::delete_direct_answer(cluster).await
     })
     .await
     .map_err(db_err)?;
-    publish_claimed(state, Push::Changed).await
+    publish_dns_claimed(state, Push::Changed).await
 }
 
 /// An imported peer transfers its existing key when its Node registers with the same address.

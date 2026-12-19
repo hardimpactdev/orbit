@@ -59,7 +59,7 @@ Commander on Mac follows strict geometric and token rules defined in `apps/gpui/
 
 Alongside native GPUI panels, Commander on Mac supports two kinds of web-panel add-ons hosted inside `conn-web`:
 
-1. **Bundled Bun panels:** Listed in `apps/gpui/panels/bundled-panels.txt` (`apps/gpui/panels/api`, `apps/gpui/panels/mcp`, `apps/gpui/panels/linked-items`, `apps/gpui/panels/tasks`, `apps/gpui/panels/pull-request`). Each pins its Bun version in `package.json`, declares a `conn-panel.json` manifest, and is staged by `apps/gpui/scripts/stage-panels.sh` into `Conn GPUI.app/Contents/Resources/panels/<manifest id>`.
+1. **Bundled Bun panels:** Listed in `apps/gpui/panels/bundled-panels.txt` (`apps/gpui/panels/api`, `apps/gpui/panels/mcp`, `apps/gpui/panels/linked-items`, `apps/gpui/panels/tasks`, `apps/gpui/panels/pull-request`). Each pins its Bun version in `package.json`, declares a `conn-panel.json` manifest, and is staged by `apps/gpui/scripts/stage-panels.sh` into `Commander.app/Contents/Resources/panels/<manifest id>`.
 2. **Orbit profile panels:** Synced via the `panels` section of the user's Orbit profile (up to 64 descriptors). Agents can inspect their schemas with `panel_list_tools`, call them live with `panel_call_tool`, or temporarily point an Orbit-backed panel to a feature instance URL with `panel_set_route`. Orbit web panels such as Mission Control reach the Hub this way, through the panel bridge.
 
 ### A registration takes over a packaged panel
@@ -77,6 +77,17 @@ A profile row whose `id` is a packaged panel's id (`tasks-addon`, `pull-request-
 Before Conn has read or cached any profile, a packaged panel's place says the profile has not loaded yet. A cached profile decides at once. A registered address that fails to load shows the panel's load error. When a profile update changes what serves an id, every open, parked or hidden page for it is replaced, and its tools and bridge session stop. A local panel folder never shadows an id the app bundle or a profile row names.
 
 A registration with `webmcp: true` is found and called like a packaged panel: listing its tools starts it hidden, a cold call may name a tool the page registers at run time, and the tool hints the page reports reach agents. On the Tasks tab and both Pull request tabs, a registered panel shows the route controls (served panel or a live-edit instance, reset) and Reload. Saved API requests and the Laravel toolbar still work only in the packaged API Client.
+
+### Preview a panel's dev server in an Orbit Instance
+
+A packaged Bun panel's Vite dev server (the Tasks panel is the reference) runs in an Orbit development Instance as a managed Process. Orbit serves it at the Instance's private HTTPS address, with hot reload, and needs no proxy rules added by hand:
+
+1. **Instance:** create a development Instance of the monorepo Project with the panel's folder as its `root` (for Tasks, `conn/apps/gpui/panels/tasks`). That folder becomes the application folder. Install the panel's dependencies there (`bun install --frozen-lockfile`) so `node_modules/.bin/vite` exists.
+2. **Process:** give the Project a development-only `systemd` Project process with the `vite` preset (`preset: "vite"`, command `["vite", "--host=0.0.0.0", "--port=5173", "--strictPort"]`). Orbit runs the panel's own Vite with `--base=/__orbit/vite/ --port=5173 --strictPort`, which overrides the config's `base: "./"` and port `5184`. See [development presets](https://github.com/hardimpactdev/orbit/blob/main/docs/concepts/processes.mdx#development-presets).
+3. **Preview URL:** open `https://<instance domain>/__orbit/vite/`. The Instance's FrankenPHP proxies `/__orbit/vite` and everything below it, websocket upgrades included, to Vite on `127.0.0.1:5173`.
+4. **Hot reload:** the panel's Vite config (`managed-preview.ts`) sees the preset's `--base` and the Instance's `ORBIT_DEV_SERVER_ORIGIN` and sets `server.origin` to the Instance's domain and HMR to `wss://<domain>:443/__orbit/vite/`. With either signal missing, as in a plain local `bun run dev`, Vite keeps port `5184` and `ws://localhost` HMR. `bun test tests/managed-preview.test.ts` in the panel's folder checks both modes against a real Vite server.
+5. **Bridge:** to use the preview with the panel bridge, set the profile row's `dev.url` to the preview URL. Pointing the panel there with `panel_set_route` (which writes `previewUrl`) only shows the page: a preview URL never registers its own origin, so it gets no bridge (`preview_url_override_does_not_register_its_own_origin` in `conn-panel-browser`).
+6. **Reset:** use the route control's reset or `panel_set_route` with `url: null` to go back to the registered address. Stopping or restarting the Process changes no Route.
 
 ### Panel bridge capabilities
 

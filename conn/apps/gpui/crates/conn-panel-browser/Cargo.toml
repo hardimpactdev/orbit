@@ -40,6 +40,9 @@ core-graphics = "0.24"
 objc2 = "0.6"
 
 [dev-dependencies]
+# Unit tests always build the `/api/send` bridge and its guard (`api_send_guard`), also for a
+# plain `cargo test -p conn-panel-browser`.
+conn-panel-browser = { path = ".", features = ["panel-api"] }
 conn-assets.workspace = true
 conn-ws.workspace = true
 conn-mcp-client = { workspace = true, features = ["test-support"] }

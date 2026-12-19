@@ -74,7 +74,8 @@ fn review_failure(error: &VcsError) -> Failure {
     Failure::fail(&error.to_review_error())
 }
 
-/// Folders review may read: the server's folder, managed worktrees, and every project.
+/// Folders review may read: the server's folder, managed worktrees, every project, and the
+/// verified bound folder of every live or archived thread, with or without a project row.
 #[derive(Clone)]
 struct Workspaces {
     roots: Vec<PathBuf>,
@@ -111,6 +112,12 @@ impl Workspaces {
                 }
                 Err(error) => eprintln!("review: the shell snapshot does not decode: {error}"),
             }
+        }
+        if let Some(engine) = &self.deps.engine
+            && let Ok(folders) = engine.bound_folders().await
+            && within_bound_folder(folders, real.clone()).await
+        {
+            return Ok(());
         }
         Err(Failure::fail(
             &ReviewGetDiffPreviewError::VcsRepositoryDetectionError(VcsRepositoryDetectionError {
@@ -155,6 +162,28 @@ async fn known_workspace(snapshot: OrchestrationV2ShellSnapshot, real: PathBuf) 
     .unwrap_or(false)
 }
 
+/// Whether `real` (canonical) lies in one of `folders`, the stored bindings of live and
+/// archived threads, each checked on disk first ([`conn_engine::directory::verify_folder`]):
+/// a folder that is gone or now resolves elsewhere admits nothing. Only the folder and what
+/// is under it count: never its parent repository, a sibling checkout, a filesystem root, or
+/// a link out of it (`real` is already resolved). Review only reads, so an archived thread's
+/// folder counts as a live one's does.
+async fn within_bound_folder(folders: Vec<String>, real: PathBuf) -> bool {
+    if folders.is_empty() {
+        return false;
+    }
+    tokio::task::spawn_blocking(move || {
+        folders.iter().any(|folder| {
+            let folder = Path::new(folder);
+            folder.parent().is_some()
+                && real.starts_with(folder)
+                && conn_engine::directory::verify_folder(&folder.to_string_lossy()).is_ok()
+        })
+    })
+    .await
+    .unwrap_or(false)
+}
+
 /// The remote refresh settings for folders as callers gave them, from this environment's
 /// settings, projects and client leases (`VcsAutomaticFetchInterval`, `VcsAutoPullPolicy`,
 /// `BackgroundPolicy`).
@@ -171,7 +200,9 @@ impl RemotePolicySource for SettingsPolicy {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = RemotePolicy> + Send + 'a>> {
         Box::pin(async move {
             let settings = self.environment.settings.raw();
-            // `findActiveByWorkspaceRoot`: the stored root, matched as a string.
+            // `findActiveByWorkspaceRoot`: the stored root, matched as a string. Only an
+            // exact registered project root pulls on its own; a thread's bound folder never
+            // does, whatever it holds. An explicit `vcs.pull` still pulls there.
             let projects = match &self.engine {
                 Some(engine) => engine.projects_snapshot().await.unwrap_or_default(),
                 None => Vec::new(),

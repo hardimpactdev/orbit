@@ -1,0 +1,224 @@
+//! `task:archive` and the temporary conversation history it deletes (ADR 0279, `task/archive`).
+//!
+//! Station owns each agent's live conversation. The Gateway may hold one temporary, redacted export of each
+//! conversation it recorded for a task (`task_conversation_exports`) and of each child thread captured under it
+//! (`task_conversation_child_exports`), so an ended task stays debuggable after its task instance is gone. Archiving an
+//! ended task records `archived_at` and deletes all of that history in one transaction, and keeps everything else: the
+//! task record, agent and conversation metadata, usage and costs, line diffs, receipts, findings, checks, the pull
+//! request and the retained revision.
+//!
+//! The database refuses every export write once a task is archived (the `*_archived_*` triggers), inside the write's
+//! own transaction, so an export racing the archive either lands first and is purged with the rest, or is refused.
+//! Orbit never archives a task by itself.
+
+use chrono::{DateTime, Utc};
+use orbit_extension::{Host, HostResult, Refusal};
+
+use crate::SLUG;
+use crate::store::{sql, ts};
+use crate::tasks;
+
+/// The temporary history writes. Station's teardown capture is their production caller (`4C-6`).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "Station's teardown capture writes exports here")
+)]
+pub(crate) mod history {
+    use chrono::Utc;
+    use orbit_extension::{HostResult, Refusal};
+
+    use crate::store::{sql, ts};
+
+    /// The refusal an export write meets once its task is archived.
+    fn archived() -> Refusal {
+        Refusal::conflict(
+            "tasks.archived",
+            "The task is archived: its conversation history was deleted and takes no new exports.",
+        )
+    }
+
+    /// Maps a write the archive guard refused to [`archived`] and one the metadata guard refused to a validation
+    /// failure; any other failure is a database error.
+    fn export_error(error: laravel::Error) -> Refusal {
+        let text = error.to_string();
+        if text.contains("tasks.archived") {
+            archived()
+        } else if text.contains("tasks.export_metadata") {
+            crate::validation(
+                "export: an incomplete capture names its reason and the envelope version is at least 1",
+            )
+        } else {
+            crate::database_error(error)
+        }
+    }
+
+    /// One redacted export: its message content and its tool activity, as Station redacted them, and how complete
+    /// the capture is.
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct Export<'a> {
+        pub messages: &'a str,
+        pub tool_activity: &'a str,
+        pub capture: Capture<'a>,
+    }
+
+    /// How a capture went, in the `task.history` vocabulary: the envelope version it read, `incomplete` with a safe
+    /// `reason` when entries are missing or the capture failed part-way, and a JSON description of what it left out.
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct Capture<'a> {
+        pub envelope_version: u32,
+        pub status: orbit_proto::rpc::TaskHistoryStatus,
+        pub reason: Option<&'a str>,
+        pub omitted: Option<&'a serde_json::Value>,
+    }
+
+    impl Capture<'_> {
+        /// A capture of every entry with the current envelope version.
+        pub(crate) const COMPLETE: Capture<'static> = Capture {
+            envelope_version: orbit_proto::conn::TASK_HISTORY_VERSION,
+            status: orbit_proto::rpc::TaskHistoryStatus::Complete,
+            reason: None,
+            omitted: None,
+        };
+
+        fn status(&self) -> &'static str {
+            match self.status {
+                orbit_proto::rpc::TaskHistoryStatus::Complete => "complete",
+                orbit_proto::rpc::TaskHistoryStatus::Incomplete => "incomplete",
+            }
+        }
+
+        fn omitted(&self) -> Option<String> {
+            self.omitted.map(serde_json::Value::to_string)
+        }
+    }
+
+    /// Stores the temporary export of a recorded conversation (`task_agent_conversations.id`), replacing an earlier one.
+    /// Refuses with `tasks.archived` once the conversation's task is archived.
+    pub(crate) async fn store_export(conversation: i64, export: Export<'_>) -> HostResult<()> {
+        let capture = export.capture;
+        sql("INSERT INTO task_conversation_exports
+                (conversation_id, messages, tool_activity, exported_at, envelope_version, status, reason, omitted)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (conversation_id) DO UPDATE SET
+                 messages = excluded.messages, tool_activity = excluded.tool_activity, exported_at = excluded.exported_at,
+                 envelope_version = excluded.envelope_version, status = excluded.status, reason = excluded.reason,
+                 omitted = excluded.omitted")?
+        .bind(conversation)
+        .bind(export.messages)
+        .bind(export.tool_activity)
+        .bind(ts(Utc::now()))
+        .bind(i64::from(capture.envelope_version))
+        .bind(capture.status())
+        .bind(capture.reason)
+        .bind(capture.omitted())
+        .statement()
+        .await
+        .map_err(export_error)?;
+        Ok(())
+    }
+
+    /// Stores the temporary export of a child thread captured under a recorded conversation, replacing an earlier one.
+    /// Refuses with `tasks.archived` once the conversation's task is archived.
+    pub(crate) async fn store_child_export(
+        conversation: i64,
+        environment: &str,
+        child_thread: &str,
+        export: Export<'_>,
+    ) -> HostResult<()> {
+        let capture = export.capture;
+        sql("INSERT INTO task_conversation_child_exports
+                (conversation_id, environment_id, child_thread_id, messages, tool_activity, exported_at,
+                 envelope_version, status, reason, omitted)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT (conversation_id, environment_id, child_thread_id) DO UPDATE SET
+                 messages = excluded.messages, tool_activity = excluded.tool_activity, exported_at = excluded.exported_at,
+                 envelope_version = excluded.envelope_version, status = excluded.status, reason = excluded.reason,
+                 omitted = excluded.omitted")?
+        .bind(conversation)
+        .bind(environment)
+        .bind(child_thread)
+        .bind(export.messages)
+        .bind(export.tool_activity)
+        .bind(ts(Utc::now()))
+        .bind(i64::from(capture.envelope_version))
+        .bind(capture.status())
+        .bind(capture.reason)
+        .bind(capture.omitted())
+        .statement()
+        .await
+        .map_err(export_error)?;
+        Ok(())
+    }
+}
+
+/// What [`archive_in_transaction`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Archived {
+    /// The task is archived now and its history is gone.
+    Now,
+    /// The task was already archived: nothing changed.
+    Already,
+}
+
+/// Checks the task and archives it in the caller's transaction: records `archived_at` and deletes the temporary
+/// history of every conversation of every agent the task ran, which covers its subtasks, every attempt and every
+/// captured child thread. A failure rolls the whole transaction back.
+pub(crate) async fn archive_in_transaction(id: i64, now: DateTime<Utc>) -> HostResult<Archived> {
+    let task = tasks::find(id).await?;
+    if task.parent_id.is_some() {
+        return Err(Refusal::conflict(
+            "tasks.subtask_lifecycle",
+            "A subtask's conversation history is archived with its task.",
+        ));
+    }
+    if task.archived_at.is_some() {
+        return Ok(Archived::Already);
+    }
+    if !tasks::status_of(&task)?.ended() {
+        return Err(Refusal::conflict(
+            "tasks.not_archivable",
+            "Archive a task once it has ended: complete or cancel it first.",
+        ));
+    }
+    let set = sql(
+        "UPDATE tasks SET archived_at = ?2, updated_at = ?2 WHERE id = ?1 AND archived_at IS NULL",
+    )?
+    .bind(id)
+    .bind(ts(now))
+    .update()
+    .await
+    .map_err(crate::database_error)?;
+    if set == 0 {
+        return Ok(Archived::Already);
+    }
+    for purge in [
+        "DELETE FROM task_conversation_child_exports WHERE conversation_id IN (
+             SELECT c.id FROM task_agent_conversations c JOIN task_agents a ON a.id = c.agent_id WHERE a.task_id = ?1)",
+        "DELETE FROM task_conversation_exports WHERE conversation_id IN (
+             SELECT c.id FROM task_agent_conversations c JOIN task_agents a ON a.id = c.agent_id WHERE a.task_id = ?1)",
+    ] {
+        sql(purge)?
+            .bind(id)
+            .statement()
+            .await
+            .map_err(crate::database_error)?;
+    }
+    Ok(Archived::Now)
+}
+
+/// `task:archive`: under the task lock and in one transaction, archives an ended task and deletes its temporary
+/// conversation history. Repeating it changes nothing and publishes nothing. One `task.updated`, naming the task only,
+/// follows the commit.
+pub(crate) async fn archive(host: &dyn Host, id: i64) -> HostResult<()> {
+    let _lock = host.try_lock(SLUG, &id.to_string())?;
+    tasks::transaction(async {
+        if archive_in_transaction(id, Utc::now()).await? == Archived::Now {
+            tasks::publish(tasks::UPDATED, id).await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests;

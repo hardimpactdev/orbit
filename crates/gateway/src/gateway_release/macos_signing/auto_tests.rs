@@ -2483,6 +2483,12 @@ struct CommanderBundleOpts {
     icon_plist_override: Option<String>,
     omit_icon_file: bool,
     empty_icon_file: bool,
+    /// Replaces the `.app` root directory name (default `Commander.app`).
+    bundle_name_override: Option<&'static str>,
+    /// Replaces the `CFBundleName` value (default `Commander`).
+    cf_bundle_name_override: Option<&'static str>,
+    /// Replaces the `CFBundleDisplayName` value (default `Commander`).
+    cf_bundle_display_name_override: Option<&'static str>,
 }
 
 fn make_commander_inner_zip(
@@ -2500,6 +2506,10 @@ fn make_commander_inner_zip(
     <string>com.nckrtl.conn</string>
     <key>CFBundleExecutable</key>
     <string>conn-app</string>
+    <key>CFBundleName</key>
+    <string>{cf_bundle_name}</string>
+    <key>CFBundleDisplayName</key>
+    <string>{cf_bundle_display_name}</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
@@ -2508,8 +2518,11 @@ fn make_commander_inner_zip(
     <string>1</string>
     <key>OrbitSourceCommit</key>
     <string>{commit}</string>
-"#
+"#,
+        cf_bundle_name = opts.cf_bundle_name_override.unwrap_or("Commander"),
+        cf_bundle_display_name = opts.cf_bundle_display_name_override.unwrap_or("Commander"),
     );
+    let app = opts.bundle_name_override.unwrap_or("Commander.app");
     if !opts.omit_icon_plist_key {
         let icon_value = opts.icon_plist_override.as_deref().unwrap_or("Conn");
         plist.push_str(&format!(
@@ -2539,34 +2552,34 @@ fn make_commander_inner_zip(
         helper_bin.clone()
     };
 
-    let mut entries: Vec<(&str, Vec<u8>, Option<u32>)> = vec![
+    let mut entries: Vec<(String, Vec<u8>, Option<u32>)> = vec![
         (
-            "Conn GPUI.app/Contents/Info.plist",
+            format!("{app}/Contents/Info.plist"),
             plist_bytes,
             Some(0o100_644),
         ),
         (
-            "Conn GPUI.app/Contents/MacOS/conn-app",
+            format!("{app}/Contents/MacOS/conn-app"),
             b"\xcf\xfa\xed\xfe-conn-app-macho".to_vec(),
             Some(0o100_755),
         ),
         (
-            "Conn GPUI.app/Contents/MacOS/conn-browser-panel",
+            format!("{app}/Contents/MacOS/conn-browser-panel"),
             b"\xcf\xfa\xed\xfe-browser-panel-macho".to_vec(),
             Some(0o100_755),
         ),
         (
-            "Conn GPUI.app/Contents/MacOS/conn-database-helper",
+            format!("{app}/Contents/MacOS/conn-database-helper"),
             b"\xcf\xfa\xed\xfe-database-helper-macho".to_vec(),
             Some(0o100_755),
         ),
         (
-            "Conn GPUI.app/Contents/MacOS/conn-cef-helper",
+            format!("{app}/Contents/MacOS/conn-cef-helper"),
             helper_bin,
             Some(0o100_755),
         ),
         (
-            "Conn GPUI.app/Contents/MacOS/conn-cef-renderer",
+            format!("{app}/Contents/MacOS/conn-cef-renderer"),
             renderer_bin,
             Some(0o100_755),
         ),
@@ -2578,21 +2591,21 @@ fn make_commander_inner_zip(
             b"icns-conn-fixture".to_vec()
         };
         entries.push((
-            "Conn GPUI.app/Contents/Resources/Conn.icns",
+            format!("{app}/Contents/Resources/Conn.icns"),
             icon_bytes,
             Some(0o100_644),
         ));
     }
     if opts.extra_macos_binary {
         entries.push((
-            "Conn GPUI.app/Contents/MacOS/unexpected-helper",
+            format!("{app}/Contents/MacOS/unexpected-helper"),
             b"\xcf\xfa\xed\xfe-unexpected".to_vec(),
             Some(0o100_755),
         ));
     }
     if opts.include_code_signature {
         entries.push((
-            "Conn GPUI.app/Contents/_CodeSignature/CodeResources",
+            format!("{app}/Contents/_CodeSignature/CodeResources"),
             b"<plist/>".to_vec(),
             Some(0o100_644),
         ));
@@ -2600,7 +2613,7 @@ fn make_commander_inner_zip(
 
     let borrowed: Vec<(&str, &[u8], Option<u32>)> = entries
         .iter()
-        .map(|(name, data, mode)| (*name, data.as_slice(), *mode))
+        .map(|(name, data, mode)| (name.as_str(), data.as_slice(), *mode))
         .collect();
     make_outer_zip(&borrowed)
 }
@@ -5446,6 +5459,20 @@ fn unsigned_zip_verification_enforces_bundle_icon_for_commander_and_station() {
                 ..CommanderBundleOpts::default()
             },
         ),
+        (
+            "legacy CFBundleName",
+            CommanderBundleOpts {
+                cf_bundle_name_override: Some("Conn GPUI"),
+                ..CommanderBundleOpts::default()
+            },
+        ),
+        (
+            "dev CFBundleDisplayName",
+            CommanderBundleOpts {
+                cf_bundle_display_name_override: Some("Commander Dev"),
+                ..CommanderBundleOpts::default()
+            },
+        ),
     ] {
         let zip = make_commander_inner_zip("0.8.0", COMMIT_1, pin, opts);
         let err =
@@ -5453,6 +5480,26 @@ fn unsigned_zip_verification_enforces_bundle_icon_for_commander_and_station() {
         assert!(
             matches!(err, SignError::PolicyViolation(_)),
             "{label}: expected PolicyViolation, got {err:?}"
+        );
+    }
+
+    // Hub emits only `Commander.app`: the legacy `Conn GPUI.app` root (accepted by Technicians
+    // during the rename transition) and the dev bundle root are refused here.
+    for root in ["Conn GPUI.app", "Commander Dev.app"] {
+        let zip = make_commander_inner_zip(
+            "0.8.0",
+            COMMIT_1,
+            pin,
+            CommanderBundleOpts {
+                bundle_name_override: Some(root),
+                ..CommanderBundleOpts::default()
+            },
+        );
+        let err =
+            verify_commander_unsigned_zip(&zip, "0.8.0", COMMIT_1, &expected_cef).expect_err(root);
+        assert!(
+            matches!(err, SignError::ArchiveInvalid(_)),
+            "{root}: expected ArchiveInvalid, got {err:?}"
         );
     }
 

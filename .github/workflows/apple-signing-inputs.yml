@@ -12,7 +12,7 @@ name: Apple signing inputs
 #   `release-agent-darwin` job (no duplicate build, no `.sha256` inside the verified artifact).
 # - Commander Desktop (`commander-darwin-arm64`, verified eligible pinned input; Hub signing
 #   activation remains gated pending real same-team Mac end-to-end guest proof): packages
-#   official unsigned `Conn GPUI.app` (`CONN_WEB_OFFICIAL_RELEASE=1`) via
+#   official unsigned `Commander.app` (`CONN_WEB_OFFICIAL_RELEASE=1`) via
 #   `conn/apps/gpui/scripts/bundle-app.sh --unsigned-release`. ONLY verified builds carrying the
 #   approved matching signed Chromium (CEF) release tuple (`cef_pin_status=pinned`) authorize and
 #   upload `apple-signing-verified-commander-darwin-arm64-<run_id>-<run_attempt>`;
@@ -47,7 +47,7 @@ on:
         type: boolean
         default: false
       commander:
-        description: Build, attest, and verify unsigned Commander Desktop (Conn GPUI.app) signing input (eligible only when pinned CEF release matches)
+        description: Build, attest, and verify unsigned Commander Desktop (Commander.app) signing input (eligible only when pinned CEF release matches)
         type: boolean
         default: false
       orbit:
@@ -217,12 +217,6 @@ jobs:
         with:
           clean: true
           persist-credentials: false
-          sparse-checkout: |
-            /conn/apps/server/
-            /contracts/gateway-operations/
-            /contracts/github-pr/
-            /conn/apps/gpui/icons/Conn.icns
-          sparse-checkout-cone-mode: false
 
       - name: Isolate self-hosted work and temp directories
         if: runner.environment != 'github-hosted'
@@ -1227,7 +1221,7 @@ jobs:
 
   # ----------------------------------------------------------------------------
   # Commander Desktop (commander-darwin-arm64) — eligible-only automatic signing
-  # Official unsigned `Conn GPUI.app` (`CONN_WEB_OFFICIAL_RELEASE=1`) carrying
+  # Official unsigned `Commander.app` (`CONN_WEB_OFFICIAL_RELEASE=1`) carrying
   # the verified matching signed CEF release tuple (`cef_pin_status=pinned`)
   # authorizes and uploads `apple-signing-verified-commander-darwin-arm64-*`.
   # `unpinned-bootstrap` builds (HTTP 404 before a fixed CEF prerelease exists)
@@ -1595,7 +1589,7 @@ jobs:
           emit("pinned", cef_version, digest_match.group(1), str(size))
           PY
 
-      - name: Package unsigned Conn GPUI.app ZIP
+      - name: Package unsigned Commander.app ZIP
         env:
           VERSION: ${{ steps.version.outputs.version }}
           CEF_PIN_STATUS: ${{ steps.cef_release.outputs.cef_pin_status }}
@@ -1859,9 +1853,13 @@ jobs:
               names = zf.namelist()
               if any("_CodeSignature" in name for name in names):
                   raise SystemExit(f"{zip_name}: unsigned Commander archive contains _CodeSignature")
-              if "Conn GPUI.app/Contents/Info.plist" not in names:
-                  raise SystemExit(f"{zip_name}: missing Conn GPUI.app/Contents/Info.plist")
-              macos_prefix = "Conn GPUI.app/Contents/MacOS/"
+              app_root = "Commander.app/"
+              outside = sorted(name for name in names if not name.startswith(app_root))
+              if outside:
+                  raise SystemExit(f"{zip_name}: entries outside {app_root}: {outside[:5]}")
+              if f"{app_root}Contents/Info.plist" not in names:
+                  raise SystemExit(f"{zip_name}: missing {app_root}Contents/Info.plist")
+              macos_prefix = f"{app_root}Contents/MacOS/"
               macos_entries = {
                   name[len(macos_prefix):]
                   for name in names
@@ -1879,15 +1877,17 @@ jobs:
                       f"{zip_name}: expected exact Contents/MacOS entries {sorted(expected_macos)}, "
                       f"got {sorted(macos_entries)}"
                   )
-              cef_helper_bytes = zf.read("Conn GPUI.app/Contents/MacOS/conn-cef-helper")
-              cef_renderer_bytes = zf.read("Conn GPUI.app/Contents/MacOS/conn-cef-renderer")
+              cef_helper_bytes = zf.read(f"{macos_prefix}conn-cef-helper")
+              cef_renderer_bytes = zf.read(f"{macos_prefix}conn-cef-renderer")
               if not cef_helper_bytes or cef_helper_bytes != cef_renderer_bytes:
                   raise SystemExit(
                       f"{zip_name}: conn-cef-helper and conn-cef-renderer must be non-empty and byte-identical pre-sign"
                   )
-              info = plistlib.loads(zf.read("Conn GPUI.app/Contents/Info.plist"))
+              info = plistlib.loads(zf.read(f"{app_root}Contents/Info.plist"))
               if (
                   info.get("CFBundleIdentifier") != "com.nckrtl.conn"
+                  or info.get("CFBundleName") != "Commander"
+                  or info.get("CFBundleDisplayName") != "Commander"
                   or info.get("CFBundleShortVersionString") != version
                   or info.get("OrbitSourceCommit") != sha
               ):
@@ -2123,9 +2123,6 @@ jobs:
         with:
           clean: true
           persist-credentials: false
-          sparse-checkout: |
-            /apps/macos/
-          sparse-checkout-cone-mode: false
 
       - name: Isolate self-hosted work and temp directories
         if: runner.environment != 'github-hosted'

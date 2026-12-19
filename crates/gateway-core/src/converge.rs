@@ -20,8 +20,10 @@ use orbit_proto::firewall::{FirewallState, TransportPorts};
 use orbit_proto::{
     Heartbeat, InstallOutcome, ROLES,
     state::{
-        DesiredTool, DnsObservation, KernelObservation, KnownRoles, NodeState, STATE_FRESH_SECS,
-        TimeObservation,
+        BrokerConnectionState, BrokerHealth, BrokerObservation, DesiredTool, DnsObservation,
+        HealthReason, HealthStatus, KernelObservation, KnownRoles, NodeState, STATE_FRESH_SECS,
+        TimeObservation, WireGuardHealth, WireGuardInterfaceState, WireGuardObservation,
+        WireGuardPeerHealth,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -66,7 +68,8 @@ impl NodeStates {
         }
     }
 
-    /// Stores every report, returning whether the reboot marker or kernel/time/DNS facts changed.
+    /// Stores every report, returning whether the reboot marker, the kernel/time/DNS facts or the WireGuard and
+    /// broker facts changed. Sampling times and traffic counters alone are no change.
     pub fn record(&self, state: NodeState, received_at: DateTime<Utc>) -> bool {
         let state = Arc::new(state);
         self.reported
@@ -94,6 +97,14 @@ impl NodeStates {
                 .and_then(|(report, _)| report.dns.as_ref())
                 .map(DnsObservation::facts)
                 != state.dns.as_ref().map(DnsObservation::facts)
+            || previous
+                .and_then(|(report, _)| report.wireguard.as_ref())
+                .map(wireguard_facts)
+                != state.wireguard.as_ref().map(wireguard_facts)
+            || previous
+                .and_then(|(report, _)| report.broker.as_ref())
+                .map(BrokerObservation::facts)
+                != state.broker.as_ref().map(BrokerObservation::facts)
     }
 
     /// Projects a converge receipt without making a journal replay look like a new observation.
@@ -191,27 +202,48 @@ impl NodeStates {
     #[must_use]
     pub fn reported_station_digests(&self) -> BTreeSet<String> {
         let mut digests = BTreeSet::new();
-        for (state, _) in self
-            .reports
-            .read()
-            .expect("node state read lock is not poisoned")
-            .values()
-        {
+        self.for_each_known(|state| {
             if let Some(digest) = state.station.as_ref() {
                 digests.insert(digest.clone());
             }
-        }
-        for (state, _) in self
-            .reported
-            .read()
-            .expect("node state read lock is not poisoned")
-            .values()
-        {
-            if let Some(digest) = state.station.as_ref() {
-                digests.insert(digest.clone());
-            }
-        }
+        });
         digests
+    }
+
+    /// Distinct host Station release IDs known nodes report actually running
+    /// ([`orbit_proto::station::StationObservation::active`]) or last reconciled an Instance's
+    /// Conn Server against ([`orbit_proto::station::InstanceStation::target`]). A pinned release's
+    /// ID is its archive SHA-256, so retention pruning can keep a release a host still runs while
+    /// its verified digest ([`Self::reported_station_digests`]) already names another.
+    #[must_use]
+    pub fn reported_station_releases(&self) -> BTreeSet<String> {
+        let mut releases = BTreeSet::new();
+        self.for_each_known(|state| {
+            let Some(observation) = state.station_observation.as_ref() else {
+                return;
+            };
+            releases.extend(observation.active.iter().cloned());
+            releases.extend(
+                observation
+                    .instances
+                    .values()
+                    .filter_map(|i| i.target.clone()),
+            );
+        });
+        releases
+    }
+
+    /// Calls `f` with every bucket report and converge receipt held for any node, however old.
+    fn for_each_known(&self, mut f: impl FnMut(&NodeState)) {
+        for map in [&self.reports, &self.reported] {
+            for (state, _) in map
+                .read()
+                .expect("node state read lock is not poisoned")
+                .values()
+            {
+                f(state);
+            }
+        }
     }
 }
 
@@ -255,6 +287,216 @@ pub fn dns_observation<'a>(node: &db::Node, report: &'a NodeState) -> Option<&'a
         .dns
         .as_ref()
         .filter(|_| node.agent && node.platform == "linux")
+}
+
+/// The WireGuard facts that move `node.updated`: the agent's facts and each peer's handshake reading, so a handshake
+/// that expires is a change while one that renews is not.
+fn wireguard_facts(observation: &WireGuardObservation) -> impl PartialEq + '_ {
+    let statuses: Option<Vec<HealthStatus>> = observation.peers.as_ref().map(|peers| {
+        let at = parse_rfc3339(observation.observed_at.as_deref());
+        peers
+            .iter()
+            .map(|peer| peer_handshake(peer.last_handshake_at.as_deref(), at).0)
+            .collect()
+    });
+    (serde_json::to_value(observation.facts()).ok(), statuses)
+}
+
+// Observed health signals: WireGuard and the NATS broker here, DNS resolution and the active private route next.
+//
+// Every signal reads the same way, through [`evidence`]: `unknown` whenever the Hub lacks fresh evidence (an agentless
+// Node, an expired presence heartbeat, no report within [`STATE_FRESH_SECS`], an observation the report lacks or one
+// sampled well before its report), and `failing` only for a failure the agent measured in a fresh observation. A
+// signal is an observation: it never enters [`items`] or [`health`], so it never marks a Node out of sync and never
+// starts a repair.
+
+/// How long WireGuard keeps a session after its handshake (`REJECT_AFTER_TIME`). A peer that keeps its tunnel alive
+/// renews it every two minutes, so a handshake older than this means no session.
+pub const HANDSHAKE_LIFETIME_SECS: i64 = 180;
+
+/// The fresh evidence for one observed signal of `node`, or why there is none. `report` is the node's last report
+/// from the node state bucket ([`NodeStates::reported`]); `pick` takes the signal's observation and its sampling time
+/// from it.
+pub fn evidence<'a, T>(
+    node: &db::Node,
+    liveness: Liveness,
+    report: Option<&'a NodeState>,
+    pick: impl FnOnce(&'a NodeState) -> Option<(&'a T, Option<&'a str>)>,
+) -> Result<(&'a T, DateTime<Utc>), HealthReason> {
+    if !node.agent || liveness == Liveness::Agentless {
+        return Err(HealthReason::Agentless);
+    }
+    if !liveness.is_online() {
+        return Err(HealthReason::Offline);
+    }
+    let report = report.ok_or(HealthReason::NoReport)?;
+    let (observation, observed_at) = pick(report).ok_or(HealthReason::NotReported)?;
+    // Both times come from the agent's clock, so clock skew to the Hub does not matter.
+    let observed_at = parse_rfc3339(observed_at)
+        .filter(|at| is_fresh(*at, report.observed_at))
+        .ok_or(HealthReason::StaleObservation)?;
+    Ok((observation, observed_at))
+}
+
+fn parse_rfc3339(at: Option<&str>) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(at?)
+        .ok()
+        .map(|at| at.with_timezone(&Utc))
+}
+
+fn status(reason: Option<HealthReason>) -> HealthStatus {
+    match reason {
+        None => HealthStatus::Ok,
+        Some(
+            HealthReason::HandshakeExpired | HealthReason::Disconnected | HealthReason::Pending,
+        ) => HealthStatus::Failing,
+        Some(_) => HealthStatus::Unknown,
+    }
+}
+
+/// A peer's handshake read at the observation time `at`.
+fn peer_handshake(
+    last_handshake_at: Option<&str>,
+    at: Option<DateTime<Utc>>,
+) -> (HealthStatus, Option<HealthReason>) {
+    let reason = match (last_handshake_at, at) {
+        (None, _) => Some(HealthReason::NoHandshake),
+        (Some(handshake), Some(at)) => match parse_rfc3339(Some(handshake)) {
+            Some(handshake) if at - handshake <= TimeDelta::seconds(HANDSHAKE_LIFETIME_SECS) => {
+                None
+            }
+            Some(_) => Some(HealthReason::HandshakeExpired),
+            None => Some(HealthReason::StaleObservation),
+        },
+        (Some(_), None) => Some(HealthReason::StaleObservation),
+    };
+    (status(reason), reason)
+}
+
+/// The WireGuard tunnel health of `node` from its last bucket report `report`.
+pub fn wireguard_health(
+    node: &db::Node,
+    liveness: Liveness,
+    report: Option<&NodeState>,
+) -> WireGuardHealth {
+    let (observation, at) = match evidence(node, liveness, report, |r| {
+        r.wireguard.as_ref().map(|w| (w, w.observed_at.as_deref()))
+    }) {
+        Ok(found) => found,
+        Err(reason) => {
+            return WireGuardHealth {
+                status: status(Some(reason)),
+                reason: Some(reason),
+                observed_at: None,
+                interface: None,
+                interface_state: None,
+                peers: None,
+            };
+        }
+    };
+    let peers: Option<Vec<WireGuardPeerHealth>> = observation.peers.as_ref().map(|peers| {
+        peers
+            .iter()
+            .map(|peer| {
+                let (status, reason) = peer_handshake(peer.last_handshake_at.as_deref(), Some(at));
+                WireGuardPeerHealth {
+                    public_key: peer.public_key.clone(),
+                    status,
+                    reason,
+                    last_handshake_at: peer.last_handshake_at.clone(),
+                    rx_bytes: peer.rx_bytes,
+                    tx_bytes: peer.tx_bytes,
+                }
+            })
+            .collect()
+    });
+    let reason = match (observation.interface_state, peers.as_deref()) {
+        (Some(WireGuardInterfaceState::Up), Some([])) => Some(HealthReason::NoPeers),
+        (Some(WireGuardInterfaceState::Up), Some(peers)) => {
+            if peers.iter().any(|p| p.status == HealthStatus::Ok) {
+                None
+            } else if peers.iter().any(|p| p.status == HealthStatus::Failing) {
+                // Every handshake a peer completed has expired: that is measured.
+                Some(HealthReason::HandshakeExpired)
+            } else {
+                Some(HealthReason::NoHandshake)
+            }
+        }
+        _ => Some(HealthReason::InterfaceUnavailable),
+    };
+    WireGuardHealth {
+        status: status(reason),
+        reason,
+        observed_at: observation.observed_at.clone(),
+        interface: observation.interface.clone(),
+        interface_state: observation.interface_state,
+        peers,
+    }
+}
+
+/// A NATS server list as `scheme://host:port`, comma separated, without credentials, paths or queries: the form a
+/// Technician reports its broker target in. `None` when nothing in `urls` parses.
+pub fn broker_target(urls: &str) -> Option<String> {
+    let servers: Vec<String> = urls
+        .split(',')
+        .map(str::trim)
+        .filter(|server| !server.is_empty())
+        .filter_map(|server| server.parse::<async_nats::ServerAddr>().ok())
+        .filter(|server| !server.host().is_empty())
+        .map(|server| {
+            let host = server.host();
+            let host = if host.contains(':') {
+                format!("[{host}]")
+            } else {
+                host.to_owned()
+            };
+            format!("{}://{host}:{}", server.scheme(), server.port())
+        })
+        .collect();
+    (!servers.is_empty()).then(|| servers.join(","))
+}
+
+/// The broker connection health of `node` from its last bucket report `report`, compared with `configured_url`, the
+/// broker URL the Hub tells agents to dial. Only the connection state decides the status: a target that differs (as
+/// during a hub switch) shows in `target_matches` and is never reported as a failure.
+pub fn broker_health(
+    node: &db::Node,
+    liveness: Liveness,
+    report: Option<&NodeState>,
+    configured_url: &str,
+) -> BrokerHealth {
+    let configured_target = broker_target(configured_url);
+    let (observation, reason) = match evidence(node, liveness, report, |r| {
+        r.broker.as_ref().map(|b| (b, b.observed_at.as_deref()))
+    }) {
+        Ok((observation, _)) => {
+            let reason = match observation.state {
+                Some(BrokerConnectionState::Connected) => None,
+                Some(BrokerConnectionState::Disconnected) => Some(HealthReason::Disconnected),
+                Some(BrokerConnectionState::Pending) => Some(HealthReason::Pending),
+                None => Some(HealthReason::NotReported),
+            };
+            (Some(observation), reason)
+        }
+        Err(reason) => (None, Some(reason)),
+    };
+    // Re-sanitize what the agent sent, so a Technician that got it wrong still never shows credentials.
+    let target = observation
+        .and_then(|o| o.target.as_deref())
+        .and_then(broker_target);
+    let servers = |t: &str| t.split(',').map(str::to_owned).collect::<BTreeSet<_>>();
+    BrokerHealth {
+        status: status(reason),
+        reason,
+        observed_at: observation.and_then(|o| o.observed_at.clone()),
+        state: observation.and_then(|o| o.state),
+        target_matches: target
+            .as_deref()
+            .zip(configured_target.as_deref())
+            .map(|(t, c)| servers(t) == servers(c)),
+        target,
+        configured_target,
+    }
 }
 
 /// A recorded Tool and whether Orbit can use observed state to settle it.
@@ -387,14 +629,15 @@ impl Desired {
     }
 
     /// Whether `role` matches the node's reported role settings, PKI, runtime set, and (for
-    /// `app-dev`) active Linux Station digest.
+    /// `app-dev`) active Linux Station: a converge cannot advance a node whose Station is
+    /// [`StationRollout::Deferred`] or [`StationRollout::Unknown`] ([`StationRollout::needs_converge`]).
     fn role_matches(&self, role: &str, s: &NodeState) -> bool {
         self.settings_match(s)
             && (role != "app-dev"
                 || self
                     .station
                     .as_deref()
-                    .is_none_or(|expected| s.station.as_deref() == Some(expected)))
+                    .is_none_or(|expected| !station_rollout(expected, Some(s)).needs_converge()))
     }
 
     fn fleet_root_ca_hashes<'a>(
@@ -458,6 +701,110 @@ pub async fn station_digest(node: &db::Node) -> db::Result<Option<String>> {
     Ok(active
         .and_then(|record| record.station_identity())
         .map(|identity| identity.digest()))
+}
+
+/// Where one `app-dev` node stands against Hub's active Linux Station, from its fresh report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StationRollout {
+    /// No fresh report, or the report cannot show the Station: the host install could not be read,
+    /// or a newer Technician reported a state this build does not know.
+    Unknown,
+    /// No Station is installed on the host.
+    Missing,
+    /// The host verified, installed or runs a Station other than the active one, or a running
+    /// Instance's Conn Server was last reconciled against another host release.
+    Outdated,
+    /// The host install is corrupt, or reconciling a running Instance's Conn Server failed.
+    Failed,
+    /// The host runs the active Station, but a running Instance's Conn Server waits for its
+    /// active turns to end (or for a working turn probe) before an idle restart onto it.
+    Deferred,
+    /// The host verified and runs the active Station, and no running Instance waits on it. A
+    /// Technician that reports no [`orbit_proto::station::StationObservation`] is current once its
+    /// verified digest matches.
+    Current,
+}
+
+impl StationRollout {
+    /// The word the rollout report and logs use.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Missing => "missing",
+            Self::Outdated => "outdated",
+            Self::Failed => "failed",
+            Self::Deferred => "deferred",
+            Self::Current => "current",
+        }
+    }
+
+    /// Whether a scoped `app-dev` converge can advance the node. A deferred Conn Server restarts
+    /// on the Technician's own idle sweep, never on a converge, and an unreadable install gives a
+    /// converge nothing to compare.
+    #[must_use]
+    pub fn needs_converge(self) -> bool {
+        matches!(self, Self::Missing | Self::Outdated | Self::Failed)
+    }
+}
+
+/// Classifies `observed` (a fresh report, or `None`) against the active Station digest `target`
+/// ([`orbit_proto::station::StationIdentity::digest`]).
+///
+/// [`NodeState::station`] stays the source of the verified identity; the optional
+/// [`NodeState::station_observation`] adds what the host actually runs and each running
+/// Instance's outcome. An older Technician omits it and is judged by the digest alone.
+#[must_use]
+pub fn station_rollout(target: &str, observed: Option<&NodeState>) -> StationRollout {
+    use orbit_proto::station::{InstanceStationState, StationInstall};
+
+    let Some(state) = observed else {
+        return StationRollout::Unknown;
+    };
+    let verified = state.station.as_deref() == Some(target);
+    let Some(observation) = state.station_observation.as_ref() else {
+        return if verified {
+            StationRollout::Current
+        } else if state.station.is_none() {
+            StationRollout::Missing
+        } else {
+            StationRollout::Outdated
+        };
+    };
+    match observation.install {
+        StationInstall::Missing => return StationRollout::Missing,
+        StationInstall::Corrupt => return StationRollout::Failed,
+        _ if !verified => return StationRollout::Outdated,
+        StationInstall::Unavailable | StationInstall::Unknown => return StationRollout::Unknown,
+        StationInstall::Mismatched => return StationRollout::Outdated,
+        StationInstall::Current => {}
+    }
+    let instances = observation.instances.values();
+    if instances
+        .clone()
+        .any(|i| i.state == InstanceStationState::Failed)
+    {
+        return StationRollout::Failed;
+    }
+    // An outcome recorded against another host release predates the active Station.
+    if instances.clone().any(|i| {
+        i.target
+            .as_ref()
+            .is_some_and(|t| observation.active.as_ref() != Some(t))
+    }) {
+        return StationRollout::Outdated;
+    }
+    if instances.clone().any(|i| i.state.is_deferred()) {
+        return StationRollout::Deferred;
+    }
+    if instances
+        .clone()
+        .any(|i| i.state == InstanceStationState::Unknown)
+    {
+        return StationRollout::Unknown;
+    }
+    StationRollout::Current
 }
 
 /// What a node should have now: every assigned role that is not being removed, and every Tool
@@ -849,6 +1196,8 @@ mod tests {
             time: None,
             dns: None,
             wireguard_peer: None,
+            wireguard: None,
+            broker: None,
             instance_power: Default::default(),
             node: "n1".into(),
             observed_at: Utc::now(),
@@ -865,6 +1214,7 @@ mod tests {
             pki: None,
             runtimes: None,
             station: None,
+            station_observation: None,
             bridge_address: None,
             apt_repositories: Default::default(),
             firewall: None,
@@ -917,6 +1267,7 @@ mod tests {
         let knowing = Desired {
             agent_roles: KnownRoles {
                 known_roles: Some(vec!["vpn".into(), "dns".into()]),
+                capabilities: Vec::new(),
             },
             ..desired.clone()
         };
@@ -1359,12 +1710,512 @@ mod tests {
                 .all(|item| item.matches)
         );
 
-        // 4. NodeStates::reported_station_digests collects digests across known nodes.
+        // 4. A matching digest with a deferred Instance needs no converge: the Technician restarts
+        //    it when idle. A failed Instance restart or a host running another release does.
+        use orbit_proto::station::{
+            InstanceStation, InstanceStationState, StationInstall, StationObservation,
+        };
+        let release = "1".repeat(64);
+        let older_release = "2".repeat(64);
+        let with_instance = |install, active: &str, state, target: &str| StationObservation {
+            install,
+            active: Some(active.to_owned()),
+            instances: BTreeMap::from([(
+                7,
+                InstanceStation {
+                    state,
+                    target: Some(target.to_owned()),
+                },
+            )]),
+        };
+        state.station_observation = Some(with_instance(
+            StationInstall::Current,
+            &release,
+            InstanceStationState::DeferredBusy,
+            &release,
+        ));
+        assert!(plan(&with_station, Some(&state), None, false).is_empty());
+        for drifted in [
+            with_instance(
+                StationInstall::Current,
+                &release,
+                InstanceStationState::Failed,
+                &release,
+            ),
+            with_instance(
+                StationInstall::Mismatched,
+                &older_release,
+                InstanceStationState::Current,
+                &older_release,
+            ),
+        ] {
+            state.station_observation = Some(drifted);
+            assert_eq!(
+                plan(&with_station, Some(&state), None, false).roles,
+                vec!["app-dev"]
+            );
+        }
+
+        // 5. NodeStates collects digests and actual host releases across known nodes.
+        state.station_observation = Some(with_instance(
+            StationInstall::Current,
+            &release,
+            InstanceStationState::DeferredBusy,
+            &older_release,
+        ));
         let states = NodeStates::default();
         states.record(state, Utc::now());
         assert_eq!(
             states.reported_station_digests(),
             BTreeSet::from([desired_digest])
         );
+        assert_eq!(
+            states.reported_station_releases(),
+            BTreeSet::from([release, older_release])
+        );
+    }
+
+    #[test]
+    fn station_rollout_separates_missing_outdated_deferred_failed_current_and_unknown() {
+        use orbit_proto::station::{
+            InstanceStation, InstanceStationState as I, StationInstall as H, StationObservation,
+        };
+
+        let target = "t".repeat(64);
+        let release = "1".repeat(64);
+        let older = "2".repeat(64);
+        let classify = |station: Option<&str>, observation: Option<StationObservation>| {
+            let mut state = observed();
+            state.station = station.map(str::to_owned);
+            state.station_observation = observation;
+            station_rollout(&target, Some(&state))
+        };
+        let host = |install, active: Option<&str>, instances: &[(I, Option<&str>)]| {
+            Some(StationObservation {
+                install,
+                active: active.map(str::to_owned),
+                instances: instances
+                    .iter()
+                    .enumerate()
+                    .map(|(id, (state, t))| {
+                        (
+                            id as u64,
+                            InstanceStation {
+                                state: *state,
+                                target: t.map(str::to_owned),
+                            },
+                        )
+                    })
+                    .collect(),
+            })
+        };
+        let t = Some(target.as_str());
+        let r = Some(release.as_str());
+
+        // No fresh report.
+        assert_eq!(station_rollout(&target, None), StationRollout::Unknown);
+        // Older Technicians: the verified digest alone.
+        assert_eq!(classify(t, None), StationRollout::Current);
+        assert_eq!(classify(None, None), StationRollout::Missing);
+        assert_eq!(classify(Some("other"), None), StationRollout::Outdated);
+        // Host install states.
+        assert_eq!(
+            classify(None, host(H::Missing, None, &[])),
+            StationRollout::Missing
+        );
+        assert_eq!(
+            classify(t, host(H::Corrupt, None, &[])),
+            StationRollout::Failed
+        );
+        assert_eq!(
+            classify(t, host(H::Mismatched, r, &[])),
+            StationRollout::Outdated
+        );
+        assert_eq!(
+            classify(Some("other"), host(H::Current, r, &[])),
+            StationRollout::Outdated
+        );
+        assert_eq!(
+            classify(t, host(H::Unavailable, None, &[])),
+            StationRollout::Unknown
+        );
+        assert_eq!(
+            classify(t, host(H::Unknown, r, &[])),
+            StationRollout::Unknown
+        );
+        // An unreadable host whose verified digest is not the target still needs a converge.
+        assert_eq!(
+            classify(Some("other"), host(H::Unavailable, None, &[])),
+            StationRollout::Outdated
+        );
+        assert_eq!(
+            classify(t, host(H::Current, r, &[])),
+            StationRollout::Current
+        );
+        // Instances.
+        assert_eq!(
+            classify(
+                t,
+                host(H::Current, r, &[(I::Current, r), (I::DeferredBusy, r)])
+            ),
+            StationRollout::Deferred
+        );
+        assert_eq!(
+            classify(t, host(H::Current, r, &[(I::DeferredProbeFailed, r)])),
+            StationRollout::Deferred
+        );
+        assert_eq!(
+            classify(
+                t,
+                host(H::Current, r, &[(I::DeferredBusy, r), (I::Failed, r)])
+            ),
+            StationRollout::Failed
+        );
+        assert_eq!(
+            classify(
+                t,
+                host(H::Current, r, &[(I::Current, Some(older.as_str()))])
+            ),
+            StationRollout::Outdated
+        );
+        assert_eq!(
+            classify(t, host(H::Current, r, &[(I::Unknown, r)])),
+            StationRollout::Unknown
+        );
+        assert_eq!(
+            classify(
+                t,
+                host(H::Current, r, &[(I::Current, r), (I::Current, None)])
+            ),
+            StationRollout::Current
+        );
+
+        assert!(StationRollout::Missing.needs_converge());
+        assert!(StationRollout::Outdated.needs_converge());
+        assert!(StationRollout::Failed.needs_converge());
+        assert!(!StationRollout::Deferred.needs_converge());
+        assert!(!StationRollout::Unknown.needs_converge());
+        assert!(!StationRollout::Current.needs_converge());
+    }
+
+    fn managed_node() -> db::Node {
+        db::Node {
+            name: "n1".into(),
+            host: "n1".into(),
+            version: None,
+            created_at: Utc::now(),
+            roles: vec![],
+            nats_key: None,
+            seal_key: Some("seal".into()),
+            platform: "linux".into(),
+            wireguard_public_key: None,
+            wireguard_ip: None,
+            lan_ip: None,
+            dns_server_override: None,
+            agent: true,
+            settings: Default::default(),
+        }
+    }
+
+    fn rfc3339(at: DateTime<Utc>) -> String {
+        at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    }
+
+    /// A report sampled at `now` with a hub-like WireGuard device (one live peer, one expired, one that never
+    /// completed a handshake) and a connected broker.
+    fn network_report(now: DateTime<Utc>) -> NodeState {
+        use orbit_proto::state::WireGuardPeerObservation;
+        let peer =
+            |key: &str, handshake: Option<DateTime<Utc>>, rx: u64| WireGuardPeerObservation {
+                public_key: key.into(),
+                last_handshake_at: handshake.map(rfc3339),
+                rx_bytes: Some(rx),
+                tx_bytes: Some(rx * 2),
+            };
+        let mut report = observed();
+        report.observed_at = now;
+        report.wireguard = Some(WireGuardObservation {
+            interface: Some("orbit".into()),
+            interface_state: Some(WireGuardInterfaceState::Up),
+            peers: Some(vec![
+                peer("AAAA", Some(now - TimeDelta::seconds(30)), 10),
+                peer("BBBB", Some(now - TimeDelta::seconds(600)), 20),
+                peer("CCCC", None, 0),
+            ]),
+            observed_at: Some(rfc3339(now)),
+        });
+        report.broker = Some(BrokerObservation {
+            state: Some(BrokerConnectionState::Connected),
+            target: Some("nats://10.6.0.1:4222".into()),
+            observed_at: Some(rfc3339(now)),
+        });
+        report
+    }
+
+    const CONFIGURED: &str = "nats://10.6.0.1:4222";
+
+    #[test]
+    fn wireguard_health_reads_every_peer_and_the_tunnel() {
+        let now = Utc::now();
+        let node = managed_node();
+        let mut report = network_report(now);
+        let health = wireguard_health(&node, Liveness::Online, Some(&report));
+        assert_eq!((health.status, health.reason), (HealthStatus::Ok, None));
+        let peers = health.peers.unwrap();
+        let read: Vec<_> = peers.iter().map(|p| (p.status, p.reason)).collect();
+        assert_eq!(
+            read,
+            [
+                (HealthStatus::Ok, None),
+                (HealthStatus::Failing, Some(HealthReason::HandshakeExpired)),
+                (HealthStatus::Unknown, Some(HealthReason::NoHandshake)),
+            ]
+        );
+        assert_eq!(peers[0].rx_bytes, Some(10));
+
+        // Every completed handshake expired: measured. No handshake at all: unknown.
+        let wg = report.wireguard.as_mut().unwrap();
+        wg.peers.as_mut().unwrap().remove(0);
+        let health = wireguard_health(&node, Liveness::Online, Some(&report));
+        assert_eq!(
+            (health.status, health.reason),
+            (HealthStatus::Failing, Some(HealthReason::HandshakeExpired))
+        );
+        let wg = report.wireguard.as_mut().unwrap();
+        wg.peers.as_mut().unwrap().remove(0);
+        let health = wireguard_health(&node, Liveness::Online, Some(&report));
+        assert_eq!(
+            (health.status, health.reason),
+            (HealthStatus::Unknown, Some(HealthReason::NoHandshake))
+        );
+        report.wireguard.as_mut().unwrap().peers = Some(vec![]);
+        let health = wireguard_health(&node, Liveness::Online, Some(&report));
+        assert_eq!(health.reason, Some(HealthReason::NoPeers));
+        assert_eq!(health.status, HealthStatus::Unknown);
+
+        // An interface that is missing, down or unreadable is unknown, never a failure.
+        for state in [
+            Some(WireGuardInterfaceState::Missing),
+            Some(WireGuardInterfaceState::Down),
+            None,
+        ] {
+            let wg = report.wireguard.as_mut().unwrap();
+            wg.interface_state = state;
+            wg.peers = None;
+            let health = wireguard_health(&node, Liveness::Online, Some(&report));
+            assert_eq!(
+                (health.status, health.reason),
+                (
+                    HealthStatus::Unknown,
+                    Some(HealthReason::InterfaceUnavailable)
+                ),
+                "{state:?}"
+            );
+            assert_eq!(health.interface_state, state);
+        }
+    }
+
+    #[test]
+    fn missing_or_expired_evidence_is_unknown_not_failure() {
+        let now = Utc::now();
+        let node = managed_node();
+        let mut disconnected = network_report(now);
+        disconnected.broker.as_mut().unwrap().state = Some(BrokerConnectionState::Disconnected);
+        disconnected
+            .wireguard
+            .as_mut()
+            .unwrap()
+            .peers
+            .as_mut()
+            .unwrap()
+            .remove(0);
+
+        // Fresh evidence of a lost broker and expired handshakes is measured.
+        let broker = broker_health(&node, Liveness::Online, Some(&disconnected), CONFIGURED);
+        assert_eq!(
+            (broker.status, broker.reason),
+            (HealthStatus::Failing, Some(HealthReason::Disconnected))
+        );
+        let mut pending = disconnected.clone();
+        pending.broker.as_mut().unwrap().state = Some(BrokerConnectionState::Pending);
+        let broker = broker_health(&node, Liveness::Online, Some(&pending), CONFIGURED);
+        assert_eq!(broker.reason, Some(HealthReason::Pending));
+        assert_eq!(broker.status, HealthStatus::Failing);
+
+        // The same report behind an expired heartbeat, a missing report or an agentless node is unknown.
+        let mut agentless = node.clone();
+        agentless.agent = false;
+        let offline = Liveness::Offline { since: Some(now) };
+        for (node, liveness, report, reason) in [
+            (&node, offline, Some(&disconnected), HealthReason::Offline),
+            (
+                &node,
+                Liveness::NotSeen,
+                Some(&disconnected),
+                HealthReason::Offline,
+            ),
+            (&node, Liveness::Online, None, HealthReason::NoReport),
+            (
+                &agentless,
+                Liveness::Agentless,
+                Some(&disconnected),
+                HealthReason::Agentless,
+            ),
+        ] {
+            let broker = broker_health(node, liveness, report, CONFIGURED);
+            let wireguard = wireguard_health(node, liveness, report);
+            for (status, got, observed_at) in [
+                (broker.status, broker.reason, broker.observed_at.clone()),
+                (
+                    wireguard.status,
+                    wireguard.reason,
+                    wireguard.observed_at.clone(),
+                ),
+            ] {
+                assert_eq!(
+                    (status, got),
+                    (HealthStatus::Unknown, Some(reason)),
+                    "{liveness:?}"
+                );
+                assert_eq!(observed_at, None);
+            }
+            assert_eq!(
+                broker.state, None,
+                "a stale state is never shown as current"
+            );
+            assert_eq!(wireguard.peers, None);
+            assert_eq!(broker.configured_target.as_deref(), Some(CONFIGURED));
+        }
+
+        // An observation sampled long before its report is stale: unknown.
+        let mut stale = disconnected.clone();
+        let old = rfc3339(now - TimeDelta::seconds(STATE_FRESH_SECS));
+        stale.broker.as_mut().unwrap().observed_at = Some(old.clone());
+        stale.wireguard.as_mut().unwrap().observed_at = Some(old);
+        let broker = broker_health(&node, Liveness::Online, Some(&stale), CONFIGURED);
+        let wireguard = wireguard_health(&node, Liveness::Online, Some(&stale));
+        assert_eq!(broker.reason, Some(HealthReason::StaleObservation));
+        assert_eq!(wireguard.reason, Some(HealthReason::StaleObservation));
+        assert_eq!(broker.status, HealthStatus::Unknown);
+        assert_eq!(wireguard.status, HealthStatus::Unknown);
+    }
+
+    #[test]
+    fn reports_from_older_technicians_are_unknown() {
+        let node = managed_node();
+        let legacy: NodeState = serde_json::from_value(serde_json::json!({
+            "node": "n1", "observed_at": Utc::now(), "roles": {}, "tools": {}, "settings": ""
+        }))
+        .unwrap();
+        let broker = broker_health(&node, Liveness::Online, Some(&legacy), CONFIGURED);
+        let wireguard = wireguard_health(&node, Liveness::Online, Some(&legacy));
+        assert_eq!(broker.reason, Some(HealthReason::NotReported));
+        assert_eq!(wireguard.reason, Some(HealthReason::NotReported));
+        assert_eq!(broker.status, HealthStatus::Unknown);
+        assert_eq!(wireguard.status, HealthStatus::Unknown);
+        assert_eq!(broker.target_matches, None);
+        // The wire spelling the Node API uses.
+        assert_eq!(
+            serde_json::to_value(&broker).unwrap()["reason"],
+            "not_reported"
+        );
+    }
+
+    #[test]
+    fn broker_targets_compare_without_credentials() {
+        let now = Utc::now();
+        let node = managed_node();
+        let mut report = network_report(now);
+        let configured = "nats://hub:sekret-pass@10.6.0.1:4222/sekret?token=sekret";
+        let health = broker_health(&node, Liveness::Online, Some(&report), configured);
+        assert_eq!((health.status, health.reason), (HealthStatus::Ok, None));
+        assert_eq!(health.configured_target.as_deref(), Some(CONFIGURED));
+        assert_eq!(health.target_matches, Some(true));
+
+        // A Technician that sent credentials anyway never gets them shown.
+        report.broker.as_mut().unwrap().target =
+            Some("tls://node:SUAsekretseed@10.9.0.2:4443, nats://10.6.0.1:4222".into());
+        let health = broker_health(&node, Liveness::Online, Some(&report), configured);
+        assert_eq!(
+            health.target.as_deref(),
+            Some("tls://10.9.0.2:4443,nats://10.6.0.1:4222")
+        );
+        let wire = serde_json::to_string(&health).unwrap();
+        assert!(!wire.contains("sekret"), "{wire}");
+        // Another broker, as during a hub switch, is shown but is not a failure.
+        assert_eq!(health.target_matches, Some(false));
+        assert_eq!(health.status, HealthStatus::Ok);
+        // The same servers in another order match.
+        report.broker.as_mut().unwrap().target = Some("nats://b:4222,nats://a:4222".into());
+        let health = broker_health(
+            &node,
+            Liveness::Online,
+            Some(&report),
+            "nats://a:4222,nats://b:4222",
+        );
+        assert_eq!(health.target_matches, Some(true));
+        assert_eq!(broker_target("http://sekret@x:1"), None);
+    }
+
+    #[test]
+    fn network_health_never_enters_drift_and_only_facts_move_updates() {
+        let now = Utc::now();
+        let desired = desired();
+        let mut failing = network_report(now);
+        failing.broker.as_mut().unwrap().state = Some(BrokerConnectionState::Disconnected);
+        let wg = failing.wireguard.as_mut().unwrap();
+        wg.interface_state = Some(WireGuardInterfaceState::Down);
+        wg.peers = None;
+        let mut without = failing.clone();
+        without.broker = None;
+        without.wireguard = None;
+        let with_items = items(&desired, Some(&failing));
+        assert_eq!(
+            serde_json::to_value(&with_items).unwrap(),
+            serde_json::to_value(items(&desired, Some(&without))).unwrap()
+        );
+        assert_eq!(
+            health(Liveness::Online, &with_items),
+            health(Liveness::Online, &items(&desired, Some(&without)))
+        );
+        assert_eq!(
+            serde_json::to_value(plan(&desired, Some(&failing), None, false)).unwrap(),
+            serde_json::to_value(plan(&desired, Some(&without), None, false)).unwrap()
+        );
+
+        let states = NodeStates::default();
+        let report = network_report(now);
+        assert!(states.record(report.clone(), now));
+        // Advancing counters, renewed handshakes and sampling times are no change.
+        let later = now + TimeDelta::seconds(30);
+        let mut keepalive = network_report(later);
+        keepalive
+            .wireguard
+            .as_mut()
+            .unwrap()
+            .peers
+            .as_mut()
+            .unwrap()[0]
+            .rx_bytes = Some(99_000);
+        keepalive
+            .wireguard
+            .as_mut()
+            .unwrap()
+            .peers
+            .as_mut()
+            .unwrap()[1]
+            .last_handshake_at = report.wireguard.as_ref().unwrap().peers.as_ref().unwrap()[1]
+            .last_handshake_at
+            .clone();
+        assert!(!states.record(keepalive.clone(), later));
+        // A live handshake that expires, or a broker that disconnects, is.
+        let much_later = later + TimeDelta::seconds(HANDSHAKE_LIFETIME_SECS);
+        let mut expired = keepalive.clone();
+        expired.observed_at = much_later;
+        expired.wireguard.as_mut().unwrap().observed_at = Some(rfc3339(much_later));
+        assert!(states.record(expired.clone(), much_later));
+        let mut lost = expired;
+        lost.broker.as_mut().unwrap().state = Some(BrokerConnectionState::Disconnected);
+        assert!(states.record(lost, much_later));
     }
 }

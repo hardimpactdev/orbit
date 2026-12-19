@@ -786,7 +786,13 @@ async fn update_node(
             "disconnecting the node's NATS connections after rename failed"
         );
     }
-    if key.is_some() || address.is_some() || name.is_some() {
+    // The `dns` holder's `lan_ip` is a listen address of the private DNS: a change or a clear republishes it.
+    let dns_lan_changed = lan_ip.is_some()
+        && current
+            .roles
+            .iter()
+            .any(|r| r.role == "dns" && r.status == "active");
+    if key.is_some() || address.is_some() || name.is_some() || dns_lan_changed {
         crate::vpn::refresh(state).await;
     }
     let resolver_converge = match resolver {

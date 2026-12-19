@@ -73,6 +73,7 @@ mod file_icon_shots;
 pub(crate) mod header;
 #[cfg(feature = "panel-web-toolbar")]
 use conn_panel_web_toolbar as web_toolbar;
+pub(crate) mod mission_control;
 mod task_agent_overlay;
 pub(crate) use conn_panel_terminal as terminal;
 pub(crate) use conn_panel_terminal::target as terminal_target;
@@ -105,6 +106,7 @@ use self::device::DevicePanel;
 use self::diff::DiffPanel;
 use self::files::FilesPanel;
 use self::header::{PanelHeaderCallbacks, PanelHeaderProps, render_panel_header};
+use self::mission_control::{MissionControlFleet, MissionControlSection};
 use self::task_agent_overlay::{
     TaskAgentOverlayCallbacks, TaskAgentOverlayState, render_task_agent_overlay,
 };
@@ -158,6 +160,13 @@ pub(crate) fn surface_addon_id(tab: &RightPanelTab) -> Option<&str> {
         RightPanelTab::Addon(id) => id.as_str(),
         _ => return None,
     })
+}
+
+/// Whether `tabs` holds a tab that shows web panel `id`.
+fn addon_tab_open(tabs: &RightPanelTabs, id: &str) -> bool {
+    tabs.tabs().iter().any(
+        |surface| matches!(surface, PanelSurface::Kind(tab) if surface_addon_id(tab) == Some(id)),
+    )
 }
 
 /// True when the profile hides the web panel `tab` shows: the tab leaves the menu, its shortcut
@@ -237,6 +246,10 @@ pub(crate) enum RightPanelEvent {
     },
     /// The Tasks panel's agent page closed.
     CloseTaskAgent,
+    /// A page asked Mission Control's Fleet to show an Instance (`openFleetInstance`) and the
+    /// panel already selected it. The shell shows the Mission Control tab and nothing else: no
+    /// connect, wake or Hub change.
+    ShowFleet,
     /// A browser tab's title changed, so the tab strip shows it.
     BrowserTitleChanged,
     /// A browser tab committed a new address, so its thread's saved layout follows.
@@ -320,6 +333,8 @@ mod toolbar_source_tests {
 /// hundred MB) and its last frame in the sprite atlas. Six covers a few threads with a tab or
 /// two each, the usual working set, and caps the worst case near a couple of GB.
 const MAX_PARKED_BROWSERS: usize = 6;
+/// Idle web pages kept for threads not on screen that have no tab open for them (pages an
+/// agent mounted). An open panel's page never counts and is never released here.
 const MAX_PARKED_WEB_PANELS: usize = 8;
 
 #[cfg(test)]
@@ -455,6 +470,15 @@ pub struct RightPanel {
     selected_task_id: Option<i64>,
     /// Pending task id not yet sent to a mounted `tasks-addon` host.
     pending_open_task_id: Option<i64>,
+    /// Mission Control's shown section. Fleet hides the Work page without dropping it.
+    mission_control_section: MissionControlSection,
+    /// The native Fleet view's Hub inventory.
+    mission_control_fleet: MissionControlFleet,
+    /// The Hub Instance highlighted in Fleet. Selecting never connects, wakes or changes it.
+    fleet_selected_instance: Option<i64>,
+    /// A Hub Instance a page asked Fleet to show (`openFleetInstance`) that the inventory does not
+    /// list yet. The next Hub read that lists it selects it; until then Fleet says so.
+    fleet_requested_instance: Option<i64>,
     /// Tracks whether the Pull Requests inbox tab has been rendered at least once.
     pull_requests_opened: bool,
     /// Last view mode synced to `pull-request-addon` (`detail` vs `inbox`), so switching
@@ -692,6 +716,10 @@ impl RightPanel {
             task_agent_overlay: None,
             selected_task_id: None,
             pending_open_task_id: None,
+            mission_control_section: MissionControlSection::default(),
+            mission_control_fleet: MissionControlFleet::default(),
+            fleet_selected_instance: None,
+            fleet_requested_instance: None,
             pull_requests_opened: false,
             pr_addon_last_mode: None,
             pending_pr_command: None,
@@ -1571,6 +1599,11 @@ impl RightPanel {
     }
 
     #[cfg(test)]
+    pub(crate) fn owner_for_test(&self) -> Option<&conn_state::PanelOwner> {
+        self.owner.as_ref()
+    }
+
+    #[cfg(test)]
     pub(crate) fn parked_addon_host_for_test(
         &self,
         owner: &conn_state::PanelOwner,
@@ -1822,7 +1855,7 @@ impl RightPanel {
             )
         });
         let visible = self.surface_visible
-            && !(id == addons::TASKS_ADDON_ID && self.task_agent_overlay.is_some())
+            && !(id == addons::TASKS_ADDON_ID && self.tasks_page_covered())
             && (matches!(&self.tab, RightPanelTab::Addon(active_id) if active_id == id)
                 || (self.tab == RightPanelTab::Api && id == addons::API_CLIENT_ADDON_ID)
                 || (self.tab == RightPanelTab::Mcp && id == addons::MCP_ADDON_ID)
@@ -2114,23 +2147,27 @@ impl RightPanel {
         Ok(host)
     }
 
+    /// Releases the least recently used idle pages mounted only for agents, above
+    /// [`MAX_PARKED_WEB_PANELS`]. A page whose panel has a tab open in its thread stays: it is
+    /// open, only hidden, and keeps running until its tab closes.
     pub(crate) fn trim_parked_web_panels(&mut self, cx: &mut App) {
-        let count = self
-            .parked_web_panels
-            .values()
-            .map(HashMap::len)
-            .sum::<usize>();
-        let excess = count.saturating_sub(MAX_PARKED_WEB_PANELS);
+        let disposable = || {
+            self.parked_web_panels.iter().flat_map(|(owner, pages)| {
+                pages
+                    .iter()
+                    .filter(|(_, host)| !host.read(cx).tab_open())
+                    .map(move |(tab, host)| (owner, tab, host))
+            })
+        };
+        let excess = disposable().count().saturating_sub(MAX_PARKED_WEB_PANELS);
         if excess == 0 {
             return;
         }
         let mut idle = Vec::new();
-        for (owner, pages) in &self.parked_web_panels {
-            for (tab, host) in pages {
-                let page = host.read(cx);
-                if !page.busy() {
-                    idle.push((page.last_use(), owner.clone(), tab.clone()));
-                }
+        for (owner, tab, host) in disposable() {
+            let page = host.read(cx);
+            if !page.busy() {
+                idle.push((page.last_use(), owner.clone(), tab.clone()));
             }
         }
         idle.sort_unstable_by_key(|entry| entry.0);
@@ -2168,15 +2205,21 @@ impl RightPanel {
         self.pending_pr_command = None;
         self.pr_addon_last_mode = None;
         self.in_flight_pr_transition = None;
-        self.tabs = RightPanelTabs::default();
+        // Read the leaving thread's tabs as they go: its open panels park as open and keep
+        // running hidden; pages mounted only for an agent park as disposable.
+        let open_tabs = std::mem::take(&mut self.tabs);
         let mut pages = HashMap::new();
         pages.extend(
             self.addon_hosts
                 .drain()
                 .map(|(id, host)| (RightPanelTab::Addon(id), host)),
         );
-        for host in pages.values() {
-            host.update(cx, |page, cx| page.set_visible(false, cx));
+        for (tab, host) in &pages {
+            let open = surface_addon_id(tab).is_some_and(|id| addon_tab_open(&open_tabs, id));
+            host.update(cx, |page, cx| {
+                page.set_tab_open(open);
+                page.set_visible(false, cx);
+            });
         }
         if let Some(owner) = &self.owner
             && !pages.is_empty()
@@ -2910,6 +2953,7 @@ impl RightPanel {
     /// Shows one Orbit task's detail in the Tasks web panel via WebMCP. The caller selects the Tasks tab.
     pub fn open_task(&mut self, task_id: i64, cx: &mut Context<'_, Self>) {
         self.selected_task_id = Some(task_id);
+        self.mission_control_section = MissionControlSection::Work;
         if self.task_agent_overlay.take().is_some() {
             cx.emit(RightPanelEvent::CloseTaskAgent);
         }
@@ -2933,6 +2977,97 @@ impl RightPanel {
         }
         self.sync_surface_visibility(cx);
         cx.notify();
+    }
+
+    /// Whether something other than the Work page fills Mission Control: Fleet, or the native
+    /// task-agent overlay. The page stays mounted underneath.
+    fn tasks_page_covered(&self) -> bool {
+        self.task_agent_overlay.is_some()
+            || self.mission_control_section == MissionControlSection::Fleet
+    }
+
+    /// Mission Control's shown section.
+    #[must_use]
+    pub(crate) fn mission_control_section(&self) -> MissionControlSection {
+        self.mission_control_section
+    }
+
+    /// Shows `section` of Mission Control. Work keeps its route and selected task; Fleet only
+    /// reads the Hub inventory. The caller selects the Tasks tab.
+    pub(crate) fn set_mission_control_section(
+        &mut self,
+        section: MissionControlSection,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.mission_control_section == section {
+            return;
+        }
+        self.mission_control_section = section;
+        self.sync_surface_visibility(cx);
+        cx.notify();
+    }
+
+    /// Replaces the Fleet view's Hub inventory. A highlighted Instance the Hub no longer lists
+    /// loses its highlight.
+    pub(crate) fn set_mission_control_fleet(
+        &mut self,
+        fleet: MissionControlFleet,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.mission_control_fleet == fleet {
+            return;
+        }
+        if self
+            .fleet_selected_instance
+            .is_some_and(|id| fleet.instance(id).is_none())
+        {
+            self.fleet_selected_instance = None;
+        }
+        if let Some(id) = self
+            .fleet_requested_instance
+            .filter(|&id| fleet.instance(id).is_some())
+        {
+            self.fleet_selected_instance = Some(id);
+            self.fleet_requested_instance = None;
+        }
+        self.mission_control_fleet = fleet;
+        cx.notify();
+    }
+
+    /// Highlights Hub Instance `instance_id` in Fleet, without connecting, waking or changing it.
+    pub(crate) fn select_fleet_instance(&mut self, instance_id: i64, cx: &mut Context<'_, Self>) {
+        self.fleet_selected_instance = Some(instance_id);
+        self.fleet_requested_instance = None;
+        cx.notify();
+    }
+
+    /// Shows Fleet with Hub Instance `instance_id` selected (`openFleetInstance`). Navigation
+    /// only: it never connects to, wakes or changes the Instance, and reads nothing from the Hub.
+    /// An id the current inventory does not list stays requested: Fleet says it is not listed,
+    /// and a later Hub read that lists it selects it. The caller selects the Tasks tab.
+    pub(crate) fn open_fleet_instance(&mut self, instance_id: i64, cx: &mut Context<'_, Self>) {
+        if self.mission_control_fleet.instance(instance_id).is_some() {
+            self.fleet_selected_instance = Some(instance_id);
+            self.fleet_requested_instance = None;
+        } else {
+            self.fleet_selected_instance = None;
+            self.fleet_requested_instance = Some(instance_id);
+        }
+        self.mission_control_section = MissionControlSection::Fleet;
+        self.sync_surface_visibility(cx);
+        cx.notify();
+    }
+
+    /// The Hub Instance a page asked Fleet to show that the inventory does not list yet.
+    #[must_use]
+    pub(crate) fn fleet_requested_instance(&self) -> Option<i64> {
+        self.fleet_requested_instance
+    }
+
+    /// The Fleet view's inventory and highlighted Instance.
+    #[must_use]
+    pub(crate) fn mission_control_fleet(&self) -> (&MissionControlFleet, Option<i64>) {
+        (&self.mission_control_fleet, self.fleet_selected_instance)
     }
 
     #[cfg(test)]
@@ -3015,7 +3150,7 @@ impl RightPanel {
             let is_tasks = id == addons::TASKS_ADDON_ID;
             let is_pull_request = id == addons::PULL_REQUEST_ADDON_ID;
             let show = self.surface_visible
-                && !(is_tasks && self.task_agent_overlay.is_some())
+                && !(is_tasks && self.tasks_page_covered())
                 && (matches!(&self.tab, RightPanelTab::Addon(active_id) if active_id == id)
                     || (self.tab == RightPanelTab::Api && id == addons::API_CLIENT_ADDON_ID)
                     || (self.tab == RightPanelTab::Mcp && id == addons::MCP_ADDON_ID)
@@ -3899,10 +4034,56 @@ impl RightPanel {
                 cx.emit(RightPanelEvent::CloseTaskAgent);
                 cx.notify();
             }
+            web_host_bridge::HostPanelAction::OpenFleetInstance { instance_id } => {
+                // Re-check what the bridge validated: hot dispatch paths and tests reach here too.
+                if *instance_id <= 0 {
+                    return;
+                }
+                self.open_fleet_instance(*instance_id, cx);
+                cx.emit(RightPanelEvent::ShowFleet);
+            }
             web_host_bridge::HostPanelAction::OpenTab { .. } => {}
         }
     }
+    /// Mission Control: the `Work | Fleet` switch over the shown section.
     fn render_tasks_surface(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let entity = cx.entity();
+        let bar = mission_control::render_section_bar(
+            &self.tokens,
+            self.mission_control_section,
+            Rc::new(move |section, _, cx| {
+                entity.update(cx, |this, cx| this.set_mission_control_section(section, cx));
+            }),
+        );
+        let body = match self.mission_control_section {
+            MissionControlSection::Work => self.render_work_surface(window, cx),
+            MissionControlSection::Fleet => {
+                let entity = cx.entity();
+                mission_control::render_fleet(
+                    &self.tokens,
+                    &self.mission_control_fleet,
+                    self.fleet_selected_instance,
+                    self.fleet_requested_instance,
+                    Rc::new(move |id, _, cx| {
+                        entity.update(cx, |this, cx| this.select_fleet_instance(id, cx));
+                    }),
+                )
+            }
+        };
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .child(bar)
+            .child(div().flex_1().min_h_0().w_full().child(body))
+            .into_any_element()
+    }
+
+    /// Work: the registered `tasks-addon` page, or the task-agent overlay above it.
+    fn render_work_surface(
         &mut self,
         window: &mut Window,
         cx: &mut Context<'_, Self>,

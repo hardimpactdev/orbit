@@ -20,6 +20,21 @@ describe("status fixture", () => {
       expect(html).toContain(`aria-label="${label}"`);
     }
     expect(html).toContain(DISPLAY_STYLE.pr_open.color);
+    // Hub's blockers and evidence on the cards.
+    for (const text of [
+      "Blocked: review limit reached",
+      "Review limit reached: Changes requested three times",
+      "Waiting: node offline",
+      "Not ready: The brief has no Problem section.",
+      "Merge refused: required check lint is failing",
+      "Unknown state: paused",
+      "Waiting for a free node (#2 in queue)",
+    ]) {
+      expect([text, html.includes(text)]).toEqual([text, true]);
+    }
+    expect(html).toMatch(/data-card-blocker=""[^>]*>Asleep</);
+    // Read-only: no lifecycle buttons, even where Hub offers wake.
+    expect(html).not.toMatch(/>\s*(Wake|Start|Cancel|Complete)\s*</);
     expect(html).not.toMatch(/tasks-spin|animate-/);
     const turning = [...html.matchAll(/data-status="([a-z_]+)"[^>]*>(?:(?!data-status).)*?tasks-turn/gs)].map((m) => m[1]);
     expect(turning.length).toBeGreaterThan(0);

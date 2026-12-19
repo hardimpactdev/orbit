@@ -421,8 +421,8 @@ class RealTree(unittest.TestCase):
         self.assertEqual([p for p in problems if not p.startswith("caller")], [])
         c = inventory["counts"]
         self.assertEqual((c["documented"], c["paths"], c["extension"], c["defined_in_rust"], c["historical"]),
-                         (336, 249, 83, 6, 46))
-        self.assertEqual(c["swamp_exercised"], 336)
+                         (339, 252, 85, 6, 46))
+        self.assertEqual(c["swamp_exercised"], 339)
         gaps = sorted(h["id"] for h in inventory["historical"] if h["gap"])
         # 2D-7 removed Station's thread title upload, the last caller of an unserved id.
         self.assertEqual(gaps, [])
@@ -445,7 +445,7 @@ class RealTree(unittest.TestCase):
         self.assertEqual(problems, [])
         k = inventory["counts"]["callers"]
         self.assertEqual((k["shipped_ids"], k["conn_ids"], k["orbit_ids"], k["orbit_local_ids"], k["test_only_ids"],
-                          k["allowlist_arms"]), (55, 51, 4, 2, 0, 46))
+                          k["allowlist_arms"]), (62, 58, 4, 2, 0, 46))
         self.assertEqual(k["unserved"], {"retirement-candidate": 0, "deferred": 0, "repair": 0, "test-only": 0})
         self.assertEqual(k["unserved_historical_gap"], 0)
         self.assertIsNone(k["non_calls"].get("inactive"))
@@ -459,7 +459,9 @@ class RealTree(unittest.TestCase):
         self.assertTrue(all(ops[i]["use"]["in_tree"] == "shipped" for i in armed))
         self.assertEqual(sorted(i for i, o in ops.items() if o["use"]["in_tree"] == "declared"),
                          ["conn-environment-unregister", "operation-cancel"])
-        self.assertEqual(k["no_in_tree_client_ids"], 279)
+        # 8B-1a: annotation:resolve-target has no in-tree client until Commander (8D) and Annotator (8F) call it.
+        self.assertEqual(ops["annotation-resolve-target"]["use"]["in_tree"], "none")
+        self.assertEqual(k["no_in_tree_client_ids"], 275)
         # Every served id without an in-tree client is still reachable outside the tree, and says so.
         for o in ops.values():
             if o["use"]["in_tree"] == "none":
@@ -482,7 +484,7 @@ class CredentialGuard(unittest.TestCase):
     on the introducing PR without fanning out to macOS GPUI builds.
     """
 
-    GUARD_SRC = "conn/apps/gpui/crates/conn-panel-browser/src/api_send_guard.rs"
+    GUARD_SRC = "conn/crates/conn-orbit/src/panels/bridge_guard.rs"
     GUARD_TESTS_SRC = "conn/apps/gpui/crates/conn-panel-browser/src/api_send_guard_tests.rs"
     INTEGER_TOKEN_NAMES = frozenset({
         "tokens",
