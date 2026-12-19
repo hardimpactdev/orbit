@@ -340,8 +340,9 @@ fn vm_candidate(rt: &tokio::runtime::Runtime) -> super::ScreenCandidate {
         label: "mac-vm-1".to_owned(),
         host: Some("studio".to_owned()),
         server_environment_id: Some("env-mac-vm-1".to_owned()),
-        connection,
+        connection: Some(connection),
         current: false,
+        kind: super::ScreenCandidateKind::Instance,
     }
 }
 
@@ -360,12 +361,14 @@ fn lists_mac_vms_and_opens_one_without_device_chrome(cx: &mut TestAppContext) {
         panel.update(cx, |p, cx| {
             p.vm.entries = vec![super::vm_stream::VmEntry {
                 candidate: candidate.clone(),
-                status: conn_client::screen::ScreenStatusResponse {
-                    available: true,
-                    enabled: true,
-                    socket_present: true,
-                    protocol_version: Some(1),
-                },
+                outcome: super::vm_stream::VmProbeOutcome::Usable(
+                    conn_client::screen::ScreenStatusResponse {
+                        available: true,
+                        enabled: true,
+                        socket_present: true,
+                        protocol_version: Some(1),
+                    },
+                ),
             }];
             cx.notify();
         });
@@ -672,4 +675,87 @@ fn the_open_vm_closes_when_its_target_leaves_or_changes(cx: &mut TestAppContext)
     hand(cx, Vec::new());
     assert!(!selected(cx), "a removed VM closes");
     rt.shutdown_background();
+}
+
+#[gpui_kit::test]
+fn find_vms_with_zero_candidates_shows_no_mac_vms_found(cx: &mut TestAppContext) {
+    let (window, panel) = mount(cx);
+    apply(cx, &panel, state("ready", 1));
+    cx.update(|cx| panel.update(cx, |p, cx| p.set_visible(true, cx)));
+
+    // Before clicking Find VMs with zero candidates, the footer offers Find VMs and no empty
+    // card clutters the panel.
+    let before = labels(cx, window);
+    assert!(
+        before.iter().any(|l| l == "Find VMs"),
+        "footer shows Find VMs: {before:?}"
+    );
+    assert!(
+        !before.iter().any(|l| l == "No Mac VMs found on your nodes"),
+        "empty notice stays hidden until Find VMs runs: {before:?}"
+    );
+
+    // Clicking Find VMs with zero candidates ends in the visible empty state.
+    cx.update(|cx| panel.update(cx, |p, cx| p.vm_find(cx)));
+    let after = labels(cx, window);
+    assert!(
+        after.iter().any(|l| l == "Virtual Machines"),
+        "section stays visible after Find VMs: {after:?}"
+    );
+    assert!(
+        after.iter().any(|l| l == "No Mac VMs found on your nodes"),
+        "shows empty state after Find VMs: {after:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn rejected_and_connecting_instances_render_their_short_reasons(cx: &mut TestAppContext) {
+    let (window, panel) = mount(cx);
+    apply(cx, &panel, state("ready", 1));
+    cx.update(|cx| panel.update(cx, |p, cx| p.set_visible(true, cx)));
+    let pending_candidate = |key: &str, label: &str| super::ScreenCandidate {
+        key: key.to_owned(),
+        label: label.to_owned(),
+        host: Some("studio".to_owned()),
+        server_environment_id: Some(key.to_owned()),
+        connection: None,
+        current: false,
+        kind: super::ScreenCandidateKind::Instance,
+    };
+    cx.update(|cx| {
+        panel.update(cx, |p, cx| {
+            p.vm.entries = vec![
+                super::vm_stream::VmEntry {
+                    candidate: pending_candidate("env-connecting", "task-538"),
+                    outcome: super::vm_stream::VmProbeOutcome::Connecting,
+                },
+                super::vm_stream::VmEntry {
+                    candidate: pending_candidate("env-off", "task-539"),
+                    outcome: super::vm_stream::VmProbeOutcome::Rejected(
+                        conn_client::screen::ScreenProbeRejection::ScreenSharingOff,
+                    ),
+                },
+                super::vm_stream::VmEntry {
+                    candidate: pending_candidate("env-unauth", "task-540"),
+                    outcome: super::vm_stream::VmProbeOutcome::Rejected(
+                        conn_client::screen::ScreenProbeRejection::NotAuthorized,
+                    ),
+                },
+            ];
+            cx.notify();
+        });
+    });
+    let shown = labels(cx, window);
+    assert!(
+        shown.iter().any(|l| l == "task-538 · Connecting…"),
+        "{shown:?}"
+    );
+    assert!(
+        shown.iter().any(|l| l == "task-539 · Screen sharing off"),
+        "{shown:?}"
+    );
+    assert!(
+        shown.iter().any(|l| l == "task-540 · Not authorized"),
+        "{shown:?}"
+    );
 }

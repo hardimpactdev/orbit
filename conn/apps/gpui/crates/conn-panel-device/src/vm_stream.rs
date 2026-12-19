@@ -36,8 +36,9 @@ use conn_client::Connection;
 use conn_client::device_hub::{normalize_avcc_to_4byte_lengths, parse_avcc_record};
 use conn_client::screen::{
     KeyPhase, MAX_SCREEN_CLIPBOARD_BYTES, ScreenClientError, ScreenClientEvent,
-    ScreenClientMessage, ScreenCommandSender, ScreenDisplayMode, ScreenServerMessage,
-    ScreenStatusResponse, ScreenTag, ScreenTccStatus, mods,
+    ScreenClientMessage, ScreenCommandSender, ScreenDisplayMode, ScreenProbeOutcome,
+    ScreenProbeRejection, ScreenServerMessage, ScreenStatusResponse, ScreenTag, ScreenTccStatus,
+    mods,
 };
 use conn_video::{SurfaceFrame, VideoToolboxDecoder};
 use gpui_kit::Keystroke;
@@ -146,6 +147,16 @@ pub(super) fn configure_message(
     }
 }
 
+/// Whether a [`ScreenCandidate`] is a host environment (primary server or Orbit Node) or an
+/// Orbit Instance. Rejected rows are shown only for Instances so host nodes like `nick` and
+/// `agent` do not clutter the list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScreenCandidateKind {
+    #[default]
+    Host,
+    Instance,
+}
+
 /// A running environment that may serve a Mac screen.
 #[derive(Clone, Debug)]
 pub struct ScreenCandidate {
@@ -158,51 +169,105 @@ pub struct ScreenCandidate {
     /// probe and every handshake require the server to name it; without it (and without the
     /// connection's own expected environment) nothing is sent.
     pub server_environment_id: Option<String>,
-    /// The environment's own authenticated connection.
-    pub connection: Connection,
+    /// The environment's own authenticated connection, or `None` while the Instance is
+    /// demanded by discovery and still pairing or connecting.
+    pub connection: Option<Connection>,
     /// The connection of the thread that is open.
     pub current: bool,
+    /// Host environment vs Orbit Instance.
+    pub kind: ScreenCandidateKind,
 }
 
 impl ScreenCandidate {
-    /// Whether `other` names the same environment over the same connection.
+    /// Whether `other` names the same environment over the same connection (or both are still
+    /// connecting).
     pub(super) fn same_target(&self, other: &Self) -> bool {
         self.key == other.key
             && self.server_environment_id == other.server_environment_id
-            && self.connection.is_same_connection(&other.connection)
+            && self.kind == other.kind
+            && match (&self.connection, &other.connection) {
+                (Some(a), Some(b)) => a.is_same_connection(b),
+                (None, None) => true,
+                _ => false,
+            }
     }
 }
 
-/// A candidate whose screen is available and enabled.
+/// Outcome of probing one [`ScreenCandidate`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum VmProbeOutcome {
+    /// `GET /api/screen/status` said `available && enabled`: the row opens the screen.
+    Usable(ScreenStatusResponse),
+    /// Demanded by device screen discovery and still pairing or connecting.
+    Connecting,
+    /// `GET /api/screen/status` failed or reported screen sharing off.
+    Rejected(ScreenProbeRejection),
+}
+
+impl VmProbeOutcome {
+    /// Whether the candidate can open a screen stream right now.
+    pub(super) const fn is_usable(&self) -> bool {
+        matches!(self, Self::Usable(_))
+    }
+
+    /// Short status reason shown on non-usable Instance rows.
+    pub(super) const fn reason_label(&self) -> Option<&'static str> {
+        match self {
+            Self::Usable(_) => None,
+            Self::Connecting => Some("Connecting…"),
+            Self::Rejected(rejection) => Some(rejection.label()),
+        }
+    }
+}
+
+/// A probed candidate and its outcome.
 #[derive(Clone, Debug)]
 pub(super) struct VmEntry {
     pub(super) candidate: ScreenCandidate,
-    pub(super) status: ScreenStatusResponse,
+    pub(super) outcome: VmProbeOutcome,
 }
 
-/// Probes every candidate's `GET /api/screen/status` at once and keeps the usable ones,
-/// the open thread's first, then by label.
+/// Probes every candidate's `GET /api/screen/status` at once and returns each usable candidate
+/// plus every Orbit Instance outcome (connecting or rejected). Non-usable host nodes and the
+/// primary server are omitted so they do not clutter the list.
 pub(super) async fn probe_candidates(candidates: Vec<ScreenCandidate>) -> Vec<VmEntry> {
     let probes = candidates.into_iter().map(|candidate| async move {
-        let status = candidate
-            .connection
-            .fetch_screen_status(candidate.server_environment_id.clone())
-            .await;
-        (candidate, status)
+        let outcome = match candidate.connection.as_ref() {
+            None => VmProbeOutcome::Connecting,
+            Some(connection) => {
+                match connection
+                    .probe_screen_status(candidate.server_environment_id.clone())
+                    .await
+                {
+                    ScreenProbeOutcome::Usable(status) => VmProbeOutcome::Usable(status),
+                    ScreenProbeOutcome::Rejected(rejection) => VmProbeOutcome::Rejected(rejection),
+                }
+            }
+        };
+        VmEntry { candidate, outcome }
     });
     let mut entries: Vec<VmEntry> = futures::future::join_all(probes)
         .await
         .into_iter()
-        .filter_map(|(candidate, status)| match status {
-            Ok(status) if status.is_usable() => Some(VmEntry { candidate, status }),
-            _ => None,
+        .filter(|entry| {
+            entry.outcome.is_usable() || entry.candidate.kind == ScreenCandidateKind::Instance
         })
         .collect();
     entries.sort_by(|a, b| {
-        b.candidate
-            .current
-            .cmp(&a.candidate.current)
-            .then_with(|| a.candidate.label.cmp(&b.candidate.label))
+        b.outcome
+            .is_usable()
+            .cmp(&a.outcome.is_usable())
+            .then_with(|| b.candidate.current.cmp(&a.candidate.current))
+            .then_with(|| {
+                matches!(b.outcome, VmProbeOutcome::Connecting)
+                    .cmp(&matches!(a.outcome, VmProbeOutcome::Connecting))
+            })
+            .then_with(|| {
+                a.candidate
+                    .label
+                    .to_ascii_lowercase()
+                    .cmp(&b.candidate.label.to_ascii_lowercase())
+            })
     });
     entries
 }
@@ -419,16 +484,20 @@ pub(super) struct VmStreamReceivers {
     pub(super) events_rx: mpsc::Receiver<VmEvent>,
 }
 
-/// Starts the session for `target` on its connection's runtime.
-pub(super) fn start_vm_stream(target: &ScreenCandidate) -> (VmStreamHandle, VmStreamReceivers) {
+/// Starts the session for `target` on `connection`'s runtime.
+pub(super) fn start_vm_stream(
+    target: &ScreenCandidate,
+    connection: Connection,
+) -> (VmStreamHandle, VmStreamReceivers) {
     let surface_slot = Arc::new(VmFrameSlot::default());
     let (frame_wake_tx, frame_wake_rx) = mpsc::channel(1);
     let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE);
     let commands = Arc::new(Mutex::new(None));
     let cancel = Arc::new(AtomicBool::new(false));
     let wake = Arc::new(Notify::new());
+    let runtime = connection.runtime().clone();
     let session = Session {
-        connection: target.connection.clone(),
+        connection,
         expected: target.server_environment_id.clone(),
         commands: Arc::clone(&commands),
         cancel: Arc::clone(&cancel),
@@ -437,7 +506,7 @@ pub(super) fn start_vm_stream(target: &ScreenCandidate) -> (VmStreamHandle, VmSt
         frame_wake_tx,
         events_tx,
     };
-    let task = target.connection.runtime().spawn(session.run());
+    let task = runtime.spawn(session.run());
     (
         VmStreamHandle {
             key: target.key.clone(),
@@ -1073,15 +1142,16 @@ mod tests {
             label: "x".to_owned(),
             host: None,
             server_environment_id: None,
-            connection,
+            connection: Some(connection.clone()),
             current: false,
+            kind: ScreenCandidateKind::Host,
         };
         assert!(
             rt.block_on(probe_candidates(vec![candidate.clone()]))
                 .is_empty(),
             "no probe without an id"
         );
-        let (_handle, mut receivers) = start_vm_stream(&candidate);
+        let (_handle, mut receivers) = start_vm_stream(&candidate, connection);
         let last = rt.block_on(async {
             let mut last = None;
             while let Ok(Some(event)) =
@@ -1259,5 +1329,208 @@ mod tests {
                 .is_some_and(|m| m.contains("Accessibility") && !m.contains("Recording")),
             "names only the missing grant"
         );
+    }
+
+    #[test]
+    fn probe_candidates_maps_status_and_errors_and_omits_rejected_hosts() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        enum Reply {
+            Response(&'static str, &'static str),
+            Hang,
+        }
+
+        async fn spawn_screen_stub(env_id: &'static str, reply: Reply) -> url::Url {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 4096];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        continue;
+                    };
+                    if n == 0 {
+                        continue;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    if req.starts_with("get /.well-known/t3/environment") {
+                        let body = format!(r#"{{"environmentId":"{env_id}"}}"#);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if req.starts_with("get /api/screen/status") {
+                        match reply {
+                            Reply::Response(status, body) => {
+                                let resp = format!(
+                                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                            }
+                            Reply::Hang => {
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                            }
+                        }
+                    } else {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                }
+            });
+            url::Url::parse(&format!("http://{addr}/")).expect("url")
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+
+        let make_candidate = |key: &str,
+                              label: &str,
+                              kind: ScreenCandidateKind,
+                              url: Option<url::Url>|
+         -> ScreenCandidate {
+            let connection = url.map(|http_base_url| {
+                let (conn, _events) = conn_client::Connection::start(
+                    conn_client::ServerConfig {
+                        http_base_url,
+                        credential: conn_client::Credential::Bearer("tok".to_owned()),
+                    },
+                    rt.handle(),
+                );
+                conn
+            });
+            ScreenCandidate {
+                key: key.to_owned(),
+                label: label.to_owned(),
+                host: Some("studio".to_owned()),
+                server_environment_id: Some(key.to_owned()),
+                connection,
+                current: false,
+                kind,
+            }
+        };
+
+        let entries = rt.block_on(async {
+            let usable_url = spawn_screen_stub(
+                "env-usable",
+                Reply::Response(
+                    "200 OK",
+                    r#"{"available":true,"enabled":true,"socketPresent":true,"protocolVersion":1}"#,
+                ),
+            )
+            .await;
+            let not_found_inst_url =
+                spawn_screen_stub("env-404", Reply::Response("404 Not Found", "{}")).await;
+            let not_found_host_url =
+                spawn_screen_stub("env-host-404", Reply::Response("404 Not Found", "{}")).await;
+            let unauth_url =
+                spawn_screen_stub("env-401", Reply::Response("401 Unauthorized", "{}")).await;
+            let disabled_url = spawn_screen_stub(
+                "env-off",
+                Reply::Response(
+                    "200 OK",
+                    r#"{"available":true,"enabled":false,"socketPresent":false}"#,
+                ),
+            )
+            .await;
+            let timeout_url = spawn_screen_stub("env-timeout", Reply::Hang).await;
+
+            probe_candidates(vec![
+                make_candidate(
+                    "env-usable",
+                    "mac-ready",
+                    ScreenCandidateKind::Instance,
+                    Some(usable_url),
+                ),
+                make_candidate(
+                    "env-404",
+                    "mac-404",
+                    ScreenCandidateKind::Instance,
+                    Some(not_found_inst_url),
+                ),
+                make_candidate(
+                    "env-host-404",
+                    "nick",
+                    ScreenCandidateKind::Host,
+                    Some(not_found_host_url),
+                ),
+                make_candidate(
+                    "env-401",
+                    "mac-401",
+                    ScreenCandidateKind::Instance,
+                    Some(unauth_url),
+                ),
+                make_candidate(
+                    "env-off",
+                    "mac-off",
+                    ScreenCandidateKind::Instance,
+                    Some(disabled_url),
+                ),
+                make_candidate(
+                    "env-timeout",
+                    "mac-timeout",
+                    ScreenCandidateKind::Instance,
+                    Some(timeout_url),
+                ),
+                make_candidate(
+                    "env-connecting",
+                    "mac-connecting",
+                    ScreenCandidateKind::Instance,
+                    None,
+                ),
+            ])
+            .await
+        });
+
+        let by_key: std::collections::HashMap<&str, &VmProbeOutcome> = entries
+            .iter()
+            .map(|e| (e.candidate.key.as_str(), &e.outcome))
+            .collect();
+
+        assert!(
+            !by_key.contains_key("env-host-404"),
+            "rejected host nodes must not clutter the list: {by_key:?}"
+        );
+        assert!(
+            matches!(by_key.get("env-usable"), Some(VmProbeOutcome::Usable(s)) if s.is_usable()),
+            "usable candidate stays usable: {by_key:?}"
+        );
+        assert_eq!(
+            by_key.get("env-404").and_then(|o| o.reason_label()),
+            Some("No screen view")
+        );
+        assert_eq!(
+            by_key.get("env-401").and_then(|o| o.reason_label()),
+            Some("Not authorized")
+        );
+        assert_eq!(
+            by_key.get("env-off").and_then(|o| o.reason_label()),
+            Some("Screen sharing off")
+        );
+        assert_eq!(
+            by_key.get("env-timeout").and_then(|o| o.reason_label()),
+            Some("Timed out")
+        );
+        assert_eq!(
+            by_key.get("env-connecting").and_then(|o| o.reason_label()),
+            Some("Connecting…")
+        );
+        assert_eq!(
+            entries.first().map(|e| e.candidate.key.as_str()),
+            Some("env-usable"),
+            "usable candidates sort first"
+        );
+        rt.shutdown_background();
     }
 }
