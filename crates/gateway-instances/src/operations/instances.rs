@@ -1297,7 +1297,18 @@ async fn deploy_default(
                 // Whether or not the default moved, the agent converged its Processes to the plan.
                 let now = Utc::now();
                 let saved = crate::db::transaction(async |_| {
-                    idb::set_seed(id, &seed, &commit, now).await?;
+                    // A new revision tells every replica to fetch the seed again. A no-op that left the
+                    // stored seed in place must not start a transfer of a snapshot the replicas hold.
+                    let stored = idb::get(id).await?;
+                    let seed_changed = deployed
+                        || out["phases"]["seed"]["state"] == "done"
+                        || stored.as_ref().is_none_or(|s| {
+                            s.seed_snapshot.as_deref() != Some(seed.as_str())
+                                || s.seed_commit.as_deref() != Some(commit.as_str())
+                        });
+                    if seed_changed {
+                        idb::set_seed(id, &seed, &commit, now).await?;
+                    }
                     let removed =
                         jobs::record_result(&plan, jobs::Outcome::Installed(&out["started"]))
                             .await?;
