@@ -1094,6 +1094,7 @@ mod tests {
             "DROP TRIGGER conn_environments_delete_thread_filings".to_owned(),
             "DROP TRIGGER conn_environments_reid_thread_filings".to_owned(),
             "DROP TABLE project_thread_filings".to_owned(),
+            "DROP TABLE annotation_assets".to_owned(),
             "DROP TABLE annotation_requests".to_owned(),
             "DROP TABLE annotation_tombstones".to_owned(),
             "DROP TABLE annotation_project_sequences".to_owned(),
@@ -1603,6 +1604,9 @@ mod tests {
                 "DROP TABLE release_promotion",
                 "DROP TABLE release_manifests",
                 "DELETE FROM migrations WHERE migration = '2026_12_19_000000_release_promotions'",
+                // A Gateway from before annotation screenshots.
+                "DROP TABLE annotation_assets",
+                "DELETE FROM migrations WHERE migration = '2026_12_19_130000_annotation_assets'",
                 // A Gateway from before canonical Hub annotations.
                 "DROP TABLE annotation_requests",
                 "DROP TABLE annotation_tombstones",
