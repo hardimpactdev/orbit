@@ -1,7 +1,7 @@
 sequenceDiagram
   %% command: task:resolve-conflicts
   %% kind: tasks.resolve_conflicts
-  %% internal: the signed events reach Tasks through Factory's webhook routing (`TaskMergeQueue::github_event`, `TaskReviews::conflict_event`) before queue admission and with or without `auto_merge`; Factory reads the pull request (`TaskMergeQueue::conflict_pull`) but never starts a round itself, and its merge queue refuses a conflicted pull request (`tasks.pr_merge.conflict`)
+  %% internal: the signed events reach Tasks through its merge queue (`TaskMergeQueue::github_event`, `TaskReviews::conflict_event`) before queue admission, with or without `auto_merge` and the `factory` extension; the merge queue reads the pull request (`TaskMergeQueue::conflict_pull`) but never starts a round itself, and refuses a conflicted pull request (`tasks.pr_merge.conflict`)
   %% internal: a conflict round is the existing merge round (`merge_round` on the task's workflow, `prepare_task_merge` on the node, one implementer turn, `tasks.check`, a fresh reviewer, `tasks.sync` · `tasks.publish` · `tasks.pr_ready`); this chart adds its admission, its identity and its recovery. It never sets `feedback_base` and is not a `task:request-changes` correction, which stays the path for an approved task held before publication
   %% internal: a round is keyed by task, pull request number, pinned head and pinned base; the key, the Operation that started it, the implementer turn's client request ID and the round's step are saved with the workflow, so a restart, a replay and a racing caller all find the same round
   %% internal: a task instance that sleeps (parked, or put to sleep with `instance:sleep`) or that another Operation holds does not refuse a round: the round is recorded, its first step requests the wake of `task/park-and-wake`, and the end of the wake fetches the pinned base and sends the turn; a wake that fails flags `wake_failed`, keeps the round, and `task:start` or Resolve conflicts requests the wake again
@@ -117,7 +117,7 @@ sequenceDiagram
     alt mergeable unknown
       G--xC: 409 tasks.mergeability_unknown<br/>retryable · no round
       %%> Errors:
-      %%> - GitHub often answers `null` on the first read while it computes mergeability, and may send no event when it is done. Call Resolve conflicts again, or a later relevant event or the Factory's reconciliation tick, every two minutes, checks again; an event that finds it unknown starts nothing and keeps no timer
+      %%> - GitHub often answers `null` on the first read while it computes mergeability, and may send no event when it is done. Call Resolve conflicts again, or a later relevant event or the reconciliation tick, every two minutes, checks again; an event that finds it unknown starts nothing and keeps no timer
       %%> - an event that gets this answer checks again in the background after 2, 4 and 8 seconds, each time under the task lock, and stops at the first other answer; it reads GitHub and runs no CI. A pull request still unknown after the fourth check is logged as a warning for investigation, and nothing else changes
     else mergeable true
       G--xC: 409 tasks.no_conflict<br/>no round

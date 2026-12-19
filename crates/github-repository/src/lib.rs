@@ -17,7 +17,8 @@ const PAGE_SIZE: usize = 100;
 const MAX_PAGES: usize = 10;
 const BODY_LIMIT: usize = 2 * 1024 * 1024;
 
-type Result<T> = std::result::Result<T, Error>;
+/// The result of a GitHub call.
+pub type Result<T> = std::result::Result<T, Error>;
 
 /// A failed GitHub call. Errors carry no tokens, request bodies or provider messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,7 +116,12 @@ impl RepositoryClient {
         })
     }
 
-    pub(super) async fn default_branch(&self) -> Result<String> {
+    /// Reads the repository's default branch. Requires Metadata read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the read cannot be completed.
+    pub async fn default_branch(&self) -> Result<String> {
         #[derive(Deserialize)]
         struct Repository {
             default_branch: String,
@@ -126,7 +132,12 @@ impl RepositoryClient {
         Ok(repository.default_branch)
     }
 
-    pub(super) async fn branch_head(&self, branch: &str) -> Result<String> {
+    /// Reads the full commit SHA at the tip of `branch`. Requires Contents read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the read cannot be completed or GitHub returns no full SHA.
+    pub async fn branch_head(&self, branch: &str) -> Result<String> {
         #[derive(Deserialize)]
         struct Commit {
             sha: String,
@@ -138,7 +149,12 @@ impl RepositoryClient {
         Ok(commit.sha)
     }
 
-    pub(super) async fn lockfile(&self, commit: &str, file: Lockfile) -> Result<Option<Vec<u8>>> {
+    /// Reads a lockfile at `commit`, `None` when the repository has none. Requires Contents read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the read cannot be completed or the file exceeds the bounded read size.
+    pub async fn lockfile(&self, commit: &str, file: Lockfile) -> Result<Option<Vec<u8>>> {
         let url = path(&self.repository, &["contents", file.name()])?;
         let response = self
             .request_accept(Method::GET, url, "application/vnd.github.raw+json")
@@ -209,7 +225,12 @@ impl RepositoryClient {
         self.pages(url, |page: Vec<Review>| Ok((page, None))).await
     }
 
-    pub(crate) async fn app_bot(&self, slug: &str) -> Result<Actor> {
+    /// Reads the bot account of the GitHub App with `slug`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid slug, a failed read or an account that is not the App's bot.
+    pub async fn app_bot(&self, slug: &str) -> Result<Actor> {
         if !valid_repository_part(slug) {
             return Err(Error::Invalid("App slug"));
         }
@@ -295,7 +316,12 @@ impl RepositoryClient {
             .ok_or(Error::Response)
     }
 
-    pub(crate) async fn queued(&self, id: &str, head: &str) -> Result<bool> {
+    /// Whether the pull request with node ID `id` is in the merge queue on exactly `head`. Requires Pull requests read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the read cannot be completed.
+    pub async fn queued(&self, id: &str, head: &str) -> Result<bool> {
         let body = QueueRequest {
             query: "query QueueEntry($id: ID!) {
                 node(id: $id) { ... on PullRequest { headRefOid mergeQueueEntry { id } } }
@@ -317,7 +343,12 @@ impl RepositoryClient {
                 .is_some_and(|entry| !entry.id.is_empty()))
     }
 
-    pub(crate) async fn dequeue(&self, id: &str) -> Result<()> {
+    /// Takes the pull request with node ID `id` out of the merge queue. Requires Pull requests write.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a refused mutation or an unusable response.
+    pub async fn dequeue(&self, id: &str) -> Result<()> {
         let body = QueueRequest {
             query: "mutation Dequeue($id: ID!) {
                 dequeuePullRequest(input: { id: $id }) { mergeQueueEntry { id } }
@@ -488,7 +519,6 @@ pub struct Actor {
 
 /// A check run as reported by the Checks API.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[non_exhaustive]
 pub struct CheckRun {
     /// The name shown on the PR.
     pub name: String,
@@ -555,7 +585,6 @@ pub struct Review {
 
 /// The GitHub App that reported a check run.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[non_exhaustive]
 pub struct CheckApp {
     /// GitHub's numeric App ID.
     pub id: u64,
@@ -565,7 +594,6 @@ pub struct CheckApp {
 
 /// A status in one context on the requested commit.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[non_exhaustive]
 pub struct CommitStatus {
     /// The status context shown on GitHub.
     pub context: String,

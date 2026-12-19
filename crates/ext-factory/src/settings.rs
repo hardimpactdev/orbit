@@ -1,10 +1,36 @@
+use futures::future::BoxFuture;
 use laravel::db::default_connection;
-use orbit_extension::{HostResult, Refusal};
+use orbit_extension::{HostResult, Refusal, task_merge::TaskMergePolicy};
 use serde_json::{Map, Value, json};
 
 pub(super) const AUTO_MERGE: &str = "auto_merge";
 pub(super) const MAINTENANCE: &str = "maintenance";
 const OFF: &str = "off";
+
+/// The Factory's merge queue policy, which Tasks reads to admit a pull request: `auto_merge` and dependency groups.
+pub(super) struct Policy;
+
+impl TaskMergePolicy for Policy {
+    fn auto_merge(&self, project: i64) -> BoxFuture<'_, HostResult<bool>> {
+        Box::pin(auto_merge(project))
+    }
+
+    fn auto_merge_projects(&self) -> BoxFuture<'_, HostResult<Vec<i64>>> {
+        Box::pin(auto_merge_projects())
+    }
+
+    fn dependency_group(&self, project: i64, task: i64) -> BoxFuture<'_, HostResult<Vec<i64>>> {
+        Box::pin(crate::dependency::group(project, task))
+    }
+
+    fn register_dependency_group(
+        &self,
+        project: i64,
+        tasks: Vec<i64>,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move { crate::dependency::register(project, &tasks).await })
+    }
+}
 
 pub(super) async fn auto_merge(project: i64) -> HostResult<bool> {
     let value = default_connection()

@@ -3,7 +3,8 @@ sequenceDiagram
   %% deviation: new webhook endpoint (`POST /api/v1/github/webhook`) guarded by `X-Hub-Signature-256` instead of `github:app:sync`; reuses the same GitHub installation sync on installation events
   %% command: github:webhook
   %% kind: github.webhook
-  %% not built yet: with `factory` folded into `tasks`, task pull request events go to the tasks extension of each Project that uses the App for that repository, not to Factory's task merge queue; red check conclusions (`failure`, `timed_out`, `cancelled`) and `pull_request` `closed` without a merge are passed on too
+  %% not built yet: passing on a `pull_request` `closed` without a merge
+  %% internal: task pull request events go to the tasks extension's merge queue (`TaskMergeQueue`, `crates/ext-tasks/src/pulls.rs`), the only consumer of each delivery, for each Project that uses the App for that repository, whether or not the `factory` extension is on
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue

@@ -3724,6 +3724,10 @@ pub struct OrchestrationV2CommandThreadPullRequestSyncExpected {
     pub worktree_path: Option<String>,
     pub linked_pull_request: Option<ThreadLinkedPullRequest>,
     pub branch_pull_request: Option<ThreadLinkedPullRequest>,
+    /// Not in T3: the folder binding (`folderPath`) of a bound thread the lookup read. Absent
+    /// for a thread without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_path: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

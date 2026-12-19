@@ -1021,6 +1021,10 @@ impl ConnApp {
                     app.open_task_agent(&environment, &thread, window, cx);
                 }
                 crate::panels::RightPanelEvent::CloseTaskAgent => app.close_task_agent(cx),
+                // Navigation only: the Mission Control tab, never a connect or wake.
+                crate::panels::RightPanelEvent::ShowFleet => {
+                    app.select_right_panel_tab(RightPanelTab::Tasks, cx);
+                }
                 crate::panels::RightPanelEvent::BrowserTitleChanged => cx.notify(),
                 // A page navigates rarely; the save writes only when the layout changed.
                 crate::panels::RightPanelEvent::BrowserAddressChanged => {
