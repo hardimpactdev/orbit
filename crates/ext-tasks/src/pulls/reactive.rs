@@ -438,6 +438,22 @@ async fn reconcile_delivery(
     named: Option<(&Commit, &FailedCheck)>,
     veto: Veto,
 ) -> HostResult<bool> {
+    // The local checks first: a pull request the reconciler has nothing to do with costs no GitHub access.
+    let concerned = match task {
+        Some(task) => {
+            conflicts_enabled(&**host).await?
+                && publication(&**reviews, project, task)
+                    .await?
+                    .map(|pr| pr.number)
+                    == Some(number)
+        }
+        None => {
+            enabled(&**host, project).await? && unpublished(&**reviews, project, number).await?
+        }
+    };
+    if !concerned {
+        return Ok(false);
+    }
     let repository = match connected_repository(&**host, project).await {
         Err(refusal) if IDLE.contains(&refusal.code) => return Ok(false),
         repository => repository?,
