@@ -463,7 +463,8 @@ describe("Hub task state in the detail view; opening a task wakes nothing", () =
     expect(html).toContain('data-blocker="start_waiting"');
     expect(html).toContain("Power asleep · Setup ready · Station unavailable");
     expect(html).toContain(">Asleep<");
-    // Hub offers wake, start and cancel; the panel offers no lifecycle action (slice 2E-26).
+    // Without an action host the view stays read-only, even where Hub offers wake, start and
+    // cancel; tests/actions.test.tsx covers the offered actions.
     expect(html).not.toMatch(/<button[^>]*>[^<]*(Wake|Start|Cancel|Complete)/);
   });
 

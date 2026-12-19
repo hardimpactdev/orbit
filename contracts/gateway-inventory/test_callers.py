@@ -169,9 +169,10 @@ class RealTree(unittest.TestCase):
     def test_the_counts_separate_uses_from_permissions_and_conn_from_orbit(self):
         counts = callers.counts(self.calls, self.other)
         self.assertEqual((counts["allowlist_arms"], counts["use_records_in_shipped_code"],
-                          counts["use_records_test_only"]), (46, 82, 0))
-        self.assertEqual(counts["served_ids_called"], 55)
-        self.assertEqual(counts["served_ids_called_by"], {"conn": 51, "orbit": 4, "orbit_local": 2})
+                          counts["use_records_test_only"]), (46, 88, 0))
+        # 2E-26: the tasks panel sends Hub's six offered task actions.
+        self.assertEqual(counts["served_ids_called"], 61)
+        self.assertEqual(counts["served_ids_called_by"], {"conn": 57, "orbit": 4, "orbit_local": 2})
         # 3H-5a: Station files threads and reads their filings on the Hub, all three served.
         filings = sorted((c["method"], c["id"]) for c in self.calls
                          if c["client"] == "conn-server thread_filings")
@@ -336,7 +337,7 @@ class Mutations(unittest.TestCase):
         self.assertEqual(len(found), 2, found)
         self.assertIn(f"undocumented Gateway call: PUT /api/v1/conn/me/devices at {BEACON}:{BEACON_PUT_SITE + 1}", found)
         self.assertIn("undocumented Gateway call: GET /api/v1/projects/{}/documents at "
-                      f"{LOADING}:46", found)
+                      f"{LOADING}:50", found)
 
     def test_a_new_panel_capability_grant(self):
         self.add("conn/apps/gpui/panels/notes/conn-panel.json",
@@ -432,13 +433,43 @@ class Regressions(Mutations):
         self.add(BRIDGE, (self.tmp / BRIDGE).read_text() +
                  "export async function orbitGatewayPost(bridge: ConnPanelBridgeConfig, url: string) {\n"
                  "  return fetch(`${bridge.url}/api/send`, { method: \"POST\", body: JSON.stringify({ method: \"POST\", url }) });\n}\n")
-        self.edit(APP, "await orbitGatewayGet(activeBridge, `${ORBIT_BASE}/task-insights",
+        self.edit(APP, "await orbitGatewaySend(activeBridge, \"GET\", `${ORBIT_BASE}/task-insights",
                   "await orbitGatewayPost(activeBridge, `${ORBIT_BASE}/task-insights")
         self.assertEqual(problems(self.tmp), [
             f"stale caller row: GET /api/v1/task-insights (tasks panel (bundled)) not found in {APP}",
-            f"undocumented Gateway call: ? /api/v1/task-insights via orbitGatewayPost at {APP}:153",
-            f"boundary changed: the tasks panel has one Gateway send, and it is a GET ({BRIDGE}) "
+            f"undocumented Gateway call: ? /api/v1/task-insights via orbitGatewayPost at {APP}:184",
+            f"boundary changed: the tasks panel has one Gateway send ({BRIDGE}) "
             "matches 2 times, not 1; review the calls it lets through and update callers.json"])
+
+    def test_a_panel_mutation_recorded_as_get_is_rejected(self):
+        # 2E-26: each task action site records the method its literal names; a row that calls the
+        # wake POST a GET covers nothing, and the POST is undocumented.
+        self.json_row(LOADING, "/api/v1/tasks/{}/wake", method="GET")
+        found = problems(self.tmp)
+        self.assertIn("stale caller row: GET /api/v1/tasks/{}/wake (tasks panel (bundled)) not found "
+                      f"in {LOADING}", found)
+        self.assertTrue(any(re.fullmatch(rf"undocumented Gateway call: POST /api/v1/tasks/\{{\}}/wake at {re.escape(LOADING)}:\d+", f)
+                            for f in found), found)
+
+    def test_a_panel_mutation_sent_as_get_is_rejected(self):
+        # Sending a mutation as GET is a new call the Gateway does not serve, and the PATCH row is stale.
+        self.edit(LOADING, 'return send("PATCH", `/tasks/${id}`, { status: "todo" });',
+                  'return send("GET", `/tasks/${id}`, { status: "todo" });')
+        found = problems(self.tmp)
+        self.assertIn("stale caller row: PATCH /api/v1/tasks/{} (tasks panel (bundled)) not found "
+                      f"in {LOADING}", found)
+        self.assertTrue(any(f.startswith(f"{LOADING} has 2 relative sites GET /api/v1/tasks/{{}}") for f in found), found)
+        self.assertTrue(any(f.startswith("boundary changed: the tasks panel's six task action sends name their method")
+                            for f in found), found)
+
+    def test_a_variable_method_in_the_tasks_panel_is_unknown(self):
+        self.edit(LOADING, 'return send("POST", `/tasks/${id}/start`, {});',
+                  'return send(verb, `/tasks/${id}/start`, {});')
+        found = problems(self.tmp)
+        self.assertIn("stale caller row: POST /api/v1/tasks/{}/start (tasks panel (bundled)) not found "
+                      f"in {LOADING}", found)
+        self.assertTrue(any(f.startswith("undocumented Gateway call: ? /api/v1/tasks/{}/start via send at ")
+                            for f in found), found)
 
     def test_a_wrapped_post_with_a_raised_count(self):
         self.edit(APP, "/** A Gateway read below `/api/v1` as JSON",
@@ -449,10 +480,11 @@ class Regressions(Mutations):
                   "    // Reads only: opening a task wakes nothing.\n"
                   "    await gatewayPost(activeBridge, `/tasks/${taskId}/cancel`);\n")
         self.json_row(APP, "/api/v1/{}", count=2)
+        # The join's row names its function, so a second `?` join elsewhere is not covered by it.
         self.assertEqual(problems(self.tmp), [
-            f"{APP} has 1 relative sites GET /api/v1/{{}} (lines 52), its row names 2: document the new one",
-            f"undocumented Gateway call: ? /api/v1/{{}} via orbitGatewayPost at {APP}:56",
-            f"undocumented Gateway call: ? /api/v1/tasks/{{}}/cancel via gatewayPost at {APP}:194"])
+            f"{APP} has 1 relative sites ? /api/v1/{{}} (lines 71), its row names 2: document the new one",
+            f"undocumented Gateway call: ? /api/v1/{{}} via orbitGatewayPost at {APP}:80",
+            f"undocumented Gateway call: ? /api/v1/tasks/{{}}/cancel via gatewayPost at {APP}:225"])
 
     def test_curl_methods_in_the_registration_shell(self):
         self.edit(REGISTER, '--data-binary @- "$gateway/api/v1/conn/environments")',
