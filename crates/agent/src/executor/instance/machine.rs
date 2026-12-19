@@ -367,6 +367,7 @@ pub fn create(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     };
     m.attachments = p.attachments;
     let mut out = phases::create(&mut m, &plan)?;
+    m.seed.log(&m.name);
     out["container"] = json!(m.name);
     out["automatic_sleep"] = json!(true);
     Ok(out)
@@ -454,7 +455,10 @@ pub fn deploy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
         attachments: p.attachments.is_some(),
     };
     m.attachments = p.attachments;
+    // Deploy reads snapshots once during preflight, before seed's own inventories.
+    m.seed.skip_preflight = true;
     let mut out = phases::deploy(&mut m, &plan)?;
+    m.seed.log(&m.name);
     out["container"] = json!(m.name);
     out["automatic_sleep"] = json!(true);
     if woke {
@@ -518,6 +522,40 @@ pub(super) fn is_commit(c: &str) -> bool {
     matches!(c.len(), 40 | 64) && c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+#[derive(Default)]
+struct SeedTimings {
+    skip_preflight: bool,
+    inventory: Option<u128>,
+    stop_units: u128,
+    stop_guests: u128,
+    sync: u128,
+    inner_snapshot: u128,
+    root_snapshot: u128,
+    promote: u128,
+    resume: u128,
+    prune: u128,
+}
+
+impl SeedTimings {
+    fn log(&self, container: &str) {
+        if let Some(inventory_ms) = self.inventory {
+            tracing::info!(
+                container,
+                inventory_ms,
+                stop_units_ms = self.stop_units,
+                stop_guests_ms = self.stop_guests,
+                sync_ms = self.sync,
+                inner_snapshot_ms = self.inner_snapshot,
+                root_snapshot_ms = self.root_snapshot,
+                promote_ms = self.promote,
+                resume_ms = self.resume,
+                prune_ms = self.prune,
+                "instance seed timings"
+            );
+        }
+    }
+}
+
 /// An Instance's container on this node.
 struct Container<'a> {
     ctx: &'a Context,
@@ -563,6 +601,7 @@ struct Container<'a> {
     nested: Option<NestedFleet>,
     /// The inner guests the seed take stopped, which start again with the units.
     stopped_guests: Vec<String>,
+    seed: SeedTimings,
     /// A staged nested default's source pair ([`nested::Source`]).
     adopt: Option<nested::Source>,
 }
@@ -614,6 +653,7 @@ impl<'a> Container<'a> {
             runtime: None,
             nested: None,
             stopped_guests: Vec::new(),
+            seed: SeedTimings::default(),
             adopt: None,
         })
     }
@@ -639,6 +679,37 @@ impl<'a> Container<'a> {
     /// [`Self::shares_pkg_cache`] on a node that is (`node_in_container`) or is not a container.
     fn shares_pkg_cache_on(&self, node_in_container: bool) -> bool {
         super::shares_pkg_cache(&self.ctx.roles, &self.project, node_in_container)
+    }
+
+    fn snapshot_inventory(&self) -> Result<Vec<String>, ActionError> {
+        let container = incus::instance(&self.project, &self.name)?
+            .ok_or_else(|| format!("container {} not found", self.name))?
+            .snapshots;
+        let Some(inner) = self.inner() else {
+            return Ok(container);
+        };
+        // What a run cut off between a pair's two halves left is put right first, so the rules see whole pairs only.
+        let volume = inner.snapshots()?;
+        let repair = nested::reconcile(&container, &volume);
+        if repair == nested::Repair::default() {
+            return Ok(nested::paired(container, &volume));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        for (from, to) in &repair.complete {
+            orbit_incus::Local::default()
+                .snapshot_rename(&self.project, &self.name, from, to, deadline)
+                .map_err(incus::incus_error)?;
+        }
+        for name in &repair.drop_container {
+            snapshot(&self.project, &self.name, name, orbit_incus::State::Absent)?;
+        }
+        for name in &repair.drop_volume {
+            inner.snapshot_delete(name)?;
+        }
+        let container = incus::instance(&self.project, &self.name)?
+            .ok_or_else(|| format!("container {} not found", self.name))?
+            .snapshots;
+        Ok(nested::paired(container, &inner.snapshots()?))
     }
 
     /// The Instance's inner volume, for a nested-fleet Instance.
@@ -1853,37 +1924,21 @@ fi
     }
 
     fn snapshots(&mut self) -> Result<Vec<String>, ActionError> {
-        let container = incus::instance(&self.project, &self.name)?
-            .ok_or_else(|| format!("container {} not found", self.name))?
-            .snapshots;
-        let Some(inner) = self.inner() else {
-            return Ok(container);
-        };
-        // What a run cut off between a pair's two halves left is put right first, so the rules see whole pairs only.
-        let volume = inner.snapshots()?;
-        let repair = nested::reconcile(&container, &volume);
-        if repair == nested::Repair::default() {
-            return Ok(nested::paired(container, &volume));
+        let start = Instant::now();
+        let names = self.snapshot_inventory()?;
+        if !std::mem::take(&mut self.seed.skip_preflight) {
+            let elapsed = start.elapsed().as_millis();
+            if self.seed.inventory.is_some() {
+                self.seed.prune += elapsed;
+            } else {
+                self.seed.inventory = Some(elapsed);
+            }
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
-        for (from, to) in &repair.complete {
-            orbit_incus::Local::default()
-                .snapshot_rename(&self.project, &self.name, from, to, deadline)
-                .map_err(incus::incus_error)?;
-        }
-        for name in &repair.drop_container {
-            snapshot(&self.project, &self.name, name, orbit_incus::State::Absent)?;
-        }
-        for name in &repair.drop_volume {
-            inner.snapshot_delete(name)?;
-        }
-        let container = incus::instance(&self.project, &self.name)?
-            .ok_or_else(|| format!("container {} not found", self.name))?
-            .snapshots;
-        Ok(nested::paired(container, &inner.snapshots()?))
+        Ok(names)
     }
 
     fn stop_units(&mut self) -> Result<Vec<String>, ActionError> {
+        let start = Instant::now();
         let pattern = format!("{}-*.service", self.ctx.roles.prefix);
         let listed = exec(
             &self.project,
@@ -1909,6 +1964,7 @@ fi
             stop.extend(units.iter().map(String::as_str));
             exec(&self.project, &self.name, 120, &stop)?;
         }
+        self.seed.stop_units = start.elapsed().as_millis();
         // A nested seed pair is taken with the inner guests stopped, so the inner Incus's records and its volume agree.
         if let Some(fleet) = &self.nested {
             let mut inside = super::fleet::Container {
@@ -1916,6 +1972,7 @@ fi
                 name: &self.name,
             }
             .session();
+            let start = Instant::now();
             match super::fleet::stop(&mut inside, fleet) {
                 Ok(guests) => self.stopped_guests = guests,
                 Err(e) => {
@@ -1929,12 +1986,14 @@ fi
                     });
                 }
             }
+            self.seed.stop_guests = start.elapsed().as_millis();
         }
         Ok(units)
     }
 
     fn resume_units(&mut self, units: &[String]) -> Result<(), ActionError> {
         // The inner guests and the units both start again; a failure of one never keeps the other stopped.
+        let start = Instant::now();
         let guests = std::mem::take(&mut self.stopped_guests);
         let fleet = super::fleet::start(
             &mut super::fleet::Container {
@@ -1942,9 +2001,11 @@ fi
                 name: &self.name,
             }
             .session(),
-            &guests,
+            self.nested.as_ref().map_or("", |f| &f.gateway),
+            &guests.iter().map(String::as_str).collect::<Vec<_>>(),
         );
         let units = self.start_units_again(units);
+        self.seed.resume = start.elapsed().as_millis();
         match (fleet, units) {
             (Ok(()), units) => units,
             (Err(f), Ok(())) => Err(f),
@@ -1981,16 +2042,30 @@ fi
         if let Some(inner) = self.inner() {
             snapshot(&self.project, &self.name, name, orbit_incus::State::Absent)?;
             snapshot_inner(
-                |argv| Ok(exec(&self.project, &self.name, 300, argv).map(drop)?),
-                || inner.snapshot_create(name),
+                |argv| {
+                    let start = Instant::now();
+                    exec(&self.project, &self.name, 300, argv)?;
+                    self.seed.sync = start.elapsed().as_millis();
+                    Ok(())
+                },
+                || {
+                    let start = Instant::now();
+                    inner.snapshot_create(name)?;
+                    self.seed.inner_snapshot = start.elapsed().as_millis();
+                    Ok(())
+                },
             )?;
         }
         // A seed holds none of the default's model credentials. Setup step logs live on `/run`, a tmpfs no snapshot
         // holds.
-        snapshot_without_secrets(&self.project, &self.name, name)
+        let start = Instant::now();
+        snapshot_without_secrets(&self.project, &self.name, name)?;
+        self.seed.root_snapshot = start.elapsed().as_millis();
+        Ok(())
     }
 
     fn snapshot_rename(&mut self, from: &str, to: &str) -> Result<(), ActionError> {
+        let start = Instant::now();
         // Both halves of an old `to` go before either half moves, so `to` is never a pair of an old and a new half; the
         // inner half then moves first. A run cut off in between leaves no whole pair under either name, and is retaken.
         if let Some(inner) = self.inner() {
@@ -1998,15 +2073,23 @@ fi
             inner.snapshot_rename(from, to)?;
         }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
-        Ok(orbit_incus::Local::default()
+        orbit_incus::Local::default()
             .snapshot_rename(&self.project, &self.name, from, to, deadline)
-            .map_err(incus::incus_error)?)
+            .map_err(incus::incus_error)?;
+        self.seed.promote += start.elapsed().as_millis();
+        Ok(())
     }
 
     fn snapshot_delete(&mut self, name: &str) -> Result<(), ActionError> {
+        let start = Instant::now();
         snapshot(&self.project, &self.name, name, orbit_incus::State::Absent)?;
         if let Some(inner) = self.inner() {
             inner.snapshot_delete(name)?;
+        }
+        if name.starts_with("seed-") {
+            self.seed.prune += start.elapsed().as_millis();
+        } else {
+            self.seed.promote += start.elapsed().as_millis();
         }
         Ok(())
     }
