@@ -29,14 +29,25 @@ def releases(base):
             ).returncode:
                 continue
             Path(folder, name).write_bytes(subprocess.check_output(["git", "show", blob]))
-        output = subprocess.check_output(
-            [sys.executable, "-I", "-B", "-c",
-             "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
-             "sys.argv[0] = sys.path[0] + '/plan.py'; runpy.run_path(sys.argv[0], run_name='__main__')",
-             folder, base],
-            env={k: v for k, v in os.environ.items() if k != "GH_TOKEN"},
-            text=True, timeout=180,
-        )
+        try:
+            output = subprocess.check_output(
+                [sys.executable, "-I", "-B", "-c",
+                 "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
+                 "sys.argv[0] = sys.path[0] + '/plan.py'; runpy.run_path(sys.argv[0], run_name='__main__')",
+                 folder, base],
+                env={k: v for k, v in os.environ.items() if k != "GH_TOKEN"},
+                text=True, timeout=180,
+            )
+        except subprocess.CalledProcessError as error:
+            # As runtime.rs, a candidate whose own planner cannot judge HEAD is
+            # incompatible: never an empty plan, never HEAD's planner instead.
+            print(f"{base}: historical planner exited with {error.returncode}; "
+                  "treating its pairs as incompatible", file=sys.stderr)
+            return list(BINARIES)
+        except subprocess.TimeoutExpired as error:
+            print(f"{base}: historical planner timed out after {error.timeout}s; "
+                  "treating its pairs as incompatible", file=sys.stderr)
+            return list(BINARIES)
     for line in output.splitlines():
         if line.startswith("releases="):
             changed = json.loads(line.removeprefix("releases="))

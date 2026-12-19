@@ -779,6 +779,10 @@ mod tests {
         pushed: Vec<String>,
         installed: Vec<String>,
         builds: Vec<String>,
+        /// The first-parent chain `git rev-list` lists; just [`COMMIT`] when empty.
+        chain: Vec<&'static str>,
+        /// The bases whose own planner ran; each one crashes, as a planner from before a deleted manifest does.
+        planned: Vec<String>,
     }
 
     impl Inside for Container {
@@ -804,7 +808,22 @@ mod tests {
             match args {
                 ["uname", "-m"] => return Ok(ARCH.into()),
                 ["sha256sum", ..] => return Ok(format!("{}\n{}", "b".repeat(64), "b".repeat(64))),
-                ["su", .., cmd] if cmd.contains("git rev-list") => return Ok(COMMIT.into()),
+                ["su", .., cmd] if cmd.contains("git rev-list") => {
+                    return Ok(if self.chain.is_empty() {
+                        COMMIT.into()
+                    } else {
+                        self.chain.join("\n")
+                    });
+                }
+                ["su", .., cmd] if cmd.contains("runpy") => {
+                    let base = self
+                        .chain
+                        .iter()
+                        .find(|c| cmd.ends_with(&planner_command(c)))
+                        .expect("the planner is a chain commit's own");
+                    self.planned.push((*base).to_owned());
+                    return Err("exited with 1: FileNotFoundError: bundled-panels.txt".into());
+                }
                 ["su", .., cmd] if cmd.contains("cargo build") => self.builds.push(cmd.to_string()),
                 ["mv", .., dest] => self.installed.push(dest.to_string()),
                 _ => {}
@@ -875,5 +894,87 @@ mod tests {
                 assert!(sh.builds.is_empty());
             }
         }
+    }
+
+    const OLD: &str = "cccccccccccccccccccccccccccccccccccccccc";
+
+    /// The newest `orbit-gateway` pair is the commit's own; the newest `orbit-agent` pair is at [`OLD`].
+    struct StaleAgent {
+        fetched: Vec<(Binary, String)>,
+    }
+
+    impl Releases for StaleAgent {
+        fn has(&mut self, binary: Binary, commit: &str) -> Result<bool, String> {
+            Ok(match binary {
+                Binary::Gateway => commit == COMMIT,
+                Binary::Agent => commit == OLD,
+            })
+        }
+
+        fn fetch(&mut self, _: Binary, _: &str) -> Result<Fetched, String> {
+            panic!("expected a batch")
+        }
+
+        fn fetch_many(&mut self, requests: &[(Binary, &str)]) -> Vec<Result<Fetched, String>> {
+            requests
+                .iter()
+                .map(|&(binary, from)| {
+                    self.fetched.push((binary, from.to_owned()));
+                    Ok(Fetched {
+                        path: binary.asset(from).into(),
+                        sha256: "b".repeat(64),
+                    })
+                })
+                .collect()
+        }
+    }
+
+    /// A candidate whose own planner crashes is incompatible: its old `orbit-agent` is never fetched and builds
+    /// locally, while the current `orbit-gateway` pair still installs.
+    #[test]
+    fn a_crashed_historical_planner_rejects_the_old_agent_and_keeps_the_current_gateway() {
+        let mut releases = StaleAgent {
+            fetched: Vec::new(),
+        };
+        let mut sh = Container {
+            chain: vec![COMMIT, OLD],
+            ..Container::default()
+        };
+        let runtime = ensure(
+            &mut sh,
+            &Budget(Instant::now() + Duration::from_secs(600)),
+            COMMIT,
+            Found {
+                version: None,
+                identity: &Identity::default(),
+                record: None,
+                pending: None,
+            },
+            Origin {
+                on_main: Box::new(|_| true),
+                releases: Some(&mut releases),
+            },
+            "/stage",
+            "/pending",
+        )
+        .unwrap();
+        assert_eq!(sh.planned, [OLD]);
+        assert_eq!(releases.fetched, [(Binary::Gateway, COMMIT.to_owned())]);
+        assert_eq!(sh.pushed, [staged("/stage", Binary::Gateway, COMMIT)]);
+        assert_eq!(sh.installed, [format!("{RELEASE}/orbit-gateway")]);
+        assert!(matches!(&runtime.gateway, Built::Published { commit, .. } if commit == COMMIT));
+        assert!(matches!(&runtime.agent, Built::Build { commit } if commit == COMMIT));
+        assert_eq!(
+            sh.builds,
+            [format!(
+                "cd {WORKSPACE} && nice -n 10 cargo build --locked --release -p orbit-agent"
+            )]
+        );
+        assert!(
+            runtime
+                .notes
+                .iter()
+                .any(|n| n.starts_with("orbit-agent: exited with 1"))
+        );
     }
 }

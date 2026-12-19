@@ -1,5 +1,8 @@
 """Offline publication races for the main deployment gate."""
 
+import contextlib
+import io
+import json
 from pathlib import Path
 import subprocess
 import tempfile
@@ -21,6 +24,34 @@ def pair(binary, sha):
 
 
 OLD_PAIRS = pair(GATEWAY, OLD) + pair(AGENT, OLD)
+REAL_RELEASES = gate.releases
+# A planner from before 3P-9a still reads the manifest that 3P-9a deleted.
+CRASHING_PLANNER = (b"raise FileNotFoundError(2, 'No such file or directory', "
+                    b"'conn/apps/gpui/panels/bundled-panels.txt')")
+
+
+def fake_git(planners, timeouts=()):
+    """Serve each candidate's standalone plan.py from `planners`; run it for real unless it times out."""
+    real_run = subprocess.run
+
+    def run(command, **kwargs):
+        if command[:2] == ["git", "cat-file"]:
+            return subprocess.CompletedProcess(command, 1)  # Older standalone planner.
+        if command[:2] == ["git", "show"]:
+            sha, path = command[2].split(":", 1)
+            assert path == "tools/ci-plan/plan.py", path
+            return subprocess.CompletedProcess(command, 0, stdout=planners[sha])
+        if command[-1] in timeouts:
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        # Without a timeout Popen does not poll through the patched time.sleep.
+        kwargs.pop("timeout")
+        return real_run(command, stderr=subprocess.DEVNULL, **kwargs)
+
+    return patch.object(subprocess, "run", side_effect=run)
+
+
+def planner(releases):
+    return f"print('releases={json.dumps(releases)}')".encode()
 
 
 class PlannerTests(unittest.TestCase):
@@ -45,6 +76,43 @@ class PlannerTests(unittest.TestCase):
                     self.assertEqual(gate.releases(OLD), expected)
                     if package == "orbit-dns":
                         self.assertEqual(gate.missing_pairs(CHAIN, OLD_PAIRS), {})
+
+    def test_crashed_or_timed_out_planner_makes_both_binaries_incompatible(self):
+        self.addCleanup(gate.releases.cache_clear)
+        planners = {OLD: CRASHING_PLANNER, PARENT: b"raise SystemExit(3)", HEAD: planner([])}
+        with fake_git(planners, timeouts={HEAD}):
+            for sha, logged in [(OLD, "exited with 1"), (PARENT, "exited with 3"), (HEAD, "timed out")]:
+                with self.subTest(sha=sha):
+                    gate.releases.cache_clear()
+                    stderr = io.StringIO()
+                    with contextlib.redirect_stderr(stderr):
+                        self.assertEqual(gate.releases(sha), list(gate.BINARIES))
+                    self.assertIn(f"{sha}: historical planner {logged}", stderr.getvalue())
+            gate.releases.cache_clear()
+            # Never an empty plan: the newest complete pair stays incompatible for both binaries.
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(gate.missing_pairs(CHAIN, OLD_PAIRS), {GATEWAY: 2, AGENT: 2})
+
+    def test_extraction_failures_and_malformed_plans_still_raise(self):
+        self.addCleanup(gate.releases.cache_clear)
+
+        def unreadable(command, **kwargs):
+            if command[:2] == ["git", "cat-file"]:
+                return subprocess.CompletedProcess(command, 1)
+            raise subprocess.CalledProcessError(128, command)
+
+        gate.releases.cache_clear()
+        with patch.object(subprocess, "run", side_effect=unreadable):
+            with self.assertRaises(subprocess.CalledProcessError):
+                gate.releases(OLD)
+        for output, error in [(b"print('releases=not json')", json.JSONDecodeError),
+                              (b"print('releases={\"a\": 1}')", ValueError),
+                              (b"print('releases=[1]')", ValueError),
+                              (b"print('rust=true')", ValueError)]:
+            with self.subTest(output=output):
+                gate.releases.cache_clear()
+                with fake_git({OLD: output}), self.assertRaises(error):
+                    gate.releases(OLD)
 
 
 class DeploymentTests(unittest.TestCase):
@@ -173,6 +241,39 @@ class DeploymentTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, f"orbit-agent.*{PARENT}"):
                     gate.wait_for_builds(CHAIN)
         self.sleep.assert_not_called()
+
+    def stale_agent(self, planners):
+        """Use the real gate planner: the newest agent pair predates 3P-9a and its planner crashes."""
+        self.plan.side_effect = REAL_RELEASES
+        gate.releases.cache_clear()
+        self.addCleanup(gate.releases.cache_clear)
+        self.enterContext(contextlib.redirect_stderr(io.StringIO()))
+        self.enterContext(fake_git({OLD: CRASHING_PLANNER, **planners}))
+
+    def test_stale_agent_with_crashed_planner_fails_cleanly(self):
+        self.stale_agent({PARENT: planner([])})
+        self.assets.return_value = pair(GATEWAY, HEAD) + pair(AGENT, OLD)
+        self.recent_runs = [{"head_sha": PARENT, "status": "completed", "conclusion": "success"}]
+        with self.assertRaisesRegex(
+                SystemExit, "no compatible ancestor CI run active: "
+                f"orbit-agent at {HEAD} \\(first parent {PARENT}, incompatible pair at {OLD}\\)$"):
+            gate.wait_for_builds(CHAIN)
+        self.sleep.assert_not_called()
+
+    def test_fresh_agent_pair_restores_readiness_over_crashed_planner(self):
+        # The new pair on main is the newest one, so the crashed planner of OLD is never run.
+        self.stale_agent({PARENT: planner([GATEWAY])})
+        self.assets.return_value = pair(GATEWAY, HEAD) + pair(AGENT, OLD) + pair(AGENT, PARENT)
+        gate.wait_for_builds(CHAIN)
+        self.assertEqual(self.plan.call_args_list, [call(PARENT)])
+
+    def test_waits_for_fresh_agent_pair_after_crashed_planner(self):
+        self.stale_agent({PARENT: planner([])})
+        stale = pair(GATEWAY, HEAD) + pair(AGENT, OLD)
+        self.assets.side_effect = [stale, stale + pair(AGENT, PARENT)]
+        self.recent_runs = [{"head_sha": PARENT, "status": "in_progress"}]
+        gate.wait_for_builds(CHAIN)
+        self.sleep.assert_called_once_with(15)
 
     def test_revert_does_not_skip_newest_complete_pair(self):
         self.plan.side_effect = lambda sha: [AGENT] if sha == PARENT else []
