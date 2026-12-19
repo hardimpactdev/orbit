@@ -95,9 +95,10 @@ const gitInitialized = new Set();
 
 for (const [i, def] of detailsThreads.entries()) {
   const at = iso(now + (2 - i) * 60_000);
+  const { pullRequests } = def;
   threads.push({
     ...base, id: def.id, title: def.title, projectId: def.projectId, branch: def.branch,
-    pullRequests: def.pullRequests,
+    pullRequests,
     lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: def.id },
     createdAt: at, updatedAt: at, latestRunCompletedAt: at, settledAt: null, status: "idle",
   });
@@ -148,8 +149,9 @@ function buildProjection(id) {
   const thread = threads.find((t) => t.id === def.id) ?? unlisted.find((t) => t.id === def.id);
   const p = structuredClone(stream.projection);
   const template = p.runs[0];
+  const { pullRequests } = thread;
   Object.assign(p.thread, { id: def.id, title: thread.title, projectId: thread.projectId, branch: thread.branch,
-    worktreePath: thread.worktreePath ?? null, pullRequests: thread.pullRequests ?? [] });
+    worktreePath: thread.worktreePath ?? null, pullRequests: pullRequests ?? [] });
   p.turnItems = [];
   p.messages = [];
   p.runs = [];

@@ -1,13 +1,13 @@
 import SwiftUI
 
-// Rows, record views, colours and Orbit's pull request notices shared by the Pull requests tab,
-// the Inbox and the Panels tab.
+// Rows, record views, colours and Orbit's realtime follower shared by the Inbox, the Tasks tab
+// and the Panels tab.
 
 // MARK: - Orbit realtime follower
 
 /// Follows Orbit's realtime notices while a workspace list that needs them is on screen. It reads
-/// nothing on a task notice: the hosted Tasks panel reads its own board. A pull request notice
-/// goes out as `.orbitPullRequestsChanged`; a profile change goes to `onProfileChanged`.
+/// nothing on a task or pull request notice: the hosted Tasks and Pull Requests panels read their
+/// own data. A profile change goes to `onProfileChanged`.
 @MainActor
 final class OrbitRealtimeFollower {
     private var orbit: OrbitCore?
@@ -64,13 +64,7 @@ private final class OrbitRealtimeListener: OrbitListener, @unchecked Sendable {
         Task { @MainActor in changed() }
     }
 
-    func onPullRequestsChanged() {
-        NotificationCenter.default.post(name: .orbitPullRequestsChanged, object: nil)
-    }
-}
-
-extension Notification.Name {
-    static let orbitPullRequestsChanged = Notification.Name("orbit.pullRequests.changed")
+    func onPullRequestsChanged() {}
 }
 
 // MARK: - List rows

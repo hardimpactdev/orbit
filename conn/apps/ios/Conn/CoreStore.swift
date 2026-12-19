@@ -187,25 +187,6 @@ final class CoreStore {
         return created
     }
 
-    func hubListPullRequests<T: Decodable>(
-        state: String? = "open",
-        project: String? = nil,
-        query: String? = nil,
-        limit: UInt32? = 50,
-        cursor: String? = nil,
-        as: T.Type
-    ) async throws -> T {
-        let orbit = try orbitCore()
-        let raw = try await orbit.listPullRequestsJson(
-            state: state,
-            project: project,
-            query: query,
-            limit: limit,
-            cursor: cursor
-        )
-        return try JSONDecoder().decode(T.self, from: Data(raw.utf8))
-    }
-
     func hubResolveProjectSlug(repository: String, number: Int, host: String?) async throws -> String {
         struct LookupEntry: Decodable { let projectSlug: String?; let projectId: String }
         struct LookupEnvelope: Decodable { let entry: LookupEntry }
@@ -246,11 +227,6 @@ final class CoreStore {
             changeType: nil
         )
         return try JSONDecoder().decode(DataEnvelope<T>.self, from: Data(raw.utf8)).data
-    }
-
-    func hubRefreshPullRequests(project: String? = nil) async {
-        guard let orbit = try? orbitCore() else { return }
-        _ = try? await orbit.refreshPullRequestsJson(project: project)
     }
 
     func hubPostPullRequestWrite(
