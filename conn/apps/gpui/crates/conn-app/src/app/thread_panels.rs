@@ -32,7 +32,8 @@ pub(super) fn thread_panels_file_path() -> Option<PathBuf> {
 /// A write on the background executor and the layout it writes.
 struct InFlight {
     layout: SavedThreadPanels,
-    done: Shared<Task<bool>>,
+    /// `None` when a newer write of the file landed first.
+    done: Shared<Task<Option<bool>>>,
 }
 
 /// The panels' saving state. One write runs at a time; what changes meanwhile follows it.
@@ -134,10 +135,13 @@ impl ConnApp {
             return;
         };
         let layout = self.current_thread_panels(cx);
-        if self.panel_saves.written.as_ref() == Some(&layout) {
+        // A write in flight may hold another layout (A, then B in flight, then A again).
+        if self.panel_saves.in_flight.is_none()
+            && self.panel_saves.written.as_ref() == Some(&layout)
+        {
             return;
         }
-        if write_layout_in_order(&path, &layout.to_json(), next_write()) {
+        if write_layout_in_order(&path, &layout.to_json(), next_write()) == Some(true) {
             self.panel_saves.written = Some(layout);
             self.panel_saves.dirty = false;
         }
@@ -213,11 +217,13 @@ impl ConnApp {
     fn finish_thread_panel_write(
         &mut self,
         layout: SavedThreadPanels,
-        ok: bool,
+        landed: Option<bool>,
         cx: &mut Context<'_, Self>,
     ) {
         self.panel_saves.in_flight = None;
-        if ok {
+        // A superseded write leaves `written` to the newer one.
+        let ok = landed.unwrap_or(true);
+        if landed == Some(true) {
             self.panel_saves.written = Some(layout);
         }
         if std::mem::take(&mut self.panel_saves.dirty) {
@@ -254,7 +260,7 @@ impl ConnApp {
             };
             let mut on_disk = written;
             if let Some((layout, done)) = in_flight
-                && done.await
+                && done.await == Some(true)
             {
                 on_disk = Some(layout);
             }
@@ -414,18 +420,18 @@ fn next_write() -> u64 {
 }
 
 /// Writes `json` unless a newer write of `path` landed already (a background write that runs
-/// after a synchronous flush). Writes run one at a time, so a flush returns after any write in
-/// flight.
-fn write_layout_in_order(path: &Path, json: &str, generation: u64) -> bool {
+/// after a synchronous flush): `None` then, else whether it landed. Writes run one at a time,
+/// so a flush returns after any write in flight.
+fn write_layout_in_order(path: &Path, json: &str, generation: u64) -> Option<bool> {
     let mut newest = NEWEST_WRITE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let newest = newest.get_or_insert_with(HashMap::new);
     if newest.get(path).is_some_and(|newest| *newest > generation) {
-        return true;
+        return None;
     }
     newest.insert(path.to_owned(), generation);
-    write_layout(path, json)
+    Some(write_layout(path, json))
 }
 
 fn write_layout(path: &Path, json: &str) -> bool {

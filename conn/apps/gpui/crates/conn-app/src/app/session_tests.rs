@@ -1036,3 +1036,17 @@ fn a_handover_switches_to_the_outgoing_apps_thread_and_clears_its_draft(cx: &mut
     open_thread(cx, window, &app, "thread-05");
     assert_eq!(draft_text(cx, &app), "", "the emptied draft stays empty");
 }
+
+#[gpui_kit::test]
+fn a_handover_to_a_thread_not_listed_yet_still_replaces_the_live_draft(cx: &mut TestAppContext) {
+    let _state = crate::handover::TestHandover::incoming();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (window, app, drafts) = handover_guest(cx, dir.path());
+    write_thread_draft(&drafts, "final draft");
+    let go = crate::handover::Go {
+        selected_thread_id: Some("thread-later".to_owned()),
+        ..crate::handover::Go::default()
+    };
+    go_take_over(cx, window, &app, &go);
+    assert_eq!(draft_text(cx, &app), "final draft");
+}

@@ -1,7 +1,6 @@
 //! The app's side of an update handover ([`crate::handover`]): the "Update ready" click in the
 //! outgoing app, and the quiet guest and its takeover in the new copy.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -9,7 +8,6 @@ use std::time::{Duration, Instant};
 use gpui_kit::{BackgroundExecutor, Context, RenderImage, Task, Window};
 
 use super::ConnApp;
-use crate::drafts::DraftContent;
 use crate::handover::{self, Go, Pid, Started};
 use crate::panels::MaskIdentity;
 
@@ -188,8 +186,9 @@ impl ConnApp {
             } else {
                 log::warn!("handover: the new version did not become ready");
             }
-            // Under the commit lock: the new copy said DONE, or it never will.
-            if handover::cancel(&dir, started) {
+            // Under the commit lock: the new copy said DONE, or it never will. Only a validated
+            // DONE lets this app quit; a cancel that could not be written keeps it too.
+            if handover::cancel(&dir, started) != handover::CancelOutcome::Committed {
                 let _ = this.update(cx, |app, cx| app.fail_handover(cx));
                 retire_guest(executor, dir, started).await;
                 return;
@@ -395,22 +394,23 @@ impl ConnApp {
             return;
         }
         self.show_taken_over(Some(go), window, cx);
+        // Opened now, while the folder surely exists, so a cleaner removing it later cannot
+        // keep this copy from seeing the old process exit. Nothing starts until the lock is ours.
         let dir = dir.to_owned();
+        let mut file = handover::lock_file(&dir, handover::OUTGOING_LOCK).ok();
         self.handover.exclusive_task = Some(cx.spawn(async move |this, cx| {
             loop {
-                match handover::try_hold_lock(&dir, handover::OUTGOING_LOCK) {
-                    Ok(None) => cx.background_executor().timer(handover::POLL).await,
-                    held => {
-                        if let Err(err) = &held {
-                            log::warn!("handover: the channel went away ({err})");
-                        }
-                        let _ = this.update(cx, |app, cx| {
-                            app.handover.outgoing_lock = held.ok().flatten();
-                            app.start_exclusive(cx);
-                        });
-                        return;
-                    }
+                if file.is_none() {
+                    file = handover::lock_file(&dir, handover::OUTGOING_LOCK).ok();
                 }
+                if let Some(held) = file.take_if(|file| file.try_lock().is_ok()) {
+                    let _ = this.update(cx, |app, cx| {
+                        app.handover.outgoing_lock = Some(held);
+                        app.start_exclusive(cx);
+                    });
+                    return;
+                }
+                cx.background_executor().timer(handover::POLL).await;
             }
         }));
     }
@@ -459,6 +459,11 @@ impl ConnApp {
         }
         self.session_saves.drop_pending_view();
         self.replace_reading_positions(&go.reading_positions);
+        // Before anything returns: the live draft the reload left alone is the outgoing app's.
+        if let Some(drafts) = &drafts {
+            self.chat
+                .update(cx, |chat, cx| chat.replace_live_draft(drafts, window, cx));
+        }
         match go.selected_thread_id.as_deref() {
             Some(id) if self.shell.find_thread(id).is_none() => {
                 // Not listed here yet: it opens when it arrives, and its view waits for it.
@@ -475,22 +480,11 @@ impl ConnApp {
             _ => {}
         }
         self.return_shown_thread(&go.reading_positions, cx);
-        self.apply_go_view(go, drafts.as_ref(), window, cx);
+        self.apply_go_view(go, window, cx);
     }
 
-    /// GO's composer, sidebar scroll and focus for the thread on screen. `drafts` (the drafts
-    /// file, by composer key) replaces the live draft, which a reload does not touch.
-    fn apply_go_view(
-        &mut self,
-        go: &Go,
-        drafts: Option<&HashMap<String, DraftContent>>,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if let Some(drafts) = drafts {
-            self.chat
-                .update(cx, |chat, cx| chat.replace_live_draft(drafts, window, cx));
-        }
+    /// GO's composer selection, sidebar scroll and focus for the thread on screen.
+    fn apply_go_view(&mut self, go: &Go, window: &mut Window, cx: &mut Context<'_, Self>) {
         if let Some(selection) = go.composer_selection.clone() {
             self.restore_saved_selection(selection, cx);
         }
@@ -508,7 +502,7 @@ impl ConnApp {
         }
         if self.layout.selected_thread_id.as_deref() == target {
             if let Some(go) = self.handover.pending_go.take() {
-                self.apply_go_view(&go, None, window, cx);
+                self.apply_go_view(&go, window, cx);
             }
         } else if self.pending_open_thread.as_deref() != target {
             self.handover.pending_go = None;

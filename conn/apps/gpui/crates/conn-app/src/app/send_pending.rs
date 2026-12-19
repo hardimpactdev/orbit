@@ -120,6 +120,9 @@ impl conn_cache::Transport for Wire {
     }
 }
 
+/// Why a typed send waits while an update hands over.
+pub(super) const FINISHING_UPDATE: &str = "Finishing the update — please send again in a moment.";
+
 impl PendingSends {
     /// The outbox in the device database at `path`, opened whether or not threads are cached.
     pub(crate) fn with_path(path: Option<PathBuf>) -> Self {
@@ -408,6 +411,11 @@ impl ConnApp {
         dispatch: crate::chat::SendDispatch,
         cx: &mut Context<'_, Self>,
     ) -> Result<OutboxEntry, String> {
+        // Between an update handover's DONE and the old process's exit, the outbox is still
+        // the old app's; the draft stays for a moment's resend.
+        if crate::handover::outgoing_alive() {
+            return Err(FINISHING_UPDATE.to_owned());
+        }
         let Some(environment) = self.thread_env(thread_id).map(str::to_owned) else {
             return Err("This thread's server is not known.".to_owned());
         };

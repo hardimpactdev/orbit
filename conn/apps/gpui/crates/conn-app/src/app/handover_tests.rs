@@ -353,3 +353,54 @@ fn go_for_a_thread_not_listed_yet_waits_for_it(cx: &mut TestAppContext) {
         );
     });
 }
+
+#[gpui_kit::test]
+fn a_send_waits_while_the_old_process_holds_the_outbox(cx: &mut TestAppContext) {
+    let _state = TestHandover::incoming();
+    let (window, app) = mount(cx, None);
+    take_over(cx, window, &app, Some(Go::default()));
+    let sent = cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.enqueue_send("t", "hello", &[], crate::chat::SendDispatch::Auto, cx)
+                .map(|_| ())
+        })
+    });
+    assert_eq!(
+        sent,
+        Err(super::send_pending::FINISHING_UPDATE.to_owned()),
+        "the send fails through the path that keeps the draft"
+    );
+    assert!(cx.read(|cx| app.read(cx).sends.store_for_test().is_none()));
+}
+
+#[gpui_kit::test]
+fn a_flush_back_to_the_written_layout_beats_a_write_in_flight(cx: &mut TestAppContext) {
+    let _state = TestHandover::outgoing();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("thread-panels.json");
+    let (_window, app) = mount(cx, None);
+    let set_open = |cx: &mut TestAppContext, open: bool| {
+        cx.update(|cx| app.update(cx, |app, _| app.layout.right_panel_open = open));
+    };
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_thread_panels_path_for_test(path.clone(), cx);
+            app.select_thread("thread-a", cx);
+        });
+    });
+    // A is on disk; B goes out in the background; back to A, flushed for a handover.
+    set_open(cx, false);
+    cx.update(|cx| app.update(cx, |app, cx| app.flush_thread_panels_sync(cx)));
+    let a = std::fs::read_to_string(&path).expect("A written");
+    set_open(cx, true);
+    cx.update(|cx| app.update(cx, |app, cx| app.save_thread_panels_for_test(cx)));
+    assert!(cx.read(|cx| app.read(cx).thread_panel_write_in_flight_for_test()));
+    set_open(cx, false);
+    cx.update(|cx| app.update(cx, |app, cx| app.flush_thread_panels_sync(cx)));
+    cx.run_until_parked();
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("layout"),
+        a,
+        "B, superseded, never lands over the flushed A"
+    );
+}

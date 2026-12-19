@@ -2,7 +2,7 @@
 //! the one that shows. Browser tabs are peers in that list (`browser:<tabId>`), so any number
 //! of them can be open; every other kind opens once.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -488,21 +488,14 @@ impl ThreadPanels {
         addresses
     }
 
-    /// Like [`Self::restore`], but `saved` replaces every panel it holds, the shown thread's
-    /// too: another process wrote it last (an update handover). The shown thread's saved panel
-    /// waits parked and the shown owner is cleared, so the caller's next [`Self::switch`] puts it
-    /// in place.
+    /// Like [`Self::restore`], but `saved` is the whole truth: another process wrote it last (an
+    /// update handover). Every panel here, the shown thread's too, is replaced or dropped; the
+    /// shown owner is cleared, so the caller's next [`Self::switch`] puts its saved panel (or a
+    /// fresh one) in place. Browser ids keep counting up.
     pub fn restore_replacing(&mut self, saved: SavedThreadPanels) -> Vec<(BrowserTabId, String)> {
-        let owners: HashSet<PanelOwner> = saved.threads.iter().map(|t| t.owner.clone()).collect();
-        self.parked.retain(|owner, _| !owners.contains(owner));
-        self.recency.retain(|owner| !owners.contains(owner));
-        if self
-            .owner
-            .as_ref()
-            .is_some_and(|owner| owners.contains(owner))
-        {
-            self.owner = None;
-        }
+        self.parked.clear();
+        self.recency.clear();
+        self.owner = None;
         self.restore(saved)
     }
 
@@ -997,11 +990,23 @@ mod tests {
             panels.restore(saved.clone()).is_empty() && panels.owner().is_some(),
             "a plain restore leaves the shown thread alone"
         );
+        // "b" is parked here but gone from the snapshot (its last tab closed during warm-up).
+        panels.switch(Some("b".into()), &mut shown);
+        shown.tabs.add(RightPanelTab::Terminal);
+        shown.open = true;
+        panels.switch(Some("a".into()), &mut shown);
         panels.restore_replacing(saved);
         assert_eq!(panels.owner(), None);
         panels.switch(Some("a".into()), &mut shown);
         assert_eq!(shown.tabs.tabs(), [PanelSurface::Kind(RightPanelTab::Diff)]);
         assert!(shown.open);
+        let mut gone = ThreadPanel::default();
+        panels.switch(None, &mut gone);
+        panels.switch(Some("b".into()), &mut gone);
+        assert!(
+            gone.tabs.tabs().is_empty() && !gone.open,
+            "an absent owner is dropped"
+        );
     }
 
     #[test]

@@ -346,7 +346,7 @@ pub(crate) fn read_message<T: DeserializeOwned>(dir: &Path, name: &str) -> Optio
 }
 
 /// Opens the lock file `name` in the channel folder (`0600`, never through a symlink).
-fn lock_file(dir: &Path, name: &str) -> io::Result<std::fs::File> {
+pub(crate) fn lock_file(dir: &Path, name: &str) -> io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt as _;
     verify_channel(dir)?;
     std::fs::OpenOptions::new()
@@ -401,12 +401,24 @@ pub(crate) fn committed(dir: &Path, started: Started) -> bool {
     read_message::<Pid>(dir, DONE).is_some_and(|done| done.pid == started.pid)
 }
 
+/// How the outgoing app's [`cancel`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CancelOutcome {
+    /// The new copy said DONE first: it takes over, and this app may quit.
+    Committed,
+    Cancelled,
+    /// The commit lock or `cancel.json` could not be written; this app stays.
+    Failed,
+}
+
 /// The outgoing app cancels: under the commit lock, writes `cancel.json` and takes GO back unless
-/// `started` committed. Returns whether it cancelled.
-pub(crate) fn cancel(dir: &Path, started: Option<Started>) -> bool {
-    let lock = hold_lock(dir, COMMIT_LOCK);
+/// `started` committed.
+pub(crate) fn cancel(dir: &Path, started: Option<Started>) -> CancelOutcome {
+    let Ok(_lock) = hold_lock(dir, COMMIT_LOCK) else {
+        return CancelOutcome::Failed;
+    };
     if started.is_some_and(|started| committed(dir, started)) {
-        return false;
+        return CancelOutcome::Committed;
     }
     let written = write_message(
         dir,
@@ -416,8 +428,11 @@ pub(crate) fn cancel(dir: &Path, started: Option<Started>) -> bool {
         },
     );
     let _ = std::fs::remove_file(dir.join(GO));
-    drop(lock);
-    written.is_ok() || !dir.exists()
+    if written.is_ok() {
+        CancelOutcome::Cancelled
+    } else {
+        CancelOutcome::Failed
+    }
 }
 
 /// Whether a window in this state can hand over: shown, not in the Dock, not full screen (its
@@ -1444,13 +1459,13 @@ mod tests {
         write_message(&dir, GO, &Go::default()).expect("go");
         assert!(commit(&dir, 42));
         assert!(committed(&dir, started));
-        assert!(!cancel(&dir, Some(started)));
+        assert_eq!(cancel(&dir, Some(started)), CancelOutcome::Committed);
         assert!(!cancelled(&dir) && dir.join(GO).exists());
 
         // The outgoing app cancels first: GO is taken back and the commit refuses.
         let (_temp, dir) = channel();
         write_message(&dir, GO, &Go::default()).expect("go");
-        assert!(cancel(&dir, Some(started)));
+        assert_eq!(cancel(&dir, Some(started)), CancelOutcome::Cancelled);
         assert!(cancelled(&dir) && !dir.join(GO).exists());
         assert!(!commit(&dir, 42));
         assert!(!committed(&dir, started));
@@ -1459,7 +1474,11 @@ mod tests {
         let (_temp, dir) = channel();
         write_message(&dir, DONE, &Pid { pid: 43 }).expect("done");
         assert!(!committed(&dir, started));
-        assert!(cancel(&dir, Some(started)));
+        assert_eq!(cancel(&dir, Some(started)), CancelOutcome::Cancelled);
+
+        // A channel that went away cannot be cancelled, nor counts as committed.
+        std::fs::remove_dir_all(&dir).expect("remove");
+        assert_eq!(cancel(&dir, Some(started)), CancelOutcome::Failed);
     }
 
     #[cfg(target_os = "macos")]
