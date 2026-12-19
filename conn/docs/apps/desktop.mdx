@@ -70,9 +70,8 @@ A profile row whose `id` is one of Conn's reserved panel ids (`tasks-addon`, `pu
 | --- | --- |
 | None, and the profile is known (live or cached) | Unavailable: the profile does not register the id yet, with Retry |
 | `driver: "orbit"` with a usable `url` (`https://`, or loopback `http://`) | The registered address: menu row, shortcut, the Tasks and Pull request tabs, chat task cards, linked pull requests and agent tools, including `mcp_connect` and `mcp_call` |
-| `driver: "orbit"` without a usable address, or a driver Conn cannot load | A configuration error, also returned to agents |
+| `driver: "orbit"` without a usable address, or any other driver (including a stale `builtin` row) | A configuration error naming the driver, also returned to agents. Conn never reads another driver as `orbit` |
 | `enabled: false`, or `platforms` without `desktop` | Hidden: no menu row, no shortcut, not in `panel_list_tools` |
-| `driver: "builtin"` | Unavailable with Retry: Conn ships no packaged panels, so the row needs the `orbit` driver and a Hub panel registry address. The `builtin` driver stays in the profile schema for now |
 
 Before Conn has read or cached any profile, a reserved panel's place says the profile has not loaded yet and offers Retry. A cached profile decides at once. A registered address that fails to load shows the panel's load error. When a profile update changes what serves an id, every open, parked or hidden page for it is replaced, and its tools and bridge session stop. A local panel folder never shadows a reserved id or an id a profile row names.
 

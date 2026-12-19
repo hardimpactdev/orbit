@@ -515,7 +515,9 @@ mod tests {
     #[test]
     fn eligible_panels_project_only_mobile_opt_in_rows() {
         let settings = settings(&json!([
-            { "id": "files", "driver": "builtin", "platforms": ["mobile"], "orbitProjectId": 3 },
+            // A stale `builtin` row is an unknown driver, never an Orbit panel, even with a URL.
+            { "id": "files", "driver": "builtin", "url": "https://files.orbit",
+              "platforms": ["mobile"], "orbitProjectId": 3 },
             // Legacy slug-only row: desktop-only even though it lists mobile.
             { "id": "legacy", "driver": "orbit", "name": "Legacy", "url": "https://legacy.orbit",
               "orbitProject": "orbit", "platforms": ["desktop", "mobile"] },

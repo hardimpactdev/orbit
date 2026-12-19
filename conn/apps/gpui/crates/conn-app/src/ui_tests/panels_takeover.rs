@@ -155,10 +155,10 @@ fn the_tasks_tab_loads_what_the_profile_row_decides(cx: &mut TestAppContext) {
             true,
         ),
         (
-            "builtin row: no packaged copy ships",
-            json!([{"id":TASKS_ADDON_ID,"driver":"builtin","name":"Board"}]),
+            "stale builtin row: an unsupported driver, never read as orbit",
+            json!([{"id":TASKS_ADDON_ID,"driver":"builtin","name":"Board","url":TASKS_URL}]),
             None,
-            Some("ships no packaged panels"),
+            Some("with the `builtin` driver, which Conn cannot load"),
             true,
         ),
         (
@@ -383,9 +383,9 @@ fn on_a_cold_start_a_local_addon_never_takes_tasks_and_a_retry_recovers_the_regi
     assert_eq!(addon_name(cx), ("Tasks".to_owned(), None));
 }
 
-/// Every hosted panel id: no registration, or a `builtin` row, leaves its tab unavailable with a
-/// Retry and never loads a packaged copy or a local folder with the same id; the registration
-/// then loads at once.
+/// Every hosted panel id: no registration leaves its tab unavailable with a Retry, and a stale
+/// `builtin` row leaves it unavailable as an unsupported driver. Neither loads a packaged copy or
+/// a local folder with the same id; the registration then loads at once.
 #[gpui_kit::test]
 fn every_reserved_panel_without_a_registration_offers_retry_and_never_a_packaged_copy(
     cx: &mut TestAppContext,
@@ -420,12 +420,13 @@ fn every_reserved_panel_without_a_registration_offers_retry_and_never_a_packaged
                 app.add_right_panel_tab(RightPanelTab::Addon(id.to_owned()), cx);
             })
         });
-        for (case, items, message) in [
-            ("no registration", json!([]), "does not register"),
+        for (case, items, message, retry) in [
+            ("no registration", json!([]), "does not register", true),
             (
-                "builtin row",
+                "stale builtin row",
                 json!([{"id": id, "driver": "builtin"}]),
-                "`builtin` driver",
+                "`builtin` driver, which Conn cannot load",
+                false,
             ),
         ] {
             version += 1;
@@ -437,10 +438,13 @@ fn every_reserved_panel_without_a_registration_offers_retry_and_never_a_packaged
                 "{id} {case}: no packaged copy, no local page"
             );
             let reason = unavailable(cx, id).unwrap_or_else(|| panic!("{id} {case}: a reason"));
-            assert!(
-                reason.contains(message) && reason.contains("Retry"),
-                "{id} {case}: {reason}"
-            );
+            assert!(reason.contains(message), "{id} {case}: {reason}");
+            if !retry {
+                // The row itself must change: a profile sync cannot fix an unsupported driver.
+                assert!(!reason.contains("Retry"), "{id} {case}: {reason}");
+                continue;
+            }
+            assert!(reason.contains("Retry"), "{id} {case}: {reason}");
             press_registration_retry_for(cx, window, id);
             retries += 1;
             cx.read(|cx| assert_eq!(app.read(cx).panel_registration_retries_for_test(), retries));
