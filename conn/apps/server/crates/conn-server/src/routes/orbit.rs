@@ -36,7 +36,7 @@ use axum::{
 };
 use conn_contract::{SubscribeShellInput, from_json, to_json};
 use conn_engine::{
-    Engine,
+    Engine, directory,
     task_history::{TASK_HISTORY_DEFAULT_LIMIT, TASK_HISTORY_MAX_LIMIT, TaskHistoryPage},
 };
 use serde_json::{Value, json};
@@ -269,15 +269,36 @@ async fn children(
     )
 }
 
-/// One checkout to read: a project's root or a thread's worktree.
+/// One checkout to read: a project's root, a thread's bound folder or a thread's worktree.
 #[derive(Default)]
 struct Checkout {
     project_id: Value,
     thread_ids: Vec<String>,
 }
 
-/// The checkouts [`Engine::work_checkouts`] names, sorted by path: project roots and the
-/// worktree of every live or archived thread. Deleted threads are not read.
+impl Checkout {
+    fn add_thread(&mut self, id: &str) {
+        if !self.thread_ids.iter().any(|known| known == id) {
+            self.thread_ids.push(id.to_owned());
+        }
+    }
+}
+
+/// The thread's folder binding when it is well formed ([`directory::resolve`]), whatever its
+/// `worktreePath` says.
+fn bound_folder(thread: &Value) -> Option<String> {
+    let path = thread[directory::FOLDER_FIELD].as_str()?;
+    let binding = json!({"worktreePath": null, "folderPath": path});
+    directory::resolve(&binding, None)
+        .ok()?
+        .folder()
+        .map(str::to_owned)
+}
+
+/// The checkouts [`Engine::work_checkouts`] names, sorted by path: project roots, and the bound
+/// folder and the worktree of every live or archived thread. Deleted threads are not read. A
+/// rowless thread's folder has no project unless a project row has that root; a thread that
+/// names both a folder and a worktree is listed under each, since either may hold its work.
 fn checkouts(shell: &Value) -> BTreeMap<String, Checkout> {
     let mut out: BTreeMap<String, Checkout> = BTreeMap::new();
     let projects = shell["projects"].as_array().into_iter().flatten();
@@ -288,17 +309,19 @@ fn checkouts(shell: &Value) -> BTreeMap<String, Checkout> {
     }
     let threads = shell["threads"].as_array().into_iter().flatten();
     for thread in threads {
-        let (Some(path), Some(id)) = (
-            thread["worktreePath"].as_str().filter(|p| !p.is_empty()),
-            thread["id"].as_str(),
-        ) else {
+        let Some(id) = thread["id"].as_str() else {
             continue;
         };
-        let entry = out.entry(path.to_owned()).or_default();
-        if entry.project_id.is_null() {
-            entry.project_id = thread["projectId"].clone();
+        if let Some(folder) = bound_folder(thread) {
+            out.entry(folder).or_default().add_thread(id);
         }
-        entry.thread_ids.push(id.to_owned());
+        if let Some(path) = thread["worktreePath"].as_str().filter(|p| !p.is_empty()) {
+            let entry = out.entry(path.to_owned()).or_default();
+            if entry.project_id.is_null() {
+                entry.project_id = thread["projectId"].clone();
+            }
+            entry.add_thread(id);
+        }
     }
     out
 }

@@ -804,8 +804,9 @@ pub trait Engine: Send + Sync {
     }
 
     /// The checkouts `GET /api/orbit/work` reads: `{projects, threads}`, with the live
-    /// projects and every live or archived thread (not deleted ones). An engine without its
-    /// own read takes them from the shell snapshot, archived threads included.
+    /// projects and every live or archived thread (not deleted ones), each thread with its
+    /// `worktreePath` and folder binding (`folderPath`). An engine without its own read takes
+    /// them from the shell snapshot, archived threads included.
     fn work_checkouts(&self) -> BoxFuture<'_, Result<Value, String>> {
         Box::pin(async move {
             let shell = self

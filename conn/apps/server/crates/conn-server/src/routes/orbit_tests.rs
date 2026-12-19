@@ -80,11 +80,17 @@ async fn serve() -> Server {
 
 /// A server over `dir` whose one project is the repository at `root`.
 async fn serve_in(dir: TempDir, root: PathBuf) -> Server {
-    let mut config = EngineConfig::new(dir.0.join("engine.sqlite"));
-    config.projects = vec![ProjectConfig {
+    let projects = vec![ProjectConfig {
         title: "Project".into(),
         workspace_root: root.to_string_lossy().into_owned(),
     }];
+    serve_with(dir, root, projects).await
+}
+
+/// [`serve_in`] with `projects` as the Station's project rows: none for a rowless Station.
+async fn serve_with(dir: TempDir, root: PathBuf, projects: Vec<ProjectConfig>) -> Server {
+    let mut config = EngineConfig::new(dir.0.join("engine.sqlite"));
+    config.projects = projects;
     let fake = Arc::new(conn_engine::fake::FakeProvider::new("claudeAgent"));
     config.providers = vec![fake.clone()];
     // As `serve` sets it for every server but an inert copy.
@@ -424,6 +430,229 @@ async fn work_reads_an_archived_threads_worktree() {
     assert_eq!(row["threadIds"], json!(["archived"]));
     assert_eq!(row["projectId"], server.project_id());
     assert_eq!(row["work"]["uncommitted"]["paths"], json!(["new.txt"]));
+}
+
+/// The `/work` checkouts of a shell, as `(path, projectId, threadIds)`, sorted by path.
+fn listed(shell: &Value) -> Vec<(String, Value, Vec<String>)> {
+    super::checkouts(shell)
+        .into_iter()
+        .map(|(path, checkout)| (path, checkout.project_id, checkout.thread_ids))
+        .collect()
+}
+
+fn ids(ids: &[&str]) -> Vec<String> {
+    ids.iter().map(|id| (*id).to_owned()).collect()
+}
+
+/// A Station with no project rows names each rowless thread's bound folder, once per folder,
+/// with no project and every thread bound there.
+#[test]
+fn work_checkouts_name_rowless_bound_folders() {
+    let shell = json!({
+        "projects": [],
+        "threads": [
+            {"id": "t1", "projectId": "project:derived", "worktreePath": null,
+             "folderPath": "/srv/workspace"},
+            {"id": "t2", "projectId": null, "worktreePath": null,
+             "folderPath": "/srv/workspace"},
+            {"id": "t3", "projectId": null, "worktreePath": null, "folderPath": "/srv/other"},
+            // The same thread twice (a live and an archived read) is listed once.
+            {"id": "t1", "projectId": null, "worktreePath": null,
+             "folderPath": "/srv/workspace"},
+        ],
+    });
+    assert_eq!(
+        listed(&shell),
+        [
+            ("/srv/other".into(), Value::Null, ids(&["t3"])),
+            ("/srv/workspace".into(), Value::Null, ids(&["t1", "t2"])),
+        ]
+    );
+}
+
+/// A bound folder that is a project's root joins that project's checkout: the project id
+/// stays, the thread is added once, and no second checkout is made.
+#[test]
+fn work_checkouts_merge_a_bound_folder_into_its_project_root() {
+    let shell = json!({
+        "projects": [{"id": "p1", "workspaceRoot": "/srv/workspace"}],
+        "threads": [
+            {"id": "t1", "projectId": "p1", "worktreePath": null,
+             "folderPath": "/srv/workspace"},
+            {"id": "t2", "projectId": "other", "worktreePath": null,
+             "folderPath": "/srv/workspace"},
+            {"id": "t1", "projectId": "p1", "worktreePath": null,
+             "folderPath": "/srv/workspace"},
+        ],
+    });
+    assert_eq!(
+        listed(&shell),
+        [("/srv/workspace".into(), json!("p1"), ids(&["t1", "t2"]))]
+    );
+}
+
+/// A thread that names a folder and a worktree is listed under each, so teardown reads both
+/// the task checkout and the worktree. A project row keeps its id on the folder, and the
+/// worktree takes the thread's project as before.
+#[test]
+fn work_checkouts_list_both_the_folder_and_the_worktree_of_a_thread() {
+    let thread = json!({"id": "t1", "projectId": "p1", "worktreePath": "/srv/workspace/.worktrees/foo",
+        "folderPath": "/srv/workspace"});
+    let rowless = json!({"projects": [], "threads": [thread]});
+    assert_eq!(
+        listed(&rowless),
+        [
+            ("/srv/workspace".into(), Value::Null, ids(&["t1"])),
+            (
+                "/srv/workspace/.worktrees/foo".into(),
+                json!("p1"),
+                ids(&["t1"])
+            ),
+        ]
+    );
+    let with_row = json!({
+        "projects": [{"id": "p1", "workspaceRoot": "/srv/workspace"}],
+        "threads": [thread],
+    });
+    assert_eq!(
+        listed(&with_row),
+        [
+            ("/srv/workspace".into(), json!("p1"), ids(&["t1"])),
+            (
+                "/srv/workspace/.worktrees/foo".into(),
+                json!("p1"),
+                ids(&["t1"])
+            ),
+        ]
+    );
+    // A worktree thread with no binding keeps its old listing: the root and the worktree.
+    let unbound = json!({
+        "projects": [{"id": "p1", "workspaceRoot": "/srv/workspace"}],
+        "threads": [{"id": "t1", "projectId": "p1",
+            "worktreePath": "/srv/workspace/.worktrees/foo"}],
+    });
+    assert_eq!(
+        listed(&unbound),
+        [
+            ("/srv/workspace".into(), json!("p1"), vec![]),
+            (
+                "/srv/workspace/.worktrees/foo".into(),
+                json!("p1"),
+                ids(&["t1"])
+            ),
+        ]
+    );
+}
+
+/// A folder binding that is not a well-formed absolute path names no checkout.
+#[test]
+fn work_checkouts_skip_malformed_folder_bindings() {
+    let bindings = [
+        json!(""),
+        json!("relative/path"),
+        json!("/srv/workspace/"),
+        json!("/srv/../workspace"),
+        json!("/srv/./workspace"),
+        json!("/srv//workspace"),
+        json!("/srv/work\u{0}space"),
+        json!(42),
+        json!(true),
+        json!(["/srv/workspace"]),
+        json!({"path": "/srv/workspace"}),
+        Value::Null,
+    ];
+    for binding in bindings {
+        let shell = json!({
+            "projects": [],
+            "threads": [{"id": "t1", "projectId": null, "worktreePath": null,
+                "folderPath": binding.clone()}],
+        });
+        assert_eq!(listed(&shell), [], "{binding}");
+    }
+}
+
+/// A Station with no project rows, as a task instance boots: each rowless thread's folder is
+/// listed by `GET /api/orbit/work` with its threads and no project, archived threads still
+/// count, and a deleted thread no longer does.
+#[tokio::test(flavor = "current_thread")]
+async fn work_lists_rowless_bound_folders_on_a_station_with_no_projects() {
+    let dir = TempDir::new();
+    clean_repo(&dir.0.join("workspace"));
+    clean_repo(&dir.0.join("other"));
+    let workspace = dir.0.join("workspace").join("repo");
+    let other = dir.0.join("other").join("repo");
+    let server = serve_with(dir, workspace.clone(), vec![]).await;
+    let launch = |id: &str, folder: &std::path::Path| {
+        json!({
+            "commandId": format!("launch-{id}"), "threadId": id, "projectId": "project:rowless",
+            "title": id,
+            "modelSelection": {"instanceId": "claudeAgent", "model": "claude-haiku-4-5"},
+            "runtimeMode": "full-access", "interactionMode": "default",
+            "workspaceStrategy": {"type": "existing_folder", "folderPath": folder.to_string_lossy()},
+        })
+    };
+    for (id, folder) in [("t1", &workspace), ("t2", &workspace), ("t3", &other)] {
+        if let Err(error) = server.engine.launch_thread(launch(id, folder)).await {
+            panic!("the rowless launch of {id} was refused: {error:?}");
+        }
+    }
+    assert_eq!(
+        server.engine.projects_snapshot().await.unwrap(),
+        Vec::<Value>::new(),
+        "the Station holds no project row"
+    );
+    let row = |body: &Value, path: &std::path::Path| {
+        body["checkouts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["path"] == path.to_string_lossy().as_ref())
+            .cloned()
+    };
+
+    let (status, body) = server.get("/api/orbit/work", Some(&server.token)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["state"], "clean", "{body}");
+    assert_eq!(body["checkouts"].as_array().unwrap().len(), 2, "{body}");
+    let listed = row(&body, &workspace).unwrap_or_else(|| panic!("workspace listed: {body}"));
+    assert_eq!(listed["projectId"], Value::Null);
+    assert_eq!(listed["threadIds"], json!(["t1", "t2"]));
+    assert_eq!(listed["work"]["state"], "clean");
+    let listed = row(&body, &other).unwrap_or_else(|| panic!("other listed: {body}"));
+    assert_eq!(listed["threadIds"], json!(["t3"]));
+
+    // Work in an archived thread's folder still shows.
+    for command in [
+        json!({"type": "thread.archive", "commandId": "t3:archive", "threadId": "t3"}),
+        json!({"type": "thread.delete", "commandId": "t2:delete", "threadId": "t2"}),
+    ] {
+        server
+            .engine
+            .dispatch(from_json(command).unwrap())
+            .await
+            .ok()
+            .unwrap();
+    }
+    std::fs::write(other.join("new.txt"), "n\n").unwrap();
+    let (_, body) = server.get("/api/orbit/work", Some(&server.token)).await;
+    assert_eq!(body["state"], "dirty", "{body}");
+    let listed = row(&body, &other).unwrap_or_else(|| panic!("archived listed: {body}"));
+    assert_eq!(listed["threadIds"], json!(["t3"]));
+    assert_eq!(listed["work"]["uncommitted"]["paths"], json!(["new.txt"]));
+    let listed = row(&body, &workspace).unwrap_or_else(|| panic!("workspace listed: {body}"));
+    assert_eq!(listed["threadIds"], json!(["t1"]), "the deleted t2 is gone");
+
+    // Once the last thread bound to a folder is deleted, the folder is not listed.
+    let delete = json!({"type": "thread.delete", "commandId": "t1:delete", "threadId": "t1"});
+    server
+        .engine
+        .dispatch(from_json(delete).unwrap())
+        .await
+        .ok()
+        .unwrap();
+    let (_, body) = server.get("/api/orbit/work", Some(&server.token)).await;
+    assert!(row(&body, &workspace).is_none(), "{body}");
+    assert!(row(&body, &other).is_some(), "{body}");
 }
 
 /// Reads server-sent events from `stream` until `done` holds for the events so far.
