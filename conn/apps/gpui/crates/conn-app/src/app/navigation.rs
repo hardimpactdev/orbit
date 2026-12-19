@@ -243,7 +243,16 @@ impl ConnApp {
                 thread_id,
                 ..
             } => {
-                if let Some(thread) = self.shell.threads.iter().find(|t| t.id == thread_id) {
+                let needs_hub = {
+                    let environment = match self.link_environment(&environment_id) {
+                        super::thread_links::LinkEnvironment::Target(target) => target,
+                        _ => environment_id.clone(),
+                    };
+                    self.passive_open_needs_hub(&environment)
+                };
+                if !needs_hub
+                    && let Some(thread) = self.shell.threads.iter().find(|t| t.id == thread_id)
+                {
                     let project_id = thread.project_id.clone();
                     self.select_thread(thread_id.clone(), cx);
                     return ControlResponse::thread_ok(request_id, project_id, thread_id);
@@ -277,7 +286,37 @@ impl ConnApp {
         }
     }
 
+    /// Opens `thread_id` for a deep link or control request. A link naming an Orbit Instance
+    /// with no live connection asks Hub first, before its saved copy, a connection or a wake
+    /// ([`Self::apply_passive_open`]); everything else opens as it always did.
     pub(super) fn activate_thread(
+        &mut self,
+        thread_id: &str,
+        environment_id: Option<&str>,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if let Some(environment) = environment_id {
+            let environment = match self.link_environment(environment) {
+                super::thread_links::LinkEnvironment::Target(target) => target,
+                _ => environment.to_owned(),
+            };
+            if self.passive_open_needs_hub(&environment) {
+                self.resolve_passive_open(
+                    super::thread_links::PassiveOpen::Activate {
+                        thread_id: thread_id.to_owned(),
+                        environment_id: environment,
+                    },
+                    cx,
+                );
+                return true;
+            }
+        }
+        self.activate_thread_checked(thread_id, environment_id, cx)
+    }
+
+    /// [`Self::activate_thread`] once nothing waits for Hub. It connects to an Instance only
+    /// while Orbit reports it awake: a passive open never wakes one.
+    pub(super) fn activate_thread_checked(
         &mut self,
         thread_id: &str,
         environment_id: Option<&str>,
@@ -291,6 +330,11 @@ impl ConnApp {
         if let Some(env_id) = environment_id
             && self.orbit.fleet.find_by_server_id(env_id).is_some()
         {
+            if let Some(message) = self.passive_open_block(env_id) {
+                self.chat
+                    .update(cx, |chat, cx| chat.set_error(Some(message), cx));
+                return true;
+            }
             self.pending_open_thread = Some(thread_id.to_owned());
             self.connect_orbit_target(env_id.to_owned(), cx);
             return true;

@@ -728,6 +728,60 @@ fn a_subagent_on_an_unlinked_instance_links_it_through_orbit_and_opens_once_it_c
     assert_eq!(chat_error(cx, &app), None);
 }
 
+/// A subagent click is a passive open: on an Instance the fleet reports asleep it says so and
+/// never wakes it, holds it or pairs it, saved copy or not.
+#[gpui_kit::test]
+fn linked_environments_a_subagent_on_a_sleeping_instance_never_wakes_it(cx: &mut TestAppContext) {
+    let (_window, app) = mount_app(cx);
+    let mut asleep = unlinked_instance("env-dlf");
+    if let conn_desktop::orbit::OrbitTargetKind::Instance { power_state, .. } = &mut asleep.kind {
+        *power_state = Some(conn_desktop::orbit::tasks::PowerState::Stopped);
+    }
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.select_thread("thread-selected", cx);
+            app.set_fleet_for_test(conn_desktop::orbit::OrbitFleet::from_targets(
+                vec![asleep],
+                None,
+            ));
+            app.open_remote_child("env-dlf", "thread-child", cx);
+        });
+    });
+    cx.read(|cx| {
+        let app = app.read(cx);
+        assert_eq!(app.waking_instance_for_test(), None, "nothing is woken");
+        assert_eq!(app.pending_child_for_test(), None);
+        assert!(!app.linked_demand_for_test().contains("env-dlf"));
+        assert_eq!(app.selected_thread_for_test(), Some("thread-selected"));
+    });
+    let error = chat_error(cx, &app).unwrap_or_default();
+    assert!(error.contains("is asleep"), "error: {error}");
+
+    // Its saved copy opens, as a device cache read, and says it is asleep: still no wake.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.add_linked_shell_for_test(
+                "env-dlf",
+                "dlf-leden",
+                linked_mini_shell("/srv/workspace", "Profile width"),
+                cx,
+            );
+            app.open_remote_child("env-dlf", "thread-mini", cx);
+        });
+    });
+    cx.read(|cx| {
+        let app = app.read(cx);
+        assert_eq!(app.waking_instance_for_test(), None, "nothing is woken");
+        assert_eq!(app.selected_thread_for_test(), Some("thread-mini"));
+        assert!(
+            !app.planned_pairings_for_test()
+                .iter()
+                .any(|id| id == "env-dlf")
+        );
+    });
+}
+
 #[gpui_kit::test]
 fn a_waiting_subagent_does_not_open_after_the_user_moved_to_another_thread(
     cx: &mut TestAppContext,
@@ -1023,7 +1077,11 @@ fn a_linked_machine_holding_an_unsettled_thread_of_the_users_stays_needed(cx: &m
 fn a_task_agent_page_holds_its_machine_without_listing_it_and_lets_go_on_close(
     cx: &mut TestAppContext,
 ) {
+    use crate::orbit_sync::agent_link_gateway::{AgentHub, AgentHubGuard, HubAnswer};
+
     let (window, app) = mount_app(cx);
+    let hub = AgentHub::install(6684, "env-task", "thread-mini", HubAnswer::Live);
+    let _hub_guard = AgentHubGuard("env-task".to_owned());
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.set_shell(kitchen_sink_shell(), cx);
@@ -1043,10 +1101,21 @@ fn a_task_agent_page_holds_its_machine_without_listing_it_and_lets_go_on_close(
     });
     cx.update_window(window, |_, window, cx| {
         app.update(cx, |app, cx| {
-            app.open_task_agent("env-task", "thread-mini", window, cx)
+            app.open_task_agent("env-task", "thread-mini", Some(6684), window, cx)
         });
     })
     .unwrap();
+    // Until Hub answers the page holds nothing.
+    cx.read(|cx| {
+        let app = app.read(cx);
+        assert!(!app.linked_demand_for_test().contains("env-task"));
+        assert_eq!(
+            app.task_agent_snapshot(cx).map(|page| page.phase),
+            Some("resolving")
+        );
+    });
+    wait_for_task_agent_phase(cx, &app, "live");
+    hub.assert_passive();
     cx.read(|cx| {
         let app = app.read(cx);
         assert_eq!(
@@ -1070,6 +1139,25 @@ fn a_task_agent_page_holds_its_machine_without_listing_it_and_lets_go_on_close(
         assert_eq!(app.task_agent_for_test(), None);
         assert!(!app.linked_demand_for_test().contains("env-task"));
     });
+}
+
+/// Runs the app until the agent page reaches `phase`: Hub's answer comes from the live runtime.
+pub(super) fn wait_for_task_agent_phase(
+    cx: &mut TestAppContext,
+    app: &gpui_kit::Entity<crate::app::ConnApp>,
+    phase: &str,
+) {
+    cx.executor().allow_parking();
+    let mut last = None;
+    for _ in 0..500 {
+        cx.run_until_parked();
+        last = cx.read(|cx| app.read(cx).task_agent_snapshot(cx).map(|page| page.phase));
+        if last == Some(phase) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the agent page never reached {phase}: {last:?}");
 }
 
 // --- 2B-3: the Tasks panel's agent page on an empty device cache -----------------------------
@@ -1099,6 +1187,7 @@ mod task_agent_empty_cache {
         GatedFakeServer, GatewayGuard, Seen, assistant_messages, flush_and_shutdown, orbit_fetch,
         orbit_node_target, shell_snapshot_json, single_message_snapshot_json, thread_shell_json,
     };
+    use crate::orbit_sync::agent_link_gateway::{AgentHub, AgentHubGuard, HubAnswer};
     use crate::orbit_sync::held_session_gateway;
     use crate::ui_tests::mount_app_with_device_db;
 
@@ -1408,9 +1497,24 @@ mod task_agent_empty_cache {
         let decoy_ids = cx.read(|cx| message_ids(app.read(cx).thread(SHARED_ID)));
         assert!(!decoy_ids.is_empty(), "the decoy has messages to leak");
 
+        let hub = AgentHub::install(425, TASK_ENV, SHARED_ID, HubAnswer::Live);
+        let _hub_guard = AgentHubGuard(TASK_ENV.to_owned());
+
         // The copy's thread stream answers late.
         task.set_thread_gate(false);
         post_host_action(cx, &app, open_task_agent_body(TASK_ENV));
+        pump(
+            cx,
+            &app,
+            "Hub confirms the agent's conversation live",
+            &servers,
+            &mut seen,
+            |app, cx, _| {
+                app.task_agent_snapshot(cx)
+                    .is_some_and(|page| page.phase == "live")
+            },
+        );
+        hub.assert_passive();
         cx.read(|cx| {
             let app = app.read(cx);
             assert_eq!(
@@ -1591,8 +1695,22 @@ mod task_agent_empty_cache {
             &mut seen[0],
         );
         let primary_before = seen[0].len();
+        let hub = AgentHub::install(425, TASK_ENV, SHARED_ID, HubAnswer::Live);
+        let _hub_guard = AgentHubGuard(TASK_ENV.to_owned());
 
         post_host_action(cx, &app, open_task_agent_body(TASK_ENV));
+        pump(
+            cx,
+            &app,
+            "Hub confirms the agent's conversation live",
+            &servers,
+            &mut seen,
+            |app, cx, _| {
+                app.task_agent_snapshot(cx)
+                    .is_some_and(|page| page.phase == "live")
+            },
+        );
+        hub.assert_passive();
         let paired =
             cx.update(|cx| app.update(cx, |app, cx| app.pair_planned_for_test(TASK_ENV, cx)));
         assert!(
@@ -1704,6 +1822,314 @@ mod task_agent_empty_cache {
             !crate::ui_tests::labelled(cx, window, "Agent conversation"),
             "and no conversation under it"
         );
+        flush_and_shutdown(cx, &app, &[]);
+    }
+
+    /// What one not-live answer must leave behind: the page shows history or an error, never a
+    /// row of the thread, and nothing woke, held, paired or reached the task's machine.
+    fn assert_page_closed_to_the_station(
+        cx: &mut TestAppContext,
+        app: &Entity<ConnApp>,
+        environment: &str,
+    ) {
+        cx.read(|cx| {
+            let app = app.read(cx);
+            let page = app
+                .task_agent_snapshot(cx)
+                .unwrap_or_else(|| panic!("the page stays open"));
+            assert!(page.message_ids.is_empty(), "no row: {page:?}");
+            assert_eq!(page.shown_thread, None, "{page:?}");
+            assert!(!page.shows_conversation, "{page:?}");
+            assert!(page.read_only);
+            assert_eq!(app.waking_instance_for_test(), None, "nothing is woken");
+            assert!(!app.linked_demand_for_test().contains(environment));
+            assert!(
+                !app.planned_pairings_for_test()
+                    .iter()
+                    .any(|id| id == environment),
+                "the task's machine is never paired"
+            );
+            assert!(!app.linked_connected_for_test(environment));
+            assert!(!app.has_engine_for_test(environment));
+            assert!(!app.thread_open_in_env_for_test(environment, SHARED_ID));
+            assert!(app.linked_instance_settings_for_test().is_empty());
+            // The main chat keeps the primary's thread.
+            assert_eq!(app.selected_thread_for_test(), Some(SHARED_ID));
+            assert_eq!(
+                assistant_messages(app, SHARED_ID),
+                vec![DECOY_TEXT.to_owned()]
+            );
+        });
+    }
+
+    const TASK_ENV_NOT_LIVE: &str = "env-4d2-not-live-task";
+
+    /// Sleeping, removed, archived, stale, deleted, revoked and unanswered task-agent links,
+    /// opened with the Tasks panel's exact payload while the fleet cache still reports the
+    /// Instance awake: Hub decides, the page shows its history (with Hub's kept state) or fails
+    /// closed with words, and nothing wakes the Instance or reaches its Station.
+    #[gpui_kit::test]
+    fn task_agent_not_live_links_never_wake_or_reach_the_station(cx: &mut TestAppContext) {
+        const PRIMARY_ENV: &str = "env-4d2-not-live-primary";
+        cx.executor().allow_parking();
+        let (_config_dir, db) = isolated_empty_cache();
+
+        let primary = server("proj-4d2-primary", DECOY_ITEM, DECOY_TEXT);
+        // The task's Station: the app must never reach it, though a held session would.
+        let task = server("proj-4d2-task", AGENT_ITEM, AGENT_TEXT);
+        let _primary_gw = GatewayGuard::install(PRIMARY_ENV, &primary.url);
+        let _task_gw = GatewayGuard::install(TASK_ENV_NOT_LIVE, &task.url);
+        let _hub_guard = AgentHubGuard(TASK_ENV_NOT_LIVE.to_owned());
+        let mut seen = [Vec::new(), Vec::new()];
+        let servers = [&primary, &task];
+
+        let (window, app) = launch_with_decoy_open(
+            cx,
+            &db,
+            PRIMARY_ENV,
+            &primary,
+            task_instance(TASK_ENV_NOT_LIVE, &task.url),
+            &mut seen[0],
+        );
+        let primary_before = seen[0].len();
+        let right_panel = cx.read(|cx| app.read(cx).right_panel_for_test().clone());
+
+        // (Hub's answer, the thread Hub's agent ran, phase, kept state, words of the error)
+        let cases: [(HubAnswer, &str, &str, Option<&str>, Option<&str>); 8] = [
+            (
+                HubAnswer::Asleep { status: "complete" },
+                SHARED_ID,
+                "history",
+                Some("available"),
+                None,
+            ),
+            (
+                HubAnswer::Asleep {
+                    status: "incomplete",
+                },
+                SHARED_ID,
+                "history",
+                Some("incomplete"),
+                None,
+            ),
+            (
+                HubAnswer::Gone {
+                    status: "unavailable",
+                },
+                SHARED_ID,
+                "history",
+                Some("unavailable"),
+                None,
+            ),
+            (
+                HubAnswer::Archived,
+                SHARED_ID,
+                "history",
+                Some("archived"),
+                None,
+            ),
+            // Stale: Hub's agent runs another thread now, so this link is history.
+            (
+                HubAnswer::Live,
+                "thread-4d2-newer-round",
+                "history",
+                Some("unavailable"),
+                None,
+            ),
+            (
+                HubAnswer::Deleted,
+                SHARED_ID,
+                "ended",
+                None,
+                Some("no longer in Orbit"),
+            ),
+            (
+                HubAnswer::Refused,
+                SHARED_ID,
+                "ended",
+                None,
+                Some("no longer have access"),
+            ),
+            (
+                HubAnswer::Unreachable,
+                SHARED_ID,
+                "ended",
+                None,
+                Some("Couldn’t reach Orbit"),
+            ),
+        ];
+        for (answer, hub_thread, phase, state, error) in cases {
+            let label = format!("{answer:?}");
+            let hub = AgentHub::install(425, TASK_ENV_NOT_LIVE, hub_thread, answer);
+            post_host_action(cx, &app, open_task_agent_body(TASK_ENV_NOT_LIVE));
+            pump(
+                cx,
+                &app,
+                &format!("Hub answers {label}"),
+                &servers,
+                &mut seen,
+                |app, cx, _| {
+                    app.task_agent_snapshot(cx)
+                        .is_some_and(|page| page.phase == phase)
+                },
+            );
+            // Settle anything the answer could have scheduled.
+            pump(cx, &app, "the app settles", &servers, &mut seen, {
+                let mut rounds = 0;
+                move |_, _, _| {
+                    rounds += 1;
+                    rounds > 25
+                }
+            });
+            hub.assert_passive();
+            assert_page_closed_to_the_station(cx, &app, TASK_ENV_NOT_LIVE);
+            let page = cx
+                .read(|cx| app.read(cx).task_agent_snapshot(cx))
+                .unwrap_or_else(|| panic!("the page is open"));
+            assert_eq!(page.task_id, Some(425), "{label}");
+            assert_eq!(page.phase, phase, "{label}");
+            assert_eq!(page.history_state, state, "{label}");
+            match error {
+                Some(words) => {
+                    let shown = page.error.clone().unwrap_or_default();
+                    assert!(shown.contains(words), "{label}: {shown}");
+                    assert_eq!(page.overlay_error.as_deref(), Some(shown.as_str()));
+                    assert!(!shown.contains("This Node has no access edge"), "{shown}");
+                }
+                None => {
+                    assert_eq!(page.error, None, "{label}");
+                    assert_eq!(page.overlay_error, None, "{label}");
+                    let notice = cx
+                        .read(|cx| right_panel.read(cx).task_agent_overlay_history().cloned())
+                        .unwrap_or_else(|| panic!("{label}: the overlay shows the history"));
+                    assert_eq!(notice.task_id, 425);
+                }
+            }
+            if phase == "history" {
+                crate::ui_tests::render_twice(cx, window);
+                assert!(
+                    crate::ui_tests::labelled(cx, window, "Open task history"),
+                    "{label}: the page offers the task's history"
+                );
+                assert!(!crate::ui_tests::labelled(cx, window, "Agent conversation"));
+            }
+            post_host_action(cx, &app, json!({ "action": "closeTaskAgent" }));
+        }
+
+        assert!(
+            seen[1].is_empty(),
+            "the task's Station is never reached: {:#?}",
+            seen[1]
+        );
+        assert!(
+            mentions_shared_thread(&seen[0][primary_before..]).is_empty(),
+            "the primary is never asked for the page's thread: {:#?}",
+            &seen[0][primary_before..]
+        );
+        assert!(mutating(&seen[0][primary_before..]).is_empty());
+        assert!(crate::panels::external_opens::take().is_empty());
+        flush_and_shutdown(cx, &app, &[]);
+    }
+
+    /// An `openTaskAgent` without `taskId`: the task comes only from Hub's fleet and task
+    /// records (never the thread id). A sleeping one shows that task's history; one Hub ties to
+    /// no task opens only if its machine is up, and an asleep one fails closed. Nothing wakes.
+    #[gpui_kit::test]
+    fn task_agent_bare_open_takes_its_task_from_hub_and_never_wakes(cx: &mut TestAppContext) {
+        const PRIMARY_ENV: &str = "env-4d2-bare-primary";
+        // Its own task environment: the scripted Hub and Gateway are keyed by environment, and
+        // the not-live test runs in parallel on `TASK_ENV_NOT_LIVE`.
+        const TASK_ENV: &str = "env-4d2-bare-task";
+        cx.executor().allow_parking();
+        let (_config_dir, db) = isolated_empty_cache();
+        let primary = server("proj-4d2-primary", DECOY_ITEM, DECOY_TEXT);
+        let task = server("proj-4d2-task", AGENT_ITEM, AGENT_TEXT);
+        let _primary_gw = GatewayGuard::install(PRIMARY_ENV, &primary.url);
+        let _task_gw = GatewayGuard::install(TASK_ENV, &task.url);
+        let _hub_guard = AgentHubGuard(TASK_ENV.to_owned());
+        let mut seen = [Vec::new(), Vec::new()];
+        let servers = [&primary, &task];
+        let mut asleep = task_instance(TASK_ENV, &task.url);
+        if let OrbitTargetKind::Instance { power_state, .. } = &mut asleep.kind {
+            *power_state = Some(conn_desktop::orbit::tasks::PowerState::Stopped);
+        }
+        let (_window, app) =
+            launch_with_decoy_open(cx, &db, PRIMARY_ENV, &primary, asleep, &mut seen[0]);
+        let right_panel = cx.read(|cx| app.read(cx).right_panel_for_test().clone());
+        let bare = || {
+            json!({
+                "action": "openTaskAgent",
+                "environmentId": TASK_ENV,
+                "threadId": SHARED_ID,
+                "agentLabel": "Fix task-agent routing",
+            })
+        };
+
+        let hub = AgentHub::install(
+            425,
+            TASK_ENV,
+            SHARED_ID,
+            HubAnswer::Asleep { status: "complete" },
+        );
+        post_host_action(cx, &app, bare());
+        pump(
+            cx,
+            &app,
+            "Hub names the task",
+            &servers,
+            &mut seen,
+            |app, cx, _| {
+                app.task_agent_snapshot(cx)
+                    .is_some_and(|page| page.phase == "history")
+            },
+        );
+        hub.assert_passive();
+        let paths: Vec<String> = hub.seen().into_iter().map(|(_, path)| path).collect();
+        assert!(paths.iter().any(|p| p == "/instances"), "{paths:?}");
+        assert!(paths.iter().any(|p| p == "/tasks"), "{paths:?}");
+        assert_page_closed_to_the_station(cx, &app, TASK_ENV);
+        let page = cx
+            .read(|cx| app.read(cx).task_agent_snapshot(cx))
+            .unwrap_or_else(|| panic!());
+        assert_eq!(page.task_id, None, "the open named no task");
+        assert_eq!(
+            cx.read(|cx| right_panel
+                .read(cx)
+                .task_agent_overlay_history()
+                .map(|h| h.task_id)),
+            Some(425),
+            "Hub's records name the task"
+        );
+        post_host_action(cx, &app, json!({ "action": "closeTaskAgent" }));
+
+        // Hub ties the machine to no task, and the fleet reports it asleep: no wake.
+        let hub = AgentHub::install(425, TASK_ENV, SHARED_ID, HubAnswer::NoTask);
+        post_host_action(cx, &app, bare());
+        pump(
+            cx,
+            &app,
+            "the bare open fails closed",
+            &servers,
+            &mut seen,
+            |app, cx, _| {
+                app.task_agent_snapshot(cx)
+                    .is_some_and(|page| page.phase == "ended")
+            },
+        );
+        hub.assert_passive();
+        let paths: Vec<String> = hub.seen().into_iter().map(|(_, path)| path).collect();
+        assert!(
+            !paths.iter().any(|p| p.starts_with("/tasks/")),
+            "a thread id alone never names a task: {paths:?}"
+        );
+        assert_page_closed_to_the_station(cx, &app, TASK_ENV);
+        let error = cx
+            .read(|cx| app.read(cx).task_agent_snapshot(cx))
+            .and_then(|page| page.error)
+            .unwrap_or_default();
+        assert!(error.contains("is asleep"), "{error}");
+        post_host_action(cx, &app, json!({ "action": "closeTaskAgent" }));
+        assert!(seen[1].is_empty(), "{:#?}", seen[1]);
         flush_and_shutdown(cx, &app, &[]);
     }
 }

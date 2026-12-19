@@ -110,6 +110,7 @@ use self::diff::DiffPanel;
 use self::files::FilesPanel;
 use self::header::{PanelHeaderCallbacks, PanelHeaderProps, render_panel_header};
 use self::mission_control::{MissionControlFleet, MissionControlSection};
+pub(crate) use self::task_agent_overlay::TaskAgentHistoryNotice;
 use self::task_agent_overlay::{
     TaskAgentOverlayCallbacks, TaskAgentOverlayState, render_task_agent_overlay,
 };
@@ -246,6 +247,9 @@ pub(crate) enum RightPanelEvent {
     OpenTaskAgent {
         environment_id: String,
         thread_id: String,
+        /// The task the panel showed the agent in. The shell asks Hub about this task before it
+        /// holds, wakes or contacts the agent's machine.
+        task_id: Option<i64>,
     },
     /// The Tasks panel's agent page closed.
     CloseTaskAgent,
@@ -583,6 +587,7 @@ impl RightPanel {
             Some(chat) => {
                 if let Some(overlay) = &mut self.task_agent_overlay {
                     overlay.chat = Some(chat);
+                    overlay.history = None;
                 } else {
                     self.task_agent_overlay = Some(TaskAgentOverlayState {
                         task_id: self.selected_task_id,
@@ -590,6 +595,7 @@ impl RightPanel {
                         detail: String::new(),
                         chat: Some(chat),
                         error: None,
+                        history: None,
                     });
                 }
             }
@@ -614,6 +620,56 @@ impl RightPanel {
             overlay.error = error;
             cx.notify();
         }
+    }
+
+    /// Shows the agent overlay waiting for Hub's answer (no conversation yet), opening it when
+    /// nothing did (an open from outside the Tasks panel).
+    pub(crate) fn set_task_agent_resolving(&mut self, cx: &mut Context<'_, Self>) {
+        match &mut self.task_agent_overlay {
+            Some(overlay) => {
+                overlay.chat = None;
+                overlay.error = None;
+                overlay.history = None;
+            }
+            None => {
+                self.task_agent_overlay = Some(TaskAgentOverlayState {
+                    task_id: self.selected_task_id,
+                    title: "Task agent".to_owned(),
+                    detail: String::new(),
+                    chat: None,
+                    error: None,
+                    history: None,
+                });
+            }
+        }
+        self.sync_surface_visibility(cx);
+        cx.notify();
+    }
+
+    /// Shows Hub's kept history in place of the agent overlay's conversation: the agent's
+    /// machine is asleep, gone or ended, so nothing of the live thread draws.
+    pub(crate) fn set_task_agent_history(
+        &mut self,
+        history: TaskAgentHistoryNotice,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(overlay) = &mut self.task_agent_overlay {
+            if overlay.task_id.is_none() {
+                overlay.task_id = Some(history.task_id);
+            }
+            overlay.chat = None;
+            overlay.error = None;
+            overlay.history = Some(history);
+            cx.notify();
+        }
+    }
+
+    /// The history notice the agent overlay draws, for tests and the automation hook.
+    #[cfg(any(test, feature = "automation"))]
+    pub(crate) fn task_agent_overlay_history(&self) -> Option<&TaskAgentHistoryNotice> {
+        self.task_agent_overlay
+            .as_ref()
+            .and_then(|overlay| overlay.history.as_ref())
     }
 
     /// The Tasks surface's agent overlay as drawn now: its terminal error, and whether it
@@ -4344,11 +4400,13 @@ impl RightPanel {
                     detail: agent_role.clone().unwrap_or_default(),
                     chat: None,
                     error: None,
+                    history: None,
                 });
                 self.sync_surface_visibility(cx);
                 cx.emit(RightPanelEvent::OpenTaskAgent {
                     environment_id: environment_id.clone(),
                     thread_id: thread_id.clone(),
+                    task_id: *task_id,
                 });
                 cx.notify();
             }

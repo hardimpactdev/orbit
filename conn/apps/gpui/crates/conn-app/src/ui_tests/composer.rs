@@ -808,6 +808,9 @@ fn pending_secret_request_is_answered_in_the_stack_with_decline_and_save_below_t
 #[gpui_kit::test]
 fn every_right_panel_surface_has_labelled_unique_ax_controls(cx: &mut TestAppContext) {
     use conn_state::RightPanelTab;
+    // The Terminal tab starts a real PTY whose reader thread can wake the foreground executor,
+    // as in the terminal tests; without this the audit fails at random under a loaded runner.
+    cx.executor().allow_parking();
     let (window, app) = mount_with_right_panel(cx);
     let interactive = |role: &str| {
         [

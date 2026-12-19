@@ -1341,6 +1341,302 @@ pub(crate) async fn orbit_confirmed_connect(
     client.resolve_environment_connect(&server_id).await
 }
 
+/// Resolves a task-agent or saved thread link against Hub before anything wakes an Instance or
+/// contacts its Station: the shared [`conn_desktop::orbit::AgentLinkResolver`], which sends only
+/// passive `GET`s. A Gateway this app cannot build fails closed as unreachable.
+pub(crate) async fn resolve_agent_link(
+    target: conn_desktop::orbit::AgentLinkTarget,
+) -> conn_desktop::orbit::agent_links::AgentLinkResult {
+    use conn_desktop::orbit::agent_links::AgentLinkErrorReason;
+    use conn_desktop::orbit::{AgentLinkError, AgentLinkResolver, GatewayTransport};
+
+    let unreachable = || AgentLinkError {
+        reason: AgentLinkErrorReason::Unreachable,
+        message: "The Orbit Gateway did not answer.".to_owned(),
+    };
+    #[cfg(test)]
+    let transport: Arc<dyn GatewayTransport> =
+        agent_link_gateway::scripted(&target.environment_id).ok_or_else(unreachable)?;
+    #[cfg(not(test))]
+    let transport: Arc<dyn GatewayTransport> =
+        Arc::new(conn_desktop::orbit::OrbitGateway::new().map_err(|_| unreachable())?);
+    AgentLinkResolver::new(transport).resolve(&target).await
+}
+
+/// Test seam: a scripted Hub for the agent link resolver, keyed by the link's environment. With
+/// no script the resolver fails closed as unreachable, so no test reaches the live Gateway.
+#[cfg(test)]
+pub(crate) mod agent_link_gateway {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use conn_desktop::orbit::GatewayTransport;
+
+    type Scripts = Mutex<HashMap<String, Arc<dyn GatewayTransport>>>;
+
+    static SCRIPTS: std::sync::LazyLock<Scripts> = std::sync::LazyLock::new(Scripts::default);
+
+    pub(crate) fn install(environment_id: &str, transport: Arc<dyn GatewayTransport>) {
+        SCRIPTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(environment_id.to_owned(), transport);
+    }
+
+    pub(crate) fn clear(environment_id: &str) {
+        SCRIPTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(environment_id);
+    }
+
+    pub(super) fn scripted(environment_id: &str) -> Option<Arc<dyn GatewayTransport>> {
+        SCRIPTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(environment_id)
+            .cloned()
+    }
+
+    /// What the scripted Hub says about the link's task.
+    #[derive(Clone, Debug)]
+    pub(crate) enum HubAnswer {
+        /// Task `task` is running on an awake, ready Instance whose Station is usable, and its
+        /// agent ran `thread` on `environment`.
+        Live,
+        /// The task's Instance is asleep; the agent's attempt kept history `status`.
+        Asleep { status: &'static str },
+        /// The task's Instance is removed; the agent's attempt kept history `status`.
+        Gone { status: &'static str },
+        /// The task ended and `task:archive` removed its history.
+        Archived,
+        /// Hub refuses this device (`403 node_access.required`).
+        Refused,
+        /// Hub has no such task (`404 not_found` on the task itself).
+        Deleted,
+        /// The Gateway does not answer.
+        Unreachable,
+        /// Hub lists the Instance but no task holds it: a bare link is no task agent's.
+        NoTask,
+    }
+
+    /// A scripted Hub for one task-agent link. It answers only the passive reads the resolver
+    /// sends (task, agents, history, and the fleet and task lists for a bare link) and records
+    /// every request, so a test can prove nothing woke the Instance or asked a Station.
+    pub(crate) struct AgentHub {
+        pub(crate) task_id: i64,
+        pub(crate) instance_id: i64,
+        pub(crate) environment: String,
+        pub(crate) thread: String,
+        pub(crate) answer: HubAnswer,
+        seen: Mutex<Vec<(conn_desktop::orbit::gateway::GatewayMethod, String)>>,
+    }
+
+    impl AgentHub {
+        pub(crate) fn install(
+            task_id: i64,
+            environment: &str,
+            thread: &str,
+            answer: HubAnswer,
+        ) -> Arc<Self> {
+            let hub = Arc::new(Self {
+                task_id,
+                instance_id: 9000 + task_id,
+                environment: environment.to_owned(),
+                thread: thread.to_owned(),
+                answer,
+                seen: Mutex::new(Vec::new()),
+            });
+            install(environment, Arc::clone(&hub) as Arc<dyn GatewayTransport>);
+            hub
+        }
+
+        /// Every request so far, as `(method, path)`.
+        pub(crate) fn seen(&self) -> Vec<(conn_desktop::orbit::gateway::GatewayMethod, String)> {
+            self.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
+        /// Hub was asked, and only with passive reads: no wake, no session, no write.
+        pub(crate) fn assert_passive(&self) {
+            let seen = self.seen();
+            assert!(!seen.is_empty(), "Hub was asked first");
+            for (method, path) in &seen {
+                assert_eq!(
+                    *method,
+                    conn_desktop::orbit::gateway::GatewayMethod::Get,
+                    "{seen:?}"
+                );
+                assert!(!path.contains("wake"), "{seen:?}");
+                assert!(!path.contains("session"), "{seen:?}");
+                assert!(!path.starts_with("/environments"), "{seen:?}");
+            }
+        }
+
+        fn hub_state(&self) -> serde_json::Value {
+            match self.answer {
+                HubAnswer::Live => serde_json::json!({
+                    "power": "awake", "setup": "ready", "station": "usable", "available_actions": []
+                }),
+                HubAnswer::Gone { .. } | HubAnswer::Archived => serde_json::json!({
+                    "power": "unknown", "setup": "unknown", "station": "unavailable",
+                    "instance_state": "missing"
+                }),
+                _ => serde_json::json!({
+                    "power": "asleep", "setup": "ready", "station": "unavailable"
+                }),
+            }
+        }
+
+        fn conn(&self, thread: &str) -> serde_json::Value {
+            serde_json::json!({
+                "environment_id": self.environment,
+                "thread_id": thread,
+                "link": format!("conn://thread/{}/{thread}", self.environment),
+            })
+        }
+
+        fn answer(&self, path: &str) -> (u16, serde_json::Value) {
+            use serde_json::json;
+            let task = self.task_id;
+            let ended = matches!(self.answer, HubAnswer::Gone { .. } | HubAnswer::Archived);
+            let archived = matches!(self.answer, HubAnswer::Archived);
+            let not_found = (
+                404,
+                json!({ "error": { "code": "not_found", "message": "Task not found." } }),
+            );
+            let list = |data: serde_json::Value| {
+                (
+                    200,
+                    json!({ "data": data, "meta": { "next_cursor": null } }),
+                )
+            };
+            if path == format!("/tasks/{task}") {
+                if matches!(self.answer, HubAnswer::Deleted) {
+                    return not_found;
+                }
+                return (
+                    200,
+                    json!({ "data": {
+                        "id": task, "parent_id": null, "title": "Agent link task",
+                        "status": if ended { "completed" } else { "running" },
+                        // An ended task's binding is removed.
+                        "instance_id": if ended { json!(null) } else { json!(self.instance_id) },
+                        "project": { "id": 7, "slug": "orbit", "name": "Orbit" },
+                        "brief": "b", "subtasks": [],
+                        "hub": self.hub_state(),
+                        "archived_at": if archived { json!("2026-12-19T12:00:00Z") } else { json!(null) },
+                        "created_at": "2026-12-19T10:00:00Z",
+                        "updated_at": "2026-12-19T10:00:00Z",
+                    }}),
+                );
+            }
+            if path == format!("/tasks/{task}/agents") {
+                return (
+                    200,
+                    json!({ "data": [{
+                        "id": 51, "role": "implementer", "scope": "task", "subtask_id": null,
+                        "state": if ended { "done" } else { "working" },
+                        "conn": self.conn(&self.thread),
+                        "conversations": [{ "conn": self.conn(&self.thread) }],
+                    }]}),
+                );
+            }
+            if path == format!("/tasks/{task}/history") {
+                let status = match self.answer {
+                    HubAnswer::Asleep { status } | HubAnswer::Gone { status } => status,
+                    _ => "complete",
+                };
+                return (
+                    200,
+                    json!({
+                        "data": {
+                            "task_id": task,
+                            "archived_at": if archived { json!("2026-12-19T12:00:00Z") } else { json!(null) },
+                            "attempts": [{
+                                "id": 1, "agent_id": 51, "role": "implementer", "subtask_id": null,
+                                "conn": self.conn(&self.thread),
+                                "history": {
+                                    "status": status,
+                                    "reason": (status == "incomplete").then_some("truncated"),
+                                },
+                                "children": [],
+                            }],
+                        },
+                        "meta": { "next_cursor": null },
+                    }),
+                );
+            }
+            match path {
+                "/nodes" => list(json!([])),
+                "/projects" => list(json!([{ "id": 7, "name": "Orbit", "slug": "orbit" }])),
+                "/instances" => list(json!([{
+                    "id": self.instance_id, "project_id": 7, "project": "orbit",
+                    "node": "beast", "name": format!("task-{task}"), "status": "active",
+                    "power": if matches!(self.answer, HubAnswer::Live) { "awake" } else { "asleep" },
+                    "conn": { "environment_id": self.environment, "url": "http://10.44.0.7:3800" },
+                }])),
+                "/tasks" if matches!(self.answer, HubAnswer::NoTask) => list(json!([])),
+                "/tasks" => list(json!([{
+                    "id": task, "title": "Agent link task",
+                    "status": if ended { "completed" } else { "running" },
+                    "instance_id": self.instance_id,
+                    "project": { "id": 7, "slug": "orbit", "name": "Orbit" },
+                }])),
+                _ => (
+                    404,
+                    json!({ "error": { "code": "http.404", "message": "no route" } }),
+                ),
+            }
+        }
+    }
+
+    impl GatewayTransport for AgentHub {
+        fn send(
+            &self,
+            request: conn_desktop::orbit::GatewayRequest,
+        ) -> conn_desktop::orbit::gateway::BoxFuture<
+            '_,
+            Result<conn_desktop::orbit::GatewayResponse, conn_desktop::orbit::GatewayError>,
+        > {
+            self.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((request.method, request.path.clone()));
+            let outcome = match self.answer {
+                HubAnswer::Unreachable => Err(conn_desktop::orbit::GatewayError::Network(
+                    "down".to_owned(),
+                )),
+                HubAnswer::Refused => Ok((
+                    403,
+                    serde_json::json!({ "error": {
+                        "code": "node_access.required",
+                        "message": "This Node has no access edge."
+                    }}),
+                )),
+                _ => Ok(self.answer(&request.path)),
+            };
+            Box::pin(async move {
+                outcome.map(|(status, body)| conn_desktop::orbit::GatewayResponse {
+                    status,
+                    body: body.to_string(),
+                })
+            })
+        }
+    }
+
+    /// Removes an [`AgentHub`] script when the test ends.
+    pub(crate) struct AgentHubGuard(pub(crate) String);
+
+    impl Drop for AgentHubGuard {
+        fn drop(&mut self) {
+            clear(&self.0);
+        }
+    }
+}
+
 /// Test seam: a scripted Gateway for one environment's held-session read. The app's entry points
 /// still go through [`orbit_confirmed_connect`] and the shared
 /// [`OrbitFleetClient::resolve_environment_connect`]; only the transport under them is replaced. Keyed by environment, so parallel tests that use

@@ -30,13 +30,28 @@ pub(super) struct TaskAgentOverlayState {
     /// The terminal error the page shows in place of the conversation (the Gateway refused the
     /// agent's machine). No row of the thread draws while it is set.
     pub(super) error: Option<String>,
+    /// Hub's answer that the conversation is no longer live: the page shows where its kept
+    /// history is instead, and draws no row of the thread.
+    pub(super) history: Option<TaskAgentHistoryNotice>,
+}
+
+/// What the agent page says in place of a conversation that is no longer live, from Hub's
+/// `AgentLinkDisposition::History`. The page never wakes the machine or asks its Station.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TaskAgentHistoryNotice {
+    pub(crate) task_id: i64,
+    /// Why the conversation is not live (asleep, gone, ended…), in the user's words.
+    pub(crate) reason: String,
+    /// What Hub kept of it (`complete`, `incomplete`, `unavailable`, `archived`), in words.
+    pub(crate) availability: String,
+    pub(crate) state: conn_desktop::orbit::AgentHistoryState,
 }
 
 impl TaskAgentOverlayState {
     /// Whether the page draws its read-only conversation: it has one and no terminal error.
     #[cfg(any(test, feature = "automation"))]
     pub(super) fn shows_conversation(&self) -> bool {
-        self.chat.is_some() && self.error.is_none()
+        self.chat.is_some() && self.error.is_none() && self.history.is_none()
     }
 }
 
@@ -47,6 +62,7 @@ impl std::fmt::Debug for TaskAgentOverlayState {
             .field("title", &self.title)
             .field("has_chat", &self.chat.is_some())
             .field("error", &self.error)
+            .field("history", &self.history)
             .finish()
     }
 }
@@ -166,7 +182,59 @@ pub(super) fn render_task_agent_overlay(
             )
         });
 
+    let history = state.history.clone().filter(|_| state.error.is_none());
     let body = match (state.error.clone(), state.chat.clone()) {
+        (None, _) if let Some(history) = history => {
+            let on_history = Rc::clone(&callbacks.on_task);
+            let text = format!("{} {}", history.reason, history.availability);
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(PAD_X_PX))
+                .child(
+                    v_flex()
+                        .id("tasks-agent-history")
+                        .a11y_group("panel.tasks.agent.history", text.clone())
+                        .test_support()
+                        .max_w(px(420.0))
+                        .gap(px(12.0))
+                        .items_center()
+                        .text_size(px(UI_TEXT_PX))
+                        .line_height(px(UI_LINE_HEIGHT_PX))
+                        .text_color(muted)
+                        .child(
+                            h_flex()
+                                .gap(px(8.0))
+                                .items_center()
+                                .child(superhero_icon("superhero/history.svg", 16.0, muted))
+                                .child(div().min_w_0().child(text)),
+                        )
+                        .child(
+                            h_flex()
+                                .id("tasks-agent-history-open")
+                                .a11y_button("panel.tasks.agent.history.open", "Open task history")
+                                .test_support()
+                                .h(px(28.0))
+                                .px(px(10.0))
+                                .items_center()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(divider)
+                                .bg(to_hsla(tokens.shell_control))
+                                .tab_index(0)
+                                .cursor_pointer()
+                                .text_color(fg)
+                                .hover(move |s| s.bg(hover))
+                                .on_click(move |_, window, cx| on_history(window, cx))
+                                .child(format!("Open task #{} history", history.task_id)),
+                        ),
+                )
+                .into_any_element()
+        }
         // A refusal is final: the page says why and draws nothing of the thread.
         (Some(error), _) => {
             let destructive = to_hsla(tokens.destructive);
@@ -284,6 +352,7 @@ mod tests {
                     detail: "coder".to_owned(),
                     chat: Some(chat),
                     error,
+                    history: None,
                 },
             }
         });
