@@ -227,8 +227,7 @@ pub(crate) fn start(task: i64) -> futures::future::BoxFuture<'static, ()> {
         let state = state().await;
         let pending = Pending::enter(Arc::clone(&state));
         laravel::task::spawn(async move {
-            let _pending = pending;
-            if let Err(error) = run(state, task).await {
+            if let Err(error) = run(state, task, pending).await {
                 tracing::warn!(
                     task,
                     code = error.code,
@@ -309,12 +308,22 @@ async fn claim_wake_slot(
     })))
 }
 
-async fn run(state: Arc<WakeState>, task: i64) -> HostResult<()> {
+/// Admits task `task`'s requested wake, counted in `pending` until its fast admission ends. A wake that already runs
+/// for the task holds its wake key until its node wake settles, which can take as long as the node's queue ahead of
+/// it, such as a fleet `node.converge` whose hooks wait in [`settled_claims`]. That wake holds its own slot, so this
+/// admission leaves the count before it waits for the key: [`settled_claims`] never waits behind a running wake.
+async fn run(state: Arc<WakeState>, task: i64, pending: Pending) -> HostResult<()> {
     let host: Arc<dyn Host> = laravel::resolve::<dyn Host>()
         .await
         .map_err(|_| Refusal::new(500, "internal", "The Gateway Host is unavailable."))?
         .into();
-    let lock = host.lock(SLUG, &format!("wake:{task}")).await?;
+    let key = format!("wake:{task}");
+    let (lock, _pending) = if let Ok(lock) = host.try_lock(SLUG, &key) {
+        (lock, Some(pending))
+    } else {
+        drop(pending);
+        (host.lock(SLUG, &key).await?, None)
+    };
     let _start = host.lock(SLUG, &start_key(task)).await?;
     // A wake that `task:wake` started without the wake key runs already: its end resumes the waiting steps.
     if !store::wake_requested(task).await? || running(&*host, task).await?.is_some() {

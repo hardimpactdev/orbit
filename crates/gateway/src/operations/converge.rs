@@ -296,12 +296,9 @@ async fn finish(
             }
         }
     }
-    join_all(
-        converged
-            .iter()
-            .map(|node| orbit_gateway_core::extensions::node_converged(node)),
-    )
-    .await;
+    // The hooks run in the background, so this Operation ends and releases its node locks without waiting for them: a
+    // hook may wait for work queued behind those locks, such as the `instance.wake` of a running `tasks.wake`.
+    orbit_gateway_core::extensions::spawn_node_converged(converged).await;
     if let Some(first) = failures.first() {
         let detail = failures
             .iter()
