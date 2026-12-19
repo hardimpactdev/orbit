@@ -130,6 +130,7 @@ pub(super) fn thread_pull_request_sync(tx: &mut Tx<'_>, command: Value) -> Outco
         || thread["projectId"] != command["projectId"]
         || !same("branch")
         || !same("worktreePath")
+        || !same_folder(&thread, expected)
         || !crate::pull_requests::linked_equal(
             thread.get("linkedPullRequest"),
             expected.get("linkedPullRequest"),
@@ -158,6 +159,13 @@ pub(super) fn thread_pull_request_sync(tx: &mut Tx<'_>, command: Value) -> Outco
             .payload_instance(),
     )?;
     Ok(vec![])
+}
+
+/// Whether the lookup read the thread's own folder binding: both absent, or the same path. A
+/// write for a legacy thread names none; one for a bound thread names its folder.
+fn same_folder(thread: &Value, expected: &Value) -> bool {
+    let field = crate::directory::FOLDER_FIELD;
+    thread.get(field).unwrap_or(&Value::Null) == expected.get(field).unwrap_or(&Value::Null)
 }
 
 fn is_settled_or_archived(thread: &Value) -> bool {
