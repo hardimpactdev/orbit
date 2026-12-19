@@ -107,6 +107,10 @@ struct Pause {
     sha: String,
     error_code: Option<String>,
     snapshot: Option<PathBuf>,
+    /// The macOS node whose Technician or Station install failed terminally
+    /// ([`PauseReason::MacInstallFailed`] only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    node: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +118,10 @@ struct Pause {
 pub(super) enum PauseReason {
     ReleaseFailed,
     FleetRolloutFailed,
+    /// A macOS Technician or Station install, signature, receipt or health check failed
+    /// terminally. Unlike [`PauseReason::FleetRolloutFailed`] it never auto-heals: only an
+    /// operator resume clears it.
+    MacInstallFailed,
     Rollback,
     ManualDeploy,
 }
@@ -227,6 +235,7 @@ pub(super) async fn pause(node: &str, record: &Record, reason: PauseReason) -> R
         sha: record.sha.clone(),
         error_code: record.error_code.clone(),
         snapshot: record.snapshot.clone(),
+        node: None,
     };
     db::sql(
         "UPDATE gateway_release_automation SET pause = ?1, revision = revision + 1 WHERE id = 1",
@@ -253,6 +262,7 @@ async fn pause_fleet(sha: &str, error_code: Option<&str>) -> Result<()> {
         sha: sha.to_owned(),
         error_code: error_code.map(str::to_owned),
         snapshot: None,
+        node: None,
     };
     db::sql(
         "UPDATE gateway_release_automation SET pause = ?1, revision = revision + 1
@@ -262,6 +272,54 @@ async fn pause_fleet(sha: &str, error_code: Option<&str>) -> Result<()> {
     .update()
     .await?;
     Ok(())
+}
+
+/// Whether a [`PauseReason::MacInstallFailed`] pause is set. Station delivery reads it before each
+/// dispatch, so a terminal Station failure stops delivery to every other Mac until resumed.
+pub(super) async fn mac_install_paused() -> Result<bool> {
+    let found: Option<i64> = db::sql(
+        "SELECT 1 FROM gateway_release_automation
+         WHERE id = 1 AND json_extract(pause, '$.reason') = 'mac_install_failed'",
+    )?
+    .scalar()
+    .await?;
+    Ok(found.is_some())
+}
+
+/// Durably pauses automatic rollout after a terminal macOS Technician or Station install,
+/// signature, receipt or health failure on `node` at `sha`.
+///
+/// Sets the pause when automation is not paused, and escalates an auto-healable
+/// `fleet_rollout_failed` pause so a newer commit cannot clear it. Release, rollback and manual
+/// deploy pauses stay as they are. Returns whether it changed the pause.
+pub(super) async fn pause_mac_install(node: &str, sha: &str, error_code: &str) -> Result<bool> {
+    let pause = Pause {
+        reason: PauseReason::MacInstallFailed,
+        since: Utc::now(),
+        record: None,
+        release: release_id(sha).to_owned(),
+        sha: sha.to_owned(),
+        error_code: Some(error_code.to_owned()),
+        snapshot: None,
+        node: Some(node.to_owned()),
+    };
+    let updated = db::sql(
+        "UPDATE gateway_release_automation SET pause = ?1, revision = revision + 1
+        WHERE id = 1
+          AND (pause IS NULL OR json_extract(pause, '$.reason') = 'fleet_rollout_failed')",
+    )?
+    .bind(serde_json::to_string(&pause).map_err(json_error)?)
+    .update()
+    .await?;
+    if updated > 0 {
+        tracing::error!(
+            %node,
+            %sha,
+            %error_code,
+            "pausing automatic rollout after a terminal macOS install failure; resume manually"
+        );
+    }
+    Ok(updated > 0)
 }
 
 /// Clears a `fleet_rollout_failed` pause when a strictly newer verified green commit arrives on

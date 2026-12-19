@@ -40,6 +40,9 @@ pub(crate) const TECHNICIAN_DARWIN: &str = "technician-darwin-arm64";
 pub(crate) const DNS: &str = "dns-linux-x86_64";
 /// The Linux Station archive.
 pub(crate) const STATION_LINUX: &str = "station-linux-x86_64";
+/// The macOS Station (`Conn Server.app`). Like [`TECHNICIAN_DARWIN`], its entry digest is the unsigned
+/// Apple signing input; the Hub delivers only the Mini-signed output its signing provenance binds to it.
+pub(crate) const STATION_DARWIN: &str = "station-darwin-arm64";
 
 /// The active promoted release, or None while the Hub holds no promotion.
 pub(crate) async fn active_release() -> Result<Option<PromotedRelease>, String> {
@@ -106,12 +109,30 @@ pub(crate) async fn check_digest(artifact: &str, commit: &str, sha256: &str) -> 
 /// The error code of a build whose digest is not the promoted entry's.
 pub(crate) const DIGEST_MISMATCH: &str = "release_promotion.digest_mismatch";
 
+/// The error code of a macOS Station delivery refused because the promoted `station-darwin-arm64`
+/// build has no Hub-retained Mini-signed output whose signing provenance names the promoted entry.
+pub(crate) const STATION_NOT_READY: &str = "release_promotion.station_not_ready";
+
 /// The error code of an automatic Technician rollout refused before any pin moved: a required
 /// platform's promoted entry, artifact or signing provenance is missing or does not verify.
 pub(crate) const TECHNICIAN_BLOCKED: &str = "release_promotion.technician_blocked";
 
 /// The Technician component of both platform entries.
 const TECHNICIAN: &str = "technician";
+/// The Station component.
+const STATION: &str = "station";
+
+/// The approved `station-darwin-arm64` entry of the active promotion: None while the Hub holds no
+/// promotion, an error when it cannot be read or the entry is not exactly the macOS Station built at a
+/// full commit with a SHA-256 digest. Its `built_at` is the entry's own build commit, so a carried
+/// Station keeps the commit it was built at.
+pub(crate) async fn darwin_station() -> Result<Option<Artifact>, String> {
+    let Some(entry) = approved(STATION_DARWIN).await? else {
+        return Ok(None);
+    };
+    exact(&entry, STATION_DARWIN, STATION, "darwin-arm64")?;
+    Ok(Some(entry))
+}
 
 /// Both Technician entries of one promoted release snapshot. Each platform moves to its own entry's
 /// `built_at`, which is the release's source commit only when that release rebuilt it: a carried or
@@ -132,7 +153,7 @@ impl Technicians {
             let artifact = release.artifact(id).ok_or_else(|| {
                 format!("the promoted release {} does not list {id}", release.sha256)
             })?;
-            exact(artifact, id, platform)?;
+            exact(artifact, id, TECHNICIAN, platform)?;
             Ok(artifact.clone())
         };
         Ok(Self {
@@ -149,18 +170,18 @@ impl Technicians {
     }
 }
 
-/// Refuses `artifact` as the `id` entry unless it names the Technician on `platform`, was built at a
+/// Refuses `artifact` as the `id` entry unless it names `component` on `platform`, was built at a
 /// full commit and carries a SHA-256 digest.
-fn exact(artifact: &Artifact, id: &str, platform: &str) -> Result<(), String> {
+fn exact(artifact: &Artifact, id: &str, component: &str, platform: &str) -> Result<(), String> {
     let hex = |value: &str, len: usize| {
         value.len() == len
             && value
                 .bytes()
                 .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     };
-    if artifact.component != TECHNICIAN || artifact.platform != platform {
+    if artifact.component != component || artifact.platform != platform {
         return Err(format!(
-            "the promoted {id} entry is {} {}, not {TECHNICIAN} {platform}",
+            "the promoted {id} entry is {} {}, not {component} {platform}",
             artifact.component, artifact.platform
         ));
     }
