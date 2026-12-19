@@ -495,6 +495,9 @@ impl ChatView {
                 cx,
             ),
             VirtualItem::Card { row_idx } => self.render_card(&rows[*row_idx].entry, cx),
+            VirtualItem::BriefProposal { row_idx, .. } => {
+                self.render_brief_proposal_card(rows[*row_idx].entry.id(), cx)
+            }
             // A pending approval lives in the request stack above the composer. The row only
             // keeps its place between the work groups it splits.
             VirtualItem::Approval { .. } => div().into_any_element(),
@@ -635,9 +638,9 @@ impl ChatView {
                     _ => Tail::block(0.0),
                 }
             }
-            VirtualItem::ChangedFiles { .. } | VirtualItem::WorktreeSetup { .. } => {
-                Tail::block(0.0)
-            }
+            VirtualItem::ChangedFiles { .. }
+            | VirtualItem::WorktreeSetup { .. }
+            | VirtualItem::BriefProposal { .. } => Tail::block(0.0),
             // Over the live group, the "Working for" row ends on its divider; alone, on its
             // "Thinking" row.
             VirtualItem::Working => {
