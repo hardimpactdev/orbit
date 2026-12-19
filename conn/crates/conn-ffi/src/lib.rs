@@ -42,11 +42,13 @@ pub use crate::open_thread::{
 mod orbit;
 mod orbit_panels;
 mod outbox;
+mod phone_tasks;
 pub use crate::orbit_panels::{
     FfiOrbitPanel, FfiPanelBridgeError, FfiPanelBridgeHeader, FfiPanelBridgeRequest,
     FfiPanelBridgeResponse, FfiPanelHostAction, FfiPanelHostActionRequest,
 };
 pub use crate::outbox::{FfiOutboxRow, FfiOutboxState};
+pub use crate::phone_tasks::{FfiTaskDraftSubmission, FfiTaskRunner, FfiTaskSubmitError};
 mod project_sync;
 mod questions;
 mod queued;
