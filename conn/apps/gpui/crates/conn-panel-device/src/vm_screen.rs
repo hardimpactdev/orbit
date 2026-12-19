@@ -1,0 +1,1252 @@
+//! The Devices panel's **Virtual Machines** list and the Mac desktop viewport.
+//!
+//! No bezel, orientation or home buttons: a slim toolbar (VM label and host badge, status
+//! dot, resolution, Capture shortcuts, `Cmd+Tab` / `Cmd+Space`, Paste / Copy, Refresh
+//! keyframe, Disconnect) over the live desktop, decoded by `conn-video` and drawn with
+//! `ObjectFit::Contain`.
+//!
+//! Input follows `conn_client::screen`: pointer coordinates are normalized to the fitted
+//! frame; moves are sent on hover, not only while dragging (the client coalesces them).
+//! Printable characters go as text; named keys and shortcuts go as keys with the full
+//! modifier set. With Capture shortcuts off, Conn keeps its own `Cmd` shortcuts; with it on, a
+//! keystroke interceptor sends every shortcut to the VM until `Ctrl+Opt` or blur. The
+//! clipboard moves only when asked: Paste (or `Cmd+V`) sends the host text and waits for
+//! `clipboard_ack` before the keystroke; Copy fetches the VM's text. Every way out of the
+//! viewport (blur, hide, VM switch, capture exit, disconnect) sends `release_all`.
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::Duration;
+
+use conn_client::screen::{
+    KeyPhase, MouseButton as ScreenButton, PointerKind, ScreenClientMessage, mods,
+};
+use conn_ui::a11y::ConnA11yExt as _;
+use conn_ui::chrome::{
+    self, CONTROL_RADIUS_PX, ConnTooltipExt as _, XS_LINE_HEIGHT_PX, XS_TEXT_PX,
+};
+use conn_ui::color::to_hsla;
+use conn_ui::icons::superhero_icon;
+use conn_video::fit::{FrameRect, map_window_point_to_screen};
+use gpui_kit::TestSupportExt as _;
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    AnyElement, Bounds, ClipboardItem, Context, FocusHandle, FontWeight, ImageSource,
+    InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, ModifiersChangedEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels,
+    Point, RenderImage, ScrollDelta, ScrollEvent, SharedString, Styled, Subscription, Window,
+    canvas, div, img, px,
+};
+
+use super::DevicePanel;
+use super::ui::{
+    PILL_RADIUS_PX, SM_LINE_HEIGHT_PX, SM_TEXT_PX, XS_BUTTON_HEIGHT_PX, compact_outline_button,
+    outline_sm_button, outline_xs_button,
+};
+use super::vm_stream::{
+    HeldKeys, KeyRoute, RETINA_SIZE, STANDARD_SIZE, ScreenCandidate, VmConfig, VmEntry, VmEvent,
+    VmHello, VmStatus, VmStreamHandle, candidate_keys, chord_messages, clipboard_payload,
+    is_capture_exit_chord, mods_of, probe_candidates, route_key_down, start_vm_stream,
+};
+
+/// How long Paste waits for `clipboard_ack` before giving up on the keystroke.
+const CLIPBOARD_ACK_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// The Virtual Machines list and the open VM screen, kept on [`DevicePanel`].
+pub(super) struct VmState {
+    candidates: Vec<ScreenCandidate>,
+    probed_keys: Option<Vec<String>>,
+    pub(super) entries: Vec<VmEntry>,
+    probing: bool,
+    probe_gen: u64,
+
+    pub(super) selected: Option<ScreenCandidate>,
+    pub(super) stream: Option<VmStreamHandle>,
+    stream_gen: u64,
+    status: VmStatus,
+    frame: Option<Arc<RenderImage>>,
+    config: Option<VmConfig>,
+    hello: Option<VmHello>,
+    capture: bool,
+    retina: bool,
+    /// Whether this socket was asked for the chosen resolution yet (`2x` after a reconnect).
+    configured: bool,
+    note: Option<String>,
+    focus: FocusHandle,
+    viewport: Rc<Cell<Option<Bounds<Pixels>>>>,
+    held_keys: HeldKeys,
+    held_buttons: Vec<ScreenButton>,
+    paste_nonce: u64,
+    paste_pending: Option<(u64, u32)>,
+    intercept: Option<Subscription>,
+    _blur: Option<Subscription>,
+}
+
+impl std::fmt::Debug for VmState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VmState")
+            .field("entries", &self.entries.len())
+            .field("selected", &self.selected.as_ref().map(|c| &c.key))
+            .field("status", &self.status)
+            .field("capture", &self.capture)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VmState {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<'_, DevicePanel>) -> Self {
+        let focus = cx.focus_handle();
+        let blur = cx.on_blur(&focus, window, |panel, _window, cx| {
+            panel.vm_release_input(cx);
+            panel.vm_set_capture(false, cx);
+        });
+        Self {
+            candidates: Vec::new(),
+            probed_keys: None,
+            entries: Vec::new(),
+            probing: false,
+            probe_gen: 0,
+            selected: None,
+            stream: None,
+            stream_gen: 0,
+            status: VmStatus::Connecting(None),
+            frame: None,
+            config: None,
+            hello: None,
+            capture: false,
+            retina: false,
+            configured: false,
+            note: None,
+            focus,
+            viewport: Rc::new(Cell::new(None)),
+            held_keys: HeldKeys::default(),
+            held_buttons: Vec::new(),
+            paste_nonce: 0,
+            paste_pending: None,
+            intercept: None,
+            _blur: Some(blur),
+        }
+    }
+
+    /// Stops the socket (sending `release_all` first). Panel teardown calls this.
+    pub(super) fn shutdown(&mut self) {
+        self.intercept = None;
+        if let Some(mut stream) = self.stream.take() {
+            stream.stop();
+        }
+    }
+}
+
+fn frame_rect(bounds: Bounds<Pixels>) -> FrameRect {
+    FrameRect {
+        x: f32::from(bounds.origin.x),
+        y: f32::from(bounds.origin.y),
+        width: f32::from(bounds.size.width),
+        height: f32::from(bounds.size.height),
+    }
+}
+
+const fn screen_button(button: MouseButton) -> Option<ScreenButton> {
+    match button {
+        MouseButton::Left => Some(ScreenButton::Left),
+        MouseButton::Right => Some(ScreenButton::Right),
+        MouseButton::Middle => Some(ScreenButton::Middle),
+        _ => None,
+    }
+}
+
+impl DevicePanel {
+    /// The environments that may serve a Mac screen: the open thread's and every connected
+    /// linked Orbit environment. Probed again when the set changes while the panel shows.
+    pub fn set_screen_candidates(
+        &mut self,
+        candidates: Vec<ScreenCandidate>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.vm.candidates = candidates;
+        if self.visible
+            && self.vm.probed_keys.as_deref()
+                != Some(candidate_keys(&self.vm.candidates).as_slice())
+        {
+            self.vm_probe(cx);
+        }
+    }
+
+    /// Asks every candidate for its screen status, within 1.5 s each, in parallel.
+    pub(crate) fn vm_probe(&mut self, cx: &mut Context<'_, Self>) {
+        self.vm.probe_gen = self.vm.probe_gen.wrapping_add(1);
+        let generation = self.vm.probe_gen;
+        let candidates = self.vm.candidates.clone();
+        self.vm.probed_keys = Some(candidate_keys(&candidates));
+        if candidates.is_empty() {
+            self.vm.entries.clear();
+            self.vm.probing = false;
+            cx.notify();
+            return;
+        }
+        self.vm.probing = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let entries = probe_candidates(candidates).await;
+            let _ = this.update(cx, |panel, cx| {
+                if panel.vm.probe_gen != generation {
+                    return;
+                }
+                panel.vm.probing = false;
+                panel.vm.entries = entries;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Called when visibility changes: probes again on every show (a VM may have started since),
+    /// and starts or stops the stream.
+    pub(super) fn vm_visibility_changed(&mut self, cx: &mut Context<'_, Self>) {
+        if self.visible && self.vm.selected.is_none() {
+            self.vm_probe(cx);
+        }
+        if !self.visible {
+            self.vm_set_capture(false, cx);
+        }
+        self.vm_sync_stream(cx);
+    }
+
+    /// Opens `candidate`'s screen in the panel.
+    pub(crate) fn vm_open(
+        &mut self,
+        candidate: ScreenCandidate,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.vm.selected.as_ref().map(|c| &c.key) != Some(&candidate.key) {
+            self.vm_stop_stream(cx);
+        }
+        self.vm.selected = Some(candidate);
+        self.vm.note = None;
+        self.vm_sync_stream(cx);
+        window.focus(&self.vm.focus, cx);
+        cx.notify();
+    }
+
+    /// Closes the VM screen and returns to the lists.
+    pub(crate) fn vm_close(&mut self, cx: &mut Context<'_, Self>) {
+        self.vm_set_capture(false, cx);
+        self.vm_stop_stream(cx);
+        self.vm.selected = None;
+        self.vm.note = None;
+        cx.notify();
+    }
+
+    fn vm_stop_stream(&mut self, cx: &mut Context<'_, Self>) {
+        self.vm.stream_gen = self.vm.stream_gen.wrapping_add(1);
+        self.vm.held_keys.clear();
+        self.vm.held_buttons.clear();
+        self.vm.paste_pending = None;
+        if let Some(mut stream) = self.vm.stream.take() {
+            stream.stop();
+        }
+        if let Some(old) = self.vm.frame.take() {
+            cx.defer(move |cx| cx.drop_image(old, None));
+        }
+        self.vm.config = None;
+        self.vm.hello = None;
+        self.vm.status = VmStatus::Connecting(None);
+    }
+
+    /// Runs the stream exactly while the panel shows a selected VM.
+    fn vm_sync_stream(&mut self, cx: &mut Context<'_, Self>) {
+        let desired = self.visible.then(|| self.vm.selected.clone()).flatten();
+        let running = self.vm.stream.as_ref().map(|s| s.key.clone());
+        if desired.as_ref().map(|c| &c.key) == running.as_ref() {
+            return;
+        }
+        self.vm_stop_stream(cx);
+        let Some(target) = desired else {
+            return;
+        };
+        self.vm.stream_gen = self.vm.stream_gen.wrapping_add(1);
+        let generation = self.vm.stream_gen;
+        let (handle, receivers) = start_vm_stream(&target);
+        self.vm.stream = Some(handle);
+
+        let slot = receivers.decoded_slot;
+        let mut wake = receivers.frame_wake_rx;
+        cx.spawn(async move |this, cx| {
+            while wake.recv().await.is_some() {
+                let Some(frame) = slot.take() else {
+                    continue;
+                };
+                let Some(rgba) = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra)
+                else {
+                    continue;
+                };
+                let image = Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]));
+                let keep = this
+                    .update(cx, |panel, cx| {
+                        if panel.vm.stream_gen != generation {
+                            cx.defer(move |cx| cx.drop_image(image, None));
+                            return false;
+                        }
+                        if let Some(old) = panel.vm.frame.replace(image) {
+                            cx.defer(move |cx| cx.drop_image(old, None));
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let mut events = receivers.events_rx;
+        cx.spawn(async move |this, cx| {
+            while let Some(event) = events.recv().await {
+                let keep = this
+                    .update(cx, |panel, cx| {
+                        if panel.vm.stream_gen != generation {
+                            return false;
+                        }
+                        panel.vm_apply_event(event, cx);
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn vm_apply_event(&mut self, event: VmEvent, cx: &mut Context<'_, Self>) {
+        match event {
+            VmEvent::Status(status) => {
+                if matches!(status, VmStatus::Connecting(_) | VmStatus::Disconnected(_)) {
+                    // A new socket starts with nothing held.
+                    self.vm.held_keys.clear();
+                    self.vm.held_buttons.clear();
+                    self.vm.paste_pending = None;
+                    self.vm.configured = false;
+                }
+                self.vm.status = status;
+            }
+            VmEvent::Hello(hello) => {
+                self.vm.hello = Some(hello);
+                // A new socket starts at the helper's default size; ask again for 2x.
+                if !self.vm.configured {
+                    self.vm.configured = true;
+                    if self.vm.retina {
+                        let retina = self.vm.retina;
+                        self.vm_configure(retina, cx);
+                    }
+                }
+            }
+            VmEvent::Config(config) => {
+                // Coordinates from the old epoch are dropped by the helper, which releases
+                // everything; forget what was held here too.
+                self.vm.held_keys.clear();
+                self.vm.held_buttons.clear();
+                self.vm.config = Some(config);
+            }
+            VmEvent::Clipboard(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.vm.note = Some("Copied the VM's clipboard to this Mac.".to_owned());
+            }
+            VmEvent::ClipboardAck => {
+                if let Some((_, key_mods)) = self.vm.paste_pending.take() {
+                    self.vm_tap("v", key_mods);
+                }
+            }
+            VmEvent::VideoIssue(message) => self.vm.note = Some(message),
+            VmEvent::ServerError { code, message } => {
+                self.vm.note = Some(format!("{message} ({code})"));
+            }
+        }
+    }
+
+    fn vm_send(&self, message: ScreenClientMessage) -> bool {
+        self.vm.stream.as_ref().is_some_and(|s| s.send(message))
+    }
+
+    fn vm_epoch(&self) -> Option<u64> {
+        self.vm.config.map(|c| c.epoch)
+    }
+
+    /// Releases every key and button on the VM.
+    pub(crate) fn vm_release_input(&mut self, _cx: &mut Context<'_, Self>) {
+        self.vm.held_keys.clear();
+        self.vm.held_buttons.clear();
+        self.vm_send(ScreenClientMessage::ReleaseAll);
+    }
+
+    /// Turns Capture shortcuts on or off. Off releases every key.
+    pub(crate) fn vm_set_capture(&mut self, on: bool, cx: &mut Context<'_, Self>) {
+        if self.vm.capture == on {
+            return;
+        }
+        self.vm.capture = on;
+        if on {
+            let panel = cx.entity().downgrade();
+            let focus = self.vm.focus.clone();
+            self.vm.intercept = Some(cx.intercept_keystrokes(move |event, window, cx| {
+                if !focus.is_focused(window) {
+                    return;
+                }
+                let keystroke = event.keystroke.clone();
+                let handled = panel
+                    .update(cx, |panel, cx| panel.vm_key_down(&keystroke, cx))
+                    .unwrap_or(false);
+                if handled {
+                    cx.stop_propagation();
+                }
+            }));
+        } else {
+            self.vm.intercept = None;
+            self.vm_release_input(cx);
+        }
+        cx.notify();
+    }
+
+    /// Taps `key` (down, then up) with `key_mods`.
+    fn vm_tap(&self, key: &str, key_mods: u32) {
+        let Some(epoch) = self.vm_epoch() else {
+            return;
+        };
+        for phase in [KeyPhase::Down, KeyPhase::Up] {
+            self.vm_send(ScreenClientMessage::Key {
+                epoch,
+                phase,
+                key: key.to_owned(),
+                mods: key_mods,
+            });
+        }
+    }
+
+    /// Sends the host clipboard text, then `Cmd+V` once the VM confirms it.
+    pub(crate) fn vm_paste(&mut self, key_mods: u32, cx: &mut Context<'_, Self>) {
+        let text = cx.read_from_clipboard().and_then(|item| item.text());
+        match clipboard_payload(text) {
+            Err(message) => self.vm.note = Some(message),
+            Ok(None) => self.vm_tap("v", key_mods),
+            Ok(Some(text)) => {
+                if !self.vm_send(ScreenClientMessage::SetClipboard { text }) {
+                    self.vm.note = Some("Not connected; nothing pasted.".to_owned());
+                    cx.notify();
+                    return;
+                }
+                self.vm.paste_nonce = self.vm.paste_nonce.wrapping_add(1);
+                let nonce = self.vm.paste_nonce;
+                self.vm.paste_pending = Some((nonce, key_mods));
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(CLIPBOARD_ACK_TIMEOUT).await;
+                    let _ = this.update(cx, |panel, cx| {
+                        if panel.vm.paste_pending.is_some_and(|(n, _)| n == nonce) {
+                            panel.vm.paste_pending = None;
+                            panel.vm.note = Some(
+                                "The VM did not confirm the clipboard; nothing pasted.".to_owned(),
+                            );
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Asks the VM for its clipboard; the answer goes to the host clipboard.
+    pub(crate) fn vm_copy(&mut self, cx: &mut Context<'_, Self>) {
+        if !self.vm_send(ScreenClientMessage::GetClipboard) {
+            self.vm.note = Some("Not connected.".to_owned());
+        }
+        cx.notify();
+    }
+
+    fn vm_chord(&self, modifier: &str, mod_bit: u32, key: &str) {
+        let Some(epoch) = self.vm_epoch() else {
+            return;
+        };
+        for message in chord_messages(epoch, modifier, mod_bit, key) {
+            self.vm_send(message);
+        }
+    }
+
+    fn vm_configure(&mut self, retina: bool, cx: &mut Context<'_, Self>) {
+        self.vm.retina = retina;
+        let (w, h) = if retina { RETINA_SIZE } else { STANDARD_SIZE };
+        self.vm_send(ScreenClientMessage::Configure {
+            max_width: Some(w),
+            max_height: Some(h),
+            fps: None,
+        });
+        cx.notify();
+    }
+
+    /// Handles a key press on the focused viewport. True when it went to the VM.
+    fn vm_key_down(&mut self, keystroke: &Keystroke, cx: &mut Context<'_, Self>) -> bool {
+        let Some(epoch) = self.vm_epoch() else {
+            return false;
+        };
+        match route_key_down(keystroke, self.vm.capture) {
+            KeyRoute::Host => false,
+            KeyRoute::Text(text) => {
+                self.vm_send(ScreenClientMessage::Text { epoch, text });
+                true
+            }
+            KeyRoute::Key {
+                key,
+                mods: key_mods,
+            } => {
+                self.vm.held_keys.press(&key);
+                self.vm_send(ScreenClientMessage::Key {
+                    epoch,
+                    phase: KeyPhase::Down,
+                    key,
+                    mods: key_mods,
+                });
+                true
+            }
+            KeyRoute::Paste { mods: key_mods } => {
+                self.vm_paste(key_mods, cx);
+                true
+            }
+        }
+    }
+
+    fn vm_on_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        // With capture on, the interceptor already handled it.
+        if self.vm.capture || !self.vm.focus.is_focused(window) {
+            return;
+        }
+        if self.vm_key_down(&event.keystroke, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    fn vm_on_key_up(
+        &mut self,
+        event: &KeyUpEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !self.vm.focus.is_focused(window) {
+            return;
+        }
+        let key = event.keystroke.key.to_ascii_lowercase();
+        if !self.vm.held_keys.release(&key) {
+            return;
+        }
+        if let Some(epoch) = self.vm_epoch() {
+            self.vm_send(ScreenClientMessage::Key {
+                epoch,
+                phase: KeyPhase::Up,
+                key,
+                mods: mods_of(&event.keystroke.modifiers),
+            });
+        }
+        cx.stop_propagation();
+    }
+
+    fn vm_on_modifiers(&mut self, event: &ModifiersChangedEvent, cx: &mut Context<'_, Self>) {
+        if self.vm.capture && is_capture_exit_chord(&event.modifiers) {
+            self.vm_set_capture(false, cx);
+        }
+    }
+
+    fn vm_point(&self, position: Point<Pixels>, clamp: bool) -> Option<(f32, f32)> {
+        let viewport = self.vm.viewport.get()?;
+        let aspect = self.vm.config?.aspect();
+        map_window_point_to_screen(
+            f32::from(position.x),
+            f32::from(position.y),
+            frame_rect(viewport),
+            aspect,
+            clamp,
+        )
+        .map(|(x, y)| (x as f32, y as f32))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the pointer message's fields"
+    )]
+    fn vm_pointer(
+        &self,
+        kind: PointerKind,
+        (x, y): (f32, f32),
+        button: Option<ScreenButton>,
+        click_count: Option<u8>,
+        scroll: Option<(f32, f32, bool)>,
+        modifiers: &gpui_kit::Modifiers,
+        epoch: u64,
+    ) {
+        self.vm_send(ScreenClientMessage::Pointer {
+            epoch,
+            kind,
+            x,
+            y,
+            button,
+            click_count,
+            dx: scroll.map(|s| s.0),
+            dy: scroll.map(|s| s.1),
+            precise: scroll.map(|s| s.2),
+            mods: mods_of(modifiers),
+        });
+    }
+
+    fn vm_on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        window.focus(&self.vm.focus, cx);
+        let (Some(button), Some(epoch)) = (screen_button(event.button), self.vm_epoch()) else {
+            return;
+        };
+        let Some(point) = self.vm_point(event.position, false) else {
+            return;
+        };
+        if !self.vm.held_buttons.contains(&button) {
+            self.vm.held_buttons.push(button);
+        }
+        let clicks = u8::try_from(event.click_count.clamp(1, 255)).unwrap_or(1);
+        self.vm_pointer(
+            PointerKind::Down,
+            point,
+            Some(button),
+            Some(clicks),
+            None,
+            &event.modifiers,
+            epoch,
+        );
+        cx.stop_propagation();
+    }
+
+    fn vm_on_mouse_up(&mut self, event: &MouseUpEvent, _cx: &mut Context<'_, Self>) {
+        let (Some(button), Some(epoch)) = (screen_button(event.button), self.vm_epoch()) else {
+            return;
+        };
+        if !self.vm.held_buttons.contains(&button) {
+            return;
+        }
+        self.vm.held_buttons.retain(|b| *b != button);
+        let Some(point) = self.vm_point(event.position, true) else {
+            return;
+        };
+        let clicks = u8::try_from(event.click_count.clamp(1, 255)).unwrap_or(1);
+        self.vm_pointer(
+            PointerKind::Up,
+            point,
+            Some(button),
+            Some(clicks),
+            None,
+            &event.modifiers,
+            epoch,
+        );
+    }
+
+    fn vm_on_mouse_move(&mut self, event: &MouseMoveEvent) {
+        let Some(epoch) = self.vm_epoch() else {
+            return;
+        };
+        // Hover outside the frame is ignored; a drag is clamped to its edge.
+        let dragging = event.pressed_button.is_some() && !self.vm.held_buttons.is_empty();
+        let Some(point) = self.vm_point(event.position, dragging) else {
+            return;
+        };
+        self.vm_pointer(
+            PointerKind::Move,
+            point,
+            None,
+            None,
+            None,
+            &event.modifiers,
+            epoch,
+        );
+    }
+
+    fn vm_on_scroll(&mut self, event: &ScrollEvent, cx: &mut Context<'_, Self>) {
+        let Some(epoch) = self.vm_epoch() else {
+            return;
+        };
+        let Some(point) = self.vm_point(event.position, false) else {
+            return;
+        };
+        let (dx, dy, precise) = match event.delta {
+            ScrollDelta::Pixels(delta) => (f32::from(delta.x), f32::from(delta.y), true),
+            ScrollDelta::Lines(delta) => (delta.x, delta.y, false),
+        };
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        self.vm_pointer(
+            PointerKind::Scroll,
+            point,
+            None,
+            None,
+            Some((dx, dy, precise)),
+            &event.modifiers,
+            epoch,
+        );
+        cx.stop_propagation();
+    }
+
+    /// The **Virtual Machines** section above the device list, or `None` while there is
+    /// nothing to show.
+    pub(super) fn render_vm_section(&self, cx: &mut Context<'_, Self>) -> Option<AnyElement> {
+        if self.vm.entries.is_empty() && !self.vm.probing {
+            return None;
+        }
+        let tokens = &self.tokens;
+        let entity = cx.entity();
+        let fg = to_hsla(tokens.foreground);
+        let muted = to_hsla(tokens.muted_foreground);
+        let divider = to_hsla(tokens.shell_divider);
+
+        let mut card = v_flex()
+            .w_full()
+            .overflow_hidden()
+            .rounded(px(12.0))
+            .border_1()
+            .border_color(chrome::alpha(tokens.border, 0.70))
+            .bg(to_hsla(tokens.shell_card));
+        if self.vm.entries.is_empty() {
+            card = card.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(12.0))
+                    .text_size(px(XS_TEXT_PX))
+                    .line_height(px(XS_LINE_HEIGHT_PX))
+                    .text_color(muted)
+                    .child("Looking for Mac VMs with screen sharing…"),
+            );
+        }
+        for (idx, entry) in self.vm.entries.iter().enumerate() {
+            let candidate = entry.candidate.clone();
+            let slug = vm_slug(&candidate.key);
+            let mut subtitle = vec![candidate.host.clone().unwrap_or_else(|| "Orbit".to_owned())];
+            if candidate.current {
+                subtitle.push("this thread".to_owned());
+            }
+            subtitle.push(if entry.status.socket_present {
+                "Screen ready".to_owned()
+            } else {
+                "Screen helper not loaded".to_owned()
+            });
+            let entity_open = entity.clone();
+            card = card.child(
+                h_flex()
+                    .id(SharedString::from(format!("vm-row-{slug}")))
+                    .a11y_button(
+                        SharedString::from(format!("panel.device.vm.{slug}")),
+                        SharedString::from(format!("Open {} screen", candidate.label)),
+                    )
+                    .w_full()
+                    .items_center()
+                    .gap(px(12.0))
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(to_hsla(tokens.shell_highlight)))
+                    .when(idx > 0, |el| el.border_t_1().border_color(divider))
+                    .on_click(move |_, window, cx| {
+                        let candidate = candidate.clone();
+                        entity_open.update(cx, |p, cx| p.vm_open(candidate, window, cx));
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .size(px(32.0))
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(CONTROL_RADIUS_PX))
+                            .border_1()
+                            .border_color(chrome::alpha(tokens.border, 0.60))
+                            .child(superhero_icon("superhero/desktop.svg", 16.0, muted)),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(SM_TEXT_PX))
+                                    .line_height(px(SM_LINE_HEIGHT_PX))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(fg)
+                                    .child(entry.candidate.label.clone()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(XS_TEXT_PX))
+                                    .line_height(px(XS_LINE_HEIGHT_PX))
+                                    .text_color(muted)
+                                    .child(subtitle.join(" · ")),
+                            ),
+                    )
+                    .child(superhero_icon("superhero/arrow-up-right.svg", 16.0, muted))
+                    .test_support(),
+            );
+        }
+
+        let entity_refresh = entity;
+        let header = h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(8.0))
+            .text_size(px(SM_TEXT_PX))
+            .line_height(px(SM_LINE_HEIGHT_PX))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(muted)
+            .child(superhero_icon("superhero/desktop.svg", 16.0, muted))
+            .child(div().flex_1().child("Virtual Machines"))
+            .child(
+                compact_outline_button(
+                    "vm-refresh-list",
+                    Some(if self.vm.probing {
+                        "superhero/spinner.svg"
+                    } else {
+                        "superhero/refresh.svg"
+                    }),
+                    "Refresh",
+                    tokens,
+                    self.vm.probing,
+                    move |_, _, cx| entity_refresh.update(cx, |p, cx| p.vm_probe(cx)),
+                )
+                .test_support(),
+            );
+
+        Some(
+            v_flex()
+                .id("vm-section")
+                .a11y_group("panel.device.vm-list", "Virtual Machines")
+                .w_full()
+                .gap(px(12.0))
+                .child(header)
+                .child(card)
+                .test_support()
+                .into_any_element(),
+        )
+    }
+
+    /// The open VM's toolbar and live desktop.
+    pub(super) fn render_vm_screen(&self, cx: &mut Context<'_, Self>) -> AnyElement {
+        let Some(candidate) = self.vm.selected.as_ref() else {
+            return div().into_any_element();
+        };
+        let tokens = &self.tokens;
+        let entity = cx.entity();
+        let muted = to_hsla(tokens.muted_foreground);
+        let connected = matches!(
+            self.vm.status,
+            VmStatus::Connected | VmStatus::TccRequired(_)
+        );
+        let has_input = connected && self.vm.config.is_some();
+
+        let dot_color = match &self.vm.status {
+            VmStatus::Connected => to_hsla(tokens.success),
+            VmStatus::Connecting(_) => to_hsla(tokens.warning),
+            VmStatus::TccRequired(_) => to_hsla(tokens.destructive),
+            VmStatus::Disconnected(_) => muted,
+        };
+        let status_label = self.vm.status.label();
+
+        let button = |id: &'static str,
+                      label: &'static str,
+                      disabled: bool,
+                      f: fn(&mut DevicePanel, &mut Context<'_, DevicePanel>)| {
+            let entity = entity.clone();
+            outline_xs_button(id, label, tokens, disabled, move |_, _, cx| {
+                entity.update(cx, f);
+            })
+            .test_support()
+        };
+
+        let mut left = h_flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(SM_TEXT_PX))
+                    .line_height(px(SM_LINE_HEIGHT_PX))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(to_hsla(tokens.foreground))
+                    .child(candidate.label.clone()),
+            );
+        if let Some(host) = candidate.host.as_ref() {
+            left = left.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(6.0))
+                    .rounded(px(PILL_RADIUS_PX))
+                    .border_1()
+                    .border_color(chrome::alpha(tokens.border, 0.70))
+                    .text_size(px(XS_TEXT_PX))
+                    .line_height(px(XS_LINE_HEIGHT_PX))
+                    .text_color(muted)
+                    .child(host.clone()),
+            );
+        }
+        left = left.child(
+            h_flex()
+                .id("vm-status")
+                .a11y(
+                    gpui_kit::Role::Status,
+                    "panel.device.vm-status",
+                    status_label.clone(),
+                )
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .size(px(8.0))
+                        .rounded(px(PILL_RADIUS_PX))
+                        .bg(dot_color),
+                )
+                .child(
+                    div()
+                        .text_size(px(XS_TEXT_PX))
+                        .line_height(px(XS_LINE_HEIGHT_PX))
+                        .text_color(muted)
+                        .child(status_label),
+                )
+                .test_support(),
+        );
+
+        let capture_on = self.vm.capture;
+        let capture_pill = {
+            let entity = entity.clone();
+            let bg = if capture_on {
+                to_hsla(tokens.primary)
+            } else {
+                chrome::alpha(tokens.foreground, 0.0)
+            };
+            let fg = if capture_on {
+                to_hsla(tokens.primary_foreground)
+            } else {
+                to_hsla(tokens.foreground)
+            };
+            h_flex()
+                .id("vm-capture-shortcuts")
+                .a11y_switch("panel.device.vm-capture-shortcuts", "Capture shortcuts", capture_on)
+                .flex_shrink_0()
+                .h(px(XS_BUTTON_HEIGHT_PX))
+                .px(px(9.0))
+                .gap(px(4.0))
+                .items_center()
+                .rounded(px(PILL_RADIUS_PX))
+                .border_1()
+                .border_color(to_hsla(tokens.input))
+                .bg(bg)
+                .text_size(px(XS_TEXT_PX))
+                .line_height(px(XS_LINE_HEIGHT_PX))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .child(superhero_icon("superhero/keyboard.svg", 12.0, fg))
+                .child(if capture_on { "Capturing · Ctrl+Opt to exit" } else { "Capture shortcuts" })
+                .when(has_input, |el| {
+                    el.cursor_pointer().on_click(move |_, window, cx| {
+                        entity.update(cx, |p, cx| {
+                            let on = !p.vm.capture;
+                            p.vm_set_capture(on, cx);
+                            if on {
+                                window.focus(&p.vm.focus, cx);
+                            }
+                        });
+                    })
+                })
+                .when(!has_input, |el| el.opacity(0.64))
+                .conn_tooltip(
+                    "Send every shortcut, including Cmd+Q and Cmd+W, to the VM. Ctrl+Opt or clicking away exits.",
+                    tokens,
+                )
+                .test_support()
+        };
+
+        let resolution = {
+            let entity = entity.clone();
+            let retina = self.vm.retina;
+            outline_xs_button(
+                "vm-resolution",
+                if retina {
+                    "2x Retina 2880×1800"
+                } else {
+                    "1x 1440×900"
+                },
+                tokens,
+                !connected,
+                move |_, _, cx| entity.update(cx, |p, cx| p.vm_configure(!retina, cx)),
+            )
+            .conn_tooltip("Stream resolution", tokens)
+            .test_support()
+        };
+
+        let mut toolbar_actions = h_flex()
+            .flex_shrink_0()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.0));
+        toolbar_actions = toolbar_actions
+            .child(resolution)
+            .child(capture_pill)
+            .child(button("vm-cmd-tab", "⌘Tab", !has_input, |p, _| {
+                p.vm_chord("command", mods::COMMAND, "tab");
+            }))
+            .child(button("vm-cmd-space", "⌘Space", !has_input, |p, _| {
+                p.vm_chord("command", mods::COMMAND, "space");
+            }))
+            .child(button("vm-paste", "Paste", !has_input, |p, cx| {
+                p.vm_paste(mods::COMMAND, cx)
+            }))
+            .child(button("vm-copy", "Copy", !has_input, |p, cx| p.vm_copy(cx)))
+            .child(button(
+                "vm-refresh-keyframe",
+                "Refresh",
+                !connected,
+                |p, _| {
+                    p.vm_send(ScreenClientMessage::RequestKeyframe);
+                },
+            ));
+        if self.vm.hello.is_some_and(|h| !h.control_granted) && connected {
+            toolbar_actions =
+                toolbar_actions.child(button("vm-take-control", "Take control", false, |p, _| {
+                    p.vm_send(ScreenClientMessage::ClaimControl);
+                }));
+        }
+        if matches!(
+            self.vm.status,
+            VmStatus::Disconnected(_) | VmStatus::Connecting(Some(_))
+        ) {
+            toolbar_actions =
+                toolbar_actions.child(button("vm-reconnect", "Reconnect", false, |p, cx| {
+                    if matches!(p.vm.status, VmStatus::Disconnected(_)) {
+                        p.vm_stop_stream(cx);
+                        p.vm_sync_stream(cx);
+                    } else if let Some(stream) = p.vm.stream.as_ref() {
+                        stream.reconnect_now();
+                    }
+                    cx.notify();
+                }));
+        }
+        toolbar_actions =
+            toolbar_actions.child(button("vm-disconnect", "Disconnect", false, |p, cx| {
+                p.vm_close(cx)
+            }));
+
+        let toolbar = h_flex()
+            .id("vm-toolbar")
+            .a11y_group("panel.device.vm-toolbar", "VM screen toolbar")
+            .w_full()
+            .flex_shrink_0()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(12.0))
+            .py(px(6.0))
+            .border_b_1()
+            .border_color(to_hsla(tokens.shell_divider))
+            .child(left)
+            .child(toolbar_actions);
+
+        let notice = match (&self.vm.status, self.vm.hello, self.vm.note.as_ref()) {
+            (VmStatus::TccRequired(detail), _, _) => Some((detail.clone(), true)),
+            (VmStatus::Disconnected(detail), _, _) => Some((detail.clone(), true)),
+            (_, Some(hello), _) if hello.screen_locked => {
+                Some(("The VM's screen is locked.".to_owned(), false))
+            }
+            (_, Some(hello), _) if hello.secure_input => Some((
+                "A secure text field on the VM is blocking typed input.".to_owned(),
+                false,
+            )),
+            (_, _, Some(note)) => Some((note.clone(), false)),
+            _ => None,
+        };
+
+        let viewport_bounds = self.vm.viewport.clone();
+        let bounds_tracker = canvas(
+            move |bounds, _window, _cx| viewport_bounds.set(Some(bounds)),
+            |_bounds, (), _window, _cx| {},
+        )
+        .absolute()
+        .inset_0()
+        .size_full();
+
+        let mut media = div()
+            .relative()
+            .flex()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .items_center()
+            .justify_center()
+            .child(bounds_tracker);
+        if let Some(frame) = self.vm.frame.as_ref() {
+            media = media.child(
+                img(ImageSource::Render(frame.clone()))
+                    .size_full()
+                    .object_fit(ObjectFit::Contain),
+            );
+        } else {
+            let message = match &self.vm.status {
+                VmStatus::Disconnected(detail) => detail.clone(),
+                VmStatus::Connecting(Some(detail)) => format!("Connecting… {detail}"),
+                _ => "Connecting to the VM's screen…".to_owned(),
+            };
+            media = media.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(SM_TEXT_PX))
+                    .line_height(px(SM_LINE_HEIGHT_PX))
+                    .text_color(muted)
+                    .child(message),
+            );
+        }
+
+        let mut viewport = div()
+            .id("vm-screen-viewport")
+            .a11y_group("panel.device.vm-screen", "Mac desktop")
+            .relative()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .overflow_hidden()
+            .bg(to_hsla(tokens.background))
+            .track_focus(&self.vm.focus)
+            .on_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                this.vm_on_mouse_down(event, window, cx);
+            }))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _window, _cx| {
+                this.vm_on_mouse_move(event);
+            }))
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _window, cx| {
+                this.vm_on_scroll(event, cx);
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.vm_on_key_down(event, window, cx);
+            }))
+            .on_key_up(cx.listener(|this, event: &KeyUpEvent, window, cx| {
+                this.vm_on_key_up(event, window, cx);
+            }))
+            .on_modifiers_changed(cx.listener(
+                |this, event: &ModifiersChangedEvent, _window, cx| {
+                    this.vm_on_modifiers(event, cx);
+                },
+            ));
+        for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
+            viewport = viewport
+                .on_mouse_up(
+                    button,
+                    cx.listener(|this, event: &MouseUpEvent, _window, cx| {
+                        this.vm_on_mouse_up(event, cx)
+                    }),
+                )
+                .on_mouse_up_out(
+                    button,
+                    cx.listener(|this, event: &MouseUpEvent, _window, cx| {
+                        this.vm_on_mouse_up(event, cx)
+                    }),
+                );
+        }
+        viewport = viewport.child(media);
+
+        let mut column = v_flex()
+            .id("vm-screen")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .size_full()
+            .child(toolbar);
+        if let Some((message, is_error)) = notice {
+            column = column.child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .text_size(px(XS_TEXT_PX))
+                    .line_height(px(XS_LINE_HEIGHT_PX))
+                    .text_color(if is_error {
+                        to_hsla(tokens.destructive)
+                    } else {
+                        muted
+                    })
+                    .child(message),
+            );
+        }
+        column.child(viewport).into_any_element()
+    }
+
+    /// A small "Refresh VMs" button for the device list footer while no VM is listed.
+    pub(super) fn render_vm_refresh_hint(&self, cx: &mut Context<'_, Self>) -> Option<AnyElement> {
+        if !self.vm.entries.is_empty() || self.vm.probing {
+            return None;
+        }
+        let entity = cx.entity();
+        Some(
+            outline_sm_button(
+                "vm-find",
+                Some("superhero/desktop.svg"),
+                "Find VMs",
+                &self.tokens,
+                false,
+                move |_, _, cx| entity.update(cx, |p, cx| p.vm_probe(cx)),
+            )
+            .conn_tooltip("Look for running Mac VMs with screen sharing", &self.tokens)
+            .into_any_element(),
+        )
+    }
+}
+
+/// An AX/element id slug for an environment key (an Orbit id or a URL).
+fn vm_slug(key: &str) -> String {
+    let mut slug = String::with_capacity(key.len());
+    for c in key.chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    slug.trim_matches('-').to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slugs_environment_keys() {
+        assert_eq!(vm_slug("env_01ABC"), "env-01abc", "ids keep their letters");
+        assert_eq!(
+            vm_slug("https://vm.example:4100/"),
+            "https-vm-example-4100",
+            "URLs become dotted-id safe"
+        );
+    }
+}

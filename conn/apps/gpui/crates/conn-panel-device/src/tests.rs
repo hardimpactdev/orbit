@@ -138,3 +138,104 @@ fn a_failed_device_list_while_starting_shows_the_error_and_retry(cx: &mut TestAp
     );
     assert!(shown.iter().any(|l| l == "Retry"), "{shown:?}");
 }
+
+/// A Mac VM candidate on a connection that never answers: enough to render and to start (and
+/// stop) a session that keeps retrying.
+fn vm_candidate(rt: &tokio::runtime::Runtime) -> super::ScreenCandidate {
+    let (connection, _events) = conn_client::Connection::start(
+        conn_client::ServerConfig {
+            http_base_url: url::Url::parse("http://127.0.0.1:9/").expect("url"),
+            credential: conn_client::Credential::Bearer("test-token".to_owned()),
+        },
+        rt.handle(),
+    );
+    super::ScreenCandidate {
+        key: "env-mac-vm-1".to_owned(),
+        label: "mac-vm-1".to_owned(),
+        host: Some("studio".to_owned()),
+        server_environment_id: Some("env-mac-vm-1".to_owned()),
+        connection,
+        current: false,
+    }
+}
+
+#[gpui_kit::test]
+fn lists_mac_vms_and_opens_one_without_device_chrome(cx: &mut TestAppContext) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let (window, panel) = mount(cx);
+    apply(cx, &panel, state("ready", 1));
+    cx.update(|cx| panel.update(cx, |p, cx| p.set_visible(true, cx)));
+    let candidate = vm_candidate(&rt);
+    cx.update(|cx| {
+        panel.update(cx, |p, cx| {
+            p.vm.entries = vec![super::vm_stream::VmEntry {
+                candidate: candidate.clone(),
+                status: conn_client::screen::ScreenStatusResponse {
+                    available: true,
+                    enabled: true,
+                    socket_present: true,
+                    protocol_version: Some(1),
+                },
+            }];
+            cx.notify();
+        });
+    });
+    let listed = labels(cx, window);
+    assert!(
+        listed.iter().any(|l| l == "Virtual Machines"),
+        "the section shows: {listed:?}"
+    );
+    assert!(
+        listed.iter().any(|l| l == "Open mac-vm-1 screen"),
+        "the VM row is a button: {listed:?}"
+    );
+
+    cx.update_window(window, |_, window, cx| {
+        panel.update(cx, |p, cx| p.vm_open(candidate, window, cx));
+    })
+    .expect("window");
+    let open = labels(cx, window);
+    for expected in [
+        "Capture shortcuts",
+        "1x 1440×900",
+        "⌘Tab",
+        "⌘Space",
+        "Paste",
+        "Copy",
+        "Refresh",
+        "Disconnect",
+    ] {
+        assert!(
+            open.iter().any(|l| l == expected),
+            "toolbar has {expected}: {open:?}"
+        );
+    }
+    assert!(
+        open.iter().any(|l| l.starts_with("Connecting")),
+        "the status starts at Connecting: {open:?}"
+    );
+    assert!(
+        !open.iter().any(|l| l == "Open mac-vm-1 screen"),
+        "the list gives way to the screen: {open:?}"
+    );
+    assert!(
+        cx.update(|cx| panel.read(cx).vm.stream.is_some()),
+        "a visible selected VM streams"
+    );
+
+    cx.update(|cx| panel.update(cx, |p, cx| p.set_visible(false, cx)));
+    assert!(
+        cx.update(|cx| panel.read(cx).vm.stream.is_none()),
+        "hiding the panel stops the stream"
+    );
+    cx.update(|cx| panel.update(cx, |p, cx| p.vm_close(cx)));
+    assert!(
+        cx.update(|cx| panel.read(cx).vm.selected.is_none()),
+        "Disconnect returns to the list"
+    );
+    rt.shutdown_background();
+}

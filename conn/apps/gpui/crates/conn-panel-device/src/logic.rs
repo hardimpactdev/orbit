@@ -688,41 +688,6 @@ fn compare_versions_numeric(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// Fitted viewport rectangle (`fitDeviceFrame` in `deviceFrameLayout.ts`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct DeviceFrameSize {
-    pub(super) width: f32,
-    pub(super) height: f32,
-}
-
-#[must_use]
-pub(super) fn fit_device_frame(
-    aspect: f32,
-    width: f32,
-    height: f32,
-    right_inset: f32,
-) -> DeviceFrameSize {
-    let available_width = (width - right_inset).max(0.0);
-    if available_width <= 0.0 || height <= 0.0 || aspect <= 0.0 {
-        return DeviceFrameSize {
-            width: 0.0,
-            height: 0.0,
-        };
-    }
-    let by_height_width = height * aspect;
-    if by_height_width <= available_width {
-        DeviceFrameSize {
-            width: by_height_width,
-            height,
-        }
-    } else {
-        DeviceFrameSize {
-            width: available_width,
-            height: available_width / aspect,
-        }
-    }
-}
-
 /// Default portrait screen aspect ratio (`screenAspect` in `DeviceStreamView.tsx`).
 #[must_use]
 pub(super) fn default_screen_aspect(platform: DevicePlatform) -> f32 {
@@ -1272,17 +1237,6 @@ mod tests {
             running_version: None,
         };
         assert_eq!(active_tool_version(&numeric), Some("0.15.2"));
-    }
-
-    #[test]
-    fn fit_device_frame_preserves_aspect_with_rail_inset() {
-        let fitted = fit_device_frame(0.5, 456.0, 600.0, CONTROLS_RAIL_WIDTH_PX);
-        assert!((fitted.width - 300.0).abs() < 0.01);
-        assert!((fitted.height - 600.0).abs() < 0.01);
-
-        let narrow = fit_device_frame(0.5, 256.0, 600.0, CONTROLS_RAIL_WIDTH_PX);
-        assert!((narrow.width - 200.0).abs() < 0.01);
-        assert!((narrow.height - 400.0).abs() < 0.01);
     }
 
     #[test]

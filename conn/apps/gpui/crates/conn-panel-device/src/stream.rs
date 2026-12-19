@@ -23,8 +23,11 @@ use gpui_kit::{Bounds, Pixels, Point};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::AbortHandle;
 
-use super::h264::{VideoToolboxDecoder, rotate_bgra};
-use super::logic::{DeviceKey, HostKind, default_screen_aspect, fit_device_frame};
+use conn_video::fit::{self, FrameRect};
+pub(super) use conn_video::{DecodedFrame, DecodedFrameSlot};
+use conn_video::{VideoToolboxDecoder, rotate_bgra};
+
+use super::logic::{DeviceKey, HostKind, default_screen_aspect};
 
 /// Retry delay after a transient stream disconnect (`RETRY_DELAY_MS` in Conn's `stream.ts`).
 const RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -54,14 +57,6 @@ pub(super) struct ScreenInfo {
     pub(super) orientation: DeviceOrientation,
 }
 
-/// Decoded video frame in premultiplied 32-bit BGRA pixel order ready for `gpui_kit::RenderImage`.
-#[derive(Debug)]
-pub(super) struct DecodedFrame {
-    pub(super) width: u32,
-    pub(super) height: u32,
-    pub(super) bgra: Vec<u8>,
-}
-
 /// Key identifying which device stream session is running.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct StreamTargetKey {
@@ -88,24 +83,6 @@ pub(super) enum StreamUiEvent {
     },
     ScreenConfig(ScreenInfo),
     ForegroundApp(Option<DeviceForegroundInfo>),
-}
-
-/// Shared latest-decoded-frame slot; overwriting drops stale frames without unbounded queues.
-#[derive(Debug, Default)]
-pub(super) struct DecodedFrameSlot {
-    latest: Mutex<Option<DecodedFrame>>,
-}
-
-impl DecodedFrameSlot {
-    pub(super) fn store(&self, frame: DecodedFrame) {
-        if let Ok(mut guard) = self.latest.lock() {
-            *guard = Some(frame);
-        }
-    }
-
-    pub(super) fn take(&self) -> Option<DecodedFrame> {
-        self.latest.lock().ok().and_then(|mut guard| guard.take())
-    }
 }
 
 /// Latest raw JPEG frame slot feeding the background MJPEG decoder worker.
@@ -1459,18 +1436,14 @@ pub(super) fn screen_aspect(
     default_screen_aspect(platform)
 }
 
-/// Fitted device screen rectangle `(x, y, width, height)` in window pixels inside `viewport`
-/// (which already excludes the right controls rail inset), matching `ObjectFit::Contain`.
-#[must_use]
-pub(super) fn fitted_frame_rect(viewport: Bounds<Pixels>, aspect: f32) -> (f32, f32, f32, f32) {
-    let vx = f32::from(viewport.origin.x);
-    let vy = f32::from(viewport.origin.y);
-    let vw = f32::from(viewport.size.width);
-    let vh = f32::from(viewport.size.height);
-    let fitted = fit_device_frame(aspect, vw, vh, 0.0);
-    let x = vx + (vw - fitted.width) * 0.5;
-    let y = vy + (vh - fitted.height) * 0.5;
-    (x, y, fitted.width, fitted.height)
+/// The window rectangle of `bounds`, for `conn_video::fit`.
+fn frame_rect(bounds: Bounds<Pixels>) -> FrameRect {
+    FrameRect {
+        x: f32::from(bounds.origin.x),
+        y: f32::from(bounds.origin.y),
+        width: f32::from(bounds.size.width),
+        height: f32::from(bounds.size.height),
+    }
 }
 
 /// Maps a GPUI window pointer coordinate into normalized `[0.0, 1.0]` coordinates inside the
@@ -1483,16 +1456,13 @@ pub(super) fn map_window_point_to_screen(
     aspect: f32,
     clamp_outside: bool,
 ) -> Option<(f64, f64)> {
-    let (fx, fy, fw, fh) = fitted_frame_rect(viewport, aspect);
-    if fw <= 0.0 || fh <= 0.0 {
-        return None;
-    }
-    let nx = f64::from((f32::from(pos.x) - fx) / fw);
-    let ny = f64::from((f32::from(pos.y) - fy) / fh);
-    if !clamp_outside && (!(0.0..=1.0).contains(&nx) || !(0.0..=1.0).contains(&ny)) {
-        return None;
-    }
-    Some((nx.clamp(0.0, 1.0), ny.clamp(0.0, 1.0)))
+    fit::map_window_point_to_screen(
+        f32::from(pos.x),
+        f32::from(pos.y),
+        frame_rect(viewport),
+        aspect,
+        clamp_outside,
+    )
 }
 
 #[cfg(test)]
@@ -1540,33 +1510,6 @@ mod tests {
             (rotated.width, rotated.height),
             (32, 16),
             "90-degree rotation must transpose portrait dimensions to landscape"
-        );
-    }
-
-    #[test]
-    fn decoded_frame_slot_drops_stale_frames() {
-        let slot = DecodedFrameSlot::default();
-        slot.store(DecodedFrame {
-            width: 10,
-            height: 20,
-            bgra: vec![1; 10 * 20 * 4],
-        });
-        slot.store(DecodedFrame {
-            width: 30,
-            height: 40,
-            bgra: vec![2; 30 * 40 * 4],
-        });
-        let Some(latest) = slot.take() else {
-            panic!("slot must return latest frame");
-        };
-        assert_eq!(
-            (latest.width, latest.height),
-            (30, 40),
-            "slot must overwrite stale frame with newest"
-        );
-        assert!(
-            slot.take().is_none(),
-            "second take without new frame must be empty"
         );
     }
 
