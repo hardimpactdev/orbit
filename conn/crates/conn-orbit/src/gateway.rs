@@ -643,8 +643,8 @@ fn is_root_call(method: GatewayMethod, path: &str) -> bool {
         | (Get, Some(["pull-requests", "lookup"]))
         | (Get, Some(["github", "oauth", "status"]))
         | (Post, Some(["instances"]))
-        // `task:create`, for a Backlog draft and Save and start (`submission.rs`). Its body must
-        // be a JSON object (`checked_url_with_base`); no other task write goes out this way.
+        // `task:create`, for a Backlog draft and Save and start in `submission.rs`. Its body must
+        // be a JSON object, checked by `checked_url_with_base`; no other task write goes out this way.
         | (Post, Some(["tasks"]))
         | (Post, Some(["realtime", "auth"]))
         | (Post, Some(["pull-requests", "refresh"]))
