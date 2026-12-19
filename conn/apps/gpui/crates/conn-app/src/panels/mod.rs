@@ -88,6 +88,7 @@ use std::sync::Arc;
 use conn_client::Connection;
 use conn_state::{AnnotationRecord, BrowserTabId, PanelSurface, RightPanelTab, RightPanelTabs};
 use conn_theme::Tokens;
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -381,6 +382,41 @@ pub(crate) enum PrAddonMode {
     Inbox,
 }
 
+/// The caller of an `openPullRequestCode`: its panel owner and tab, and the pull request, file
+/// and scroll position it showed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PullRequestCodeReturn {
+    pub(crate) owner: Option<conn_state::PanelOwner>,
+    pub(crate) tab: RightPanelTab,
+    pub(crate) target: web_host_bridge::PullRequestCodeTarget,
+}
+
+/// Why the host refused an `openPullRequestCode`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PullRequestCodeRefusal {
+    /// The payload failed the bridge's checks.
+    Invalid(&'static str),
+    /// The request came from a panel of a thread that is not on screen.
+    NotShown,
+    /// The request names a Station environment other than the sending panel's own.
+    EnvironmentMismatch,
+    /// The sending panel's environment has no live connection to read from.
+    NotConnected,
+}
+
+impl fmt::Display for PullRequestCodeRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Invalid(msg) => f.write_str(msg),
+            Self::NotShown => f.write_str("the sending panel's thread is not shown"),
+            Self::EnvironmentMismatch => {
+                f.write_str("the pull request's environment is not the sending panel's")
+            }
+            Self::NotConnected => f.write_str("the sending panel's environment is not connected"),
+        }
+    }
+}
+
 /// Right-panel GPUI entity mounted inside Conn's right-panel card.
 #[expect(
     unreachable_pub,
@@ -494,6 +530,13 @@ pub struct RightPanel {
     /// Completion signal for an in-flight `pull-request-addon` transition dispatched to the host,
     /// so an immediately following agent tool call awaits it before invoking on CDP.
     in_flight_pr_transition: Option<tokio::sync::watch::Receiver<bool>>,
+    /// Where an `openPullRequestCode` came from while its pull request file shows in Diff, so
+    /// Back returns there.
+    pull_request_code_return: Option<PullRequestCodeReturn>,
+    /// Tests read pull request contents through this instead of the owning environment's
+    /// connection; `Some(None)` stands for a disconnected environment.
+    #[cfg(test)]
+    pull_request_loader_for_test: Option<Option<diff::PullRequestContentsLoader>>,
     device: Option<Entity<DevicePanel>>,
     /// The latest server config, handed to the Device panel when it mounts.
     server_config: Option<std::sync::Arc<conn_state::providers::ServerConfigState>>,
@@ -730,6 +773,9 @@ impl RightPanel {
             pr_addon_last_mode: None,
             pending_pr_command: None,
             in_flight_pr_transition: None,
+            pull_request_code_return: None,
+            #[cfg(test)]
+            pull_request_loader_for_test: None,
             device: None,
             server_config: None,
             chrome: true,
@@ -2491,6 +2537,13 @@ impl RightPanel {
     pub fn set_owner(&mut self, owner: Option<conn_state::PanelOwner>, cx: &mut Context<'_, Self>) {
         if self.owner != owner {
             self.context_dirty = true;
+            // The pull request file was read for the caller's environment; another thread's
+            // Diff shows its own scopes.
+            if self.pull_request_code_return.take().is_some()
+                && let Some(diff) = &self.diff
+            {
+                diff.update(cx, |p, cx| p.close_pull_request_diff(cx));
+            }
         }
         self.switch_web_panels(owner.as_ref(), cx);
         self.owner = owner;
@@ -2948,6 +3001,155 @@ impl RightPanel {
     ) {
         self.ensure_diff(cx)
             .update(cx, |p, cx| p.open_turn_diff(turn, file_path, cx));
+    }
+
+    /// Shows one revision-bound pull request file in the native Diff panel (`openPullRequestCode`
+    /// from a bridged panel) and remembers the caller for [`Self::pull_request_code_back`].
+    ///
+    /// `sender` is the owner of the panel that sent it. The request must name that panel's own
+    /// Station environment and is read through that environment's connection; its project is
+    /// the one the request names, never the shown thread's. Nothing is provisioned: no
+    /// instance, checkout or worktree.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an invalid payload, a request from a thread that is not shown, one naming
+    /// another environment, or one whose environment is not connected. Nothing changes then.
+    pub(crate) fn open_pull_request_code(
+        &mut self,
+        sender: Option<conn_state::PanelOwner>,
+        target: &web_host_bridge::PullRequestCodeTarget,
+        cx: &mut Context<'_, Self>,
+    ) -> Result<(), PullRequestCodeRefusal> {
+        // Re-check what the bridge validated: test and in-process paths reach here too.
+        target.validate().map_err(PullRequestCodeRefusal::Invalid)?;
+        if sender.is_some() && sender != self.owner {
+            return Err(PullRequestCodeRefusal::NotShown);
+        }
+        let sender_environment = sender
+            .as_ref()
+            .map(|owner| owner.environment.as_str())
+            .or_else(|| self.browser_owner_environment());
+        if sender_environment != Some(target.environment_id.as_str()) {
+            return Err(PullRequestCodeRefusal::EnvironmentMismatch);
+        }
+        let loader = self
+            .pull_request_loader()
+            .ok_or(PullRequestCodeRefusal::NotConnected)?;
+        let source = diff::PullRequestDiffSource {
+            environment_id: target.environment_id.clone(),
+            project_id: target.project_id.clone(),
+            host: target.host.clone(),
+            expected_account_id: target.expected_account_id.clone(),
+            repository: target.repository.clone(),
+            number: target.number,
+            base_sha: target.base_sha.clone(),
+            head_sha: target.head_sha.clone(),
+            change_type: target.file.change_type,
+            old_path: target.file.old_path.clone(),
+            new_path: target.file.new_path.clone(),
+            binary: target.file.binary,
+        };
+        self.ensure_diff(cx)
+            .update(cx, |p, cx| p.open_pull_request_diff(source, loader, cx))
+            .map_err(|_| {
+                PullRequestCodeRefusal::Invalid("file paths do not match the change type")
+            })?;
+        // A second request while the first shows keeps the first caller to return to.
+        let tab = match &self.pull_request_code_return {
+            Some(previous) if self.tab == RightPanelTab::Diff => previous.tab.clone(),
+            _ => self.tab.clone(),
+        };
+        self.pull_request_code_return = Some(PullRequestCodeReturn {
+            owner: self.owner.clone(),
+            tab,
+            target: target.clone(),
+        });
+        self.set_tab_internal(RightPanelTab::Diff, false, cx);
+        cx.emit(RightPanelEvent::OpenTab(RightPanelTab::Diff));
+        cx.notify();
+        Ok(())
+    }
+
+    /// The reader for the sending panel's environment: its live connection.
+    fn pull_request_loader(&self) -> Option<diff::PullRequestContentsLoader> {
+        #[cfg(test)]
+        if let Some(loader) = &self.pull_request_loader_for_test {
+            return loader.clone();
+        }
+        self.web_panel_connection
+            .clone()
+            .map(diff::PullRequestContentsLoader::station)
+    }
+
+    /// Leaves the pull request file and returns to the panel that opened it, on the same pull
+    /// request, file and scroll position. A live caller page kept its own state and is only
+    /// shown again; a page that was closed meanwhile is asked to reopen that pull request, file
+    /// and scroll position.
+    pub(crate) fn pull_request_code_back(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(back) = self.pull_request_code_return.take() else {
+            return;
+        };
+        if let Some(diff) = &self.diff {
+            diff.update(cx, |p, cx| p.close_pull_request_diff(cx));
+        }
+        if back.owner != self.owner {
+            // Another thread is on screen now; its own panels stay as they are.
+            cx.notify();
+            return;
+        }
+        let tab = back.tab;
+        if tab == RightPanelTab::PullRequests
+            && !self.addon_hosts.contains_key(addons::PULL_REQUEST_ADDON_ID)
+        {
+            let target = &back.target;
+            let args = serde_json::json!({
+                "projectId": target.project_id,
+                "host": target.host,
+                "repository": target.repository,
+                "number": target.number,
+                "file": target.file.selected_path(),
+                "line": target.line,
+                "scrollTop": target.scroll_top,
+            });
+            self.dispatch_or_queue_pr_command(PrAddonMode::Detail, "open_pull_request", args, cx);
+        }
+        self.set_tab_internal(tab.clone(), false, cx);
+        cx.emit(RightPanelEvent::OpenTab(tab));
+        cx.notify();
+    }
+
+    /// Where Back from the pull request file goes, for tests.
+    #[cfg(test)]
+    pub(crate) fn pull_request_code_return_for_test(&self) -> Option<&PullRequestCodeReturn> {
+        self.pull_request_code_return.as_ref()
+    }
+
+    /// Reads pull request contents through `loader` as the owning environment's connection, or
+    /// (`None`) as if that environment were disconnected, for tests.
+    #[cfg(test)]
+    pub(crate) fn set_pull_request_loader_for_test(
+        &mut self,
+        loader: Option<diff::PullRequestContentsLoader>,
+    ) {
+        self.pull_request_loader_for_test = Some(loader);
+    }
+
+    /// Handles `action` as a bridged panel of `owner` sends it, for tests.
+    #[cfg(test)]
+    pub(crate) fn dispatch_host_action_from_for_test(
+        &mut self,
+        owner: Option<conn_state::PanelOwner>,
+        action: &web_host_bridge::HostPanelAction,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.handle_web_panel_host_action(owner, action, cx);
+    }
+
+    /// The Diff panel entity, for tests.
+    #[cfg(test)]
+    pub(crate) fn diff_for_test(&self) -> Option<Entity<DiffPanel>> {
+        self.diff.clone()
     }
 
     /// The Diff panel's scope label and the file still waiting to be revealed, for tests.
@@ -3660,7 +3862,18 @@ impl Render for RightPanel {
         let divider = to_hsla(self.tokens.shell_divider);
         let body: AnyElement = match &self.tab {
             RightPanelTab::Files | RightPanelTab::File => self.files.clone().into_any_element(),
-            RightPanelTab::Diff => self.ensure_diff(cx).into_any_element(),
+            RightPanelTab::Diff => {
+                let diff = self.ensure_diff(cx).into_any_element();
+                match self.render_pull_request_code_back(cx) {
+                    Some(bar) => v_flex()
+                        .size_full()
+                        .min_h_0()
+                        .child(bar)
+                        .child(div().flex_1().min_h_0().child(diff))
+                        .into_any_element(),
+                    None => diff,
+                }
+            }
             RightPanelTab::Terminal => self.terminal.clone().into_any_element(),
             RightPanelTab::Browser => {
                 if declarative_browser::is_enabled() {
@@ -3920,6 +4133,46 @@ impl RightPanel {
     }
 }
 
+impl RightPanel {
+    /// The Back strip over a pull request file opened by `openPullRequestCode`.
+    fn render_pull_request_code_back(&self, cx: &mut Context<'_, Self>) -> Option<AnyElement> {
+        let back = self.pull_request_code_return.as_ref()?;
+        let fg = to_hsla(self.tokens.foreground);
+        let muted = to_hsla(self.tokens.muted_foreground);
+        let border = to_hsla(self.tokens.shell_divider);
+        let label = format!("Back to PR #{}", back.target.number);
+        let file = back.target.file.selected_path().to_owned();
+        Some(
+            h_flex()
+                .id("diff-pull-request-back-bar")
+                .a11y_group(
+                    "diff.pull-request",
+                    format!("Pull request #{}", back.target.number),
+                )
+                .w_full()
+                .flex_shrink_0()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .border_b_1()
+                .border_color(border)
+                .child(
+                    div()
+                        .id("diff-pull-request-back")
+                        .test_support()
+                        .a11y_button("diff.pull-request.back", label.clone())
+                        .cursor_pointer()
+                        .text_color(fg)
+                        .child(format!("\u{2190} {label}"))
+                        .on_click(cx.listener(|this, _, _, cx| this.pull_request_code_back(cx))),
+                )
+                .child(div().min_w_0().truncate().text_color(muted).child(file))
+                .into_any_element(),
+        )
+    }
+}
+
 /// Handles host actions from bridged web panels, whatever their panel id.
 impl RightPanel {
     /// Opens a specific pull request detail page inside the unified `Pull requests` panel,
@@ -4051,6 +4304,15 @@ impl RightPanel {
                 }
                 self.open_fleet_instance(*instance_id, cx);
                 cx.emit(RightPanelEvent::ShowFleet);
+            }
+            web_host_bridge::HostPanelAction::OpenPullRequestCode(target) => {
+                if let Err(refusal) = self.open_pull_request_code(owner, target, cx) {
+                    log::warn!(
+                        "refused openPullRequestCode for {}#{}: {refusal}",
+                        target.repository,
+                        target.number
+                    );
+                }
             }
             web_host_bridge::HostPanelAction::OpenTab { .. } => {}
         }

@@ -42,6 +42,12 @@ use conn_ui::file_icons;
 use conn_ui::icons::superhero_icon;
 
 pub mod chat_fence;
+pub mod pull_request;
+
+pub use pull_request::{
+    InvalidPullRequestSource, PullRequestContentsFuture, PullRequestContentsLoader,
+    PullRequestDiffError, PullRequestDiffSource,
+};
 
 const FILE_LIST_WIDTH_PX: f32 = 216.0;
 const FILE_LIST_MIN_WIDTH_PX: f32 = 140.0;
@@ -424,6 +430,13 @@ impl DiffScope {
     }
 }
 
+/// A revision-bound pull request file shown instead of the local scopes, and its reader.
+#[derive(Clone, Debug)]
+struct PullRequestView {
+    source: PullRequestDiffSource,
+    loader: PullRequestContentsLoader,
+}
+
 /// Thread & git diff panel displaying changed files on the left and unified or split diff hunks on the right.
 pub struct DiffPanel {
     tokens: Tokens,
@@ -473,6 +486,9 @@ pub struct DiffPanel {
     active: bool,
     /// A reload was skipped while hidden; reload when shown.
     stale: bool,
+    /// The pull request file on show. While set, it replaces the thread and Git scopes, which
+    /// keep their state for when it closes.
+    pull_request: Option<PullRequestView>,
 }
 
 impl fmt::Debug for DiffPanel {
@@ -523,11 +539,19 @@ impl DiffPanel {
             generation: 0,
             active: false,
             stale: false,
+            pull_request: None,
         }
     }
 
     pub fn set_connection(&mut self, connection: Option<Connection>, cx: &mut Context<'_, Self>) {
         self.connection = connection;
+        if self.pull_request.is_some() {
+            // The pull request reads through its own authorized environment; the local scopes
+            // reload on the new connection when it closes.
+            self.branch_commits.clear();
+            self.available_refs.clear();
+            return;
+        }
         self.generation = self.generation.wrapping_add(1);
         self.state = DiffLoadState::Empty;
         self.rebuild_rows();
@@ -565,7 +589,9 @@ impl DiffPanel {
         self.resolved_head_ref = None;
         self.scope_menu_open = false;
         self.base_ref_menu_open = false;
-        if self.workspace_root.is_some() || self.thread_id.is_some() {
+        if self.pull_request.is_some() {
+            // The local scopes reload when the pull request closes.
+        } else if self.workspace_root.is_some() || self.thread_id.is_some() {
             self.reload(cx);
         } else {
             self.state = DiffLoadState::Empty;
@@ -597,7 +623,9 @@ impl DiffPanel {
         {
             self.apply_focus(focus);
         }
-        self.reload(cx);
+        if self.pull_request.is_none() {
+            self.reload(cx);
+        }
     }
 
     /// Opens the diff of one turn (`to`, the checkpoint ordinal of its run), or the whole thread
@@ -610,6 +638,12 @@ impl DiffPanel {
         cx: &mut Context<'_, Self>,
     ) {
         let focus = DiffFocus { turn, file };
+        // An explicit turn request leaves the pull request.
+        if self.pull_request.take().is_some() {
+            self.loaded_scope_key.clear();
+            self.state = DiffLoadState::Empty;
+            self.rebuild_rows();
+        }
         if self.thread_id.is_some() {
             self.apply_focus(focus);
             self.reload(cx);
@@ -628,10 +662,131 @@ impl DiffPanel {
         self.base_ref_menu_open = false;
     }
 
+    /// Shows one changed pull request file at its exact `(baseSha, headSha)` revision, read
+    /// through `loader` from the authorized environment the caller names. It needs no thread or
+    /// workspace and never provisions an instance, checkout or worktree. The local scopes keep
+    /// their state and come back on [`Self::close_pull_request_diff`].
+    ///
+    /// # Errors
+    ///
+    /// Refuses a source with a missing field, an abbreviated or partial revision pair, or
+    /// paths that contradict its change type. The panel is left unchanged.
+    pub fn open_pull_request_diff(
+        &mut self,
+        source: PullRequestDiffSource,
+        loader: PullRequestContentsLoader,
+        cx: &mut Context<'_, Self>,
+    ) -> Result<(), InvalidPullRequestSource> {
+        source.validate()?;
+        self.pull_request = Some(PullRequestView { source, loader });
+        self.scope_menu_open = false;
+        self.base_ref_menu_open = false;
+        self.pending_reveal = None;
+        self.selected_index = 0;
+        self.reload(cx);
+        Ok(())
+    }
+
+    /// [`Self::open_pull_request_diff`] through the authorized environment's Station connection.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open_pull_request_diff`].
+    pub fn open_station_pull_request_diff(
+        &mut self,
+        source: PullRequestDiffSource,
+        connection: Connection,
+        cx: &mut Context<'_, Self>,
+    ) -> Result<(), InvalidPullRequestSource> {
+        self.open_pull_request_diff(source, PullRequestContentsLoader::station(connection), cx)
+    }
+
+    /// Leaves the pull request and reloads the thread or Git scope that was on show before.
+    pub fn close_pull_request_diff(&mut self, cx: &mut Context<'_, Self>) {
+        if self.pull_request.take().is_none() {
+            return;
+        }
+        self.loaded_scope_key.clear();
+        self.selected_index = 0;
+        self.reload(cx);
+    }
+
+    /// The pull request file on show, if any.
+    #[must_use]
+    pub fn pull_request_source(&self) -> Option<&PullRequestDiffSource> {
+        self.pull_request.as_ref().map(|view| &view.source)
+    }
+
+    fn scope_label(&self) -> String {
+        self.pull_request_source()
+            .map_or_else(|| self.scope.label(), PullRequestDiffSource::label)
+    }
+
+    /// Reads the pull request file. A reply for an older generation or another comparison is
+    /// dropped, so a reopened or retargeted panel never shows a stale revision.
+    fn reload_pull_request(
+        &mut self,
+        generation: u64,
+        view: PullRequestView,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let PullRequestView { source, loader } = view;
+        let scope_key = source.scope_key();
+        if source.binary {
+            self.install_files(vec![source.binary_file()], scope_key, None);
+            cx.notify();
+            return;
+        }
+        self.state = DiffLoadState::Loading;
+        self.rebuild_rows();
+        cx.notify();
+        let read = loader.read(source.input());
+        cx.spawn(async move |this, cx| {
+            let file = match read.await {
+                Ok(contents) => {
+                    let diffing = source.clone();
+                    Ok(cx
+                        .background_executor()
+                        .spawn(async move { diffing.diff_file(&contents) })
+                        .await)
+                }
+                Err(error) => Err(error),
+            };
+            let _ = this.update(cx, |panel, cx| {
+                if panel.generation != generation || panel.pull_request_source() != Some(&source) {
+                    return;
+                }
+                match file {
+                    Ok(file) => panel.install_files(vec![file], scope_key, None),
+                    Err(error) => {
+                        panel.state = DiffLoadState::Error(error.to_string());
+                        panel.rebuild_rows();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Display paths and `(additions, deletions)` of the loaded files, or the load error, for
+    /// tests. `None` while empty or loading.
+    #[doc(hidden)]
+    pub fn load_summary(&self) -> Option<Result<Vec<(String, usize, usize)>, String>> {
+        match &self.state {
+            DiffLoadState::Loaded(files) => Some(Ok(files
+                .iter()
+                .map(|f| (f.display_path.clone(), f.additions, f.deletions))
+                .collect())),
+            DiffLoadState::Error(err) => Some(Err(err.clone())),
+            _ => None,
+        }
+    }
+
     /// Scope label and the file still waiting to be revealed, for tests.
     #[doc(hidden)]
     pub fn focus_state(&self) -> (String, Option<String>) {
-        (self.scope.label(), self.pending_reveal.clone())
+        (self.scope_label(), self.pending_reveal.clone())
     }
 
     /// Shows freshly loaded files. `keep_selected` is the display path to stay on after a refresh.
@@ -842,6 +997,12 @@ impl DiffPanel {
             return;
         }
         self.stale = false;
+
+        // A pull request reads through its own environment, with no thread or workspace.
+        if let Some(view) = self.pull_request.clone() {
+            self.reload_pull_request(generation, view, cx);
+            return;
+        }
 
         let Some(conn) = self.connection.clone() else {
             self.state = DiffLoadState::Error("Not connected to server.".to_owned());
@@ -1075,10 +1236,11 @@ impl DiffPanel {
             DiffViewMode::Split => "superhero/diff-unified.svg",
         };
 
-        let has_git = self.workspace_root.is_some();
-        let has_turns = !self.available_turns.is_empty();
+        let pull_request = self.pull_request.is_some();
+        let has_git = self.workspace_root.is_some() && !pull_request;
+        let has_turns = !self.available_turns.is_empty() && !pull_request;
         let can_pick_scope = has_git || has_turns;
-        let scope_label = self.scope.label();
+        let scope_label = self.scope_label();
         let mut scope_slot = div().relative().child(
             // Scope trigger: `DiffPanel.tsx` uses `size="xs" variant="secondary"` (8px radius); Nick asked for the toolbar pill so it matches the control group on the right.
             h_flex()
@@ -2065,7 +2227,14 @@ impl Render for DiffPanel {
                 .size_full()
                 .items_center()
                 .justify_center()
-                .child(muted_text("No changes in this thread.", muted))
+                .child(muted_text(
+                    if self.pull_request.is_some() {
+                        "No changes in this file."
+                    } else {
+                        "No changes in this thread."
+                    },
+                    muted,
+                ))
                 .into_any_element(),
             DiffLoadState::Loaded(files) => {
                 let mut split = h_flex().flex_1().min_h_0().w_full();
@@ -2857,6 +3026,419 @@ diff --git a/package.json b/package.json
                 (None, Some(5)),
             ]
         );
+    }
+
+    /// A contents reader the test answers by hand, recording every request.
+    #[derive(Default)]
+    struct FakeStation {
+        requests: std::cell::RefCell<Vec<conn_contract::PullRequestDiffFileContentsInput>>,
+        replies: std::cell::RefCell<
+            Vec<
+                futures::channel::oneshot::Sender<
+                    Result<conn_contract::ReviewDiffFileContentsResult, PullRequestDiffError>,
+                >,
+            >,
+        >,
+    }
+
+    impl FakeStation {
+        fn loader(self: &Rc<Self>) -> PullRequestContentsLoader {
+            let station = Rc::clone(self);
+            PullRequestContentsLoader::new(move |input| {
+                station.requests.borrow_mut().push(input);
+                let (tx, rx) = futures::channel::oneshot::channel();
+                station.replies.borrow_mut().push(tx);
+                Box::pin(async move {
+                    rx.await
+                        .unwrap_or_else(|_| Err(PullRequestDiffError::Failed("dropped".into())))
+                })
+            })
+        }
+
+        fn answer(
+            &self,
+            index: usize,
+            reply: Result<conn_contract::ReviewDiffFileContentsResult, PullRequestDiffError>,
+        ) {
+            let tx = {
+                let mut replies = self.replies.borrow_mut();
+                let (tx, _) = futures::channel::oneshot::channel();
+                std::mem::replace(&mut replies[index], tx)
+            };
+            let _ = tx.send(reply);
+        }
+
+        fn request_count(&self) -> usize {
+            self.requests.borrow().len()
+        }
+    }
+
+    fn contents(old: &str, new: &str) -> conn_contract::ReviewDiffFileContentsResult {
+        conn_contract::ReviewDiffFileContentsResult {
+            old_contents: old.to_owned(),
+            new_contents: new.to_owned(),
+        }
+    }
+
+    fn pr_source() -> PullRequestDiffSource {
+        PullRequestDiffSource {
+            environment_id: "env-station".to_owned(),
+            project_id: "project-conn".to_owned(),
+            host: "github.com".to_owned(),
+            expected_account_id: Some("acct-1".to_owned()),
+            repository: "nckrtl/conn".to_owned(),
+            number: 715,
+            base_sha: "1".repeat(40),
+            head_sha: "2".repeat(40),
+            change_type: conn_contract::ReviewDiffChangeType::Change,
+            old_path: "src/lib.rs".to_owned(),
+            new_path: "src/lib.rs".to_owned(),
+            binary: false,
+        }
+    }
+
+    fn active_panel(cx: &mut gpui_kit::TestAppContext) -> gpui_kit::Entity<DiffPanel> {
+        let panel = test_panel(cx);
+        panel.update(cx, |panel, cx| panel.set_active(true, cx));
+        panel
+    }
+
+    fn loaded_files(panel: &DiffPanel) -> Option<Rc<[DiffFile]>> {
+        match &panel.state {
+            DiffLoadState::Loaded(files) => Some(Rc::clone(files)),
+            _ => None,
+        }
+    }
+
+    fn error_text(panel: &DiffPanel) -> Option<String> {
+        match &panel.state {
+            DiffLoadState::Error(err) => Some(err.clone()),
+            _ => None,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn open_pull_request_code_loads_without_a_thread_workspace_or_connection(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let station = Rc::new(FakeStation::default());
+        // No thread, no workspace and no thread connection: the local guard would show Empty.
+        let panel = active_panel(cx);
+        panel
+            .update(cx, |panel, cx| {
+                panel.open_pull_request_diff(pr_source(), station.loader(), cx)
+            })
+            .expect("a full revision pair opens");
+        assert!(matches!(
+            panel.read_with(cx, |panel, _| panel.state.clone()),
+            DiffLoadState::Loading
+        ));
+        let request = station.requests.borrow()[0].clone();
+        assert_eq!(request.base_sha.as_deref(), Some("1".repeat(40).as_str()));
+        assert_eq!(request.head_sha.as_deref(), Some("2".repeat(40).as_str()));
+        assert_eq!(request.project_id, "project-conn");
+        assert_eq!(request.repository, "nckrtl/conn");
+        assert_eq!(request.number, 715);
+        assert_eq!(request.allow_stale, Some(false));
+
+        station.answer(0, Ok(contents("keep\nold\n", "keep\nnew\n")));
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            let files = loaded_files(panel).expect("loaded");
+            assert_eq!(files.len(), 1);
+            assert_eq!((files[0].additions, files[0].deletions), (1, 1));
+            assert_eq!(panel.scope_label(), "PR #715");
+            assert!(panel.workspace_root.is_none() && panel.thread_id.is_none());
+            assert!(panel.connection.is_none(), "no local connection was used");
+            assert!(
+                panel
+                    .rows
+                    .iter()
+                    .any(|row| matches!(row, DiffRow::Line { .. }))
+            );
+        });
+        // The same native rows render side by side.
+        panel.update(cx, |panel, cx| panel.toggle_view_mode(cx));
+        panel.read_with(cx, |panel, _| {
+            assert!(
+                panel
+                    .rows
+                    .iter()
+                    .any(|row| matches!(row, DiffRow::Split { .. }))
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn pull_request_diff_renders_in_a_window_in_both_views(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::test::TestWindowExt as _;
+        let station = Rc::new(FakeStation::default());
+        let (window, entity) = cx.update(|cx| {
+            gpui_kit::init(cx);
+            let theme = conn_theme::theme_by_id("dark-ocean").expect("dark-ocean is built in");
+            let tokens = Tokens::derive(&theme);
+            gpui_kit::open_window(Default::default(), cx, |_, cx| {
+                cx.new(|_| DiffPanel::new(tokens, None))
+            })
+            .expect("test window opens")
+        });
+        entity.update(cx, |panel, cx| {
+            panel.set_active(true, cx);
+            panel
+                .open_pull_request_diff(pr_source(), station.loader(), cx)
+                .expect("opens");
+        });
+        station.answer(0, Ok(contents("fn a() {}\n", "fn b() {}\n")));
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| window.render_frame(cx))
+            .expect("renders");
+        entity.update(cx, |panel, cx| panel.toggle_view_mode(cx));
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("diff-scope-trigger").bounds().size.width > px(0.0));
+        })
+        .expect("renders split");
+    }
+
+    #[gpui_kit::test]
+    fn a_stale_pull_request_reply_never_replaces_a_newer_one(cx: &mut gpui_kit::TestAppContext) {
+        let station = Rc::new(FakeStation::default());
+        let panel = active_panel(cx);
+        let first = pr_source();
+        let mut moved = pr_source();
+        moved.head_sha = "3".repeat(40);
+        panel.update(cx, |panel, cx| {
+            panel
+                .open_pull_request_diff(first, station.loader(), cx)
+                .expect("opens");
+            // The caller retargets to the pull request's newer revision before the reply.
+            panel
+                .open_pull_request_diff(moved.clone(), station.loader(), cx)
+                .expect("opens");
+        });
+        assert_eq!(station.request_count(), 2);
+        station.answer(1, Ok(contents("a\n", "newest\n")));
+        cx.run_until_parked();
+        // The first revision's late reply is dropped.
+        station.answer(0, Ok(contents("a\n", "stale\n")));
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            let files = loaded_files(panel).expect("loaded");
+            let texts: Vec<_> = files[0].hunks[0]
+                .lines
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect();
+            assert!(
+                texts.contains(&"newest") && !texts.contains(&"stale"),
+                "{texts:?}"
+            );
+            assert_eq!(panel.pull_request_source(), Some(&moved));
+        });
+
+        // A refresh's older reply is dropped too, even for the same comparison.
+        panel.update(cx, |panel, cx| panel.reload(cx));
+        panel.update(cx, |panel, cx| panel.reload(cx));
+        station.answer(3, Ok(contents("a\n", "fresh\n")));
+        cx.run_until_parked();
+        station.answer(2, Ok(contents("a\n", "older\n")));
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            let files = loaded_files(panel).expect("loaded");
+            assert_eq!(
+                files[0].hunks[0].lines.last().map(|l| l.text.as_str()),
+                Some("fresh")
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn changed_revisions_and_partial_pairs_are_refused(cx: &mut gpui_kit::TestAppContext) {
+        let station = Rc::new(FakeStation::default());
+        let panel = active_panel(cx);
+        for edit in [
+            (|s: &mut PullRequestDiffSource| s.head_sha = "abc1234".to_owned())
+                as fn(&mut PullRequestDiffSource),
+            |s| s.base_sha = String::new(),
+            |s| s.project_id = String::new(),
+        ] {
+            let mut source = pr_source();
+            edit(&mut source);
+            let refused = panel.update(cx, |panel, cx| {
+                panel.open_pull_request_diff(source, station.loader(), cx)
+            });
+            assert!(refused.is_err());
+        }
+        assert_eq!(station.request_count(), 0, "nothing was read");
+        assert!(panel.read_with(cx, |panel, _| panel.pull_request_source().is_none()));
+
+        // Station reports that the pull request moved past the bound pair.
+        panel.update(cx, |panel, cx| {
+            panel
+                .open_pull_request_diff(pr_source(), station.loader(), cx)
+                .expect("opens");
+        });
+        station.answer(
+            0,
+            Err(PullRequestDiffError::RevisionChanged(
+                "The pull request changed. Reload it first.".into(),
+            )),
+        );
+        cx.run_until_parked();
+        let err = panel
+            .read_with(cx, |panel, _| error_text(panel))
+            .expect("error");
+        assert!(err.contains("pull request changed"), "{err}");
+    }
+
+    #[gpui_kit::test]
+    fn access_denial_shows_an_error_and_no_contents(cx: &mut gpui_kit::TestAppContext) {
+        let station = Rc::new(FakeStation::default());
+        let panel = active_panel(cx);
+        panel.update(cx, |panel, cx| {
+            panel
+                .open_pull_request_diff(pr_source(), station.loader(), cx)
+                .expect("opens");
+        });
+        let denied = PullRequestDiffError::from_client(&conn_client::ClientError::Rpc(json!([{
+            "_tag": "Fail",
+            "error": {
+                "_tag": "EnvironmentAuthorizationError",
+                "message": "This environment may not read pull requests.",
+                "requiredScope": "read",
+            },
+        }])));
+        station.answer(0, Err(denied));
+        cx.run_until_parked();
+        let err = panel
+            .read_with(cx, |panel, _| error_text(panel))
+            .expect("error");
+        assert!(err.starts_with("Access denied."), "{err}");
+        assert!(panel.read_with(cx, |panel, _| panel.rows.is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn removed_renamed_and_binary_files_keep_their_states(cx: &mut gpui_kit::TestAppContext) {
+        let station = Rc::new(FakeStation::default());
+        let panel = active_panel(cx);
+
+        // A file no longer in the pull request.
+        panel.update(cx, |panel, cx| {
+            panel
+                .open_pull_request_diff(pr_source(), station.loader(), cx)
+                .expect("opens");
+        });
+        station.answer(
+            0,
+            Err(PullRequestDiffError::FileNotFound(
+                "This file is not part of the change request.".into(),
+            )),
+        );
+        cx.run_until_parked();
+        assert!(
+            panel
+                .read_with(cx, |panel, _| error_text(panel))
+                .is_some_and(|e| e.contains("not part of the change request"))
+        );
+
+        // A pure rename keeps both paths and shows its no-lines notice.
+        let mut rename = pr_source();
+        rename.change_type = conn_contract::ReviewDiffChangeType::RenamePure;
+        rename.new_path = "src/moved.rs".to_owned();
+        panel.update(cx, |panel, cx| {
+            panel
+                .open_pull_request_diff(rename, station.loader(), cx)
+                .expect("opens");
+        });
+        station.answer(1, Ok(contents("same\n", "same\n")));
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            let files = loaded_files(panel).expect("loaded");
+            assert_eq!(files[0].display_path, "src/lib.rs -> src/moved.rs");
+            assert!(panel.rows.contains(&DiffRow::Notice {
+                file: 0,
+                kind: NoticeKind::NoLines
+            }));
+        });
+
+        // A deleted file is all removals at the base path.
+        let mut deleted = pr_source();
+        deleted.change_type = conn_contract::ReviewDiffChangeType::Deleted;
+        deleted.new_path = String::new();
+        panel.update(cx, |panel, cx| {
+            panel
+                .open_pull_request_diff(deleted, station.loader(), cx)
+                .expect("opens");
+        });
+        station.answer(2, Ok(contents("gone\n", "")));
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            let files = loaded_files(panel).expect("loaded");
+            assert_eq!(
+                (files[0].new_path.as_deref(), files[0].deletions),
+                (None, 1)
+            );
+        });
+
+        // A binary file is shown as such without reading its bytes.
+        let mut binary = pr_source();
+        binary.binary = true;
+        panel.update(cx, |panel, cx| {
+            panel
+                .open_pull_request_diff(binary, station.loader(), cx)
+                .expect("opens");
+        });
+        assert_eq!(station.request_count(), 3);
+        panel.read_with(cx, |panel, _| {
+            assert!(panel.rows.contains(&DiffRow::Notice {
+                file: 0,
+                kind: NoticeKind::Binary
+            }));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn closing_the_pull_request_restores_the_local_scopes(cx: &mut gpui_kit::TestAppContext) {
+        let station = Rc::new(FakeStation::default());
+        let panel = active_panel(cx);
+        panel.update(cx, |panel, cx| {
+            panel.set_thread(Some("thread-1".to_owned()), cx);
+            panel
+                .open_pull_request_diff(pr_source(), station.loader(), cx)
+                .expect("opens");
+        });
+        station.answer(0, Ok(contents("a\n", "b\n")));
+        cx.run_until_parked();
+        // Selecting another thread does not silently retarget the pull request.
+        panel.update(cx, |panel, cx| {
+            panel.set_thread(Some("thread-2".to_owned()), cx);
+            panel.set_workspace_root(Some("/work".to_owned()), cx);
+        });
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.pull_request_source(), Some(&pr_source()));
+            assert!(loaded_files(panel).is_some());
+            assert_eq!(panel.scope_label(), "PR #715");
+        });
+        assert_eq!(station.request_count(), 1);
+
+        panel.update(cx, |panel, cx| panel.close_pull_request_diff(cx));
+        panel.read_with(cx, |panel, _| {
+            assert!(panel.pull_request_source().is_none());
+            assert_eq!(panel.thread_id.as_deref(), Some("thread-2"));
+            // The thread switch reset the local scope as it does without a pull request.
+            assert_eq!(panel.scope_label(), "All turns");
+            // The local reload ran: with no connection it reports that, not the PR.
+            assert!(error_text(panel).is_some_and(|e| e.contains("Not connected")));
+        });
+
+        // A turn request also leaves the pull request.
+        panel.update(cx, |panel, cx| {
+            panel
+                .open_pull_request_diff(pr_source(), station.loader(), cx)
+                .expect("opens");
+            panel.open_turn_diff(Some(1), None, cx);
+        });
+        assert!(panel.read_with(cx, |panel, _| panel.pull_request_source().is_none()));
     }
 
     #[test]
