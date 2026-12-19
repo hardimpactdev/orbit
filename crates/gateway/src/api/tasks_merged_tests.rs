@@ -1,6 +1,8 @@
 //! A merged pull request ends its task (`task/publish-and-merge`), over the signed GitHub webhook with a fake node:
 //! - whoever merged it, at a head other than the recorded publication, with Factory off, and only once when GitHub
 //!   delivers the event twice; nothing is published, and a `publish_failed` flag is cleared by the end;
+//! - a task checkout at the recorded publication ends cleanly, although Station counts the commits Orbit pushed from
+//!   Gateway as unpushed;
 //! - a parked task instance is woken once, only to read its unsaved work, then destroyed; unsaved work keeps the
 //!   Instance and flags `unsaved_work` until `task:complete` with `force: true`; a park or a wake in flight holds the end
 //!   off, and the end runs once the hold is over;
@@ -64,6 +66,24 @@ fn dirty_work() -> Value {
     })
 }
 
+/// Station's unsaved-work answer for a clean task checkout at [`RECORDED`] on its task branch: Orbit pushed the branch
+/// from Gateway, so the guest has no remote-tracking ref for it and Station counts its four commits as unpushed.
+fn published_work() -> Value {
+    json!({
+        "readAt": "2026-12-18T10:00:00.000Z", "state": "dirty", "truncated": false,
+        "checkouts": [{
+            "path": orbit_proto::INSTANCE_WORKSPACE, "projectId": "p1", "threadIds": [], "reason": null,
+            "work": {
+                "state": "dirty", "branch": "task", "headCommit": RECORDED, "hasRemote": true,
+                "hasUpstream": false, "aheadOfUpstream": 0, "behindUpstream": 0, "stashes": 0,
+                "unpushed": {"count": 4, "head": 4, "branches": [{"name": "task", "count": 4}],
+                             "commits": [{"sha": RECORDED, "subject": "Fix checkout"}], "truncated": false},
+                "uncommitted": {"files": 0, "insertions": 0, "deletions": 0, "paths": [], "truncated": false}
+            }
+        }]
+    })
+}
+
 fn order(destroy_fails: &AtomicBool, kind: &str) -> Result<Value, ActionError> {
     order_with(destroy_fails, &AtomicBool::new(false), kind)
 }
@@ -108,6 +128,17 @@ fn app_dirty(dirty: Arc<AtomicBool>) -> Application {
     crate::app::testing_mcp_with(move |state| {
         let dirty = Arc::clone(&dirty);
         let agent = Agent::new(move |kind, _| order_with(&AtomicBool::new(false), &dirty, kind));
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
+}
+
+/// A test Gateway whose Station reports [`published_work`].
+fn app_published() -> Application {
+    crate::app::testing_mcp_with(|state| {
+        let agent = Agent::new(|kind, _| match kind {
+            rpc::kind::TASK_WORK => Ok(published_work()),
+            _ => order(&AtomicBool::new(false), kind),
+        });
         state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
     })
 }
@@ -414,6 +445,20 @@ async fn a_merge_wakes_a_parked_task_once_to_check_its_work_before_removing_it(a
     crate::extensions::reconcile_runtime("tasks").await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(node_runs(&s, action::INSTANCE_WAKE), 1);
+}
+
+/// Live tasks #587 and #594: the task checkout is clean at the recorded publication, but Station reads the commits
+/// Orbit pushed from Gateway as unpushed and the checkout as dirty. The merge ends the task and removes the Instance.
+#[laravel::test(app = app_published)]
+async fn a_merge_removes_a_task_instance_at_its_published_commit(app: Application) {
+    let (s, project) = gateway(&app, false).await;
+    let (task, instance) = published(project, "waiting_for_review", RECORDED).await;
+    merged(&s, RECORDED).await;
+    completed(&s, task).await;
+    assert!(instances::get(instance).await.unwrap().is_none());
+    assert_eq!(node_runs(&s, rpc::kind::TASK_WORK), 1);
+    assert_eq!(node_runs(&s, action::INSTANCE_DESTROY), 1);
+    assert_eq!(operations("tasks.complete").await, [db::Status::Succeeded]);
 }
 
 /// Unsaved work in the task checkout keeps the Instance and flags `unsaved_work`; `task:complete` with `force: true`
