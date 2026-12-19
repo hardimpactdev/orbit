@@ -8,28 +8,17 @@
 //! [`origin_of_url`](super::super::addons::origin_of_url) and the bridge's origin rule use, never
 //! by prefix or substring.
 //!
-//! The policy is pure: the CEF request and popup hooks ask it for each URL. Ordinary Browser tabs
-//! and other WebViews never get one.
+//! The policy is pure: the CEF request and popup hooks ask it for each URL, through
+//! [`conn_web::RequestPolicy`], from the panel view's first request
+//! ([`IsolatedSurface::set_request_policy`](crate::isolated_surface::IsolatedSurface::set_request_policy)).
+//! Ordinary Browser tabs and other WebViews never get one.
 
 use super::super::addons::{is_loopback_url, origin_of_url, panel_url_origin};
 use super::WebPanelConfig;
 
-/// What a panel page is about to load, as the WebView's request hooks classify it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PanelRequestKind {
-    /// A main-frame navigation (link, form, `location`, reload).
-    Navigation,
-    /// A subframe (`<iframe>`, `<frame>`) document.
-    Subframe,
-    /// A script, style, image, font, media, or other subresource.
-    Subresource,
-    /// `fetch`, `XMLHttpRequest`, `EventSource`, or a beacon.
-    Fetch,
-    /// A WebSocket handshake (`ws://` or `wss://`).
-    WebSocket,
-    /// A new window (`window.open`, `target="_blank"`, a modified click).
-    Popup,
-}
+/// What a panel page is about to load, as the WebView's request hooks classify it: Conn's
+/// [`conn_web::RequestKind`], which the CEF hooks hand the policy.
+pub use conn_web::RequestKind as PanelRequestKind;
 
 /// The exact origins one mounted panel page may reach.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,6 +116,34 @@ impl PanelNetworkPolicy {
         network && self.allows(kind, to)
     }
 
+    /// The Content-Security-Policy that holds what Chromium's request hooks cannot see:
+    /// `connect-src` names the mounted origin over `http(s)` and its matching `ws(s)`, the bridge,
+    /// and `data:`/`blob:`, exactly what [`Self::allows`] admits for fetch/XHR and WebSockets.
+    /// Chromium never shows a WebSocket handshake to the hooks, so this is what holds them.
+    #[must_use]
+    pub fn content_security_policy(&self) -> String {
+        let mut sources = Vec::new();
+        if let Some(mounted) = self.mounted_origin.as_deref() {
+            sources.push(mounted.to_owned());
+            if let Some(rest) = mounted.strip_prefix("https://") {
+                sources.push(format!("wss://{rest}"));
+            } else if let Some(rest) = mounted.strip_prefix("http://") {
+                sources.push(format!("ws://{rest}"));
+            }
+        }
+        if let Some(bridge) = self.bridge_origin.as_deref()
+            && !sources.iter().any(|source| source == bridge)
+        {
+            sources.push(bridge.to_owned());
+        }
+        if sources.is_empty() {
+            return "connect-src 'none'".to_owned();
+        }
+        sources.push("data:".to_owned());
+        sources.push("blob:".to_owned());
+        format!("connect-src {}", sources.join(" "))
+    }
+
     fn is_mounted_http(&self, url: &url::Url) -> bool {
         is_network(url, &["http", "https"]) && same_origin(url, self.mounted_origin.as_deref())
     }
@@ -158,6 +175,20 @@ impl PanelNetworkPolicy {
             return false;
         }
         same_origin(&as_http, self.mounted_origin.as_deref())
+    }
+}
+
+impl conn_web::RequestPolicy for PanelNetworkPolicy {
+    fn allows(&self, kind: PanelRequestKind, url: &str) -> bool {
+        Self::allows(self, kind, url)
+    }
+
+    fn allows_redirect(&self, kind: PanelRequestKind, to: &str) -> bool {
+        Self::allows_redirect(self, kind, to)
+    }
+
+    fn content_security_policy(&self) -> Option<String> {
+        Some(Self::content_security_policy(self))
     }
 }
 
@@ -572,6 +603,42 @@ mod tests {
     }
 
     #[test]
+    fn the_csp_names_exactly_the_origins_fetch_and_websockets_may_reach() {
+        assert_eq!(
+            hosted().content_security_policy(),
+            "connect-src https://fleet-tools.example.test:8443 wss://fleet-tools.example.test:8443 http://127.0.0.1:40000 data: blob:"
+        );
+        assert_eq!(
+            dev().content_security_policy(),
+            "connect-src http://127.0.0.1:5173 ws://127.0.0.1:5173 http://127.0.0.1:40000 data: blob:"
+        );
+        let mut bundled = config(None, &["api.send"], &[]);
+        bundled.static_root = Some(StaticAddonRoot {
+            root_dir: std::path::PathBuf::from("/tmp/fleet-tools"),
+            entry_rel_path: "index.html".to_owned(),
+        });
+        assert_eq!(
+            PanelNetworkPolicy::for_panel(&bundled, Some(BRIDGE)).content_security_policy(),
+            "connect-src http://127.0.0.1:40000 ws://127.0.0.1:40000 data: blob:"
+        );
+        assert_eq!(
+            PanelNetworkPolicy::new(Some("https://panel.example.test"), None)
+                .content_security_policy(),
+            "connect-src https://panel.example.test wss://panel.example.test data: blob:"
+        );
+        assert_eq!(
+            PanelNetworkPolicy::new(None, None).content_security_policy(),
+            "connect-src 'none'"
+        );
+        // Chromium's hooks ask the policy itself; the CSP is the same rule.
+        let policy: &dyn conn_web::RequestPolicy = &hosted();
+        assert_eq!(
+            policy.content_security_policy(),
+            Some(hosted().content_security_policy())
+        );
+    }
+
+    #[test]
     fn new_normalizes_and_validates_its_origins() {
         let policy = PanelNetworkPolicy::new(
             Some("https://Panel.Example.Test:443/index.html"),
@@ -584,5 +651,75 @@ mod tests {
             Some("http://example.test:40000"),
         );
         assert_eq!(refused, PanelNetworkPolicy::new(None, None));
+    }
+
+    /// A profile registration served from its own address, as the bridge switch tests make one.
+    fn registration(capabilities: &[&str]) -> WebPanelConfig {
+        let addon =
+            crate::addons::addon_from_orbit_panel(&conn_desktop::orbit::OrbitPanelDescriptor {
+                id: "bridge-fixture".to_owned(),
+                name: "Bridge fixture".to_owned(),
+                icon: None,
+                url: "https://bridge-fixture.example.test/app".to_owned(),
+                preview_url: None,
+                orbit_project: None,
+                orbit_project_id: None,
+                orbit_instance_id: None,
+                needs_project: false,
+                platforms: Vec::new(),
+                capabilities: capabilities.iter().map(|cap| (*cap).to_owned()).collect(),
+                webmcp: false,
+                tools: Vec::new(),
+            })
+            .expect("a profile registration");
+        WebPanelConfig::for_addon(&addon)
+    }
+
+    /// The bridge switch decides what the page's WebView may reach, through the same
+    /// [`conn_web::RequestPolicy`] Chromium's hooks ask before a request leaves: with it, the
+    /// registered origin and the panel's own started bridge; without it, the registered origin
+    /// alone. Another loopback port, another host, a WebSocket to the bridge and every popup are
+    /// refused either way.
+    #[test]
+    fn bridge_switch_holds_the_page_to_its_registered_origin_and_its_own_bridge() {
+        use crate::web_bridge::{CAPABILITY_API_SEND, WebBridge};
+        use conn_web::RequestPolicy;
+        use std::sync::Arc;
+
+        const ORIGIN: &str = "https://bridge-fixture.example.test";
+        let bridged = registration(&[CAPABILITY_API_SEND]);
+        let bridge = WebBridge::start_with_config(bridged.bridge_config()).expect("bridge");
+        let bridge_url = bridge.url();
+        let port = url::Url::parse(&bridge_url)
+            .ok()
+            .and_then(|url| url.port())
+            .expect("the bridge listens on a loopback port");
+        let other_port = format!("http://127.0.0.1:{}", port.wrapping_add(1));
+        let policy: Arc<dyn RequestPolicy> =
+            Arc::new(PanelNetworkPolicy::for_panel(&bridged, Some(&bridge_url)));
+        assert!(policy.allows(Navigation, &format!("{ORIGIN}/app")));
+        assert!(policy.allows(Fetch, &format!("{ORIGIN}/api/items")));
+        assert!(policy.allows(Fetch, &format!("{bridge_url}/api/send")));
+        assert!(policy.allows(Subresource, &format!("{bridge_url}/api/pull-requests/diff")));
+        assert!(policy.allows_redirect(Fetch, &format!("{bridge_url}/api/send")));
+        for (kind, url) in [
+            (Fetch, format!("{other_port}/api/send")),
+            (Subresource, format!("{other_port}/a.js")),
+            (Navigation, format!("{bridge_url}/")),
+            (WebSocket, bridge_url.replacen("http", "ws", 1)),
+            (Fetch, "https://evil.example.test/".to_owned()),
+            (Popup, format!("{ORIGIN}/app")),
+        ] {
+            assert!(!policy.allows(kind, &url), "{kind:?} {url}");
+        }
+        assert!(!policy.allows_redirect(Fetch, &format!("{other_port}/api/send")));
+
+        for capabilities in [&[][..], &["conn.host.actions", "mcp.call"][..]] {
+            let config = registration(capabilities);
+            let policy = PanelNetworkPolicy::for_panel(&config, Some(&bridge_url));
+            assert_eq!(policy.mounted_origin(), Some(ORIGIN), "{capabilities:?}");
+            assert_eq!(policy.bridge_origin(), None, "{capabilities:?}: no bridge");
+            assert!(!policy.allows(Fetch, &format!("{bridge_url}/api/send")));
+        }
     }
 }
