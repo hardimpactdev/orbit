@@ -8,6 +8,11 @@ use crate::{
 };
 use orbit_proto::{action, replica::Part};
 
+/// A requested commit that makes the fake agent retake the seed of the unchanged commit `abc1234`.
+const RETAKE: &str = "1111111111111111111111111111111111111111";
+/// A requested commit that makes the fake agent report the seed phase as skipped.
+const SKIP_SEED: &str = "5555555555555555555555555555555555555555";
+
 fn replica_app() -> Application {
     crate::app::testing_with(|s| {
         s.hooks.refresh_replicas = Some(crate::api::instances::replicas::refresh);
@@ -115,6 +120,17 @@ fn replica_app() -> Application {
                 action::INSTANCE_CREATE => {
                     json!({"container":format!("instance-{}",p["instance_id"]),"address":"10.253.0.32","branch":p["branch"],
                     "commit":"abc1234","conn":{"environment_id":format!("env-{}",p["instance_id"])},"started":[]})
+                }
+                // A requested commit stands for a same-commit deploy that reports its seed phase.
+                action::INSTANCE_DEPLOY if p["commit"].is_string() => {
+                    let state = if p["commit"] == RETAKE {
+                        "done"
+                    } else {
+                        "skipped"
+                    };
+                    let mut out = unchanged(kind, p)?;
+                    out["phases"] = json!({"seed": {"state": state, "seconds": 0.1}});
+                    out
                 }
                 action::INSTANCE_DEPLOY => return unchanged(kind, p),
                 _ => json!({}),
@@ -475,12 +491,14 @@ async fn replica_deployment_refresh_is_independent_of_each_destination(app: Appl
         done(&s, &set(&s, id, node, true).await).await;
     }
     let old = list(&s, id).await;
+    let revision = db::replicas::revision(id).await.unwrap();
     let agent = s.bus.agent().unwrap();
     agent.hold_kind(action::INSTANCE_REPLICA);
-    let (st, body) = call(&s, Method::POST, &format!("{I}/{id}/deploy"), None).await;
-    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
-    let deployed = done(&s, &body["data"]).await;
-    assert_eq!(deployed["status"], "succeeded", "{deployed}");
+    // A same-commit retake keeps the snapshot name and still needs a new revision.
+    let deployed = redeploy(&s, id, Some(RETAKE)).await;
+    assert_eq!(deployed["result"]["deployed"], false);
+    assert_eq!(deployed["result"]["seed"], "seed-abc1234");
+    assert_eq!(db::replicas::revision(id).await.unwrap(), revision + 1);
     // Both destinations can start before either returns its first receipt.
     while agent.pending_count() < 2 {
         agent.wait_for_held_receipt().await;
@@ -495,6 +513,100 @@ async fn replica_deployment_refresh_is_independent_of_each_destination(app: Appl
     assert_eq!(rows[0]["readiness"], "failed");
     assert_eq!(rows[1]["readiness"], "ready");
     assert_eq!(rows[1]["verified_version"], "abc1234");
+}
+
+/// Deploys the default with an optional requested commit and answers its finished Operation.
+async fn redeploy(s: &TestState, id: i64, commit: Option<&str>) -> Value {
+    let body = commit.map(|c| json!({"commit": c}));
+    let (st, body) = call(s, Method::POST, &format!("{I}/{id}/deploy"), body).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    let deployed = done(s, &body["data"]).await;
+    assert_eq!(deployed["status"], "succeeded", "{deployed}");
+    deployed
+}
+
+/// Started replica transfers: each one probes first.
+fn transfers(s: &TestState) -> usize {
+    let agent = s.bus.agent().unwrap();
+    agent
+        .runs()
+        .iter()
+        .filter(|r| r.kind == action::INSTANCE_REPLICA && r.params["action"]["step"] == "probe")
+        .count()
+}
+
+#[laravel::test(app=replica_app)]
+async fn replica_same_commit_noop_deploy_keeps_the_seed_revision_and_starts_no_transfer(
+    app: Application,
+) {
+    let s = state(&app).await;
+    let (id, _) = fixture(&s).await;
+    for node in ["broken", "remote"] {
+        done(&s, &set(&s, id, node, true).await).await;
+    }
+    let revision = db::replicas::revision(id).await.unwrap();
+    let old = list(&s, id).await;
+    let (started, operations) = (transfers(&s), operation_count().await);
+    let deployed = redeploy(&s, id, None).await;
+    assert_eq!(deployed["result"]["deployed"], false);
+    assert!(deployed["result"]["phases"]["seed"].is_null());
+    // The completion hook spawns its own refresh. This one ends before the assertions.
+    refresh_enabled(&s, id).await.unwrap();
+    assert_eq!(db::replicas::revision(id).await.unwrap(), revision);
+    let rows = list(&s, id).await;
+    for n in 0..2 {
+        assert_eq!(rows[n]["operation_id"], old[n]["operation_id"]);
+    }
+    assert_eq!(operation_count().await, operations + 1); // Only the deploy.
+    assert_eq!(transfers(&s), started);
+}
+
+#[laravel::test(app=replica_app)]
+async fn a_deploy_without_a_seed_phase_backfills_missing_or_different_seed_metadata(
+    app: Application,
+) {
+    let s = state(&app).await;
+    online_dev(&s).await;
+    let id = instance_on("dev", "shop", "laravel-app", status::ACTIVE).await;
+    let stored = [
+        None,
+        Some(("seed-def5678", "abc1234")),
+        Some(("seed-abc1234", "def5678")),
+    ];
+    for (n, stored) in stored.into_iter().enumerate() {
+        if let Some((snapshot, commit)) = stored {
+            idb::set_seed(id, snapshot, commit, Utc::now())
+                .await
+                .unwrap();
+        }
+        let revision = db::replicas::revision(id).await.unwrap();
+        // The agent's answer names no seed phase, or a skipped one.
+        let commit = (n % 2 == 1).then_some(SKIP_SEED);
+        let deployed = redeploy(&s, id, commit).await;
+        assert_eq!(deployed["result"]["deployed"], false, "{stored:?}");
+        let i = idb::get(id).await.unwrap().unwrap();
+        assert_eq!(
+            i.seed_snapshot.as_deref(),
+            Some("seed-abc1234"),
+            "{stored:?}"
+        );
+        assert_eq!(i.seed_commit.as_deref(), Some("abc1234"), "{stored:?}");
+        assert_eq!(
+            db::replicas::revision(id).await.unwrap(),
+            revision + 1,
+            "{stored:?}"
+        );
+    }
+    // Once the stored seed matches, neither answer moves the revision.
+    let revision = db::replicas::revision(id).await.unwrap();
+    for commit in [None, Some(SKIP_SEED)] {
+        redeploy(&s, id, commit).await;
+        assert_eq!(
+            db::replicas::revision(id).await.unwrap(),
+            revision,
+            "{commit:?}"
+        );
+    }
 }
 
 #[laravel::test(app=replica_app)]

@@ -1487,6 +1487,100 @@ pub(crate) mod held_session_gateway {
     }
 }
 
+/// Asks Hub where a task-agent link stands ([`conn_desktop::orbit::AgentLinkResolver`]), before
+/// the app wakes anything, reads a cached environment or contacts a Station for it.
+///
+/// The resolver sends passive Gateway `GET` reads only. In the app it runs on
+/// [`crate::live::RT`]; dropping the returned future (the GPUI task that awaits it) aborts that
+/// read. In `cfg(test)` builds it runs inside the awaiting GPUI task itself, over the scripted
+/// Gateway [`agent_link_gateway`] installed for the task, so no Tokio thread wakes or drops a
+/// `TestScheduler` task; a task without a script fails closed as unreachable.
+pub(crate) fn resolve_agent_link(
+    target: conn_desktop::orbit::AgentLinkTarget,
+) -> impl std::future::Future<Output = conn_desktop::orbit::AgentLinkResult> + 'static {
+    use conn_desktop::orbit::AgentLinkResolver;
+
+    #[cfg(test)]
+    {
+        let transport = agent_link_gateway::scripted(target.task_id);
+        async move {
+            match transport {
+                Some(transport) => AgentLinkResolver::new(transport).resolve(&target).await,
+                None => Err(agent_link_unreachable(
+                    "no Orbit Gateway in this test".to_owned(),
+                )),
+            }
+        }
+    }
+    #[cfg(not(test))]
+    {
+        struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+        impl<T> Drop for AbortOnDrop<T> {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let read = AbortOnDrop(crate::live::RT.spawn(async move {
+            let client = conn_desktop::orbit::OrbitTasksClient::live()
+                .map_err(|err| agent_link_unreachable(err.to_string()))?;
+            AgentLinkResolver::for_tasks(&client).resolve(&target).await
+        }));
+        async move {
+            let mut read = read;
+            match (&mut read.0).await {
+                Ok(result) => result,
+                Err(err) => Err(agent_link_unreachable(err.to_string())),
+            }
+        }
+    }
+}
+
+/// A link read that never reached Hub. It says nothing about the caller's access.
+fn agent_link_unreachable(cause: String) -> conn_desktop::orbit::AgentLinkError {
+    conn_desktop::orbit::AgentLinkError {
+        kind: conn_desktop::orbit::AgentLinkErrorKind::Transport,
+        message: format!("The Orbit Gateway did not answer: {cause}"),
+    }
+}
+
+/// Test seam: a scripted Gateway for one task's Hub-first link reads
+/// ([`resolve_agent_link`]). Keyed by task id, so parallel tests that use distinct ids never
+/// share a script.
+#[cfg(test)]
+pub(crate) mod agent_link_gateway {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use conn_desktop::orbit::GatewayTransport;
+
+    type Scripts = Mutex<HashMap<i64, Arc<dyn GatewayTransport>>>;
+
+    static SCRIPTS: std::sync::LazyLock<Scripts> = std::sync::LazyLock::new(Scripts::default);
+
+    /// Routes task `task_id`'s link reads to `transport` until [`clear`].
+    pub(crate) fn install(task_id: i64, transport: Arc<dyn GatewayTransport>) {
+        SCRIPTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(task_id, transport);
+    }
+
+    pub(crate) fn clear(task_id: i64) {
+        SCRIPTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&task_id);
+    }
+
+    pub(super) fn scripted(task_id: i64) -> Option<Arc<dyn GatewayTransport>> {
+        SCRIPTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&task_id)
+            .cloned()
+    }
+}
+
 /// Refreshes only the Orbit Nodes & Instances fleet from `gateway.orbit` (called on Orbit NATS
 /// `FleetChanged` notices so waking/stopping Instances updates live without polling).
 pub(crate) async fn fetch_orbit_fleet(

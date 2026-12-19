@@ -531,13 +531,19 @@ impl Connection {
     }
 
     /// Looks up a Laravel definition on the server that owns this thread.
+    ///
+    /// When `query.expected_head_sha` is set, targets come back only when Station attests
+    /// that exact checkout `HEAD` in its answer (`verifiedHeadSha`). An older Station ignores
+    /// the field and attests nothing, so its answer gives no targets: the check fails closed.
     pub async fn source_definition(
         &self,
         query: conn_contract::source::DefinitionRequest,
     ) -> Result<Vec<conn_contract::source::DefinitionTarget>, ClientError> {
-        self.post_json("api/files/definition", query).await
+        self.definition_targets("api/files/definition", query).await
     }
 
+    /// [`Self::source_definition`] for the first target only, or for hover (`mode=hover`).
+    /// `expected_head_sha` is enforced the same way.
     pub async fn first_source_definition(
         &self,
         query: conn_contract::source::DefinitionRequest,
@@ -548,7 +554,18 @@ impl Connection {
         } else {
             "api/files/definition?mode=first"
         };
-        self.post_json(endpoint, query).await
+        self.definition_targets(endpoint, query).await
+    }
+
+    async fn definition_targets(
+        &self,
+        endpoint: &str,
+        query: conn_contract::source::DefinitionRequest,
+    ) -> Result<Vec<conn_contract::source::DefinitionTarget>, ClientError> {
+        let expected = query.expected_head_sha.clone();
+        let answer: conn_contract::source::DefinitionResponse =
+            self.post_json(endpoint, query).await?;
+        Ok(answer.into_targets(expected.as_deref()))
     }
 
     pub async fn prepare_php_navigation(
@@ -3119,5 +3136,199 @@ mod pull_request_thread_tests {
         conn.close();
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
         Ok(())
+    }
+}
+
+/// `expectedHeadSha` on definition lookups, against a local server that records each body.
+#[cfg(test)]
+mod definition_tests {
+    use super::*;
+    use conn_contract::source::{
+        DefinitionQuery, DefinitionRequest, DefinitionTarget, SourceLines,
+    };
+
+    const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+    const TARGETS: &str = r#"[{"path":"app/Models/User.php","startLine":3,"endLine":9}]"#;
+
+    /// Answers every call with `200` and `body`; returns its address and each request's
+    /// path and JSON body.
+    async fn fixture(
+        body: String,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
+    ) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut buffer = Vec::new();
+                let mut chunk = [0_u8; 4096];
+                let (head_end, length) = loop {
+                    match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break (None, 0),
+                        Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+                    }
+                    if let Some(end) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buffer[..end]).to_ascii_lowercase();
+                        let length = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        break (Some(end + 4), length);
+                    }
+                };
+                let Some(start) = head_end else { continue };
+                while buffer.len() < start + length {
+                    match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+                    }
+                }
+                let head = String::from_utf8_lossy(&buffer[..start]).into_owned();
+                let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
+                let json = serde_json::from_slice(&buffer[start..]).unwrap_or_default();
+                log.lock().expect("log").push((path, json));
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (address, seen)
+    }
+
+    fn connection(address: std::net::SocketAddr) -> Connection {
+        let config = ServerConfig {
+            http_base_url: url::Url::parse(&format!("http://{address}/")).expect("base"),
+            credential: Credential::Bearer("synthetic-station-bearer".to_owned()),
+        };
+        Connection::start(config, &tokio::runtime::Handle::current()).0
+    }
+
+    fn request(expected_head_sha: Option<&str>) -> DefinitionRequest {
+        DefinitionRequest {
+            thread_id: "thread-1".to_owned(),
+            query: DefinitionQuery {
+                path: "app/Http/Controller.php".to_owned(),
+                line: 12,
+                column: 7,
+                expected_line: Some("    User::find($id);".to_owned()),
+            },
+            expected_head_sha: expected_head_sha.map(str::to_owned),
+        }
+    }
+
+    fn user_target() -> Vec<DefinitionTarget> {
+        vec![DefinitionTarget {
+            path: "app/Models/User.php".to_owned(),
+            lines: SourceLines {
+                start_line: 3,
+                end_line: 9,
+            },
+        }]
+    }
+
+    /// Both lookups forward `expectedHeadSha` in the body, beside `expectedLine`, and keep
+    /// the targets when Station attests that exact `HEAD` (hex case aside).
+    #[tokio::test]
+    async fn a_verified_head_keeps_the_targets_and_the_sha_is_forwarded() {
+        let body = format!(
+            r#"{{"targets":{TARGETS},"verifiedHeadSha":"{}"}}"#,
+            HEAD.to_ascii_uppercase()
+        );
+        let (address, seen) = fixture(body).await;
+        let connection = connection(address);
+        let all = connection
+            .source_definition(request(Some(HEAD)))
+            .await
+            .expect("all");
+        let first = connection
+            .first_source_definition(request(Some(HEAD)), false)
+            .await
+            .expect("first");
+        let hover = connection
+            .first_source_definition(request(Some(HEAD)), true)
+            .await
+            .expect("hover");
+        assert_eq!(all, user_target());
+        assert_eq!(first, user_target());
+        assert_eq!(hover, user_target());
+        let seen = seen.lock().expect("log").clone();
+        let paths: Vec<_> = seen.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "/api/files/definition",
+                "/api/files/definition?mode=first",
+                "/api/files/definition?mode=hover"
+            ]
+        );
+        for (_, json) in &seen {
+            assert_eq!(json["expectedHeadSha"], HEAD);
+            assert_eq!(json["expectedLine"], "    User::find($id);");
+            assert_eq!(json["threadId"], "thread-1");
+            assert_eq!(json["column"], 7);
+        }
+    }
+
+    /// An older Station ignores `expectedHeadSha` and answers the bare list: unverified, so
+    /// no targets. So are an answer without `verifiedHeadSha` and one for another commit.
+    #[tokio::test]
+    async fn an_unattested_or_mismatched_answer_gives_no_targets() {
+        let other = "f".repeat(40);
+        for (case, body) in [
+            ("older Station", TARGETS.to_owned()),
+            ("no verifiedHeadSha", format!(r#"{{"targets":{TARGETS}}}"#)),
+            (
+                "null verifiedHeadSha",
+                format!(r#"{{"targets":{TARGETS},"verifiedHeadSha":null}}"#),
+            ),
+            (
+                "other commit",
+                format!(r#"{{"targets":{TARGETS},"verifiedHeadSha":"{other}"}}"#),
+            ),
+            ("refused", r#"{"targets":[]}"#.to_owned()),
+        ] {
+            let (address, _) = fixture(body).await;
+            let connection = connection(address);
+            for hover in [false, true] {
+                let targets = connection
+                    .first_source_definition(request(Some(HEAD)), hover)
+                    .await
+                    .expect(case);
+                assert!(targets.is_empty(), "{case} hover={hover}: {targets:?}");
+            }
+            let targets = connection
+                .source_definition(request(Some(HEAD)))
+                .await
+                .expect(case);
+            assert!(targets.is_empty(), "{case}: {targets:?}");
+        }
+    }
+
+    /// Without `expectedHeadSha` the body omits the field and the bare list decodes as
+    /// before.
+    #[tokio::test]
+    async fn an_omitted_expected_head_stays_compatible() {
+        let (address, seen) = fixture(TARGETS.to_owned()).await;
+        let connection = connection(address);
+        let targets = connection
+            .first_source_definition(request(None), false)
+            .await
+            .expect("first");
+        assert_eq!(targets, user_target());
+        let seen = seen.lock().expect("log").clone();
+        let (_, json) = seen.first().expect("one call");
+        assert!(json.get("expectedHeadSha").is_none(), "{json}");
+        assert_eq!(json["expectedLine"], "    User::find($id);");
     }
 }

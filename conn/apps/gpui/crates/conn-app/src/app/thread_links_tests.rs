@@ -354,3 +354,152 @@ fn a_clicked_conn_deep_link_naming_a_thread_opens_it_as_a_chip_does(cx: &mut Tes
         Some("thread-mini")
     );
 }
+
+// --- 4D-2: a thread link never wakes an asleep Instance or contacts a gone one --------------
+
+/// An Orbit Instance target, `power` as Orbit's fleet reports it.
+fn instance_target(
+    id: &str,
+    power: Option<conn_desktop::orbit::tasks::PowerState>,
+) -> conn_desktop::orbit::OrbitServerTarget {
+    use conn_desktop::orbit::{OrbitServerTarget, OrbitTargetKind, OrbitTargetStatus};
+    OrbitServerTarget {
+        server_id: id.to_owned(),
+        label: id.to_owned(),
+        url: format!("https://{id}.example.test"),
+        server_version: None,
+        registered_by: None,
+        status: OrbitTargetStatus::Registered,
+        cleanup_pending: false,
+        kind: OrbitTargetKind::Instance {
+            instance_id: 77,
+            instance_name: id.to_owned(),
+            project_id: Some(7),
+            project_name: Some("orbit".to_owned()),
+            project_slug: Some("orbit".to_owned()),
+            node_name: Some("beast".to_owned()),
+            instance_url: None,
+            power_state: power,
+        },
+    }
+}
+
+/// Mounts the kitchen sink with a saved copy of `mini` (listing `thread-mini`) and `fleet`.
+fn mount_with_saved_mini(
+    cx: &mut TestAppContext,
+    fleet: conn_desktop::orbit::OrbitFleet,
+) -> gpui_kit::Entity<super::ConnApp> {
+    let (_, app) = mount_with_threads(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.add_linked_shell_for_test(
+                "mini",
+                "mini",
+                crate::ui_tests::linked_mini_shell("/work/mini", "Mini thread"),
+                cx,
+            );
+            app.set_fleet_for_test(fleet);
+        });
+    });
+    app
+}
+
+fn chat_error(cx: &mut TestAppContext, app: &gpui_kit::Entity<super::ConnApp>) -> Option<String> {
+    cx.read(|cx| app.read(cx).chat_for_test().read(cx).error_for_test())
+}
+
+/// Nothing was woken, held, paired or connected for `mini`, and the selection did not move.
+fn assert_not_reached(cx: &mut TestAppContext, app: &gpui_kit::Entity<super::ConnApp>) {
+    cx.read(|cx| {
+        let app = app.read(cx);
+        assert_eq!(app.orbit.waking_instance_id, None, "no Instance is woken");
+        assert_eq!(app.orbit.connecting_server_id, None, "no session is read");
+        assert!(!app.linked_demand_for_test().contains("mini"));
+        assert!(
+            !app.planned_pairings_for_test()
+                .iter()
+                .any(|id| id == "mini")
+        );
+        assert!(!app.pairing_for_test("mini"));
+        assert!(!app.linked_connected_for_test("mini"));
+        assert_eq!(app.selected_thread_for_test(), Some("thread-selected"));
+    });
+}
+
+#[gpui_kit::test]
+fn thread_link_to_an_asleep_instance_fails_closed_without_waking_it(cx: &mut TestAppContext) {
+    use conn_desktop::orbit::tasks::PowerState;
+    let app = mount_with_saved_mini(
+        cx,
+        conn_desktop::orbit::OrbitFleet::from_targets(
+            vec![instance_target("mini", Some(PowerState::Stopped))],
+            None,
+        ),
+    );
+
+    // A chip, and a saved `conn://` link: neither wakes it nor opens its saved copy.
+    assert!(!open_link(cx, &app, "mini", "thread-mini"));
+    let error = chat_error(cx, &app).unwrap_or_default();
+    assert!(error.contains("asleep"), "{error}");
+    assert_not_reached(cx, &app);
+
+    let chat = cx.update(|cx| app.read(cx).chat_for_test());
+    cx.update(|cx| {
+        chat.update(cx, |_, cx| {
+            cx.emit(ChatEvent::OpenDeepLink(
+                "conn://open-thread?threadId=thread-mini&environmentId=mini".to_owned(),
+            ));
+        });
+    });
+    assert_not_reached(cx, &app);
+
+    // The same link to a thread the user can open (the primary's) still opens.
+    assert!(open_link(cx, &app, "env-main", "thread-pinned"));
+    assert_eq!(selected(cx, &app).as_deref(), Some("thread-pinned"));
+}
+
+#[gpui_kit::test]
+fn thread_link_to_a_gone_instance_fails_closed_without_contacting_it(cx: &mut TestAppContext) {
+    // Orbit's complete inventory no longer lists the Instance this device knew.
+    let mut fleet = conn_desktop::orbit::OrbitFleet::from_targets(Vec::new(), None);
+    fleet.instance_environment_ids = Some(std::collections::HashSet::new());
+    let app = mount_with_saved_mini(cx, fleet);
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.orbit
+                .sessions
+                .instance_server_ids
+                .insert("mini".to_owned());
+        });
+    });
+
+    assert!(!open_link(cx, &app, "mini", "thread-mini"));
+    let error = chat_error(cx, &app).unwrap_or_default();
+    assert!(error.contains("no longer in Orbit"), "{error}");
+    assert_not_reached(cx, &app);
+    assert!(
+        !cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.handle_deep_link("conn://thread/mini/thread-mini", cx)
+            })
+        }),
+        "a deep link refuses it too"
+    );
+    assert_not_reached(cx, &app);
+}
+
+#[gpui_kit::test]
+fn thread_link_to_an_awake_instance_opens_as_before(cx: &mut TestAppContext) {
+    use conn_desktop::orbit::tasks::PowerState;
+    let app = mount_with_saved_mini(
+        cx,
+        conn_desktop::orbit::OrbitFleet::from_targets(
+            vec![instance_target("mini", Some(PowerState::Running))],
+            None,
+        ),
+    );
+    assert!(open_link(cx, &app, "mini", "thread-mini"));
+    assert_eq!(selected(cx, &app).as_deref(), Some("thread-mini"));
+    assert_eq!(chat_error(cx, &app), None);
+    cx.read(|cx| assert_eq!(app.read(cx).orbit.waking_instance_id, None));
+}

@@ -43,8 +43,9 @@ pub use credentials::ThreadCredentialRequest;
 pub use filings::{FilingError, OrbitProject, ThreadFiling, ThreadFilings};
 pub use peers::{LinkInfo, PeerCall, PeerFailure, PeerLimits, PeerSender, Peers};
 pub use ports::{
-    AnnotationsPort, ClaimCheck, PanelPortError, PanelsPort, ScheduledTaskRunOutcome,
-    ScheduledTaskUpsertError, ScheduledTasksPort, SecretPermit, SecretsPort, TestLoginsPort,
+    AnnotationViewer, AnnotationsPort, ClaimCheck, PanelPortError, PanelsPort,
+    ScheduledTaskRunOutcome, ScheduledTaskUpsertError, ScheduledTasksPort, SecretPermit,
+    SecretsPort, TestLoginsPort,
 };
 pub use transport::Reply;
 pub use worktrees::WorktreeConfig;

@@ -75,11 +75,16 @@ struct Fixture {
 /// The kitchen-sink app on `thread-selected`, its Pull requests panel registered, and its
 /// panels reading pull request contents from a [`FakeStation`].
 fn fixture(cx: &mut TestAppContext) -> Fixture {
+    fixture_with_shell(cx, kitchen_sink_shell())
+}
+
+/// [`fixture`] on `shell`.
+fn fixture_with_shell(cx: &mut TestAppContext, shell: conn_state::ShellState) -> Fixture {
     let (window, app) = mount_app(cx);
     let pr_dir = tempfile::TempDir::new().expect("tempdir for pr addon");
     cx.update(|cx| {
         app.update(cx, |app, cx| {
-            app.set_shell(kitchen_sink_shell(), cx);
+            app.set_shell(shell, cx);
             app.set_panel_addons_for_test(vec![pull_request_addon(pr_dir.path())], cx);
             app.learn_primary_environment_for_test("nick", cx);
             app.select_thread("thread-selected", cx);
@@ -631,7 +636,10 @@ fn open_pull_request_code_handles_removed_and_renamed_files(cx: &mut TestAppCont
 struct FakeThreads {
     calls: RefCell<Vec<&'static str>>,
     replies: RefCell<Vec<conn_contract::PullRequestThreadReplyInput>>,
+    resolutions: RefCell<Vec<conn_contract::PullRequestThreadResolutionInput>>,
     replied: std::cell::Cell<bool>,
+    /// The head `pullRequests.detail` reports, when it moved past the pinned one.
+    head: RefCell<Option<String>>,
 }
 
 struct ThreadsStation(Rc<FakeThreads>);
@@ -671,10 +679,16 @@ impl conn_panel_diff::PullRequestThreadsStation for ThreadsStation {
         conn_panel_diff::review_threads::CurrentRevision,
     > {
         self.0.calls.borrow_mut().push("detail");
-        Box::pin(async {
+        let head = self
+            .0
+            .head
+            .borrow()
+            .clone()
+            .unwrap_or_else(|| "2".repeat(40));
+        Box::pin(async move {
             Ok(conn_panel_diff::review_threads::CurrentRevision {
                 base_sha: Some("1".repeat(40)),
-                head_sha: Some("2".repeat(40)),
+                head_sha: Some(head),
             })
         })
     }
@@ -725,8 +739,10 @@ impl conn_panel_diff::PullRequestThreadsStation for ThreadsStation {
 
     fn set_thread_resolution(
         &self,
-        _input: conn_contract::PullRequestThreadResolutionInput,
+        input: conn_contract::PullRequestThreadResolutionInput,
     ) -> conn_panel_diff::review_threads::ReviewThreadFuture<()> {
+        self.0.calls.borrow_mut().push("setThreadResolution");
+        self.0.resolutions.borrow_mut().push(input);
         Box::pin(async { Ok(()) })
     }
 }
@@ -796,4 +812,742 @@ fn open_pull_request_code_shows_review_threads_replies_and_back_still_returns(
         assert!(diff.pull_request_source().is_none());
         assert!(diff.review_threads().is_none(), "Back drops the threads");
     });
+}
+
+/// The kitchen-sink shell with the shown thread's project (`proj-parity`) cloned from
+/// `canonical_key`, or bound to no repository.
+fn shell_bound_to(canonical_key: Option<&str>) -> conn_state::ShellState {
+    let mut shell = kitchen_sink_shell();
+    let identity = canonical_key.map(|key| {
+        serde_json::from_value::<conn_contract::RepositoryIdentity>(json!({
+            "canonicalKey": key,
+            "locator": {
+                "source": "git-remote",
+                "remoteName": "origin",
+                "remoteUrl": format!("https://{key}.git"),
+            },
+        }))
+        .expect("a repository identity")
+    });
+    for project in shell.projects.iter_mut().filter(|p| p.id == "proj-parity") {
+        project.repository_identity = Some(identity.clone());
+    }
+    shell
+}
+
+/// A Station definition lookup that records each request and answers with one target, as
+/// `conn-client` hands over a verified answer.
+fn verified_definitions(
+    requests: &Rc<RefCell<Vec<(conn_contract::source::DefinitionRequest, bool)>>>,
+) -> conn_panel_diff::PullRequestDefinitionLookup {
+    let requests = Rc::clone(requests);
+    conn_panel_diff::PullRequestDefinitionLookup::new(move |request, hover| {
+        requests.borrow_mut().push((request, hover));
+        Box::pin(async {
+            Ok(vec![conn_contract::source::DefinitionTarget {
+                path: "app/Models/User.php".to_owned(),
+                lines: conn_contract::source::SourceLines {
+                    start_line: 9,
+                    end_line: 40,
+                },
+            }])
+        })
+    })
+}
+
+/// A PHP pull request file whose added line 2 starts with `User`.
+fn open_php_file(cx: &mut TestAppContext, f: &Fixture) {
+    cx.update(|cx| {
+        f.panel.update(cx, |panel, cx| {
+            panel.set_tab(RightPanelTab::PullRequests, cx)
+        });
+    });
+    let mut raw = body(&f.environment);
+    raw["file"] = json!({
+        "changeType": "change",
+        "oldPath": "app/Http/Controller.php",
+        "newPath": "app/Http/Controller.php",
+    });
+    dispatch(cx, f, &decode(raw));
+    let index = f.station.count() - 1;
+    f.station.answer(
+        index,
+        contents(
+            "Base::keep();\nUser::old();\n",
+            "Base::keep();\nUser::find();\n",
+        ),
+    );
+    cx.run_until_parked();
+    render_twice(cx, f.window);
+}
+
+/// Cmd-clicks the first character of the added line in the unified pull request diff.
+fn cmd_click_added_line(cx: &mut TestAppContext, f: &Fixture) {
+    use gpui_kit::AppContext as _;
+    use gpui_kit::test::{ClickOptions, TestWindowExt as _};
+    cx.update_window(f.window, |_, window, cx| {
+        let options = ClickOptions::new()
+            .with_offset(gpui_kit::point(gpui_kit::px(1.0), gpui_kit::px(5.0)))
+            .with_modifiers(gpui_kit::Modifiers::secondary_key(cx));
+        window.click_with_options("diff-code.0.0.2.right", options, cx);
+    })
+    .expect("click");
+    cx.run_until_parked();
+}
+
+fn active_surface(cx: &mut TestAppContext, f: &Fixture) -> Option<conn_state::PanelSurface> {
+    cx.read(|cx| f.app.read(cx).right_panel_tabs().active().cloned())
+}
+
+#[gpui_kit::test]
+fn open_pull_request_code_cmd_click_opens_the_definition_in_files_and_back_returns(
+    cx: &mut TestAppContext,
+) {
+    let f = fixture_with_shell(cx, shell_bound_to(Some("github.com/nckrtl/conn")));
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    cx.update(|cx| {
+        f.panel.update(cx, |panel, _| {
+            panel.set_pull_request_definitions_for_test(verified_definitions(&requests));
+        });
+    });
+    open_php_file(cx, &f);
+    assert_eq!(tab(cx, &f), RightPanelTab::Diff);
+
+    cmd_click_added_line(cx, &f);
+    let sent = requests.borrow().clone();
+    assert_eq!(sent.len(), 1, "one lookup: {sent:?}");
+    let (request, hover) = &sent[0];
+    assert!(!*hover);
+    // The shown thread, bound to the pull request's repository, at the head commit.
+    assert_eq!(request.thread_id, "thread-selected");
+    assert_eq!(request.query.path, "app/Http/Controller.php");
+    assert_eq!((request.query.line, request.query.column), (2, 1));
+    assert_eq!(
+        request.query.expected_line.as_deref(),
+        Some("User::find();")
+    );
+    assert_eq!(
+        request.expected_head_sha.as_deref(),
+        Some("2".repeat(40).as_str())
+    );
+
+    // Native Files shows the definition.
+    assert_eq!(
+        active_surface(cx, &f),
+        Some(conn_state::PanelSurface::File(
+            "app/Models/User.php".to_owned()
+        ))
+    );
+    // Nothing was provisioned to get there.
+    assert!(crate::panels::external_opens::take().is_empty());
+
+    // The pull request file and its Back stay: Diff shows it again, and Back returns to the
+    // Pull requests panel.
+    cx.update(|cx| {
+        f.app.update(cx, |app, cx| {
+            app.select_right_panel_tab(RightPanelTab::Diff, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(tab(cx, &f), RightPanelTab::Diff);
+    assert_eq!(
+        shown_pull_request(cx, &f).map(|(repo, number, _)| (repo, number)),
+        Some(("nckrtl/conn".to_owned(), 715))
+    );
+    back(cx, &f);
+    assert_eq!(tab(cx, &f), RightPanelTab::PullRequests);
+}
+
+#[gpui_kit::test]
+fn open_pull_request_code_definitions_need_the_shown_thread_bound_to_the_repository(
+    cx: &mut TestAppContext,
+) {
+    for key in [None, Some("github.com/nckrtl/other")] {
+        let f = fixture_with_shell(cx, shell_bound_to(key));
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            f.panel.update(cx, |panel, _| {
+                panel.set_pull_request_definitions_for_test(verified_definitions(&requests));
+            });
+        });
+        open_php_file(cx, &f);
+        cmd_click_added_line(cx, &f);
+        assert!(requests.borrow().is_empty(), "no thread to ask for {key:?}");
+        assert_eq!(tab(cx, &f), RightPanelTab::Diff, "nothing navigates");
+    }
+}
+
+#[gpui_kit::test]
+fn open_pull_request_code_ignores_a_definition_from_another_thread(cx: &mut TestAppContext) {
+    let f = fixture_with_shell(cx, shell_bound_to(Some("github.com/nckrtl/conn")));
+    open_php_file(cx, &f);
+    let diff = cx.read(|cx| f.panel.read(cx).diff_for_test().expect("mounted"));
+    cx.update(|cx| {
+        diff.update(cx, |_, cx| {
+            cx.emit(conn_panel_diff::DiffPanelEvent::Definition {
+                thread_id: "thread-other".to_owned(),
+                location: conn_contract::source::SourceLocation {
+                    path: "app/Models/User.php".to_owned(),
+                    lines: None,
+                },
+            });
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        tab(cx, &f),
+        RightPanelTab::Diff,
+        "Files never opens another checkout"
+    );
+
+    // The same answer from the shown thread opens.
+    cx.update(|cx| {
+        diff.update(cx, |_, cx| {
+            cx.emit(conn_panel_diff::DiffPanelEvent::Definition {
+                thread_id: "thread-selected".to_owned(),
+                location: conn_contract::source::SourceLocation {
+                    path: "app/Models/User.php".to_owned(),
+                    lines: None,
+                },
+            });
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        active_surface(cx, &f),
+        Some(conn_state::PanelSurface::File(
+            "app/Models/User.php".to_owned()
+        ))
+    );
+}
+
+/// One request Orbit Hub saw: method, root path, query, body, and whether the Gateway
+/// allowlist accepts it.
+#[derive(Clone, Debug)]
+struct HubSeen {
+    method: conn_desktop::orbit::gateway::GatewayMethod,
+    path: String,
+    query: std::collections::BTreeMap<String, String>,
+    body: Option<Value>,
+    allowed: bool,
+}
+
+type HubAnswer = Result<conn_desktop::orbit::GatewayResponse, conn_desktop::orbit::GatewayError>;
+
+/// Orbit Hub behind the app's real review adapter and `conn-orbit` client: it answers the
+/// pull request lookup with the Hub project `conn-hub`, and each review with `review_status`,
+/// or, while `gated`, when the test releases it.
+#[derive(Default)]
+struct HubGateway {
+    seen: std::sync::Mutex<Vec<HubSeen>>,
+    review_status: std::sync::Mutex<Option<u16>>,
+    gated: std::sync::atomic::AtomicBool,
+    gates: std::sync::Mutex<Vec<Option<futures::channel::oneshot::Sender<()>>>>,
+}
+
+impl HubGateway {
+    fn seen(&self) -> Vec<HubSeen> {
+        self.seen.lock().expect("seen").clone()
+    }
+
+    fn reviews(&self) -> Vec<HubSeen> {
+        self.seen()
+            .into_iter()
+            .filter(|seen| seen.path.ends_with("/review"))
+            .collect()
+    }
+
+    fn release(&self, index: usize) {
+        let gate = self.gates.lock().expect("gates")[index]
+            .take()
+            .expect("each review is released once");
+        let _ = gate.send(());
+    }
+}
+
+fn hub_entry(number: i64) -> Value {
+    json!({
+        "projectId": "78",
+        "projectSlug": "conn-hub",
+        "projectTitle": "Conn",
+        "projectCode": "CO",
+        "repositoryId": 999,
+        "host": "github.com",
+        "repository": "nckrtl/conn",
+        "number": number,
+        "title": "Native review",
+        "url": format!("https://github.com/nckrtl/conn/pull/{number}"),
+        "state": "open",
+        "isDraft": false,
+        "headBranch": "feat/review",
+        "headSha": "2".repeat(40),
+        "baseBranch": "main",
+        "author": { "login": "nckrtl" },
+        "labels": [],
+        "requestedReviewers": [],
+        "requestedTeams": [],
+        "reviewDecision": "review_required",
+        "checksState": "passing",
+        "mergeability": "mergeable",
+        "additions": 1,
+        "deletions": 1,
+        "changedFiles": 1,
+        "commentCount": 0,
+        "viewerReviewRequested": true,
+        "createdAt": "2026-12-17T10:00:00Z",
+        "updatedAt": "2026-12-17T12:00:00Z",
+        "syncedAt": "2026-12-17T12:01:00Z"
+    })
+}
+
+impl conn_desktop::orbit::GatewayTransport for HubGateway {
+    fn send(
+        &self,
+        request: conn_desktop::orbit::GatewayRequest,
+    ) -> conn_desktop::orbit::gateway::BoxFuture<'_, HubAnswer> {
+        let base = url::Url::parse("https://gateway.invalid").expect("a base URL");
+        let allowed = conn_desktop::orbit::gateway::checked_url_with_base(&base, &request).is_ok();
+        self.seen.lock().expect("seen").push(HubSeen {
+            method: request.method,
+            path: request.path.clone(),
+            query: request.query.clone(),
+            body: request
+                .body
+                .as_deref()
+                .map(|body| serde_json::from_str(body).expect("a JSON body")),
+            allowed,
+        });
+        let ok = |data: Value| conn_desktop::orbit::GatewayResponse {
+            status: 200,
+            body: json!({ "data": data }).to_string(),
+        };
+        if request.path == "/pull-requests/lookup" {
+            let number = request
+                .query
+                .get("number")
+                .and_then(|n| n.parse().ok())
+                .unwrap_or_default();
+            let response = ok(json!({ "entry": hub_entry(number) }));
+            return Box::pin(async move { Ok(response) });
+        }
+        let status = self.review_status.lock().expect("status").unwrap_or(200);
+        let response = if status == 200 {
+            ok(json!({ "id": 1, "state": "COMMENTED" }))
+        } else {
+            conn_desktop::orbit::GatewayResponse {
+                status,
+                body: json!({ "error": { "code": "github.write_failed", "message": "GitHub refused the review." } })
+                    .to_string(),
+            }
+        };
+        let gate = self
+            .gated
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .then(|| {
+                let (tx, rx) = futures::channel::oneshot::channel();
+                self.gates.lock().expect("gates").push(Some(tx));
+                rx
+            });
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                let _ = gate.await;
+            }
+            Ok(response)
+        })
+    }
+}
+
+struct ReviewFixture {
+    f: Fixture,
+    threads: Rc<FakeThreads>,
+    hub: std::sync::Arc<HubGateway>,
+    diff: Entity<conn_panel_diff::DiffPanel>,
+}
+
+/// The canonical pull request file open in Diff with its threads, submitting reviews through
+/// the app's Hub adapter on a [`HubGateway`]. Contents: `a`, `b`, then old line 3 `old`
+/// replaced by new line 3 `new` (rows 2 and 3 of the only hunk).
+fn review_fixture(cx: &mut TestAppContext) -> ReviewFixture {
+    let f = fixture(cx);
+    let threads = Rc::new(FakeThreads::default());
+    let hub = std::sync::Arc::new(HubGateway::default());
+    let transport: std::sync::Arc<dyn conn_desktop::orbit::GatewayTransport> = hub.clone();
+    cx.update(|cx| {
+        f.panel.update(cx, |panel, cx| {
+            panel.set_pull_request_threads_for_test(
+                conn_panel_diff::PullRequestThreadsLoader::new(ThreadsStation(Rc::clone(&threads))),
+            );
+            panel
+                .set_pull_request_review_for_test(RightPanel::hub_reviews_over_for_test(transport));
+            panel.set_tab(RightPanelTab::PullRequests, cx);
+        });
+    });
+    dispatch(cx, &f, &decode(body(&f.environment)));
+    let index = f.station.count() - 1;
+    f.station
+        .answer(index, contents("a\nb\nold\n", "a\nb\nnew\n"));
+    cx.run_until_parked();
+    let diff = cx
+        .read(|cx| f.panel.read(cx).diff_for_test())
+        .expect("diff mounted");
+    render_twice(cx, f.window);
+    ReviewFixture {
+        f,
+        threads,
+        hub,
+        diff,
+    }
+}
+
+impl ReviewFixture {
+    /// Drafts `text` on the added new line 3.
+    fn draft(&self, cx: &mut TestAppContext, text: &str) -> u64 {
+        let text = text.to_owned();
+        cx.update(|cx| {
+            self.diff.update(cx, |diff, cx| {
+                let id = diff
+                    .add_review_draft(0, 3, conn_state::review_coordinates::ReviewSide::Right, cx)
+                    .expect("the added line takes a comment");
+                diff.set_review_draft_body(id, text, cx);
+                id
+            })
+        })
+    }
+
+    fn submit(
+        &self,
+        cx: &mut TestAppContext,
+        verdict: conn_panel_diff::ReviewVerdict,
+    ) -> Result<(), conn_panel_diff::ReviewSubmitError> {
+        let result = cx.update(|cx| {
+            self.diff
+                .update(cx, |diff, cx| diff.submit_pull_request_review(verdict, cx))
+        });
+        cx.run_until_parked();
+        result
+    }
+
+    fn drafts(&self, cx: &mut TestAppContext) -> Vec<(u64, String)> {
+        cx.read(|cx| {
+            self.diff
+                .read(cx)
+                .pull_request_review()
+                .map(|review| {
+                    review
+                        .drafts()
+                        .iter()
+                        .map(|draft| (draft.id, draft.body.clone()))
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+    }
+
+    fn review_error(&self, cx: &mut TestAppContext) -> Option<conn_panel_diff::ReviewSubmitError> {
+        cx.read(|cx| {
+            self.diff
+                .read(cx)
+                .pull_request_review()
+                .and_then(|review| review.error().cloned())
+        })
+    }
+
+    fn activities(&self) -> usize {
+        self.threads
+            .calls
+            .borrow()
+            .iter()
+            .filter(|call| **call == "activity")
+            .count()
+    }
+}
+
+#[gpui_kit::test]
+fn pull_request_code_review_sends_the_pinned_commit_to_the_resolved_hub_project(
+    cx: &mut TestAppContext,
+) {
+    let r = review_fixture(cx);
+    let id = r.draft(cx, "Rename this");
+    cx.update(|cx| {
+        r.diff
+            .update(cx, |diff, cx| diff.set_review_summary("One nit", cx))
+    });
+    render_twice(cx, r.f.window);
+    let reads = r.activities();
+    r.submit(cx, conn_panel_diff::ReviewVerdict::Comment)
+        .expect("the review starts");
+
+    let seen = r.hub.seen();
+    assert_eq!(seen.len(), 2, "one lookup, one review: {seen:?}");
+    // The Hub project is looked up from the pull request itself.
+    let lookup = &seen[0];
+    assert_eq!(lookup.path, "/pull-requests/lookup");
+    assert_eq!(
+        lookup.query.get("repository").map(String::as_str),
+        Some("nckrtl/conn")
+    );
+    assert_eq!(lookup.query.get("number").map(String::as_str), Some("715"));
+    assert_eq!(
+        lookup.query.get("host").map(String::as_str),
+        Some("github.com")
+    );
+    assert!(lookup.allowed);
+    // The review goes to that slug, never the Station project ID, through the allowlisted
+    // shared write path, with the pinned head as `commitId`.
+    let review = &seen[1];
+    assert_eq!(
+        review.method,
+        conn_desktop::orbit::gateway::GatewayMethod::Post
+    );
+    assert_eq!(review.path, "/pull-requests/conn-hub/715/review");
+    assert!(!review.path.contains("proj-station"));
+    assert!(review.allowed, "the Gateway allowlist accepts the review");
+    assert_eq!(
+        review.body,
+        Some(json!({
+            "verdict": "comment",
+            "body": "One nit",
+            "commitId": "2".repeat(40),
+            "comments": [{ "path": "src/lib.rs", "body": "Rename this", "line": 3, "side": "RIGHT" }],
+        }))
+    );
+    // The revision was checked before Hub heard of it, and the threads refreshed after.
+    let calls = r.threads.calls.borrow().clone();
+    assert!(calls.iter().filter(|c| **c == "detail").count() >= 2);
+    assert!(r.activities() > reads, "review state refreshed: {calls:?}");
+    assert!(r.drafts(cx).is_empty(), "the sent draft {id} is gone");
+    cx.read(|cx| {
+        let review = r.diff.read(cx).pull_request_review().expect("review");
+        assert_eq!(
+            review.submitted(),
+            Some(conn_panel_diff::ReviewVerdict::Comment)
+        );
+        assert_eq!(review.summary(), "");
+    });
+    render_twice(cx, r.f.window);
+}
+
+#[gpui_kit::test]
+fn pull_request_code_review_is_blocked_when_the_pinned_revision_changed(cx: &mut TestAppContext) {
+    let r = review_fixture(cx);
+    let id = r.draft(cx, "Rename this");
+    // Base and head moved on the provider since the diff was pinned.
+    *r.threads.head.borrow_mut() = Some("4".repeat(40));
+    r.submit(cx, conn_panel_diff::ReviewVerdict::Approve)
+        .expect("starts, then the revision check refuses it");
+    assert!(r.hub.seen().is_empty(), "Hub never hears of it");
+    assert!(matches!(
+        r.review_error(cx),
+        Some(conn_panel_diff::ReviewSubmitError::RevisionChanged(_))
+    ));
+    assert_eq!(r.drafts(cx), [(id, "Rename this".to_owned())]);
+    render_twice(cx, r.f.window);
+}
+
+#[gpui_kit::test]
+fn pull_request_code_review_failure_keeps_every_draft(cx: &mut TestAppContext) {
+    let r = review_fixture(cx);
+    let id = r.draft(cx, "Rename this");
+    *r.hub.review_status.lock().expect("status") = Some(502);
+    r.submit(cx, conn_panel_diff::ReviewVerdict::RequestChanges)
+        .expect_err("requesting changes needs a summary");
+    assert!(r.hub.seen().is_empty());
+    cx.update(|cx| {
+        r.diff
+            .update(cx, |diff, cx| diff.set_review_summary("Please fix", cx))
+    });
+    r.submit(cx, conn_panel_diff::ReviewVerdict::RequestChanges)
+        .expect("starts");
+    assert_eq!(r.hub.reviews().len(), 1);
+    assert!(matches!(
+        r.review_error(cx),
+        Some(conn_panel_diff::ReviewSubmitError::Failed(_))
+    ));
+    assert_eq!(r.drafts(cx), [(id, "Rename this".to_owned())]);
+    cx.read(|cx| {
+        assert_eq!(
+            r.diff
+                .read(cx)
+                .pull_request_review()
+                .map(|d| d.summary().to_owned()),
+            Some("Please fix".to_owned())
+        );
+    });
+    render_twice(cx, r.f.window);
+
+    // The retry sends the same, kept draft.
+    *r.hub.review_status.lock().expect("status") = None;
+    r.submit(cx, conn_panel_diff::ReviewVerdict::RequestChanges)
+        .expect("retries");
+    let reviews = r.hub.reviews();
+    assert_eq!(reviews.len(), 2);
+    assert_eq!(
+        reviews[1]
+            .body
+            .as_ref()
+            .map(|b| b["comments"][0]["body"].clone()),
+        Some(json!("Rename this"))
+    );
+    assert!(r.drafts(cx).is_empty());
+}
+
+#[gpui_kit::test]
+fn pull_request_code_review_blocks_a_duplicate_submission_in_flight(cx: &mut TestAppContext) {
+    let r = review_fixture(cx);
+    r.draft(cx, "Rename this");
+    r.hub.gated.store(true, std::sync::atomic::Ordering::SeqCst);
+    r.submit(cx, conn_panel_diff::ReviewVerdict::Comment)
+        .expect("starts");
+    assert_eq!(r.hub.reviews().len(), 1);
+    for verdict in conn_panel_diff::ReviewVerdict::ALL {
+        assert_eq!(
+            r.submit(cx, verdict),
+            Err(conn_panel_diff::ReviewSubmitError::Busy)
+        );
+    }
+    render_twice(cx, r.f.window);
+    assert_eq!(r.hub.reviews().len(), 1, "no second review went out");
+    r.hub.release(0);
+    cx.run_until_parked();
+    assert!(r.drafts(cx).is_empty());
+    assert_eq!(r.hub.reviews().len(), 1);
+}
+
+#[gpui_kit::test]
+fn pull_request_code_review_ignores_a_response_for_an_earlier_pull_request(
+    cx: &mut TestAppContext,
+) {
+    let r = review_fixture(cx);
+    r.draft(cx, "On PR 715");
+    r.hub.gated.store(true, std::sync::atomic::Ordering::SeqCst);
+    r.submit(cx, conn_panel_diff::ReviewVerdict::Comment)
+        .expect("starts");
+
+    // Another pull request opens in Diff while the review is out.
+    let mut raw = body(&r.f.environment);
+    raw["number"] = json!(716);
+    dispatch(cx, &r.f, &decode(raw));
+    let index = r.f.station.count() - 1;
+    r.f.station
+        .answer(index, contents("a\nb\nold\n", "a\nb\nnew\n"));
+    cx.run_until_parked();
+    let other = r.draft(cx, "On PR 716");
+    let threads_before = cx.read(|cx| {
+        r.diff
+            .read(cx)
+            .review_threads()
+            .map(|review| review.load_state().clone())
+    });
+
+    r.hub.release(0);
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let diff = r.diff.read(cx);
+        assert_eq!(diff.pull_request_source().map(|s| s.number), Some(716));
+        let shown = diff.pull_request_review().expect("PR 716's review");
+        assert_eq!(
+            shown.drafts().iter().map(|d| d.id).collect::<Vec<_>>(),
+            [other],
+            "PR 716's draft is untouched"
+        );
+        assert_eq!(shown.submitted(), None, "no success shows on PR 716");
+        assert_eq!(shown.error(), None);
+        assert_eq!(
+            diff.review_threads()
+                .map(|review| review.load_state().clone()),
+            threads_before,
+            "PR 715's refresh never lands on PR 716"
+        );
+    });
+    render_twice(cx, r.f.window);
+}
+
+#[gpui_kit::test]
+fn pull_request_code_review_approves_with_no_inline_comments(cx: &mut TestAppContext) {
+    let r = review_fixture(cx);
+    r.submit(cx, conn_panel_diff::ReviewVerdict::Approve)
+        .expect("a bare approval starts");
+    let reviews = r.hub.reviews();
+    assert_eq!(reviews.len(), 1);
+    assert_eq!(reviews[0].path, "/pull-requests/conn-hub/715/review");
+    assert_eq!(
+        reviews[0].body,
+        Some(json!({
+            "verdict": "approve",
+            "body": "",
+            "commitId": "2".repeat(40),
+            "comments": [],
+        }))
+    );
+    cx.read(|cx| {
+        assert_eq!(
+            r.diff
+                .read(cx)
+                .pull_request_review()
+                .and_then(|d| d.submitted()),
+            Some(conn_panel_diff::ReviewVerdict::Approve)
+        );
+    });
+    render_twice(cx, r.f.window);
+}
+
+#[gpui_kit::test]
+fn pull_request_code_review_keeps_replies_resolution_and_back_working(cx: &mut TestAppContext) {
+    let r = review_fixture(cx);
+    let id = r.draft(cx, "New comment");
+    // The new draft sits on the same line as the existing thread, after it.
+    let rows = cx.read(|cx| r.diff.read(cx).review_rows_for_test());
+    let thread_at = rows
+        .iter()
+        .position(|row| row == "T thread-1")
+        .expect("thread");
+    assert_eq!(rows[thread_at - 1], "L 0:3");
+    assert_eq!(rows[thread_at + 1], format!("D {id}"));
+    r.submit(cx, conn_panel_diff::ReviewVerdict::Comment)
+        .expect("starts");
+    assert!(r.drafts(cx).is_empty());
+
+    // Replies and resolution still go through Station, not Hub.
+    let hub_requests = r.hub.seen().len();
+    cx.update(|cx| {
+        r.diff.update(cx, |diff, cx| {
+            diff.set_review_reply_draft("thread-1", "Thanks", cx);
+            diff.submit_review_reply("thread-1", cx)
+                .expect("the reply starts");
+        });
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        r.diff.update(cx, |diff, cx| {
+            diff.set_review_thread_resolved("thread-1", true, cx)
+                .expect("resolving starts");
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(r.hub.seen().len(), hub_requests, "Hub saw neither");
+    let reply = r.threads.replies.borrow()[0].clone();
+    assert_eq!(reply.body, "Thanks");
+    assert_eq!(reply.project_id, "proj-station");
+    let resolution = r.threads.resolutions.borrow()[0].clone();
+    assert!(resolution.resolved);
+    assert_eq!(resolution.thread_id, "thread-1");
+    cx.read(|cx| {
+        let review = r.diff.read(cx).review_threads().expect("threads");
+        assert_eq!(review.draft("thread-1"), "");
+    });
+    render_twice(cx, r.f.window);
+
+    // A pending draft survives Back and shows again when the pull request reopens.
+    let kept = r.draft(cx, "Survives Back");
+    back(cx, &r.f);
+    assert_eq!(tab(cx, &r.f), RightPanelTab::PullRequests);
+    cx.read(|cx| assert!(r.diff.read(cx).pull_request_source().is_none()));
+    dispatch(cx, &r.f, &decode(body(&r.f.environment)));
+    let index = r.f.station.count() - 1;
+    r.f.station
+        .answer(index, contents("a\nb\nold\n", "a\nb\nnew\n"));
+    cx.run_until_parked();
+    assert_eq!(r.drafts(cx), [(kept, "Survives Back".to_owned())]);
+    let rows = cx.read(|cx| r.diff.read(cx).review_rows_for_test());
+    assert!(rows.contains(&format!("D {kept}")), "{rows:?}");
 }

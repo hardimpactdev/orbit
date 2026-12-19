@@ -44,6 +44,9 @@ impl DiffPanel {
             self.review_epoch = self.review_epoch.wrapping_add(1);
         }
         self.reply_inputs.clear();
+        // The pending review itself stays in `review_drafts` for when this pull request opens
+        // again; only its fields go.
+        self.clear_review_inputs();
     }
 
     /// Makes every thread result and change begun so far stale, before `source` loads. Drafts
@@ -55,6 +58,9 @@ impl DiffPanel {
         review.rebind(source.clone());
         self.reply_inputs
             .retain(|thread_id, _| !review.draft(thread_id).is_empty());
+        if self.draft_inputs_key.as_ref() != Some(&crate::PullRequestKey::of(source)) {
+            self.clear_review_inputs();
+        }
     }
 
     /// The threads loader, pinned source and loaded file a thread action runs on.
@@ -76,7 +82,7 @@ impl DiffPanel {
     }
 
     /// Whether a result begun in `epoch` on `source` may still be handed to the review state.
-    fn review_is_current(&self, epoch: u64, source: &PullRequestDiffSource) -> bool {
+    pub(crate) fn review_is_current(&self, epoch: u64, source: &PullRequestDiffSource) -> bool {
         self.review_epoch == epoch
             && self
                 .review
@@ -245,7 +251,7 @@ impl DiffPanel {
 
     /// Drops the reply field of each thread whose draft a written reply cleared, so it comes
     /// back empty. Fields of refused replies keep their text.
-    fn sync_reply_inputs(&mut self, cx: &Context<'_, Self>) {
+    pub(crate) fn sync_reply_inputs(&mut self, cx: &Context<'_, Self>) {
         let Some(review) = self.review.as_ref() else {
             self.reply_inputs.clear();
             return;
@@ -551,7 +557,8 @@ impl DiffPanel {
     }
 
     /// The rows as short labels, for tests: `L h:r` unified line, `S h:l/r` split row
-    /// (`-` for an empty side), `T id` placed thread, `U id` unplaced thread, `status`.
+    /// (`-` for an empty side), `T id` placed thread, `U id` unplaced thread, `D id` inline
+    /// draft, `status`. The review card has no label.
     #[doc(hidden)]
     #[must_use]
     pub fn review_rows_for_test(&self) -> Vec<String> {
@@ -576,6 +583,7 @@ impl DiffPanel {
                     })
                 }
                 DiffRow::ThreadsStatus { .. } => Some("status".to_owned()),
+                DiffRow::Draft { id, .. } => Some(format!("D {id}")),
                 _ => None,
             })
             .collect()
@@ -647,7 +655,7 @@ fn thread_heading(
         .into_any_element()
 }
 
-fn thread_button(
+pub(crate) fn thread_button(
     ax: String,
     label: &'static str,
     enabled: bool,

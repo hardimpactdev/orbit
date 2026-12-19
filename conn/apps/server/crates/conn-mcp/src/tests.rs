@@ -2950,6 +2950,120 @@ async fn annotation_claims_are_finished_by_their_holder_or_its_parent() {
     );
 }
 
+/// An annotation owned by a thread is listed to, claimed and finished by that thread only. A
+/// sibling thread of the same project sees only its own and the ownerless ones.
+#[tokio::test(flavor = "current_thread")]
+async fn annotation_tools_isolate_owned_annotations_from_sibling_threads() {
+    let f = fixture_with_tasks("annotations-isolation").await;
+    let store = f.annotations.clone().unwrap();
+    let mut swamp = Client::open(&f.service, client(true)).await;
+    let owner = launch_as_swamp(&mut swamp, "Owner", "hang", "full-access", "default").await;
+    let sibling = launch_as_swamp(&mut swamp, "Sibling", "hang", "full-access", "default").await;
+    store
+        .create_owned(
+            &project_id(),
+            annotation("mine", "Fix it"),
+            Some(owner.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .create_owned(
+            &project_id(),
+            annotation("drafted", "Later"),
+            None,
+            Some("draft-1".into()),
+        )
+        .await
+        .unwrap();
+    store
+        .create(&project_id(), annotation("legacy", "Shared"))
+        .await
+        .unwrap();
+    let mut owner_agent = Client::open(&f.service, agent_of(&f, &owner)).await;
+    let mut sibling_agent = Client::open(&f.service, agent_of(&f, &sibling)).await;
+    let listed = |list: &Value| -> Vec<String> {
+        list["annotations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    assert_eq!(
+        listed(
+            &owner_agent
+                .ok("annotations_list", json!({"all": true}))
+                .await
+        ),
+        ["mine", "legacy"]
+    );
+    assert_eq!(
+        listed(
+            &sibling_agent
+                .ok("annotations_list", json!({"all": true}))
+                .await
+        ),
+        ["legacy"]
+    );
+    // By id, the sibling cannot claim the owner's annotation.
+    assert_eq!(
+        plain_failure(
+            &mut sibling_agent,
+            "annotations_claim",
+            json!({"id": "mine"})
+        )
+        .await,
+        "Annotation mine belongs to another thread."
+    );
+    // The oldest waiting one for the sibling is the ownerless one, then nothing.
+    let claimed = sibling_agent.ok("annotations_claim", json!({})).await;
+    assert_eq!(claimed["annotation"]["id"], "legacy");
+    assert_eq!(
+        sibling_agent.ok("annotations_claim", json!({})).await,
+        json!({"annotation": null})
+    );
+    // The owner claims its own; the sibling can neither complete nor release it.
+    let mine = owner_agent.ok("annotations_claim", json!({})).await;
+    assert_eq!(
+        (
+            mine["annotation"]["id"].clone(),
+            mine["annotation"]["sourceThreadId"].clone()
+        ),
+        (json!("mine"), json!(owner.as_str()))
+    );
+    for tool in ["annotations_complete", "annotations_release"] {
+        assert_eq!(
+            plain_failure(
+                &mut sibling_agent,
+                tool,
+                json!({"id": "mine", "summary": "x"})
+            )
+            .await,
+            "Annotation mine belongs to another thread."
+        );
+    }
+    let done = owner_agent
+        .ok(
+            "annotations_complete",
+            json!({"id": "mine", "summary": "Fixed."}),
+        )
+        .await;
+    assert_eq!(done["annotation"]["status"], "done");
+    // The draft's annotation reaches no thread before its draft launches.
+    assert_eq!(
+        plain_failure(
+            &mut owner_agent,
+            "annotations_claim",
+            json!({"id": "drafted"})
+        )
+        .await,
+        "Annotation drafted belongs to another thread."
+    );
+}
+
 /// `reports a conflict and refuses callers outside a thread`.
 #[tokio::test(flavor = "current_thread")]
 async fn annotation_tools_report_a_conflict_and_refuse_callers_outside_a_thread() {

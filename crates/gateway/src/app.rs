@@ -228,6 +228,16 @@ pub fn serve(
                 crate::access::record_serving(serving).await?;
             }
             let state = app.resolve::<AppState>().await?;
+            // Uploads a stopped Gateway left half way: no upload runs before the listener opens.
+            match state.screenshots.sweep().await {
+                Ok(0) => {}
+                Ok(removed) => {
+                    tracing::info!(removed, "removed unfinished annotation screenshot uploads");
+                }
+                Err(err) => {
+                    tracing::warn!(err = %err, "sweep unfinished annotation screenshot uploads");
+                }
+            }
             let release = app.resolve::<crate::gateway_release::Service>().await?;
             // Every required listener subscribes before the NATS auth callout admits an agent, so no agent request
             // meets `NoResponders`. Each listener runs supervised: the Gateway exits when one ends.
@@ -1094,6 +1104,7 @@ mod tests {
             "DROP TRIGGER conn_environments_delete_thread_filings".to_owned(),
             "DROP TRIGGER conn_environments_reid_thread_filings".to_owned(),
             "DROP TABLE project_thread_filings".to_owned(),
+            "DROP TABLE annotation_assets".to_owned(),
             "DROP TABLE annotation_requests".to_owned(),
             "DROP TABLE annotation_tombstones".to_owned(),
             "DROP TABLE annotation_project_sequences".to_owned(),
@@ -1607,6 +1618,9 @@ mod tests {
                 "DROP TABLE release_promotion",
                 "DROP TABLE release_manifests",
                 "DELETE FROM migrations WHERE migration = '2026_12_19_000000_release_promotions'",
+                // A Gateway from before annotation screenshots.
+                "DROP TABLE annotation_assets",
+                "DELETE FROM migrations WHERE migration = '2026_12_19_130000_annotation_assets'",
                 // A Gateway from before canonical Hub annotations.
                 "DROP TABLE annotation_requests",
                 "DROP TABLE annotation_tombstones",

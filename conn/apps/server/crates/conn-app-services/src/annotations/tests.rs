@@ -4,14 +4,14 @@ use std::{path::PathBuf, sync::Arc};
 
 use conn_contract::{AnnotationCapture, AnnotationRemoveInputScope, from_json};
 use conn_engine::BoxFuture;
-use conn_mcp::{AnnotationsPort, ClaimCheck};
+use conn_mcp::{AnnotationViewer, AnnotationsPort, ClaimCheck};
 use serde_json::{Value, json};
 
 use conn_app_db::AppHandle;
 
 use super::{
-    AnnotationError, Annotations, MAX_SCREENSHOT_BYTES, MAX_TOMBSTONES, ProjectLookup,
-    is_annotation_id,
+    AnnotationError, AnnotationOwner, Annotations, MAX_SCREENSHOT_BYTES, MAX_TOMBSTONES,
+    ProjectLookup, is_annotation_id,
 };
 use crate::clock::{SystemClock, TestClock};
 
@@ -3631,4 +3631,406 @@ async fn a_rowless_project_needs_a_live_verified_folder_binding() {
         !super::verified_binding(&bound, rowless).await,
         "a gone folder"
     );
+}
+
+// ---- Thread and draft ownership ------------------------------------------------------------
+
+fn owned_by_thread(thread: &str) -> AnnotationOwner {
+    AnnotationOwner {
+        thread_id: Some(thread.to_owned()),
+        draft_id: None,
+    }
+}
+
+fn owned_by_draft(draft: &str) -> AnnotationOwner {
+    AnnotationOwner {
+        thread_id: None,
+        draft_id: Some(draft.to_owned()),
+    }
+}
+
+fn thread(id: &str) -> AnnotationViewer {
+    AnnotationViewer::Thread(id.to_owned())
+}
+
+/// Three annotations: `mine` owned by thread `t-a`, `theirs` by sibling `t-b`, `legacy` with
+/// no owner.
+async fn owned_store(name: &str) -> (AppHandle, Annotations, Dir) {
+    let (app, store, dir) = store(name).await;
+    store
+        .create_owned(PROJECT, capture("mine"), owned_by_thread("t-a"))
+        .await
+        .expect("create mine");
+    store
+        .create_owned(PROJECT, capture("theirs"), owned_by_thread("t-b"))
+        .await
+        .expect("create theirs");
+    store
+        .create(PROJECT, capture("legacy"))
+        .await
+        .expect("create legacy");
+    (app, store, dir)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn annotation_owner_is_recorded_and_kept_on_a_new_capture() {
+    let (_app, store, _dir) = store("owner-record").await;
+    let created = store
+        .create_owned(PROJECT, capture("pin"), owned_by_thread("t-a"))
+        .await
+        .unwrap();
+    assert_eq!(created["sourceThreadId"], "t-a");
+    assert!(created.get("sourceDraftId").is_none());
+    // A new capture of the same id keeps the first owner.
+    let again = store
+        .create_owned(
+            PROJECT,
+            with_comment("pin", "Smaller"),
+            owned_by_thread("t-b"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (again["comment"].clone(), again["sourceThreadId"].clone()),
+        (json!("Smaller"), json!("t-a"))
+    );
+    let drafted = store
+        .create_owned(PROJECT, capture("draft-pin"), owned_by_draft("draft-1"))
+        .await
+        .unwrap();
+    assert_eq!(drafted["sourceDraftId"], "draft-1");
+    assert!(drafted.get("sourceThreadId").is_none());
+    // Records decode as the contract type with both owner fields.
+    let record: conn_contract::AnnotationRecord = from_json(drafted).unwrap();
+    assert_eq!(record.source_draft_id.as_deref(), Some("draft-1"));
+    // A blank owner id is refused.
+    let blank = store
+        .create_owned(PROJECT, capture("blank"), owned_by_thread("  "))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(blank, AnnotationError::Invalid { .. }),
+        "{blank:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sibling_threads_list_only_their_own_and_legacy_annotations() {
+    let (_app, store, _dir) = owned_store("owner-list").await;
+    store
+        .create_owned(PROJECT, capture("drafted"), owned_by_draft("draft-1"))
+        .await
+        .unwrap();
+    let list = |viewer: AnnotationViewer| {
+        let store = store.clone();
+        async move { ids(&store.list_for(PROJECT, &viewer).await.unwrap()) }
+    };
+    assert_eq!(list(thread("t-a")).await, ["mine", "legacy"]);
+    assert_eq!(list(thread("t-b")).await, ["theirs", "legacy"]);
+    assert_eq!(list(thread("t-other")).await, ["legacy"]);
+    // The user sees every annotation, the draft's too.
+    assert_eq!(
+        list(AnnotationViewer::User).await,
+        ["mine", "theirs", "legacy", "drafted"]
+    );
+    assert_eq!(
+        ids(&store.list(PROJECT).await.unwrap()),
+        ["mine", "theirs", "legacy", "drafted"]
+    );
+    // The port lists as its viewer.
+    let port: &dyn AnnotationsPort = &store;
+    assert_eq!(
+        ids(&port.list(PROJECT, &thread("t-b")).await.unwrap()),
+        ["theirs", "legacy"]
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_thread_claims_by_id_only_its_own_or_a_legacy_annotation() {
+    let (_app, store, _dir) = owned_store("owner-claim-id").await;
+    let refused = store
+        .claim(PROJECT, Some("theirs".into()), Some("t-a".into()))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused,
+        AnnotationError::NotOwner {
+            id: "theirs".into()
+        }
+    );
+    assert_eq!(
+        refused.to_rpc_contract()["_tag"],
+        "AnnotationInvalidError",
+        "the RPC union reports it as invalid"
+    );
+    // The refused claim changed nothing.
+    let theirs = store.list(PROJECT).await.unwrap()["annotations"][1].clone();
+    assert_eq!(
+        (theirs["id"].clone(), theirs["status"].clone()),
+        (json!("theirs"), json!("todo"))
+    );
+
+    let mine = store
+        .claim(PROJECT, Some("mine".into()), Some("t-a".into()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            mine["claimedByThreadId"].clone(),
+            mine["sourceThreadId"].clone()
+        ),
+        (json!("t-a"), json!("t-a"))
+    );
+    let legacy = store
+        .claim(PROJECT, Some("legacy".into()), Some("t-b".into()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(legacy["claimedByThreadId"], "t-b");
+    assert!(legacy.get("sourceThreadId").is_none());
+    // The user's claim (no caller) reaches any annotation.
+    assert!(
+        store
+            .claim(PROJECT, Some("theirs".into()), None)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_oldest_waiting_claim_skips_annotations_of_other_owners() {
+    let (_app, store, _dir) = store("owner-claim-oldest").await;
+    store
+        .create_owned(PROJECT, capture("theirs"), owned_by_thread("t-b"))
+        .await
+        .unwrap();
+    store
+        .create_owned(PROJECT, capture("drafted"), owned_by_draft("draft-1"))
+        .await
+        .unwrap();
+    store.create(PROJECT, capture("legacy")).await.unwrap();
+    store
+        .create_owned(PROJECT, capture("mine"), owned_by_thread("t-a"))
+        .await
+        .unwrap();
+
+    let first = store
+        .claim(PROJECT, None, Some("t-a".into()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        first["id"], "legacy",
+        "older annotations of others are skipped"
+    );
+    let second = store
+        .claim(PROJECT, None, Some("t-a".into()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second["id"], "mine");
+    assert_eq!(
+        store
+            .claim(PROJECT, None, Some("t-a".into()))
+            .await
+            .unwrap(),
+        None
+    );
+    // The sibling still finds its own.
+    let sibling = store
+        .claim(PROJECT, None, Some("t-b".into()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sibling["id"], "theirs");
+    // No thread claims the draft's annotation before the draft launches.
+    assert_eq!(
+        store
+            .claim(PROJECT, None, Some("t-c".into()))
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn update_complete_and_release_refuse_another_owners_annotation() {
+    let (_app, store, _dir) = owned_store("owner-writes").await;
+    store
+        .claim(PROJECT, Some("theirs".into()), Some("t-b".into()))
+        .await
+        .unwrap();
+    let not_owner = AnnotationError::NotOwner {
+        id: "theirs".into(),
+    };
+    assert_eq!(
+        store
+            .update_as(PROJECT, "theirs".into(), "Mine now".into(), &thread("t-a"))
+            .await
+            .unwrap_err(),
+        not_owner
+    );
+    // Even a check that names the holder fails for a viewer that is not the owner.
+    let held = ClaimCheck::HeldBy(Some("t-b".into()));
+    assert_eq!(
+        store
+            .complete_as(PROJECT, "theirs".into(), None, held.clone(), &thread("t-a"))
+            .await
+            .unwrap_err(),
+        not_owner
+    );
+    assert_eq!(
+        store
+            .release_as(
+                PROJECT,
+                "theirs".into(),
+                None,
+                false,
+                held.clone(),
+                &thread("t-a")
+            )
+            .await
+            .unwrap_err(),
+        not_owner
+    );
+    let still = store.list(PROJECT).await.unwrap()["annotations"][1].clone();
+    assert_eq!(
+        (still["comment"].clone(), still["status"].clone()),
+        (json!("Make it bigger"), json!("in_progress"))
+    );
+
+    // The owner updates and completes its own; any thread changes a legacy one.
+    let updated = store
+        .update_as(
+            PROJECT,
+            "theirs".into(),
+            "Bigger still".into(),
+            &thread("t-b"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated["comment"], "Bigger still");
+    let done = store
+        .complete_as(
+            PROJECT,
+            "theirs".into(),
+            Some("Done.".into()),
+            held,
+            &thread("t-b"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(done["status"], "done");
+    store
+        .update_as(PROJECT, "legacy".into(), "Shared".into(), &thread("t-a"))
+        .await
+        .unwrap();
+    store
+        .claim(PROJECT, Some("legacy".into()), Some("t-a".into()))
+        .await
+        .unwrap();
+    let released = store
+        .release_as(
+            PROJECT,
+            "legacy".into(),
+            None,
+            false,
+            ClaimCheck::HeldBy(Some("t-a".into())),
+            &thread("t-a"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(released["status"], "todo");
+    // The user still acts on any annotation.
+    store
+        .update(PROJECT, "mine".into(), "Reworded".into())
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_launched_draft_binds_its_annotations_once_and_never_replaces_an_owner() {
+    let (_app, store, _dir) = store("owner-bind").await;
+    store
+        .create_owned(PROJECT, capture("drafted"), owned_by_draft("draft-1"))
+        .await
+        .unwrap();
+    // Captured by the draft and already owned by a thread: the bind leaves it alone.
+    store
+        .create_owned(
+            PROJECT,
+            capture("owned"),
+            AnnotationOwner {
+                thread_id: Some("t-first".into()),
+                draft_id: Some("draft-1".into()),
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .create_owned(PROJECT, capture("other-draft"), owned_by_draft("draft-2"))
+        .await
+        .unwrap();
+    store
+        .create_owned(OTHER, capture("other-project"), owned_by_draft("draft-1"))
+        .await
+        .unwrap();
+    store.create(PROJECT, capture("legacy")).await.unwrap();
+
+    let mut events = store.subscribe_events();
+    assert_eq!(
+        store.bind_draft(PROJECT, "draft-1", "t-new").await.unwrap(),
+        1
+    );
+    assert_eq!(events.recv().await.unwrap().project_id, PROJECT);
+    // A replay binds nothing and announces nothing.
+    assert_eq!(
+        store.bind_draft(PROJECT, "draft-1", "t-new").await.unwrap(),
+        0
+    );
+    // A second thread from the same draft never takes the owner.
+    assert_eq!(
+        store
+            .bind_draft(PROJECT, "draft-1", "t-later")
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(events.try_recv().is_err(), "no change, no event");
+
+    let all = store.list(PROJECT).await.unwrap();
+    let owner_of = |id: &str| {
+        all["annotations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == id)
+            .map(|a| a["sourceThreadId"].clone())
+            .unwrap()
+    };
+    assert_eq!(owner_of("drafted"), json!("t-new"));
+    assert_eq!(owner_of("owned"), json!("t-first"));
+    assert_eq!(owner_of("other-draft"), Value::Null);
+    assert_eq!(owner_of("legacy"), Value::Null);
+    // Another project's annotations from a draft of the same id stay unbound.
+    let other = store.list(OTHER).await.unwrap();
+    assert!(other["annotations"][0].get("sourceThreadId").is_none());
+
+    // The launched thread now sees and claims the draft's annotation; its sibling does not.
+    assert_eq!(
+        ids(&store.list_for(PROJECT, &thread("t-new")).await.unwrap()),
+        ["drafted", "legacy"]
+    );
+    assert_eq!(
+        ids(&store.list_for(PROJECT, &thread("t-later")).await.unwrap()),
+        ["legacy"]
+    );
+    let claimed = store
+        .claim(PROJECT, Some("drafted".into()), Some("t-new".into()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed["claimedByThreadId"], "t-new");
 }

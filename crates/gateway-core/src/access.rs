@@ -621,6 +621,11 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
             Scope::Collection
         }
         "annotations/{annotation}" if *method == Method::DELETE => Scope::Collection,
+        "annotations/{annotation}/screenshot"
+            if matches!(*method, Method::GET | Method::HEAD | Method::PUT) =>
+        {
+            Scope::Collection
+        }
         // The bulk sync snapshot holds only what the caller reaches: the handler filters every row by the caller's own
         // node and grants, so admission needs only an authenticated peer.
         "project-sync" if matches!(*method, Method::GET | Method::HEAD) => Scope::Peer,

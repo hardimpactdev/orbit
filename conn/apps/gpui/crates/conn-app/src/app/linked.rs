@@ -745,6 +745,13 @@ impl ConnApp {
             super::thread_links::LinkEnvironment::Unknown => environment.to_owned(),
         };
         let environment = environment.as_str();
+        // A passive open never wakes an asleep Instance or reaches for a gone one: it says why
+        // and opens nothing, not even a saved copy.
+        if let Some(message) = self.passive_link_blocked(environment) {
+            self.clear_pending_child(cx);
+            self.show_child_error(message, cx);
+            return;
+        }
         if self.shell.find_thread(child).is_some() {
             let owner = self.linked_environment_of_thread(child).unwrap_or(&primary);
             if owner != environment {
@@ -757,7 +764,7 @@ impl ConnApp {
                 });
                 return;
             }
-            // Its saved copy opens now; its environment connects (and wakes) to bring it live,
+            // Its saved copy opens now; its (awake) environment connects to bring it live,
             // unless the user switched it off.
             if environment != primary
                 && self.linked_connection(environment).is_none()
@@ -841,20 +848,56 @@ impl ConnApp {
 
     /// Connects a child's environment for the user's click: the click (and then the open thread)
     /// is a reason to hold it ([`Self::linked_demand`]), so the plan pairs it through Orbit now,
-    /// even when a recent attempt failed, and wakes a sleeping Instance. It never changes the
-    /// user's own links in Settings › Connections.
+    /// even when a recent attempt failed. It never wakes an asleep Instance (a passive open is no
+    /// Wake; the planner skips asleep Instances) and never changes the user's own links in
+    /// Settings › Connections.
     pub(super) fn link_child_environment(&mut self, environment: &str, cx: &mut Context<'_, Self>) {
-        let Some(target) = self.orbit.fleet.find_by_server_id(environment).cloned() else {
+        if self.orbit.fleet.find_by_server_id(environment).is_none() {
             return;
-        };
+        }
         self.linked.pair_attempted_at_ms.remove(environment);
         self.linked.pair_failures.remove(environment);
-        if let Some(instance_id) = target.instance_id()
-            && !target.is_awake()
-        {
-            self.wake_orbit_instance(instance_id, environment.to_owned(), cx);
-        }
         self.sync_linked_environments(cx);
+    }
+
+    /// Why a passive link open (a thread link, a subagent receipt, an agent row without a task)
+    /// must not reach `environment` now, or `None` when it may: the primary, a connected
+    /// environment and an awake Orbit target pass. An Instance Orbit lists asleep, and an
+    /// environment a complete Orbit inventory no longer lists, are refused with words that say
+    /// so: such an open never wakes the Instance and never contacts the gone Station.
+    pub(super) fn passive_link_blocked(&self, environment: &str) -> Option<String> {
+        if environment == self.primary_environment_id()
+            || self.linked_connection(environment).is_some()
+        {
+            return None;
+        }
+        match self.orbit.fleet.find_by_server_id(environment) {
+            Some(target) if !target.is_awake() => Some(format!(
+                "{} is asleep. Wake it in Mission Control to open this thread.",
+                target.display_title()
+            )),
+            Some(_) => None,
+            // Gone: this device knew it as an Instance, and Orbit's complete Instance inventory
+            // no longer has it.
+            None => (self
+                .orbit
+                .fleet
+                .instance_environment_ids
+                .as_ref()
+                .is_some_and(|ids| !ids.contains(environment))
+                && (self
+                    .orbit
+                    .sessions
+                    .instance_server_ids
+                    .contains(environment)
+                    || self
+                        .linked
+                        .settings
+                        .instances
+                        .iter()
+                        .any(|id| id == environment)))
+            .then(|| format!("{environment} is no longer in Orbit, so this thread can’t open.")),
+        }
     }
 
     /// Drops a waiting subagent open once the user leaves the thread it was clicked from, so
@@ -953,6 +996,12 @@ impl ConnApp {
             );
             self.linked.child_first_logged = true;
         }
+    }
+
+    /// Test helper: the Instance a wake is in flight for.
+    #[cfg(test)]
+    pub(crate) fn waking_instance_for_test(&self) -> Option<i64> {
+        self.orbit.waking_instance_id
     }
 
     /// Test helper: reports `status` for a linked environment, as its connection would.

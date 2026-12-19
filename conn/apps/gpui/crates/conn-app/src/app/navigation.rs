@@ -283,6 +283,13 @@ impl ConnApp {
         environment_id: Option<&str>,
         cx: &mut Context<'_, Self>,
     ) -> bool {
+        // A link never wakes an asleep Instance or contacts a gone one to find its thread, and
+        // opens no saved copy of it either.
+        if let Some(message) = environment_id.and_then(|env_id| self.passive_link_blocked(env_id)) {
+            self.pending_open_thread = None;
+            self.show_link_refusal(message, cx);
+            return false;
+        }
         if self.shell.threads.iter().any(|t| t.id == thread_id) {
             self.pending_open_thread = None;
             self.select_thread(thread_id.to_owned(), cx);

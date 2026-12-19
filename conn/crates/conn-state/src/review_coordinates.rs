@@ -203,6 +203,52 @@ impl ReviewLineSelection {
             side,
         }
     }
+
+    /// The row's own place: an added row's new line on the right, a removed row's old line on
+    /// the left, and a context row's line on the side chosen for it. This is the side and line
+    /// [`map_review_coordinates`] uses, and the revision a lookup of the row must read
+    /// (`head_sha` on the right, `base_sha` on the left).
+    ///
+    /// # Errors
+    ///
+    /// Refuses a context row without a side, a side that does not hold the row, and a missing
+    /// or zero line number. It never guesses a line.
+    pub fn position(&self) -> Result<ReviewLinePosition, ReviewCoordinateRefusal> {
+        use ReviewCoordinateRefusal as Refusal;
+
+        let nonzero = |n: Option<u32>| n.filter(|n| *n > 0).ok_or(Refusal::InvalidLine);
+        let (side, line) = match self.kind {
+            DiffLineKind::Added => {
+                if self.old_line.is_some() {
+                    return Err(Refusal::InvalidLine);
+                }
+                if self.side.is_some_and(|side| side != ReviewSide::Right) {
+                    return Err(Refusal::SideMismatch);
+                }
+                (ReviewSide::Right, nonzero(self.new_line)?)
+            }
+            DiffLineKind::Removed => {
+                if self.new_line.is_some() {
+                    return Err(Refusal::InvalidLine);
+                }
+                if self.side.is_some_and(|side| side != ReviewSide::Left) {
+                    return Err(Refusal::SideMismatch);
+                }
+                (ReviewSide::Left, nonzero(self.old_line)?)
+            }
+            DiffLineKind::Context => {
+                let side = self.side.ok_or(Refusal::MissingSide)?;
+                nonzero(self.old_line)?;
+                nonzero(self.new_line)?;
+                let line = match side {
+                    ReviewSide::Left => self.old_line,
+                    ReviewSide::Right => self.new_line,
+                };
+                (side, nonzero(line)?)
+            }
+        };
+        Ok(ReviewLinePosition { line, side })
+    }
 }
 
 /// A request for the coordinates of a comment on one row or a range of rows.
@@ -442,37 +488,7 @@ fn locate(
 ) -> Result<Located, ReviewCoordinateRefusal> {
     use ReviewCoordinateRefusal as Refusal;
 
-    let nonzero = |n: Option<u32>| n.filter(|n| *n > 0).ok_or(Refusal::InvalidLine);
-    let (side, line) = match selection.kind {
-        DiffLineKind::Added => {
-            if selection.old_line.is_some() {
-                return Err(Refusal::InvalidLine);
-            }
-            if selection.side.is_some_and(|side| side != ReviewSide::Right) {
-                return Err(Refusal::SideMismatch);
-            }
-            (ReviewSide::Right, nonzero(selection.new_line)?)
-        }
-        DiffLineKind::Removed => {
-            if selection.new_line.is_some() {
-                return Err(Refusal::InvalidLine);
-            }
-            if selection.side.is_some_and(|side| side != ReviewSide::Left) {
-                return Err(Refusal::SideMismatch);
-            }
-            (ReviewSide::Left, nonzero(selection.old_line)?)
-        }
-        DiffLineKind::Context => {
-            let side = selection.side.ok_or(Refusal::MissingSide)?;
-            nonzero(selection.old_line)?;
-            nonzero(selection.new_line)?;
-            let line = match side {
-                ReviewSide::Left => selection.old_line,
-                ReviewSide::Right => selection.new_line,
-            };
-            (side, nonzero(line)?)
-        }
-    };
+    let ReviewLinePosition { line, side } = selection.position()?;
 
     file.hunks
         .iter()
@@ -611,6 +627,38 @@ Binary files a/logo.png and b/logo.png differ
             map(&request(lib(), None, selection)),
             Err(Refusal::MissingSide)
         );
+    }
+
+    #[test]
+    fn a_row_position_names_its_own_side_and_line_without_a_patch() {
+        assert_eq!(
+            ReviewLineSelection::added(11).position(),
+            Ok(pos(11, ReviewSide::Right))
+        );
+        assert_eq!(
+            ReviewLineSelection::removed(11).position(),
+            Ok(pos(11, ReviewSide::Left))
+        );
+        assert_eq!(
+            ReviewLineSelection::context(12, 13, ReviewSide::Left).position(),
+            Ok(pos(12, ReviewSide::Left))
+        );
+        assert_eq!(
+            ReviewLineSelection::context(12, 13, ReviewSide::Right).position(),
+            Ok(pos(13, ReviewSide::Right))
+        );
+        let mut sideless = ReviewLineSelection::context(12, 13, ReviewSide::Left);
+        sideless.side = None;
+        assert_eq!(sideless.position(), Err(Refusal::MissingSide));
+        let mut wrong = ReviewLineSelection::added(11);
+        wrong.side = Some(ReviewSide::Left);
+        assert_eq!(wrong.position(), Err(Refusal::SideMismatch));
+        let mut zero = ReviewLineSelection::removed(1);
+        zero.old_line = Some(0);
+        assert_eq!(zero.position(), Err(Refusal::InvalidLine));
+        let mut unnumbered = ReviewLineSelection::added(1);
+        unnumbered.new_line = None;
+        assert_eq!(unnumbered.position(), Err(Refusal::InvalidLine));
     }
 
     #[test]

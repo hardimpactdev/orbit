@@ -76,6 +76,7 @@ pub(crate) mod header;
 #[cfg(feature = "panel-web-toolbar")]
 use conn_panel_web_toolbar as web_toolbar;
 pub(crate) mod mission_control;
+mod pull_request_review;
 mod task_agent_overlay;
 pub(crate) use conn_panel_terminal as terminal;
 pub(crate) use conn_panel_terminal::target as terminal_target;
@@ -246,6 +247,9 @@ pub(crate) enum RightPanelEvent {
     OpenTaskAgent {
         environment_id: String,
         thread_id: String,
+        /// The task the agent row belongs to, as the panel named it. The shell asks Hub about
+        /// the link with it before anything is read, woken or contacted.
+        task_id: Option<i64>,
     },
     /// The Tasks panel's agent page closed.
     CloseTaskAgent,
@@ -468,6 +472,9 @@ pub struct RightPanel {
     orbit_tasks: Arc<crate::orbit_tasks::OrbitTasksRuntime>,
     environment_id: Option<String>,
     owner: Option<conn_state::PanelOwner>,
+    /// The repository identity of the shown thread's project, which binds that thread to a
+    /// pull request's repository for Cmd-hover definitions in the pull request Diff.
+    owner_repository: Option<conn_contract::RepositoryIdentity>,
     linked_environment: Option<String>,
     /// Whether any scope updated before [`Self::set_context`] (owner, linked environment,
     /// environment id, API requests scope, or MCP editor scope) changed since the last
@@ -542,6 +549,14 @@ pub struct RightPanel {
     /// Tests read and change review threads through this; without it they show none.
     #[cfg(test)]
     pull_request_threads_for_test: Option<diff::PullRequestThreadsLoader>,
+    /// Tests resolve pull request definitions through this instead of the owning
+    /// environment's connection.
+    #[cfg(test)]
+    pull_request_definitions_for_test: Option<diff::PullRequestDefinitionLookup>,
+    /// Tests submit pull request reviews through this instead of the live Orbit Hub;
+    /// without it they have no Hub client.
+    #[cfg(test)]
+    pull_request_review_for_test: Option<diff::PullRequestReviewClient>,
     device: Option<Entity<DevicePanel>>,
     /// Environments the Device panel probes for Mac VM screens, handed over when it mounts.
     screen_candidates: Vec<device::ScreenCandidate>,
@@ -590,6 +605,7 @@ impl RightPanel {
                         detail: String::new(),
                         chat: Some(chat),
                         error: None,
+                        history: None,
                     });
                 }
             }
@@ -614,6 +630,30 @@ impl RightPanel {
             overlay.error = error;
             cx.notify();
         }
+    }
+
+    /// Ends the Tasks surface's agent overlay with Hub's history `notice` in place of its
+    /// conversation (`None` clears it): the link is not live and the task's history viewer
+    /// holds what Hub kept. Nothing happens when no overlay is open.
+    pub(crate) fn set_task_agent_history(
+        &mut self,
+        notice: Option<String>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(overlay) = &mut self.task_agent_overlay
+            && overlay.history != notice
+        {
+            overlay.history = notice;
+            cx.notify();
+        }
+    }
+
+    /// The history notice the Tasks surface's agent overlay draws, for tests.
+    #[cfg(test)]
+    pub(crate) fn task_agent_overlay_history(&self) -> Option<String> {
+        self.task_agent_overlay
+            .as_ref()
+            .and_then(|overlay| overlay.history.clone())
     }
 
     /// The Tasks surface's agent overlay as drawn now: its terminal error, and whether it
@@ -748,6 +788,7 @@ impl RightPanel {
             orbit_tasks,
             environment_id: None,
             owner: None,
+            owner_repository: None,
             linked_environment: None,
             context_dirty: false,
             folder_bound: false,
@@ -787,6 +828,10 @@ impl RightPanel {
             pull_request_loader_for_test: None,
             #[cfg(test)]
             pull_request_threads_for_test: None,
+            #[cfg(test)]
+            pull_request_definitions_for_test: None,
+            #[cfg(test)]
+            pull_request_review_for_test: None,
             device: None,
             screen_candidates: Vec::new(),
             server_config: None,
@@ -2400,6 +2445,26 @@ impl RightPanel {
         let tokens = self.tokens.clone();
         let connection = self.connection.clone();
         let diff = cx.new(|_| DiffPanel::new(tokens, connection));
+        cx.subscribe(
+            &diff,
+            |this, _, event: &diff::DiffPanelEvent, cx| match event {
+                diff::DiffPanelEvent::Definition {
+                    thread_id,
+                    location,
+                } => {
+                    // Files opens the shown thread's checkout: a definition resolved in any other
+                    // thread is never shown there.
+                    if this
+                        .owner
+                        .as_ref()
+                        .is_some_and(|owner| owner.thread == *thread_id)
+                    {
+                        cx.emit(RightPanelEvent::Definition(location.clone()));
+                    }
+                }
+            },
+        )
+        .detach();
         let root = self.workspace_root.clone();
         let thread = self.thread_id.clone();
         let active = self.surface_visible && self.tab == RightPanelTab::Diff;
@@ -3081,11 +3146,14 @@ impl RightPanel {
             new_path: target.file.new_path.clone(),
             binary: target.file.binary,
         };
+        let reviews = self.pull_request_review_client();
         self.ensure_diff(cx)
             .update(cx, |p, cx| {
-                p.open_pull_request_review(source, loader, threads, cx)
+                p.open_pull_request_review(source, loader, threads, cx)?;
+                p.set_pull_request_review_client(reviews, cx);
+                Ok(())
             })
-            .map_err(|_| {
+            .map_err(|_: diff::InvalidPullRequestSource| {
                 PullRequestCodeRefusal::Invalid("file paths do not match the change type")
             })?;
         // A second request while the first shows keeps the first caller to return to.
@@ -3098,6 +3166,7 @@ impl RightPanel {
             tab,
             target: target.clone(),
         });
+        self.refresh_pull_request_definitions(cx);
         self.set_tab_internal(RightPanelTab::Diff, false, cx);
         cx.emit(RightPanelEvent::OpenTab(RightPanelTab::Diff));
         cx.notify();
@@ -3124,6 +3193,73 @@ impl RightPanel {
                 Some(diff::PullRequestThreadsLoader::station(connection)),
             )
         })
+    }
+
+    /// Where the shown pull request file submits reviews: Orbit Hub's review route on the
+    /// shared `conn-orbit` client. The Hub project is looked up from the pull request itself.
+    fn pull_request_review_client(&self) -> Option<diff::PullRequestReviewClient> {
+        #[cfg(test)]
+        return self.pull_request_review_for_test.clone();
+        #[cfg(not(test))]
+        pull_request_review::HubReviews::live()
+    }
+
+    /// The threads a pull request file may resolve definitions in: the shown thread, when its
+    /// project names a repository. Files opens only the shown thread's checkout and the pull
+    /// request file closes when another thread shows, so no other thread is offered. The Diff
+    /// panel uses it only when it is in the pull request's environment and bound to its
+    /// repository, and Station only answers for a checkout at the side's exact commit.
+    fn pull_request_definition_candidates(&self) -> Vec<diff::DefinitionCandidate> {
+        self.owner
+            .iter()
+            .filter(|_| self.owner_repository.is_some())
+            .map(|owner| diff::DefinitionCandidate {
+                environment_id: owner.environment.clone(),
+                thread_id: owner.thread.clone(),
+                repository: self.owner_repository.clone(),
+            })
+            .collect()
+    }
+
+    /// Hands the shown pull request file its definition lookup, on the sending panel's live,
+    /// authorized Station connection, and its candidate threads. Without a connection it gets
+    /// none.
+    fn refresh_pull_request_definitions(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(diff) = self.diff.clone() else {
+            return;
+        };
+        if self.pull_request_code_return.is_none() {
+            return;
+        }
+        #[cfg(test)]
+        let lookup = self.pull_request_definitions_for_test.clone().or_else(|| {
+            self.web_panel_connection
+                .clone()
+                .map(diff::PullRequestDefinitionLookup::station)
+        });
+        #[cfg(not(test))]
+        let lookup = self
+            .web_panel_connection
+            .clone()
+            .map(diff::PullRequestDefinitionLookup::station);
+        let definitions = lookup.map(|lookup| diff::PullRequestDefinitions {
+            lookup,
+            candidates: self.pull_request_definition_candidates(),
+        });
+        diff.update(cx, |p, cx| p.set_pull_request_definitions(definitions, cx));
+    }
+
+    /// The shown thread's project repository identity. Set it after [`Self::set_owner`].
+    pub fn set_owner_repository(
+        &mut self,
+        repository: Option<conn_contract::RepositoryIdentity>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.owner_repository == repository {
+            return;
+        }
+        self.owner_repository = repository;
+        self.refresh_pull_request_definitions(cx);
     }
 
     /// Leaves the pull request file and returns to the panel that opened it, on the same pull
@@ -3187,6 +3323,33 @@ impl RightPanel {
         loader: diff::PullRequestThreadsLoader,
     ) {
         self.pull_request_threads_for_test = Some(loader);
+    }
+
+    /// Submits pull request reviews through `client` instead of the live Orbit Hub, for tests.
+    #[cfg(test)]
+    pub(crate) fn set_pull_request_review_for_test(
+        &mut self,
+        client: diff::PullRequestReviewClient,
+    ) {
+        self.pull_request_review_for_test = Some(client);
+    }
+
+    /// A review client on `transport` through the app's real Hub adapter, for tests.
+    #[cfg(test)]
+    pub(crate) fn hub_reviews_over_for_test(
+        transport: std::sync::Arc<dyn conn_desktop::orbit::GatewayTransport>,
+    ) -> diff::PullRequestReviewClient {
+        pull_request_review::HubReviews::over(transport)
+    }
+
+    /// Resolves pull request definitions through `lookup` as the owning environment's
+    /// connection, for tests.
+    #[cfg(test)]
+    pub(crate) fn set_pull_request_definitions_for_test(
+        &mut self,
+        lookup: diff::PullRequestDefinitionLookup,
+    ) {
+        self.pull_request_definitions_for_test = Some(lookup);
     }
 
     /// Handles `action` as a bridged panel of `owner` sends it, for tests.
@@ -4346,11 +4509,13 @@ impl RightPanel {
                     detail: agent_role.clone().unwrap_or_default(),
                     chat: None,
                     error: None,
+                    history: None,
                 });
                 self.sync_surface_visibility(cx);
                 cx.emit(RightPanelEvent::OpenTaskAgent {
                     environment_id: environment_id.clone(),
                     thread_id: thread_id.clone(),
+                    task_id: *task_id,
                 });
                 cx.notify();
             }

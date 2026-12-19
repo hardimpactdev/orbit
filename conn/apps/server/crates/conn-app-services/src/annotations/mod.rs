@@ -12,7 +12,7 @@ use std::{
 
 use conn_contract::{AnnotationCapture, AnnotationRemoveInputScope, to_json};
 use conn_engine::BoxFuture;
-use conn_mcp::{AnnotationsPort, ClaimCheck};
+use conn_mcp::{AnnotationViewer, AnnotationsPort, ClaimCheck};
 use laravel::time::Timestamp;
 use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, broadcast, mpsc};
@@ -55,6 +55,10 @@ pub enum AnnotationError {
     Invalid { reason: String },
     #[error("{}", not_holder_message(id, holder.as_deref()))]
     NotHolder { id: String, holder: Option<String> },
+    #[error(
+        "Annotation {id} belongs to another thread. Only its owner thread can claim or change it."
+    )]
+    NotOwner { id: String },
 }
 
 fn not_holder_message(id: &str, holder: Option<&str>) -> String {
@@ -93,10 +97,12 @@ impl AnnotationError {
     pub fn to_rpc_contract(&self) -> Value {
         match self {
             Self::NotFound { id, .. } => Self::Removed { id: id.clone() }.to_contract(),
-            Self::Conflict { .. } | Self::NotHolder { .. } => Self::Invalid {
-                reason: self.to_string(),
+            Self::Conflict { .. } | Self::NotHolder { .. } | Self::NotOwner { .. } => {
+                Self::Invalid {
+                    reason: self.to_string(),
+                }
+                .to_contract()
             }
-            .to_contract(),
             other => other.to_contract(),
         }
     }
@@ -120,7 +126,7 @@ impl AnnotationError {
             }
             Self::Removed { id } => json!({"_tag": "AnnotationRemovedError", "id": id}),
             Self::Invalid { reason } => json!({"_tag": "AnnotationInvalidError", "reason": reason}),
-            Self::NotHolder { .. } => {
+            Self::NotHolder { .. } | Self::NotOwner { .. } => {
                 json!({"_tag": "AnnotationInvalidError", "reason": self.to_string()})
             }
         }
@@ -650,7 +656,7 @@ fn read_if_exists(path: &Path) -> io::Result<Option<String>> {
 }
 
 /// Core columns stored directly on the `annotations` table; everything else lives in `payload_json`.
-const CORE_KEYS: [&str; 14] = [
+const CORE_KEYS: [&str; 16] = [
     "id",
     "projectId",
     "number",
@@ -665,6 +671,8 @@ const CORE_KEYS: [&str; 14] = [
     "completedAt",
     "queuedThreadId",
     "claimedByThreadId",
+    "sourceThreadId",
+    "sourceDraftId",
 ];
 
 fn extract_extra_payload(mut fields: Map<String, Value>) -> String {
@@ -709,7 +717,76 @@ fn row_to_json(row: &Annotation) -> Value {
     if let Some(thread) = &row.claimed_by_thread_id {
         map.insert("claimedByThreadId".into(), json!(thread));
     }
+    if let Some(thread) = &row.source_thread_id {
+        map.insert("sourceThreadId".into(), json!(thread));
+    }
+    if let Some(draft) = &row.source_draft_id {
+        map.insert("sourceDraftId".into(), json!(draft));
+    }
     Value::Object(map)
+}
+
+/// Whether `viewer` sees `row`: see [`AnnotationViewer`].
+fn row_visible(row: &Annotation, viewer: &AnnotationViewer) -> bool {
+    viewer.sees(
+        row.source_thread_id.as_deref(),
+        row.source_draft_id.as_deref(),
+    )
+}
+
+/// Refuses a stored row that `viewer` does not see, by its owner columns.
+fn require_visible(
+    viewer: &AnnotationViewer,
+    annotation_id: &str,
+    source_thread_id: Option<&str>,
+    source_draft_id: Option<&str>,
+) -> Result<(), AnnotationError> {
+    if viewer.sees(source_thread_id, source_draft_id) {
+        Ok(())
+    } else {
+        Err(AnnotationError::NotOwner {
+            id: annotation_id.to_owned(),
+        })
+    }
+}
+
+/// The longest owner id a capture may name.
+const MAX_OWNER_ID_BYTES: usize = 200;
+
+/// The owner a new annotation records (`sourceThreadId`, `sourceDraftId`). Neither makes a
+/// legacy, ownerless annotation that every thread of the project sees.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AnnotationOwner {
+    pub thread_id: Option<String>,
+    pub draft_id: Option<String>,
+}
+
+impl AnnotationOwner {
+    fn validate(&self) -> Result<(), AnnotationError> {
+        for (field, value) in [
+            ("sourceThreadId", &self.thread_id),
+            ("sourceDraftId", &self.draft_id),
+        ] {
+            if let Some(value) = value {
+                validate_owner_id(field, value)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An owner id is not blank, has no control character and is at most 200 bytes. `field` names
+/// it in the refusal.
+pub fn validate_owner_id(field: &str, value: &str) -> Result<(), AnnotationError> {
+    if value.trim().is_empty()
+        || value.len() > MAX_OWNER_ID_BYTES
+        || value.chars().any(char::is_control)
+    {
+        return Err(AnnotationError::Invalid {
+            reason: format!("{field} must be a non-empty id of at most 200 bytes."),
+        });
+    }
+    Ok(())
 }
 
 struct LegacyProjectData {
@@ -922,6 +999,69 @@ impl Annotations {
         Ok(())
     }
 
+    /// A draft launched `thread_id`: the draft's annotations in the project that have no owner
+    /// thread yet get it. An annotation that already has an owner thread keeps it, so a
+    /// replayed launch binds nothing new. Returns how many annotations it bound.
+    pub async fn bind_draft(
+        &self,
+        project_id: &str,
+        draft_id: &str,
+        thread_id: &str,
+    ) -> Result<u64, AnnotationError> {
+        validate_owner_id("sourceDraftId", draft_id)?;
+        validate_owner_id("threadId", thread_id)?;
+        let (dir_name, dir) = self.directory(project_id)?;
+        let lock = self.project_lock(project_id);
+        let _guard = lock.lock().await;
+        self.ensure_imported_locked(project_id, &dir_name, &dir)
+            .await?;
+        let project = project_id.to_owned();
+        let draft = draft_id.to_owned();
+        let thread = thread_id.to_owned();
+        let bound = self
+            .inner
+            .app
+            .scope(async || -> Result<(u64, Option<i64>), AnnotationError> {
+                laravel::db::transaction(async |tx| {
+                    acquire_write_lock_tx(tx, &project).await?;
+                    let waiting = laravel::db::query!(
+                        tx,
+                        "SELECT 1 FROM annotations \
+                         WHERE project_id = {project} AND source_draft_id = {draft} \
+                           AND source_thread_id IS NULL LIMIT 1"
+                    )
+                    .select()
+                    .await?;
+                    if waiting.is_empty() {
+                        return Ok((0, None));
+                    }
+                    let updated_at = Timestamp::now();
+                    let (last_number, revision) = load_sequence_tx(tx, &project).await?;
+                    let next_revision = revision + 1;
+                    let bound = laravel::db::query!(
+                        tx,
+                        "UPDATE annotations \
+                         SET source_thread_id = {thread}, \
+                             revision = {next_revision}, \
+                             updated_at = {updated_at} \
+                         WHERE project_id = {project} AND source_draft_id = {draft} \
+                           AND source_thread_id IS NULL"
+                    )
+                    .update()
+                    .await?;
+                    save_sequence_tx(tx, &project, last_number, next_revision).await?;
+                    Ok((bound, Some(next_revision)))
+                })
+                .await
+                .map_err(|_| AnnotationError::store("Could not save the annotation."))
+            })
+            .await?;
+        if let (_, Some(next_revision)) = bound {
+            self.notify(project_id, next_revision);
+        }
+        Ok(bound.0)
+    }
+
     /// Returns `ids` of the project that `thread_id` still holds to `todo` and announces the
     /// change, under the project lock its caller holds.
     async fn release_held_locked(
@@ -976,12 +1116,25 @@ impl Annotations {
         Ok(())
     }
 
-    /// `annotations.update`: replaces the comment.
+    /// `annotations.update`: replaces the comment, as the user.
     pub async fn update(
         &self,
         project_id: &str,
         id: String,
         comment: String,
+    ) -> Result<Value, AnnotationError> {
+        self.update_as(project_id, id, comment, &AnnotationViewer::User)
+            .await
+    }
+
+    /// `annotations.update` as `viewer`: a thread changes only its own or an ownerless
+    /// annotation.
+    pub async fn update_as(
+        &self,
+        project_id: &str,
+        id: String,
+        comment: String,
+        viewer: &AnnotationViewer,
     ) -> Result<Value, AnnotationError> {
         require_id(&id)?;
         let comment = comment.trim().to_owned();
@@ -1000,12 +1153,12 @@ impl Annotations {
             .app
             .scope(async || -> Result<(Annotation, i64), AnnotationError> {
                 let updated_at = Timestamp::now();
-                let mut missing = false;
+                let mut domain_error: Option<AnnotationError> = None;
                 let outcome = laravel::db::transaction(async |tx| {
                     acquire_write_lock_tx(tx, &project).await?;
                     let existing = laravel::db::query!(
                         tx,
-                        "SELECT id FROM annotations \
+                        "SELECT id, source_thread_id, source_draft_id FROM annotations \
                          WHERE project_id = {project} AND annotation_id = {id} LIMIT 1"
                     )
                     .select()
@@ -1013,10 +1166,24 @@ impl Annotations {
                     .into_iter()
                     .next();
                     let Some(existing) = existing else {
-                        missing = true;
+                        domain_error = Some(AnnotationError::NotFound {
+                            project_id: project.clone(),
+                            id: id.clone(),
+                        });
                         return Err(laravel::Error::msg("annotation_not_found"));
                     };
                     let row_id: i64 = existing.try_get("id")?;
+                    let source_thread: Option<String> = existing.try_get("source_thread_id")?;
+                    let source_draft: Option<String> = existing.try_get("source_draft_id")?;
+                    if let Err(error) = require_visible(
+                        viewer,
+                        &id,
+                        source_thread.as_deref(),
+                        source_draft.as_deref(),
+                    ) {
+                        domain_error = Some(error);
+                        return Err(laravel::Error::msg("annotation_not_owner"));
+                    }
                     let (last_number, revision) = load_sequence_tx(tx, &project).await?;
                     let next_revision = revision + 1;
                     laravel::db::query!(
@@ -1033,11 +1200,8 @@ impl Annotations {
                     Ok((row_id, next_revision))
                 })
                 .await;
-                if missing {
-                    return Err(AnnotationError::NotFound {
-                        project_id: project.clone(),
-                        id: id.clone(),
-                    });
+                if let Some(error) = domain_error {
+                    return Err(error);
                 }
                 let (row_id, next_revision) = outcome
                     .map_err(|_| AnnotationError::store("Could not save the annotation."))?;
@@ -1626,8 +1790,17 @@ impl Annotations {
         });
     }
 
-    /// `list`: sorted by number.
+    /// `list`: sorted by number, every annotation of the project (the user's view).
     pub async fn list(&self, project_id: &str) -> Result<Value, AnnotationError> {
+        self.list_for(project_id, &AnnotationViewer::User).await
+    }
+
+    /// `list` as `viewer` sees it: a thread sees only its own and the ownerless annotations.
+    pub async fn list_for(
+        &self,
+        project_id: &str,
+        viewer: &AnnotationViewer,
+    ) -> Result<Value, AnnotationError> {
         self.require_project(project_id).await?;
         let (dir_name, dir) = self.directory(project_id)?;
         let lock = self.project_lock(project_id);
@@ -1647,7 +1820,11 @@ impl Annotations {
             })
             .await
             .map_err(|_| AnnotationError::store("Could not read the annotations."))?;
-        let annotations: Vec<Value> = rows.iter().map(row_to_json).collect();
+        let annotations: Vec<Value> = rows
+            .iter()
+            .filter(|row| row_visible(row, viewer))
+            .map(row_to_json)
+            .collect();
         Ok(json!({ "annotations": annotations }))
     }
 
@@ -1690,13 +1867,30 @@ impl Annotations {
         Ok(rx)
     }
 
-    /// `create`: a new id gets the next monotonic number; an existing id takes the new capture
-    /// and keeps its number, status and times. A removed id is refused.
+    /// `create` with no owner: a legacy, ownerless annotation.
     pub async fn create(
         &self,
         project_id: &str,
         capture: AnnotationCapture,
     ) -> Result<Value, AnnotationError> {
+        self.create_owned(project_id, capture, AnnotationOwner::default())
+            .await
+    }
+
+    /// `create`: a new id gets the next monotonic number and records `owner`; an existing id
+    /// takes the new capture and keeps its number, status, times and owner. A removed id is
+    /// refused.
+    pub async fn create_owned(
+        &self,
+        project_id: &str,
+        capture: AnnotationCapture,
+        owner: AnnotationOwner,
+    ) -> Result<Value, AnnotationError> {
+        owner.validate()?;
+        let AnnotationOwner {
+            thread_id: source_thread_id,
+            draft_id: source_draft_id,
+        } = owner;
         let comment = capture.comment.trim().to_owned();
         if comment.is_empty() {
             return Err(AnnotationError::invalid("An annotation needs a comment."));
@@ -1938,11 +2132,13 @@ impl Annotations {
                                 project_id, annotation_id, number, revision, status, comment, \
                                 summary, question, has_screenshot, screenshot_file, created_at_iso, \
                                 claimed_at_iso, completed_at_iso, payload_json, \
+                                source_thread_id, source_draft_id, \
                                 created_at, updated_at \
                              ) VALUES ( \
                                 {project}, {id}, {number}, {next_revision}, {status}, {comment}, \
                                 {summary}, {question}, {has_screenshot}, {next_screenshot_file}, {now_iso}, \
                                 {claimed_at_iso}, {completed_at_iso}, {payload_json}, \
+                                {source_thread_id}, {source_draft_id}, \
                                 {created_at}, {updated_at} \
                              )"
                         )
@@ -2217,8 +2413,9 @@ impl Annotations {
     /// `claim`: atomic `todo` → `in_progress` via conditional SQLite `UPDATE` inside
     /// `app.scope(...)`. By id only from `todo` (claiming a question clears `question` and its
     /// question `summary`); without an id, claims the oldest `todo` that is not a question.
-    /// Any thread claims any `todo` annotation; `caller` holds the claim
-    /// (`claimed_by_thread_id`). A claim made before claims recorded their thread has none.
+    /// A thread claims a `todo` annotation it owns (`source_thread_id`) or one with no owner;
+    /// `caller` holds the claim (`claimed_by_thread_id`). A claim made before claims recorded
+    /// their thread has none. Without a `caller` (the user), any annotation.
     pub async fn claim(
         &self,
         project_id: &str,
@@ -2237,6 +2434,11 @@ impl Annotations {
 
         let now_iso = self.now_iso();
         let project = project_id.to_owned();
+        let viewer = AnnotationViewer::of_caller(caller.as_deref());
+        // The oldest waiting one: the caller's own or an ownerless one. `everyone` lifts the
+        // filter for the user.
+        let everyone = viewer.thread().is_none();
+        let viewer_thread = viewer.thread().map(str::to_owned);
         let claimed = self
             .inner
             .app
@@ -2250,7 +2452,8 @@ impl Annotations {
                                 acquire_write_lock_tx(tx, &project).await?;
                                 let existing = laravel::db::query!(
                                     tx,
-                                    "SELECT id, annotation_id, status FROM annotations \
+                                    "SELECT id, annotation_id, status, source_thread_id, source_draft_id \
+                                     FROM annotations \
                                      WHERE project_id = {project} AND annotation_id = {target_id} LIMIT 1"
                                 )
                                 .select()
@@ -2267,6 +2470,19 @@ impl Annotations {
                                 let row_id: i64 = existing.try_get("id")?;
                                 let annotation_id: String = existing.try_get("annotation_id")?;
                                 let status: String = existing.try_get("status")?;
+                                let source_thread: Option<String> =
+                                    existing.try_get("source_thread_id")?;
+                                let source_draft: Option<String> =
+                                    existing.try_get("source_draft_id")?;
+                                if let Err(error) = require_visible(
+                                    &viewer,
+                                    &annotation_id,
+                                    source_thread.as_deref(),
+                                    source_draft.as_deref(),
+                                ) {
+                                    domain_error = Some(error);
+                                    return Err(laravel::Error::msg("annotation_not_owner"));
+                                }
                                 if status != "todo" {
                                     domain_error = Some(AnnotationError::Conflict {
                                         id: annotation_id,
@@ -2330,6 +2546,9 @@ impl Annotations {
                                      WHERE project_id = {project} \
                                        AND status = 'todo' \
                                        AND question = 0 \
+                                       AND ({everyone} \
+                                            OR source_thread_id = {viewer_thread} \
+                                            OR (source_thread_id IS NULL AND source_draft_id IS NULL)) \
                                      ORDER BY number ASC LIMIT 1"
                                 )
                                 .select()
@@ -2395,14 +2614,27 @@ impl Annotations {
         }
     }
 
-    /// `complete`: from `in_progress`; a `done` annotation is returned unchanged. `check` says
-    /// whose claim it may finish. Clears the claim's holder.
+    /// `complete` as the user, who sees every annotation.
     pub async fn complete(
         &self,
         project_id: &str,
         id: String,
         summary: Option<String>,
         check: ClaimCheck,
+    ) -> Result<Value, AnnotationError> {
+        self.complete_as(project_id, id, summary, check, &AnnotationViewer::User)
+            .await
+    }
+
+    /// `complete`: from `in_progress`; a `done` annotation is returned unchanged. `check` says
+    /// whose claim it may finish; `viewer` must see the annotation. Clears the claim's holder.
+    pub async fn complete_as(
+        &self,
+        project_id: &str,
+        id: String,
+        summary: Option<String>,
+        check: ClaimCheck,
+        viewer: &AnnotationViewer,
     ) -> Result<Value, AnnotationError> {
         require_id(&id)?;
         self.require_project(project_id).await?;
@@ -2431,7 +2663,9 @@ impl Annotations {
                         acquire_write_lock_tx(tx, &project).await?;
                         let current = laravel::db::query!(
                             tx,
-                            "SELECT id, annotation_id, status, summary, claimed_by_thread_id FROM annotations \
+                            "SELECT id, annotation_id, status, summary, claimed_by_thread_id, \
+                                    source_thread_id, source_draft_id \
+                             FROM annotations \
                              WHERE project_id = {project} AND annotation_id = {id} LIMIT 1"
                         )
                         .select()
@@ -2450,6 +2684,17 @@ impl Annotations {
                         let status: String = current.try_get("status")?;
                         let existing_summary: Option<String> = current.try_get("summary")?;
                         let holder: Option<String> = current.try_get("claimed_by_thread_id")?;
+                        let source_thread: Option<String> = current.try_get("source_thread_id")?;
+                        let source_draft: Option<String> = current.try_get("source_draft_id")?;
+                        if let Err(error) = require_visible(
+                            viewer,
+                            &annotation_id,
+                            source_thread.as_deref(),
+                            source_draft.as_deref(),
+                        ) {
+                            domain_error = Some(error);
+                            return Err(laravel::Error::msg("annotation_not_owner"));
+                        }
                         if status == "done" {
                             return Ok((row_id, None));
                         }
@@ -2510,9 +2755,7 @@ impl Annotations {
         Ok(row_to_json(&row))
     }
 
-    /// `release`: back to `todo` from `in_progress`; a `todo` annotation is returned unchanged.
-    /// A question needs its text as summary. `check` says whose claim it may release; a
-    /// client's release ([`ClaimCheck::Any`]) frees a stuck claim. Clears the claim's holder.
+    /// `release` as the user, who sees every annotation.
     pub async fn release(
         &self,
         project_id: &str,
@@ -2520,6 +2763,30 @@ impl Annotations {
         summary: Option<String>,
         question: bool,
         check: ClaimCheck,
+    ) -> Result<Value, AnnotationError> {
+        self.release_as(
+            project_id,
+            id,
+            summary,
+            question,
+            check,
+            &AnnotationViewer::User,
+        )
+        .await
+    }
+
+    /// `release`: back to `todo` from `in_progress`; a `todo` annotation is returned unchanged.
+    /// A question needs its text as summary. `check` says whose claim it may release; a
+    /// client's release ([`ClaimCheck::Any`]) frees a stuck claim. `viewer` must see the
+    /// annotation. Clears the claim's holder.
+    pub async fn release_as(
+        &self,
+        project_id: &str,
+        id: String,
+        summary: Option<String>,
+        question: bool,
+        check: ClaimCheck,
+        viewer: &AnnotationViewer,
     ) -> Result<Value, AnnotationError> {
         require_id(&id)?;
         let text_summary = summary
@@ -2551,7 +2818,9 @@ impl Annotations {
                         acquire_write_lock_tx(tx, &project).await?;
                         let current = laravel::db::query!(
                             tx,
-                            "SELECT id, annotation_id, status, summary, claimed_by_thread_id FROM annotations \
+                            "SELECT id, annotation_id, status, summary, claimed_by_thread_id, \
+                                    source_thread_id, source_draft_id \
+                             FROM annotations \
                              WHERE project_id = {project} AND annotation_id = {id} LIMIT 1"
                         )
                         .select()
@@ -2570,6 +2839,17 @@ impl Annotations {
                         let status: String = current.try_get("status")?;
                         let existing_summary: Option<String> = current.try_get("summary")?;
                         let holder: Option<String> = current.try_get("claimed_by_thread_id")?;
+                        let source_thread: Option<String> = current.try_get("source_thread_id")?;
+                        let source_draft: Option<String> = current.try_get("source_draft_id")?;
+                        if let Err(error) = require_visible(
+                            viewer,
+                            &annotation_id,
+                            source_thread.as_deref(),
+                            source_draft.as_deref(),
+                        ) {
+                            domain_error = Some(error);
+                            return Err(laravel::Error::msg("annotation_not_owner"));
+                        }
                         if status == "todo" {
                             return Ok((row_id, None));
                         }
@@ -2682,10 +2962,15 @@ impl Annotations {
 }
 
 impl AnnotationsPort for Annotations {
-    fn list(&self, project_id: &str) -> BoxFuture<'_, Result<Value, String>> {
+    fn list(
+        &self,
+        project_id: &str,
+        viewer: &AnnotationViewer,
+    ) -> BoxFuture<'_, Result<Value, String>> {
         let project_id = project_id.to_owned();
+        let viewer = viewer.clone();
         Box::pin(async move {
-            Annotations::list(self, &project_id)
+            Annotations::list_for(self, &project_id, &viewer)
                 .await
                 .map_err(|e| e.to_string())
         })
@@ -2724,10 +3009,12 @@ impl AnnotationsPort for Annotations {
         id: String,
         summary: Option<String>,
         check: ClaimCheck,
+        viewer: &AnnotationViewer,
     ) -> BoxFuture<'_, Result<Value, String>> {
         let project_id = project_id.to_owned();
+        let viewer = viewer.clone();
         Box::pin(async move {
-            Annotations::complete(self, &project_id, id, summary, check)
+            Annotations::complete_as(self, &project_id, id, summary, check, &viewer)
                 .await
                 .map_err(|e| e.to_string())
         })
@@ -2740,10 +3027,12 @@ impl AnnotationsPort for Annotations {
         summary: Option<String>,
         question: bool,
         check: ClaimCheck,
+        viewer: &AnnotationViewer,
     ) -> BoxFuture<'_, Result<Value, String>> {
         let project_id = project_id.to_owned();
+        let viewer = viewer.clone();
         Box::pin(async move {
-            Annotations::release(self, &project_id, id, summary, question, check)
+            Annotations::release_as(self, &project_id, id, summary, question, check, &viewer)
                 .await
                 .map_err(|e| e.to_string())
         })

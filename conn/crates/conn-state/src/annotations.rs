@@ -421,6 +421,8 @@ mod tests {
             completed_at: None,
             queued_thread_id: None,
             claimed_by_thread_id: None,
+            source_thread_id: None,
+            source_draft_id: None,
         }
     }
 

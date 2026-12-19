@@ -129,8 +129,21 @@ final class CoreStore {
     @ObservationIgnored let uploads = ComposerUploads()
     private var readerConnection: UInt64?
     var lastError: String?
-    /// A thread to show, set by a `conn://thread/...` URL; the workspace consumes it.
-    private(set) var pendingLink: ThreadLink?
+    /// A thread to show, set once a link's Hub-first resolution allows it; the workspace consumes
+    /// it.
+    var pendingLink: ThreadLink? { pendingThreadLink?.link }
+    private(set) var pendingThreadLink: PendingThreadLink?
+    /// A task agent's link that opened no conversation (history, a refusal or an error).
+    private(set) var agentLinkNotice: AgentLinkNotice?
+    /// The link Hub is being asked about. A newer link, a sign-out or an account or primary
+    /// environment change supersedes it.
+    private(set) var resolvingLink: ThreadLink?
+    /// Asks Hub where a link stands (`OrbitCore.resolveAgentLink`). Tests replace it.
+    @ObservationIgnored var resolveAgentLink: (@MainActor (FfiAgentLinkTarget) async throws -> FfiAgentLinkDisposition)?
+    @ObservationIgnored private var linkResolution: Task<Void, Never>?
+    /// Bumped by every link and by anything that supersedes one; a resolution applies only under
+    /// the generation it started with.
+    @ObservationIgnored private var linkGeneration: UInt64 = 0
     /// Bumped whenever the server's provider list changes; model pickers re-read on it.
     private(set) var providersRevision = 0
     @ObservationIgnored private var drafts: [ComposerDraftKey: ComposerDraft] = [:]
@@ -556,6 +569,7 @@ final class CoreStore {
                 demand.formUnion(envs)
             }
         }
+        // Only a link Hub already resolved counts; one still being resolved connects nothing.
         if let linkEnv = pendingLink?.environmentId {
             demand.insert(linkEnv)
         }
@@ -1323,6 +1337,7 @@ final class CoreStore {
     }
 
     func disconnect() {
+        supersedeLinks()
         imageThumbnails.clear()
         discardComposerDrafts()
         coldLaunchSession = nil
@@ -1353,25 +1368,115 @@ final class CoreStore {
         for child in linked.values { child.handleScenePhase(phase) }
     }
 
-    // MARK: - Thread links (conn://thread/<environment>/<thread>)
+    // MARK: - Thread links (orbit://thread/<environment>/<thread>)
 
-    /// Opens a thread from a link. Rust decides: this store keeps it only for its already known
-    /// environment; any other link opens right away in its environment's own scope.
-    func open(_ link: ThreadLink) {
-        defer { pendingLink = link }
+    /// Opens a thread from a link, a message or a Tasks panel handoff. Hub answers first
+    /// (`OrbitCore.resolveAgentLink`, passive reads only): nothing is pending, no linked store is
+    /// registered and no environment connects or wakes until it does. A newer link, a sign-out or
+    /// an account or primary environment change drops the answer.
+    ///
+    /// - `Live`: the conversation opens on the environment Hub confirmed.
+    /// - `NotTaskAgent` (a bare link without a task): an ordinary thread link, as before.
+    /// - `History`: the workspace opens the hosted Tasks panel, which reads the kept history.
+    /// - `Revoked`: what the link showed is cleared and the refusal shown.
+    /// - An error: shown; a transport error offers Try again, never a cached or woken fallback.
+    func open(_ link: ThreadLink, push: Bool = false) {
+        let pending = PendingThreadLink(link: link, push: push)
+        let generation = supersedeLinks()
+        let epoch = identityEpoch
+        let resolve: @MainActor (FfiAgentLinkTarget) async throws -> FfiAgentLinkDisposition
+        if let resolveAgentLink {
+            resolve = resolveAgentLink
+        } else {
+            do {
+                let orbit = try orbitCore()
+                resolve = { try await orbit.resolveAgentLink(target: $0) }
+            } catch {
+                agentLinkNotice = .error(FfiAgentLinkError.Transport(message: ""), link: pending, id: generation)
+                return
+            }
+        }
+        resolvingLink = link
+        let target = link.target
+        linkResolution = Task { [weak self] in
+            let result: Result<FfiAgentLinkDisposition, Error>
+            do { result = .success(try await resolve(target)) } catch { result = .failure(error) }
+            guard let self, !Task.isCancelled, generation == self.linkGeneration, epoch == self.identityEpoch else { return }
+            self.resolvingLink = nil
+            self.linkResolution = nil
+            self.apply(result, to: pending, generation: generation)
+        }
+    }
+
+    /// Try again on a retryable notice: resolves the same link again.
+    func retryAgentLink(_ notice: AgentLinkNotice) {
+        guard let retry = notice.retry, agentLinkNotice?.id == notice.id else { return }
+        open(retry.link, push: retry.push)
+    }
+
+    /// The workspace showed the notice.
+    func dismissAgentLinkNotice(_ notice: AgentLinkNotice) {
+        if agentLinkNotice?.id == notice.id { agentLinkNotice = nil }
+    }
+
+    /// Drops any link still being resolved, its pending thread and its notice, and returns the
+    /// next generation.
+    @discardableResult
+    private func supersedeLinks() -> UInt64 {
+        linkGeneration &+= 1
+        linkResolution?.cancel()
+        linkResolution = nil
+        resolvingLink = nil
+        pendingThreadLink = nil
+        agentLinkNotice = nil
+        return linkGeneration
+    }
+
+    private func apply(_ result: Result<FfiAgentLinkDisposition, Error>, to pending: PendingThreadLink, generation: UInt64) {
+        switch result {
+        case let .success(disposition):
+            switch disposition {
+            case let .live(live):
+                let link = ThreadLink(environmentId: live.environmentId, threadId: live.threadId, taskId: live.taskId,
+                                      agentId: live.agentId, attemptId: pending.link.attemptId)
+                follow(PendingThreadLink(link: link, push: pending.push), disposition: disposition)
+            case .notTaskAgent:
+                follow(pending, disposition: disposition)
+            case let .history(history):
+                agentLinkNotice = .history(history, id: generation, push: pending.push)
+            case let .revoked(revocation):
+                pendingThreadLink = nil
+                agentLinkNotice = .revoked(revocation, id: generation)
+            }
+        case let .failure(error):
+            agentLinkNotice = .error(error, link: pending, id: generation)
+        }
+    }
+
+    /// Opens a link Hub resolved `Live`, or a bare one. Rust (`ConnSession.followAgentLink`)
+    /// decides: this store keeps it only for its already known environment; any other opens in
+    /// its environment's own scope, which never wakes an Instance.
+    private func follow(_ pending: PendingThreadLink, disposition: FfiAgentLinkDisposition) {
+        let link = pending.link
         if let child = linkedStore(for: link.environmentId) {
             // Tries again if that environment's last attempt failed.
-            _ = child.session?.openLink(environmentId: link.environmentId)
+            if child.session?.followAgentLink(environmentId: link.environmentId, disposition: disposition) != .held {
+                pendingThreadLink = pending
+            }
             return
         }
-        if session?.openLink(environmentId: link.environmentId) == .here { return }
+        switch session?.followAgentLink(environmentId: link.environmentId, disposition: disposition) {
+        case .held?: return
+        case .here?: pendingThreadLink = pending; return
+        case .elsewhere?, nil: pendingThreadLink = pending
+        }
         guard scope.isEmpty else { return }
         let child = CoreStore(scope: link.environmentId, publications: publications)
         child.fleetID = link.environmentId
         child.isOrbitInstance = true
         child.onThreadActivity = { [weak self] in self?.scheduleDemandRefresh() }
         registerLinked(child)
-        child.session?.connectEnvironment(environmentId: link.environmentId)
+        _ = child.session?.connectAgentLink(environmentId: link.environmentId, disposition: disposition)
         scheduleDemandRefresh()
     }
 
@@ -1380,9 +1485,9 @@ final class CoreStore {
     }
 
     /// Hands the pending link to the workspace once.
-    func consumePendingLink() -> ThreadLink? {
-        defer { pendingLink = nil }
-        return pendingLink
+    func consumePendingLink() -> PendingThreadLink? {
+        defer { pendingThreadLink = nil }
+        return pendingThreadLink
     }
 
     // MARK: - Session events
@@ -1466,6 +1571,8 @@ final class CoreStore {
             session?.resetProjectIdentity()
             projectIdentityConnection = nil
             endProjectIconEdits()
+            // A link the old account or server was resolving, or showed, is not this one's.
+            supersedeLinks()
             imageThumbnails.clear()
             discardComposerDrafts()
             coldLaunchSession = nil

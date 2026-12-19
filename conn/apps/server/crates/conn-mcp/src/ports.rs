@@ -25,10 +25,58 @@ pub enum ClaimCheck {
     HeldBy(Option<String>),
 }
 
+/// Whose annotations a call sees and acts on.
+///
+/// An annotation with a `source_thread_id` or a `source_draft_id` belongs to that thread or
+/// draft only. A legacy annotation with neither belongs to no one, and every thread of its
+/// project sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AnnotationViewer {
+    /// The user, from a client: every annotation of the project.
+    User,
+    /// A thread: the annotations it owns, and the ownerless ones.
+    Thread(String),
+}
+
+impl AnnotationViewer {
+    /// The viewer of a claim by `caller_thread_id`: that thread, or the user without one.
+    #[must_use]
+    pub fn of_caller(caller_thread_id: Option<&str>) -> Self {
+        caller_thread_id.map_or(Self::User, |thread| Self::Thread(thread.to_owned()))
+    }
+
+    /// Whether this viewer sees an annotation with these owners.
+    #[must_use]
+    pub fn sees(&self, source_thread_id: Option<&str>, source_draft_id: Option<&str>) -> bool {
+        match self {
+            Self::User => true,
+            Self::Thread(thread) => match source_thread_id {
+                Some(owner) => owner == thread,
+                None => source_draft_id.is_none(),
+            },
+        }
+    }
+
+    /// The thread, for a SQL filter: `None` for the user, who sees every row.
+    #[must_use]
+    pub fn thread(&self) -> Option<&str> {
+        match self {
+            Self::User => None,
+            Self::Thread(thread) => Some(thread),
+        }
+    }
+}
+
 /// Annotation store operations used by `/mcp` tools (`annotations_*`).
 pub trait AnnotationsPort: Send + Sync {
-    fn list(&self, project_id: &str) -> BoxFuture<'_, Result<Value, String>>;
+    /// The project's annotations that `viewer` sees.
+    fn list(
+        &self,
+        project_id: &str,
+        viewer: &AnnotationViewer,
+    ) -> BoxFuture<'_, Result<Value, String>>;
     /// Claims a `todo` annotation, by id or the oldest waiting one, for `caller_thread_id`.
+    /// The caller sees and claims only the annotations it owns and the ownerless ones.
     fn claim(
         &self,
         project_id: &str,
@@ -46,6 +94,7 @@ pub trait AnnotationsPort: Send + Sync {
         id: String,
         summary: Option<String>,
         check: ClaimCheck,
+        viewer: &AnnotationViewer,
     ) -> BoxFuture<'_, Result<Value, String>>;
     fn release(
         &self,
@@ -54,6 +103,7 @@ pub trait AnnotationsPort: Send + Sync {
         summary: Option<String>,
         question: bool,
         check: ClaimCheck,
+        viewer: &AnnotationViewer,
     ) -> BoxFuture<'_, Result<Value, String>>;
 }
 
