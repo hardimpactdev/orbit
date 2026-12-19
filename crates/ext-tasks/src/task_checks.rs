@@ -5,10 +5,14 @@
 //! verification of the candidate, an unchanged-commit refusal that ran nothing, or an error. Each check Operation
 //! settles one row. A settlement with no recorded Operation keeps at most one row per handoff, kind and commit, so a
 //! replay never adds a second.
+//!
+//! A failed command run also keeps its failure class. It is `setup` only when the node sent a valid structured report of
+//! `monorepo/task-check.sh` declaring a setup failure, never from the exit status alone: any other command exiting 2 is
+//! an ordinary `check` failure. The report itself is kept bounded and redacted, as the node sent it ([`CheckReport`]).
 
 use chrono::Utc;
 use orbit_extension::HostResult;
-use orbit_proto::instance_check::{Checked, Commit};
+use orbit_proto::instance_check::{CheckReport, Checked, Commit};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -51,6 +55,15 @@ pub(crate) struct Run {
     pub refusal: Option<&'static str>,
 }
 
+/// The valid setup-failure report of `checked`, if it has one: the node's structured report declares a setup failure
+/// that agrees with the command's status.
+pub(crate) fn setup_failure(checked: &Checked) -> Option<&CheckReport> {
+    checked
+        .report
+        .as_ref()
+        .filter(|report| report.is_setup_failure(checked.exit_code))
+}
+
 /// One check settlement as it is kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Settlement {
@@ -58,12 +71,17 @@ pub(crate) struct Settlement {
     status: &'static str,
     exit_code: Option<i64>,
     summary: String,
+    /// `check` or `setup` for a failed run, else `None`.
+    failure: Option<&'static str>,
+    /// The bounded, redacted report as JSON, for a command run that sent one.
+    report: Option<String>,
 }
 
 impl Settlement {
     /// `passed` and `failed` ran the command or the verification, `refused` ran nothing, `unverified` means the node
     /// found no clean candidate at the commit, and `error` means the check could not run.
     pub(crate) fn of(run: Run, result: &HostResult<Checked>) -> Self {
+        let mut failure = None;
         let (status, exit_code, summary) = match (run.refusal, result) {
             (Some(reason), _) => ("refused", None, reason.to_owned()),
             (None, Ok(Checked { exit_code: 0, .. })) => (
@@ -77,11 +95,20 @@ impl Settlement {
                     }
                 },
             ),
-            (None, Ok(Checked { exit_code, .. })) => (
-                "failed",
-                Some(*exit_code),
-                format!("The Project check exited with code {exit_code}."),
-            ),
+            (None, Ok(checked)) => {
+                let exit_code = checked.exit_code;
+                let summary = if let Some(report) = setup_failure(checked) {
+                    failure = Some("setup");
+                    format!(
+                        "The Project check could not set up: exit code {exit_code}, {} setup and {} check failures.",
+                        report.failures.setup, report.failures.check
+                    )
+                } else {
+                    failure = Some("check");
+                    format!("The Project check exited with code {exit_code}.")
+                };
+                ("failed", Some(exit_code), summary)
+            }
             (None, Err(error)) => (
                 if error.code == CANDIDATE_UNAVAILABLE {
                     "unverified"
@@ -95,11 +122,24 @@ impl Settlement {
                 ),
             ),
         };
+        // Only a command run that was not refused keeps its report; a report this side cannot write keeps none.
+        let report = match (run.refusal, result) {
+            (
+                None,
+                Ok(Checked {
+                    report: Some(report),
+                    ..
+                }),
+            ) => serde_json::to_string(&report.clone().bounded()).ok(),
+            _ => None,
+        };
         Self {
             kind: run.kind,
             status,
             exit_code,
             summary,
+            failure,
+            report,
         }
     }
 }
@@ -116,14 +156,16 @@ pub(crate) async fn record(
 ) -> HostResult<()> {
     let query = if operation.is_some() {
         "INSERT INTO task_checks
-            (task_id, work_id, handoff_id, operation_id, kind, commit_sha, status, exit_code, safe_summary, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+            (task_id, work_id, handoff_id, operation_id, kind, commit_sha, status, exit_code, safe_summary, created_at,
+             failure, report)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT DO NOTHING"
     } else {
         // A settlement without its Operation repeats one already kept for this delivery and commit.
         "INSERT INTO task_checks
-            (task_id, work_id, handoff_id, operation_id, kind, commit_sha, status, exit_code, safe_summary, created_at)
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+            (task_id, work_id, handoff_id, operation_id, kind, commit_sha, status, exit_code, safe_summary, created_at,
+             failure, report)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12
          WHERE NOT EXISTS (SELECT 1 FROM task_checks
                            WHERE task_id = ?1 AND handoff_id = ?3 AND kind = ?5 AND commit_sha = ?6)
          ON CONFLICT DO NOTHING"
@@ -139,6 +181,8 @@ pub(crate) async fn record(
         .bind(settlement.exit_code)
         .bind(&settlement.summary)
         .bind(ts(Utc::now()))
+        .bind(settlement.failure)
+        .bind(settlement.report.as_deref())
         .statement()
         .await
         .map_err(crate::database_error)?;

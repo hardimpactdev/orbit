@@ -4,7 +4,8 @@
 //! 1. Resolve the workspace and the application folder physically; the folder must be inside the workspace.
 //! 2. Read the checkout: the delivery's commit at HEAD, on its branch when the order names one, with a clean work tree.
 //! 3. On a merge round, the candidate must be a new commit holding both the prior PR head and the pinned base.
-//! 4. Run the Project command, if any, as the task agent's account.
+//! 4. Run the Project command, if any, as the task agent's account. When it is exactly `monorepo/task-check.sh`, it also
+//!    writes its structured report to a temporary file the platform provides, which is read back, bounded, and removed.
 //! 5. Read the checkout again: a command that exited 0 but changed it fails the check.
 //!
 //! A checkout that differs is the task agent's to fix: a failed check (`exit_code: 1`) that says what differs. A step that
@@ -12,7 +13,10 @@
 //! does not ask the task agent to repair the host.
 
 use orbit_proto::ActionError;
-use orbit_proto::instance_check::{Check, Checked, Commit, MergeRound};
+use orbit_proto::instance_check::{Check, CheckReport, Checked, Commit, MergeRound};
+
+/// The script whose structured report a check reads back, as the Project command names it.
+pub const REPORTING_COMMANDS: [&str; 2] = ["monorepo/task-check.sh", "./monorepo/task-check.sh"];
 
 /// The most output an answer carries, from the end.
 pub const OUTPUT_BYTES: usize = 16 * 1024;
@@ -96,6 +100,53 @@ pub trait Steps {
     fn checkpoint(&self) -> Result<(), ActionError> {
         Ok(())
     }
+    /// A new, empty file outside the checkout that the command's account may write, for its report. `None` when the
+    /// platform keeps no report, and the command then runs unchanged.
+    fn report_file(&self) -> Result<Option<String>, ActionError> {
+        Ok(None)
+    }
+    /// At most [`orbit_proto::instance_check::REPORT_BYTES`] + 1 bytes of the report file, `None` when it cannot be read.
+    fn read_report(&self, _path: &str) -> Option<Vec<u8>> {
+        None
+    }
+    /// Removes the report file, as well as it can.
+    fn remove_report(&self, _path: &str) {}
+}
+
+/// Whether `command` is the task check script alone, with no argument of its own, so a report flag may be added.
+pub fn reports(command: &str) -> bool {
+    REPORTING_COMMANDS.contains(&command.trim())
+}
+
+/// Runs `command`, with `--report` to a temporary file when it is the task check script and the platform provides
+/// one; then the report read back, when it agrees with the command's status. The file goes in every case.
+fn run_command(
+    steps: &dyn Steps,
+    folder: &str,
+    command: &str,
+) -> Result<(i64, Vec<u8>, Option<CheckReport>), ActionError> {
+    if !reports(command) {
+        let (code, output) = steps.run(folder, command)?;
+        return Ok((code, output, None));
+    }
+    let Some(path) = steps.report_file()? else {
+        let (code, output) = steps.run(folder, command)?;
+        return Ok((code, output, None));
+    };
+    let ran = steps.run(
+        folder,
+        &format!("{} --report {}", command.trim(), quoted(&path)),
+    );
+    let raw = ran.as_ref().ok().and_then(|_| steps.read_report(&path));
+    steps.remove_report(&path);
+    let (code, output) = ran?;
+    let report = raw.and_then(|raw| CheckReport::parse(&raw, code));
+    Ok((code, output, report))
+}
+
+/// `text` as one single-quoted shell word.
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
 }
 
 /// The order's branch, validated.
@@ -130,6 +181,7 @@ pub fn check(steps: &dyn Steps, order: &Check) -> Result<Checked, ActionError> {
         return Ok(Checked {
             exit_code: 1,
             output: output_text(text.as_bytes()),
+            report: None,
         });
     }
     if let Some(round) = &order.merge_round
@@ -139,21 +191,30 @@ pub fn check(steps: &dyn Steps, order: &Check) -> Result<Checked, ActionError> {
         return Ok(Checked {
             exit_code: 1,
             output: MERGE_ROUND_REFUSED.into(),
+            report: None,
         });
     }
     steps.checkpoint()?;
-    let (exit_code, output) = match &order.command {
-        Some(command) => steps.run(&folder, command)?,
-        None => (0, Vec::new()),
+    let (exit_code, output, report) = match &order.command {
+        Some(command) => run_command(steps, &folder, command)?,
+        None => (0, Vec::new(), None),
     };
     steps.checkpoint()?;
     let after = steps.read()?.drift(commit, branch);
-    Ok(finish(exit_code, output, &after))
+    Ok(finish(exit_code, output, report, &after))
 }
 
-/// The answer: the command's status and output, failed and with what changed appended when it left the checkout
-/// changed.
-fn finish(mut exit_code: i64, mut output: Vec<u8>, after: &[String]) -> Checked {
+/// The answer: the command's status, output and report, failed and with what changed appended when it left the
+/// checkout changed. A setup-failure report keeps its status: the setup failure, not the change, is the verdict.
+fn finish(
+    mut exit_code: i64,
+    mut output: Vec<u8>,
+    report: Option<CheckReport>,
+    after: &[String],
+) -> Checked {
+    let setup_failure = report
+        .as_ref()
+        .filter(|report| report.is_setup_failure(exit_code));
     if !after.is_empty() {
         let heading = if exit_code == 0 {
             exit_code = 1;
@@ -163,9 +224,15 @@ fn finish(mut exit_code: i64, mut output: Vec<u8>, after: &[String]) -> Checked 
         };
         output.extend(format!("\n{heading}\n{}\n", after.join("\n")).into_bytes());
     }
+    if let Some(report) = setup_failure {
+        exit_code = report.exit_code;
+    }
+    // A report that no longer agrees with the answer's status says nothing the Gateway may act on.
+    let report = report.filter(|report| report.exit_code == exit_code);
     Checked {
         exit_code,
         output: output_text(&output),
+        report,
     }
 }
 
@@ -216,6 +283,7 @@ mod tests {
 
     use orbit_proto::ActionError;
     use orbit_proto::instance_check::{Check, Checked, Commit, MergeRound};
+    use orbit_proto::instance_check::{CheckStatus, REPORT_BYTES};
     use serde_json::json;
 
     use super::{
@@ -240,6 +308,12 @@ mod tests {
         merged: Result<bool, &'static str>,
         ran: Result<(i64, Vec<u8>), &'static str>,
         calls: RefCell<Vec<&'static str>>,
+        /// The commands that ran.
+        commands: RefCell<Vec<String>>,
+        /// The report file the platform provides, and what the command leaves in it.
+        report: Option<(&'static str, Vec<u8>)>,
+        /// The report files still on disk.
+        files: RefCell<Vec<String>>,
     }
 
     impl Fake {
@@ -250,6 +324,9 @@ mod tests {
                 merged: Ok(true),
                 ran: Ok((0, b"ok\n".to_vec())),
                 calls: RefCell::default(),
+                commands: RefCell::default(),
+                report: None,
+                files: RefCell::default(),
             }
         }
     }
@@ -271,13 +348,52 @@ mod tests {
             self.merged
                 .map_err(|code| ActionError::coded(code, "merged"))
         }
-        fn run(&self, folder: &str, _: &str) -> Result<(i64, Vec<u8>), ActionError> {
+        fn run(&self, folder: &str, command: &str) -> Result<(i64, Vec<u8>), ActionError> {
             assert_eq!(folder, self.folder.1);
             self.calls.borrow_mut().push("run");
+            self.commands.borrow_mut().push(command.to_owned());
             self.ran
                 .clone()
                 .map_err(|code| ActionError::coded(code, "run"))
         }
+        fn report_file(&self) -> Result<Option<String>, ActionError> {
+            self.calls.borrow_mut().push("report_file");
+            Ok(self.report.as_ref().map(|(path, _)| {
+                self.files.borrow_mut().push((*path).to_owned());
+                (*path).to_owned()
+            }))
+        }
+        fn read_report(&self, path: &str) -> Option<Vec<u8>> {
+            self.calls.borrow_mut().push("read_report");
+            let (expected, raw) = self.report.as_ref()?;
+            assert_eq!(path, *expected);
+            Some(raw.clone())
+        }
+        fn remove_report(&self, path: &str) {
+            self.calls.borrow_mut().push("remove_report");
+            self.files.borrow_mut().retain(|file| file != path);
+        }
+    }
+
+    fn report_json(status: &str, exit_code: i64) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "head": HEAD,
+            "status": status,
+            "exit_code": exit_code,
+            "failures": {"check": 0, "setup": i64::from(status == "setup_failure")},
+            "steps": [{"group": "task-check", "step": "setup", "result": "failed", "failure": "setup",
+                       "message": "cannot start cargo: SECRET=hunter2", "command": "cargo test"}],
+        }))
+        .unwrap()
+    }
+
+    fn reporting(command: &str, ran: (i64, &[u8]), raw: Vec<u8>) -> (Fake, Check) {
+        let mut fake = Fake::new(clean(), clean());
+        fake.ran = Ok((ran.0, ran.1.to_vec()));
+        fake.report = Some(("/tmp/orbit-check-report.abc", raw));
+        let mut order = order(None);
+        order.command = Some(command.into());
+        (fake, order)
     }
 
     fn order(branch: Option<&str>) -> Check {
@@ -466,5 +582,120 @@ mod tests {
         let answer = checked(&flood, &order(None));
         assert_eq!(answer.output.len(), OUTPUT_BYTES);
         assert!(answer.output.ends_with("untracked: artifact\n"));
+    }
+
+    #[test]
+    fn task_check_reads_bounded_report_and_cleans_temp_file() {
+        for command in ["monorepo/task-check.sh", "./monorepo/task-check.sh"] {
+            let (fake, order) = reporting(
+                command,
+                (2, b"setup failed\n"),
+                report_json("setup_failure", 2),
+            );
+            let answer = checked(&fake, &order);
+            assert_eq!(answer.exit_code, 2);
+            let report = answer.report.expect("the report");
+            assert_eq!(report.status, CheckStatus::SetupFailure);
+            assert_eq!(report.failures.setup, 1);
+            assert_eq!(report.steps.len(), 1);
+            let wire = serde_json::to_string(&report).unwrap();
+            assert!(
+                !wire.contains("hunter2") && !wire.contains("cargo test"),
+                "{wire}"
+            );
+            assert_eq!(
+                *fake.commands.borrow(),
+                [format!("{command} --report '/tmp/orbit-check-report.abc'")]
+            );
+            assert!(fake.files.borrow().is_empty(), "the report file is removed");
+        }
+        // An oversized, unreadable or disagreeing report is dropped, and the file still goes.
+        for (raw, code) in [
+            (vec![b' '; REPORT_BYTES + 1], 2),
+            (b"{".to_vec(), 2),
+            (report_json("setup_failure", 2), 1),
+        ] {
+            let (fake, order) = reporting("monorepo/task-check.sh", (code, b""), raw);
+            let answer = checked(&fake, &order);
+            assert_eq!((answer.exit_code, answer.report), (code, None));
+            assert!(fake.files.borrow().is_empty());
+        }
+        // A run the host could not finish is an error, and the file still goes.
+        let (mut fake, order) = reporting("monorepo/task-check.sh", (0, b""), Vec::new());
+        fake.ran = Err("instance.exec_failed");
+        assert_eq!(
+            check(&fake, &order).unwrap_err().code(),
+            "instance.exec_failed"
+        );
+        assert!(fake.files.borrow().is_empty());
+        assert!(!fake.calls.borrow().contains(&"read_report"));
+    }
+
+    #[test]
+    fn task_check_leaves_arbitrary_commands_unchanged_without_report_flag() {
+        for command in [
+            "true",
+            "cargo test",
+            "monorepo/task-check.sh --plan",
+            "monorepo/task-check.sh --report x.json",
+            "cd .. && monorepo/task-check.sh",
+            "bash monorepo/task-check.sh",
+        ] {
+            let (fake, order) =
+                reporting(command, (2, b"usage\n"), report_json("setup_failure", 2));
+            let answer = checked(&fake, &order);
+            assert_eq!((answer.exit_code, answer.report), (2, None), "{command}");
+            assert_eq!(*fake.commands.borrow(), [command.to_owned()]);
+            assert!(!fake.calls.borrow().contains(&"report_file"), "{command}");
+        }
+        // A platform with no report file runs the script as configured.
+        let mut fake = Fake::new(clean(), clean());
+        fake.ran = Ok((2, Vec::new()));
+        let mut order = order(None);
+        order.command = Some("monorepo/task-check.sh".into());
+        let answer = checked(&fake, &order);
+        assert_eq!((answer.exit_code, answer.report), (2, None));
+        assert_eq!(*fake.commands.borrow(), ["monorepo/task-check.sh"]);
+    }
+
+    #[test]
+    fn setup_failure_report_wins_over_exit_code_rewrite() {
+        let mut dirty = clean();
+        dirty.changed = 1;
+        dirty.paths = vec!["untracked: target-cache".into()];
+        let (mut fake, order) = reporting(
+            "monorepo/task-check.sh",
+            (2, b"no toolchain\n"),
+            report_json("setup_failure", 2),
+        );
+        fake.reads = RefCell::new(vec![dirty.clone(), clean()]);
+        let answer = checked(&fake, &order);
+        assert_eq!(answer.exit_code, 2, "the setup failure stays the verdict");
+        assert!(answer.report.as_ref().unwrap().is_setup_failure(2));
+        assert!(answer.output.contains(AFTER_FAIL_HEADING));
+
+        // A passing report whose run changed the checkout fails as before, and its report no longer applies.
+        let (mut fake, order) = reporting(
+            "monorepo/task-check.sh",
+            (0, b"ok\n"),
+            report_json("passed", 0),
+        );
+        fake.reads = RefCell::new(vec![dirty, clean()]);
+        let answer = checked(&fake, &order);
+        assert_eq!((answer.exit_code, answer.report), (1, None));
+        assert!(answer.output.contains(AFTER_PASS_HEADING));
+
+        // A refusal before the command ran carries no report: an ordinary failure.
+        let mut other = clean();
+        other.head = Some("f".repeat(40));
+        let (mut fake, order) = reporting(
+            "monorepo/task-check.sh",
+            (2, b""),
+            report_json("setup_failure", 2),
+        );
+        fake.reads = RefCell::new(vec![clean(), other]);
+        let answer = checked(&fake, &order);
+        assert_eq!((answer.exit_code, answer.report), (1, None));
+        assert!(fake.commands.borrow().is_empty());
     }
 }
