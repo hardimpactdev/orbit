@@ -650,23 +650,11 @@ async fn live_nats_tasks_publication_uses_exact_reviewed_branch_and_publishes_ev
         let published = publication_result(&app, &s, &adopted).await;
         assert_eq!(published["pull_request"]["number"], 42, "{published}");
         assert_eq!(published["status"], "waiting_for_review");
-        // task:complete finds the approval published and publishes nothing again.
+        // Published and only waiting, it parks; nothing publishes the same commit again.
         let synced = last_op("tasks.sync").await.unwrap().id;
-        let (status, release) = call(
-            &s,
-            axum::http::Method::POST,
-            &format!("{T}/{adopted}/complete"),
-            None,
-        )
-        .await;
-        assert_eq!(status, axum::http::StatusCode::ACCEPTED, "{release}");
-        let done = lifecycle_done(&app, &release["data"], "tasks.cancel").await;
-        assert_eq!(
-            done.status,
-            orbit_extension::OperationStatus::Succeeded,
-            "{done:?}"
-        );
+        parked(&app, i64::try_from(instance).unwrap()).await;
         assert_eq!(last_op("tasks.sync").await.unwrap().id, synced);
+        assert_eq!(show(&s, &adopted).await["status"], "waiting_for_review");
         assert_eq!(show(&s, &adopted).await["pull_request"]["number"], 42);
 
         let (drifted, instance, branch) = checked_task(&app, &s, project, &git.candidate).await;

@@ -2784,6 +2784,17 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
             let mut approval = observation("review", Event::TurnFinished { run_id: review_run.into() });
             approval.thread_id = format!("reviewer-{instance}");
             let before_review = PULLS.load(Ordering::SeqCst);
+            if ending == "complete" {
+                // Every approval publishes; this fixture records the approved commit's pull request first, so the
+                // approval finds it published, starts no export and the fixture only needs Conn and the node.
+                db::sql("INSERT INTO task_publications (task_id, pull_request) VALUES (?1, ?2)")
+                    .unwrap()
+                    .bind(task.as_i64().unwrap())
+                    .bind(json!({"number": 1, "url": "https://github.com/acme/shop/pull/1", "commit": COMMIT}).to_string())
+                    .statement()
+                    .await
+                    .unwrap();
+            }
             crate::api::tests::finish_run(NODE, &approval, review_run, ReceiptFile::Present(json!({
                 "commit": COMMIT, "verdict": "approved", "blocking_findings": [],
                 "title": "Fix checkout", "body": "The check passed."
@@ -2792,14 +2803,6 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                 // The reviewer's run ended, then its handoff at work_settled: one pull each.
                 assert_eq!(PULLS.load(Ordering::SeqCst), before_review + 2);
                 assert_eq!(show(&s, task).await["status"], "waiting_for_review");
-                // Start teardown with an already-published review so this fixture only needs Conn and the node.
-                db::sql("INSERT INTO task_publications (task_id, pull_request) VALUES (?1, ?2)")
-                    .unwrap()
-                    .bind(task.as_i64().unwrap())
-                    .bind(json!({"number": 1, "url": "https://github.com/acme/shop/pull/1", "commit": COMMIT}).to_string())
-                    .statement()
-                    .await
-                    .unwrap();
             } else {
                 // The reviewer's run ended (one pull), then the approval refreshed both agents.
                 assert_eq!(PULLS.load(Ordering::SeqCst), before_review + 3);
