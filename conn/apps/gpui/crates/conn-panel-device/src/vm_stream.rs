@@ -18,7 +18,11 @@
 //!   zero-copy decoder into `420f` `IOSurface` frames that the viewport paints as they are; a
 //!   recoverable decode error (such as `kVTInvalidSessionErr` after the host slept) resets
 //!   the decoder, waits for the next IDR and asks for one. Only deltas are dropped when the
-//!   decoder falls behind: an `avcC` or IDR waits for room.
+//!   decoder falls behind: an `avcC` or IDR waits for room. Each frame carries the epoch of
+//!   the `config` it was sent under ([`VmFrame`]): the viewport drops frames older than its
+//!   configuration and sends no input until a frame of the current epoch is on screen
+//!   ([`is_stale_frame`], [`input_epoch`]), so a click never lands on a layout it was not
+//!   aimed at.
 //! - **Display size.** Always 2× Retina. [`VmDisplayMode::Dynamic`] asks the helper for a
 //!   display the size of the viewport ([`dynamic_size`]), so the Mac lays out its desktop for
 //!   the panel; [`VmDisplayMode::Fit`] streams the Mac's own display and fits it in.
@@ -35,7 +39,7 @@ use conn_client::screen::{
     ScreenClientMessage, ScreenCommandSender, ScreenDisplayMode, ScreenServerMessage,
     ScreenStatusResponse, ScreenTag, ScreenTccStatus, mods,
 };
-use conn_video::{SurfaceFrameSlot, VideoToolboxDecoder};
+use conn_video::{SurfaceFrame, VideoToolboxDecoder};
 use gpui_kit::Keystroke;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::AbortHandle;
@@ -101,10 +105,24 @@ pub(super) fn is_resize(last: Option<(u32, u32)>, next: (u32, u32)) -> bool {
 
 /// The `configure` for `mode`: Dynamic sizes the display to `viewport` (logical points) at 2×;
 /// Fit asks for the fixed display at 2×. Dynamic without a viewport yet sends nothing.
+///
+/// Only the controller may change the Mac's display (the server drops it from anyone else),
+/// so without `control` this asks only for Fit's 2× encoding and leaves the display alone.
 pub(super) fn configure_message(
     mode: VmDisplayMode,
     viewport: Option<(u32, u32)>,
+    control: bool,
 ) -> Option<ScreenClientMessage> {
+    if !control {
+        return Some(ScreenClientMessage::Configure {
+            max_width: Some(FIT_RETINA_SIZE.0),
+            max_height: Some(FIT_RETINA_SIZE.1),
+            fps: None,
+            mode: None,
+            logical_width: None,
+            logical_height: None,
+        });
+    }
     match mode {
         VmDisplayMode::Dynamic => {
             let (width, height) = viewport?;
@@ -247,6 +265,44 @@ impl VmConfig {
     }
 }
 
+/// A decoded frame and the epoch of the `config` it was sent under.
+#[derive(Debug)]
+pub(super) struct VmFrame {
+    pub(super) epoch: u64,
+    pub(super) frame: SurfaceFrame,
+}
+
+/// The newest decoded frame. Storing replaces a frame the panel has not taken, so a slow
+/// panel drops stale frames (their buffers go back to the decoder's pool) instead of queueing.
+#[derive(Debug, Default)]
+pub(super) struct VmFrameSlot(Mutex<Option<VmFrame>>);
+
+impl VmFrameSlot {
+    fn store(&self, frame: VmFrame) {
+        if let Ok(mut guard) = self.0.lock() {
+            *guard = Some(frame);
+        }
+    }
+
+    /// Takes the newest frame, leaving the slot empty.
+    pub(super) fn take(&self) -> Option<VmFrame> {
+        self.0.lock().ok().and_then(|mut guard| guard.take())
+    }
+}
+
+/// Whether a frame of `frame_epoch` came from before the panel's `config`: a late frame of an
+/// older layout, dropped. A frame ahead of the `config` (its event not handled yet) is shown.
+pub(super) fn is_stale_frame(frame_epoch: u64, config: Option<&VmConfig>) -> bool {
+    config.is_some_and(|config| frame_epoch < config.epoch)
+}
+
+/// The epoch input is sent with: the `config`'s, once the frame on screen is of that epoch.
+/// Until then the user sees another layout than the one input would land on, so none is sent.
+pub(super) fn input_epoch(config: Option<&VmConfig>, shown_epoch: Option<u64>) -> Option<u64> {
+    let config = config?;
+    (shown_epoch == Some(config.epoch)).then_some(config.epoch)
+}
+
 /// The newest `hello`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct VmHello {
@@ -358,14 +414,14 @@ impl Drop for VmStreamHandle {
 
 /// What the panel reads from a session.
 pub(super) struct VmStreamReceivers {
-    pub(super) surface_slot: Arc<SurfaceFrameSlot>,
+    pub(super) surface_slot: Arc<VmFrameSlot>,
     pub(super) frame_wake_rx: mpsc::Receiver<()>,
     pub(super) events_rx: mpsc::Receiver<VmEvent>,
 }
 
 /// Starts the session for `target` on its connection's runtime.
 pub(super) fn start_vm_stream(target: &ScreenCandidate) -> (VmStreamHandle, VmStreamReceivers) {
-    let surface_slot = Arc::new(SurfaceFrameSlot::default());
+    let surface_slot = Arc::new(VmFrameSlot::default());
     let (frame_wake_tx, frame_wake_rx) = mpsc::channel(1);
     let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE);
     let commands = Arc::new(Mutex::new(None));
@@ -404,7 +460,7 @@ struct Session {
     commands: Arc<Mutex<Option<ScreenCommandSender>>>,
     cancel: Arc<AtomicBool>,
     wake: Arc<Notify>,
-    surface_slot: Arc<SurfaceFrameSlot>,
+    surface_slot: Arc<VmFrameSlot>,
     frame_wake_tx: mpsc::Sender<()>,
     events_tx: mpsc::Sender<VmEvent>,
 }
@@ -493,7 +549,9 @@ impl Session {
         mut events: mpsc::Receiver<ScreenClientEvent>,
         commands: ScreenCommandSender,
     ) -> conn_client::screen::ScreenCloseReason {
-        let (video_tx, mut video_rx) = mpsc::channel::<(ScreenTag, Vec<u8>)>(DECODE_QUEUE);
+        // A frame left from the previous socket belongs to another epoch numbering.
+        let _ = self.surface_slot.take();
+        let (video_tx, mut video_rx) = mpsc::channel::<(ScreenTag, Vec<u8>, u64)>(DECODE_QUEUE);
         let decoder = DecodeWorker {
             slot: Arc::clone(&self.surface_slot),
             wake: self.frame_wake_tx.clone(),
@@ -503,6 +561,8 @@ impl Session {
         };
         let worker = tokio::task::spawn_blocking(move || decoder.run(&mut video_rx));
         let mut skipping_deltas = false;
+        // The epoch of the newest `config`: video that follows it on the socket is of it.
+        let mut epoch = 0;
         let reason = loop {
             let Some(event) = events.recv().await else {
                 break conn_client::screen::ScreenCloseReason {
@@ -519,7 +579,7 @@ impl Session {
                     if matches!(tag, ScreenTag::KeyFrame | ScreenTag::AvcConfig) {
                         skipping_deltas = false;
                     }
-                    let item = (tag, payload.to_vec());
+                    let item = (tag, payload.to_vec(), epoch);
                     let sent = if tag == ScreenTag::DeltaFrame {
                         match video_tx.try_send(item) {
                             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -541,7 +601,12 @@ impl Session {
                         };
                     }
                 }
-                ScreenClientEvent::Control(message) => self.control(message),
+                ScreenClientEvent::Control(message) => {
+                    if let ScreenServerMessage::Config { epoch: next, .. } = &message {
+                        epoch = *next;
+                    }
+                    self.control(message);
+                }
             }
         };
         drop(video_tx);
@@ -599,7 +664,7 @@ impl Session {
 /// Owns the VideoToolbox decoder for one socket, on a blocking thread. Frames stay in the
 /// decoder's `IOSurface`s: the slot holds a retained buffer, never a copy.
 struct DecodeWorker {
-    slot: Arc<SurfaceFrameSlot>,
+    slot: Arc<VmFrameSlot>,
     wake: mpsc::Sender<()>,
     events: mpsc::Sender<VmEvent>,
     commands: ScreenCommandSender,
@@ -607,7 +672,7 @@ struct DecodeWorker {
 }
 
 impl DecodeWorker {
-    fn run(self, video: &mut mpsc::Receiver<(ScreenTag, Vec<u8>)>) {
+    fn run(self, video: &mut mpsc::Receiver<(ScreenTag, Vec<u8>, u64)>) {
         let mut decoder: Option<VideoToolboxDecoder> = None;
         let mut config: Option<conn_client::device_hub::AvccConfig> = None;
         let mut awaiting_keyframe = true;
@@ -619,7 +684,7 @@ impl DecodeWorker {
             }
         };
         let mut record: Vec<u8> = Vec::new();
-        while let Some((tag, payload)) = video.blocking_recv() {
+        while let Some((tag, payload, epoch)) = video.blocking_recv() {
             if self.cancel.load(Ordering::Acquire) {
                 return;
             }
@@ -664,7 +729,7 @@ impl DecodeWorker {
                     match dec.decode_avcc_surface(&sample) {
                         Ok(Some(frame)) => {
                             awaiting_keyframe = false;
-                            self.slot.store(frame);
+                            self.slot.store(VmFrame { epoch, frame });
                             let _ = self.wake.try_send(());
                         }
                         Ok(None) => {
@@ -1066,7 +1131,7 @@ mod tests {
         );
 
         assert_eq!(
-            configure_message(VmDisplayMode::Dynamic, Some((1280, 760))),
+            configure_message(VmDisplayMode::Dynamic, Some((1280, 760)), true),
             Some(ScreenClientMessage::Configure {
                 max_width: Some(2560),
                 max_height: Some(1520),
@@ -1078,13 +1143,13 @@ mod tests {
             "Dynamic asks for the viewport at 2x"
         );
         assert_eq!(
-            configure_message(VmDisplayMode::Dynamic, None),
+            configure_message(VmDisplayMode::Dynamic, None, true),
             None,
             "Dynamic waits for the viewport's size"
         );
         assert!(
             matches!(
-                configure_message(VmDisplayMode::Fit, None),
+                configure_message(VmDisplayMode::Fit, None, true),
                 Some(ScreenClientMessage::Configure {
                     max_width: Some(2880),
                     max_height: Some(1800),
@@ -1095,10 +1160,75 @@ mod tests {
             ),
             "Fit asks for the fixed display at 2x"
         );
+        let encoding_only = Some(ScreenClientMessage::Configure {
+            max_width: Some(2880),
+            max_height: Some(1800),
+            fps: None,
+            mode: None,
+            logical_width: None,
+            logical_height: None,
+        });
+        for mode in [VmDisplayMode::Dynamic, VmDisplayMode::Fit] {
+            assert_eq!(
+                configure_message(mode, Some((1280, 760)), false),
+                encoding_only,
+                "without the control lease {mode:?} leaves the display alone"
+            );
+        }
         assert_eq!(
             VmDisplayMode::default(),
             VmDisplayMode::Dynamic,
             "Dynamic is the default"
+        );
+    }
+
+    #[test]
+    fn frames_and_input_follow_the_config_epoch() {
+        let config = |epoch| VmConfig {
+            epoch,
+            logical_width: 920,
+            logical_height: 1100,
+            encoded_width: 1840,
+            encoded_height: 2200,
+            mode: Some(ScreenDisplayMode::Dynamic),
+        };
+        assert!(
+            !is_stale_frame(1, None),
+            "before any config every frame is shown"
+        );
+        assert!(
+            is_stale_frame(2, Some(&config(3))),
+            "a late frame of an older layout is dropped"
+        );
+        assert!(
+            !is_stale_frame(3, Some(&config(3))),
+            "a frame of the current epoch is shown"
+        );
+        assert!(
+            !is_stale_frame(4, Some(&config(3))),
+            "a frame ahead of its config event is shown"
+        );
+
+        assert_eq!(input_epoch(None, Some(1)), None, "no config, no input");
+        assert_eq!(
+            input_epoch(Some(&config(3)), None),
+            None,
+            "no input before the first frame"
+        );
+        assert_eq!(
+            input_epoch(Some(&config(3)), Some(2)),
+            None,
+            "the old layout is still on screen: input would land on the new one"
+        );
+        assert_eq!(
+            input_epoch(Some(&config(3)), Some(4)),
+            None,
+            "a frame ahead of its config: wait for the config"
+        );
+        assert_eq!(
+            input_epoch(Some(&config(3)), Some(3)),
+            Some(3),
+            "screen and config agree"
         );
     }
 

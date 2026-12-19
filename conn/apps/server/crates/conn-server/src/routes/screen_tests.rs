@@ -448,6 +448,84 @@ async fn a_viewer_watches_but_its_input_never_reaches_the_helper() {
     assert_eq!(next_binary(&mut socket).await, b"\x03p");
 }
 
+/// `configure` fields that would change the Mac's display, from a client without the lease.
+fn display_changes() -> [ScreenClientMessage; 3] {
+    let configure = |mode, logical_width, logical_height| ScreenClientMessage::Configure {
+        max_width: Some(1840),
+        max_height: Some(2200),
+        fps: Some(60),
+        mode,
+        logical_width,
+        logical_height,
+    };
+    [
+        configure(Some(ScreenDisplayMode::Dynamic), Some(920), Some(1100)),
+        configure(Some(ScreenDisplayMode::Fixed), None, None),
+        configure(None, Some(920), Some(1100)),
+    ]
+}
+
+fn encoding_only() -> ScreenClientMessage {
+    ScreenClientMessage::Configure {
+        max_width: Some(1280),
+        max_height: Some(800),
+        fps: Some(30),
+        mode: None,
+        logical_width: None,
+        logical_height: None,
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_viewer_cannot_change_the_display_but_may_bound_the_encoding() {
+    let server = serve(Some(true)).await;
+    server.enable();
+    let mut helper = FakeHelper::listen(&server.socket_path());
+    let token = server.session(&["terminal:read"]);
+    let mut socket = open(&server, "", Some(&token)).await.unwrap();
+    assert!(!expect_start(&mut socket).await, "a viewer gets no control");
+    for message in display_changes() {
+        send(&mut socket, &message).await;
+    }
+    send(&mut socket, &encoding_only()).await;
+    // Messages arrive in order, so the encoding-only configure is the first the helper hears.
+    assert_eq!(
+        helper.recv().await,
+        encoding_only(),
+        "no display change from a viewer reaches the helper"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_operator_without_the_lease_cannot_change_the_display() {
+    let server = serve(Some(true)).await;
+    server.enable();
+    let mut helper = FakeHelper::listen(&server.socket_path());
+    let token = server.session(&["terminal:operate"]);
+    let mut first = open(&server, "", Some(&token)).await.unwrap();
+    assert_eq!(helper.recv().await, ScreenClientMessage::ReleaseAll);
+    assert!(expect_start(&mut first).await);
+    let mut second = open(&server, "", Some(&token)).await.unwrap();
+    assert_eq!(helper.recv().await, ScreenClientMessage::ReleaseAll);
+    assert_eq!(helper.recv().await, ScreenClientMessage::RequestKeyframe);
+    assert!(granted(&next_json(&mut second).await));
+    assert!(
+        !granted(&next_json(&mut first).await),
+        "the first lost the lease"
+    );
+    for message in display_changes() {
+        send(&mut first, &message).await;
+        assert!(matches!(
+            next_json(&mut first).await,
+            ScreenServerMessage::Error { code, .. } if code == "control_not_held"
+        ));
+    }
+    // The controller's own display change still goes through, and is the first the helper hears.
+    let [dynamic, ..] = display_changes();
+    send(&mut second, &dynamic).await;
+    assert_eq!(helper.recv().await, dynamic);
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn an_operator_controls_input_clipboard_and_video() {
     let server = serve(Some(true)).await;

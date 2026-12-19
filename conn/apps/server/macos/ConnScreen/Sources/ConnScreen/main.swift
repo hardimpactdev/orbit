@@ -104,6 +104,8 @@ final class SelfTest: VideoSink, @unchecked Sendable {
         }
     }
 
+    func pipelineDisplayWillChange() {} // The self-test sends no input.
+
     func pipelineSend(_ kind: Connection.Kind, frame: Data) {
         let payloadBytes = frame.count - ScreenProtocol.lengthPrefixBytes - 1
         switch kind {

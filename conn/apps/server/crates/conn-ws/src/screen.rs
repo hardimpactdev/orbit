@@ -385,19 +385,27 @@ pub enum ScreenClientMessage {
 }
 
 impl ScreenClientMessage {
-    /// Whether the message acts on the Mac (input or clipboard), so needs the control lease.
+    /// Whether the message acts on the Mac (input, clipboard, or a `configure` that changes
+    /// its display), so needs the control lease. A `configure` that only bounds the encoded
+    /// size or rate (`max_width`, `max_height`, `fps`) leaves the desktop alone and does not.
     #[must_use]
     pub const fn needs_control(&self) -> bool {
-        matches!(
-            self,
+        match self {
+            Self::Configure {
+                mode,
+                logical_width,
+                logical_height,
+                ..
+            } => mode.is_some() || logical_width.is_some() || logical_height.is_some(),
             Self::Pointer { .. }
-                | Self::Key { .. }
-                | Self::Text { .. }
-                | Self::ReleaseAll
-                | Self::SetClipboard { .. }
-                | Self::GetClipboard
-                | Self::ClaimControl
-        )
+            | Self::Key { .. }
+            | Self::Text { .. }
+            | Self::ReleaseAll
+            | Self::SetClipboard { .. }
+            | Self::GetClipboard
+            | Self::ClaimControl => true,
+            Self::RequestKeyframe | Self::Ping { .. } => false,
+        }
     }
 }
 
@@ -695,7 +703,7 @@ mod tests {
     }
 
     #[test]
-    fn only_input_and_clipboard_need_control() {
+    fn only_input_clipboard_and_display_changes_need_control() {
         assert!(
             ScreenClientMessage::GetClipboard.needs_control(),
             "clipboard reads need control"
@@ -712,5 +720,37 @@ mod tests {
             !ScreenClientMessage::Ping { ts: None }.needs_control(),
             "viewers may ping"
         );
+        let encoding_only = ScreenClientMessage::Configure {
+            max_width: Some(1280),
+            max_height: Some(800),
+            fps: Some(30),
+            mode: None,
+            logical_width: None,
+            logical_height: None,
+        };
+        assert!(
+            !encoding_only.needs_control(),
+            "bounding the encoded size leaves the desktop alone"
+        );
+        let display_changes = [
+            (Some(ScreenDisplayMode::Dynamic), Some(920), Some(1100)),
+            (Some(ScreenDisplayMode::Fixed), None, None),
+            (None, Some(920), None),
+            (None, None, Some(1100)),
+        ];
+        for (mode, logical_width, logical_height) in display_changes {
+            let configure = ScreenClientMessage::Configure {
+                max_width: None,
+                max_height: None,
+                fps: None,
+                mode,
+                logical_width,
+                logical_height,
+            };
+            assert!(
+                configure.needs_control(),
+                "a configure that changes the display needs control: {configure:?}"
+            );
+        }
     }
 }

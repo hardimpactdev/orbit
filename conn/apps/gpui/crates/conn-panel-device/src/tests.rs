@@ -267,6 +267,7 @@ fn open_vm(
                 encoded_height: 900,
                 mode: None,
             });
+            p.vm.frame_epoch = Some(1);
         });
     })
     .expect("window");
@@ -397,6 +398,7 @@ fn select_vm(
                 encoded_height: 900,
                 mode: None,
             });
+            p.vm.frame_epoch = Some(1);
         })
     });
 }

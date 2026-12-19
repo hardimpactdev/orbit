@@ -62,8 +62,8 @@ use super::ui::{
 use super::vm_stream::{
     HeldKeys, KeyRoute, RESIZE_DEBOUNCE, ScreenCandidate, VmConfig, VmDisplayMode, VmEntry,
     VmEvent, VmHello, VmStatus, VmStreamHandle, candidate_keys, chord_messages, clipboard_payload,
-    configure_message, dynamic_size, is_capture_exit_chord, is_resize, mods_of, probe_candidates,
-    route_key_down, start_vm_stream,
+    configure_message, dynamic_size, input_epoch, is_capture_exit_chord, is_resize, is_stale_frame,
+    mods_of, probe_candidates, route_key_down, start_vm_stream,
 };
 
 /// How long Paste waits for `clipboard_ack` before giving up on the keystroke.
@@ -88,6 +88,9 @@ pub(super) struct VmState {
     status: VmStatus,
     /// The newest decoded frame: the decoder's own pixel buffer, painted as it is.
     frame: Option<SurfaceFrame>,
+    /// The epoch of the `config` that `frame` was sent under. Input waits until it is the
+    /// current `config`'s, so it never lands on a layout the user does not see yet.
+    pub(super) frame_epoch: Option<u64>,
     pub(super) config: Option<VmConfig>,
     hello: Option<VmHello>,
     capture: bool,
@@ -144,6 +147,7 @@ impl VmState {
             stream_gen: 0,
             status: VmStatus::Connecting(None),
             frame: None,
+            frame_epoch: None,
             config: None,
             hello: None,
             capture: false,
@@ -308,6 +312,7 @@ impl DevicePanel {
             stream.stop();
         }
         self.vm.frame = None;
+        self.vm.frame_epoch = None;
         self.vm.configured = false;
         self.vm.requested_size = None;
         self.vm.config = None;
@@ -343,9 +348,14 @@ impl DevicePanel {
                         if panel.vm.stream_gen != generation {
                             return false;
                         }
+                        // A late frame of a layout the helper already left is not shown.
+                        if is_stale_frame(frame.epoch, panel.vm.config.as_ref()) {
+                            return true;
+                        }
                         // The previous buffer goes back to the decoder's pool once GPUI's last
                         // frame that drew it is done with it.
-                        panel.vm.frame = Some(frame);
+                        panel.vm.frame = Some(frame.frame);
+                        panel.vm.frame_epoch = Some(frame.epoch);
                         cx.notify();
                         true
                     })
@@ -388,14 +398,23 @@ impl DevicePanel {
                     self.vm.copy_pending = None;
                     self.vm.configured = false;
                     self.vm.requested_size = None;
+                    // The next socket numbers its epochs afresh; input waits for its config
+                    // and a frame of it.
+                    self.vm.config = None;
+                    self.vm.frame_epoch = None;
                 }
                 self.vm.status = status;
             }
             VmEvent::Hello(hello) => {
+                let gained_control =
+                    hello.control_granted && !self.vm.hello.is_some_and(|h| h.control_granted);
                 self.vm.hello = Some(hello);
                 // A new socket starts on the helper's own display; ask for the chosen mode.
-                if !self.vm.configured {
+                // Without the lease only the encoding is asked for, and the display follows
+                // the chosen mode once this client takes control.
+                if !self.vm.configured || gained_control {
                     self.vm.configured = true;
+                    self.vm.requested_size = None;
                     self.vm_send_mode(cx);
                 }
             }
@@ -448,8 +467,15 @@ impl DevicePanel {
         }
     }
 
+    /// The epoch input goes out with, or `None` while it must not: no `config` yet, or the
+    /// frame on screen is not of the current one.
     fn vm_epoch(&self) -> Option<u64> {
-        self.vm.config.map(|c| c.epoch)
+        input_epoch(self.vm.config.as_ref(), self.vm.frame_epoch)
+    }
+
+    /// Whether this client holds the control lease, so may change the Mac's display.
+    fn vm_controls(&self) -> bool {
+        self.vm.hello.is_some_and(|h| h.control_granted)
     }
 
     /// Sends text macOS finished composing, and drops what it was composing.
@@ -619,16 +645,18 @@ impl DevicePanel {
     }
 
     /// Asks the live socket for the chosen mode at once: Fit, or Dynamic at the viewport's
-    /// current size (once it has one; the next layout sends it otherwise).
+    /// current size (once it has one; the next layout sends it otherwise). Without the control
+    /// lease only Fit's encoding is asked for: the display is the controller's to change.
     fn vm_send_mode(&mut self, cx: &mut Context<'_, Self>) {
+        let control = self.vm_controls();
         let size = match self.vm.mode {
-            VmDisplayMode::Dynamic => match self.vm_viewport_size() {
+            VmDisplayMode::Dynamic if control => match self.vm_viewport_size() {
                 Some(size) => Some(size),
                 None => return,
             },
-            VmDisplayMode::Fit => None,
+            VmDisplayMode::Dynamic | VmDisplayMode::Fit => None,
         };
-        if let Some(message) = configure_message(self.vm.mode, size)
+        if let Some(message) = configure_message(self.vm.mode, size, control)
             && self.vm_send(message)
         {
             self.vm.requested_size = size;
@@ -639,7 +667,7 @@ impl DevicePanel {
     /// The viewport changed size. In Dynamic, once it keeps a size for [`RESIZE_DEBOUNCE`]
     /// that is far enough from the last one asked for, the Mac's display follows it.
     pub(super) fn vm_viewport_resized(&mut self, cx: &mut Context<'_, Self>) {
-        if self.vm.mode != VmDisplayMode::Dynamic || !self.vm.configured {
+        if self.vm.mode != VmDisplayMode::Dynamic || !self.vm.configured || !self.vm_controls() {
             return;
         }
         let Some(size) = self.vm_viewport_size() else {
@@ -656,6 +684,7 @@ impl DevicePanel {
                 if panel.vm.resize_nonce != nonce
                     || panel.vm.mode != VmDisplayMode::Dynamic
                     || !panel.vm.configured
+                    || !panel.vm_controls()
                 {
                     return;
                 }

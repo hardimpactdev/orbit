@@ -82,6 +82,12 @@ final class Session: VideoSink, @unchecked Sendable {
         connection?.send(kind, frame: frame)
     }
 
+    func pipelineDisplayWillChange() {
+        // Nothing stays held across a layout change: a drag or key aimed at the old display
+        // would otherwise finish on the new one.
+        input.releaseAll()
+    }
+
     // MARK: Messages
 
     /// On the reader thread.
@@ -144,8 +150,14 @@ final class Session: VideoSink, @unchecked Sendable {
     }
 
     /// Input from another epoch was aimed at another geometry: release everything, drop it,
-    /// and say so (at most each 500 ms, since a burst usually follows).
+    /// and say so (at most each 500 ms, since a burst usually follows). While the display
+    /// changes, every epoch is about to be stale: input is dropped quietly until the new
+    /// `config` is out.
     private func acceptEpoch(_ epoch: UInt64) -> Bool {
+        guard pipeline.acceptsInput else {
+            input.releaseAll()
+            return false
+        }
         guard epoch != pipeline.epoch else { return true }
         input.releaseAll()
         let now = DispatchTime.now().uptimeNanoseconds
