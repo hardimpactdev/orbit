@@ -398,20 +398,6 @@ struct Thread {
     model_selection: Option<serde_json::Value>,
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Projects {
-    projects: Vec<Project>,
-    next_cursor: Option<u64>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Project {
-    id: String,
-    workspace_root: String,
-}
-
 const MCP_INVALID: &str = "conn.response_invalid: Conn returned an unreadable MCP answer";
 
 /// Reads [`ThreadActivity`] on an open MCP session. Unknown answer fields are ignored.
@@ -479,12 +465,12 @@ async fn prompt(
         TaskTurnTarget::Existing { thread_id } => thread_id,
         TaskTurnTarget::New { title, model } => {
             let selection = model_selection(&model);
-            let project_id = workspace_project(mcp, workspace).await?;
+            // The thread runs in the bound task checkout itself: Station needs no project row for it.
             let launched = tool::<Thread>(
                 mcp,
                 "conn_thread_launch",
                 json!({
-                    "projectId": project_id,
+                    "workspaceStrategy": {"type": "existing_folder", "folderPath": workspace},
                     "title": title,
                     "runtimeMode": "full-access",
                     "modelSelection": selection,
@@ -643,29 +629,6 @@ fn selection_applied(
     }
 }
 
-async fn workspace_project(mcp: &RequestBuilder, workspace: &str) -> Result<String, String> {
-    let mut cursor = 0;
-    loop {
-        let page: Projects = tool(
-            mcp,
-            "conn_project_list",
-            json!({"limit": 100, "cursor": cursor}),
-        )
-        .await?;
-        if let Some(project) = page
-            .projects
-            .into_iter()
-            .find(|p| p.workspace_root == workspace)
-        {
-            return Ok(project.id);
-        }
-        cursor = page
-            .next_cursor
-            .filter(|&next| next > cursor)
-            .ok_or("conn.project_missing: Conn has no task checkout project")?;
-    }
-}
-
 async fn mcp_send(request: RequestBuilder) -> Result<Response, String> {
     let response = request
         .send()
@@ -796,4 +759,120 @@ fn safe_refusal(text: &str) -> bool {
         && !text
             .chars()
             .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use axum::{
+        Json, Router,
+        body::Body,
+        extract::State,
+        http::{HeaderMap, StatusCode as Status},
+        response::{IntoResponse as _, Response as Reply},
+        routing::post,
+    };
+    use serde_json::Value;
+
+    use super::*;
+
+    /// Each tool call the Station answered, as `(name, arguments)`.
+    type Calls = Arc<Mutex<Vec<(String, Value)>>>;
+
+    /// A Station with no project rows: it refuses `conn_project_list` and launches only a thread bound to a folder.
+    async fn station(
+        State(calls): State<Calls>,
+        headers: HeaderMap,
+        Json(request): Json<Value>,
+    ) -> Reply {
+        assert_eq!(headers["authorization"], "Bearer turn-session");
+        let name = match request["params"]["name"].as_str() {
+            None if request["method"] == "initialize" => {
+                return Reply::builder()
+                    .header("mcp-session-id", "turn-mcp")
+                    .body(Body::empty())
+                    .unwrap();
+            }
+            None => return Status::ACCEPTED.into_response(),
+            Some(name) => name.to_owned(),
+        };
+        let arguments = request["params"]["arguments"].clone();
+        calls
+            .lock()
+            .unwrap()
+            .push((name.clone(), arguments.clone()));
+        let structured = match name.as_str() {
+            "conn_thread_launch" if arguments.get("projectId").is_none() => json!({
+                "threadId": "task-thread",
+                "modelSelection": {"instanceId": "codex", "model": "gpt", "options": []}
+            }),
+            "conn_thread_send" => {
+                json!({"threadId": "task-thread", "runId": "run:task-thread:1", "status": "queued"})
+            }
+            _ => {
+                let reply = json!({"jsonrpc": "2.0", "id": 1, "result": {"isError": true,
+                    "content": [{"type": "text", "text": "No project rows"}]}});
+                return Json(reply).into_response();
+            }
+        };
+        Json(json!({"jsonrpc": "2.0", "id": 1,
+            "result": {"isError": false, "structuredContent": structured}}))
+        .into_response()
+    }
+
+    #[tokio::test]
+    async fn a_first_turn_launches_on_the_bound_workspace_without_a_project_row() {
+        let calls = Calls::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route(
+                "/mcp",
+                post(station).delete(|| async { Status::NO_CONTENT }),
+            )
+            .with_state(calls.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let session = Session::new(origin, Zeroizing::new("turn-session".into()));
+        let request_id = uuid::Uuid::new_v4();
+
+        let reply = session
+            .turn(
+                &orbit_http::hardened_client(Duration::from_secs(5), Duration::from_secs(45))
+                    .build()
+                    .unwrap(),
+                "/Users/Shared/srv/workspace",
+                TaskTurn {
+                    instance_id: 7,
+                    request_id,
+                    target: TaskTurnTarget::New {
+                        title: "Task".into(),
+                        model: TaskTurnModel {
+                            instance_id: "codex".into(),
+                            model: "gpt".into(),
+                            effort: None,
+                        },
+                    },
+                    prompt: "Do it".into(),
+                },
+            )
+            .await
+            .unwrap();
+        server.abort();
+
+        assert_eq!(
+            (reply.thread_id.as_str(), reply.run_id.as_str()),
+            ("task-thread", "run:task-thread:1")
+        );
+        let calls = calls.lock().unwrap().clone();
+        let names: Vec<&str> = calls.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["conn_thread_launch", "conn_thread_send"]);
+        let launch = &calls[0].1;
+        assert_eq!(
+            launch["workspaceStrategy"],
+            json!({"type": "existing_folder", "folderPath": "/Users/Shared/srv/workspace"})
+        );
+        assert!(launch.get("projectId").is_none(), "{launch}");
+        assert_eq!(launch["clientRequestId"], request_id.to_string());
+    }
 }

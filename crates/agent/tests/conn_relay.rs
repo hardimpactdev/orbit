@@ -93,8 +93,8 @@ async fn an_existing_role_thread_accepts_a_prompt_without_waiting_for_a_turn() {
     mock.abort();
 }
 
-// A fake Station for the first turn of a task: it lists the task checkout's project, launches
-// the thread and accepts the first prompt, or refuses either as the Conn Server does
+// A fake Station for the first turn of a task: it has no project rows, launches the thread on
+// the task checkout and accepts the first prompt, or refuses either as the Conn Server does
 // (`conn-mcp` `transport.rs`: an `OrchestratorMcpFailure` in one JSON text item, with an
 // optional `task_refusal`).
 
@@ -213,10 +213,6 @@ async fn station(
         .unwrap()
         .push((name.clone(), arguments.clone()));
     let reply = match name.as_str() {
-        "conn_project_list" => Reply::Result(success(json!({
-            "projects": [{"id": "project-1", "workspaceRoot": "/srv/workspace"}],
-            "nextCursor": null
-        }))),
         "conn_thread_configure" if arguments.get("modelSelection").is_none() => {
             Reply::Result(success(json!({
                 "threadId": arguments["threadId"],
@@ -410,12 +406,8 @@ async fn first_turn(sse: bool, launch: Reply, send: Reply) -> (String, Vec<Strin
 
 const GENERIC_LAUNCH: &str = "conn.prompt_refused: Conn refused conn_thread_launch";
 const GENERIC_SEND: &str = "conn.prompt_refused: Conn refused conn_thread_send";
-const LAUNCHED: [&str; 2] = ["conn_project_list", "conn_thread_launch"];
-const SENT: [&str; 3] = [
-    "conn_project_list",
-    "conn_thread_launch",
-    "conn_thread_send",
-];
+const LAUNCHED: [&str; 1] = ["conn_thread_launch"];
+const SENT: [&str; 2] = ["conn_thread_launch", "conn_thread_send"];
 
 #[tokio::test]
 async fn task_refusal_a_refused_launch_relays_the_station_model_refusal_and_sends_no_prompt() {
@@ -749,17 +741,14 @@ async fn task_refusal_a_corrected_retry_configures_the_replayed_idle_launch_befo
     assert_eq!(
         station.names(),
         [
-            "conn_project_list",
             "conn_thread_launch",
             "conn_thread_send",
             // Y: the replayed launch is still on X.
-            "conn_project_list",
             "conn_thread_launch",
             "conn_thread_configure",
             "conn_thread_configure",
             "conn_thread_send",
             // Back to X: the thread now holds Y, so X is configured again.
-            "conn_project_list",
             "conn_thread_launch",
             "conn_thread_configure",
             "conn_thread_configure",
