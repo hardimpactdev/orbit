@@ -165,8 +165,9 @@ export interface HubUnrecognized {
 
 /**
  * Hub's read-only snapshot of the task's instance (`HubTaskState`): the authoritative power,
- * setup, Station and instance evidence. Reading it never wakes anything; the panel offers no
- * actions from it (`available_actions` is kept for reference only).
+ * setup, Station and instance evidence. Reading it never wakes anything. The detail view offers
+ * exactly the actions in `available_actions` (lib/actions.ts `offeredActions`), and only when a
+ * person presses one.
  */
 export interface HubTaskState {
   power: HubPower;
@@ -216,6 +217,8 @@ export interface TaskPullRequest {
   number: number;
   url: string;
   state?: PullRequestState | null;
+  /** The reviewed commit Hub published on the pull request (`TaskPullRequest.commit`). */
+  commit?: string | null;
 }
 
 export interface SubtaskCounts {
@@ -294,7 +297,177 @@ export interface TaskDetail extends TaskSummary {
   metrics?: TaskMetrics | null;
   subtasks: Subtask[];
   agents: TaskAgent[];
+  /** The commit GitHub merged the pull request as (`merge_commit_sha`). */
+  merge_commit_sha?: string | null;
+  /** The commit the last recorded release deployed or rolled back to (`deploy_commit`). */
+  deploy_commit?: string | null;
+  deploy_release_id?: string | null;
+  /** Hub's word for the last release: `verified`, `failed` or `rolled_back`. */
+  deploy_outcome?: string | null;
+  deployed_at?: string | null;
+  /** When `task:archive` deleted the task's conversation history (RFC 3339), or null. */
+  archived_at?: string | null;
+  /** Hub's retained records of the task (`evidence`); null when the Gateway sent none. */
+  evidence?: TaskEvidence | null;
 }
+
+export type EvidenceCheckKind = "command" | "verification" | "unknown";
+export type EvidenceCheckStatus = "passed" | "failed" | "refused" | "unverified" | "error" | "unknown";
+
+/** One check the Gateway itself ran (`task_checks`), never an agent's report. */
+export interface EvidenceCheck {
+  id: number | null;
+  subtask_id: number | null;
+  handoff_id: number | null;
+  kind: EvidenceCheckKind;
+  status: EvidenceCheckStatus;
+  /** Hub's word when `kind` or `status` is one this version does not name. */
+  raw_kind?: string | null;
+  raw_status?: string | null;
+  commit: string | null;
+  exit_code: number | null;
+  summary: string;
+  created_at: string | null;
+}
+
+/** A check an implementer reports it ran in its delivery receipt. */
+export interface EvidenceReportedCheck {
+  command: string;
+  status: string;
+}
+
+export interface EvidenceDelivery {
+  handoff_id: number | null;
+  subtask_id: number | null;
+  agent_id: number | null;
+  commit: string | null;
+  reported_checks: EvidenceReportedCheck[];
+  verification_summary: string | null;
+  created_at: string | null;
+}
+
+export type EvidenceVerdict = "approved" | "changes_requested" | "blocked" | "unknown";
+
+export interface EvidenceReview {
+  handoff_id: number | null;
+  subtask_id: number | null;
+  agent_id: number | null;
+  commit: string | null;
+  verdict: EvidenceVerdict;
+  raw_verdict?: string | null;
+  /** `approved` only. */
+  title: string | null;
+  /** `blocked` only: the missing capability and why the commit could not be verified. */
+  capability: string | null;
+  reason: string | null;
+  created_at: string | null;
+}
+
+/** A blocking finding a reviewer raised in a `changes_requested` review. */
+export interface EvidenceFinding {
+  handoff_id: number | null;
+  subtask_id: number | null;
+  commit: string | null;
+  category: string;
+  description: string;
+  created_at: string | null;
+}
+
+/** Token counts as Conn reports them (`conversations::Tokens`, camelCase). */
+export interface UsageTokens {
+  inputTokens: number;
+  cachedInputTokens: number;
+  cacheCreationTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  otherInputTokens: number;
+  otherOutputTokens: number;
+  turns: number;
+}
+
+export type CostSource = "provider_reported" | "estimated" | "unreported" | "unknown";
+
+/** One conversation's latest cumulative usage snapshot. */
+export interface ConversationUsage {
+  totals: UsageTokens;
+  turnsWithoutUsage: number;
+  /** Null when no cost is known; never read as zero. */
+  costUsd: number | null;
+  costSource: CostSource;
+}
+
+/** One kept conversation of an agent, with its usage: never its messages. */
+export interface EvidenceConversation {
+  agent_id: number;
+  role: string | null;
+  subtask_id: number | null;
+  conn: { environment_id: string; thread_id: string } | null;
+  provider: string | null;
+  model: string | null;
+  accepted_at: string | null;
+  usage: ConversationUsage | null;
+}
+
+/** Hub's sum of the task's conversations (`UsageTotal`), each counted once. */
+export interface EvidenceUsageTotal {
+  conversations: number;
+  conversationsWithoutUsage: number;
+  totals: UsageTokens;
+  turnsWithoutUsage: number;
+  costUsd: number | null;
+  costSource: CostSource;
+}
+
+/** Hub's retained records of a task (`ext-tasks` `evidence::of`), readable after it ends. */
+export interface TaskEvidence {
+  checks: EvidenceCheck[];
+  deliveries: EvidenceDelivery[];
+  reviews: EvidenceReview[];
+  findings: EvidenceFinding[];
+  conversations: EvidenceConversation[];
+  usage: EvidenceUsageTotal | null;
+}
+
+export type HistoryStatus = "complete" | "incomplete" | "unavailable" | "archived" | "unknown";
+
+/** Whether an attempt's conversation history can be read: availability only, never content. */
+export interface HistoryAvailability {
+  status: HistoryStatus;
+  raw_status?: string | null;
+  reason: string | null;
+  /** Hub's description of what the capture left out, as text. */
+  omitted: string | null;
+}
+
+/** One attempt of `GET /api/v1/tasks/{task}/history`, without its messages or tool activity. */
+export interface HistoryAttempt {
+  /** The attempt's (conversation row's) ID: not an agent ID and not an attempt ordinal. */
+  id: number;
+  agent_id: number | null;
+  role: string | null;
+  subtask_id: number | null;
+  conn: { environment_id: string; thread_id: string } | null;
+  history: HistoryAvailability;
+  children: HistoryAvailability[];
+}
+
+export interface TaskHistory {
+  task_id: number;
+  archived_at: string | null;
+  attempts: HistoryAttempt[];
+  /** More attempts exist than the panel read. */
+  truncated: boolean;
+}
+
+/** Why the history could not be read. */
+export type HistoryFailure = "access" | "unavailable" | "not_found" | "unexpected" | "other";
+
+/** The history availability the detail view shows, read independently of the task. */
+export type TaskHistoryState =
+  | { taskId: number; status: "loading" }
+  | { taskId: number; status: "loaded"; history: TaskHistory }
+  | { taskId: number; status: "archived"; archived_at: string }
+  | { taskId: number; status: "failed"; failure: HistoryFailure; message: string };
 
 export type InsightsPeriod = "24h" | "7d" | "30d";
 
@@ -377,4 +550,4 @@ export interface BoardSettings {
 
 export type TasksLiveStatus = "connecting" | "live" | "polling";
 
-export type TasksDetailTab = "brief" | "subtasks" | "agents";
+export type TasksDetailTab = "brief" | "subtasks" | "agents" | "evidence";

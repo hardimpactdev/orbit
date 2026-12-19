@@ -370,6 +370,7 @@ async fn new_plan(a: &Admission<'_>, check: Check) -> ApiResult<Plan> {
             .iter()
             .any(|name| locks.held(&Key::new(ResourceKind::VpnSend, *name))))
         || vpn_converge_running().await?
+        || dns_relocation_running().await?
     {
         return Err(refused(
             "operation.target_busy",
@@ -515,6 +516,20 @@ async fn vpn_converge_running() -> db::Result<bool> {
     )
     .await?;
     Ok(!running.is_empty())
+}
+
+/// Whether a `dns` relocation is queued or running: its resolver convergence sends every peer's input, so the hub
+/// moves after it.
+async fn dns_relocation_running() -> db::Result<bool> {
+    Ok(db::sql(
+        "SELECT COUNT(*) FROM operations WHERE kind = ?1 AND status IN ('queued', 'running')
+           AND json_extract(params, '$.role') = 'dns'",
+    )?
+    .bind(super::KIND)
+    .scalar::<i64>()
+    .await?
+    .unwrap_or(0)
+        > 0)
 }
 
 fn step_for(prefix: &str, node: &str) -> String {

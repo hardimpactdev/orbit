@@ -84,7 +84,7 @@ class DeploymentTests(unittest.TestCase):
     def test_disabled_publishing_skips_before_git_or_github(self):
         with tempfile.TemporaryDirectory() as folder:
             config = Path(folder, "publishing.json")
-            config.write_text('{"builds-main": false, "static-php": false, "core-yaml-nightly": false}')
+            config.write_text('{"builds-main": false, "builds-rehearsal": false, "static-php": false, "core-yaml-nightly": false}')
             with patch.object(gate.publishing, "FILE", config), patch.object(subprocess, "check_output") as git:
                 gate.main()
         git.assert_not_called()

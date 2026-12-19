@@ -719,6 +719,181 @@ mod tests {
         assert_eq!(gateway.green, None);
     }
 
+    /// Serves `builds-main` (when `main` holds assets) beside a `builds-rehearsal` release that publishes every
+    /// binary at HEAD, and counts each request that reaches the rehearsal release.
+    async fn builds_beside_rehearsal(
+        main: Option<Vec<String>>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use axum::{Json, Router, routing::get};
+        use serde_json::json;
+        use std::sync::{Arc, atomic::AtomicUsize, atomic::Ordering};
+
+        let listing = |names: Vec<String>| {
+            Json(
+                names
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, name)| json!({"name": name, "id": i, "size": 1, "state": "uploaded"}))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let rehearsal: Vec<String> = [
+            Binary::Gateway,
+            Binary::Dns,
+            Binary::Agent(Platform::LinuxX86_64),
+            Binary::Station(Platform::LinuxX86_64),
+        ]
+        .into_iter()
+        .flat_map(|binary| {
+            let name = binary.asset(HEAD);
+            [format!("{name}.sha256"), name]
+        })
+        .collect();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (tag_hits, asset_hits) = (hits.clone(), hits.clone());
+        let mut routes = Router::new()
+            .route(
+                "/repos/a/shop/releases/tags/builds-rehearsal",
+                get(async move || {
+                    tag_hits.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({"id": 6}))
+                }),
+            )
+            .route(
+                "/repos/a/shop/releases/6/assets",
+                get(async move || {
+                    asset_hits.fetch_add(1, Ordering::SeqCst);
+                    listing(rehearsal.clone())
+                }),
+            );
+        if let Some(main) = main {
+            routes = routes
+                .route(
+                    "/repos/a/shop/releases/tags/builds-main",
+                    get(async || Json(json!({"id": 5}))),
+                )
+                .route(
+                    "/repos/a/shop/releases/5/assets",
+                    get(move || std::future::ready(listing(main.clone()))),
+                );
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        (api, hits)
+    }
+
+    fn passed_check(sha: &str) -> serde_json::Value {
+        serde_json::json!({
+            "total_count": 1,
+            "check_runs": [{
+                "name": DEFAULT_CHECK,
+                "app": {"slug": "github-actions"},
+                "head_sha": sha,
+                "status": "completed",
+                "conclusion": "success"
+            }]
+        })
+    }
+
+    const BINARIES: [Binary; 4] = [
+        Binary::Gateway,
+        Binary::Dns,
+        Binary::Agent(Platform::LinuxX86_64),
+        Binary::Station(Platform::LinuxX86_64),
+    ];
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn periodic_discovery_ignores_rehearsal_builds_at_a_green_head() {
+        use laravel::http::client;
+        use serde_json::json;
+        use std::sync::atomic::Ordering;
+
+        // HEAD is green on main and published only to the rehearsal release; GREEN is published to builds-main.
+        let main = BINARIES
+            .into_iter()
+            .flat_map(|binary| {
+                let name = binary.asset(GREEN);
+                [format!("{name}.sha256"), name]
+            })
+            .collect();
+        let (api, rehearsal) = builds_beside_rehearsal(Some(main)).await;
+        let _http = client::fake()
+            .with(
+                "*/repos/a/shop/commits?*",
+                json!([
+                    {"sha": HEAD, "parents": [{"sha": GREEN}]},
+                    {"sha": GREEN, "parents": []},
+                ]),
+            )
+            .with(
+                &format!("*/commits/{HEAD}/check-runs?*"),
+                passed_check(HEAD),
+            )
+            .with(
+                &format!("*/commits/{GREEN}/check-runs?*"),
+                passed_check(GREEN),
+            )
+            .prevent_stray_requests();
+        let settings = Settings::new("a/shop", DEFAULT_CHECK.into()).unwrap();
+        let source = Source {
+            settings: &settings,
+            api: &api,
+            token: "fixture".into(),
+        };
+        for binary in BINARIES {
+            let found = source.inspect(binary, None, &HashSet::new()).await.unwrap();
+            assert_eq!(found.head, HEAD, "{binary:?}");
+            assert_eq!(found.green.as_deref(), Some(GREEN), "{binary:?}");
+        }
+        // Fleet pins resolve through the same production listing: the rehearsal HEAD build has no pair there.
+        let builds = assets::Builds::open(&settings, &api, "fixture".into())
+            .await
+            .unwrap();
+        for binary in BINARIES {
+            assert!(builds.contains(binary, GREEN), "{binary:?}");
+            assert!(!builds.contains(binary, HEAD), "{binary:?}");
+        }
+        assert_eq!(rehearsal.load(Ordering::SeqCst), 0);
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn periodic_discovery_finds_nothing_when_only_rehearsal_builds_exist() {
+        use laravel::http::client;
+        use serde_json::json;
+        use std::sync::atomic::Ordering;
+
+        let (api, rehearsal) = builds_beside_rehearsal(None).await;
+        let _http = client::fake()
+            .with(
+                "*/repos/a/shop/commits?*",
+                json!([{"sha": HEAD, "parents": []}]),
+            )
+            .with(
+                &format!("*/commits/{HEAD}/check-runs?*"),
+                passed_check(HEAD),
+            )
+            .prevent_stray_requests();
+        let settings = Settings::new("a/shop", DEFAULT_CHECK.into()).unwrap();
+        let source = Source {
+            settings: &settings,
+            api: &api,
+            token: "fixture".into(),
+        };
+        for binary in BINARIES {
+            let found = source.inspect(binary, None, &HashSet::new()).await.unwrap();
+            assert_eq!(found.head, HEAD, "{binary:?}");
+            assert_eq!(found.green, None, "{binary:?}");
+        }
+        let builds = assets::Builds::open(&settings, &api, "fixture".into())
+            .await
+            .unwrap();
+        for binary in BINARIES {
+            assert!(!builds.contains(binary, HEAD), "{binary:?}");
+        }
+        assert_eq!(rehearsal.load(Ordering::SeqCst), 0);
+    }
+
     #[tokio::test]
     async fn agent_release_skips_side_commits_missing_builds_and_failed_checks() {
         let mut checked = Vec::new();

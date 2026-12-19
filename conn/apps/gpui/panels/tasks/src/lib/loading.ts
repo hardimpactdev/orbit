@@ -1,16 +1,27 @@
 // Reading the board from the Gateway, and what a failed read does to what the panel shows.
 
-import type { TaskDetail, TaskSummary } from "@/types";
+import type { HistoryFailure, TaskDetail, TaskHistory, TaskHistoryState, TaskSummary } from "@/types";
+import { type ActionOutcome, type TaskActionRequest, actionOutcome } from "./actions";
 import { type TasksError, isPermanentTasksError } from "./board";
-import { decodeTaskAgents, decodeTaskDetail, decodeTasksPage, hydrateTaskWorkspaces, mergeTaskDetailAgents } from "./omega";
+import {
+  decodeTaskAgents,
+  decodeTaskDetail,
+  decodeTaskHistoryPage,
+  decodeTasksPage,
+  hydrateTaskWorkspaces,
+  mergeTaskDetailAgents,
+} from "./omega";
 
-/** A Gateway read's answer, as `orbitGatewayGet` returns it. */
+/** A Gateway answer, as `orbitGatewaySend` returns it. */
 export interface GatewayAnswer {
   status: number;
   body: unknown;
   error: string | null;
   code: string | null;
 }
+
+/** A method-aware Gateway send below `/api/v1`; `body` `null` (or left out) sends no body. */
+export type GatewaySend = (method: "GET" | "POST" | "PATCH", path: string, body?: unknown) => Promise<GatewayAnswer>;
 
 export type TaskListResult = { ok: true; tasks: TaskSummary[] } | { ok: false; error: TasksError };
 
@@ -97,6 +108,103 @@ export async function readTaskDetail(get: (path: string) => Promise<GatewayAnswe
   return { ok: true, detail: hydrated ?? withAgents };
 }
 
+/** Attempts per history page: Hub's maximum (`evidence/history.rs` `PAGE_MAX`). */
+export const HISTORY_PAGE_LIMIT = 20;
+/** Most history pages the panel follows; further attempts read as `truncated`. */
+export const MAX_HISTORY_PAGES = 5;
+
+/** A failed history read, named for the view: never a reason to hide the task's evidence. */
+export function historyFailure(error: { status: number; code: string | null }): HistoryFailure {
+  if (error.status === 403 || error.code === "node_access.required") return "access";
+  if (error.status === 404) return "not_found";
+  if (error.status === 0 || error.status === 502 || error.status === 503 || error.status === 504) return "unavailable";
+  if (error.code && /unavailable|offline|station/i.test(error.code)) return "unavailable";
+  return "other";
+}
+
+/** The settled states a history read can end in (everything but `loading`). */
+export type SettledHistory = Exclude<TaskHistoryState, { status: "loading" }>;
+
+/**
+ * Reads the availability of the task's attempt history (`GET /tasks/{id}/history`), following
+ * `meta.next_cursor`, each cursor once. A task whose detail already names `archived_at` is
+ * archived without a download: Hub answers every attempt `archived` with no content then. Only
+ * identity and availability are kept; messages and tool activity are dropped while decoding.
+ */
+export async function readTaskHistory(
+  get: (path: string) => Promise<GatewayAnswer>,
+  taskId: number,
+  archivedAt: string | null | undefined,
+  maxPages = MAX_HISTORY_PAGES,
+): Promise<SettledHistory> {
+  if (archivedAt) return { taskId, status: "archived", archived_at: archivedAt };
+  const history: TaskHistory = { task_id: taskId, archived_at: null, attempts: [], truncated: false };
+  const seen = new Set<string>();
+  let cursor: string | null = null;
+  try {
+    for (let page = 0; ; page++) {
+      if (page >= maxPages) {
+        history.truncated = true;
+        break;
+      }
+      const qs = new URLSearchParams({ limit: String(HISTORY_PAGE_LIMIT) });
+      if (cursor) qs.set("cursor", cursor);
+      const res = await get(`/tasks/${taskId}/history?${qs.toString()}`);
+      if (res.error) {
+        return { taskId, status: "failed", failure: historyFailure(res), message: res.error };
+      }
+      const decoded = decodeTaskHistoryPage(res.body);
+      if (!decoded) {
+        return {
+          taskId,
+          status: "failed",
+          failure: "unexpected",
+          message: `The Orbit Gateway sent an unexpected /tasks/${taskId}/history response.`,
+        };
+      }
+      if (decoded.history.archived_at) {
+        return { taskId, status: "archived", archived_at: decoded.history.archived_at };
+      }
+      history.attempts.push(...decoded.history.attempts);
+      cursor = decoded.nextCursor;
+      if (!cursor || seen.has(cursor)) break;
+      seen.add(cursor);
+    }
+  } catch (err) {
+    return { taskId, status: "failed", failure: "unavailable", message: unreachableError(err).message };
+  }
+  return { taskId, status: "loaded", history };
+}
+
+/** The history read in flight: its sequence number, task and the `archived_at` it started with. */
+export interface HistoryRequest {
+  seq: number;
+  taskId: number;
+}
+
+/** What the panel shows now, when a history answer arrives. */
+export interface HistoryCurrent {
+  seq: number;
+  selectedTaskId: number | null;
+  /** The open task's `archived_at`, when its detail is shown. */
+  archivedAt: string | null | undefined;
+}
+
+/**
+ * Whether a history answer still applies. An answer for a task no longer open, or overtaken by a
+ * newer read, is dropped. A task archived while the read ran shows as archived, never with the
+ * availability read before the archive.
+ */
+export function settleHistory(request: HistoryRequest, current: HistoryCurrent, answer: SettledHistory): SettledHistory | null {
+  if (request.seq !== current.seq || current.selectedTaskId !== request.taskId || answer.taskId !== request.taskId) {
+    return null;
+  }
+  if (current.archivedAt && answer.status !== "archived") {
+    return { taskId: request.taskId, status: "archived", archived_at: current.archivedAt };
+  }
+  return answer;
+}
+
 /**
  * What a failed read does. A first read, a visible reload or a read with nothing shown yet shows
  * the error. A quiet refresh keeps what the panel shows through a transient failure, but a
@@ -140,4 +248,57 @@ export function publishListRead(snapshot: ListSnapshot, tasks: TaskSummary[] | n
   if (tasks) snapshot.tasks = tasks;
   snapshot.listLoaded = true;
   wake();
+}
+
+/**
+ * Sends one offered task action, exactly as Hub's routes take it (crates/ext-tasks/src/lib.rs):
+ * `complete` and `cancel` send no body (never `force`); `wake` and `request_changes` send only
+ * the fields their strict bodies accept.
+ */
+export function sendTaskAction(send: GatewaySend, request: TaskActionRequest): Promise<GatewayAnswer> {
+  const id = request.taskId;
+  switch (request.action) {
+    case "move_to_todo":
+      return send("PATCH", `/tasks/${id}`, { status: "todo" });
+    case "start":
+      return send("POST", `/tasks/${id}/start`, {});
+    case "complete":
+      return send("POST", `/tasks/${id}/complete`);
+    case "cancel":
+      return send("POST", `/tasks/${id}/cancel`);
+    case "wake":
+      return send("POST", `/tasks/${id}/wake`, { request_id: request.requestId, instance_id: request.instanceId });
+    case "request_changes":
+      return send("POST", `/tasks/${id}/request-changes`, {
+        review_approval_id: request.reviewApprovalId,
+        feedback: request.feedback,
+        request_id: request.requestId,
+      });
+  }
+}
+
+export interface TaskActionRun {
+  outcome: ActionOutcome;
+  /** The task as Hub describes it after the action, refused or not; what the panel shows next. */
+  refreshed: TaskDetailResult;
+}
+
+/**
+ * Runs an action, then re-reads the task with `readTaskDetail`, so the panel shows Hub's answer,
+ * not a guess: an accepted action shows its new state and offers, and a refused or stale one
+ * shows what Hub offers now.
+ */
+export async function runTaskAction(
+  send: GatewaySend,
+  request: TaskActionRequest,
+): Promise<TaskActionRun> {
+  let answer: GatewayAnswer;
+  try {
+    answer = await sendTaskAction(send, request);
+  } catch (err) {
+    answer = { status: 0, body: null, error: unreachableError(err).message, code: null };
+  }
+  const outcome = actionOutcome(request.action, answer);
+  const refreshed = await readTaskDetail((path) => send("GET", path), request.taskId);
+  return { outcome, refreshed };
 }

@@ -39,13 +39,13 @@ In a path shape, every templated segment is `{}`. A literal segment matches only
 
 ### Helpers and boundaries
 
-A tasks panel path takes its method from the function it is passed to, through the extractor's `helpers` map (`orbitGatewayGet`, `gatewayAnswer`, `gatewayJson`, `get`, `getJson`: all GET). A path passed to any other function is `?` and is reported with that function (`via orbitGatewayPost`). No row has `?` there, so an unknown helper always fails.
+A tasks panel path takes its method from the function it is passed to, through the extractor's `helpers` map. `gatewayAnswer`, `gatewayJson`, `get` and `getJson` are GET. The method-aware senders `orbitGatewaySend`, `gatewaySend` and `send` are `argument`: the site's method is the literal written before the path, so `` send("POST", `/tasks/${id}/start`, {}) `` records `POST` and a mutation row that says `GET` is stale. A variable method is `?`. A path passed to any other function is `?` and is reported with that function (`via orbitGatewayPost`). Only the `/api/v1` join in `gatewaySend` has a `?` row, and its row names that function, so an unknown helper or a second join always fails.
 
 Some calls are built at runtime behind one guard. `boundaries` pins each guard with a pattern and the number of times it occurs in the file's non-test code. When a guard changes, the check fails and asks for review. The guards are:
 
 - conn-orbit's HTTP send checks each request with `checked_url_with_base`, which starts with the allowlist. `contract_request` checks it too. A variable path such as `GatewayRequest::post(path)` can reach only the 18 arms. Retargeting it (`"/instances/batch"`) is refused at runtime, and the scanner does not need to see it;
 - the allowlist functions may call only the helpers in `allowlist_helpers`, which narrow id segments. They may name a method only inside a `(Method, Some([…]))` arm. A new helper such as `is_push_call(request)`, or a condition such as `request.method == Post && …`, fails;
-- the tasks panel's `bridge.ts` has one send (`/api/send`), and it sends `GET`;
+- the tasks panel's `bridge.ts` has one send (`/api/send`). It relays the method its caller names, and its method type allows only `GET`, `POST` and `PATCH`. `lib/loading.ts` `sendTaskAction` makes the panel's six task action sends, each with a literal method, and `App.tsx` `gatewaySend` forwards its caller's method;
 - orbit_link's `list()` pages with `GET`.
 - thread_filings builds its one path in `filings_url()` and sends `GET`, `PUT` and `DELETE` from it through one `call()`.
 
@@ -90,6 +90,8 @@ Of the 96 rows, 68 give 72 call records and 28 make no call. Ten of those 29 tra
 - **Uses (53)** are the calls that code makes, all in shipped code. 3L removed the only use that just tests ran, conn-orbit's `GET /api/v1/conn/panels`.
 - **Supported uses (48)** reach 31 distinct served operationIds. Conn reaches 27 of them, the Desktop toolbar's `GET /api/v1/instances/resolve?domain=` (`instance-resolve`) among them. Orbit's own clients reach 4: the macOS app's `node-whoami` and `node-self-enroll`, and the agent's `gateway-status` and `node-show`. The agent's two go to a nested fleet's inner Gateway (`local`).
 - **Station thread filings (3H-5a):** `conn-server thread_filings` sends `GET`, `PUT` and `DELETE` under `/api/v1/conn/environments/{env}/thread-filings` (`conn-thread-filing-list`, `-put`, `-delete`), all served. With them Station's shipped calls reach 54 served ids, 50 of them Conn's.
+- **Tasks panel actions (2E-26):** the Desktop tasks panel sends Hub's six task actions: `PATCH /api/v1/tasks/{task}` (`task-update`) and `POST` `/start`, `/complete`, `/cancel`, `/wake` and `/request-changes` under `/api/v1/tasks/{task}` (`task-start`, `task-complete`, `task-cancel`, `task-wake`, `task-request-changes`), all served.
+- **Tasks panel history availability (4D-5):** the Desktop tasks panel reads `GET /api/v1/tasks/{task}/history` (`task-history`) for each open task that has no `archived_at`, and keeps only each attempt's availability (`status`, `reason`, `omitted`), never its messages or tool activity. Shipped calls now reach 62 served ids, 58 of them Conn's, and 274 served ids have no in-tree client.
 - **Retirement candidates (0):** 2D-3 removed managed mode and its five POSTs under `/api/v1/conn/managed`, and 2D-7 removed the thread title upload's POST `/api/v1/conn/environments/{env}/threads` (`conn-thread-record`).
 - **Deferred (0):** 2D-4 removed the iPhone's push registration and its two calls under `/api/v1/conn/me`, with its APNs entitlement. Hub serves no push route.
 - **Test-only (0):** 3L removed `GET /api/v1/conn/panels` (`OrbitProfileClient::list_panels`). Panels come from the profile settings `panels` section.

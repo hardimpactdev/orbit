@@ -3997,6 +3997,74 @@ fn inherited_document_uses_the_source_item_for_app_requests_after_reopening_and_
     }
 }
 
+/// A `propose_orbit_task_brief` turn item is rebuilt as the same proposal live, after a reopen and from a history
+/// page, and never becomes a task card or a task link.
+#[test]
+fn brief_proposal_survives_reopening_and_paging_without_a_task() {
+    let proposal = conn_contract::brief_proposal::OrbitTaskBriefProposal::parse(&json!({
+        "contract_version": 1,
+        "project": {"id": 78, "slug": "orbit"},
+        "repo": "hardimpactdev/orbit",
+        "base_ref": "main",
+        "base_commit": "adc09b33a9de0c95ed4b6efb506a56494ee1a947",
+        "title": "Restart reconstruction",
+        "problem": ["Proposals vanish on restart."],
+        "expected_outcome": ["The feed rebuilds them."],
+        "guardrails": [{"kind": "must_hold", "text": "Never a task."}],
+        "subtasks": [],
+    }))
+    .expect("valid proposal");
+    let body = json!({"orbitTaskBriefProposal": proposal.to_value(), "message": "Shown."});
+    // What the server saved: the compact result, as a restarted server replays it.
+    let compact = Value::Object(
+        conn_contract::tool_output::compact_dynamic_tool_output(
+            &json!({"content": [{"type": "text", "text": body.to_string()}], "structuredContent": body}),
+        )
+        .expect("compact"),
+    );
+    let event = turn_item_event(
+        1,
+        json!({
+            "type": "dynamic_tool", "id": "proposal-1", "toolName": "mcp__conn__propose_orbit_task_brief",
+            "status": "completed", "input": {}, "output": compact,
+        }),
+    );
+    let item = serde_json::to_value(&event).expect("turn item event")["event"]["payload"].clone();
+    let mut live = ThreadState::default();
+    live.apply(event);
+
+    let row = json!({"position": 1, "visibility": "local", "sourceThreadId": "thread-cards", "sourceItemId": "proposal-1", "item": item});
+    let mut snapshot =
+        parse_json_array(include_str!("fixtures/thread_permission_stream.json"))[0].clone();
+    snapshot["projection"]["visibleTurnItems"] = json!([row]);
+    let mut reopened = ThreadState::default();
+    reopened.apply(decode_thread(snapshot));
+    let mut paged = ThreadState::default();
+    paged.prepend_history_page(
+        from_json(json!({
+            "snapshotSequence": 1, "items": [row], "hasMoreHistory": false, "nextCursor": null
+        }))
+        .expect("history page"),
+    );
+
+    for (label, state) in [("live", live), ("reopened", reopened), ("paged", paged)] {
+        assert_eq!(
+            state.brief_proposal("proposal-1"),
+            Some(&proposal),
+            "{label}"
+        );
+        assert!(!proposal.readiness.ready);
+        assert!(
+            state
+                .entries
+                .iter()
+                .all(|e| !matches!(e, TimelineEntry::OrbitTask { .. })),
+            "{label}"
+        );
+        assert!(state.task_links.links.is_empty(), "{label}");
+    }
+}
+
 #[test]
 fn merged_desktop_sidebar_orders_the_iphone_fixture() {
     let fixture: Value =

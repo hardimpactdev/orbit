@@ -2986,7 +2986,6 @@ impl Drop for TempGitRepo {
 struct LocalGitSteps {
     repo: std::path::PathBuf,
     commands_run: Arc<AtomicUsize>,
-    command_gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
 }
 
 impl orbit_agent::task_check::Steps for LocalGitSteps {
@@ -3067,19 +3066,6 @@ impl orbit_agent::task_check::Steps for LocalGitSteps {
         _command: &str,
     ) -> Result<(i64, Vec<u8>), orbit_proto::ActionError> {
         self.commands_run.fetch_add(1, Ordering::SeqCst);
-        let (lock, cv) = &*self.command_gate;
-        let mut released = lock.lock().unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        while !*released {
-            let (guard, timeout) = cv
-                .wait_timeout(
-                    released,
-                    deadline.saturating_duration_since(std::time::Instant::now()),
-                )
-                .unwrap();
-            released = guard;
-            assert!(!timeout.timed_out(), "timed out waiting for command_gate");
-        }
         Ok((0, b"ok\n".to_vec()))
     }
 }
@@ -3118,12 +3104,10 @@ async fn interactive_mac_task_recovers_verified_commit_after_initial_dispatch_fa
 
     let recorded_checks: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let commands_run = Arc::new(AtomicUsize::new(0));
-    let command_gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
 
     let repo_path = repo.path.clone();
     let checks_agent = Arc::clone(&recorded_checks);
     let commands_agent = Arc::clone(&commands_run);
-    let gate_agent = Arc::clone(&command_gate);
 
     let app = crate::app::testing_mcp_with(move |state| {
         let relay = Arc::clone(&relay);
@@ -3131,7 +3115,6 @@ async fn interactive_mac_task_recovers_verified_commit_after_initial_dispatch_fa
         let repo_path = repo_path.clone();
         let checks_agent = Arc::clone(&checks_agent);
         let commands_agent = Arc::clone(&commands_agent);
-        let gate_agent = Arc::clone(&gate_agent);
         let agent = Agent::new(move |kind, params| match kind {
             rpc::kind::TASK_TURN => {
                 let call: TaskTurn = serde_json::from_value(params.clone()).unwrap();
@@ -3151,7 +3134,6 @@ async fn interactive_mac_task_recovers_verified_commit_after_initial_dispatch_fa
                 let steps = LocalGitSteps {
                     repo: repo_path.clone(),
                     commands_run: Arc::clone(&commands_agent),
-                    command_gate: Arc::clone(&gate_agent),
                 };
                 let checked = orbit_agent::task_check::check(&steps, &order)?;
                 Ok(serde_json::to_value(checked).unwrap())
@@ -3432,6 +3414,10 @@ async fn interactive_mac_task_recovers_verified_commit_after_initial_dispatch_fa
         // 8. Restore clean `approved_sha` on reserved task branch and recover with `Idempotency-Key`.
         repo.git(&["reset", "-q", "--hard", &approved_sha]);
         let checks_before = recorded_checks.lock().unwrap().len();
+        // Hold the receipt of the normal `tasks.check` order (`swift test`); the first new
+        // `instance.check` verifies the recovery candidate with `command: None`.
+        let agent = s.bus.agent().unwrap();
+        agent.hold_nth_kind(action::INSTANCE_CHECK, checks_before + 2);
         let finish_res = s
             .app
             .request(Method::POST, format!("{T}/{task_id}/finish"))
@@ -3462,7 +3448,7 @@ async fn interactive_mac_task_recovers_verified_commit_after_initial_dispatch_fa
         let conflict_body: Value = serde_json::from_str(&conflict_res.text()).unwrap();
         assert_eq!(code(&conflict_body), "operation.idempotency_conflict");
 
-        // Wait for `tasks.finish` Operation to succeed (normal `tasks.check` is held on `command_gate`).
+        // Wait for `tasks.finish` Operation to succeed (normal `tasks.check` receipt is held).
         let finish_op = lifecycle_done(&app, &finish_body["data"], "tasks.finish").await;
         assert_eq!(finish_op.status, orbit_extension::OperationStatus::Succeeded);
         let finish_out = db::get_operation(finish_op.id)
@@ -3477,6 +3463,7 @@ async fn interactive_mac_task_recovers_verified_commit_after_initial_dispatch_fa
             .as_str()
             .expect("tasks.check op started")
             .to_owned();
+        agent.wait_for_held_receipt().await;
 
         // Confirm matching MCP recovery retry & empty HTTP retry both return `already_finishing: true`
         // with the same `check_operation_id`, while mismatched recovery returns 409 `tasks.already_finishing`.
@@ -3528,11 +3515,7 @@ async fn interactive_mac_task_recovers_verified_commit_after_initial_dispatch_fa
         );
 
         // Release `tasks.check` and wait for it to finish and launch the independent Reviewer.
-        {
-            let (lock, cv) = &*command_gate;
-            *lock.lock().unwrap() = true;
-            cv.notify_all();
-        }
+        s.bus.release_held();
         let check_op = lifecycle_done(
             &app,
             &json!({"id": check_op_id, "kind": "tasks.check"}),
