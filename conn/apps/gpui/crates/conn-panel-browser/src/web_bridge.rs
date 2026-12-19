@@ -64,14 +64,14 @@ pub struct WebBridgeConfig {
     /// is not the bridge's own loopback origin. It is the only `Origin` the bridge serves; CORS
     /// also admits it. Empty means the bridge's own origin; more than one entry serves no origin.
     pub allowed_origins: HashSet<String>,
-    /// The saved-requests file this bridge may read and write. Set by the host for the bundled
-    /// API Client only, never from a manifest.
+    /// The saved-requests file this bridge may read and write, keyed by the panel's registration
+    /// id. Set by the host for a panel that holds the bridge switch, never from a manifest.
     pub requests_store: Option<PathBuf>,
     /// The page origin allowed to call `/api/requests` (the configured dev origin); `None` means
     /// the bridge's own origin, which serves the bundled files.
     pub requests_origin: Option<String>,
     /// Optional channel receiving `(method, url, response)` for every `/api/send` call made by a
-    /// trusted bundled API Client (`requests_store.is_some()`), feeding the docked debug toolbar.
+    /// bridged panel's authorized origin (with `requests_store`), feeding the docked debug toolbar.
     #[cfg(feature = "panel-api")]
     pub api_response_tx:
         Option<tokio::sync::mpsc::Sender<(String, String, conn_api_client::ApiResponse)>>,
@@ -111,6 +111,9 @@ struct RequestsAccess {
     path: PathBuf,
     origin: String,
     scope: Arc<Mutex<RequestsScope>>,
+    /// Set once the authorized page reads or writes its saved requests. Only such a page gets
+    /// the close handshake; a bridged panel that never used them closes at once.
+    used: Arc<std::sync::atomic::AtomicBool>,
 }
 
 struct BridgeState {
@@ -227,6 +230,7 @@ impl WebBridge {
             path,
             origin: config.requests_origin.unwrap_or(own_origin),
             scope: Arc::new(Mutex::new(RequestsScope::default())),
+            used: Arc::default(),
         });
         #[cfg(feature = "panel-api")]
         let requests_access = requests.clone();
@@ -287,7 +291,10 @@ impl WebBridge {
 
     #[cfg(feature = "panel-api")]
     pub(super) fn begin_requests_close(&self) -> Option<watch::Sender<()>> {
-        let access = self.requests_access.as_ref()?;
+        let access = self
+            .requests_access
+            .as_ref()
+            .filter(|access| access.used.load(std::sync::atomic::Ordering::Acquire))?;
         let (done, receiver) = watch::channel(());
         let mut active = CLOSING_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
         active.retain(|(_, close)| close.has_changed().is_ok());
@@ -1328,6 +1335,9 @@ async fn handle_requests(
             &json_error_body("Origin not allowed"),
         );
     }
+    access
+        .used
+        .store(true, std::sync::atomic::Ordering::Release);
     if is_get {
         for close in &access.preceding_closes {
             let _ = close.clone().changed().await;
@@ -2459,6 +2469,20 @@ mod tests {
             bridge
         };
         let old = open();
+        assert!(
+            old.begin_requests_close().is_none(),
+            "a page that never used its saved requests closes at once"
+        );
+        conn_ui::RT.block_on(async {
+            reqwest::Client::new()
+                .get(format!("{}/api/requests", old.url()))
+                .bearer_auth(old.token())
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+        });
         let closing = old.begin_requests_close().unwrap();
         let new = open();
         conn_ui::RT.block_on(async {
@@ -2829,6 +2853,7 @@ mod tests {
                     path: dir.path().join("api-requests.json"),
                     origin: MOUNTED.to_owned(),
                     scope: Arc::new(Mutex::new(RequestsScope::default())),
+                    used: Arc::default(),
                 }),
                 api_response_tx: None,
                 host: Some(HostBridgeState::new(
