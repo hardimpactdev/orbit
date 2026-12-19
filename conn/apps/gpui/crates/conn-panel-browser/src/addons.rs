@@ -2120,6 +2120,51 @@ mod tests {
     }
 
     #[test]
+    fn mcp_addon_actions_name_the_saved_server_by_id_only() {
+        let connect = McpAddonAction::Connect {
+            server_id: "abc123".to_owned(),
+        };
+        assert_eq!(
+            connect.tool_call(),
+            (
+                "connect_server",
+                serde_json::json!({ "serverId": "abc123" })
+            )
+        );
+        let call = McpAddonAction::Call {
+            server_id: Some("abc123".to_owned()),
+            call: conn_contract::AgentPanelMcpCall {
+                tool: "search".to_owned(),
+                arguments: [("q".to_owned(), serde_json::json!("x"))].into(),
+                server: Some("Laravel".to_owned()),
+            },
+        };
+        assert_eq!(
+            call.tool_call(),
+            (
+                "call_tool",
+                serde_json::json!({ "tool": "search", "arguments": { "q": "x" }, "serverId": "abc123" })
+            )
+        );
+        // No server named: no id, so the panel's live picker choice is the one called.
+        let live = McpAddonAction::Call {
+            server_id: None,
+            call: conn_contract::AgentPanelMcpCall {
+                tool: "search".to_owned(),
+                arguments: Default::default(),
+                server: None,
+            },
+        };
+        assert_eq!(
+            live.tool_call(),
+            (
+                "call_tool",
+                serde_json::json!({ "tool": "search", "arguments": {} })
+            )
+        );
+    }
+
+    #[test]
     fn mcp_addon_results_fill_the_typed_legacy_response() {
         let blank = || conn_contract::AgentPanelResponse {
             request_id: "r".to_owned(),
