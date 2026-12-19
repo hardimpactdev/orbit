@@ -45,6 +45,9 @@ struct FakePeer {
     endpoint: Option<SocketAddr>,
     keepalive: u16,
     allowed_ips: Vec<IpNet>,
+    last_handshake: Option<std::time::Duration>,
+    rx_bytes: u64,
+    tx_bytes: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -112,6 +115,29 @@ impl FakeKernel {
         }
     }
 
+    /// Sets the handshake time (since the Unix epoch) and traffic the kernel reports for `peer` (base64) of `name`.
+    pub fn set_traffic(
+        &self,
+        name: &str,
+        peer: &str,
+        last_handshake: Option<std::time::Duration>,
+        rx_bytes: u64,
+        tx_bytes: u64,
+    ) {
+        let key = keys::decode_public(peer).expect("a public key");
+        let mut state = self.state();
+        let peer = state
+            .links
+            .iter_mut()
+            .find(|l| l.name == name)
+            .and_then(|l| l.device.as_mut())
+            .and_then(|d| d.peers.get_mut(&key))
+            .expect("the peer exists");
+        peer.last_handshake = last_handshake;
+        peer.rx_bytes = rx_bytes;
+        peer.tx_bytes = tx_bytes;
+    }
+
     /// The operations so far, such as `configure orbit peers=2 key`. No key appears in it.
     pub fn log(&self) -> Vec<String> {
         self.state().log.clone()
@@ -172,6 +198,7 @@ impl FakeKernel {
                         .iter()
                         .map(|ip| ip.parse().expect("an address"))
                         .collect(),
+                    ..FakePeer::default()
                 },
             );
         }
@@ -263,6 +290,14 @@ impl FakeKernel {
             .flatten()
     }
 
+    /// Fails a read that [`Self::fail`] names; reads are not logged.
+    fn read_check(&self, operation: &str) -> io::Result<()> {
+        if self.state().failures.iter().any(|f| f == operation) {
+            return Err(failed(operation));
+        }
+        Ok(())
+    }
+
     fn check(&self, state: &mut State, operation: &str, entry: String) -> io::Result<()> {
         if state.failures.iter().any(|f| f == operation) {
             return Err(failed(operation));
@@ -282,6 +317,7 @@ fn link_mut(state: &mut State, index: u32) -> io::Result<&mut FakeLink> {
 
 impl KernelWg for FakeKernel {
     fn link(&self, name: &str) -> io::Result<Option<Link>> {
+        self.read_check("link")?;
         Ok(self.with_link(name, |l| Link {
             index: l.index,
             kind: l.kind.clone(),
@@ -423,6 +459,7 @@ impl KernelWg for FakeKernel {
     }
 
     fn device(&self, name: &str) -> io::Result<Option<DeviceState>> {
+        self.read_check("device")?;
         Ok(self
             .with_link(name, |l| {
                 let device = l.device.as_ref()?;
@@ -442,9 +479,9 @@ impl KernelWg for FakeKernel {
                                 has_preshared_key: peer.preshared_key.is_some(),
                                 endpoint: peer.endpoint,
                                 keepalive: peer.keepalive,
-                                last_handshake: None,
-                                rx_bytes: 0,
-                                tx_bytes: 0,
+                                last_handshake: peer.last_handshake,
+                                rx_bytes: peer.rx_bytes,
+                                tx_bytes: peer.tx_bytes,
                                 allowed_ips,
                             }
                         })

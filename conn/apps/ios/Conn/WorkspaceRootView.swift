@@ -5,12 +5,14 @@ enum WorkspaceTab: String, Hashable {
     case threads
     case tasks
     case pullRequests
+    case panels
 
     var searchPlaceholder: String {
         switch self {
         case .threads: "Search threads"
         case .tasks: "Search tasks"
         case .pullRequests: "Search pull requests"
+        case .panels: "Search panels"
         }
     }
 }
@@ -27,6 +29,8 @@ enum WorkspaceRoute: Hashable, Codable {
     case scopedPullRequest(PullRequestRow, scope: String)
     case thread(String, scope: String)
     case newThreadDraft(projectId: String?, title: String, scope: String = "", prompt: String = "")
+    /// A registered Orbit panel, by registration ID.
+    case panel(String)
 }
 
 struct WorkspaceRootView: View {
@@ -48,6 +52,7 @@ struct WorkspaceRootView: View {
     @State private var settledExpanded = false
     @State private var pullRequests = WorkspacePullRequests()
     @State private var tasks = TasksModel()
+    @State private var panels = PanelsModel()
     @FocusState private var searchFocused: Bool
 
     /// Conn mobile's `WorkspacePhoneBar`: the navigation bottom toolbar holds the settings button,
@@ -106,6 +111,9 @@ struct WorkspaceRootView: View {
             let selected = pullRequests.selected(query: listQuery)
             let running = selected.filter { $0.status == "Checks running" }.count
             return ("Pull Requests", "\(selected.count) open · \(running) in progress", "pr.subtitle")
+        case .panels:
+            let count = panels.visible(query: listQuery).count
+            return ("Panels", panels.state == .loaded ? "\(count) \(count == 1 ? "panel" : "panels")" : nil, "panels.subtitle")
         }
     }
 
@@ -124,6 +132,8 @@ struct WorkspaceRootView: View {
             .accessibilityIdentifier("tasks.laneMenu")
         case .pullRequests:
             PullRequestFilterMenu(model: pullRequests, searchQuery: listQuery)
+        case .panels:
+            PanelProjectMenu(model: panels)
         }
     }
 
@@ -136,11 +146,12 @@ struct WorkspaceRootView: View {
             segmentIcon("thread", "Threads").tag(WorkspaceSelection.section(.threads))
             segmentIcon("checklist", "Tasks").tag(WorkspaceSelection.section(.tasks))
             segmentIcon("pull-request", "Pull requests").tag(WorkspaceSelection.section(.pullRequests))
+            segmentIcon("work-globe", "Panels").tag(WorkspaceSelection.section(.panels))
             segmentIcon("search", "Search").tag(WorkspaceSelection.search)
         }
         .pickerStyle(.segmented)
         .controlSize(.extraLarge)
-        .frame(width: 256)
+        .frame(width: 280)
         .accessibilityIdentifier("workspace.switcher")
     }
 
@@ -174,6 +185,7 @@ struct WorkspaceRootView: View {
                 Tab(value: WorkspaceSelection.section(.threads)) { section(.threads) } label: { EmptyView() }
                 Tab(value: WorkspaceSelection.section(.tasks)) { section(.tasks) } label: { EmptyView() }
                 Tab(value: WorkspaceSelection.section(.pullRequests)) { section(.pullRequests) } label: { EmptyView() }
+                Tab(value: WorkspaceSelection.section(.panels)) { section(.panels) } label: { EmptyView() }
                 Tab(value: WorkspaceSelection.search) { section(selectedTab, query: searchQuery) } label: { EmptyView() }
             }
             .tabViewStyle(.tabBarOnly)
@@ -193,6 +205,8 @@ struct WorkspaceRootView: View {
                     }
                 case let .thread(threadId, scope):
                     threadDestination(threadId: threadId, scope: scope)
+                case let .panel(id):
+                    PanelHostView(panelId: id, model: panels)
                 case let .newThreadDraft(projectId, title, scope, prompt):
                     if let owner = scope.isEmpty ? store : store.linked[scope] {
                     NewThreadDraftView(
@@ -249,6 +263,9 @@ struct WorkspaceRootView: View {
         .onChange(of: selectedTab == .tasks && navigationPath.isEmpty, initial: true) { _, visible in
             if visible { tasks.appear() } else { tasks.disappear() }
         }
+        .onChange(of: selectedTab == .panels && navigationPath.isEmpty, initial: true) { _, visible in
+            if visible { panels.appear() } else { panels.disappear() }
+        }
         .task(id: selectedTab == .pullRequests && navigationPath.isEmpty ? (store.environmentId ?? "") : nil) {
             guard selectedTab == .pullRequests, navigationPath.isEmpty else { return }
             await pullRequests.load(store: store)
@@ -287,6 +304,7 @@ struct WorkspaceRootView: View {
                 }
             case .tasks: TasksTabView(model: tasks, searchQuery: query ?? "")
             case .pullRequests: PullRequestsTabView(store: store, searchQuery: query ?? "", model: pullRequests)
+            case .panels: PanelsTabView(model: panels, searchQuery: query ?? "")
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

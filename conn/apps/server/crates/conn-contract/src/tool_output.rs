@@ -343,8 +343,49 @@ const ORBIT_TASK_CARD_FIELDS: [&str; 11] = [
     "last_activity_at",
 ];
 
+/// A task row with `subtask_counts` derived from its `subtasks` when the row carries none.
+///
+/// Hub `task:create` returns `subtasks` without precomputed counts. The counts follow
+/// `conn-orbit`'s `normalise_omega_task`: every row adds to `total`, `running` and `reviewing`
+/// both count as running, and an empty array yields zero counts. Explicit counts are kept.
+#[must_use]
+pub fn with_subtask_counts(row: &Value) -> Cow<'_, Value> {
+    let Some(subtasks) = row
+        .as_object()
+        .filter(|object| !object.contains_key("subtask_counts"))
+        .and_then(|object| object.get("subtasks"))
+        .and_then(Value::as_array)
+    else {
+        return Cow::Borrowed(row);
+    };
+    let (mut total, mut todo, mut running, mut completed, mut failed, mut cancelled) =
+        (0_i64, 0_i64, 0_i64, 0_i64, 0_i64, 0_i64);
+    for subtask in subtasks {
+        total += 1;
+        match subtask.get("status").and_then(Value::as_str) {
+            Some("todo") => todo += 1,
+            Some("running" | "reviewing") => running += 1,
+            Some("completed") => completed += 1,
+            Some("failed") => failed += 1,
+            Some("cancelled") => cancelled += 1,
+            _ => {}
+        }
+    }
+    let mut row = row.clone();
+    row["subtask_counts"] = json!({
+        "total": total,
+        "todo": todo,
+        "running": running,
+        "completed": completed,
+        "failed": failed,
+        "cancelled": cancelled,
+    });
+    Cow::Owned(row)
+}
+
 /// `readOrbitTaskRow`: an Orbit task-create result's task row, cut to the card's fields.
 fn read_orbit_task_row(row: &Value) -> Option<Value> {
+    let row = with_subtask_counts(row);
     let object = row.as_object()?;
     let safe_id = object
         .get("id")
@@ -592,6 +633,98 @@ pub fn mcp_app_reference(name: &str, output: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Hub `task:create` row: `subtasks`, no `subtask_counts`.
+    fn hub_row(subtasks: Value) -> Value {
+        json!({
+            "id": 6120,
+            "parent_id": null,
+            "project": { "id": 78, "slug": "orbit", "name": "Orbit", "code": "ORB" },
+            "instance_id": null,
+            "start_waiting": null,
+            "title": "Receipt counts",
+            "brief": "a long brief the card never shows",
+            "status": "backlog",
+            "mode": "automatic",
+            "pull_request": null,
+            "needs_attention": false,
+            "attention": null,
+            "deliverables": null,
+            "subtasks": subtasks,
+            "todo_readiness": null,
+            "created_at": "2026-12-18T09:00:00+00:00",
+            "updated_at": "2026-12-18T09:00:00+00:00",
+        })
+    }
+
+    fn mixed_subtasks() -> Value {
+        json!([
+            { "id": 1, "position": 0, "status": "todo" },
+            { "id": 2, "position": 1, "status": "running" },
+            { "id": 3, "position": 2, "status": "reviewing" },
+            { "id": 4, "position": 3, "status": "completed" },
+            { "id": 5, "position": 4, "status": "failed" },
+            { "id": 6, "position": 5, "status": "cancelled" },
+            { "id": 7, "position": 6, "status": "backlog" },
+        ])
+    }
+
+    const MIXED_COUNTS: &str =
+        r#"{"total":7,"todo":1,"running":2,"completed":1,"failed":1,"cancelled":1}"#;
+    const ZERO_COUNTS: &str =
+        r#"{"total":0,"todo":0,"running":0,"completed":0,"failed":0,"cancelled":0}"#;
+
+    fn counts(text: &str) -> Value {
+        serde_json::from_str(text).expect("counts")
+    }
+
+    #[test]
+    fn hub_task_create_receipts_derive_counts_before_the_cut() {
+        for (subtasks, expected) in [(json!([]), ZERO_COUNTS), (mixed_subtasks(), MIXED_COUNTS)] {
+            let body = json!({ "data": hub_row(subtasks) });
+            for raw in [
+                body.clone(),
+                json!({ "structuredContent": body.clone() }),
+                json!([{ "type": "text", "text": body.to_string() }]),
+            ] {
+                let compact = compact_dynamic_tool_output(&raw).expect("compact receipt");
+                let task = &compact["orbitTask"];
+                assert_eq!(task["subtask_counts"], counts(expected), "{raw}");
+                assert_eq!(task["id"], 6120);
+                let keys: Vec<_> = task.as_object().expect("row").keys().cloned().collect();
+                assert!(
+                    keys.iter()
+                        .all(|key| ORBIT_TASK_CARD_FIELDS.contains(&key.as_str())),
+                    "{keys:?}"
+                );
+                assert!(task.get("subtasks").is_none() && task.get("brief").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_counts_win_and_failures_or_quotes_make_no_task() {
+        let mut row = hub_row(mixed_subtasks());
+        row["subtask_counts"] = json!({ "total": 9 });
+        let compact = compact_dynamic_tool_output(&json!({ "data": row })).expect("compact");
+        assert_eq!(
+            compact["orbitTask"]["subtask_counts"],
+            json!({ "total": 9 })
+        );
+
+        let body = json!({ "data": hub_row(mixed_subtasks()) });
+        let failed = json!({ "isError": true, "structuredContent": body });
+        // The compact receipt keeps the failure flag, so every reader still rejects it.
+        let compact = compact_dynamic_tool_output(&failed).expect("compact failure");
+        assert_eq!(compact.get("isError"), Some(&json!(true)));
+        let quoted = json!([{ "type": "text", "text": format!("Created {body}") }]);
+        assert!(compact_dynamic_tool_output(&quoted).is_none());
+
+        // A row with neither counts nor subtasks still makes no task.
+        let mut bare = hub_row(json!([]));
+        bare.as_object_mut().expect("row").remove("subtasks");
+        assert!(compact_dynamic_tool_output(&json!({ "data": bare })).is_none());
+    }
 
     #[test]
     fn compact_conn_mcp_output_keeps_metadata_and_a_recording_id() {

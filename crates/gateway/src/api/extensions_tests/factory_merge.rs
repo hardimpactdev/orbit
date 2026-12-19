@@ -75,6 +75,8 @@ struct GitHub {
     commits: HashMap<&'static str, Vec<ActionsRun>>,
     /// Job logs by check name: a run whose name has one reports a job. `Err` is the status GitHub answers instead.
     logs: BTreeMap<&'static str, Result<String, u16>>,
+    /// GitHub fails each read of [`BASE`]'s check runs while set.
+    base_fails: bool,
 }
 
 type MockGitHub = Arc<Mutex<GitHub>>;
@@ -281,10 +283,13 @@ async fn checks(
     State(github): State<MockGitHub>,
     Path(sha): Path<String>,
     headers: HeaderMap,
-) -> Json<Value> {
+) -> Result<Json<Value>, StatusCode> {
     token_auth(&headers);
     let mut github = github.lock().unwrap();
     github.ci_reads += 1;
+    if sha == BASE && github.base_fails {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
     let actions = match sha.as_str() {
         BASE | GROUP => github
             .commits
@@ -311,7 +316,7 @@ async fn checks(
         }
         run
     }));
-    Json(json!({"total_count": runs.len(), "check_runs": runs}))
+    Ok(Json(json!({"total_count": runs.len(), "check_runs": runs})))
 }
 
 async fn statuses(
