@@ -2902,6 +2902,7 @@ fn legacy_mcp_actions_refuse_an_mcp_addon_registration_without_the_bridge(cx: &m
         }),
         fleet: conn_desktop::orbit::OrbitFleet::default(),
         project_sync: None,
+        confirmed: None,
     };
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -3387,6 +3388,7 @@ fn profile_synced_panels_appear_live_and_filter_mobile_only(cx: &mut gpui_kit::T
         }),
         fleet: conn_desktop::orbit::OrbitFleet::default(),
         project_sync: None,
+        confirmed: None,
     };
 
     cx.update(|cx| {
@@ -3450,6 +3452,7 @@ fn profile_synced_panels_appear_live_and_filter_mobile_only(cx: &mut gpui_kit::T
         }),
         fleet: conn_desktop::orbit::OrbitFleet::default(),
         project_sync: None,
+        confirmed: None,
     };
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -3530,6 +3533,7 @@ fn external_panel_route_switching_and_orbit_project_metadata(cx: &mut TestAppCon
             }),
             fleet: conn_desktop::orbit::OrbitFleet::default(),
             project_sync: None,
+            confirmed: None,
         }
     };
 

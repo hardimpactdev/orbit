@@ -32,6 +32,7 @@ pub mod fleet;
 pub mod format;
 pub mod gateway;
 pub mod held_session;
+pub mod hub_identity;
 pub mod insights;
 pub mod linked;
 pub mod monogram;
@@ -52,8 +53,9 @@ pub use documents::{
     OrbitDocument, OrbitDocumentBody, OrbitDocumentError, OrbitDocumentFormat, OrbitDocumentsClient,
 };
 pub use fleet::{
-    EnvironmentConnectPlan, OrbitFleet, OrbitFleetClient, OrbitHeldSession, OrbitPairingTicket,
-    OrbitServerTarget, OrbitTargetKind, OrbitTargetStatus, select_primary_agent_node,
+    EnvironmentConnectPlan, OrbitFleet, OrbitFleetClient, OrbitFleetInstance, OrbitHeldSession,
+    OrbitInstanceAvailability, OrbitPairingTicket, OrbitServerTarget, OrbitTargetKind,
+    OrbitTargetStatus, select_primary_agent_node,
 };
 pub use gateway::{
     DEFAULT_ORBIT_GATEWAY_URL, GatewayError, GatewayRequest, GatewayResponse, GatewayTransport,

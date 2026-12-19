@@ -2,6 +2,9 @@ use laravel::db::Transaction;
 
 /// The shared repair task for one check that is red on a Project's base branch: while it is active, a task pull request
 /// whose every red check is also red on that branch waits for it instead of spending its own red CI rounds.
+///
+/// Legacy and read-only: Tasks copied its rows into `task_main_repairs` at the switchover and owns them since. Nothing writes here;
+/// the table stays for a rollback until a later migration drops it.
 pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.query(
         "CREATE TABLE factory_main_repairs (

@@ -1,4 +1,4 @@
-//! `factory_pull_state`: what the merge queue remembers about one pull request between reads, always for one head. A
+//! `task_pull_state`: what the merge queue remembers about one pull request between reads, always for one head. A
 //! new head clears what was recorded for an earlier one.
 
 use chrono::{SecondsFormat, Utc};
@@ -75,7 +75,7 @@ fn database_error(_: laravel::Error) -> Refusal {
     Refusal::new(
         500,
         "internal",
-        "Could not access the Factory's pull request state.",
+        "Could not access the task pull request state.",
     )
 }
 
@@ -94,7 +94,7 @@ pub(super) async fn read(project: i64, pull: u64) -> HostResult<PullState> {
         .map_err(database_error)?
         .query(
             "SELECT failed_sha, failed_check, dequeued_sha, dequeued_reason, dequeued_group_sha
-             FROM factory_pull_state WHERE project_id = ?1 AND pull_request = ?2",
+             FROM task_pull_state WHERE project_id = ?1 AND pull_request = ?2",
         )
         .bind(project)
         .bind(number(pull)?)
@@ -118,16 +118,14 @@ pub(super) async fn read(project: i64, pull: u64) -> HostResult<PullState> {
 pub(super) async fn observe(project: i64, pull: u64, head: &Commit) -> HostResult<PullState> {
     let db = default_connection().map_err(database_error)?;
     execute(
-        db.query(
-            "UPDATE factory_pull_state SET open = 1 WHERE project_id = ?1 AND pull_request = ?2",
-        )
-        .bind(project)
-        .bind(number(pull)?),
+        db.query("UPDATE task_pull_state SET open = 1 WHERE project_id = ?1 AND pull_request = ?2")
+            .bind(project)
+            .bind(number(pull)?),
     )
     .await?;
     execute(
         db.query(
-            "UPDATE factory_pull_state SET failed_sha = NULL, failed_check = NULL, failed_check_id = NULL,
+            "UPDATE task_pull_state SET failed_sha = NULL, failed_check = NULL, failed_check_id = NULL,
                 failed_run_id = NULL, failed_at = NULL
              WHERE project_id = ?1 AND pull_request = ?2 AND failed_sha IS NOT ?3",
         )
@@ -138,7 +136,7 @@ pub(super) async fn observe(project: i64, pull: u64, head: &Commit) -> HostResul
     .await?;
     execute(
         db.query(
-            "UPDATE factory_pull_state SET dequeued_sha = NULL, dequeued_reason = NULL, dequeued_group_sha = NULL,
+            "UPDATE task_pull_state SET dequeued_sha = NULL, dequeued_reason = NULL, dequeued_group_sha = NULL,
                 dequeued_at = NULL
              WHERE project_id = ?1 AND pull_request = ?2 AND dequeued_sha IS NOT ?3",
         )
@@ -156,7 +154,9 @@ pub(super) async fn closed(project: i64, pull: u64) -> HostResult<()> {
     execute(
         default_connection()
             .map_err(database_error)?
-            .query("UPDATE factory_pull_state SET open = 0 WHERE project_id = ?1 AND pull_request = ?2")
+            .query(
+                "UPDATE task_pull_state SET open = 0 WHERE project_id = ?1 AND pull_request = ?2",
+            )
             .bind(project)
             .bind(number(pull)?),
     )
@@ -175,14 +175,14 @@ pub(super) async fn record_failure(
         default_connection()
             .map_err(database_error)?
             .query(
-                "INSERT INTO factory_pull_state
+                "INSERT INTO task_pull_state
                     (project_id, pull_request, failed_sha, failed_check, failed_check_id, failed_run_id, failed_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT (project_id, pull_request) DO UPDATE SET
                     failed_sha = excluded.failed_sha, failed_check = excluded.failed_check,
                     failed_check_id = excluded.failed_check_id, failed_run_id = excluded.failed_run_id,
                     failed_at = excluded.failed_at
-                 WHERE factory_pull_state.failed_sha IS NULL",
+                 WHERE task_pull_state.failed_sha IS NULL",
             )
             .bind(project)
             .bind(number(pull)?)
@@ -204,7 +204,7 @@ pub(super) enum FirstCi<'a> {
     Failed(&'a FailedCheck),
 }
 
-/// Keeps task `task`'s first conclusive CI result on pull request `pull` at `head` (`factory_first_ci`). Only the first
+/// Keeps task `task`'s first conclusive CI result on pull request `pull` at `head` (`task_first_ci`). Only the first
 /// is ever kept: a later push, rerun or result changes nothing, so the task's first pass stays known after its fix-ups
 /// and after recorded CI jobs expire.
 pub(super) async fn record_first_ci(
@@ -222,7 +222,7 @@ pub(super) async fn record_first_ci(
         default_connection()
             .map_err(database_error)?
             .query(
-                "INSERT OR IGNORE INTO factory_first_ci
+                "INSERT OR IGNORE INTO task_first_ci
                     (task_id, project_id, pull_request, head_sha, outcome, first_check, recorded_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )
@@ -249,12 +249,12 @@ pub(super) async fn record_dequeue(
         default_connection()
             .map_err(database_error)?
             .query(
-                "INSERT INTO factory_pull_state (project_id, pull_request, dequeued_sha, dequeued_reason, dequeued_at)
+                "INSERT INTO task_pull_state (project_id, pull_request, dequeued_sha, dequeued_reason, dequeued_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT (project_id, pull_request) DO UPDATE SET
                     dequeued_sha = excluded.dequeued_sha, dequeued_reason = excluded.dequeued_reason,
-                    dequeued_group_sha = CASE WHEN factory_pull_state.dequeued_sha IS excluded.dequeued_sha
-                        THEN factory_pull_state.dequeued_group_sha END,
+                    dequeued_group_sha = CASE WHEN task_pull_state.dequeued_sha IS excluded.dequeued_sha
+                        THEN task_pull_state.dequeued_group_sha END,
                     dequeued_at = excluded.dequeued_at",
             )
             .bind(project)
@@ -291,19 +291,19 @@ pub(super) async fn record_group(
         default_connection()
             .map_err(database_error)?
             .query(
-                "INSERT INTO factory_pull_state
+                "INSERT INTO task_pull_state
                     (project_id, pull_request, dequeued_sha, dequeued_reason, dequeued_group_sha, dequeued_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT (project_id, pull_request) DO UPDATE SET
                     dequeued_group_sha = excluded.dequeued_group_sha,
                     dequeued_reason = CASE
-                        WHEN factory_pull_state.dequeued_sha IS excluded.dequeued_sha
-                            AND factory_pull_state.dequeued_reason IS NOT NULL
-                        THEN factory_pull_state.dequeued_reason ELSE excluded.dequeued_reason END,
+                        WHEN task_pull_state.dequeued_sha IS excluded.dequeued_sha
+                            AND task_pull_state.dequeued_reason IS NOT NULL
+                        THEN task_pull_state.dequeued_reason ELSE excluded.dequeued_reason END,
                     dequeued_at = CASE
-                        WHEN factory_pull_state.dequeued_sha IS excluded.dequeued_sha
-                            AND factory_pull_state.dequeued_at IS NOT NULL
-                        THEN factory_pull_state.dequeued_at ELSE excluded.dequeued_at END,
+                        WHEN task_pull_state.dequeued_sha IS excluded.dequeued_sha
+                            AND task_pull_state.dequeued_at IS NOT NULL
+                        THEN task_pull_state.dequeued_at ELSE excluded.dequeued_at END,
                     dequeued_sha = excluded.dequeued_sha",
             )
             .bind(project)
@@ -322,7 +322,7 @@ pub(super) async fn release_dequeue(project: i64, pull: u64) -> HostResult<()> {
         default_connection()
             .map_err(database_error)?
             .query(
-                "UPDATE factory_pull_state SET dequeued_sha = NULL, dequeued_reason = NULL, dequeued_group_sha = NULL,
+                "UPDATE task_pull_state SET dequeued_sha = NULL, dequeued_reason = NULL, dequeued_group_sha = NULL,
                     dequeued_at = NULL
                  WHERE project_id = ?1 AND pull_request = ?2",
             )
@@ -337,7 +337,7 @@ pub(super) async fn remove(project: i64, pull: u64) -> HostResult<()> {
     execute(
         default_connection()
             .map_err(database_error)?
-            .query("DELETE FROM factory_pull_state WHERE project_id = ?1 AND pull_request = ?2")
+            .query("DELETE FROM task_pull_state WHERE project_id = ?1 AND pull_request = ?2")
             .bind(project)
             .bind(number(pull)?),
     )
@@ -365,7 +365,10 @@ mod tests {
     async fn project() -> i64 {
         default_connection()
             .unwrap()
-            .query("INSERT INTO projects (id) VALUES (1)")
+            .query(
+                "INSERT INTO projects (id, name, slug, code, source_access)
+                 VALUES (1, 'p', 'p', 'PPP', 'github_app')",
+            )
             .statement()
             .await
             .unwrap();

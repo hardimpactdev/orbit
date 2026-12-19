@@ -101,18 +101,18 @@ impl ConnApp {
         if !crate::orbit_sync::orbit_sync_enabled_by_env() {
             return;
         }
-        let Some((reader, generation)) = self.orbit.project_sync.reader() else {
+        let Some(reader) = self.orbit.project_sync.reader() else {
             return;
         };
         cx.spawn(async move |this, cx| {
-            let task =
-                crate::live::RT.spawn(crate::orbit_sync::read_project_sync(reader, generation));
+            let generation = reader.generation();
+            let task = crate::live::RT.spawn(reader.read());
             let read = match task.await {
                 Ok(read) => read,
                 Err(err) => crate::orbit_sync::ProjectSyncRead {
                     generation,
-                    outcome: Err(conn_desktop::orbit::ProfileError::Unreachable(
-                        err.to_string(),
+                    outcome: Err(conn_desktop::orbit::CachedSyncError::Sync(
+                        conn_desktop::orbit::ProfileError::Unreachable(err.to_string()),
                     )),
                 },
             };
@@ -132,16 +132,46 @@ impl ConnApp {
         true
     }
 
-    /// Applies a finished `project-sync` read to the sidebar.
+    /// Applies a finished `project-sync` read to the sidebar and header.
     pub(crate) fn apply_project_sync(
         &mut self,
         read: crate::orbit_sync::ProjectSyncRead,
         cx: &mut Context<'_, Self>,
     ) {
-        if let Some(filings) = self.orbit.project_sync.apply(read) {
-            self.shell.set_hub_filings(Some(filings));
-            self.hub_filings_changed(cx);
-        }
+        let applied = self.orbit.project_sync.apply(read);
+        self.show_project_identity(applied, cx);
+    }
+
+    /// The Hub confirmed `who` on a profile fetch: shows its cached Project identity on a cold
+    /// start, and clears another account's at once.
+    pub(crate) fn adopt_confirmed_account(
+        &mut self,
+        who: &crate::orbit_sync::ConfirmedHubAccount,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let applied = self.orbit.project_sync.confirm(who);
+        self.show_project_identity(applied, cx);
+    }
+
+    /// The Hub refused this caller: its Project identity is no longer shown or cached.
+    pub(crate) fn withdraw_project_identity(&mut self, cx: &mut Context<'_, Self>) {
+        let applied = self.orbit.project_sync.sign_out();
+        self.show_project_identity(applied, cx);
+    }
+
+    fn show_project_identity(
+        &mut self,
+        applied: crate::orbit_sync::ProjectSyncApplied,
+        cx: &mut Context<'_, Self>,
+    ) {
+        use crate::orbit_sync::ProjectSyncApplied;
+        let filings = match applied {
+            ProjectSyncApplied::Kept => return,
+            ProjectSyncApplied::Shown(filings) => Some(filings),
+            ProjectSyncApplied::Cleared => None,
+        };
+        self.shell.set_hub_filings(filings);
+        self.hub_filings_changed(cx);
     }
 
     /// The Hub's filings or the ids the primary environment goes by changed: the sidebar groups,
@@ -309,7 +339,13 @@ impl ConnApp {
             Ok(mut result) => {
                 // A different Orbit Node is another Hub identity: its snapshot replaces the old
                 // one's, which says nothing about it.
-                if self.adopt_hub_identity(result.node.id, cx) {
+                // Confirmed before its read lands: a cold start shows the cached identity of
+                // the Hub and account this answer confirmed, and another account's goes.
+                let replaced = self.adopt_hub_identity(result.node.id, cx);
+                if let Some(who) = result.confirmed.take() {
+                    self.adopt_confirmed_account(&who, cx);
+                }
+                if replaced {
                     self.refresh_project_sync(cx);
                 }
                 if let Some(read) = result.project_sync.take() {
@@ -363,6 +399,9 @@ impl ConnApp {
                 }
             }
             Err(err) => {
+                if crate::orbit_sync::authorization_withdrawn(&err) {
+                    self.withdraw_project_identity(cx);
+                }
                 self.orbit.status = crate::orbit_sync::OrbitSyncStatus::Offline(err.to_string());
             }
         }
@@ -659,7 +698,7 @@ impl ConnApp {
     }
 }
 
-/// Test seam: one scripted Hub `project-sync` read through the real [`OrbitProjectSync`]
+/// Test seam: one scripted Hub `project-sync` read through the real [`conn_desktop::orbit::CachedProjectSync`]
 /// reader and the app's apply path.
 #[cfg(test)]
 pub(crate) mod project_sync_tests {
@@ -716,15 +755,56 @@ pub(crate) mod project_sync_tests {
             self.orbit.project_sync.install(hub);
         }
 
+        /// Reads through `hub` with `cache` from now on, as a cold start with that cache would.
+        pub(crate) fn install_project_sync_with_cache_for_test(
+            &mut self,
+            hub: Arc<ScriptedHub>,
+            cache: conn_desktop::orbit::ProjectIdentityCache,
+        ) {
+            self.orbit.project_sync.install_with_cache(hub, cache);
+        }
+
         /// Runs one `project-sync` read to completion and applies it, as a refresh does.
         pub(crate) fn run_project_sync_for_test(&mut self, cx: &mut gpui_kit::Context<'_, Self>) {
-            let Some((reader, generation)) = self.orbit.project_sync.reader() else {
+            let Some(reader) = self.orbit.project_sync.reader() else {
                 panic!("no project-sync reader installed");
             };
-            let read = futures::executor::block_on(crate::orbit_sync::read_project_sync(
-                reader, generation,
-            ));
+            let read = futures::executor::block_on(reader.read());
             self.apply_project_sync(read, cx);
+        }
+
+        /// A profile fetch from `hub` confirmed node `account`, as `finish_orbit_fetch` adopts it.
+        pub(crate) fn confirm_account_for_test(
+            &mut self,
+            hub: &str,
+            account: &str,
+            cx: &mut gpui_kit::Context<'_, Self>,
+        ) {
+            let node = conn_desktop::orbit::OrbitNode {
+                id: 0,
+                name: account.to_owned(),
+                wireguard_ip: String::new(),
+                profile: None,
+                profile_channel: None,
+            };
+            let who = crate::orbit_sync::ConfirmedHubAccount::of(hub, &node).expect("confirmed");
+            self.adopt_confirmed_account(&who, cx);
+        }
+
+        /// The profile fetch was refused (`401`/`403`), as `finish_orbit_fetch` handles it.
+        pub(crate) fn refuse_profile_fetch_for_test(
+            &mut self,
+            cx: &mut gpui_kit::Context<'_, Self>,
+        ) {
+            self.finish_orbit_fetch(
+                Err(conn_desktop::orbit::ProfileError::Gateway {
+                    code: "unauthorized".to_owned(),
+                    message: "refused".to_owned(),
+                    status: 401,
+                }),
+                false,
+                cx,
+            );
         }
 
         /// The profile fetch reported Orbit Node `node_id` with `read` attached.

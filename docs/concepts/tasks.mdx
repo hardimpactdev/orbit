@@ -128,7 +128,7 @@ A request with the same `request_id`, task and `instance_id` returns the Operati
 <div className="flow-at" data-chart="task/wake"></div>
 
 <Note>
-Parts of this lifecycle are being built: one tasks extension that owns every pull request reaction (today these run through the separate [Factory](/concepts/factory) extension), publishing every approved task at once, cancelling it when the pull request closes without merging, closing the pull request on `task:cancel`, retrying a publication with `task:start`, and removing the unused `failed` status. Until then, an approved task can wait in `waiting_for_review` without a pull request, and `task:complete` opens the pull request and removes the Instance in one step. Trusted feedback rounds and conflict rounds also need the Factory extension on; conflict rounds do not need its `auto_merge` setting.
+Parts of this lifecycle are being built: publishing every approved task at once, cancelling it when the pull request closes without merging, closing the pull request on `task:cancel`, retrying a publication with `task:start`, and removing the unused `failed` status. Until then, an approved task can wait in `waiting_for_review` without a pull request, and `task:complete` opens the pull request and removes the Instance in one step. Tasks reacts to red CI, trusted feedback and merge conflicts on its pull requests whether or not the [Factory](/concepts/factory) extension is on, and none of these rounds needs `auto_merge`. Only joining GitHub's merge queue needs Factory's `auto_merge` setting.
 </Note>
 
 ## Trust boundary and zero-credential containers

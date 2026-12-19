@@ -240,3 +240,20 @@ async fn a_wrong_head_or_incomplete_ci_read_fails_closed() {
         Err(Error::Http(StatusCode::NOT_FOUND))
     );
 }
+
+#[test]
+fn workflow_runs_are_read_from_actions_details_urls() {
+    assert_eq!(
+        workflow_run("https://github.com/o/r/actions/runs/123/job/456"),
+        Some(123)
+    );
+    assert_eq!(
+        workflow_run("https://github.com/o/r/actions/runs/123?pr=1"),
+        Some(123)
+    );
+    assert_eq!(workflow_run("https://ci.example/build/123"), None);
+    assert_eq!(
+        workflow_run("https://github.com/o/r/actions/runs/x/job/1"),
+        None
+    );
+}

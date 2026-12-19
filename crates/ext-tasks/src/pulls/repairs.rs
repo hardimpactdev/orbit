@@ -14,15 +14,17 @@ use orbit_extension::{
     task_groups::{ReadyTaskGroup, TaskGroups},
 };
 
+use super::{
+    TASKS, github_error,
+    red_ci::{Failing, RedCi},
+};
 use crate::{
-    SLUG,
-    feedback::{Failing, RedCi},
     github::{CheckRun, CommitStatus},
-    merge::github_error,
+    groups::Groups,
 };
 
 /// The refusal recorded on a task whose red CI waits for shared repairs of its base branch.
-pub(crate) const MAIN_RED: &str = "tasks.pr_merge.main_red";
+pub(super) const MAIN_RED: &str = "tasks.pr_merge.main_red";
 const OPEN: &str = "tasks.main_repair";
 const FINISH: &str = "tasks.main_repair_finish";
 /// The only App whose check runs count for red CI.
@@ -44,13 +46,13 @@ const MAX_BRIEF_CHARS: usize = 8000;
 const MAX_CONSECUTIVE_REPAIRS: i64 = 2;
 
 /// Whether a check summarizes other jobs, so it is never a failure of its own.
-pub(crate) fn aggregate(name: &str) -> bool {
+pub(super) fn aggregate(name: &str) -> bool {
     AGGREGATES.contains(&name)
 }
 
 /// The shared repairs a task's red CI waits for.
 #[derive(Debug)]
-pub(crate) struct Hold {
+pub(super) struct Hold {
     base_branch: String,
     base_sha: String,
     /// Each failing check with its repair task.
@@ -147,7 +149,7 @@ fn base(name: &str, runs: &[CheckRun], statuses: &[CommitStatus], active: Option
 /// are not spent. [`Shared::Own`] when the task repairs its own red CI, as every shared repair task does. A task that
 /// waited, its recorded `refusal` being [`MAIN_RED`], keeps waiting while the base branch's checks still run, then is
 /// released.
-pub(crate) async fn hold(
+pub(super) async fn hold(
     host: &dyn Host,
     red: &RedCi<'_>,
     failing: &[Failing<'_>],
@@ -222,9 +224,7 @@ pub(crate) async fn hold(
             ));
         }
     }
-    let groups = laravel::resolve::<dyn TaskGroups>()
-        .await
-        .map_err(database_error)?;
+    let groups = Groups;
     let mut repairs = Vec::with_capacity(checks.len());
     let mut exhausted = false;
     // One transaction on the Gateway's one connection: concurrent pull requests never open a second repair.
@@ -251,7 +251,7 @@ pub(crate) async fn hold(
                 } else {
                     opened = true;
                     open(
-                        &*groups,
+                        &groups,
                         project,
                         red.base_branch,
                         &base_sha,
@@ -293,11 +293,11 @@ fn release(branch: &str, sha: &str, checks: &[&str], states: &[Base]) -> String 
 /// The latest finished repair of `check` when its repairs are spent: one already ended on base commit `sha`, or
 /// [`MAX_CONSECUTIVE_REPAIRS`] ended in a row without the check showing green on the branch since.
 async fn spent(project: i64, branch: &str, sha: &str, check: &str) -> HostResult<Option<i64>> {
-    sql("SELECT task_id FROM factory_main_repairs
+    sql("SELECT task_id FROM task_main_repairs
          WHERE project_id = ?1 AND base_branch = ?2 AND check_name = ?3 AND finished_at IS NOT NULL
-           AND (EXISTS (SELECT 1 FROM factory_main_repairs WHERE project_id = ?1 AND base_branch = ?2
+           AND (EXISTS (SELECT 1 FROM task_main_repairs WHERE project_id = ?1 AND base_branch = ?2
                           AND check_name = ?3 AND finished_at IS NOT NULL AND base_sha = ?4)
-                OR (SELECT COUNT(*) FROM factory_main_repairs WHERE project_id = ?1 AND base_branch = ?2
+                OR (SELECT COUNT(*) FROM task_main_repairs WHERE project_id = ?1 AND base_branch = ?2
                       AND check_name = ?3 AND finished_at IS NOT NULL AND resolved_base_sha IS NULL) >= ?5)
          ORDER BY id DESC LIMIT 1")?
     .bind(project)
@@ -312,7 +312,7 @@ async fn spent(project: i64, branch: &str, sha: &str, check: &str) -> HostResult
 
 /// Records that `check` showed green on `branch` at `sha`: the repairs that ended before no longer count toward the cap.
 async fn resolve(project: i64, branch: &str, check: &str, sha: &str) -> HostResult<()> {
-    sql("UPDATE factory_main_repairs SET resolved_base_sha = ?4
+    sql("UPDATE task_main_repairs SET resolved_base_sha = ?4
          WHERE project_id = ?1 AND base_branch = ?2 AND check_name = ?3
            AND finished_at IS NOT NULL AND resolved_base_sha IS NULL")?
     .bind(project)
@@ -343,7 +343,7 @@ async fn open(
     };
     let (_, draft) = drafts.swap_remove(index);
     let task = groups.create_ready(project, draft).await?;
-    sql("INSERT INTO factory_main_repairs (project_id, base_branch, base_sha, check_name, task_id, created_at)
+    sql("INSERT INTO task_main_repairs (project_id, base_branch, base_sha, check_name, task_id, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, CURRENT_TIMESTAMP)")?
     .bind(project)
     .bind(branch)
@@ -364,7 +364,7 @@ fn actions(runs: &[CheckRun]) -> impl Iterator<Item = &CheckRun> {
 /// Whether `task` is an active shared repair task.
 async fn repairing(task: i64) -> HostResult<bool> {
     Ok(sql(
-        "SELECT EXISTS (SELECT 1 FROM factory_main_repairs WHERE task_id = ?1 AND finished_at IS NULL)",
+        "SELECT EXISTS (SELECT 1 FROM task_main_repairs WHERE task_id = ?1 AND finished_at IS NULL)",
     )?
     .bind(task)
     .scalar::<bool>()
@@ -375,7 +375,7 @@ async fn repairing(task: i64) -> HostResult<bool> {
 
 /// The active repair task of `check` on `branch`.
 async fn active(project: i64, branch: &str, check: &str) -> HostResult<Option<i64>> {
-    sql("SELECT task_id FROM factory_main_repairs
+    sql("SELECT task_id FROM task_main_repairs
          WHERE project_id = ?1 AND base_branch = ?2 AND check_name = ?3 AND finished_at IS NULL")?
     .bind(project)
     .bind(branch)
@@ -433,20 +433,18 @@ fn repair_brief(branch: &str, check: &str, problem: &str, log: Option<&str>) -> 
 
 /// Ends the Project's shared repairs whose task Tasks finished, so a later failure of the same check opens a new one.
 /// Answers whether one ended.
-pub(crate) async fn finish(host: &dyn Host, project: i64) -> HostResult<bool> {
-    let groups = laravel::resolve::<dyn TaskGroups>()
-        .await
-        .map_err(database_error)?;
+pub(super) async fn finish(host: &dyn Host, project: i64) -> HostResult<bool> {
+    let groups = Groups;
     let mut finished = false;
     host.commit_project_operation(
         FINISH,
         project,
         Box::pin(async {
-            if !host.extension_enabled(SLUG).await? {
+            if !host.extension_enabled(TASKS).await? {
                 return Ok(false);
             }
             let rows = sql(
-                "SELECT id, task_id FROM factory_main_repairs WHERE project_id = ?1 AND finished_at IS NULL",
+                "SELECT id, task_id FROM task_main_repairs WHERE project_id = ?1 AND finished_at IS NULL",
             )?
             .bind(project)
             .select()
@@ -456,7 +454,7 @@ pub(crate) async fn finish(host: &dyn Host, project: i64) -> HostResult<bool> {
                 let id: i64 = row.try_get(0).map_err(database_error)?;
                 let task: i64 = row.try_get(1).map_err(database_error)?;
                 if groups.all_finished(&[task]).await? {
-                    sql("UPDATE factory_main_repairs SET finished_at = CURRENT_TIMESTAMP WHERE id = ?1")?
+                    sql("UPDATE task_main_repairs SET finished_at = CURRENT_TIMESTAMP WHERE id = ?1")?
                         .bind(id)
                         .statement()
                         .await
@@ -471,16 +469,16 @@ pub(crate) async fn finish(host: &dyn Host, project: i64) -> HostResult<bool> {
     Ok(finished)
 }
 
-/// Ends repairs whose task finished while the Gateway was down or Factory was off.
-pub(crate) async fn reconcile() -> HostResult<()> {
+/// Ends repairs whose task finished while the Gateway was down or Tasks was off.
+pub(super) async fn reconcile() -> HostResult<()> {
     let host = laravel::resolve::<dyn Host>()
         .await
         .map_err(database_error)?;
-    if !host.extension_enabled(SLUG).await? {
+    if !host.extension_enabled(TASKS).await? {
         return Ok(());
     }
     let active =
-        sql("SELECT DISTINCT project_id FROM factory_main_repairs WHERE finished_at IS NULL")?
+        sql("SELECT DISTINCT project_id FROM task_main_repairs WHERE finished_at IS NULL")?
             .select()
             .await
             .map_err(database_error)?;
@@ -488,7 +486,7 @@ pub(crate) async fn reconcile() -> HostResult<()> {
         let project = row.try_get(0).map_err(database_error)?;
         match finish(&*host, project).await {
             // As at a live end, the task pull requests that waited are read again now.
-            Ok(true) => crate::merge::reconcile_project_soon(project),
+            Ok(true) => super::reactive::reconcile_project_soon(project),
             Ok(false) => {}
             Err(error) => tracing::warn!(
                 project,
@@ -510,7 +508,7 @@ fn database_error(_: impl Sized) -> Refusal {
     Refusal::new(
         500,
         "internal",
-        "Could not access the Factory's shared repairs.",
+        "Could not access the shared repairs of a red base branch.",
     )
 }
 
@@ -616,7 +614,7 @@ mod tests {
 
     /// Opens an active repair of `lint` on `main` at `sha`.
     async fn repair(sha: &str, task: i64) {
-        sql("INSERT INTO factory_main_repairs (project_id, base_branch, base_sha, check_name, task_id, created_at)
+        sql("INSERT INTO task_main_repairs (project_id, base_branch, base_sha, check_name, task_id, created_at)
              VALUES (1, 'main', ?1, 'lint', ?2, CURRENT_TIMESTAMP)")
         .unwrap()
         .bind(sha)
@@ -627,7 +625,7 @@ mod tests {
     }
 
     async fn finish_all() {
-        sql("UPDATE factory_main_repairs SET finished_at = CURRENT_TIMESTAMP WHERE finished_at IS NULL")
+        sql("UPDATE task_main_repairs SET finished_at = CURRENT_TIMESTAMP WHERE finished_at IS NULL")
             .unwrap()
             .statement()
             .await
@@ -636,7 +634,7 @@ mod tests {
 
     #[laravel::test(app = crate::tests::app)]
     async fn repairs_of_a_check_still_red_are_capped_until_it_shows_green(_app: Application) {
-        sql("INSERT INTO projects (id) VALUES (1)")
+        sql("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')")
             .unwrap()
             .statement()
             .await
@@ -662,7 +660,7 @@ mod tests {
         assert_eq!(spent("s2").await.unwrap(), Some(11));
         assert_eq!(super::spent(1, "main", "s4", "test").await.unwrap(), None);
         let resolved: i64 =
-            sql("SELECT COUNT(*) FROM factory_main_repairs WHERE resolved_base_sha = 's3'")
+            sql("SELECT COUNT(*) FROM task_main_repairs WHERE resolved_base_sha = 's3'")
                 .unwrap()
                 .scalar()
                 .await
@@ -673,13 +671,38 @@ mod tests {
         repair("s4", 12).await;
         resolve(1, "main", "lint", "s5").await.unwrap();
         let active: Option<String> =
-            sql("SELECT resolved_base_sha FROM factory_main_repairs WHERE task_id = 12")
+            sql("SELECT resolved_base_sha FROM task_main_repairs WHERE task_id = 12")
                 .unwrap()
                 .scalar()
                 .await
                 .unwrap()
                 .flatten();
         assert_eq!(active, None);
+    }
+
+    #[laravel::test(app = crate::tests::app)]
+    async fn only_an_unfinished_repair_is_active_for_its_check(_app: Application) {
+        for statement in [
+            "INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')",
+            "INSERT INTO task_main_repairs (project_id, base_branch, base_sha, check_name, task_id, created_at, finished_at)
+             VALUES (1, 'main', 'e', 'lint', 41, 't', NULL), (1, 'main', 'e', 'test', 42, 't', 't')",
+        ] {
+            sql(statement).unwrap().statement().await.unwrap();
+        }
+        assert_eq!(active(1, "main", "lint").await.unwrap(), Some(41));
+        assert_eq!(active(1, "main", "test").await.unwrap(), None);
+        assert_eq!(active(1, "release", "lint").await.unwrap(), None);
+        assert!(repairing(41).await.unwrap());
+        assert!(!repairing(42).await.unwrap());
+        // A second active repair of the same check is refused: concurrent pull requests share one.
+        assert!(
+            sql("INSERT INTO task_main_repairs (project_id, base_branch, base_sha, check_name, task_id, created_at)
+                 VALUES (1, 'main', 'f', 'lint', 43, 't')")
+            .unwrap()
+            .statement()
+            .await
+            .is_err()
+        );
     }
 
     #[test]

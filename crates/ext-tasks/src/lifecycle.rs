@@ -1508,6 +1508,17 @@ pub(crate) async fn close(worker: &Arc<dyn Host>, id: i64, end: End) -> HostResu
         queue::wake(worker, &node).await;
     }
     crate::relay::changed(&**worker).await;
+    // A shared repair of a red base branch ends with its task, so a later failure of the same check opens a new one.
+    if let Err(error) = crate::PullRequestReactions
+        .finish_repairs(&**worker, task.project_id)
+        .await
+    {
+        tracing::warn!(
+            project = task.project_id,
+            code = error.code,
+            "Could not end the Project's finished shared repairs"
+        );
+    }
     if let Ok(listener) =
         laravel::resolve::<dyn orbit_extension::task_groups::TaskGroupFinished>().await
         && let Err(error) = listener

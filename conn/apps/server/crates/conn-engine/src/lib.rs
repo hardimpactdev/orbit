@@ -426,6 +426,12 @@ pub struct WorkingThread {
     pub project_id: String,
     /// `None` for a thread in its project's own checkout.
     pub worktree_path: Option<String>,
+    /// The folder the thread is bound to (`folderPath`), as its stored record holds it;
+    /// `None` for an unbound thread. A bound thread works there whatever its `project_id`
+    /// names, with or without a project row. A binding that is not a string reads as an
+    /// empty path, which names no folder. The path is not checked on disk: check it with
+    /// [`directory::verify_folder`] before trusting it.
+    pub folder_path: Option<String>,
 }
 
 /// A thread's worktree as a terminal needs it (`getThreadShell` in T3's
@@ -771,6 +777,30 @@ pub trait Engine: Send + Sync {
     /// without them answers none.
     fn working_threads(&self) -> BoxFuture<'_, Result<Vec<WorkingThread>, String>> {
         Box::pin(std::future::ready(Ok(Vec::new())))
+    }
+
+    /// The stored folder bindings (`folderPath`) of every live or archived thread, not of
+    /// deleted ones, as well-formed paths ([`directory::resolve`]); a malformed binding is
+    /// left out. Nothing is checked on disk: check each path with
+    /// [`directory::verify_folder`] before it authorizes a read. An engine without its own
+    /// read takes them from the shell snapshot, archived threads included.
+    fn bound_folders(&self) -> BoxFuture<'_, Result<Vec<String>, String>> {
+        Box::pin(async move {
+            let shell = self
+                .shell_snapshot()
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            Ok(["threads", "archivedThreads"]
+                .iter()
+                .flat_map(|key| shell[*key].as_array().cloned().unwrap_or_default())
+                .filter_map(|thread| {
+                    directory::resolve(&thread, None)
+                        .ok()?
+                        .folder()
+                        .map(str::to_owned)
+                })
+                .collect())
+        })
     }
 
     /// The checkouts `GET /api/orbit/work` reads: `{projects, threads}`, with the live

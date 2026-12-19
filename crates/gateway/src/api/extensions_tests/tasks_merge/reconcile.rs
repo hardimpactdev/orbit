@@ -50,18 +50,18 @@ async fn auto_merge_project(s: &TestState) -> i64 {
 }
 
 pub(super) async fn tick() {
-    let factory = crate::extensions::registry().find("factory").unwrap();
-    let [_, _, reconcile] = factory.scheduled_work() else {
-        panic!("Factory schedules pull request reconciliation third");
+    let tasks = crate::extensions::registry().find("tasks").unwrap();
+    let [_, _, reconcile] = tasks.scheduled_work() else {
+        panic!("Tasks schedules pull request reconciliation third");
     };
-    crate::extensions::schedule::tick("factory", reconcile)
+    crate::extensions::schedule::tick("tasks", reconcile)
         .await
         .unwrap();
 }
 
 async fn pull_state(column: &str) -> Option<String> {
     // The query outlives the call; a test may leak it.
-    let query = format!("SELECT {column} FROM factory_pull_state WHERE pull_request = 76").leak();
+    let query = format!("SELECT {column} FROM task_pull_state WHERE pull_request = 76").leak();
     db::sql(query)
         .unwrap()
         .scalar::<Option<String>>()
@@ -73,7 +73,7 @@ async fn pull_state(column: &str) -> Option<String> {
 #[tokio::test]
 async fn a_trusted_authors_own_pull_request_is_queued_on_green_ci_without_a_task() {
     let github = MockGitHub::default();
-    let app = factory_app(Arc::clone(&github));
+    let app = merge_app(Arc::clone(&github));
     app.scope(async || {
         let s = state(&app).await;
         auto_merge_project(&s).await;
@@ -139,7 +139,7 @@ async fn a_trusted_authors_own_pull_request_is_queued_on_green_ci_without_a_task
 #[tokio::test]
 async fn a_github_app_pull_request_without_a_task_needs_a_trusted_approval_of_its_exact_head() {
     let github = MockGitHub::default();
-    let app = factory_app(Arc::clone(&github));
+    let app = merge_app(Arc::clone(&github));
     app.scope(async || {
         let s = state(&app).await;
         auto_merge_project(&s).await;
@@ -172,7 +172,7 @@ async fn a_github_app_pull_request_without_a_task_needs_a_trusted_approval_of_it
 #[tokio::test]
 async fn dequeues_and_red_checks_hold_a_head_until_a_new_commit() {
     let github = MockGitHub::default();
-    let app = factory_app(Arc::clone(&github));
+    let app = merge_app(Arc::clone(&github));
     app.scope(async || {
         let s = state(&app).await;
         auto_merge_project(&s).await;
@@ -220,7 +220,7 @@ async fn dequeues_and_red_checks_hold_a_head_until_a_new_commit() {
         }});
         assert_eq!(handled(&s, "check_run", &red).await, "ignored");
         assert_eq!(pull_state("failed_check").await.as_deref(), Some("lint"));
-        let run: Option<i64> = db::sql("SELECT failed_run_id FROM factory_pull_state WHERE pull_request = 76")
+        let run: Option<i64> = db::sql("SELECT failed_run_id FROM task_pull_state WHERE pull_request = 76")
             .unwrap()
             .scalar()
             .await
@@ -238,7 +238,7 @@ async fn dequeues_and_red_checks_hold_a_head_until_a_new_commit() {
 #[tokio::test]
 async fn statuses_late_failures_and_reopening_keep_the_veto_of_the_live_head() {
     let github = MockGitHub::default();
-    let app = factory_app(Arc::clone(&github));
+    let app = merge_app(Arc::clone(&github));
     app.scope(async || {
         let s = state(&app).await;
         auto_merge_project(&s).await;
@@ -313,7 +313,7 @@ async fn merged_at(task: i64) -> Option<String> {
 async fn the_tick_admits_a_green_task_pull_request_and_ends_a_task_whose_merge_webhook_was_dropped()
 {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), merge_node_order, None);
+    let app = merge_app_with(Arc::clone(&github), merge_node_order, None);
     app.scope(async || {
         let s = state(&app).await;
         let project = auto_merge_project(&s).await;
@@ -386,7 +386,7 @@ async fn the_tick_admits_a_green_task_pull_request_and_ends_a_task_whose_merge_w
 #[tokio::test]
 async fn an_unknown_mergeability_waits_for_the_next_read_and_a_conflict_dequeue_starts_the_round() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), conflict_node_order, None);
+    let app = merge_app_with(Arc::clone(&github), conflict_node_order, None);
     app.scope(async || {
         let s = state(&app).await;
         let (task, _) = conflict_task(&s, &github, Some(SECRET)).await;

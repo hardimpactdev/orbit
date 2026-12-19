@@ -8,10 +8,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use conn_desktop::orbit::projects::{
-    OrbitProjectIcon, OrbitProjectSync, ProjectSyncChanges, ProjectSyncOutcome, ProjectSyncSnapshot,
+use conn_desktop::orbit::projects::{OrbitProjectIcon, ProjectSyncChanges, ProjectSyncSnapshot};
+use conn_desktop::orbit::{
+    CachedOrigin, CachedProjectSync, CachedSyncError, CachedSyncOutcome, ProjectIdentityCache,
 };
-use conn_state::{HubFilings, HubProject, HubProjectIcon};
+use conn_state::{HubFilings, HubFilingsOrigin, HubProject, HubProjectIcon};
 
 use conn_desktop::orbit::{
     APPEARANCE_SECTION, DESKTOP_DEVICE_SECTION, OrbitFleet, OrbitFleetClient, OrbitInstanceRoute,
@@ -39,6 +40,8 @@ pub(crate) struct OrbitFetchResult {
     /// The Hub's `project-sync` read that went with this fetch: `None` when none was asked for,
     /// an error when it failed (the last valid snapshot stays applied).
     pub(crate) project_sync: Option<ProjectSyncRead>,
+    /// The Hub and account this fetch's successful `/conn/me` answer confirmed.
+    pub(crate) confirmed: Option<ConfirmedHubAccount>,
 }
 
 /// One `GET /api/v1/project-sync` read for the sidebar, tagged with the reader generation it
@@ -46,49 +49,194 @@ pub(crate) struct OrbitFetchResult {
 #[derive(Clone, Debug)]
 pub(crate) struct ProjectSyncRead {
     pub(crate) generation: u64,
-    pub(crate) outcome: Result<ProjectSyncOutcome, ProfileError>,
+    pub(crate) outcome: Result<CachedSyncOutcome, CachedSyncError>,
+}
+
+/// The Hub and account a profile fetch confirmed, the scope of the Project identity cache.
+///
+/// `hub` names the Hub the answering connection reached: the Gateway origin and its Fleet Root
+/// CA's key identifier, read from the TLS chain the platform verifier accepted
+/// ([`conn_desktop::orbit::hub_identity`]). Every Gateway has its own Fleet Root, so a replaced
+/// Hub is another identity even behind the same origin and for the same node name. `account` is
+/// the subject that Hub authenticated: the calling node `GET /conn/me` (or `PUT /conn/me/profile`)
+/// named in a successful answer. Neither is ever a Project id, a Project's display name or
+/// anything read back from a cached session: only a live, verified Hub answer confirms them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ConfirmedHubAccount {
+    hub: String,
+    account: String,
+}
+
+impl ConfirmedHubAccount {
+    /// The scope a successful `/conn/me` answer confirmed, `hub` being the identity of the Hub
+    /// that answered ([`OrbitProfileClient::hub_identity`]). `None` when the answer names no node:
+    /// nothing is confirmed then. An Orbit Node id the answer carries (older Gateways send one)
+    /// is part of the Hub identity too.
+    #[must_use]
+    pub(crate) fn of(hub: &str, confirmed_node: &OrbitNode) -> Option<Self> {
+        let hub = hub.trim();
+        let account = confirmed_node.name.trim();
+        if hub.is_empty() || account.is_empty() {
+            return None;
+        }
+        let hub = match confirmed_node.id {
+            0 => hub.to_owned(),
+            id => format!("{hub}#node={id}"),
+        };
+        Some(Self {
+            hub,
+            account: account.to_owned(),
+        })
+    }
+
+    /// The scope `client`'s successful answer naming `confirmed_node` confirmed. `None` when the
+    /// connection that answered named no Hub (no verified TLS chain with a Fleet CA key id):
+    /// the cache is then neither read nor written, and only live reads show.
+    #[must_use]
+    pub(crate) fn of_answer(
+        client: &OrbitProfileClient,
+        confirmed_node: &OrbitNode,
+    ) -> Option<Self> {
+        Self::of(&client.hub_identity()?, confirmed_node)
+    }
+
+    fn scope(&self) -> conn_desktop::orbit::CacheScope {
+        conn_desktop::orbit::CacheScope {
+            hub_identity: self.hub.clone(),
+            account_identity: self.account.clone(),
+        }
+    }
+}
+
+/// A reader handed to a background fetch, with the generation it was started under.
+#[derive(Clone, Debug)]
+pub(crate) struct ProjectSyncReader {
+    sync: CachedProjectSync,
+    generation: u64,
+}
+
+impl ProjectSyncReader {
+    /// Confirms `who` in the reader's cache, so the read that follows records its answer.
+    pub(crate) fn confirm(&self, who: &ConfirmedHubAccount) {
+        self.sync.with_cache(|cache| confirm_scope(cache, who));
+    }
+
+    /// The generation this reader was started under.
+    #[must_use]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Reads one `project-sync` snapshot.
+    pub(crate) async fn read(self) -> ProjectSyncRead {
+        ProjectSyncRead {
+            generation: self.generation,
+            outcome: self.sync.sync().await,
+        }
+    }
+}
+
+/// Confirms `who` in `cache`. When the Hub changed (replaced, or another Fleet Root behind the
+/// origin), the replaced Hub's file is revoked first: its Project ids name nothing on the new Hub,
+/// so it must never be read back. Another account on the same Hub keeps its file, as a sign-out
+/// does.
+fn confirm_scope(cache: &mut ProjectIdentityCache, who: &ConfirmedHubAccount) {
+    if let Ok(ticket) = cache.ticket()
+        && ticket.scope().hub_identity != who.hub
+    {
+        let _ = cache.revoke(&ticket);
+    }
+    cache.confirm_hub(&who.hub);
+    cache.confirm_account(&who.account);
+}
+
+/// What applying a read or an identity change did to the displayed Project identity.
+#[derive(Clone, Debug)]
+pub(crate) enum ProjectSyncApplied {
+    /// Nothing the sidebar shows changed.
+    Kept,
+    /// Show this index: a live snapshot, or the confirmed scope's cached one.
+    Shown(Arc<HubFilings>),
+    /// The displayed identity was withdrawn (authorization lost, account switched or signed
+    /// out): show none.
+    Cleared,
+}
+
+/// Whether `error` is the Hub refusing this caller (`401`/`403`), not a transient failure.
+#[must_use]
+pub(crate) fn authorization_withdrawn(error: &ProfileError) -> bool {
+    matches!(
+        error,
+        ProfileError::Gateway {
+            status: 401 | 403,
+            ..
+        }
+    )
 }
 
 /// The Hub's projects, icons and thread filings (`GET /api/v1/project-sync`), as the sidebar
-/// reads them. Wraps [`OrbitProjectSync`], which applies only a whole valid snapshot and keeps
-/// the last one on any failure. Indexed once per applied snapshot ([`HubFilings`]), so rows never
-/// scan the snapshot.
+/// and header read them. Wraps [`CachedProjectSync`], which applies only a whole valid snapshot
+/// and records it for the confirmed Hub and account, so a cold start shows that scope's cached
+/// identity ([`HubFilings::is_cached`]) until a live read replaces it. Indexed once per applied
+/// snapshot ([`HubFilings`]), so rows never scan the snapshot.
+///
+/// A transient failure keeps what is shown. A `401`/`403`, another confirmed account, a sign-out
+/// or another Hub identity clears it.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct HubProjectSync {
     /// The reader for the current Hub identity, once one was started.
-    reader: Option<OrbitProjectSync>,
+    reader: Option<CachedProjectSync>,
     /// The Orbit Node this reader reads for; a different Node is another Hub identity.
     identity: Option<i64>,
+    /// The Hub and account the last profile fetch confirmed.
+    confirmed: Option<ConfirmedHubAccount>,
     /// Bumped with every new reader: answers started under an older one are dropped.
     generation: u64,
-    /// The last snapshot applied, indexed.
+    /// The snapshot shown, indexed: live, or cached for the confirmed scope.
     filings: Option<Arc<HubFilings>>,
     /// What the last applied snapshot changed (for logs and tests).
     last_changes: Option<ProjectSyncChanges>,
 }
 
 impl HubProjectSync {
-    /// The reader to start a read with, and its generation. Builds the live reader on first use;
-    /// `None` when the Gateway client cannot be built (or, in tests, none was installed).
-    pub(crate) fn reader(&mut self) -> Option<(OrbitProjectSync, u64)> {
+    /// The reader to start a read with. Builds the live reader on first use; `None` when the
+    /// Gateway client cannot be built (or, in tests, none was installed).
+    pub(crate) fn reader(&mut self) -> Option<ProjectSyncReader> {
         if self.reader.is_none() && !cfg!(test) {
             let gateway = conn_desktop::orbit::OrbitGateway::new().ok()?;
-            self.reader = Some(OrbitProjectSync::new(Arc::new(gateway)));
+            let cache = OrbitSessionStore::project_identity_cache_dir()
+                .map_or_else(ProjectIdentityCache::memory_only, ProjectIdentityCache::new);
+            self.reader = Some(CachedProjectSync::new(Arc::new(gateway), cache));
         }
-        self.reader.clone().map(|reader| (reader, self.generation))
+        self.reader.clone().map(|sync| ProjectSyncReader {
+            sync,
+            generation: self.generation,
+        })
     }
 
-    /// Reads through `transport` from now on, as a new Hub identity would.
+    /// Reads through `transport` with a memory-only cache from now on, as a new Hub identity
+    /// would.
     #[cfg(test)]
     pub(crate) fn install(&mut self, transport: Arc<dyn conn_desktop::orbit::GatewayTransport>) {
-        self.reader = Some(OrbitProjectSync::new(transport));
+        self.install_with_cache(transport, ProjectIdentityCache::memory_only());
+    }
+
+    /// Reads through `transport` and keeps confirmed answers in `cache`, as a cold start would.
+    #[cfg(test)]
+    pub(crate) fn install_with_cache(
+        &mut self,
+        transport: Arc<dyn conn_desktop::orbit::GatewayTransport>,
+        cache: ProjectIdentityCache,
+    ) {
+        self.reader = Some(CachedProjectSync::new(transport, cache));
+        self.confirmed = None;
         self.generation += 1;
     }
 
     /// The Orbit Node the profile fetch reported. A different one than the reader was read for
     /// is a new Hub identity: its filings say nothing about the old one's, so the old snapshot
-    /// goes, answers in flight for the old one are dropped and a fresh reader starts. Returns
-    /// whether the identity was replaced.
+    /// goes, the cache forgets the confirmed scope, answers in flight for the old one are dropped
+    /// and a fresh reader starts. Returns whether the identity was replaced.
     pub(crate) fn set_identity(&mut self, node_id: i64) -> bool {
         if self.identity == Some(node_id) {
             return false;
@@ -99,38 +247,109 @@ impl HubProjectSync {
             return false;
         }
         self.generation += 1;
+        if let Some(reader) = &self.reader {
+            let replaced_scope = self.confirmed.as_ref().map(ConfirmedHubAccount::scope);
+            reader.with_cache(|cache| {
+                // The replaced Hub's file goes too, while the cache still holds its scope (a
+                // fetch for the new Hub may already have confirmed the new one: that stays).
+                if let Ok(ticket) = cache.ticket()
+                    && Some(ticket.scope()) == replaced_scope.as_ref()
+                {
+                    let _ = cache.revoke(&ticket);
+                }
+                cache.reset();
+            });
+        }
         if !cfg!(test) {
             self.reader = None;
         }
+        self.confirmed = None;
         self.last_changes = None;
         self.filings = None;
         true
     }
 
-    /// Applies a finished read. Returns the new index when the snapshot was applied; a failed
-    /// read, or one for a replaced identity, keeps the last snapshot and returns `None`.
-    pub(crate) fn apply(&mut self, read: ProjectSyncRead) -> Option<Arc<HubFilings>> {
+    /// The Hub confirmed `who` (a successful profile fetch). Another account or Hub than the one
+    /// confirmed before clears what is shown at once. With nothing shown, the confirmed scope's
+    /// cached identity is shown until a live read replaces it. Never call it with anything but
+    /// the scope a live Hub answer confirmed.
+    pub(crate) fn confirm(&mut self, who: &ConfirmedHubAccount) -> ProjectSyncApplied {
+        let switched = self.confirmed.as_ref().is_some_and(|before| before != who);
+        self.confirmed = Some(who.clone());
+        if switched {
+            self.filings = None;
+            self.last_changes = None;
+        }
+        let cached = self.reader.as_ref().and_then(|reader| {
+            reader.with_cache(|cache| {
+                confirm_scope(cache, who);
+                cache.hydrate().ok().flatten()
+            })
+        });
+        match cached {
+            Some(entry) if self.filings.is_none() => {
+                let origin = match entry.origin {
+                    CachedOrigin::Disk => HubFilingsOrigin::Cached,
+                    CachedOrigin::Live => HubFilingsOrigin::Live,
+                };
+                let filings = Arc::new(hub_filings_of(&entry.snapshot, origin));
+                self.filings = Some(Arc::clone(&filings));
+                ProjectSyncApplied::Shown(filings)
+            }
+            _ if switched => ProjectSyncApplied::Cleared,
+            _ => ProjectSyncApplied::Kept,
+        }
+    }
+
+    /// The Hub no longer recognizes the account (a `401`/`403` on the profile fetch): nothing is
+    /// read from or written to its cache until an account is confirmed again, and nothing it
+    /// showed stays.
+    pub(crate) fn sign_out(&mut self) -> ProjectSyncApplied {
+        if let Some(reader) = &self.reader {
+            reader.with_cache(ProjectIdentityCache::sign_out);
+        }
+        self.confirmed = None;
+        self.last_changes = None;
+        match self.filings.take() {
+            Some(_) => ProjectSyncApplied::Cleared,
+            None => ProjectSyncApplied::Kept,
+        }
+    }
+
+    /// Applies a finished read. A live snapshot replaces what is shown, cached or live. A
+    /// transient failure, or an answer for a replaced identity, keeps it. A `401`/`403` clears it
+    /// (the cache has already revoked the scope's entry).
+    pub(crate) fn apply(&mut self, read: ProjectSyncRead) -> ProjectSyncApplied {
         if read.generation != self.generation {
-            return None;
+            return ProjectSyncApplied::Kept;
         }
         let outcome = match read.outcome {
             Ok(outcome) => outcome,
+            Err(CachedSyncError::Sync(error)) if authorization_withdrawn(&error) => {
+                eprintln!("conn: Orbit project-sync refused, clearing Project identity: {error}");
+                self.last_changes = None;
+                return match self.filings.take() {
+                    Some(_) => ProjectSyncApplied::Cleared,
+                    None => ProjectSyncApplied::Kept,
+                };
+            }
             Err(error) => {
                 eprintln!("conn: Orbit project-sync failed, keeping the last snapshot: {error}");
-                return None;
+                return ProjectSyncApplied::Kept;
             }
         };
-        if self.filings.is_some() && outcome.changes.is_empty() {
+        let live_shown = self.filings.as_ref().is_some_and(|f| !f.is_cached());
+        if live_shown && outcome.changes.is_empty() {
             self.last_changes = Some(outcome.changes);
-            return None;
+            return ProjectSyncApplied::Kept;
         }
-        let filings = Arc::new(hub_filings_of(&outcome.snapshot));
+        let filings = Arc::new(hub_filings_of(&outcome.snapshot, HubFilingsOrigin::Live));
         self.filings = Some(Arc::clone(&filings));
         self.last_changes = Some(outcome.changes);
-        Some(filings)
+        ProjectSyncApplied::Shown(filings)
     }
 
-    /// The last applied snapshot's index.
+    /// The shown snapshot's index.
     pub(crate) fn filings(&self) -> Option<&Arc<HubFilings>> {
         self.filings.as_ref()
     }
@@ -142,33 +361,28 @@ impl HubProjectSync {
     }
 }
 
-/// Reads one `project-sync` snapshot with `reader`.
-pub(crate) async fn read_project_sync(
-    reader: OrbitProjectSync,
-    generation: u64,
-) -> ProjectSyncRead {
-    ProjectSyncRead {
-        generation,
-        outcome: reader.sync().await,
-    }
-}
-
-/// Indexes a validated snapshot for the sidebar: by `(environment, thread)` and by Project.
+/// Indexes a validated snapshot for the sidebar, as `origin` says it was read: by
+/// `(environment, thread)` and by Project.
 #[must_use]
-pub(crate) fn hub_filings_of(snapshot: &ProjectSyncSnapshot) -> HubFilings {
-    HubFilings::new(
-        snapshot.environments.iter().cloned(),
-        snapshot.projects.iter().map(|project| HubProject {
-            id: project.id,
-            slug: project.slug.clone(),
-            name: project.name.clone(),
-            icon: project.icon.as_ref().and_then(hub_icon_of),
-        }),
-        snapshot
-            .filings
-            .iter()
-            .map(|f| (f.environment_id.clone(), f.thread_id.clone(), f.project_id)),
-    )
+pub(crate) fn hub_filings_of(
+    snapshot: &ProjectSyncSnapshot,
+    origin: HubFilingsOrigin,
+) -> HubFilings {
+    let environments = snapshot.environments.iter().cloned();
+    let projects = snapshot.projects.iter().map(|project| HubProject {
+        id: project.id,
+        slug: project.slug.clone(),
+        name: project.name.clone(),
+        icon: project.icon.as_ref().and_then(hub_icon_of),
+    });
+    let filings = snapshot
+        .filings
+        .iter()
+        .map(|f| (f.environment_id.clone(), f.thread_id.clone(), f.project_id));
+    match origin {
+        HubFilingsOrigin::Live => HubFilings::new(environments, projects, filings),
+        HubFilingsOrigin::Cached => HubFilings::cached(environments, projects, filings),
+    }
 }
 
 /// The Gateway's icon in Conn's palette type; both name the same colors. An icon whose color
@@ -895,10 +1109,28 @@ fn rgba_to_hex(rgba: Rgba) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }
 
+/// The scope `client`'s answer naming `node` confirmed, confirmed in `reader`'s cache before its
+/// read starts,
+/// so that read records its answer for that scope.
+async fn confirm_and_read(
+    client: &OrbitProfileClient,
+    node: &OrbitNode,
+    reader: Option<ProjectSyncReader>,
+) -> (Option<ConfirmedHubAccount>, Option<ProjectSyncRead>) {
+    let confirmed = ConfirmedHubAccount::of_answer(client, node);
+    let Some(reader) = reader else {
+        return (confirmed, None);
+    };
+    if let Some(who) = &confirmed {
+        reader.confirm(who);
+    }
+    (confirmed, Some(reader.read().await))
+}
+
 /// Fetches `/me`, `/profiles`, `/profiles/{id}/settings`, the Orbit Nodes & Instances fleet and,
 /// with a reader, the Hub's `project-sync` snapshot.
 pub(crate) async fn fetch_orbit_profile(
-    project_sync: Option<(OrbitProjectSync, u64)>,
+    project_sync: Option<ProjectSyncReader>,
 ) -> Result<OrbitFetchResult, ProfileError> {
     let client =
         OrbitProfileClient::live().map_err(|err| ProfileError::Unreachable(err.to_string()))?;
@@ -914,15 +1146,13 @@ pub(crate) async fn fetch_orbit_profile(
         .list_fleet(Some(&node.name))
         .await
         .unwrap_or_default();
-    let project_sync = match project_sync {
-        Some((reader, generation)) => Some(read_project_sync(reader, generation).await),
-        None => None,
-    };
+    let (confirmed, project_sync) = confirm_and_read(&client, &node, project_sync).await;
     Ok(OrbitFetchResult {
         node,
         profiles,
         settings,
         fleet,
+        confirmed,
         project_sync,
     })
 }
@@ -930,7 +1160,7 @@ pub(crate) async fn fetch_orbit_profile(
 /// Binds this Orbit Node to `profile_id` and immediately fetches the bound profile + fleet.
 pub(crate) async fn bind_and_fetch_orbit_profile(
     profile_id: i64,
-    project_sync: Option<(OrbitProjectSync, u64)>,
+    project_sync: Option<ProjectSyncReader>,
 ) -> Result<OrbitFetchResult, ProfileError> {
     let client =
         OrbitProfileClient::live().map_err(|err| ProfileError::Unreachable(err.to_string()))?;
@@ -946,15 +1176,13 @@ pub(crate) async fn bind_and_fetch_orbit_profile(
         .list_fleet(Some(&node.name))
         .await
         .unwrap_or_default();
-    let project_sync = match project_sync {
-        Some((reader, generation)) => Some(read_project_sync(reader, generation).await),
-        None => None,
-    };
+    let (confirmed, project_sync) = confirm_and_read(&client, &node, project_sync).await;
     Ok(OrbitFetchResult {
         node,
         profiles,
         settings,
         fleet,
+        confirmed,
         project_sync,
     })
 }
@@ -962,7 +1190,7 @@ pub(crate) async fn bind_and_fetch_orbit_profile(
 /// Creates a new Orbit profile (`POST /profiles`), binds this Node to it, and fetches state.
 pub(crate) async fn create_and_bind_orbit_profile(
     name: String,
-    project_sync: Option<(OrbitProjectSync, u64)>,
+    project_sync: Option<ProjectSyncReader>,
 ) -> Result<OrbitFetchResult, ProfileError> {
     let client =
         OrbitProfileClient::live().map_err(|err| ProfileError::Unreachable(err.to_string()))?;
@@ -1166,60 +1394,430 @@ pub(crate) async fn fetch_orbit_project_instances(
 pub(crate) mod tests {
     use super::*;
 
-    fn read(generation: u64, filings: &[(&str, i64)]) -> ProjectSyncRead {
-        let json = json!({"data": {
+    use crate::app::project_sync_tests::ScriptedHub;
+    use conn_desktop::orbit::GatewayResponse;
+
+    fn body(filings: &[(&str, i64)], icon: &Value) -> Value {
+        json!({"data": {
             "environments": ["env"],
             "projects": [{"id": 7, "slug": "acme", "name": "Acme",
-                "icon": {"kind": "emoji", "emoji": "🚀"}, "icon_revision": 2}],
+                "icon": icon, "icon_revision": if icon.is_null() { 0 } else { 2 }}],
             "filings": filings.iter().map(|(thread, project)| json!({
                 "environment_id": "env", "thread_id": thread, "project_id": project,
                 "updated_at": "x"})).collect::<Vec<_>>(),
             "limits": {"projects": 10, "filings": 10},
-        }});
-        let snapshot = conn_desktop::orbit::projects::decode_project_sync(&json).expect("valid");
-        ProjectSyncRead {
-            generation,
-            outcome: Ok(ProjectSyncOutcome {
-                changes: conn_desktop::orbit::projects::reconcile_project_sync(None, &snapshot),
-                snapshot: Arc::new(snapshot),
-            }),
+        }})
+    }
+
+    fn rocket() -> Value {
+        json!({"kind": "emoji", "emoji": "🚀"})
+    }
+
+    fn who(hub: &str, account: &str) -> ConfirmedHubAccount {
+        who_on_node(hub, account, 0)
+    }
+
+    fn who_on_node(hub: &str, account: &str, node_id: i64) -> ConfirmedHubAccount {
+        let node = OrbitNode {
+            id: node_id,
+            name: account.to_owned(),
+            wireguard_ip: String::new(),
+            profile: None,
+            profile_channel: None,
+        };
+        ConfirmedHubAccount::of(hub, &node).expect("confirmed")
+    }
+
+    fn sync_with(hub: &Arc<ScriptedHub>, cache: ProjectIdentityCache) -> HubProjectSync {
+        let mut sync = HubProjectSync::default();
+        sync.install_with_cache(Arc::clone(hub) as _, cache);
+        sync
+    }
+
+    fn run(sync: &mut HubProjectSync) -> ProjectSyncApplied {
+        let reader = sync.reader().expect("reader");
+        sync.apply(futures::executor::block_on(reader.read()))
+    }
+
+    fn shown(applied: ProjectSyncApplied) -> Arc<HubFilings> {
+        match applied {
+            ProjectSyncApplied::Shown(filings) => filings,
+            other => panic!("expected a shown snapshot, got {other:?}"),
         }
+    }
+
+    fn refused(status: u16) -> Result<GatewayResponse, conn_desktop::orbit::GatewayError> {
+        Ok(GatewayResponse {
+            status,
+            body: json!({"error": {"code": "forbidden", "message": "no"}}).to_string(),
+        })
+    }
+
+    /// A confirmed live read persisted under one Hub and account, then a fresh process.
+    fn seeded(dir: &std::path::Path, account: &str, filings: &[(&str, i64)]) {
+        let hub = Arc::new(ScriptedHub::default());
+        hub.push_json(&body(filings, &rocket()));
+        let mut sync = sync_with(&hub, ProjectIdentityCache::new(dir));
+        assert!(matches!(
+            sync.confirm(&who("https://hub.a", account)),
+            ProjectSyncApplied::Kept
+        ));
+        shown(run(&mut sync));
     }
 
     #[test]
     fn orbit_filing_sync_keeps_the_last_snapshot_and_drops_a_replaced_identitys_answers() {
-        let mut sync = HubProjectSync::default();
+        let hub = Arc::new(ScriptedHub::default());
+        let mut sync = sync_with(&hub, ProjectIdentityCache::memory_only());
         assert!(!sync.set_identity(1), "the first Node is no replacement");
-        let applied = sync.apply(read(0, &[("t1", 7)])).expect("applied");
+        hub.push_json(&body(&[("t1", 7)], &rocket()));
+        let applied = shown(run(&mut sync));
         assert_eq!(
             applied.filing_of("env", "t1"),
             conn_state::HubFiling::Filed(7)
         );
+        assert!(!applied.is_cached());
         assert_eq!(
             applied.project(7).and_then(|p| p.icon.clone()),
             Some(HubProjectIcon::Emoji("🚀".to_owned()))
         );
-        // A failed refresh keeps the snapshot.
-        let failed = ProjectSyncRead {
-            generation: 0,
-            outcome: Err(ProfileError::Unreachable("down".to_owned())),
-        };
-        assert!(sync.apply(failed).is_none());
+        // A transient failure keeps the snapshot.
+        hub.push(Err(conn_desktop::orbit::GatewayError::Network(
+            "down".to_owned(),
+        )));
+        assert!(matches!(run(&mut sync), ProjectSyncApplied::Kept));
         assert!(sync.filings().is_some());
         // A new identity drops it, and an answer started before is ignored.
+        let stale = sync.reader().expect("reader");
         assert!(sync.set_identity(2));
         assert!(sync.filings().is_none());
+        hub.push_json(&body(&[("t1", 7)], &rocket()));
         assert!(
-            sync.apply(read(0, &[("t1", 7)])).is_none(),
+            matches!(
+                sync.apply(futures::executor::block_on(stale.read())),
+                ProjectSyncApplied::Kept
+            ),
             "stale generation"
         );
-        let fresh = sync
-            .apply(read(1, &[]))
-            .expect("applied for the new identity");
+        hub.push_json(&body(&[], &Value::Null));
+        let fresh = shown(run(&mut sync));
         assert_eq!(fresh.filing_of("env", "t1"), conn_state::HubFiling::Unfiled);
         assert_eq!(
             fresh.filing_of("other", "t1"),
             conn_state::HubFiling::Unknown
+        );
+    }
+
+    #[test]
+    fn orbit_filing_cold_start_hydrates_the_confirmed_scope_then_live_replaces_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        seeded(dir.path(), "nick", &[("t1", 7)]);
+
+        // A cold start shows nothing until the Hub confirms the Hub and account.
+        let hub = Arc::new(ScriptedHub::default());
+        let mut sync = sync_with(&hub, ProjectIdentityCache::new(dir.path()));
+        assert!(sync.filings().is_none());
+        let cached = shown(sync.confirm(&who("https://hub.a", "nick")));
+        assert!(cached.is_cached(), "cached provenance");
+        assert_eq!(
+            cached.filing_of("env", "t1"),
+            conn_state::HubFiling::Filed(7)
+        );
+        // Confirming the same scope again changes nothing.
+        assert!(matches!(
+            sync.confirm(&who("https://hub.a", "nick")),
+            ProjectSyncApplied::Kept
+        ));
+
+        // A transient failure keeps the cached identity.
+        hub.push(Err(conn_desktop::orbit::GatewayError::Network(
+            "down".to_owned(),
+        )));
+        assert!(matches!(run(&mut sync), ProjectSyncApplied::Kept));
+        assert!(sync.filings().is_some_and(|f| f.is_cached()));
+
+        // The live read replaces it, even with nothing changed, and records it.
+        hub.push_json(&body(&[("t1", 7)], &rocket()));
+        let live = shown(run(&mut sync));
+        assert!(!live.is_cached(), "live provenance");
+        assert!(
+            sync.last_changes()
+                .is_some_and(ProjectSyncChanges::is_empty)
+        );
+
+        // The icon cleared on the Hub: the live snapshot clears it and the cache keeps that.
+        hub.push_json(&body(&[("t1", 7)], &Value::Null));
+        let cleared = shown(run(&mut sync));
+        assert_eq!(cleared.project(7).and_then(|p| p.icon.clone()), None);
+        let reopened = sync_with(
+            &Arc::new(ScriptedHub::default()),
+            ProjectIdentityCache::new(dir.path()),
+        );
+        let mut reopened = reopened;
+        let again = shown(reopened.confirm(&who("https://hub.a", "nick")));
+        assert_eq!(
+            again.project(7).and_then(|p| p.icon.clone()),
+            None,
+            "icon cleared on disk"
+        );
+        assert_eq!(
+            reopened
+                .reader
+                .as_ref()
+                .and_then(|r| r.with_cache(|c| c.active()))
+                .map(|a| a.origin),
+            Some(CachedOrigin::Disk)
+        );
+    }
+
+    #[test]
+    fn orbit_filing_account_switch_and_refusals_evict_the_cached_identity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        seeded(dir.path(), "nick", &[("t1", 7)]);
+        let hub = Arc::new(ScriptedHub::default());
+        let mut sync = sync_with(&hub, ProjectIdentityCache::new(dir.path()));
+        shown(sync.confirm(&who("https://hub.a", "nick")));
+
+        // Another account: nick's identity goes at once and the new one has no cache.
+        assert!(matches!(
+            sync.confirm(&who("https://hub.a", "beast")),
+            ProjectSyncApplied::Cleared
+        ));
+        assert!(sync.filings().is_none());
+        // Back to nick on the same Hub: an account switch keeps each account's file.
+        shown(sync.confirm(&who("https://hub.a", "nick")));
+        // Another Hub for the same account name is another scope, and the Hub it replaced has
+        // its file revoked: coming back finds nothing until a live read records it again.
+        assert!(matches!(
+            sync.confirm(&who("https://hub.b", "nick")),
+            ProjectSyncApplied::Cleared
+        ));
+        assert!(matches!(
+            sync.confirm(&who("https://hub.a", "nick")),
+            ProjectSyncApplied::Cleared
+        ));
+        assert!(sync.filings().is_none());
+        hub.push_json(&body(&[("t1", 7)], &rocket()));
+        shown(run(&mut sync));
+
+        // A 403 on project-sync clears what is shown and revokes the file.
+        hub.push(refused(403));
+        assert!(matches!(run(&mut sync), ProjectSyncApplied::Cleared));
+        assert!(sync.filings().is_none());
+        let mut fresh = sync_with(
+            &Arc::new(ScriptedHub::default()),
+            ProjectIdentityCache::new(dir.path()),
+        );
+        assert!(
+            matches!(
+                fresh.confirm(&who("https://hub.a", "nick")),
+                ProjectSyncApplied::Kept
+            ),
+            "revoked on disk: nothing to hydrate"
+        );
+
+        // A 401 on the profile fetch signs out: nothing shows, nothing more is recorded.
+        hub.push_json(&body(&[("t1", 7)], &rocket()));
+        shown(run(&mut sync));
+        assert!(matches!(sync.sign_out(), ProjectSyncApplied::Cleared));
+        assert!(sync.filings().is_none());
+        assert!(authorization_withdrawn(&ProfileError::Gateway {
+            code: "unauthorized".to_owned(),
+            message: "no".to_owned(),
+            status: 401,
+        }));
+        assert!(!authorization_withdrawn(&ProfileError::Unreachable(
+            "down".to_owned()
+        )));
+    }
+
+    /// The `/conn/me` answers Orbit's handler is held to (`contracts/conn-me.json`).
+    const CONN_ME_CONTRACT: &str = include_str!("../../../../../../contracts/conn-me.json");
+
+    /// A Gateway answering `/conn/me` exactly as Orbit's current one does, over a connection whose
+    /// verified TLS chain named Fleet Root `fleet_ca` (`None`: no key id in the chain).
+    struct CurrentGateway {
+        fleet_ca: Option<&'static str>,
+    }
+
+    impl conn_desktop::orbit::GatewayTransport for CurrentGateway {
+        fn send(
+            &self,
+            request: conn_desktop::orbit::GatewayRequest,
+        ) -> conn_desktop::orbit::gateway::BoxFuture<
+            '_,
+            Result<GatewayResponse, conn_desktop::orbit::GatewayError>,
+        > {
+            assert_eq!(request.path, "/me");
+            let contract: Value = serde_json::from_str(CONN_ME_CONTRACT).expect("contract");
+            let body = contract["unbound"].to_string();
+            Box::pin(async move { Ok(GatewayResponse { status: 200, body }) })
+        }
+
+        fn hub_identity(&self) -> Option<String> {
+            self.fleet_ca
+                .map(|key| format!("https://gateway.orbit#fleet-ca={key}"))
+        }
+    }
+
+    /// What the profile fetch confirms from a `/conn/me` answer through `gateway`: the real
+    /// client and decoder, as `fetch_orbit_profile` reads it.
+    fn answered(gateway: CurrentGateway) -> (OrbitNode, Option<ConfirmedHubAccount>) {
+        let client = OrbitProfileClient::new(Arc::new(gateway));
+        let node = futures::executor::block_on(client.me()).expect("the contract answer decodes");
+        let who = ConfirmedHubAccount::of_answer(&client, &node);
+        (node, who)
+    }
+
+    /// Against the Gateway Orbit runs now, which sends no Node id, a replaced Hub (another Fleet
+    /// Root behind the same origin, the same node name) never shows its predecessor's cached
+    /// identity: not after the replacement, not after a transient failure, not in a fresh
+    /// process. The old Hub's file is revoked.
+    #[test]
+    fn orbit_filing_current_gateway_hub_replacement_evicts_by_fleet_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (node, hub_a) = answered(CurrentGateway {
+            fleet_ca: Some("e6a13fbd"),
+        });
+        assert_eq!(node.id, 0, "Orbit's current /conn/me sends no Node id");
+        let hub_a = hub_a.expect("the verified chain named the Hub");
+
+        let hub = Arc::new(ScriptedHub::default());
+        let mut sync = sync_with(&hub, ProjectIdentityCache::new(dir.path()));
+        assert!(!sync.set_identity(node.id));
+        assert!(matches!(sync.confirm(&hub_a), ProjectSyncApplied::Kept));
+        hub.push_json(&body(&[("t1", 7)], &rocket()));
+        shown(run(&mut sync));
+
+        // Replaced: another Fleet Root, the same origin, the same node name, still no Node id.
+        let (node, hub_b) = answered(CurrentGateway {
+            fleet_ca: Some("8f1a7f7c"),
+        });
+        let hub_b = hub_b.expect("confirmed");
+        assert_eq!(node.id, 0);
+        assert!(
+            !sync.set_identity(node.id),
+            "the Node id cannot tell the Hubs apart"
+        );
+        assert_ne!(hub_a, hub_b);
+        assert!(matches!(sync.confirm(&hub_b), ProjectSyncApplied::Cleared));
+        assert!(sync.filings().is_none());
+        hub.push(Err(conn_desktop::orbit::GatewayError::Network(
+            "down".to_owned(),
+        )));
+        assert!(matches!(run(&mut sync), ProjectSyncApplied::Kept));
+        assert!(
+            sync.filings().is_none(),
+            "a transient failure shows nothing old"
+        );
+
+        // A fresh process on the new Hub has nothing to show.
+        let mut fresh = sync_with(
+            &Arc::new(ScriptedHub::default()),
+            ProjectIdentityCache::new(dir.path()),
+        );
+        assert!(matches!(fresh.confirm(&hub_b), ProjectSyncApplied::Kept));
+        assert!(fresh.filings().is_none());
+        // And the old Hub's file is gone, not merely shadowed.
+        let mut old = sync_with(
+            &Arc::new(ScriptedHub::default()),
+            ProjectIdentityCache::new(dir.path()),
+        );
+        assert!(matches!(old.confirm(&hub_a), ProjectSyncApplied::Kept));
+        assert!(old.filings().is_none());
+    }
+
+    /// A connection whose chain named no Fleet Root confirms nothing: the cache is never used.
+    #[test]
+    fn orbit_filing_no_verified_hub_identity_confirms_nothing() {
+        let (node, who) = answered(CurrentGateway { fleet_ca: None });
+        assert_eq!(node.name, "phone");
+        assert_eq!(who, None);
+    }
+
+    /// On an older Gateway that sends Node ids, a replaced Hub (a new Orbit Node id behind the
+    /// same Gateway origin and node name) never shows its predecessor's cached identity.
+    #[test]
+    fn orbit_filing_hub_replacement_never_rehydrates_the_old_hubs_identity() {
+        let gateway = "https://gateway.orbit";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hub = Arc::new(ScriptedHub::default());
+        let mut sync = sync_with(&hub, ProjectIdentityCache::new(dir.path()));
+        assert!(!sync.set_identity(1));
+        sync.confirm(&who_on_node(gateway, "nick", 1));
+        hub.push_json(&body(&[("t1", 7)], &rocket()));
+        shown(run(&mut sync));
+
+        // The Hub is replaced: Node 2, same origin, same node name.
+        assert!(sync.set_identity(2));
+        assert!(sync.filings().is_none());
+        assert!(
+            matches!(
+                sync.confirm(&who_on_node(gateway, "nick", 2)),
+                ProjectSyncApplied::Kept
+            ),
+            "the new Hub has no cache of its own yet"
+        );
+        assert!(sync.filings().is_none());
+        // Its first read fails transiently: still nothing of the old Hub's.
+        hub.push(Err(conn_desktop::orbit::GatewayError::Network(
+            "down".to_owned(),
+        )));
+        assert!(matches!(run(&mut sync), ProjectSyncApplied::Kept));
+        assert!(sync.filings().is_none());
+
+        // A fresh process on the new Hub finds nothing to show either.
+        let mut fresh = sync_with(
+            &Arc::new(ScriptedHub::default()),
+            ProjectIdentityCache::new(dir.path()),
+        );
+        assert!(!fresh.set_identity(2));
+        assert!(matches!(
+            fresh.confirm(&who_on_node(gateway, "nick", 2)),
+            ProjectSyncApplied::Kept
+        ));
+        assert!(fresh.filings().is_none());
+        // And the old Hub's file was revoked on replacement, not just shadowed.
+        let mut old = sync_with(
+            &Arc::new(ScriptedHub::default()),
+            ProjectIdentityCache::new(dir.path()),
+        );
+        assert!(matches!(
+            old.confirm(&who_on_node(gateway, "nick", 1)),
+            ProjectSyncApplied::Kept
+        ));
+    }
+
+    /// The Hub identity a confirmation carries changes with the Node id the Hub assigned.
+    #[test]
+    fn orbit_filing_scope_carries_the_hub_assigned_node_id() {
+        let gateway = "https://gateway.orbit";
+        assert_ne!(
+            who_on_node(gateway, "nick", 1),
+            who_on_node(gateway, "nick", 2)
+        );
+        assert_eq!(who_on_node(gateway, "nick", 0).hub, gateway);
+        assert_eq!(
+            who_on_node(gateway, "nick", 2).hub,
+            "https://gateway.orbit#node=2"
+        );
+    }
+
+    #[test]
+    fn orbit_filing_confirms_only_the_node_the_hub_named() {
+        let named = who("https://gateway.orbit", "  nick  ");
+        assert_eq!(named.account, "nick");
+        let unnamed = OrbitNode {
+            id: 85,
+            name: " ".to_owned(),
+            wireguard_ip: String::new(),
+            profile: None,
+            profile_channel: None,
+        };
+        assert_eq!(
+            ConfirmedHubAccount::of("https://gateway.orbit", &unnamed),
+            None,
+            "a node id never stands in for the account"
         );
     }
 
@@ -1241,6 +1839,7 @@ pub(crate) mod tests {
             profiles: Vec::new(),
             fleet: OrbitFleet::default(),
             project_sync: None,
+            confirmed: None,
             settings: Some(OrbitProfileSettings {
                 profile_id,
                 version,
@@ -1353,6 +1952,7 @@ pub(crate) mod tests {
             settings: None,
             fleet: OrbitFleet::default(),
             project_sync: None,
+            confirmed: None,
         };
         let effects = state.apply_fetch(unbound.clone(), Appearance::Dark, false);
         assert!(effects.panels_changed);

@@ -865,9 +865,9 @@ async fn a_published_approval_is_offered_while_asleep_and_refused_while_ineligib
         assert_eq!(show(&s, &task).await["hub"]["review_approval_id"], a1);
 
         // Without a live GitHub answer that the pull request is still open on the approved head, nothing is recorded.
-        // The admitted round runs in `api::extensions::tests::factory_merge`.
+        // The admitted round runs in `api::extensions::tests::tasks_merge`.
         let (status, body) = request(&s, &task, &a1, F1, Uuid::new_v4()).await;
-        assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "tasks.publication_started"), "{body}");
+        assert_eq!((status, code(&body)), (StatusCode::SERVICE_UNAVAILABLE, "github.unavailable"), "{body}");
         assert_eq!(show(&s, &task).await["corrections"], json!([]));
     })
     .await;

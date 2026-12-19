@@ -14,7 +14,7 @@
 # an unrelated head or a closed pull request; 409 tasks.mergeability_unknown, tasks.no_conflict, tasks.not_published,
 # tasks.repair_held, tasks.capacity_unavailable (offline node) and tasks.instance_unavailable; a sleeping task
 # instance woken before the pinned base is fetched and the one turn is sent; no queue entry and no extra task
-# instance. These are proven by the Gateway's isolated tests in crates/gateway/src/api/extensions_tests/factory_merge/
+# instance. These are proven by the Gateway's isolated tests in crates/gateway/src/api/extensions_tests/tasks_merge/
 # (webhook.rs and conflict.rs) with GitHub, node and Conn fixtures.
 command: task:resolve-conflicts
 chart: task/resolve-conflicts
@@ -358,7 +358,7 @@ cases:
       request, auto_merge off) and github_conflict_fixture (the synthetic GitHub API answering mergeable false, null or
       true for that pull request at a pinned head and base, and moving either), neither of which the 3-guest fan-out
       clone provides. The signed push itself runs in swamp/proof/github/app.cases.yaml. The admitted path, replay, resume, publication-only retry and the GitHub-dependent refusals are proven by the
-      Gateway's isolated tests in crates/gateway/src/api/extensions_tests/factory_merge/ (webhook.rs and conflict.rs).
+      Gateway's isolated tests in crates/gateway/src/api/extensions_tests/tasks_merge/ (webhook.rs and conflict.rs).
     covers:
       - "a signed default-branch push and a racing POST /api/v1/tasks/{task}/resolve-conflicts for the same confirmed conflict start exactly one tasks.resolve_conflicts round with auto_merge off; the loser replays the round's Operation"
       - "the round sends one follow-up to the original implementer, a fresh reviewer approves the merge and the approved commit is published on the same pull request; no extra task Instance and no queue entry"
