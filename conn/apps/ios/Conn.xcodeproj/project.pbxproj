@@ -9,7 +9,6 @@
 /* Begin PBXBuildFile section */
 		065568327293027BBAC6D5A6 /* ConnCore.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 2FD75455596219E78B67B80B /* ConnCore.xcframework */; };
 		075A78D9DCAA19616A8EBC0C /* ProjectIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D55E800DE9F4E946919C4D /* ProjectIdentity.swift */; };
-		077A822DA58995CF781648FA /* TaskAuthorityDisplayTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9B270435B5E338B54DFF11C2 /* TaskAuthorityDisplayTests.swift */; };
 		086E11C4D2557C0F73E0B7FA /* ConnSymbols.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 5E65CBEE5DAA2A531FDBEFB8 /* ConnSymbols.xcassets */; };
 		08B78CB940C77DD796F99FE7 /* Dictation.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5EB1DEDCC9F3900D76DCF92 /* Dictation.swift */; };
 		0E762194DEB1EEC9949DAFB1 /* ThreadMessages.swift in Sources */ = {isa = PBXBuildFile; fileRef = 362BABC1D0CE218BFEC81CE0 /* ThreadMessages.swift */; };
@@ -44,7 +43,6 @@
 		4D3070E8CC7800CA31C6E5F0 /* ConnPipelineUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8061DDAF5C6DDB45AA1AC51B /* ConnPipelineUITests.swift */; };
 		4F919B2D80369A1125FA9D8E /* ThreadLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5AFAD17CE834144D9E4B0D25 /* ThreadLink.swift */; };
 		5202B5BF50FD24ED57D8454C /* MarkdownView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 953DAB675D1E26DF4D62D777 /* MarkdownView.swift */; };
-		53C3272026A88E6B1AA893D4 /* TasksTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = E0F3FADEDA515DE053342539 /* TasksTab.swift */; };
 		550F7A401DD385D079C68464 /* PullRequestReviewDrafts.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3F244AA10CAD707639295DD /* PullRequestReviewDrafts.swift */; };
 		571000A86F8E9FD83F204E35 /* ConnIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = 79DE46450E24FDC86CEC7BD4 /* ConnIcon.icon */; };
 		5E0AAF04DEBD520DBF5F863D /* panel-test-fleet-root-ca.pem in Resources */ = {isa = PBXBuildFile; fileRef = 7982A99899D96A225E7F103E /* panel-test-fleet-root-ca.pem */; };
@@ -68,7 +66,6 @@
 		9500C781677466778D393FAD /* ThreadCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2CBCA439230E858AF2DE3142 /* ThreadCard.swift */; };
 		988FE5A4514654703768C2B5 /* SettingsMicrophoneView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FAACE0A20EBC8600175A4B2C /* SettingsMicrophoneView.swift */; };
 		9ADD2E6E60470D1BC518EDF1 /* WorkspaceRootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9801FA3C8411705F36721B72 /* WorkspaceRootView.swift */; };
-		9B81ADB2985BF5F58791A17B /* TasksProfileSyncTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7558AE3B604A33BBA663F27B /* TasksProfileSyncTests.swift */; };
 		A0401D5E4AF4AA8208A84A2C /* AppMetadataTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6EAF9A3216C36EB61F24C1C1 /* AppMetadataTests.swift */; };
 		A3418F329A4223019B638B72 /* ThreadSandbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5BD36778E7FEDE6EFAC41041 /* ThreadSandbox.swift */; };
 		A399F8620E541780A63B7B9B /* TimelineEntryViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7008F6E4031009E6DD67DF79 /* TimelineEntryViews.swift */; };
@@ -96,6 +93,7 @@
 		DB52BBBEC3DDBFC4F8EA9CEC /* MarkdownCacheTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE845009E1890B926778D3B0 /* MarkdownCacheTests.swift */; };
 		DE565678AE1F276F13E8C40D /* InboxAttentionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D90140530E4E3EB7543C65A4 /* InboxAttentionTests.swift */; };
 		E00624BFC10B35AF8A078566 /* ConnSymbolNames.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3D3FE73635BB92AB18553D21 /* ConnSymbolNames.swift */; };
+		E1C99B4D8B316541DCE601EA /* SharedRows.swift in Sources */ = {isa = PBXBuildFile; fileRef = F04CB0AA089B2B7DB768D8AB /* SharedRows.swift */; };
 		E2F2C753EAB80A8FE8692128 /* PanelsTab.swift in Sources */ = {isa = PBXBuildFile; fileRef = D2B24722F00A5D4E917E40A6 /* PanelsTab.swift */; };
 		E35DDD6B7B13228C6407AF5D /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 0372F9496D36F878DF86AD20 /* Security.framework */; };
 		EC602C005CDBAD412B78016A /* VoiceDictationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F44243218813D735ECAC6D0A /* VoiceDictationTests.swift */; };
@@ -166,7 +164,6 @@
 		68BFF62B53EA29EA291C8ABD /* ThreadFeedController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThreadFeedController.swift; sourceTree = "<group>"; };
 		6EAF9A3216C36EB61F24C1C1 /* AppMetadataTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppMetadataTests.swift; sourceTree = "<group>"; };
 		7008F6E4031009E6DD67DF79 /* TimelineEntryViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TimelineEntryViews.swift; sourceTree = "<group>"; };
-		7558AE3B604A33BBA663F27B /* TasksProfileSyncTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TasksProfileSyncTests.swift; sourceTree = "<group>"; };
 		7982A99899D96A225E7F103E /* panel-test-fleet-root-ca.pem */ = {isa = PBXFileReference; path = "panel-test-fleet-root-ca.pem"; sourceTree = "<group>"; };
 		79DE46450E24FDC86CEC7BD4 /* ConnIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = wrapper.icon; path = ConnIcon.icon; sourceTree = "<group>"; };
 		7A32BC17B972560B023DB4A3 /* OutboxRowTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OutboxRowTests.swift; sourceTree = "<group>"; };
@@ -182,7 +179,6 @@
 		953DAB675D1E26DF4D62D777 /* MarkdownView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownView.swift; sourceTree = "<group>"; };
 		97917FDD6F715E4CED79EDF5 /* PanelWebView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanelWebView.swift; sourceTree = "<group>"; };
 		9801FA3C8411705F36721B72 /* WorkspaceRootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceRootView.swift; sourceTree = "<group>"; };
-		9B270435B5E338B54DFF11C2 /* TaskAuthorityDisplayTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TaskAuthorityDisplayTests.swift; sourceTree = "<group>"; };
 		A0F08C8DF99C9225339DFE1E /* ThreadFeedScrollTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThreadFeedScrollTests.swift; sourceTree = "<group>"; };
 		A380BEABDE2E2C5A0D33192E /* PullRequestsTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PullRequestsTabView.swift; sourceTree = "<group>"; };
 		A88C37B64F1C332B62B5D905 /* QueuedMessages.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QueuedMessages.swift; sourceTree = "<group>"; };
@@ -204,13 +200,13 @@
 		DDA84F80D04369D9BDBF225E /* PullRequestReview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PullRequestReview.swift; sourceTree = "<group>"; };
 		DEF1C433CA8232610ED5FC11 /* PanelBridgeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanelBridgeTests.swift; sourceTree = "<group>"; };
 		E08A1B9DE873B63FCAC345CB /* DesignKit */ = {isa = PBXFileReference; lastKnownFileType = folder; name = DesignKit; path = "../../../../design-kit/DesignKit"; sourceTree = SOURCE_ROOT; };
-		E0F3FADEDA515DE053342539 /* TasksTab.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TasksTab.swift; sourceTree = "<group>"; };
 		E26EA68AF617A11A6E036C60 /* OrbitConnectView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OrbitConnectView.swift; sourceTree = "<group>"; };
 		E5F7BBA19D8EDDBBF83177C7 /* ProviderIcons.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = ProviderIcons.xcassets; sourceTree = "<group>"; };
 		E8D55E800DE9F4E946919C4D /* ProjectIdentity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectIdentity.swift; sourceTree = "<group>"; };
 		EA5CC6AF7EE210056A5ED571 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		ED2E8A42C2F26EBE74993384 /* InboxView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InboxView.swift; sourceTree = "<group>"; };
 		EFB4EF9EBE17291990270916 /* BriefProposalTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BriefProposalTests.swift; sourceTree = "<group>"; };
+		F04CB0AA089B2B7DB768D8AB /* SharedRows.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedRows.swift; sourceTree = "<group>"; };
 		F25EA30DB08CC483936F6A24 /* ThreadDetailsUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThreadDetailsUITests.swift; sourceTree = "<group>"; };
 		F3F244AA10CAD707639295DD /* PullRequestReviewDrafts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PullRequestReviewDrafts.swift; sourceTree = "<group>"; };
 		F44243218813D735ECAC6D0A /* VoiceDictationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceDictationTests.swift; sourceTree = "<group>"; };
@@ -300,8 +296,6 @@
 				7B18DCB16D0E7EF4301A048D /* ProjectIconEditorTests.swift */,
 				7D488CCFD4C23915D4153661 /* ProjectIdentityTests.swift */,
 				356A1FD173DFE62918B97C7D /* PullRequestReviewTests.swift */,
-				9B270435B5E338B54DFF11C2 /* TaskAuthorityDisplayTests.swift */,
-				7558AE3B604A33BBA663F27B /* TasksProfileSyncTests.swift */,
 				A0F08C8DF99C9225339DFE1E /* ThreadFeedScrollTests.swift */,
 				39A3B253D5E54290326DB72E /* ThreadLinkTests.swift */,
 				F44243218813D735ECAC6D0A /* VoiceDictationTests.swift */,
@@ -387,7 +381,7 @@
 				B11AE61B14D44C885C361143 /* ReviewFileView.swift */,
 				FAACE0A20EBC8600175A4B2C /* SettingsMicrophoneView.swift */,
 				F7425B395B824B6191534A3E /* SettingsView.swift */,
-				E0F3FADEDA515DE053342539 /* TasksTab.swift */,
+				F04CB0AA089B2B7DB768D8AB /* SharedRows.swift */,
 				68138261D10D816E0BD5FD86 /* ThreadAttachments.swift */,
 				2CBCA439230E858AF2DE3142 /* ThreadCard.swift */,
 				142016B2795B526B53A2A754 /* ThreadComposer.swift */,
@@ -566,8 +560,6 @@
 				8D8E104346C184BB9041488A /* ProjectIconEditorTests.swift in Sources */,
 				114F20FF49FD3C25F0130999 /* ProjectIdentityTests.swift in Sources */,
 				4A70F3D4B53583E30E21636E /* PullRequestReviewTests.swift in Sources */,
-				077A822DA58995CF781648FA /* TaskAuthorityDisplayTests.swift in Sources */,
-				9B81ADB2985BF5F58791A17B /* TasksProfileSyncTests.swift in Sources */,
 				3A40BBEF2EB2D3EB8B4DCD7B /* ThreadFeedScrollTests.swift in Sources */,
 				A945604D2D2F4152C81922AF /* ThreadLinkTests.swift in Sources */,
 				EC602C005CDBAD412B78016A /* VoiceDictationTests.swift in Sources */,
@@ -619,7 +611,7 @@
 				C97E9FFFDA2EFC292957E478 /* ReviewFileView.swift in Sources */,
 				988FE5A4514654703768C2B5 /* SettingsMicrophoneView.swift in Sources */,
 				2CB7DF35B882E4F49849D0B6 /* SettingsView.swift in Sources */,
-				53C3272026A88E6B1AA893D4 /* TasksTab.swift in Sources */,
+				E1C99B4D8B316541DCE601EA /* SharedRows.swift in Sources */,
 				8FA657D971422A96A54C6D92 /* ThreadAttachments.swift in Sources */,
 				9500C781677466778D393FAD /* ThreadCard.swift in Sources */,
 				C13C3928D3B9E0A5784A17A9 /* ThreadComposer.swift in Sources */,

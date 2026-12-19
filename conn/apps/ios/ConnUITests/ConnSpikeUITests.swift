@@ -11,6 +11,19 @@ extension XCUIApplication {
     /// One segment of the switcher, by its accessibility label.
     func workspaceSegment(_ label: String) -> XCUIElement { workspaceSwitcher.buttons[label] }
 
+    /// What the Tasks tab answers with: the hosted `tasks-addon` (its reload button, loading or
+    /// load error) or why the registration cannot open.
+    var hostedTasksAnswer: XCUIElement {
+        descendants(matching: .any).matching(NSPredicate(
+            format: "identifier IN {'tasks.reload', 'tasks.unavailable', 'tasks.loading', 'panel.loading', 'panel.error'}"
+        )).firstMatch
+    }
+
+    /// A native task-board row; the hosted Tasks tab draws none.
+    var nativeTaskRow: XCUIElement {
+        descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'tasks.row.'")).firstMatch
+    }
+
     func visiblePickerElement(where matches: (any XCUIElementSnapshot) -> Bool) -> (any XCUIElementSnapshot)? {
         guard let root = try? snapshot() else { return nil }
         func find(_ node: any XCUIElementSnapshot) -> (any XCUIElementSnapshot)? {
@@ -109,26 +122,17 @@ final class ConnSpikeUITests: XCTestCase {
             }
         }
 
-        // 2c. Tasks tab: Orbit's tasks (or why they cannot be read), then the lane menu.
+        // 2c. Tasks tab: the hosted Tasks panel, or why its registration cannot open.
         let tasksTab = app.workspaceSegment("Tasks").firstMatch
         if tasksTab.waitForExistence(timeout: 5) {
             tasksTab.tap()
-            let answered = NSPredicate(format: "identifier BEGINSWITH 'tasks.row.' OR identifier IN {'tasks.empty', 'tasks.error'}")
             XCTAssertTrue(
-                app.descendants(matching: .any).matching(answered).firstMatch.waitForExistence(timeout: 20),
-                "The Tasks tab should show tasks, an empty lane or why it cannot read them"
+                app.hostedTasksAnswer.waitForExistence(timeout: 20),
+                "The Tasks tab should host the Tasks panel or say why it cannot"
             )
+            XCTAssertFalse(app.nativeTaskRow.exists, "The Tasks tab must not draw the native board")
             RunLoop.current.run(until: Date().addingTimeInterval(0.5))
             saveScreenshot(named: "tasks\(themeSuffix)", dir: screensDir)
-            let laneMenu = app.buttons["tasks.laneMenu"].firstMatch
-            if laneMenu.waitForExistence(timeout: 5) {
-                laneMenu.tap()
-                RunLoop.current.run(until: Date().addingTimeInterval(0.8))
-                saveScreenshot(named: "tasks-lanes\(themeSuffix)", dir: screensDir)
-                // Close the menu without picking a lane.
-                app.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.55)).tap()
-                RunLoop.current.run(until: Date().addingTimeInterval(0.5))
-            }
         }
 
         // 2d. Pull requests tab
@@ -506,7 +510,8 @@ final class ConnSpikeUITests: XCTestCase {
         threads.coordinate(withNormalizedOffset: center).press(forDuration: 0.35,
             thenDragTo: tasks.coordinate(withNormalizedOffset: center), withVelocity: .slow, thenHoldForDuration: 0.2)
         XCTAssertTrue(tasks.wait(for: \.isSelected, toEqual: true, timeout: 5))
-        XCTAssertTrue(app.buttons["tasks.laneMenu"].exists)
+        XCTAssertTrue(app.hostedTasksAnswer.waitForExistence(timeout: 10))
+        XCTAssertFalse(app.nativeTaskRow.exists)
 
         pullRequests.tap()
         XCTAssertTrue(pullRequests.isSelected)
@@ -668,49 +673,13 @@ final class ConnSpikeUITests: XCTestCase {
         capture("thread-settings")
         app.buttons["modelPicker.confirm"].tap()
         app.navigationBars.buttons.firstMatch.tap()
-        if fixture != nil {
-            try await mode("unavailable")
-            app.workspaceSegment("Tasks").tap()
-            XCTAssertTrue(app.descendants(matching: .any)["tasks.error"].firstMatch.waitForExistence(timeout: 10))
-            capture("tasks-unavailable")
-            threads.tap()
-            try await mode("normal")
-        }
+        // The Tasks tab hosts the registered Tasks panel; a missing, disabled or unbound
+        // registration says why instead. It reads no native task board.
         app.workspaceSegment("Tasks").tap()
-        let task = env["CONN_TEST_TASK_ID"].map { app.descendants(matching: .any)["tasks.row." + $0].firstMatch } ?? app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'tasks.row.'")).firstMatch
-        if task.waitForExistence(timeout: 12) {
-            capture("tasks")
-            app.buttons["tasks.laneMenu"].tap()
-            capture("tasks-loaded-filter")
-            app.buttons.matching(NSPredicate(format: "label BEGINSWITH[c] %@", "In progress")).firstMatch.tap()
-            task.tap()
-            for section in ["Overview", "Subtasks", "Agents"] {
-                app.buttons[section].tap()
-                capture("task-" + section)
-                if section == "Subtasks", env["CONN_TEST_TASK_GATEWAY"] != nil {
-                    app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'task.step.'")).firstMatch.tap()
-                    capture("task-expanded")
-                }
-            }
-            app.navigationBars.buttons.firstMatch.tap()
-        } else {
-            XCTAssertTrue(app.descendants(matching: .any)["tasks.error"].exists || app.staticTexts["tasks.empty"].exists)
-            capture("tasks-response")
-        }
-        if let doneID = env["CONN_TEST_DONE_TASK_ID"] {
-            app.buttons["tasks.laneMenu"].tap()
-            app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH[c] %@", "Done")).firstMatch.tap()
-            let done = app.descendants(matching: .any)["tasks.row." + doneID].firstMatch
-            for _ in 0..<8 where !done.isHittable { app.swipeUp() }
-            XCTAssertTrue(done.isHittable)
-            done.tap()
-            app.buttons["Subtasks"].tap()
-            let step = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'task.step.'")).firstMatch
-            XCTAssertTrue(step.waitForExistence(timeout: 10))
-            step.tap()
-            capture("expanded-step")
-            app.navigationBars.buttons.firstMatch.tap()
-        }
+        XCTAssertTrue(app.hostedTasksAnswer.waitForExistence(timeout: 15))
+        XCTAssertFalse(app.nativeTaskRow.exists)
+        XCTAssertFalse(app.buttons["tasks.laneMenu"].exists, "the native lane menu is gone")
+        capture(app.descendants(matching: .any)["tasks.unavailable"].exists ? "tasks-unavailable" : "tasks")
         app.workspaceSegment("Pull requests").tap()
         let pr = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'pr.row.'")).firstMatch
         XCTAssertTrue(pr.waitForExistence(timeout: 40), "The test server should list at least one open pull request")

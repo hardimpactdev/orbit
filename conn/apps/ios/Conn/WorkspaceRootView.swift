@@ -23,7 +23,6 @@ private enum WorkspaceSelection: Hashable {
 }
 
 enum WorkspaceRoute: Hashable, Codable {
-    case task(Int64)
     case pullRequest(PullRequestRow)
     /// A pull request opened from a thread of a linked environment (`scope`).
     case scopedPullRequest(PullRequestRow, scope: String)
@@ -51,8 +50,12 @@ struct WorkspaceRootView: View {
     @State private var environmentFilter: String?
     @State private var settledExpanded = false
     @State private var pullRequests = WorkspacePullRequests()
-    @State private var tasks = TasksModel()
     @State private var panels = PanelsModel()
+    /// Bumped by the Tasks tab's reload button.
+    @State private var tasksReload = 0
+    /// Orbit's realtime notices while the Tasks, Pull requests or Panels list is on screen: pull
+    /// request changes reach the Pull requests tab and a profile change reads the panels again.
+    @State private var realtime: OrbitRealtimeFollower?
     @FocusState private var searchFocused: Bool
 
     /// Conn mobile's `WorkspacePhoneBar`: the navigation bottom toolbar holds the settings button,
@@ -106,13 +109,13 @@ struct WorkspaceRootView: View {
             ).count
             return ("Threads", "\(count) \(count == 1 ? "thread" : "threads")", "inbox.threadCount")
         case .tasks:
-            return ("Tasks", tasks.isLoaded ? tasks.view(query: listQuery).subtitle : nil, "tasks.subtitle")
+            return ("Tasks", nil, "tasks.subtitle")
         case .pullRequests:
             let selected = pullRequests.selected(query: listQuery)
             let running = selected.filter { $0.status == "Checks running" }.count
             return ("Pull Requests", "\(selected.count) open · \(running) in progress", "pr.subtitle")
         case .panels:
-            let count = panels.visible(query: listQuery).count
+            let count = panels.listed(query: listQuery).count
             return ("Panels", panels.state == .loaded ? "\(count) \(count == 1 ? "panel" : "panels")" : nil, "panels.subtitle")
         }
     }
@@ -123,13 +126,16 @@ struct WorkspaceRootView: View {
         case .threads:
             InboxFilterMenu(store: store, environmentFilter: $environmentFilter, selectedProjectFilter: $selectedProjectFilter)
         case .tasks:
-            Menu {
-                TaskLaneMenuItems(lanes: tasks.view(query: listQuery).lanes) { tasks.lane = $0 }
-            } label: {
-                WorkspaceFilterIcon()
+            if panels.panel(id: PanelsModel.tasksPanelId) != nil {
+                Button { tasksReload &+= 1 } label: {
+                    ThreadGlyph(name: "refresh", size: 19)
+                        .foregroundStyle(theme.foreground).frame(width: 44, height: 44)
+                        .glassEffect(.regular.interactive(), in: .circle)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Reload tasks")
+                .accessibilityIdentifier("tasks.reload")
             }
-            .accessibilityLabel("Filter tasks")
-            .accessibilityIdentifier("tasks.laneMenu")
         case .pullRequests:
             PullRequestFilterMenu(model: pullRequests, searchQuery: listQuery)
         case .panels:
@@ -195,8 +201,6 @@ struct WorkspaceRootView: View {
             .toolbar(isSearching ? .hidden : .visible, for: .bottomBar)
             .navigationDestination(for: WorkspaceRoute.self) { route in
                 switch route {
-                case let .task(id):
-                    TaskRecordView(id: id, model: tasks)
                 case let .pullRequest(row):
                     PullRequestRecord(store: store, row: row)
                 case let .scopedPullRequest(row, scope):
@@ -260,8 +264,8 @@ struct WorkspaceRootView: View {
             if case .newThreadDraft = route { return }
             if let data = try? JSONEncoder().encode(route) { UserDefaults.standard.set(data, forKey: key) }
         }
-        .onChange(of: selectedTab == .tasks && navigationPath.isEmpty, initial: true) { _, visible in
-            if visible { tasks.appear() } else { tasks.disappear() }
+        .onChange(of: selectedTab != .threads && navigationPath.isEmpty && scenePhase == .active, initial: true) { _, visible in
+            followRealtime(visible)
         }
         .onChange(of: selectedTab == .panels && navigationPath.isEmpty, initial: true) { _, visible in
             if visible { panels.appear() } else { panels.disappear() }
@@ -271,7 +275,7 @@ struct WorkspaceRootView: View {
             await pullRequests.load(store: store)
         }
         .onDisappear {
-            tasks.disappear()
+            followRealtime(false)
         }
         .onChange(of: store.pendingLink) { _, _ in showPendingLink() }
     }
@@ -302,7 +306,17 @@ struct WorkspaceRootView: View {
                     else { store.linked[scope]?.openThread(threadId) }
                     navigationPath.append(.thread(threadId, scope: scope))
                 }
-            case .tasks: TasksTabView(model: tasks, searchQuery: query ?? "")
+            case .tasks:
+                if query == nil {
+                    PanelHostView(panelId: PanelsModel.tasksPanelId, model: panels, store: store,
+                                  onTaskAgent: { openTaskAgent($0) }, embedded: true, reloadRequest: tasksReload)
+                } else {
+                    // One Tasks page only: search the board inside the panel.
+                    Text("Search tasks in the Tasks panel.")
+                        .font(.system(size: 15)).foregroundStyle(theme.mutedForeground)
+                        .frame(maxWidth: .infinity).padding(.vertical, 40)
+                        .accessibilityIdentifier("tasks.searchUnavailable")
+                }
             case .pullRequests: PullRequestsTabView(store: store, searchQuery: query ?? "", model: pullRequests)
             case .panels: PanelsTabView(model: panels, searchQuery: query ?? "")
             }
@@ -438,21 +452,34 @@ struct WorkspaceRootView: View {
         path.last == route ? path : path + [route]
     }
 
+    /// Starts or stops following Orbit's realtime notices. Nothing here reads the task board.
+    private func followRealtime(_ visible: Bool) {
+        if visible {
+            if realtime == nil {
+                realtime = OrbitRealtimeFollower { [panels] in Task { await panels.refresh() } }
+            }
+            realtime?.start()
+        } else {
+            realtime?.stop()
+        }
+    }
+
     private func showPendingLink() {
         guard let link = store.consumePendingLink() else { return }
         showingSettings = false
         isSearching = false
         searchQuery = ""
-        // A link pushed above an open screen keeps the root tab beneath it, so Back all the way
-        // returns where the user came from (a panel's tab, for a task agent).
-        if !(pushNextLink && !navigationPath.isEmpty) { selectedTab = .threads }
+        // A link pushed above an open screen or the Tasks tab keeps the root tab beneath it, so
+        // Back all the way returns where the user came from (a panel or the Tasks tab, for a
+        // task agent).
+        if !pushNextLink { selectedTab = .threads }
         // An environment opened from a link is keyed by its id before it knows it.
         let scope = store.linked[link.environmentId] != nil
             ? link.environmentId
             : store.linked.first { $0.value.environmentId == link.environmentId }?.key ?? ""
         let route = WorkspaceRoute.thread(link.threadId, scope: scope)
-        if pushNextLink && !navigationPath.isEmpty {
-            navigationPath.append(route)
+        if pushNextLink {
+            navigationPath = Self.pushing(route, onto: navigationPath)
         } else {
             navigationPath = [route]
         }
