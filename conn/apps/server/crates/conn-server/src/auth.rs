@@ -100,7 +100,7 @@ pub const SESSION_TTL_MS: u64 = 30 * 24 * 60 * MINUTE_MS;
 pub const TICKET_TTL_MS: u64 = 5 * MINUTE_MS;
 /// The longest life a session or pairing link can get: ten years.
 pub const MAX_TTL_MS: u64 = 10 * 366 * 24 * 60 * MINUTE_MS;
-/// The label of the admin session `t3-orbit-register` issues for the Orbit Gateway.
+/// The label of the admin session Orbit's Technician issues for the Orbit Gateway when it registers this server.
 pub const ORBIT_GATEWAY_REGISTRATION_LABEL: &str = "Orbit Gateway";
 
 /// The session lifetime that ends only on revoke. Stored as [`MAX_TTL_MS`], so every reader
@@ -1595,7 +1595,7 @@ impl AuthStore {
             .is_some_and(|(_, s)| s.expires_at_ms > now))
     }
 
-    /// Whether a live session carries `label`. `t3-orbit-register` issues one labeled
+    /// Whether a live session carries `label`. Orbit's Technician issues one labeled
     /// "Orbit Gateway", so this says whether Orbit has registered this server.
     /// Fails closed with [`AuthError`] when the backing store cannot be refreshed.
     pub fn has_session_labeled(&self, label: &str) -> Result<bool, AuthError> {

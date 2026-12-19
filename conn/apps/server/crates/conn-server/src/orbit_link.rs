@@ -25,7 +25,7 @@ use crate::{
 };
 
 pub const DEFAULT_GATEWAY_URL: &str = "https://gateway.orbit";
-/// Overrides the Gateway address. `t3-orbit-register` reads the same variable.
+/// Overrides the Gateway address.
 pub const GATEWAY_VAR: &str = "ORBIT_GATEWAY_URL";
 /// The state file that holds the Gateway address an earlier link saved. Nothing writes it
 /// now; a file already there is still read and never rewritten or deleted.

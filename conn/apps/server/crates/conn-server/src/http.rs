@@ -1018,7 +1018,7 @@ mod tests {
                 .token
         }
 
-        /// The admin session `t3-orbit-register` issues for the Orbit Gateway.
+        /// The admin session Orbit's Technician issues for the Orbit Gateway.
         fn gateway(&self) -> String {
             self.cli(None, "Orbit Gateway", Self::standard())
         }
@@ -1441,7 +1441,7 @@ mod tests {
         assert!(server.auth.pairing_links().is_empty(), "a code was issued");
     }
 
-    /// The Gateway's admin bearer (`access:write`, as `t3-orbit-register` issues it) cannot mint
+    /// The Gateway's admin bearer (`access:write`, as Orbit's Technician issues it) cannot mint
     /// a credential at `/api/auth/pairing-token` in any form: the route is not registered, so
     /// the path is not served at all.
     #[tokio::test]
