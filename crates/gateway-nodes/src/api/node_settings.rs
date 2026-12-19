@@ -819,6 +819,7 @@ async fn update_node(
                 fleet_root_ca: fleet_root_ca.as_deref(),
                 task_slots_used,
                 default_resolver: crate::vpn::default_resolver().await?,
+                gateway_destination: crate::vpn::gateway_destination(state).await?,
             },
         )
     });

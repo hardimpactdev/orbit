@@ -119,6 +119,28 @@ pub struct Facts {
 /// The Gateway's private name (Orbit's `ReservedPrivateHostname`), answered only by the serving host.
 pub const GATEWAY_NAME: &str = "gateway.orbit";
 
+/// The address the zone answers [`GATEWAY_NAME`] with, for every requester alike: the serving host's configured
+/// address, else its own VPN address from `address_of`. `None` without a serving host or an address.
+pub fn gateway_answer(
+    serving: Option<&Serving>,
+    address_of: impl FnOnce(&str) -> Option<Ipv4Addr>,
+) -> Option<Ipv4Addr> {
+    let serving = serving?;
+    serving.address.or_else(|| address_of(&serving.node))
+}
+
+/// The serving identity from the Gateway's `ORBIT_SERVING_NODE` and its private listener (`ORBIT_SERVING_ADDRESS`):
+/// an IPv6 listener answers no A record, so it gives no address.
+pub fn serving(node: Option<&str>, listener: Option<std::net::SocketAddr>) -> Option<Serving> {
+    Some(Serving {
+        node: node?.to_owned(),
+        address: listener.and_then(|address| match address.ip().to_canonical() {
+            IpAddr::V4(address) => Some(address),
+            IpAddr::V6(_) => None,
+        }),
+    })
+}
+
 /// The role-derived platform names and the role whose node answers each (Orbit's `WebSocketHostname`).
 pub const PLATFORM_NAMES: &[(&str, &str)] = &[("reverb.orbit", "websocket")];
 
@@ -308,11 +330,7 @@ pub fn build(facts: &Facts) -> Zone {
     for answers in zone.overrides.values_mut() {
         answers.remove(GATEWAY_NAME);
     }
-    if let Some(a) = facts
-        .serving
-        .as_ref()
-        .and_then(|s| s.address.or_else(|| address_of(&s.node)))
-    {
+    if let Some(a) = gateway_answer(facts.serving.as_ref(), address_of) {
         zone.records.insert(GATEWAY_NAME.into(), a);
     }
 
@@ -818,5 +836,30 @@ mod tests {
             Some(("record", "reverb.orbit"))
         );
         assert_eq!(role_answer("hub", "app-dev"), Some(("suffix", "hub")));
+    }
+
+    #[test]
+    fn the_gateway_answer_is_the_serving_address_else_its_vpn_address() {
+        let listener = |ip: &str| Some(std::net::SocketAddr::new(ip.parse().unwrap(), 8080));
+        let configured = serving(Some("hub"), listener("10.44.0.12"));
+        assert_eq!(
+            gateway_answer(configured.as_ref(), |_| unreachable!(
+                "a configured address wins"
+            )),
+            Some(ip("10.44.0.12"))
+        );
+        let unaddressed = serving(Some("hub"), listener("fd00::2"));
+        assert_eq!(unaddressed.as_ref().unwrap().address, None);
+        assert_eq!(
+            gateway_answer(unaddressed.as_ref(), |node| (node == "hub")
+                .then(|| ip("10.44.0.2"))),
+            Some(ip("10.44.0.2"))
+        );
+        assert_eq!(serving(None, listener("10.44.0.12")), None);
+        assert_eq!(gateway_answer(None, |_| Some(ip("10.44.0.2"))), None);
+        // The zone answers it with the same address.
+        let mut f = facts();
+        f.serving = configured;
+        assert_eq!(build(&f).records[GATEWAY_NAME], ip("10.44.0.12"));
     }
 }

@@ -28909,7 +28909,12 @@
           "no_handshake",
           "handshake_expired",
           "disconnected",
-          "pending"
+          "pending",
+          "no_resolver",
+          "resolution_failed",
+          "route_unobserved",
+          "no_intended_route",
+          "route_mismatch"
         ],
         "description": "Why a health signal is `failing` or `unknown`. The first five apply to every observed signal, in this order: the Hub checks them before it reads the observation."
       },
@@ -29056,6 +29061,203 @@
         ],
         "description": "The agent's own NATS client connection to its broker."
       },
+      "DnsResolutionHealth": {
+        "type": "object",
+        "required": [
+          "private",
+          "public"
+        ],
+        "properties": {
+          "private": {
+            "$ref": "#/components/schemas/DnsProbeHealth",
+            "description": "`gateway.orbit` asked of the Node's private resolver."
+          },
+          "public": {
+            "$ref": "#/components/schemas/DnsProbeHealth",
+            "description": "A fixed public name asked of the Node's host resolver."
+          }
+        },
+        "description": "The Node's private and public DNS resolution as the Hub reads them, each on its own: a private DNS outage, a public DNS outage and a broker outage (`broker`) read apart."
+      },
+      "DnsProbeHealth": {
+        "type": "object",
+        "required": [
+          "status",
+          "reason",
+          "observed_at",
+          "source",
+          "resolver",
+          "name",
+          "outcome",
+          "addresses"
+        ],
+        "properties": {
+          "status": {
+            "$ref": "#/components/schemas/HealthStatus",
+            "description": "`ok` when the query resolved, `failing` when a fresh probe got no address, else `unknown`."
+          },
+          "reason": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HealthReason"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the probe is not `ok`; null when it is."
+          },
+          "observed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "UTC time the agent sent the query (RFC 3339), or null without a usable observation."
+          },
+          "source": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DnsResolverSource"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where the agent found the resolver it asked: the resolver it selected."
+          },
+          "resolver": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The resolver asked, as `address:port`."
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The name asked for."
+          },
+          "outcome": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DnsProbeOutcome"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the query got."
+          },
+          "addresses": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "description": "The answered IPv4 addresses, sorted; null unless `outcome` is `resolved`.",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "description": "One DNS resolution probe as the Hub reads the agent's latest report. An observation only: it never marks the Node out of sync and never triggers a repair."
+      },
+      "DnsResolverSource": {
+        "type": "string",
+        "enum": [
+          "peer_link",
+          "hub_listener",
+          "host_resolver"
+        ],
+        "description": "Where the agent found the resolver a DNS probe asked."
+      },
+      "DnsProbeOutcome": {
+        "type": "string",
+        "enum": [
+          "resolved",
+          "no_answer",
+          "nx_domain",
+          "serv_fail",
+          "refused",
+          "timeout",
+          "unreachable",
+          "malformed"
+        ],
+        "description": "What one bounded DNS query got."
+      },
+      "PrivateRouteHealth": {
+        "type": "object",
+        "required": [
+          "status",
+          "reason",
+          "observed_at",
+          "name",
+          "resolver",
+          "observed",
+          "intended",
+          "verified"
+        ],
+        "properties": {
+          "status": {
+            "$ref": "#/components/schemas/HealthStatus",
+            "description": "`ok` when the observed destination is the intended one, `failing` when it differs, else `unknown`."
+          },
+          "reason": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HealthReason"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the route is not `ok`; null when it is."
+          },
+          "observed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "UTC time of the private DNS probe (RFC 3339), or null without a usable observation."
+          },
+          "name": {
+            "type": "string",
+            "description": "The private name the route is read for, `gateway.orbit`."
+          },
+          "resolver": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The private resolver the Node selected and asked, as `address:port`, or null when unknown."
+          },
+          "observed": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "description": "The IPv4 addresses the Node's resolver answered, sorted: the active private destination. Null when unknown.",
+            "items": {
+              "type": "string"
+            }
+          },
+          "intended": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The IPv4 address the Hub's private zone answers for the name, or null when it has none."
+          },
+          "verified": {
+            "type": "boolean",
+            "description": "Whether fresh evidence shows the intended destination and nothing else. True exactly when `status` is `ok`."
+          }
+        },
+        "description": "The private destination the Node's resolver gives `gateway.orbit`, compared with the one the Hub intends. Read from the private DNS probe; never claimed verified without fresh evidence of the intended destination alone."
+      },
       "Node": {
         "type": "object",
         "required": [
@@ -29113,6 +29315,12 @@
           },
           "broker": {
             "$ref": "#/components/schemas/BrokerHealth"
+          },
+          "dns_resolution": {
+            "$ref": "#/components/schemas/DnsResolutionHealth"
+          },
+          "private_route": {
+            "$ref": "#/components/schemas/PrivateRouteHealth"
           },
           "reboot_required": {
             "type": [

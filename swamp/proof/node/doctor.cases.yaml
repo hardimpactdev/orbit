@@ -49,6 +49,10 @@ cases:
               - {path: data.dns.resolver, in: [systemd-resolved, resolv.conf, null]}
               - {path: data.wireguard.status, in: [ok, failing, unknown]}
               - {path: data.broker.status, in: [ok, failing, unknown]}
+              - {path: data.dns_resolution.private.status, in: [ok, failing, unknown]}
+              - {path: data.dns_resolution.public.status, in: [ok, failing, unknown]}
+              - {path: data.private_route.status, in: [ok, failing, unknown]}
+              - {path: data.private_route.verified, in: [true, false]}
     expect:
       - unchanged: {since: act, what: [operations]}
 
