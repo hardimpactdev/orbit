@@ -77,8 +77,8 @@ pub use crate::annotations::{
 };
 pub use crate::queue::{
     ANNOTATIONS_CLAIM, ANNOTATIONS_COMPLETE, ANNOTATIONS_CREATE, ANNOTATIONS_RELEASE,
-    ANNOTATIONS_REMOVE, QueueRequest, QueueRow, claim_change_request, create_annotation, move_down,
-    move_up, reorder_to, send_now,
+    ANNOTATIONS_REMOVE, AnnotationSource, QueueRequest, QueueRow, claim_change_request,
+    create_annotation, create_owned_annotation, move_down, move_up, reorder_to, send_now,
 };
 pub use crate::scheduled::{
     DEFAULT_WEBHOOK_SIGNATURE_HEADER, DEFAULT_WEBHOOK_SIGNATURE_PREFIX,
