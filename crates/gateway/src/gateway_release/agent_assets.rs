@@ -54,10 +54,21 @@ pub(crate) async fn ensure_bootstrap_agent(
     let Ok(service) = super::service().await else {
         return Ok(None);
     };
-    let Some(commit) =
-        release_or_local(service.source.latest_green_agent(&state.github_api).await)?
-    else {
-        return Ok(None);
+    // The promoted Technician once the Hub holds a promotion; latest green only before the first.
+    let approved =
+        super::automation::promoted::approved(super::automation::promoted::TECHNICIAN_LINUX)
+            .await?;
+    let expected_tarball = approved.as_ref().map(|artifact| artifact.sha256.clone());
+    let commit = match approved {
+        Some(artifact) => artifact.built_at,
+        None => {
+            let Some(commit) =
+                release_or_local(service.source.latest_green_agent(&state.github_api).await)?
+            else {
+                return Ok(None);
+            };
+            commit
+        }
     };
     let _claim = state
         .locks
@@ -98,6 +109,13 @@ pub(crate) async fn ensure_bootstrap_agent(
                 .map_err(|error| format!("cache agent release {commit}: {error:#}"))?
         }
     };
+    if let Some(expected) = &expected_tarball
+        && !constant_time_eq(expected.as_bytes(), tarball_sha256.as_bytes())
+    {
+        return Err(format!(
+            "agent release {commit} has tarball SHA-256 {tarball_sha256}, not the promoted {expected}"
+        ));
+    }
     let release_url = AssetOrigin::configured().map(|origin| {
         origin
             .pin(&commit, Platform::LinuxX86_64, tarball_sha256.clone())
@@ -111,8 +129,9 @@ pub(crate) async fn ensure_bootstrap_agent(
     }))
 }
 
-/// The `orbit-dns` build the `dns` role owner `node` should run: the newest green `orbit-dns` build on main (found on
-/// its own, since CI publishes it only when it changes), its published SHA-256, and a short-lived download URL only
+/// The `orbit-dns` build the `dns` role owner `node` should run: the promoted release's approved `orbit-dns` (before
+/// the Hub's first promotion, the newest green `orbit-dns` build on main, found on its own since CI publishes it only
+/// when it changes), its published SHA-256, and a short-lived download URL only
 /// `node` can use. The Gateway fetches and verifies the binary from GitHub itself when the node downloads it, so the
 /// node never holds GitHub credentials. `None` when no release origin, GitHub App or build is there: the node keeps
 /// the DNS it serves.
@@ -123,8 +142,18 @@ pub(crate) async fn dns_pin(github_api: &str, node: &str) -> Result<Option<DnsBi
     let Ok(service) = super::service().await else {
         return Ok(None);
     };
-    let Some(commit) = release_or_local(service.source.latest_green_dns(github_api).await)? else {
-        return Ok(None);
+    // The promoted `orbit-dns` once the Hub holds a promotion; latest green only before the first.
+    let approved = super::automation::promoted::approved(super::automation::promoted::DNS).await?;
+    let expected = approved.as_ref().map(|artifact| artifact.sha256.clone());
+    let commit = match approved {
+        Some(artifact) => artifact.built_at,
+        None => {
+            let Some(commit) = release_or_local(service.source.latest_green_dns(github_api).await)?
+            else {
+                return Ok(None);
+            };
+            commit
+        }
     };
     let Some(sha256) = release_or_local(
         service
@@ -135,6 +164,14 @@ pub(crate) async fn dns_pin(github_api: &str, node: &str) -> Result<Option<DnsBi
     else {
         return Ok(None);
     };
+    // A published checksum that is not the promoted digest is a tampered or replaced asset.
+    if let Some(expected) = &expected
+        && !constant_time_eq(expected.as_bytes(), sha256.as_bytes())
+    {
+        return Err(format!(
+            "orbit-dns {commit} is published with SHA-256 {sha256}, not the promoted {expected}"
+        ));
+    }
     let url = origin
         .sign_dns(&commit, &sha256, node)
         .map_err(|error| format!("sign orbit-dns download: {error}"))?;
@@ -566,7 +603,7 @@ pub(super) async fn rollout_pin(
                 .await
                 .map_err(|_| unavailable())?
                 .ok_or_else(missing)?;
-            Ok(origin.pin(commit, platform, asset.sha256))
+            promoted_linux_pin(&origin, commit, asset.sha256).await
         }
         Platform::DarwinArm64 => {
             if !super::is_hex(commit, 40) {
@@ -581,6 +618,20 @@ pub(super) async fn rollout_pin(
             )
         }
     }
+}
+
+/// The Linux Technician rollout pin for `commit` with its published `sha256`, refused when the active
+/// promotion approves `commit` with another `technician-linux-x86_64` digest.
+pub(super) async fn promoted_linux_pin(
+    origin: &AssetOrigin,
+    commit: &str,
+    sha256: String,
+) -> ApiResult<crate::db::tools::Release> {
+    use super::automation::promoted;
+    promoted::check_digest(promoted::TECHNICIAN_LINUX, commit, &sha256)
+        .await
+        .map_err(|message| ApiError::conflict(promoted::DIGEST_MISMATCH, message))?;
+    Ok(origin.pin(commit, Platform::LinuxX86_64, sha256))
 }
 
 pub(crate) async fn download(

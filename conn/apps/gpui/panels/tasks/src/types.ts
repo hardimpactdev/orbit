@@ -319,6 +319,8 @@ export interface TaskAgent {
 }
 
 export interface TaskDetail extends TaskSummary {
+  /** The task group a subtask belongs to; `null` for a top-level task, absent when Hub sent none. */
+  parent_id?: number | null;
   brief: string;
   execution?: { implementer_mode?: "per_subtask" | "shared" | "task" | string } | null;
   metrics?: TaskMetrics | null;

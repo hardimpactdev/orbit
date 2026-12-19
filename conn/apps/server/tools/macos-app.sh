@@ -4,7 +4,8 @@
 #   Conn Server.app/Contents/
 #   ├── Info.plist          com.nckrtl.conn-server, LSUIElement (no Dock icon)
 #   ├── MacOS/conn-server
-#   └── Resources/          AppIcon.icns (Conn's macOS icon), sdk-host/
+#   ├── Resources/          AppIcon.icns (Conn's macOS icon), sdk-host/
+#   └── Helpers/ConnScreen.app   only with --with-screen: the screen view's capture helper
 #
 # Why: macOS privacy grants (Screen Recording, Files and Folders, ...) for a bare executable
 # are keyed by its path, so each new install path asks again and shows no icon. The bundle
@@ -13,24 +14,29 @@
 # The server finds sdk-host/ in Contents/Resources (conn-provider-support, installed_helper).
 # The launchd job that runs the bundle sets AssociatedBundleIdentifiers to the bundle id.
 #
-# Usage: tools/macos-app.sh --from <release folder> --out <dir> [--build <n[.n[.n]]>] [--commit <sha>] [--unsigned]
+# Usage: tools/macos-app.sh --from <release folder> --out <dir> [--build <n[.n[.n]]>] [--commit <sha>] [--unsigned] [--with-screen]
 #   --build   CFBundleVersion: one to three dot-separated integers (default: the server version)
 #   --commit  the git commit the binary was built from, kept in ConnServerCommit
 #   --unsigned  assemble the complete bundle without signing it. The release workflow builds this
 #             on a GitHub-hosted Mac; the separate signer (tools/release/sign-macos.sh) signs it.
+#   --with-screen  build macos/ConnScreen with swift and embed it as Contents/Helpers/ConnScreen.app
+#             (com.nckrtl.conn-screen), signed before the outer bundle. Signed local builds only: the
+#             release signer's Station policy (macos.app_sign) admits no nested bundle yet.
 #   CONN_SIGN_IDENTITY  codesign identity (default: the Developer ID Application identity)
 # Prints the bundle path. Install it at ONE fixed path and replace it in place on updates.
 set -euo pipefail
 
 BUNDLE_ID="com.nckrtl.conn-server"
 NAME="Conn Server"
+SCREEN_BUNDLE_ID="com.nckrtl.conn-screen"
 IDENTITY="${CONN_SIGN_IDENTITY:-Developer ID Application: Nick Retel (9SVJ4SYB9B)}"
 here="$(cd "$(dirname "$0")/.." && pwd)"
 # The Mac and iPhone apps share one icon (apps/gpui/scripts/make-icon.sh renders it).
 icon_icns="$here/../gpui/icons/Conn.icns"
+screen_pkg="$here/macos/ConnScreen"
 
 fail() { echo "macos-app: $*" >&2; exit 1; }
-from="" out="" build="" commit="" unsigned=0
+from="" out="" build="" commit="" unsigned=0 with_screen=0
 while (($#)); do
   case "$1" in
     --from) from="${2:?}"; shift 2 ;;
@@ -38,6 +44,7 @@ while (($#)); do
     --build) build="${2:?}"; shift 2 ;;
     --commit) commit="${2:?}"; shift 2 ;;
     --unsigned) unsigned=1; shift ;;
+    --with-screen) with_screen=1; shift ;;
     *) fail "unknown argument $1" ;;
   esac
 done
@@ -46,6 +53,11 @@ done
 [[ -x "$from/conn-server" ]] || fail "no conn-server in $from"
 [[ -f "$from/sdk-host/index.mjs" ]] || fail "no sdk-host/index.mjs in $from"
 [[ -f "$icon_icns" ]] || fail "no icon at $icon_icns"
+if ((with_screen)); then
+  ((unsigned)) && fail "--with-screen needs a signed build: the release signer admits no nested bundle yet"
+  [[ -f "$screen_pkg/Package.swift" ]] || fail "no ConnScreen package at $screen_pkg"
+  command -v swift >/dev/null || fail "--with-screen needs swift (Xcode or the Command Line Tools)"
+fi
 
 version="$("$from/conn-server" --version | awk 'NR == 1 {print $2}')"
 if ((unsigned)); then
@@ -87,6 +99,22 @@ else
 fi
 
 cp "$icon_icns" "$app/Contents/Resources/AppIcon.icns"
+
+# The screen helper: its own bundle, so macOS keys its Screen Recording and Accessibility grants
+# to com.nckrtl.conn-screen. Built outside the source tree, in the work folder.
+helper="$app/Contents/Helpers/ConnScreen.app"
+if ((with_screen)); then
+  screen_build=(swift build -c release --arch arm64 --package-path "$screen_pkg" --scratch-path "$work/screen-build")
+  "${screen_build[@]}" >&2 || fail "swift build of ConnScreen failed"
+  screen_bin="$("${screen_build[@]}" --show-bin-path)/ConnScreen"
+  [[ -x "$screen_bin" ]] || fail "swift build made no ConnScreen at $screen_bin"
+  mkdir -p "$helper/Contents/MacOS" "$helper/Contents/Resources"
+  ditto "$screen_bin" "$helper/Contents/MacOS/ConnScreen"
+  sed -e "s|__VERSION__|$version|g" -e "s|__BUILD__|$build|g" \
+    "$screen_pkg/Resources/Info.plist" > "$helper/Contents/Info.plist"
+  plutil -lint "$helper/Contents/Info.plist" >/dev/null
+  ditto "$screen_pkg/Resources/$SCREEN_BUNDLE_ID.plist" "$helper/Contents/Resources/$SCREEN_BUNDLE_ID.plist"
+fi
 
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -324,6 +352,12 @@ PY
   tmp_out=""
   echo "$out/$NAME.app"
   exit 0
+fi
+# Inside out: the nested helper first, so the outer signature seals its signed bundle.
+if ((with_screen)); then
+  codesign --force --sign "$IDENTITY" --options runtime --timestamp "$helper"
+  helper_id="$(codesign -dv "$helper" 2>&1 | sed -n 's/^Identifier=//p')"
+  [[ "$helper_id" == "$SCREEN_BUNDLE_ID" ]] || fail "signed helper identifier is $helper_id, not $SCREEN_BUNDLE_ID"
 fi
 codesign --force --sign "$IDENTITY" --options runtime --timestamp "$app"
 codesign --verify --deep --strict "$app"

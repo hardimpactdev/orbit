@@ -38,6 +38,8 @@ conn-state = { path = "../../crates/conn-state" }
 conn-state-testkit = { path = "../../crates/conn-state-testkit" }
 conn-theme = { path = "../../crates/conn-theme" }
 conn-ui = { path = "crates/conn-ui" }
+conn-vault-xpc = { path = "crates/conn-vault-xpc" }
+conn-video = { path = "crates/conn-video" }
 conn-web = { path = "crates/conn-web" }
 conn-web-toolbar = { path = "crates/conn-web-toolbar" }
 
@@ -60,6 +62,7 @@ raw-window-handle = "=0.6.2"
 reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+similar = "=2.7.0"
 tempfile = "=3.27.0"
 thiserror = "2"
 futures = "=0.3.34"

@@ -1817,3 +1817,211 @@ input.pr-field {
   font-size: 11.6667px;
   font-weight: 400;
 }
+
+/* ===== Mobile: narrow viewports and touch hosts (Conn for iPhone, `6F-3`) =====
+   Every rule below is scoped to a narrow viewport or a coarse pointer, so the desktop panel keeps
+   its lab geometry. `env(safe-area-inset-*)` is 0 outside a notched, `viewport-fit=cover` page. */
+#root {
+  box-sizing: border-box;
+  padding: 0 env(safe-area-inset-right) 0 env(safe-area-inset-left);
+}
+.pr-list-footer,
+.pr-list-more {
+  padding-bottom: max(6px, env(safe-area-inset-bottom));
+}
+
+/* Touch: no hover, larger targets, and 16px inputs so iOS does not zoom on focus. */
+@media (hover: none) and (pointer: coarse) {
+  .tool {
+    width: 36px;
+    height: 36px;
+  }
+  .panel-tools {
+    height: 40px;
+  }
+  .panel-tools .tool {
+    width: 32px;
+    height: 32px;
+  }
+  .search input,
+  input.pr-field,
+  textarea,
+  .pr-field {
+    font-size: 16px;
+  }
+  .pr-list-tools .search,
+  .pr-list-filter,
+  .pr-detail-nav > .pr-detail-back {
+    height: 40px;
+  }
+  .pr-menu button,
+  .pr-check-filter button {
+    min-height: 44px;
+  }
+  .pr-detail-files > button {
+    min-height: 44px;
+  }
+  .pr-reaction,
+  .pr-reactions > .pr-anchor > .tool {
+    height: 32px;
+    min-width: 32px;
+  }
+  .pr-list-stat {
+    min-height: 32px;
+    align-items: center;
+    padding-inline: 4px;
+  }
+  /* Hover tints stick after a tap on touch screens; keep only pressed and focus states. */
+  .tool:hover,
+  .pr-list-row:hover,
+  .pr-detail-files > button:hover:not([aria-pressed="true"]),
+  .pr-menu button:hover:not(:disabled),
+  .pr-check-filter button:hover {
+    background: transparent;
+  }
+  .pr-list-row:focus-within,
+  .pr-list-row:active {
+    background: var(--pr-hover);
+  }
+}
+
+@media (max-width: 640px) {
+  /* The panel scrolls vertically only; wide content (diffs, tables, code) scrolls in its own box. */
+  .pr-scroll {
+    overflow-x: hidden;
+    -webkit-overflow-scrolling: touch;
+  }
+  .pr-list-tools {
+    top: 0;
+    padding-top: max(8px, env(safe-area-inset-top));
+  }
+  .pr-list-row {
+    padding: 12px 10px;
+  }
+  .pr-list-metadata {
+    padding-left: 28px;
+    flex-wrap: wrap;
+    white-space: normal;
+  }
+  .pr-list-changes {
+    margin-left: 10px;
+  }
+
+  .pr-detail {
+    --pr-detail-pad-x: 14px;
+    min-width: 0;
+  }
+  .pr-detail-nav {
+    flex-wrap: wrap;
+    padding-top: max(8px, env(safe-area-inset-top));
+  }
+  .pr-detail-nav-end {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+  .pr-detail .pr-detail-title {
+    align-items: flex-start;
+    flex-wrap: wrap;
+  }
+  .pr-detail .pr-detail-title h2 {
+    flex-basis: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+  }
+  /* Metadata stacks its label above the value instead of a fixed 112px column. */
+  .pr-detail .pr-detail-meta > div {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+  }
+  .pr-detail .pr-detail-meta dt {
+    flex: none;
+    font-size: 12px;
+  }
+  .pr-detail-toolbar {
+    flex-wrap: wrap;
+    row-gap: 4px;
+    padding-block: 6px;
+  }
+  .pr-detail .pr-detail-description,
+  .pr-markdown {
+    overflow-wrap: anywhere;
+  }
+  .pr-markdown pre,
+  .pr-markdown table {
+    max-width: 100%;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+  }
+  .pr-markdown img {
+    max-width: 100%;
+    height: auto;
+  }
+
+  /* Menus become bottom sheets: no hover menus pinned to a desktop anchor off screen. */
+  .pr-menu,
+  .pr-check-filter,
+  .pr-menu[data-align="start"] {
+    position: fixed;
+    top: auto;
+    left: max(8px, env(safe-area-inset-left));
+    right: max(8px, env(safe-area-inset-right));
+    bottom: max(8px, env(safe-area-inset-bottom));
+    max-height: 60vh;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    border-radius: 14px;
+  }
+  .pr-menu button,
+  .pr-check-filter button {
+    white-space: normal;
+  }
+  .pr-menu .pr-menu-scroll {
+    max-height: 45vh;
+  }
+  .pr-reaction-picker {
+    flex-wrap: wrap;
+  }
+
+  /* Code tab: a horizontal file strip above a diff that scrolls sideways inside its own box. */
+  .pr-detail-code {
+    flex-direction: column;
+    min-width: 0;
+  }
+  .pr-detail-files {
+    flex: none;
+    max-height: 40vh;
+    overflow: auto;
+    overscroll-behavior: contain;
+    padding-inline: var(--pr-detail-pad-x);
+    border-right: 0;
+    border-bottom: 1px solid var(--pr-line);
+  }
+  .pr-detail-file {
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+  }
+  .pr-detail-file-head {
+    flex-wrap: wrap;
+  }
+  .pr-detail-patch {
+    max-width: 100%;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    touch-action: pan-x pan-y;
+  }
+  .pr-detail-line code {
+    padding-right: 12px;
+  }
+  /* Review threads inside a wide diff stay on screen while the code scrolls sideways. */
+  .pr-inline-threads {
+    position: sticky;
+    left: 0;
+    box-sizing: border-box;
+    width: calc(100vw - env(safe-area-inset-left) - env(safe-area-inset-right));
+  }
+}

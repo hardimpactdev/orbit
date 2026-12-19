@@ -28,7 +28,7 @@ import {
   viewerAttempts,
 } from "../src/lib/historyViewer";
 import { normalizeTaskDetail } from "../src/lib/detail";
-import type { GatewayAnswer } from "../src/lib/loading";
+import { type GatewayAnswer, newlyArchived, settleHistory } from "../src/lib/loading";
 import { decodeTaskAgents, decodeTaskHistoryPage, mergeTaskDetailAgents } from "../src/lib/omega";
 import { buildTasksTools } from "../src/lib/tools";
 import type { HubInstanceState, TaskDetail, TaskHistoryState, TaskStatus } from "../src/types";
@@ -598,5 +598,92 @@ describe("no persistent storage, cache, log or WebMCP leakage", () => {
     const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
     const snapshot = app.slice(app.indexOf("const stateRef = useRef("), app.indexOf("const setBridgeIfChanged"));
     expect(snapshot).not.toMatch(/viewer/i);
+  });
+});
+
+describe("Archive task closes and invalidates the viewer (4E-2)", () => {
+  const ARCHIVED_AT = "2026-12-19T10:00:00Z";
+  const app = () => readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+
+  test("a detail read that newly names archived_at reports it, here or by someone else", () => {
+    const before = detail("completed", "unassigned", { parent_id: null });
+    const after = detail("completed", "unassigned", { parent_id: null, archived_at: ARCHIVED_AT });
+    expect(newlyArchived(before, after)).toBe(ARCHIVED_AT);
+    // First read of an already archived task: the history shows archived too.
+    expect(newlyArchived(null, after)).toBe(ARCHIVED_AT);
+    // Nothing new: still archived, or not archived.
+    expect(newlyArchived(after, after)).toBeNull();
+    expect(newlyArchived(before, before)).toBeNull();
+    // Another task's earlier archive says nothing about this one.
+    expect(newlyArchived({ ...after, id: TASK_ID + 1 }, after)).toBe(ARCHIVED_AT);
+  });
+
+  test("the panel closes the viewer and drops history reads on every newly read archive", () => {
+    const src = app();
+    const apply = src.slice(src.indexOf("const applyArchived = useCallback("), src.indexOf("const updateSettings"));
+    expect(apply).toContain("closeViewer();");
+    expect(apply).toContain("historyReqIdRef.current += 1;");
+    expect(apply).toContain('setHistory({ taskId, status: "archived", archived_at: archivedAt });');
+    // Quiet refreshes (SSE invalidation, polls) and the archive's own re-read both apply it.
+    const load = src.slice(src.indexOf("const loadTaskDetail = useCallback("), src.indexOf("const loadHistory = useCallback("));
+    expect(load).toContain("const archivedAt = newlyArchived(stateRef.current.detail, result.detail);");
+    // The detail late history answers are checked against is set before they can land.
+    expect(load).toContain("stateRef.current.detail = result.detail;");
+    expect(load).toContain("if (archivedAt) applyArchived(taskId, archivedAt);");
+    const sse = src.slice(src.indexOf('event === "orbit.tasks.invalidation"'), src.indexOf("const listPoll"));
+    expect(sse).toContain("invalidateViewer();");
+    expect(sse).toContain("void loadTaskDetail(selected, true);");
+  });
+
+  test("an open viewer's content goes at once and its late answer is dropped", async () => {
+    const read = pending();
+    const session = new HistoryViewerSession(read.get, TASK_ID);
+    const first = session.load(100);
+    read.settle(ok(page([attempt(100, 41, "complete")])));
+    await first;
+    expect(JSON.stringify(session.snapshot())).toContain(SECRET);
+    // A reread is in flight when the archive is observed: closeViewer disposes the session.
+    const late = session.load(100);
+    session.dispose();
+    expect(session.snapshot()).toEqual({ phase: "idle" });
+    read.settle(ok(page([attempt(100, 41, "complete")])));
+    await late;
+    expect(session.snapshot()).toEqual({ phase: "idle" });
+    expect(JSON.stringify(session.snapshot())).not.toContain(SECRET);
+    // And it can never read again.
+    await session.load(100);
+    expect(read.paths).toHaveLength(2);
+  });
+
+  test("a late availability answer cannot bring back purged history", () => {
+    const loaded = availability([attempt(100, 41, "complete")]);
+    // The archive bumped the sequence: the read started before it is dropped.
+    expect(settleHistory({ seq: 4, taskId: TASK_ID }, { seq: 5, selectedTaskId: TASK_ID, archivedAt: ARCHIVED_AT }, loaded)).toBeNull();
+    // Even a read that kept its sequence shows archived, never the availability read before.
+    expect(settleHistory({ seq: 5, taskId: TASK_ID }, { seq: 5, selectedTaskId: TASK_ID, archivedAt: ARCHIVED_AT }, loaded)).toEqual({
+      taskId: TASK_ID,
+      status: "archived",
+      archived_at: ARCHIVED_AT,
+    });
+  });
+
+  test("the archived task's agents open the viewer only to show archived", () => {
+    const archived = detail("completed", "unassigned", { parent_id: null, archived_at: ARCHIVED_AT });
+    expect(instanceRemoved(archived)).toBe(true);
+    const html = renderToStaticMarkup(
+      <TaskHistoryView
+        taskId={TASK_ID}
+        title="Ship the viewer"
+        detail="Implementer"
+        agent={archived.agents[0]!}
+        history={{ taskId: TASK_ID, status: "archived", archived_at: ARCHIVED_AT }}
+        archivedAt={ARCHIVED_AT}
+        session={new HistoryViewerSession(async () => ok(page([attempt(100, 41, "complete")])), TASK_ID)}
+        epoch={0}
+        onClose={() => {}}
+      />,
+    );
+    expect(html).not.toContain(SECRET);
+    expect(html).not.toContain(SECRET_TOOL);
   });
 });

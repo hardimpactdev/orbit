@@ -14,6 +14,11 @@ use conn_web::{EarlyZoneStatus, WebError, WebRuntime, WebRuntimeState};
 use gpui_kit::{App, AsyncApp};
 
 static BEGUN: AtomicBool = AtomicBool::new(false);
+/// Set while another Conn still holds the browser profile (an update handover): a start waits
+/// for [`release_hold`] instead of failing on the profile lock.
+static HELD: AtomicBool = AtomicBool::new(false);
+/// A start was asked for while [`HELD`].
+static WANTED: AtomicBool = AtomicBool::new(false);
 thread_local! {
     /// Called on the main thread each time a start settles: CEF runs, or the start failed.
     static SETTLED: std::cell::RefCell<Vec<Box<dyn Fn(&mut App)>>> =
@@ -109,7 +114,24 @@ pub fn begin(cx: &mut App) {
     if disabled() {
         return;
     }
+    if HELD.load(Ordering::Acquire) {
+        WANTED.store(true, Ordering::Release);
+        return;
+    }
     begin_inner(cx);
+}
+
+/// Holds every start until [`release_hold`], while another process still holds the browser
+/// profile. Surfaces that asked meanwhile keep waiting, and start once it is released.
+pub fn hold() {
+    HELD.store(true, Ordering::Release);
+}
+
+/// Ends [`hold`], and makes the start asked for meanwhile.
+pub fn release_hold(cx: &mut App) {
+    if HELD.swap(false, Ordering::AcqRel) && WANTED.swap(false, Ordering::AcqRel) && !disabled() {
+        begin_inner(cx);
+    }
 }
 
 fn begin_inner(cx: &mut App) {

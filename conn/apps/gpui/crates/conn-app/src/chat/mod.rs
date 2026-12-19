@@ -34,7 +34,8 @@ mod composer_state;
 pub(crate) use self::composer_state::{
     APPROVAL_FEEDBACK_PLAIN_TEXT, APPROVAL_REDIRECT_RETRY, ApprovalSendPlan, HeldDraft, RefEntry,
     ThreadWorkspace, approval_arrived, approval_redirect_notice, branch_selection_target,
-    local_branch_name_from_remote_ref, plan_approval_send, previous_worktree,
+    local_branch_name_from_remote_ref, new_thread_draft_key, plan_approval_send, previous_worktree,
+    thread_draft_key,
 };
 mod diagram;
 pub(crate) mod diagram_viewer;
@@ -1019,10 +1020,32 @@ impl ChatView {
         self.composer.read(cx).current_model_selection()
     }
 
-    /// Moves keyboard focus into the composer input.
-    #[cfg(feature = "automation")]
+    /// Whether the composer input has the keyboard.
     pub(crate) fn spike_input_focused(&self, window: &Window, cx: &gpui_kit::App) -> bool {
         self.composer.read(cx).spike_input_focused(window, cx)
+    }
+
+    /// The composer selection a saved session keeps, as (thread id, UTF-8 byte range), when the
+    /// composer shows (or waits to show) a thread's draft.
+    pub(crate) fn saved_composer_selection(
+        &self,
+        cx: &App,
+    ) -> Option<(String, std::ops::Range<usize>)> {
+        let (key, range) = self.composer.read(cx).saved_selection(cx)?;
+        let thread = composer_state::thread_id_from_key(&key)?;
+        Some((thread.to_owned(), range))
+    }
+
+    /// Restores a saved composer selection onto `thread`'s draft, once that draft shows.
+    pub(crate) fn restore_composer_selection(
+        &mut self,
+        thread: &str,
+        range: std::ops::Range<usize>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let key = composer_state::thread_draft_key(thread);
+        self.composer
+            .update(cx, |c, cx| c.restore_selection(key, range, cx));
     }
 
     pub(crate) fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {

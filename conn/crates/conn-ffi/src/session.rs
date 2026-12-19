@@ -1658,6 +1658,27 @@ impl ConnSession {
         Ok(status)
     }
 
+    /// Sets (`Some`) or clears (`None`) the shared icon of Hub Project `slug`, compare-and-set on
+    /// `expected_icon_revision` ([`OrbitCore::write_project_icon`]), through the Hub and account
+    /// this session confirmed. An answer that arrives after [`Self::sign_out`], a reset or an
+    /// account switch is [`crate::orbit::FfiOrbitProjectIconWriteOutcome::Superseded`]. Nothing
+    /// is shown until [`Self::refresh_project_identity`] reads the Hub's answer; call it after
+    /// every outcome, a conflict included.
+    ///
+    /// # Errors
+    ///
+    /// As [`OrbitCore::write_project_icon`].
+    pub async fn write_project_icon(
+        &self,
+        slug: String,
+        icon: Option<crate::orbit::FfiOrbitProjectIcon>,
+        expected_icon_revision: Option<i64>,
+    ) -> Result<crate::orbit::FfiOrbitProjectIconWriteOutcome, FfiError> {
+        self.orbit
+            .write_project_icon(slug, icon, expected_icon_revision)
+            .await
+    }
+
     /// The host left the Hub (disconnected from it or replaced it): the Hub Project identity is
     /// withdrawn and the cache forgets the Hub and the account.
     pub fn reset_project_identity(&self) {
@@ -1669,6 +1690,28 @@ impl ConnSession {
     #[must_use]
     pub fn project_identity_status(&self) -> FfiProjectIdentityStatus {
         self.hub().status()
+    }
+
+    /// The Hub Projects whose icon this session may edit with [`Self::write_project_icon`]: the
+    /// Projects of the live `project-sync` read it shows for the Hub and account it confirmed,
+    /// each with its confirmed `icon_revision`. Empty before the first live read, while only the
+    /// cache is shown, and after a sign-out, a reset or a withdrawal: an edit is then refused
+    /// rather than sent with a guessed revision.
+    #[must_use]
+    pub fn editable_project_icons(&self) -> Vec<crate::orbit::FfiOrbitSyncProject> {
+        self.hub().editable_projects()
+    }
+
+    /// The account (the held session's subject) the Hub confirmed for this session, or `None`
+    /// while none is confirmed: before the first live `GET /conn/me`, after a sign-out, a reset
+    /// or a withdrawal. Hosts key local per-account state with it, such as pull request review
+    /// drafts. It is an identifier, never a credential, and is not for web content.
+    #[must_use]
+    pub fn confirmed_account(&self) -> Option<String> {
+        self.orbit
+            .project_sync
+            .with_cache(|cache| cache.scope())
+            .map(|scope| scope.account_identity)
     }
 
     pub fn retry(&self) {

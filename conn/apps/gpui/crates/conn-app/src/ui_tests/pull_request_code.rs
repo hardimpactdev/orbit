@@ -1,0 +1,588 @@
+//! `openPullRequestCode`: a bridged panel opens one revision-bound pull request file in the
+//! native Diff panel, read from the sending panel's own Station environment with no workspace,
+//! and Back returns to the caller's panel, pull request, file and scroll position.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use conn_contract::{PullRequestDiffFileContentsInput, ReviewDiffFileContentsResult};
+use conn_panel_browser::web_host_bridge::{HostPanelAction, validate_host_action};
+use conn_panel_diff::{PullRequestContentsLoader, PullRequestDiffError};
+use conn_state::{PanelOwner, RightPanelTab};
+use futures::channel::oneshot;
+use gpui_kit::{AnyWindowHandle, Entity, TestAppContext};
+use serde_json::{Value, json};
+
+use super::{kitchen_sink_shell, linked_environments::pull_request_addon, mount_app, render_twice};
+use crate::app::ConnApp;
+use crate::panels::{PullRequestCodeRefusal, RightPanel};
+
+type Reply = Result<ReviewDiffFileContentsResult, PullRequestDiffError>;
+
+/// A Station the test answers by hand, recording every contents request.
+#[derive(Default)]
+struct FakeStation {
+    requests: RefCell<Vec<PullRequestDiffFileContentsInput>>,
+    replies: RefCell<Vec<Option<oneshot::Sender<Reply>>>>,
+}
+
+impl FakeStation {
+    fn loader(self: &Rc<Self>) -> PullRequestContentsLoader {
+        let station = Rc::clone(self);
+        PullRequestContentsLoader::new(move |input| {
+            station.requests.borrow_mut().push(input);
+            let (tx, rx) = oneshot::channel();
+            station.replies.borrow_mut().push(Some(tx));
+            Box::pin(async move {
+                rx.await
+                    .unwrap_or_else(|_| Err(PullRequestDiffError::Failed("dropped".into())))
+            })
+        })
+    }
+
+    fn answer(&self, index: usize, reply: Reply) {
+        let tx = self.replies.borrow_mut()[index]
+            .take()
+            .expect("each request is answered once");
+        let _ = tx.send(reply);
+    }
+
+    fn count(&self) -> usize {
+        self.requests.borrow().len()
+    }
+
+    fn request(&self, index: usize) -> PullRequestDiffFileContentsInput {
+        self.requests.borrow()[index].clone()
+    }
+}
+
+fn contents(old: &str, new: &str) -> Reply {
+    Ok(ReviewDiffFileContentsResult {
+        old_contents: old.to_owned(),
+        new_contents: new.to_owned(),
+    })
+}
+
+struct Fixture {
+    window: AnyWindowHandle,
+    app: Entity<ConnApp>,
+    panel: Entity<RightPanel>,
+    station: Rc<FakeStation>,
+    environment: String,
+    _pr_dir: tempfile::TempDir,
+}
+
+/// The kitchen-sink app on `thread-selected`, its Pull requests panel registered, and its
+/// panels reading pull request contents from a [`FakeStation`].
+fn fixture(cx: &mut TestAppContext) -> Fixture {
+    let (window, app) = mount_app(cx);
+    let pr_dir = tempfile::TempDir::new().expect("tempdir for pr addon");
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.set_panel_addons_for_test(vec![pull_request_addon(pr_dir.path())], cx);
+            app.learn_primary_environment_for_test("nick", cx);
+            app.select_thread("thread-selected", cx);
+        });
+    });
+    render_twice(cx, window);
+    let panel = cx.read(|cx| app.read(cx).right_panel_for_test().clone());
+    let station = Rc::new(FakeStation::default());
+    let environment = cx.read(|cx| {
+        panel
+            .read(cx)
+            .owner_for_test()
+            .expect("the shown thread owns the panels")
+            .environment
+            .clone()
+    });
+    cx.update(|cx| {
+        panel.update(cx, |panel, _| {
+            panel.set_pull_request_loader_for_test(Some(station.loader()));
+        });
+    });
+    Fixture {
+        window,
+        app,
+        panel,
+        station,
+        environment,
+        _pr_dir: pr_dir,
+    }
+}
+
+/// The canonical `openPullRequestCode` body a PR panel sends.
+fn body(environment: &str) -> Value {
+    json!({
+        "action": "openPullRequestCode",
+        "environmentId": environment,
+        "projectId": "proj-station",
+        "host": "github.com",
+        "expectedAccountId": "acct-1",
+        "repository": "nckrtl/conn",
+        "number": 715,
+        "baseSha": "1".repeat(40),
+        "headSha": "2".repeat(40),
+        "file": { "changeType": "change", "oldPath": "src/lib.rs", "newPath": "src/lib.rs" },
+        "line": 3,
+        "scrollTop": 640,
+    })
+}
+
+/// Decodes and checks `body` as `POST /conn/host-action` does.
+fn decode(body: Value) -> HostPanelAction {
+    let action: HostPanelAction = serde_json::from_value(body).expect("the bridge decodes it");
+    let capabilities = ["api.send".to_owned()].into_iter().collect();
+    validate_host_action(&capabilities, &action).expect("the bridge accepts it");
+    action
+}
+
+fn target(action: &HostPanelAction) -> &conn_panel_browser::web_host_bridge::PullRequestCodeTarget {
+    let HostPanelAction::OpenPullRequestCode(target) = action else {
+        panic!("not openPullRequestCode: {action:?}");
+    };
+    target
+}
+
+/// Sends `action` from the shown thread's panel.
+fn dispatch(cx: &mut TestAppContext, f: &Fixture, action: &HostPanelAction) {
+    cx.update(|cx| {
+        f.panel.update(cx, |panel, cx| {
+            panel.dispatch_host_action_for_test(action, cx)
+        });
+    });
+    cx.run_until_parked();
+}
+
+fn open(
+    cx: &mut TestAppContext,
+    f: &Fixture,
+    sender: Option<PanelOwner>,
+    action: &HostPanelAction,
+) -> Result<(), PullRequestCodeRefusal> {
+    let result = cx.update(|cx| {
+        f.panel.update(cx, |panel, cx| {
+            panel.open_pull_request_code(sender, target(action), cx)
+        })
+    });
+    cx.run_until_parked();
+    result
+}
+
+type Summary = Option<Result<Vec<(String, usize, usize)>, String>>;
+
+fn diff_summary(cx: &mut TestAppContext, f: &Fixture) -> Summary {
+    cx.read(|cx| {
+        f.panel
+            .read(cx)
+            .diff_for_test()
+            .and_then(|diff| diff.read(cx).load_summary())
+    })
+}
+
+fn shown_pull_request(cx: &mut TestAppContext, f: &Fixture) -> Option<(String, i64, String)> {
+    cx.read(|cx| {
+        let diff = f.panel.read(cx).diff_for_test()?;
+        let diff = diff.read(cx);
+        let source = diff.pull_request_source()?;
+        Some((
+            source.repository.clone(),
+            source.number,
+            source.head_sha.clone(),
+        ))
+    })
+}
+
+fn tab(cx: &mut TestAppContext, f: &Fixture) -> RightPanelTab {
+    cx.read(|cx| f.panel.read(cx).tab())
+}
+
+fn back(cx: &mut TestAppContext, f: &Fixture) {
+    cx.update(|cx| {
+        f.panel
+            .update(cx, |panel, cx| panel.pull_request_code_back(cx))
+    });
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn open_pull_request_code_opens_native_diff_without_workspace_and_restores_back(
+    cx: &mut TestAppContext,
+) {
+    let f = fixture(cx);
+    // The caller is the Pull requests tab, which has not mounted its page yet.
+    cx.update(|cx| {
+        f.panel.update(cx, |panel, cx| {
+            panel.set_tab(RightPanelTab::PullRequests, cx)
+        });
+    });
+    assert!(cx.read(|cx| !f.panel.read(cx).diff_mounted_for_test()));
+
+    dispatch(cx, &f, &decode(body(&f.environment)));
+
+    // Diff opens on the pull request file, read with the request's own identity.
+    assert_eq!(tab(cx, &f), RightPanelTab::Diff);
+    cx.read(|cx| {
+        assert_eq!(f.app.read(cx).layout().right_panel_tab, RightPanelTab::Diff);
+    });
+    assert_eq!(f.station.count(), 1);
+    let request = f.station.request(0);
+    assert_eq!(request.project_id, "proj-station");
+    // The shown thread's project (`proj-parity`) is never substituted.
+    assert_ne!(request.project_id, "proj-parity");
+    assert_eq!(request.host.as_deref(), Some("github.com"));
+    assert_eq!(request.expected_account_id.as_deref(), Some("acct-1"));
+    assert_eq!(
+        (request.repository.as_str(), request.number),
+        ("nckrtl/conn", 715)
+    );
+    assert_eq!(request.base_sha.as_deref(), Some("1".repeat(40).as_str()));
+    assert_eq!(request.head_sha.as_deref(), Some("2".repeat(40).as_str()));
+    assert_eq!(request.allow_stale, Some(false));
+
+    f.station.answer(0, contents("a\nb\nold\n", "a\nb\nnew\n"));
+    cx.run_until_parked();
+    assert_eq!(
+        diff_summary(cx, &f),
+        Some(Ok(vec![("src/lib.rs".to_owned(), 1, 1)]))
+    );
+    let focus = cx.read(|cx| f.panel.read(cx).diff_focus_state(cx));
+    assert_eq!(focus.map(|(scope, _)| scope).as_deref(), Some("PR #715"));
+    // Showing it opened no browser, terminal session or anything else that provisions.
+    assert!(crate::panels::external_opens::take().is_empty());
+
+    // The window draws the native diff with a Back strip.
+    render_twice(cx, f.window);
+
+    // From the live page: Back only shows it again, so its own PR, file and scroll stay as they
+    // were and nothing reloads it.
+    dispatch(cx, &f, &decode(body(&f.environment)));
+    assert_eq!(tab(cx, &f), RightPanelTab::Diff);
+    back(cx, &f);
+    assert_eq!(tab(cx, &f), RightPanelTab::PullRequests);
+    assert_eq!(
+        cx.read(|cx| f.panel.read(cx).pending_pr_command_args_for_test()),
+        None
+    );
+    // Back with nothing open does nothing.
+    back(cx, &f);
+    assert_eq!(tab(cx, &f), RightPanelTab::PullRequests);
+}
+
+#[gpui_kit::test]
+fn open_pull_request_code_opens_with_no_thread_or_workspace(cx: &mut TestAppContext) {
+    let (_window, app) = mount_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.learn_primary_environment_for_test("nick", cx);
+        });
+    });
+    cx.run_until_parked();
+    let panel = cx.read(|cx| app.read(cx).right_panel_for_test().clone());
+    let owner = cx.read(|cx| panel.read(cx).owner_for_test().cloned());
+    let station = Rc::new(FakeStation::default());
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            // No project, workspace or thread for the panel, as on a fresh window.
+            panel.set_context(None, None, None, None, None, cx);
+            panel.set_environment("nick".to_owned(), cx);
+            panel.set_pull_request_loader_for_test(Some(station.loader()));
+            panel.set_tab(RightPanelTab::PullRequests, cx);
+        });
+    });
+    let environment = owner.as_ref().map_or("nick", |o| o.environment.as_str());
+    let action = decode(body(environment));
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            panel
+                .open_pull_request_code(owner.clone(), target(&action), cx)
+                .expect("opens with no thread or workspace");
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(station.count(), 1);
+    station.answer(0, contents("x\n", "y\n"));
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let panel = panel.read(cx);
+        assert_eq!(panel.tab(), RightPanelTab::Diff);
+        let diff = panel.diff_for_test().expect("mounted");
+        assert_eq!(
+            diff.read(cx).load_summary(),
+            Some(Ok(vec![("src/lib.rs".to_owned(), 1, 1)]))
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn open_pull_request_code_rejects_stale_and_unauthorized_requests(cx: &mut TestAppContext) {
+    let f = fixture(cx);
+    cx.update(|cx| {
+        f.panel.update(cx, |panel, cx| {
+            panel.set_tab(RightPanelTab::PullRequests, cx)
+        });
+    });
+    let action = decode(body(&f.environment));
+
+    // The bridge refuses an abbreviated or partial pair before the host sees it.
+    let capabilities = ["api.send".to_owned()].into_iter().collect();
+    for edit in [
+        (|b: &mut Value| b["headSha"] = json!("2222222")) as fn(&mut Value),
+        |b| b["baseSha"] = json!(""),
+    ] {
+        let mut raw = body(&f.environment);
+        edit(&mut raw);
+        let decoded: HostPanelAction = serde_json::from_value(raw).expect("decodes");
+        assert!(validate_host_action(&capabilities, &decoded).is_err());
+        // The host re-checks it too.
+        assert!(matches!(
+            open(cx, &f, None, &decoded),
+            Err(PullRequestCodeRefusal::Invalid(_))
+        ));
+    }
+
+    // Another environment's pull request is never read through this panel's connection.
+    assert_eq!(
+        open(cx, &f, None, &decode(body("some-other-station"))),
+        Err(PullRequestCodeRefusal::EnvironmentMismatch)
+    );
+    // A parked panel of a thread that is not on screen may not take over the Diff.
+    let parked = PanelOwner::new(f.environment.clone(), "thread-parked");
+    assert_eq!(
+        open(cx, &f, Some(parked.clone()), &action),
+        Err(PullRequestCodeRefusal::NotShown)
+    );
+    cx.update(|cx| {
+        f.panel.update(cx, |panel, cx| {
+            panel.dispatch_host_action_from_for_test(Some(parked), &action, cx)
+        });
+    });
+    // With the environment disconnected nothing is read.
+    cx.update(|cx| {
+        f.panel
+            .update(cx, |panel, _| panel.set_pull_request_loader_for_test(None))
+    });
+    assert_eq!(
+        open(cx, &f, None, &action),
+        Err(PullRequestCodeRefusal::NotConnected)
+    );
+    assert_eq!(f.station.count(), 0, "nothing refused was read");
+    assert_eq!(
+        tab(cx, &f),
+        RightPanelTab::PullRequests,
+        "the caller stays on screen"
+    );
+    assert_eq!(shown_pull_request(cx, &f), None);
+    cx.update(|cx| {
+        f.panel.update(cx, |panel, _| {
+            panel.set_pull_request_loader_for_test(Some(f.station.loader()))
+        });
+    });
+
+    // A newer request before the first reply: the older reply is dropped.
+    let first = action;
+    let newer = decode({
+        let mut raw = body(&f.environment);
+        raw["headSha"] = json!("3".repeat(40));
+        raw
+    });
+    dispatch(cx, &f, &first);
+    dispatch(cx, &f, &newer);
+    assert_eq!(f.station.count(), 2);
+    f.station.answer(1, contents("a\n", "newest\nline\n"));
+    cx.run_until_parked();
+    f.station.answer(0, contents("a\n", "stale\n"));
+    cx.run_until_parked();
+    assert_eq!(
+        diff_summary(cx, &f),
+        Some(Ok(vec![("src/lib.rs".to_owned(), 2, 1)])),
+        "the newer revision shows"
+    );
+    assert_eq!(
+        shown_pull_request(cx, &f),
+        Some(("nckrtl/conn".to_owned(), 715, "3".repeat(40)))
+    );
+    // The second request kept the first caller to go back to.
+    let saved = cx.read(|cx| {
+        f.panel
+            .read(cx)
+            .pull_request_code_return_for_test()
+            .cloned()
+    });
+    assert_eq!(saved.map(|s| s.tab), Some(RightPanelTab::PullRequests));
+
+    // Station says the pull request moved past the bound pair: an error, never another revision.
+    cx.update(|cx| {
+        f.panel.update(cx, |panel, cx| {
+            if let Some(diff) = panel.diff_for_test() {
+                diff.update(cx, |diff, cx| diff.reload(cx));
+            }
+        });
+    });
+    f.station.answer(
+        2,
+        Err(PullRequestDiffError::RevisionChanged(
+            "The pull request changed. Reload it first.".into(),
+        )),
+    );
+    cx.run_until_parked();
+    assert_eq!(
+        diff_summary(cx, &f),
+        Some(Err("The pull request changed. Reload it first.".to_owned()))
+    );
+    assert_eq!(
+        f.station.request(2).head_sha.as_deref(),
+        Some("3".repeat(40).as_str())
+    );
+
+    // Station refuses the environment or account.
+    dispatch(cx, &f, &first);
+    let denied = PullRequestDiffError::from_client(&conn_client::ClientError::Rpc(json!([{
+        "_tag": "Fail",
+        "error": {
+            "_tag": "EnvironmentAuthorizationError",
+            "message": "This environment may not read pull requests.",
+            "requiredScope": "read",
+        },
+    }])));
+    f.station.answer(3, Err(denied));
+    cx.run_until_parked();
+    let summary = diff_summary(cx, &f);
+    assert!(
+        matches!(&summary, Some(Err(err)) if err.starts_with("Access denied.")),
+        "{summary:?}"
+    );
+
+    // Showing another thread drops the pull request: it was read for the caller's environment.
+    cx.update(|cx| {
+        f.app
+            .update(cx, |app, cx| app.select_thread("thread-pinned", cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|cx| f.panel.read(cx).owner_for_test().map(|o| o.thread.clone())),
+        Some("thread-pinned".to_owned())
+    );
+    assert_eq!(shown_pull_request(cx, &f), None);
+    assert!(cx.read(|cx| {
+        f.panel
+            .read(cx)
+            .pull_request_code_return_for_test()
+            .is_none()
+    }));
+}
+
+#[gpui_kit::test]
+fn open_pull_request_code_handles_removed_and_renamed_files(cx: &mut TestAppContext) {
+    let f = fixture(cx);
+    let with_file = |file: Value| {
+        let mut raw = body(&f.environment);
+        raw["file"] = file;
+        decode(raw)
+    };
+
+    // A renamed and edited file keeps both paths.
+    let renamed = with_file(json!({
+        "changeType": "rename-changed", "oldPath": "src/old.rs", "newPath": "src/new.rs",
+    }));
+    dispatch(cx, &f, &renamed);
+    let request = f.station.request(0);
+    assert_eq!(
+        (request.old_path.as_str(), request.new_path.as_str()),
+        ("src/old.rs", "src/new.rs")
+    );
+    f.station.answer(0, contents("keep\nold\n", "keep\nnew\n"));
+    cx.run_until_parked();
+    assert_eq!(
+        diff_summary(cx, &f),
+        Some(Ok(vec![("src/old.rs -> src/new.rs".to_owned(), 1, 1)]))
+    );
+    let saved = cx.read(|cx| {
+        f.panel
+            .read(cx)
+            .pull_request_code_return_for_test()
+            .cloned()
+    });
+    assert_eq!(
+        saved
+            .map(|s| s.target.file.selected_path().to_owned())
+            .as_deref(),
+        Some("src/new.rs"),
+        "Back returns to the renamed file"
+    );
+
+    // A pure rename has no lines.
+    dispatch(
+        cx,
+        &f,
+        &with_file(json!({
+            "changeType": "rename-pure", "oldPath": "a.rs", "newPath": "b.rs",
+        })),
+    );
+    f.station.answer(1, contents("same\n", "same\n"));
+    cx.run_until_parked();
+    assert_eq!(
+        diff_summary(cx, &f),
+        Some(Ok(vec![("a.rs -> b.rs".to_owned(), 0, 0)]))
+    );
+
+    // A deleted file is all removals at its old path.
+    dispatch(
+        cx,
+        &f,
+        &with_file(json!({ "changeType": "deleted", "oldPath": "gone.rs" })),
+    );
+    assert_eq!(f.station.request(2).new_path, "");
+    f.station.answer(2, contents("one\ntwo\n", ""));
+    cx.run_until_parked();
+    assert_eq!(
+        diff_summary(cx, &f),
+        Some(Ok(vec![("gone.rs".to_owned(), 0, 2)]))
+    );
+
+    // A file Station says is no longer part of the pull request.
+    dispatch(
+        cx,
+        &f,
+        &with_file(json!({ "changeType": "new", "newPath": "added.rs" })),
+    );
+    f.station.answer(
+        3,
+        Err(PullRequestDiffError::FileNotFound(
+            "This file is not part of the change request.".into(),
+        )),
+    );
+    cx.run_until_parked();
+    assert_eq!(
+        diff_summary(cx, &f),
+        Some(Err(
+            "This file is not part of the change request.".to_owned()
+        ))
+    );
+
+    // A binary file shows as such without reading its bytes.
+    dispatch(
+        cx,
+        &f,
+        &with_file(json!({
+            "changeType": "change", "oldPath": "logo.png", "newPath": "logo.png", "binary": true,
+        })),
+    );
+    assert_eq!(f.station.count(), 4);
+    assert_eq!(
+        diff_summary(cx, &f),
+        Some(Ok(vec![("logo.png".to_owned(), 0, 0)]))
+    );
+
+    // Paths that contradict the change never reach the host.
+    let mut raw = body(&f.environment);
+    raw["file"] = json!({ "changeType": "deleted", "oldPath": "a.rs", "newPath": "b.rs" });
+    let contradictory: HostPanelAction = serde_json::from_value(raw).expect("decodes");
+    let capabilities = ["api.send".to_owned()].into_iter().collect();
+    assert!(validate_host_action(&capabilities, &contradictory).is_err());
+    assert!(matches!(
+        open(cx, &f, None, &contradictory),
+        Err(PullRequestCodeRefusal::Invalid(_))
+    ));
+    assert_eq!(f.station.count(), 4);
+}

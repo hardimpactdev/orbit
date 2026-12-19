@@ -9,6 +9,7 @@ use conn_contract::{
     SaveTestLoginInput, TestLoginList, TestLoginSecrets, TestLoginSummary,
     TestLoginSummaryCreatedBy, UpdateTestLoginInput,
 };
+use conn_desktop::vault::fake::{FakeReply, FakeVault};
 use conn_desktop::vault::{VaultLoginsResponse, VaultLoginsStatus};
 use conn_desktop::vaultwarden as vw;
 use conn_state::providers::ServerConfigState;
@@ -975,8 +976,8 @@ fn vault_provider_row_covers_ok_locked_unavailable_and_recheck(cx: &mut TestAppC
     );
 }
 
-/// Local backend whose Vault check runs the real `VaultClient` and `conn_ui::RT` path
-/// against a fake `--conn-bridge` binary. Vaultwarden calls stay on the in-memory fake.
+/// Local backend whose Vault check runs the real `VaultClient` and `conn_ui::RT` path against
+/// the in-process fake Vault transport. Vaultwarden calls stay on the in-memory fake.
 struct BridgeVaultBackend {
     base: FakeLocalBackend,
     client: conn_desktop::vault::VaultClient,
@@ -1008,20 +1009,26 @@ impl LocalPasswordsBackend for BridgeVaultBackend {
     }
 }
 
-/// A fake Vault relay: reads one framed request, replies `locked` for the login `status`
-/// request after a short delay, then keeps its pipes open like the real relay.
-const LOCKED_RELAY: &str = r#"#!/usr/bin/env python3
-import json, struct, sys, time
+/// A fake Vault that answers the login `status` request `locked` after a short delay.
+fn locked_vault() -> FakeVault {
+    FakeVault::new(|req| {
+        assert_eq!(req["kind"], "login", "{req}");
+        assert_eq!(req["mode"], "status", "{req}");
+        assert_eq!(req["allowUnlock"], false, "{req}");
+        FakeReply::after(
+            std::time::Duration::from_millis(300),
+            FakeReply::Json(serde_json::json!({"status": "locked"})),
+        )
+    })
+}
 
-raw_len = sys.stdin.buffer.read(4)
-size = struct.unpack("<I", raw_len)[0]
-req = json.loads(sys.stdin.buffer.read(size).decode("utf-8"))
-time.sleep(0.3)
-body = json.dumps({"id": req["id"], "status": "locked"}).encode("utf-8")
-sys.stdout.buffer.write(struct.pack("<I", len(body)) + body)
-sys.stdout.buffer.flush()
-time.sleep(60)
-"#;
+fn bridge_backend(fake: &FakeVault, timeout: std::time::Duration) -> Arc<BridgeVaultBackend> {
+    Arc::new(BridgeVaultBackend {
+        base: FakeLocalBackend::new(),
+        client: conn_desktop::vault::VaultClient::with_transport(fake.clone())
+            .with_timeout(timeout),
+    })
+}
 
 /// "Check connection" is clickable exactly when no Vault check is running.
 fn vault_check_enabled(cx: &mut TestAppContext, view: &Entity<PasswordsView>) -> bool {
@@ -1032,19 +1039,9 @@ fn vault_check_enabled(cx: &mut TestAppContext, view: &Entity<PasswordsView>) ->
 /// copy, and re-enable "Check connection" even though the reply arrives after the page rendered.
 #[gpui_kit::test]
 async fn vault_row_leaves_checking_state_when_the_bridge_answers_locked(cx: &mut TestAppContext) {
-    use std::os::unix::fs::PermissionsExt as _;
-
     cx.executor().allow_parking();
-    let dir = tempfile::tempdir().expect("temp dir");
-    let bin = dir.path().join("fake-vault");
-    std::fs::write(&bin, LOCKED_RELAY).expect("write fake relay");
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-
-    let local = Arc::new(BridgeVaultBackend {
-        base: FakeLocalBackend::new(),
-        client: conn_desktop::vault::VaultClient::with_binary(&bin)
-            .with_timeout(std::time::Duration::from_secs(20)),
-    });
+    let fake = locked_vault();
+    let local = bridge_backend(&fake, std::time::Duration::from_secs(20));
     let (window, view) = cx.update(|cx| {
         let tokens = init(cx);
         gpui_kit::open_window(tall_window(), cx, |window, cx| {
@@ -1095,19 +1092,9 @@ async fn vault_row_leaves_checking_state_when_the_bridge_answers_locked(cx: &mut
 /// replaces the running check. The replacement must still finish and clear the busy state.
 #[gpui_kit::test]
 async fn reopening_the_page_mid_check_still_clears_the_vault_row(cx: &mut TestAppContext) {
-    use std::os::unix::fs::PermissionsExt as _;
-
     cx.executor().allow_parking();
-    let dir = tempfile::tempdir().expect("temp dir");
-    let bin = dir.path().join("fake-vault");
-    std::fs::write(&bin, LOCKED_RELAY).expect("write fake relay");
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-
-    let local = Arc::new(BridgeVaultBackend {
-        base: FakeLocalBackend::new(),
-        client: conn_desktop::vault::VaultClient::with_binary(&bin)
-            .with_timeout(std::time::Duration::from_secs(20)),
-    });
+    let fake = locked_vault();
+    let local = bridge_backend(&fake, std::time::Duration::from_secs(20));
     let (_window, view) = cx.update(|cx| {
         let tokens = init(cx);
         gpui_kit::open_window(tall_window(), cx, |window, cx| {
@@ -1138,27 +1125,13 @@ async fn reopening_the_page_mid_check_still_clears_the_vault_row(cx: &mut TestAp
     );
 }
 
-/// A relay that never answers must not leave the row on "Checking Vault…" with a dead button:
+/// A Vault that never answers must not leave the row on "Checking Vault…" with a dead button:
 /// the check ends in the error copy and "Check connection" works again.
 #[gpui_kit::test]
 async fn silent_vault_bridge_ends_in_an_error_and_a_working_button(cx: &mut TestAppContext) {
-    use std::os::unix::fs::PermissionsExt as _;
-
     cx.executor().allow_parking();
-    let dir = tempfile::tempdir().expect("temp dir");
-    let bin = dir.path().join("fake-vault");
-    std::fs::write(
-        &bin,
-        "#!/usr/bin/env python3\nimport sys, time\nsys.stdin.buffer.read(4)\ntime.sleep(60)\n",
-    )
-    .expect("write fake relay");
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-
-    let local = Arc::new(BridgeVaultBackend {
-        base: FakeLocalBackend::new(),
-        client: conn_desktop::vault::VaultClient::with_binary(&bin)
-            .with_timeout(std::time::Duration::from_millis(400)),
-    });
+    let fake = FakeVault::always(FakeReply::Hang);
+    let local = bridge_backend(&fake, std::time::Duration::from_millis(400));
     let (_window, view) = cx.update(|cx| {
         let tokens = init(cx);
         gpui_kit::open_window(tall_window(), cx, |window, cx| {
@@ -1182,6 +1155,50 @@ async fn silent_vault_bridge_ends_in_an_error_and_a_working_button(cx: &mut Test
         cx.update(|cx| view.read(cx).vault_description()),
         "Vault could not answer. Open or update Vault and try again."
     );
+    assert_eq!(fake.dropped(), 1, "the timed-out exchange was cancelled");
+    assert_eq!(fake.in_flight(), 0);
+}
+
+/// Whether Vault is there comes from asking it, not from a file on disk: a Vault the transport
+/// cannot reach shows the unavailable copy and leaves "Check connection" working.
+#[gpui_kit::test]
+async fn unreachable_vault_shows_unavailable_and_a_working_button(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let fake = FakeVault::always(FakeReply::Fail(
+        conn_desktop::vault::TransportError::Unavailable,
+    ));
+    let local = bridge_backend(&fake, std::time::Duration::from_secs(20));
+    let (_window, view) = cx.update(|cx| {
+        let tokens = init(cx);
+        gpui_kit::open_window(tall_window(), cx, |window, cx| {
+            window.activate_window();
+            cx.new(|_| PasswordsView::with_backends(tokens, ShellGeometry::default(), local, None))
+        })
+        .expect("window opens")
+    });
+
+    cx.update(|cx| view.update(cx, |view, cx| view.on_open(cx)));
+    let started = std::time::Instant::now();
+    while cx.update(|cx| view.read(cx).vault_busy) && started.elapsed().as_secs() < 10 {
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    cx.run_until_parked();
+    assert_eq!(fake.started(), 1, "the check asked Vault");
+    assert!(
+        cx.update(|cx| {
+            view.read(cx)
+                .vault_state
+                .as_ref()
+                .is_some_and(|s| s.status == VaultLoginsStatus::Unavailable)
+        }),
+        "captures unavailable status"
+    );
+    assert_eq!(
+        cx.update(|cx| view.read(cx).vault_description()),
+        "Vault is unavailable on this Mac. Open or update Vault and try again."
+    );
+    assert!(vault_check_enabled(cx, &view), "button works again");
 }
 
 #[gpui_kit::test]

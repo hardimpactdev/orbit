@@ -1,0 +1,4 @@
+interface:
+  display_name: "CI Expert"
+  short_description: "Audit, speed up, and harden monorepo CI, merge queues, runners, and flaky tests"
+  default_prompt: "Use $ci-expert to audit and improve our CI pipeline, merge queue, runner setup, or flaky checks."

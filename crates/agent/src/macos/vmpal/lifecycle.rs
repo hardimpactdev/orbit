@@ -28,7 +28,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-use super::cli::{GUEST_CONN_PORT, VmpalCommand};
+use super::cli::{DisplayPreset, GUEST_CONN_PORT, VmpalCommand};
 use super::done;
 use super::git::{FirstCheckout, Origin, apply_guest_bundle, prepare_host_bundle};
 use super::guest::{
@@ -68,12 +68,59 @@ const CONN_READY_TIMEOUT: Duration = Duration::from_secs(60);
 /// and generates its own environment id and signing keys. `$1` is the job label and `$2` the state folder.
 ///
 /// Every clone of a template starts with the template's state, so two clones would share one environment id and the
-/// Gateway's unique constraint would refuse the second. Removing the folder detaches the running server's open files,
-/// and `kickstart -k` then kills that server and starts a new one on the empty `0700` folder.
+/// Gateway's unique constraint would refuse the second. Unload the model.env watcher first so its
+/// pending kickstart cannot kill the new server. Re-registering the server clears launchd's throttle.
 const CONN_RESTART_SCRIPT: &str = r#"set -eu
-/bin/rm -rf -- "$2"
-/bin/mkdir -p -m 0700 -- "$2"
-exec /bin/launchctl kickstart -k "gui/$(/usr/bin/id -u)/$1""#;
+label=$1
+state=$2
+uid=$(/usr/bin/id -u)
+domain="gui/$uid"
+home=${HOME:-$(cd ~ && pwd)}
+plist="$home/Library/LaunchAgents/$label.plist"
+reload_label="${label}-reload"
+reload_plist="$home/Library/LaunchAgents/$reload_label.plist"
+
+loaded() { /bin/launchctl print "$domain/$1" >/dev/null 2>&1; }
+unload() {
+    /bin/launchctl bootout "$domain/$1" >/dev/null 2>&1 || true
+    tries=$2
+    while loaded "$1"; do
+        [ "$tries" -gt 0 ] || return 1
+        /bin/sleep 0.05
+        tries=$((tries - 1))
+    done
+}
+bootstrap() {
+    tries=20
+    while [ "$tries" -gt 0 ]; do
+        /bin/launchctl bootstrap "$domain" "$1" 2>/dev/null && return 0
+        /bin/sleep 0.05
+        tries=$((tries - 1))
+    done
+    /bin/launchctl bootstrap "$domain" "$1"
+}
+
+reload_was_loaded=0
+if [ -f "$plist" ]; then
+    if [ -f "$reload_plist" ] && loaded "$reload_label"; then
+        reload_was_loaded=1
+        unload "$reload_label" 60 || { echo "Conn reload job still loaded" >&2; exit 1; }
+    fi
+    unload "$label" 100 || true
+fi
+/bin/rm -rf -- "$state"
+/bin/mkdir -p -m 0700 -- "$state"
+if [ ! -f "$plist" ]; then
+    exec /bin/launchctl kickstart -k "$domain/$label"
+elif loaded "$label"; then
+    /bin/launchctl kickstart -k "$domain/$label"
+else
+    bootstrap "$plist"
+    /bin/launchctl kickstart "$domain/$label"
+fi
+if [ "$reload_was_loaded" = 1 ]; then
+    bootstrap "$reload_plist" || true
+fi"#;
 
 /// Waits up to `$2` seconds for the guest's Conn Server to answer its environment document at `$1`, and prints it.
 const CONN_READY_SCRIPT: &str = r#"
@@ -307,9 +354,11 @@ pub(crate) fn create(
     checked(host, &clone).map_err(|e| rollback(failed("clone", e)))?;
     phases["clone"] = done(started.elapsed());
     let started = Instant::now();
+    // A task VM's display matches the Conn screen view's default size, so the streamed desktop needs no scaling.
     let configure = VmpalCommand::Configure {
         name: name.clone(),
         host_port,
+        display: Some(DisplayPreset::Retina1440x900),
     };
     checked(host, &configure).map_err(|e| rollback(failed("network", e)))?;
     phases["network"] = done(started.elapsed());
@@ -450,7 +499,7 @@ fn start_guest(
 }
 
 fn conn_phase(name: &str, restart: Duration, ready: Duration) -> Value {
-    tracing::debug!(
+    tracing::info!(
         vm = name,
         restart_ms = restart.as_millis(),
         ready_ms = ready.as_millis(),
@@ -593,7 +642,7 @@ fn restart_conn(host: &dyn Host, name: &str) -> Result<(), String> {
             name,
             DELIVERY_TIMEOUT,
             &[
-                "/bin/bash",
+                "/bin/sh",
                 "-c",
                 CONN_RESTART_SCRIPT,
                 "orbit-guest",
@@ -1194,8 +1243,11 @@ mod tests {
         assert_skipped(&host, &["checkout --quiet", "project add"]);
         assert!(host.has_vm("orbit-task-7"));
         assert!(host.has_vm("mac-base"));
-        let forward = host.runs.borrow()[2].args();
-        assert_eq!(forward.last().map(String::as_str), Some("41000:3773"));
+        let set = host.runs.borrow()[2].args();
+        assert_eq!(
+            set[set.len() - 4..],
+            ["--forward", "41000:3773", "--display", "1440x900@2x"]
+        );
     }
 
     #[test]
@@ -1391,7 +1443,7 @@ mod tests {
             .iter()
             .find(|c| c[2].contains("kickstart"))
             .unwrap();
-        assert_eq!(restart[..2], ["/bin/bash", "-c"]);
+        assert_eq!(restart[..2], ["/bin/sh", "-c"]);
         assert_eq!(restart[4], "com.nckrtl.conn-server");
         assert!(position(&host, ".codex/config.toml") < position(&host, "kickstart"));
         let ready = commands.iter().find(|c| c[2].contains("curl")).unwrap();
@@ -1469,6 +1521,115 @@ mod tests {
         assert!(host.runs.borrow().is_empty());
     }
 
+    fn restart_trace(plists: &[&str], fail_once: bool) -> String {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let agents = root.join("Library/LaunchAgents");
+        fs::create_dir_all(&agents).unwrap();
+        for label in plists {
+            fs::write(agents.join(format!("{label}.plist")), "").unwrap();
+            fs::write(root.join(label), "").unwrap();
+        }
+        let state = root.join("conn state");
+        fs::create_dir(&state).unwrap();
+        fs::write(state.join("old"), "").unwrap();
+        if fail_once {
+            fs::write(root.join("fail-once"), "").unwrap();
+        }
+        // Keep each job visible for one poll after bootout. Check the old state at
+        // removal and the new state at startup, even for calls with redirected output.
+        fs::write(
+            root.join("launchctl"),
+            r#"set -eu
+job=${2#gui/501/}
+case "$1" in
+    print)
+        if [ -f "$job.pending" ]; then
+            [ -f "$STATE/old" ] || echo "early reset" >>trace
+            echo "unload $job" >>trace
+            rm "$job" "$job.pending"
+            exit 0
+        fi
+        [ -f "$job" ];;
+    bootout)
+        echo "$*" >>trace
+        : >"$job.pending";;
+    bootstrap)
+        [ "$2" = gui/501 ] && [ -f "$3" ] || exit 2
+        echo "bootstrap ${3##*/}" >>trace
+        if [ -f fail-once ]; then rm fail-once; exit 5; fi;;
+    kickstart) echo "$*" >>trace;;
+    *) exit 2;;
+esac
+if [ "$1" = bootstrap ] || [ "$1" = kickstart ]; then
+    [ -d "$STATE" ] && [ ! -e "$STATE/old" ] || echo "late reset" >>trace
+fi"#,
+        )
+        .unwrap();
+        let script = CONN_RESTART_SCRIPT
+            .replace("/bin/launchctl", "/bin/sh ./launchctl")
+            .replace("/usr/bin/id -u", "echo 501")
+            .replace("/bin/sleep 0.05", "echo sleep >>trace");
+        let mut shell = if plists.is_empty() {
+            // macOS sh expands ~ without HOME. Linux dash leaves it literal.
+            let mut bash = std::process::Command::new("/bin/bash");
+            bash.arg("--posix").env_remove("HOME");
+            bash
+        } else {
+            let mut sh = std::process::Command::new("/bin/sh");
+            sh.env("HOME", root);
+            sh
+        };
+        let output = shell
+            .current_dir(root)
+            .env("STATE", &state)
+            .args(["-c", &script, "orbit-guest", "server"])
+            .arg(&state)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            fs::metadata(state).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        fs::read_to_string(root.join("trace")).unwrap()
+    }
+
+    #[test]
+    fn restart_quiesces_and_restores_the_loaded_model_watcher() {
+        assert_eq!(
+            restart_trace(&["server", "server-reload"], false),
+            "bootout gui/501/server-reload\nunload server-reload\nsleep\n\
+             bootout gui/501/server\nunload server\nsleep\n\
+             bootstrap server.plist\nkickstart gui/501/server\nbootstrap server-reload.plist\n"
+        );
+    }
+
+    #[test]
+    fn restart_without_watcher_starts_the_server_without_killing_it() {
+        assert_eq!(
+            restart_trace(&["server"], false),
+            "bootout gui/501/server\nunload server\nsleep\n\
+             bootstrap server.plist\nkickstart gui/501/server\n"
+        );
+    }
+
+    #[test]
+    fn restart_retries_bootstrap_during_teardown() {
+        assert_eq!(
+            restart_trace(&["server"], true),
+            "bootout gui/501/server\nunload server\nsleep\n\
+             bootstrap server.plist\nsleep\nbootstrap server.plist\nkickstart gui/501/server\n"
+        );
+    }
+
+    #[test]
+    fn restart_without_home_or_a_standard_plist_replaces_the_running_server() {
+        assert_eq!(restart_trace(&[], false), "kickstart -k gui/501/server\n");
+    }
+
     #[test]
     fn conn_server_restarts_on_a_fresh_private_state_folder_before_it_is_read() {
         let host = FakeHost::with_template("mac-base");
@@ -1483,11 +1644,7 @@ mod tests {
             restart[4..],
             ["com.nckrtl.conn-server", "/opt/conn-server/state"]
         );
-        let script = restart[2].as_str();
-        let at = |needle: &str| script.find(needle).unwrap_or_else(|| panic!("no {needle}"));
-        assert!(at(r#"/bin/rm -rf -- "$2""#) < at(r#"/bin/mkdir -p -m 0700 -- "$2""#));
-        assert!(at(r#"/bin/mkdir -p -m 0700 -- "$2""#) < at("launchctl kickstart -k"));
-        assert!(script.starts_with("set -eu"));
+        assert_eq!(restart[2], CONN_RESTART_SCRIPT);
         // The server restarts before readiness is awaited and before the environment id is read.
         assert!(position(&host, "kickstart") < position(&host, "/usr/bin/curl"));
         assert!(position(&host, "/usr/bin/curl") < position(&host, "project add"));

@@ -120,11 +120,27 @@ pub struct Identity {
 pub(super) const IDENTITY: &str = r#"rt=/opt/orbit-runtime/current
 echo "system $(systemctl is-system-running 2>/dev/null)"
 echo "runtime_id $(readlink "$rt")"
-for f in orbit-gateway nats-server; do echo "current_$f $(sha256sum "$rt/bin/$f" 2>/dev/null | cut -d' ' -f1)"; done
 for u in orbit-gateway nats-server; do
+  disk=$rt/bin/$u
+  # Hash the same open file whose inode we compare, even across a rename.
+  key= digest=
+  {
+    key=$(stat -Lc '%d:%i' /proc/self/fd/3) || key=
+    digest=$(sha256sum <&3 | cut -d' ' -f1)
+  } 2>/dev/null 3< "$disk"
+  echo "current_$u $digest"
   echo "state_$u $(systemctl show --value -p ActiveState "$u.service" 2>/dev/null)"
   pid=$(systemctl show --value -p MainPID "$u.service" 2>/dev/null)
-  [ "${pid:-0}" -gt 0 ] && echo "running_$u $(sha256sum "/proc/$pid/exe" 2>/dev/null | cut -d' ' -f1)"
+  [ "${pid:-0}" -gt 0 ] || continue
+  exe=/proc/$pid/exe
+  if [ -n "$key" ] && [ -n "$digest" ] &&
+     link=$(readlink "$exe") && [ "$link" = "${link% (deleted)}" ] &&
+     live=$(stat -Lc '%d:%i' "$exe" 2>/dev/null) && [ "$live" = "$key" ] &&
+     current=$(stat -Lc '%d:%i' "$disk" 2>/dev/null) && [ "$current" = "$key" ]; then
+    echo "running_$u $digest"
+  else
+    echo "running_$u $(sha256sum "$exe" 2>/dev/null | cut -d' ' -f1)"
+  fi
 done
 echo "agent $(sha256sum /opt/orbit-agent/current/bin/orbit-agent 2>/dev/null | cut -d' ' -f1)"
 true
@@ -275,7 +291,12 @@ pub(super) fn ensure(
             notes,
         ));
     }
-    let target = release_digests(sh);
+    // VERSION and interrupted publishes take precedence over the planner.
+    let digests = std::cell::OnceCell::new();
+    if found.pending.is_some() || (consistent && found.version == Some(commit)) {
+        digests.get_or_init(|| release_digests(sh));
+    }
+    let target = digests.get().and_then(Option::as_ref);
     // A publish of this commit that completed but was never proved (a later check failed): the guest holds and runs
     // exactly the pending binaries, so it stays, under the sources the publish used.
     if consistent
@@ -292,7 +313,7 @@ pub(super) fn ensure(
         ));
     }
     if consistent && found.version == Some(commit) {
-        if target.as_ref() == Some(&(id.gateway.clone(), id.agent.clone())) {
+        if target == Some(&(id.gateway.clone(), id.agent.clone())) {
             let v = Built::Version {
                 commit: commit.to_owned(),
             };
@@ -305,7 +326,7 @@ pub(super) fn ensure(
     }
     // An unfinished publish of this commit whose binaries are still in place: publish them again.
     if let Some(p) = found.pending.filter(|p| p.commit == commit)
-        && target.as_ref() == Some(&(p.gateway_sha256.clone(), p.agent_sha256.clone()))
+        && target == Some(&(p.gateway_sha256.clone(), p.agent_sha256.clone()))
     {
         notes.push("an unfinished publish of the commit runs again".into());
         return publish(sh, budget, pending_path, p, notes);
@@ -345,6 +366,7 @@ pub(super) fn ensure(
         }
     }
 
+    let target = digests.get_or_init(|| release_digests(sh));
     let build = Built::Build {
         commit: commit.to_owned(),
     };
@@ -448,7 +470,8 @@ fn publish(
 ) -> Result<Runtime, ActionError> {
     tool(sh, RUNTIME_REFRESH, "runtime")?;
     let text = serde_json::to_string(&pending).map_err(|e| unhealthy("runtime", e))?;
-    super::write(sh, pending_path, &text).map_err(|e| unhealthy("runtime", e))?;
+    sh.outer(30, &["sh", "-c", super::PERSIST, "sh", pending_path, &text])
+        .map_err(|e| unhealthy("runtime", e))?;
     let secs = budget.secs(sh, budget::REFRESH, "runtime")?;
     sh.outer(secs, &[RUNTIME_REFRESH])
         .map_err(|e| unhealthy("runtime", e))?;

@@ -1,6 +1,37 @@
 export interface ConnPanelBridgeConfig {
   url: string;
   token: string;
+  /**
+   * How the panel reaches its host. `loopback` (default) is the Mac Station bridge at `url` with
+   * `token`: `/conn/rpc`, `/api/send`, `/conn/host-action` and `/conn/events`. `webkit` is the
+   * iPhone `window.webkit.messageHandlers.connPanel` handler, which relays only Hub `api.send`
+   * requests; it has no URL and no token, and nothing is injected into the page.
+   */
+  transport?: "loopback" | "webkit";
+}
+
+/** One request to the iPhone `connPanel` message handler (`PanelBridge.swift`). */
+export interface WebKitPanelRequest {
+  method: string;
+  url: string;
+  headers?: Record<string, string>;
+  body?: string;
+  bodyBase64?: string;
+  timeoutMs?: number;
+}
+
+/** The iPhone `connPanel` handler's reply. `text` is present when the body is UTF-8. */
+export interface WebKitPanelResponse {
+  status: number;
+  statusText: string;
+  headers: Record<string, string>;
+  bodyBase64: string;
+  text?: string;
+  truncated: boolean;
+}
+
+export interface WebKitMessageHandler {
+  postMessage: (message: unknown) => Promise<unknown> | unknown;
 }
 
 export interface ConnPanelTheme {
@@ -24,6 +55,11 @@ export interface WebMcpTool {
 }
 
 declare global {
+  interface Window {
+    webkit?: {
+      messageHandlers?: Record<string, WebKitMessageHandler | undefined>;
+    };
+  }
   interface Navigator {
     modelContext?: {
       provideContext?: (options: { tools: WebMcpTool[] }) => void;

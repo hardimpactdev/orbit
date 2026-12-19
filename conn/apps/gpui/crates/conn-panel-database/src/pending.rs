@@ -43,10 +43,9 @@ impl PendingQueries {
         self.vault_load
     }
 
-    /// No Vault load is coming (none installed): every earlier one is stale.
-    pub(super) fn end_vault_loads(&mut self) {
-        self.vault_load = self.vault_load.wrapping_add(1);
-        self.vault_loading = false;
+    /// Whether a Vault load is still waiting for its answer.
+    pub(super) fn vault_loading(&self) -> bool {
+        self.vault_loading
     }
 
     /// The load `token` answered. `false` when a newer load started since: drop its answer.
@@ -139,12 +138,7 @@ mod tests {
         assert_eq!(pending.take(Some(&a), true), None, "still loading");
         assert!(pending.finish_vault_load(second));
         assert_eq!(pending.take(Some(&a), true).as_deref(), Some("select 2"));
-        // No Vault: an answer from before is stale and nothing waits on it.
-        let _ = pending.queue(&a, "select 3".into());
-        let stale = pending.begin_vault_load();
-        pending.end_vault_loads();
-        assert!(!pending.finish_vault_load(stale));
-        assert_eq!(pending.take(Some(&a), true).as_deref(), Some("select 3"));
+        assert!(!pending.vault_loading());
     }
 
     #[test]

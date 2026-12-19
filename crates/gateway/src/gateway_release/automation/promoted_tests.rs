@@ -1,0 +1,424 @@
+use chrono::TimeZone as _;
+use laravel::Application;
+use orbit_gateway_core::release_storage::promotion::{self, NewPromotion};
+use orbit_gateway_projects::github::release::baseline::VARIABLE_PERMISSION_MESSAGE;
+use orbit_gateway_projects::github::release::manifest::{
+    COMPONENTS, Origin, RunFacts, SourceFacts, canonical, sha256_hex,
+};
+use serde_json::{Map, Value, json};
+
+use super::*;
+
+const REPO: &str = "hardimpactdev/orbit";
+/// The promoted release's source commit.
+pub(crate) const SOURCE: &str = "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1";
+/// An earlier commit whose builds the release carries.
+pub(crate) const OLDER: &str = "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0";
+/// What the Hub runs.
+const RUNNING: &str = "9999999999999999999999999999999999999999";
+/// An independent newer green commit on main that was never promoted.
+const NEWER_GREEN: &str = "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2";
+
+fn at(minute: u32) -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 19, 12, minute, 0)
+        .single()
+        .unwrap()
+}
+
+fn entry(name: &str, built_at: &str) -> Value {
+    let (_, component, platform) = COMPONENTS.iter().find(|(id, ..)| *id == name).unwrap();
+    let sha = sha256_hex(format!("{name}-{built_at}").as_bytes());
+    let mut build = json!({"source_commit": built_at, "run_id": 100, "run_attempt": 1});
+    if name == STATION_LINUX {
+        build["workflow"] = json!(".github/workflows/station-linux.yml");
+    }
+    json!({
+        "component": component, "platform": platform, "version": "1.0.1",
+        "ref": format!("https://github.com/{REPO}/releases/download/builds-main/{name}@sha256:{sha}"),
+        "sha256": sha, "build": build,
+    })
+}
+
+/// A promoted manifest: the Hub, the Linux Technician and Station rebuilt at [`SOURCE`], everything
+/// else carried from [`OLDER`], and the iPhone app pending.
+pub(crate) fn promoted_manifest() -> Vec<u8> {
+    let rebuilt = [HUB, TECHNICIAN_LINUX, STATION_LINUX];
+    let artifacts: Map<String, Value> = COMPONENTS
+        .iter()
+        .map(|(name, ..)| {
+            let built_at = if rebuilt.contains(name) {
+                SOURCE
+            } else {
+                OLDER
+            };
+            ((*name).to_owned(), entry(name, built_at))
+        })
+        .collect();
+    canonical(&json!({
+        "schema": manifest::MANIFEST_SCHEMA, "outcome": "candidate", "version": "1.0.1",
+        "source_commit": SOURCE, "source_tree": "d".repeat(40), "bootstrap": true, "previous": null,
+        "recipe": {"revision": SOURCE, "path": manifest::RECIPE, "sha256": "e".repeat(64)},
+        "artifacts": artifacts,
+        "pending": {"commander-ios-arm64": {"reason": "private-apple-build", "since_commit": SOURCE}},
+        "provenance": {"repository": REPO, "workflow": manifest::CANDIDATE_WORKFLOW, "run_id": 100, "run_attempt": 1},
+        "evidence_sha256": "f".repeat(64),
+    }))
+}
+
+pub(crate) async fn store(bytes: &[u8]) -> String {
+    let evidence = b"{}\n";
+    let sha256 = sha256_hex(bytes);
+    promotion::promote(
+        &NewPromotion {
+            manifest: bytes,
+            sha256: &sha256,
+            evidence,
+            evidence_sha256: &sha256_hex(evidence),
+            version: "1.0.1",
+            source_commit: SOURCE,
+            previous_sha256: None,
+        },
+        at(0),
+    )
+    .await
+    .unwrap();
+    sha256
+}
+
+fn hub_digest(release: &PromotedRelease) -> String {
+    release.artifact(HUB).unwrap().sha256.clone()
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn without_a_promotion_consumers_keep_their_latest_green_selection(_app: Application) {
+    assert_eq!(active_release().await.unwrap(), None);
+    assert_eq!(approved(HUB).await.unwrap(), None);
+    let selected = select(
+        HUB,
+        Some(RUNNING),
+        |_| false,
+        async || Ok(Some(NEWER_GREEN.to_owned())),
+        async |_, _| panic!("no ancestry check without a promotion"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(selected.as_deref(), Some(NEWER_GREEN));
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn an_active_promotion_overrides_independent_newer_green_builds(_app: Application) {
+    store(&promoted_manifest()).await;
+    let release = active_release().await.unwrap().unwrap();
+    assert_eq!(release.approved_commit(HUB), Some(SOURCE));
+    assert_eq!(approved(DNS).await.unwrap().unwrap().built_at, OLDER);
+    assert!(!hub_digest(&release).is_empty());
+
+    for artifact in [HUB, TECHNICIAN_LINUX, STATION_LINUX] {
+        // The approved build, never the newer green one: latest green is not even consulted.
+        let selected = select(
+            artifact,
+            Some(RUNNING),
+            |_| false,
+            async || panic!("latest green must not be consulted once promoted"),
+            async |head, base| {
+                assert_eq!((head.as_str(), base.as_str()), (SOURCE, RUNNING));
+                Ok(true)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(selected.as_deref(), Some(SOURCE), "{artifact}");
+    }
+
+    let never_green = async || -> github::Result<Option<String>> { panic!("latest green") };
+    // Already running the approved build: nothing to do.
+    let same = select(
+        HUB,
+        Some(SOURCE),
+        |_| false,
+        never_green,
+        async |_, _| panic!("no check"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(same, None);
+    // Running something the approved build does not advance (newer, or on another line): keep it.
+    let behind = select(
+        HUB,
+        Some(NEWER_GREEN),
+        |_| false,
+        never_green,
+        async |_, _| Ok(false),
+    )
+    .await
+    .unwrap();
+    assert_eq!(behind, None);
+    // An approved Gateway release that already failed is not retried.
+    let failed = select(
+        HUB,
+        Some(RUNNING),
+        |sha| sha == SOURCE,
+        never_green,
+        async |_, _| Ok(true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(failed, None);
+    // Nothing running yet (Technician bootstrap): the approved build.
+    let first = select(
+        TECHNICIAN_LINUX,
+        None,
+        |_| false,
+        never_green,
+        async |_, _| panic!("no check"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first.as_deref(), Some(SOURCE));
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn pending_entries_are_consumed_as_the_carried_build_never_the_candidate(_app: Application) {
+    store(&promoted_manifest()).await;
+    let ios = approved("commander-ios-arm64").await.unwrap().unwrap();
+    assert_eq!(ios.origin, Origin::Pending);
+    assert_eq!(
+        ios.built_at, OLDER,
+        "a pending entry is the promoted build, not one of {SOURCE}"
+    );
+    let desktop = approved("commander-darwin-arm64").await.unwrap().unwrap();
+    assert_eq!(
+        (desktop.origin, desktop.built_at.as_str()),
+        (Origin::Carried, OLDER)
+    );
+    assert_eq!(approved(HUB).await.unwrap().unwrap().origin, Origin::Built);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn an_unreadable_promotion_fails_closed_without_latest_green(_app: Application) {
+    // A stored active manifest that is not a complete production manifest (missing carried artifact).
+    let mut value: Value = serde_json::from_slice(&promoted_manifest()).unwrap();
+    value["artifacts"].as_object_mut().unwrap().remove(DNS);
+    store(&canonical(&value)).await;
+    assert!(active_release().await.is_err());
+    assert!(approved(DNS).await.is_err());
+    let selected = select(
+        DNS,
+        Some(RUNNING),
+        |_| false,
+        async || panic!("an unreadable promotion never falls back to latest green"),
+        async |_, _| panic!("no ancestry check"),
+    )
+    .await;
+    assert_eq!(selected, Err(github::GitHubError::Unavailable));
+}
+
+fn facts() -> SourceFacts {
+    SourceFacts {
+        source_tree: "d".repeat(40),
+        source_on_branch: true,
+        required_check_passed: true,
+        recipe_at_source: Some("e".repeat(64)),
+        recipe_revision_is_ancestor: true,
+        predecessor_is_ancestor: Some(true),
+        run: RunFacts {
+            id: 101,
+            run_attempt: 1,
+            path: manifest::CANDIDATE_WORKFLOW.into(),
+            event: "push".into(),
+            head_branch: Some("main".into()),
+            head_sha: NEWER_GREEN.into(),
+            status: Some("completed".into()),
+            conclusion: Some("success".into()),
+            repository: REPO.into(),
+        },
+        external_runs: std::collections::BTreeMap::new(),
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_rejected_candidate_leaves_the_active_promotion_unchanged(_app: Application) {
+    let promoted = promoted_manifest();
+    let digest = store(&promoted).await;
+    let before = promotion::active().await.unwrap().unwrap();
+    let trust = Trust {
+        repository: REPO.into(),
+        workflow: manifest::CANDIDATE_WORKFLOW.into(),
+        branch: "main".into(),
+    };
+    // A candidate whose newer green Hub replaced the promoted entry without a build of its own, and a
+    // tampered one: both refused by the verifier, so the store is never asked.
+    let mut value: Value = serde_json::from_slice(&promoted).unwrap();
+    value["source_commit"] = json!(NEWER_GREEN);
+    value["bootstrap"] = json!(false);
+    value["artifacts"][HUB] = entry(HUB, NEWER_GREEN);
+    let candidate = canonical(&value);
+    let mut tampered = candidate.clone();
+    tampered.insert(1, b' ');
+    for bytes in [candidate, tampered] {
+        let refused = promote_verified(
+            Inputs {
+                candidate: &bytes,
+                evidence: b"{}\n",
+                promoted: Some(&promoted),
+                trust: &trust,
+                facts: &facts(),
+            },
+            at(5),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(refused, PromoteError::Refused(_)), "{refused}");
+        assert_eq!(promotion::active().await.unwrap().unwrap(), before);
+        assert_eq!(promotion::stored(&sha256_hex(&bytes)).await.unwrap(), None);
+    }
+    assert_eq!(before.active_sha256, digest);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn baseline_publication_writes_the_variable_only_after_the_asset(_app: Application) {
+    assert_eq!(
+        publish_baseline_with(
+            async |_, _| panic!("no promotion, nothing to upload"),
+            async |_| panic!("no promotion, no variable"),
+            at(1),
+        )
+        .await,
+        None
+    );
+    let bytes = promoted_manifest();
+    let digest = store(&bytes).await;
+
+    // A failed upload never reaches the variable.
+    let failed = publish_baseline_with(
+        async |d, b| {
+            assert_eq!(
+                (d.as_str(), b.as_slice()),
+                (digest.as_str(), bytes.as_slice())
+            );
+            Err(BaselineError::Asset("GitHub answered 502".into()))
+        },
+        async |_| panic!("the variable must not advance before the asset is uploaded"),
+        at(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(failed.asset_published_at, None);
+    assert_eq!(
+        failed.attention_code.as_deref(),
+        Some("release_promotion.asset_unavailable")
+    );
+    assert!(failed.in_flight());
+
+    // The asset uploads; the installation has not approved the Variables permission yet.
+    let refused = publish_baseline_with(
+        async |_, _| Ok(()),
+        async |_| {
+            Err(BaselineError::VariablePermission(
+                VARIABLE_PERMISSION_MESSAGE.into(),
+            ))
+        },
+        at(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(refused.asset_published_at, Some(at(2)));
+    assert_eq!(
+        refused.attention_code.as_deref(),
+        Some("release_promotion.github_permission_required")
+    );
+    assert!(
+        refused
+            .attention_message
+            .as_deref()
+            .is_some_and(|m| m.contains("Variables (write)"))
+    );
+    assert!(refused.in_flight(), "the promotion stays ready for retry");
+    assert_eq!(
+        promotion::active().await.unwrap().unwrap().active_sha256,
+        digest
+    );
+
+    // After approval: only the variable is retried; the uploaded asset is kept.
+    let published = publish_baseline_with(
+        async |_, _| panic!("the uploaded asset is not uploaded again"),
+        async |d| {
+            assert_eq!(d, digest);
+            Ok(())
+        },
+        at(3),
+    )
+    .await
+    .unwrap();
+    assert!(published.published());
+    assert_eq!(published.attention_code, None);
+    assert_eq!(published.asset_published_at, Some(at(2)));
+
+    // Published: nothing more to do.
+    let again = publish_baseline_with(
+        async |_, _| panic!("published"),
+        async |_| panic!("published"),
+        at(4),
+    )
+    .await
+    .unwrap();
+    assert!(again.published());
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn the_hub_gateway_release_refuses_a_binary_that_is_not_the_promoted_digest(
+    _app: Application,
+) {
+    let tampered = "0".repeat(64);
+    // Before the first promotion there is nothing to compare.
+    crate::gateway_release::check_promoted_gateway(SOURCE, &tampered)
+        .await
+        .unwrap();
+
+    store(&promoted_manifest()).await;
+    let release = active_release().await.unwrap().unwrap();
+    let promoted = hub_digest(&release);
+    crate::gateway_release::check_promoted_gateway(SOURCE, &promoted)
+        .await
+        .unwrap();
+    let refused = crate::gateway_release::check_promoted_gateway(SOURCE, &tampered)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains(DIGEST_MISMATCH), "{refused}");
+    assert!(refused.contains(&promoted), "{refused}");
+    // Another commit (a manual deploy) is not the promoted entry and is not compared.
+    crate::gateway_release::check_promoted_gateway(NEWER_GREEN, &tampered)
+        .await
+        .unwrap();
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn the_fleet_linux_technician_pin_refuses_a_digest_that_is_not_the_promoted_one(
+    _app: Application,
+) {
+    let origin =
+        orbit_gateway_core::release_assets::AssetOrigin::parse("https://gateway.example").unwrap();
+    store(&promoted_manifest()).await;
+    let promoted = approved(TECHNICIAN_LINUX).await.unwrap().unwrap();
+    assert_eq!(promoted.built_at, SOURCE);
+
+    let pin = crate::gateway_release::agent_assets::promoted_linux_pin(
+        &origin,
+        SOURCE,
+        promoted.sha256.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pin.sha256, promoted.sha256);
+
+    let refused =
+        crate::gateway_release::agent_assets::promoted_linux_pin(&origin, SOURCE, "0".repeat(64))
+            .await
+            .unwrap_err();
+    assert_eq!(refused.code, DIGEST_MISMATCH);
+    // A pin for another commit is not the promoted entry and is not compared here.
+    crate::gateway_release::agent_assets::promoted_linux_pin(&origin, OLDER, "0".repeat(64))
+        .await
+        .unwrap();
+}

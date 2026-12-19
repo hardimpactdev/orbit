@@ -18,7 +18,8 @@ use std::io::Read as _;
 use std::sync::{Arc, Mutex};
 
 use conn_desktop::vault::{
-    PASSKEY_OPTIONS_MAX_BYTES, PASSKEY_URL_MAX_BYTES, PasskeyError, PasskeyMode, https_origin,
+    PASSKEY_OPTIONS_MAX_BYTES, PASSKEY_URL_MAX_BYTES, PasskeyError, PasskeyMode, VaultClient,
+    https_origin,
 };
 
 const SHIM: &str = include_str!("browser_passkeys.js");
@@ -222,20 +223,42 @@ impl PasskeyGate {
     }
 }
 
-/// Tests never reach Vault. The `publicKey` of the options says what this stand-in does: `hang`
-/// never answers, `error` answers with that error name, and anything else yields a credential
-/// that names the mode and the URL Vault was given.
+/// The Vault client that runs ceremonies: the installed Vault app.
+#[cfg(not(any(test, feature = "test-support")))]
+pub(super) fn vault_client() -> VaultClient {
+    VaultClient::new()
+}
+
+/// Tests never reach Vault: the real client talks to [`stub_vault`] instead.
 #[cfg(any(test, feature = "test-support"))]
-pub(super) async fn stub_vault(request: &Admitted) -> Result<String, PasskeyError> {
-    let options: serde_json::Value = serde_json::from_str(&request.options).unwrap_or_default();
-    let key = &options["publicKey"];
-    if key.get("hang").is_some() {
-        std::future::pending::<()>().await;
-    }
-    if let Some(name) = key["error"].as_str() {
-        return Err(PasskeyError::from_name(name));
-    }
-    Ok(serde_json::json!({"mode": request.mode.as_str(), "url": request.url}).to_string())
+pub(super) fn vault_client() -> VaultClient {
+    VaultClient::with_transport(stub_vault())
+}
+
+/// A stand-in Vault. The `publicKey` of the request's options says what it does: `hang` never
+/// answers, `error` answers with that error name, and anything else yields a credential that
+/// names the mode and the URL Vault was given.
+#[cfg(any(test, feature = "test-support"))]
+pub(super) fn stub_vault() -> conn_desktop::vault::fake::FakeVault {
+    use conn_desktop::vault::fake::{FakeReply, FakeVault};
+    use serde_json::{Value, json};
+    FakeVault::new(|request| {
+        let options: Value = request["options"]
+            .as_str()
+            .and_then(|options| serde_json::from_str(options).ok())
+            .unwrap_or_default();
+        let key = &options["publicKey"];
+        if key.get("hang").is_some() {
+            return FakeReply::Hang;
+        }
+        FakeReply::Json(match key["error"].as_str() {
+            Some(name) => json!({"status": "error", "error": name}),
+            None => json!({
+                "status": "ok",
+                "passkey": json!({"mode": request["mode"], "url": request["url"]}).to_string(),
+            }),
+        })
+    })
 }
 
 #[cfg(test)]
@@ -244,6 +267,54 @@ mod tests {
 
     const URL: &str = "https://example.com/login";
     const OPTIONS: &str = r#"{"publicKey":{}}"#;
+
+    /// Ceremonies in tests go through the real `VaultClient`; only the transport is a stand-in.
+    #[tokio::test]
+    async fn ceremonies_run_through_the_vault_client_and_its_transport() {
+        let vault = stub_vault();
+        let client = VaultClient::with_transport(vault.clone());
+        let credential = client
+            .passkey(PasskeyMode::Create, URL, OPTIONS, None)
+            .await
+            .expect("the stand-in answers");
+        let credential: serde_json::Value =
+            serde_json::from_str(&credential).expect("a JSON credential");
+        assert_eq!(credential["mode"], "passkey-create");
+        assert_eq!(credential["url"], URL);
+
+        let refused = client
+            .passkey(
+                PasskeyMode::Get,
+                URL,
+                r#"{"publicKey":{"error":"InvalidStateError"}}"#,
+                None,
+            )
+            .await;
+        assert_eq!(refused, Err(PasskeyError::InvalidState));
+
+        // Aborting the ceremony task, as `PasskeyGate::cancel` does, ends the exchange.
+        let hanging = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .passkey(
+                        PasskeyMode::Get,
+                        URL,
+                        r#"{"publicKey":{"hang":true}}"#,
+                        None,
+                    )
+                    .await
+            }
+        });
+        while vault.in_flight() == 0 {
+            tokio::task::yield_now().await;
+        }
+        hanging.abort();
+        assert!(hanging.await.is_err_and(|err| err.is_cancelled()));
+        assert_eq!(vault.in_flight(), 0, "the exchange ended with the task");
+        assert_eq!(vault.dropped(), 1);
+        assert_eq!(vault.settled(), 2);
+    }
 
     fn admit(gate: &mut PasskeyGate, id: &str) -> Result<Admitted, PasskeyError> {
         gate.admit(Some("tok"), URL, "tok", id, "passkey-get", OPTIONS)

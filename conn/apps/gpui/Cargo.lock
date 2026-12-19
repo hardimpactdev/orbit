@@ -1418,8 +1418,10 @@ name = "conn-desktop"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "conn-desktop",
  "conn-orbit",
  "conn-process",
+ "conn-vault-xpc",
  "nix",
  "reqwest",
  "security-framework",
@@ -1573,6 +1575,7 @@ dependencies = [
  "conn-state",
  "conn-theme",
  "conn-ui",
+ "conn-video",
  "futures",
  "gpui-kit",
  "image",
@@ -1590,8 +1593,10 @@ dependencies = [
  "conn-state",
  "conn-theme",
  "conn-ui",
+ "futures",
  "gpui-kit",
  "serde_json",
+ "similar",
 ]
 
 [[package]]
@@ -1638,7 +1643,6 @@ dependencies = [
  "libc",
  "serde_json",
  "tokio",
- "url",
 ]
 
 [[package]]
@@ -1748,6 +1752,19 @@ dependencies = [
  "image",
  "tokio",
 ]
+
+[[package]]
+name = "conn-vault-xpc"
+version = "0.1.0"
+dependencies = [
+ "conn-vault-xpc",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "conn-video"
+version = "0.1.0"
 
 [[package]]
 name = "conn-web"

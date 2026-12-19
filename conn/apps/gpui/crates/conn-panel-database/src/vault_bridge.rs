@@ -94,3 +94,67 @@ impl DatabaseCredentialResolver for VaultCredentialResolver {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use conn_desktop::vault::fake::{FakeReply, FakeVault};
+    use conn_desktop::vault::{TransportError, VaultClient};
+    use serde_json::json;
+
+    use super::*;
+
+    fn resolver(fake: &FakeVault) -> VaultCredentialResolver {
+        VaultCredentialResolver::new(VaultClient::with_transport(fake.clone()))
+    }
+
+    #[tokio::test]
+    async fn resolves_a_vault_item_into_a_connection_with_its_tunnel() {
+        let fake = FakeVault::new(|req| {
+            assert_eq!(req["mode"], "database-credential", "{req}");
+            assert_eq!(req["allowUnlock"], true, "{req}");
+            FakeReply::Json(json!({
+                "status": "ok",
+                "sshAgent": "/tmp/vault-agent.sock",
+                "database": {
+                    "id": req["itemID"], "name": "Production", "driver": "mysql",
+                    "host": "db.internal", "port": 3306, "database": "app",
+                    "username": "readonly", "password": "s3cr3t", "tls": "verify-ca",
+                    "sshHost": "bastion.example.com", "sshUser": "deploy",
+                },
+            }))
+        });
+        let resolved = resolver(&fake)
+            .resolve("item-7", true)
+            .await
+            .expect("Vault resolves the item");
+        assert_eq!(resolved.connection.driver, DatabaseDriver::Mysql);
+        assert_eq!(resolved.connection.host, "db.internal");
+        assert_eq!(resolved.connection.password, "s3cr3t");
+        assert_eq!(resolved.connection.vault_item_id, None);
+        assert_eq!(resolved.tls, Some(DatabaseTls::VerifyCa));
+        let ssh = resolved.connection.ssh.as_ref().expect("an SSH tunnel");
+        assert_eq!(ssh.host, "bastion.example.com");
+        assert_eq!(ssh.agent.as_deref(), Some("/tmp/vault-agent.sock"));
+        assert!(
+            !format!("{resolved:?}").contains("s3cr3t"),
+            "the password never prints"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_or_locked_vault_is_an_error_message() {
+        let unavailable = FakeVault::always(FakeReply::Fail(TransportError::Unavailable));
+        let message = resolver(&unavailable)
+            .resolve("item-7", false)
+            .await
+            .expect_err("no Vault");
+        assert!(message.contains("unavailable"), "{message}");
+
+        let locked = FakeVault::always(FakeReply::Json(json!({"status": "locked"})));
+        let message = resolver(&locked)
+            .resolve("item-7", false)
+            .await
+            .expect_err("locked");
+        assert!(message.contains("locked"), "{message}");
+    }
+}

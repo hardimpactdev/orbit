@@ -237,9 +237,16 @@ struct PanelProjectMenu: View {
 
 /// One registered panel, pushed from the Panels tab. When the registration disappears (disabled,
 /// changed Project need, profile unbound) the web view is dismantled, which revokes its bridge.
+///
+/// A pull request panel may hand its code to the native review (`openPullRequestCode`). The
+/// native view is pushed above this one: the web view, its document and its scroll position stay
+/// as they were, so Back returns to the same place in the panel.
 struct PanelHostView: View {
     let panelId: String
     @Bindable var model: PanelsModel
+    /// The workspace's store; a handoff opens on it or a linked environment it already holds.
+    var store: CoreStore?
+    @State private var codeHandoff: PullRequestCodeHandoff?
     @Environment(\.connTheme) private var theme
     @State private var loadState: PanelLoadState = .loading
     @State private var reloadToken = 0
@@ -251,7 +258,8 @@ struct PanelHostView: View {
                     PanelWebView(
                         panel: panel, profileId: profileId, send: model.send, reloadToken: reloadToken,
                         onState: { state in Task { @MainActor in loadState = state } },
-                        onRegistrationInvalid: { Task { await model.refresh() } }
+                        onRegistrationInvalid: { Task { await model.refresh() } },
+                        onPullRequestCode: store == nil ? nil : { @MainActor handoff in codeHandoff = handoff }
                     )
                     .ignoresSafeArea(edges: .bottom)
                     overlay
@@ -273,6 +281,9 @@ struct PanelHostView: View {
         .navigationBarTitleDisplayMode(.inline)
         .background(theme.background.ignoresSafeArea())
         .task { await model.refresh() }
+        .navigationDestination(item: $codeHandoff) { handoff in
+            PullRequestCodeHandoffView(store: store?.connectedStore(environmentId: handoff.environmentId), handoff: handoff)
+        }
     }
 
     @ViewBuilder

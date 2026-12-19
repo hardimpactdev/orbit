@@ -1095,6 +1095,11 @@ uint64_t uniffi_conn_ffi_fn_method_orbitcore_tasks_board(uint64_t ptr, RustBuffe
 uint64_t uniffi_conn_ffi_fn_method_orbitcore_wake_instance(uint64_t ptr, int64_t instance_id
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_WRITE_PROJECT_ICON
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_WRITE_PROJECT_ICON
+uint64_t uniffi_conn_ffi_fn_method_orbitcore_write_project_icon(uint64_t ptr, RustBuffer slug, RustBuffer icon, RustBuffer expected_icon_revision
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_PHONE_TASKS
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_PHONE_TASKS
 uint64_t uniffi_conn_ffi_fn_method_orbitcore_phone_tasks(uint64_t ptr
@@ -1215,6 +1220,11 @@ void uniffi_conn_ffi_fn_method_connsession_background(uint64_t ptr, RustCallStat
 void uniffi_conn_ffi_fn_method_connsession_close_thread(uint64_t ptr, RustBuffer thread_id, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_CONFIRMED_ACCOUNT
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_CONFIRMED_ACCOUNT
+RustBuffer uniffi_conn_ffi_fn_method_connsession_confirmed_account(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_CONNECT_ENVIRONMENT
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_CONNECT_ENVIRONMENT
 void uniffi_conn_ffi_fn_method_connsession_connect_environment(uint64_t ptr, RustBuffer environment_id, RustCallStatus *_Nonnull out_status
@@ -1228,6 +1238,11 @@ void uniffi_conn_ffi_fn_method_connsession_connect_primary_agent(uint64_t ptr, R
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_CORE
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_CORE
 RustBuffer uniffi_conn_ffi_fn_method_connsession_core(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_EDITABLE_PROJECT_ICONS
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_EDITABLE_PROJECT_ICONS
+RustBuffer uniffi_conn_ffi_fn_method_connsession_editable_project_icons(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_FOLLOW_ENVIRONMENT
@@ -1323,6 +1338,11 @@ RustBuffer uniffi_conn_ffi_fn_method_connsession_state(uint64_t ptr, RustCallSta
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_SUSPEND
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_SUSPEND
 void uniffi_conn_ffi_fn_method_connsession_suspend(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_WRITE_PROJECT_ICON
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_WRITE_PROJECT_ICON
+uint64_t uniffi_conn_ffi_fn_method_connsession_write_project_icon(uint64_t ptr, RustBuffer slug, RustBuffer icon, RustBuffer expected_icon_revision
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_CLONE_SESSIONLISTENER
@@ -1498,6 +1518,11 @@ RustBuffer uniffi_conn_ffi_fn_func_question_set_custom_answer(RustBuffer pending
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_QUESTION_TOGGLE_OPTION
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_QUESTION_TOGGLE_OPTION
 RustBuffer uniffi_conn_ffi_fn_func_question_toggle_option(RustBuffer pending, RustBuffer question_id, RustBuffer drafts, RustBuffer value, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_MAP_REVIEW_COORDINATES
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_MAP_REVIEW_COORDINATES
+RustBuffer uniffi_conn_ffi_fn_func_map_review_coordinates(RustBuffer patch, RustBuffer request, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_BUILTIN_THEMES
@@ -1923,6 +1948,12 @@ uint16_t uniffi_conn_ffi_checksum_func_question_set_custom_answer(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_QUESTION_TOGGLE_OPTION
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_QUESTION_TOGGLE_OPTION
 uint16_t uniffi_conn_ffi_checksum_func_question_toggle_option(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_MAP_REVIEW_COORDINATES
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_MAP_REVIEW_COORDINATES
+uint16_t uniffi_conn_ffi_checksum_func_map_review_coordinates(void
     
 );
 #endif
@@ -2562,6 +2593,12 @@ uint16_t uniffi_conn_ffi_checksum_method_orbitcore_wake_instance(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_WRITE_PROJECT_ICON
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_WRITE_PROJECT_ICON
+uint16_t uniffi_conn_ffi_checksum_method_orbitcore_write_project_icon(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_PHONE_TASKS
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_PHONE_TASKS
 uint16_t uniffi_conn_ffi_checksum_method_orbitcore_phone_tasks(void
@@ -2652,6 +2689,12 @@ uint16_t uniffi_conn_ffi_checksum_method_connsession_close_thread(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_CONFIRMED_ACCOUNT
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_CONFIRMED_ACCOUNT
+uint16_t uniffi_conn_ffi_checksum_method_connsession_confirmed_account(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_CONNECT_ENVIRONMENT
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_CONNECT_ENVIRONMENT
 uint16_t uniffi_conn_ffi_checksum_method_connsession_connect_environment(void
@@ -2667,6 +2710,12 @@ uint16_t uniffi_conn_ffi_checksum_method_connsession_connect_primary_agent(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_CORE
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_CORE
 uint16_t uniffi_conn_ffi_checksum_method_connsession_core(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_EDITABLE_PROJECT_ICONS
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_EDITABLE_PROJECT_ICONS
+uint16_t uniffi_conn_ffi_checksum_method_connsession_editable_project_icons(void
     
 );
 #endif
@@ -2781,6 +2830,12 @@ uint16_t uniffi_conn_ffi_checksum_method_connsession_state(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_SUSPEND
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_SUSPEND
 uint16_t uniffi_conn_ffi_checksum_method_connsession_suspend(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_WRITE_PROJECT_ICON
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_WRITE_PROJECT_ICON
+uint16_t uniffi_conn_ffi_checksum_method_connsession_write_project_icon(void
     
 );
 #endif

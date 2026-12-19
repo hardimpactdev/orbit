@@ -667,7 +667,7 @@ pub(crate) struct EnvironmentDiscovery {
 
 /// Reads the server's environment descriptor (`/.well-known/t3/environment`), without credentials.
 /// `None` when the server can't be reached or doesn't say.
-async fn fetch_environment_discovery(base: &url::Url) -> Option<EnvironmentDiscovery> {
+pub(crate) async fn fetch_environment_discovery(base: &url::Url) -> Option<EnvironmentDiscovery> {
     let url = base.join(".well-known/t3/environment").ok()?;
     // No redirects: the answer must come from this host, not one it points to.
     let http = reqwest::Client::builder()

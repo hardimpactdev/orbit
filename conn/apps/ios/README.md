@@ -26,7 +26,8 @@ under `conn/apps/ios/`, to the shared core that `conn-ffi` builds from, and to t
   temporary folder and fails when `ConnCore/Generated/` differs;
 - on a GitHub-hosted macOS runner, without secrets: the project file references
   (`scripts/check_project.py`), a Swift parse of every app and test file, the Foundation-only
-  thread link parser and Project icon style (`scripts/test_project_identity.py`), `scripts/build-core.sh`
+  thread link parser, Project icon style and icon editor state (`scripts/test_project_identity.py`,
+  `scripts/test_project_icon_editor.py`), `scripts/build-core.sh`
   (the iOS device and simulator `conn-ffi` builds and `ConnCore.xcframework`), and an iOS SDK
   typecheck of the generated bindings with the files `scripts/designkit_free.py` selects.
 
@@ -46,6 +47,19 @@ calls `refreshProjectIdentity` at each new live connection and on foreground. A 
 always come from Rust (`orbitProjectIconFace`), never from Swift. `ProjectIconStyle.swift` holds
 the palette and the Lucide-to-symbol map that mirrors Desktop's `project_lucide_concept`.
 
+A Hub-covered Inbox row's context menu offers Edit Project Icon (`ProjectIconEditorSheet.swift`):
+a Lucide symbol and color, an emoji or one or two letters and a color, with a live preview drawn
+by the same shared face rules, or Use Default Icon to clear it. It is offered only for a Project
+whose `icon_revision` a live `project-sync` read confirmed (`ConnSession.editableProjectIcons`),
+never for a cached-only or Station-only filing. `CoreStore.writeProjectIcon` writes through
+`ConnSession.writeProjectIcon` with that revision, then waits for `refreshProjectIdentity`, so
+every `ProjectFaviconView` shows the Hub's answer; nothing is stored locally. A
+`project.icon_revision_conflict` is never resent: the editor shows the Hub's latest icon and
+revision and waits for the user to save again. Sign-out and an account or server switch close the
+editor and drop any answer still in flight. The editor's state (`ProjectIconEditor.swift`) needs
+only Foundation, so CI builds and runs it; `ConnTests/ProjectIconEditorTests.swift` runs on the
+maintainer's Mac.
+
 ### Panels
 
 The Panels tab lists the bound profile's enabled Orbit panels that opt in to `mobile` with a
@@ -64,6 +78,24 @@ frame, at the registered origin, from the document that committed at the registe
 committed origin under the shared `2P-2` guard. Navigation, a registration or profile change,
 dismissal and teardown revoke the grant, and replies that arrive later are dropped. Nothing is
 injected into the page.
+
+A hosted pull request panel may hand its code to the native review with
+`postMessage({action: "openPullRequestCode", repository, number, baseSha, headSha, ...})`, the same
+action and payload as Desktop: a positive `number`, full 40/64-character lowercase `baseSha` and
+`headSha`, optional `environmentId`, `host`, `expectedAccountId`, `path`, `oldPath`, `line`, `side`
+and `scrollTop`, and no other key (`PullRequestCodeHandoff.swift`). It passes the same frame,
+origin, committed-document and grant-generation checks, never reaches Rust's fetch relay, and the
+page gets only `{opened: true}`. The native code is pushed above the panel, which keeps its
+document and scroll position, so Back returns to it. It opens only on an environment the app is
+already connected to and shows exactly the panel's comparison. `host` and `expectedAccountId`
+(the `PullRequestRef` source-control account id) go into every Station read and the review write,
+and Station refuses a different signed-in account.
+
+Line comments are drafts (`PullRequestReviewDrafts.swift`), keyed by account, environment,
+repository, pull request, base and head, placed only through the shared Rust coordinates and kept
+across refreshes, failed submissions and relaunches. The review sheet sends the verdict, summary,
+comments and both commits in one Station call. A moved base or head blocks it and leaves the
+drafts where they were; they go only on a confirmed submission or an explicit discard.
 
 `ConnTests/PanelBridgeTests` serves panels over real TLS from a test-only Fleet Root CA
 (`ConnTests/Fixtures`). The `Conn` scheme's test pre-action

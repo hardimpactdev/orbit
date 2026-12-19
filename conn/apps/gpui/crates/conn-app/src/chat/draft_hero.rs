@@ -101,6 +101,17 @@ impl ChatView {
             .collect()
     }
 
+    /// Replaces the draft on screen with its entry in `saved` (by composer key; none empties it).
+    pub(crate) fn replace_live_draft(
+        &mut self,
+        saved: &std::collections::HashMap<String, DraftContent>,
+        window: &mut gpui_kit::Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.composer
+            .update(cx, |c, cx| c.replace_live_draft(saved, window, cx));
+    }
+
     /// Puts a draft's text and attachments back (read from disk, or an undone discard).
     pub(crate) fn restore_draft(
         &mut self,

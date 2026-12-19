@@ -1260,7 +1260,7 @@ impl Machine for Container<'_> {
         super::php_bridge::clean_shared(&self.project, &self.name)?;
         if self.runtime.is_some() {
             let (inner_copy_ms, root_copy_ms, runtime_ms) = self.copy_ms;
-            tracing::debug!(container = %self.name, from_replica = self.is_replica_copy(),
+            tracing::info!(container = %self.name, from_replica = self.is_replica_copy(),
                 inner_copy_ms, root_copy_ms, runtime_ms, scrub_ms, rebind_ms, unshift_start_ms,
                 systemd_ms, post_boot_ms = elapsed_ms(), "container ready");
         }
@@ -1914,7 +1914,8 @@ fi
             let mut inside = super::fleet::Container {
                 project: &self.project,
                 name: &self.name,
-            };
+            }
+            .session();
             match super::fleet::stop(&mut inside, fleet) {
                 Ok(guests) => self.stopped_guests = guests,
                 Err(e) => {
@@ -1939,7 +1940,8 @@ fi
             &mut super::fleet::Container {
                 project: &self.project,
                 name: &self.name,
-            },
+            }
+            .session(),
             &guests,
         );
         let units = self.start_units_again(units);
@@ -2034,7 +2036,8 @@ fi
             &mut fleet::Container {
                 project: &self.project,
                 name: &self.name,
-            },
+            }
+            .session(),
             self.nested.as_ref().ok_or("not a nested-fleet Instance")?,
             commit,
             &fleet::Records::of(&self.ctx.roles.prefix),

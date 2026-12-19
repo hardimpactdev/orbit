@@ -133,17 +133,37 @@ pub struct Container<'a> {
     pub name: &'a str,
 }
 
-impl Container<'_> {
-    fn root(&self) -> Result<String, String> {
-        super::rootfs::container_root(self.project, self.name)
-    }
-
-    fn inner(&self) -> Result<orbit_incus::Inner, String> {
-        orbit_incus::Inner::open(&self.root()?, INNER_SOCKET).map_err(incus::incus_error)
+impl<'a> Container<'a> {
+    pub fn session(&self) -> Session<'a> {
+        Session {
+            project: self.project,
+            name: self.name,
+            root: None,
+        }
     }
 }
 
-impl Inside for Container<'_> {
+/// Keep the outer root only for this operation. A failed lookup can be retried.
+pub(super) struct Session<'a> {
+    project: &'a str,
+    name: &'a str,
+    root: Option<String>,
+}
+
+impl Session<'_> {
+    fn root(&mut self) -> Result<&str, String> {
+        match &mut self.root {
+            Some(root) => Ok(root),
+            slot @ None => Ok(slot.insert(super::rootfs::container_root(self.project, self.name)?)),
+        }
+    }
+
+    fn inner(&mut self) -> Result<orbit_incus::Inner, String> {
+        orbit_incus::Inner::open(self.root()?, INNER_SOCKET).map_err(incus::incus_error)
+    }
+}
+
+impl Inside for Session<'_> {
     fn guests(&mut self, names: &[&str]) -> Result<Vec<Option<String>>, String> {
         let root = self.root()?;
         names
@@ -153,7 +173,7 @@ impl Inside for Container<'_> {
                 let mut query = orbit_incus::InstanceQuery::new(INNER_PROJECT, guest, 90)
                     .map_err(incus::incus_error)?;
                 query.socket = orbit_incus::Socket::Path(INNER_SOCKET.into());
-                query.socket_root = Some(root.clone());
+                query.socket_root = Some(root.to_owned());
                 // The first read waits for the inner Incus to answer.
                 if i == 0 {
                     query.ready = orbit_incus::Readiness::Wait;
@@ -178,7 +198,7 @@ impl Inside for Container<'_> {
         let mut order = orbit_incus::InstanceRequest::new(INNER_PROJECT, guest, 180, state)
             .map_err(incus::incus_error)?;
         order.socket = orbit_incus::Socket::Path(INNER_SOCKET.into());
-        order.socket_root = Some(self.root()?);
+        order.socket_root = Some(self.root()?.to_owned());
         orbit_incus::instance_ensure(&order)
             .map(drop)
             .map_err(incus::incus_error)
@@ -491,21 +511,33 @@ impl Records {
     }
 }
 
-/// Writes `value` and a newline to `path` in the container.
-fn write(sh: &mut impl Inside, path: &str, value: &str) -> Result<(), String> {
-    sh.outer(
+// NUL cannot occur in JSON or a marker. Reject a malformed batch and read separately.
+const READ_RECORDS: &str = r#"for path do cat -- "$path" 2>/dev/null; printf '\0'; done"#;
+
+fn read_records(sh: &mut impl Inside, records: &Records) -> [String; 3] {
+    let paths = [&*records.provenance, &*records.pending, &*records.marker];
+    if let Ok(out) = sh.outer(
         30,
-        &[
-            "sh",
-            "-c",
-            "mkdir -p \"$(dirname \"$1\")\" && printf '%s\\n' \"$2\" > \"$1.new\" && mv -f \"$1.new\" \"$1\"",
-            "sh",
-            path,
-            value,
-        ],
-    )
-    .map(drop)
+        &["sh", "-c", READ_RECORDS, "sh", paths[0], paths[1], paths[2]],
+    ) && let [record, pending, marker, ""] = out.split('\0').collect::<Vec<_>>().as_slice()
+    {
+        return [record, pending, marker].map(|s| (*s).to_owned());
+    }
+    paths.map(|path| sh.outer(30, &["cat", path]).unwrap_or_default())
 }
+
+const PERSIST: &str = r#"set -e
+write() {
+    mkdir -p "$(dirname "$1")"
+    printf '%s\n' "$2" > "$1.new"
+    mv -f "$1.new" "$1"
+}
+write "$1" "$2"
+if [ "$#" -eq 5 ]; then
+    write "$3" "$4"
+    rm -f -- "$5"
+fi
+"#;
 
 /// Puts the Gateway's agent on `nodes` at once, in the fan-out tooling's layout (`/opt/orbit-agent/<version>/bin`,
 /// `current` flipped, the unit restarted where it is enabled or active), with no pause between nodes.
@@ -630,14 +662,9 @@ pub fn converge(
         runtime::Identity::starting,
     )?;
     let version = runtime_commit(sh, fleet);
-    let record = sh
-        .outer(30, &["cat", &records.provenance])
-        .ok()
-        .and_then(|text| serde_json::from_str::<runtime::Record>(text.trim()).ok());
-    let pending = sh
-        .outer(30, &["cat", &records.pending])
-        .ok()
-        .and_then(|text| serde_json::from_str::<runtime::Pending>(text.trim()).ok());
+    let [record, pending, recorded] = read_records(sh, records);
+    let record = serde_json::from_str(record.trim()).ok();
+    let pending = serde_json::from_str(pending.trim()).ok();
     let rt = runtime::ensure(
         sh,
         &budget,
@@ -700,7 +727,12 @@ pub fn converge(
 
     let gateway_ready_ms = lap(sh.now());
     // 4. Every node runs the Gateway's agent: the ones that do not switch at once; after a runtime switch, the join.
-    let wanted = agent_digest(sh, &fleet.gateway).ok_or_else(|| {
+    let wanted = if rt.expected.is_none() && !before.agent.is_empty() {
+        Some(before.agent)
+    } else {
+        agent_digest(sh, &fleet.gateway)
+    }
+    .ok_or_else(|| {
         unhealthy(
             "agent",
             format_args!("the inner Gateway has no {AGENT_BINARY}"),
@@ -736,9 +768,12 @@ pub fn converge(
 
     let join_ms = lap(sh.now());
     // 5. One full converge after any change, or when this runtime and agent were never converged here.
-    let runtime_id = runtime_id(sh, fleet).map_err(|e| unhealthy("runtime", e))?;
+    let runtime_id = if rt.expected.is_none() && !before.runtime_id.is_empty() {
+        before.runtime_id
+    } else {
+        runtime_id(sh, fleet).map_err(|e| unhealthy("runtime", e))?
+    };
     let marked = format!("{runtime_id}:{wanted}");
-    let recorded = sh.outer(30, &["cat", &records.marker]).unwrap_or_default();
     let converged = !changed.is_empty() || recorded.trim() != marked;
     if converged {
         tool(sh, FLEET_TOOL, "converge")?;
@@ -782,16 +817,6 @@ pub fn converge(
         ));
     }
     let proof_ms = lap(sh.now());
-    tracing::debug!(
-        start_ms,
-        runtime_ms,
-        gateway_ready_ms,
-        agents_ms,
-        join_ms,
-        converge_ms,
-        proof_ms,
-        "fleet convergence timings"
-    );
     let provenance = runtime::Record {
         commit: commit.to_owned(),
         runtime_id,
@@ -801,9 +826,36 @@ pub fn converge(
         agent: rt.agent.clone(),
     };
     let provenance = serde_json::to_string(&provenance).map_err(|e| unhealthy("record", e))?;
-    write(sh, &records.provenance, &provenance).map_err(|e| unhealthy("record", e))?;
-    write(sh, &records.marker, &marked).map_err(|e| unhealthy("record", e))?;
-    let _ = sh.outer(30, &["rm", "-f", "--", &records.pending]);
+    sh.outer(
+        30,
+        &[
+            "sh",
+            "-c",
+            PERSIST,
+            "sh",
+            &records.provenance,
+            &provenance,
+            &records.marker,
+            &marked,
+            &records.pending,
+        ],
+    )
+    .map_err(|e| unhealthy("record", e))?;
+    tracing::info!(
+        start_ms,
+        runtime_ms,
+        gateway_ready_ms,
+        agents_ms,
+        join_ms,
+        converge_ms,
+        proof_ms,
+        record_ms = lap(sh.now()),
+        kept = rt.kept,
+        published = rt.published,
+        converged,
+        started_count = started.len(),
+        "fleet convergence timings"
+    );
     Ok(json!({
         "commit": commit,
         "started": started,
@@ -870,9 +922,13 @@ pub fn stop(sh: &mut impl Inside, fleet: &NestedFleet) -> Result<Vec<String>, Ac
 /// fails when the inventory cannot be read, a present guest is in any other state, or a stop fails (the guests it
 /// stopped are started again), so the caller detaches nothing. Answers the guests it stopped.
 pub fn stop_for_teardown(
-    sh: &mut impl Inside,
+    container: &mut Container<'_>,
     fleet: &NestedFleet,
 ) -> Result<Vec<String>, ActionError> {
+    stop_present(&mut container.session(), fleet)
+}
+
+fn stop_present(sh: &mut impl Inside, fleet: &NestedFleet) -> Result<Vec<String>, ActionError> {
     let names: Vec<&str> = fleet.guests().collect();
     let read = sh
         .guests(&names)
@@ -947,6 +1003,109 @@ mod tests {
 
     fn records() -> Records {
         Records::of("orbit")
+    }
+
+    #[test]
+    fn record_scripts_frame_missing_files_and_commit_in_order() {
+        use std::{fs, process::Command};
+        let dir = tempfile::tempdir().unwrap();
+        let run = |script: &str, args: &[&str]| {
+            Command::new("sh")
+                .current_dir(dir.path())
+                .args(["-c", script, "sh"])
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let paths = ["record", "pending", "marker"];
+        for mask in 0..8 {
+            let mut expected = String::new();
+            for (i, path) in paths.iter().enumerate() {
+                let file = dir.path().join(path);
+                if mask & (1 << i) != 0 {
+                    let content = format!("{path}\nline two\n");
+                    fs::write(file, &content).unwrap();
+                    expected.push_str(&content);
+                } else if file.exists() {
+                    fs::remove_file(file).unwrap();
+                }
+                expected.push('\0');
+            }
+            let out = run(READ_RECORDS, &paths);
+            assert!(out.status.success());
+            assert_eq!(out.stdout, expected.as_bytes());
+        }
+        let args = ["record", "proved", "marker", "live", "pending"];
+        let marker = dir.path().join("marker");
+        let old = dir.path().join("old");
+        fs::hard_link(&marker, &old).unwrap();
+        fs::create_dir(dir.path().join("marker.new")).unwrap();
+        assert!(!run(PERSIST, &args).status.success());
+        assert!(dir.path().join("pending").exists());
+        assert_eq!(fs::read(&marker).unwrap(), fs::read(&old).unwrap());
+        fs::remove_dir(dir.path().join("marker.new")).unwrap();
+        assert!(run(PERSIST, &args).status.success());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("record")).unwrap(),
+            "proved\n"
+        );
+        assert_eq!(fs::read_to_string(marker).unwrap(), "live\n");
+        assert_eq!(fs::read_to_string(old).unwrap(), "marker\nline two\n");
+        assert!(!dir.path().join("pending").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn identity_hashes_executables_unless_the_live_inode_matches() {
+        use std::{fs, os::unix::fs::symlink, process::Command};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("bin")).unwrap();
+        symlink(".", root.join("current")).unwrap();
+        fs::write(root.join("old"), "old").unwrap();
+        for unit in ["orbit-gateway", "nats-server"] {
+            fs::write(root.join("bin").join(unit), "live").unwrap();
+        }
+        let script = format!(
+            r#"
+systemctl() {{ echo 1; }}
+sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
+{}
+"#,
+            runtime::IDENTITY
+                .replace("/opt/orbit-runtime/current", "current")
+                .replace("/opt/orbit-agent/current/bin/orbit-agent", "old")
+                .replace("/proc/$pid/exe", "exe")
+        );
+        for (target, calls, matches) in [
+            ("bin/orbit-gateway", 4, true),
+            ("old", 5, false),
+            ("old (deleted)", 5, false),
+            ("live (deleted)", 5, true),
+        ] {
+            if target.ends_with("(deleted)") {
+                let source = if matches { "bin/orbit-gateway" } else { "old" };
+                fs::hard_link(root.join(source), root.join(target)).unwrap();
+            }
+            symlink(target, root.join("exe")).unwrap();
+            fs::write(root.join("calls"), "").unwrap();
+            let out = Command::new("sh")
+                .current_dir(root)
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            let id = runtime::Identity::parse(&String::from_utf8(out.stdout).unwrap());
+            assert_eq!(id.gateway == id.running_gateway, matches);
+            assert_eq!(
+                fs::read_to_string(root.join("calls"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                calls
+            );
+            fs::remove_file(root.join("exe")).unwrap();
+        }
     }
 
     /// An inner fleet in memory: what each request answers, and every request made.
@@ -1172,7 +1331,23 @@ mod tests {
             self.ran.push(argv.join(" "));
             match argv {
                 ["test", "-x", _] | ["install", "-d", ..] | ["rm", "-rf", ..] => Ok(String::new()),
-                ["rm", "-f", "--", PENDING] => {
+                ["sh", "-c", READ_RECORDS, "sh", RECORD, PENDING, MARKER] => Ok(format!(
+                    "{}\0{}\0{}\0",
+                    self.provenance, self.pending, self.marker
+                )),
+                [
+                    "sh",
+                    "-c",
+                    PERSIST,
+                    "sh",
+                    RECORD,
+                    value,
+                    MARKER,
+                    marker,
+                    PENDING,
+                ] => {
+                    self.provenance = format!("{value}\n");
+                    self.marker = format!("{marker}\n");
                     self.pending.clear();
                     Ok(String::new())
                 }
@@ -1281,14 +1456,8 @@ mod tests {
                 ["cat", MARKER] => Ok(self.marker.clone()),
                 ["cat", RECORD] => Ok(self.provenance.clone()),
                 ["cat", PENDING] => Ok(self.pending.clone()),
-                ["sh", "-c", _, "sh", path, value] => {
-                    if *path == RECORD {
-                        self.provenance = format!("{value}\n");
-                    } else if *path == PENDING {
-                        self.pending = format!("{value}\n");
-                    } else {
-                        self.marker = format!("{value}\n");
-                    }
+                ["sh", "-c", PERSIST, "sh", PENDING, value] => {
+                    self.pending = format!("{value}\n");
                     Ok(String::new())
                 }
                 other => Err(format!("unexpected {other:?}")),
@@ -1513,6 +1682,7 @@ mod tests {
     fn a_new_commit_is_built_published_converged_and_proved_before_the_record() {
         let mut sh = stale();
         let out = converge(&mut sh, &fleet(), C2, &records(), Origin::local()).unwrap();
+        assert!(ran(&sh, "gateway: sha256sum ") && ran(&sh, "gateway: readlink "));
         assert_eq!(out["changed"], json!(["runtime", "agents"]));
         assert_eq!(out["converged"], true);
         assert_eq!(out["started"], json!(["app-prod"]));
@@ -1523,7 +1693,7 @@ mod tests {
         );
         assert!(at(&sh, "su - agent -c cd /srv/workspace && nice") < at(&sh, RUNTIME_REFRESH));
         // The publish is pending until the proof; the record then names what the Gateway's guest runs.
-        assert!(at(&sh, "sh -c mkdir") < at(&sh, RUNTIME_REFRESH));
+        assert!(at(&sh, &format!("sh -c {PERSIST} sh {PENDING}")) < at(&sh, RUNTIME_REFRESH));
         // Every stale node switches in one step, before the join, which then finds every agent in place.
         assert!(at(&sh, RUNTIME_REFRESH) < at(&sh, "sh -c set -eu\nA=/opt/orbit-agent"));
         assert!(
@@ -1694,6 +1864,22 @@ mod tests {
             trusting(&[C1, C2], &mut builds),
         )
         .unwrap();
+        assert!(!ran(&sh, "sha256sum --"));
+        assert!(!ran(&sh, "gateway: sha256sum ") && !ran(&sh, "gateway: readlink "));
+        assert_eq!(
+            sh.ran
+                .iter()
+                .filter(|cmd| cmd.ends_with(runtime::IDENTITY))
+                .count(),
+            2
+        );
+        assert_eq!(
+            sh.ran
+                .iter()
+                .filter(|cmd| cmd.contains(READ_RECORDS))
+                .count(),
+            1
+        );
         assert_eq!(out["runtime"]["kept"], "unchanged");
         assert_eq!(out["changed"], json!([]));
         assert_eq!(out["converged"], false);
@@ -1752,6 +1938,8 @@ mod tests {
         };
         let out = converge(&mut sh, &fleet(), C1, &records(), origin).unwrap();
         assert_eq!(out["runtime"]["kept"], "record");
+        assert!(!ran(&sh, "gateway: sha256sum ") && !ran(&sh, "gateway: readlink "));
+        assert!(!ran(&sh, "sha256sum --"));
         assert_eq!(out["changed"], json!([]));
         assert_eq!(out["converged"], false);
         assert_eq!(builds.reads, 0);
@@ -1848,7 +2036,13 @@ mod tests {
 
         sh.health.insert("app-dev".into(), vec!["healthy"]);
         let joins = sh.ran.iter().filter(|r| r.ends_with(" join")).count();
+        let retry = sh.ran.len();
         let out = converge(&mut sh, &fleet(), C2, &records(), Origin::local()).unwrap();
+        assert!(
+            sh.ran[retry..]
+                .iter()
+                .any(|cmd| cmd.starts_with("sha256sum --"))
+        );
         assert_eq!(out["runtime"]["kept"], "pending");
         assert_eq!(
             out["runtime"]["gateway"],
@@ -2307,7 +2501,7 @@ mod tests {
             absent: vec!["app-prod".into()],
             ..Fleet::default()
         };
-        let stopped = stop_for_teardown(&mut sh, &fleet()).unwrap();
+        let stopped = stop_present(&mut sh, &fleet()).unwrap();
         assert_eq!(stopped, ["gateway", "app-dev"]);
         assert_eq!(sh.ran, ["stop app-dev", "stop gateway"]);
 
@@ -2317,7 +2511,7 @@ mod tests {
             ..Fleet::default()
         };
         assert!(
-            stop_for_teardown(&mut stopped_already, &fleet())
+            stop_present(&mut stopped_already, &fleet())
                 .unwrap()
                 .is_empty()
         );
@@ -2343,7 +2537,7 @@ mod tests {
             inventory_unreadable: true,
             ..Fleet::default()
         };
-        let err = stop_for_teardown(&mut unreadable, &fleet()).unwrap_err();
+        let err = stop_present(&mut unreadable, &fleet()).unwrap_err();
         assert!(err.message().contains("inventory is unknown"), "{err}");
         assert!(unreadable.ran.is_empty());
 
@@ -2351,7 +2545,7 @@ mod tests {
             odd: vec![("app-dev".into(), "Frozen")],
             ..Fleet::default()
         };
-        let err = stop_for_teardown(&mut frozen, &fleet()).unwrap_err();
+        let err = stop_present(&mut frozen, &fleet()).unwrap_err();
         assert!(err.message().contains("app-dev is Frozen"), "{err}");
         assert!(frozen.ran.is_empty(), "nothing stopped before the refusal");
 
@@ -2360,7 +2554,7 @@ mod tests {
             stuck: vec!["gateway".into()],
             ..Fleet::default()
         };
-        let err = stop_for_teardown(&mut stuck, &fleet()).unwrap_err();
+        let err = stop_present(&mut stuck, &fleet()).unwrap_err();
         assert!(err.message().contains("stop gateway"), "{err}");
         assert_eq!(
             stuck.ran,
