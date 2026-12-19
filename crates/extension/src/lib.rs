@@ -324,6 +324,16 @@ pub trait Extension: Send + Sync + 'static {
         Box::pin(async { Ok(Vec::new()) })
     }
 
+    /// Whether `attempt_id` names a task attempt this enabled extension holds, of `task_id` when one is given. A Hub
+    /// annotation's display binding stores the ID without a foreign key and holds it only while this answers true.
+    fn annotation_attempt_exists(
+        &self,
+        _task_id: Option<i64>,
+        _attempt_id: i64,
+    ) -> BoxFuture<'_, HostResult<bool>> {
+        Box::pin(async { Ok(false) })
+    }
+
     /// Receives a Conn observation from a node that serves the Instance.
     fn observe_conn<'a>(
         &'a self,

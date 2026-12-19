@@ -1,0 +1,1283 @@
+//! Canonical Hub annotations (`annotations`, `annotation_project_sequences`, `annotation_tombstones`,
+//! `annotation_requests`): the store behind the Hub annotation API. It works whether or not Tasks is enabled.
+//!
+//! A row keeps its capture source, current owner, display binding, destination and temporary claimant apart. Only the
+//! owner thread sees a row: every read and write here is filtered by the `(environment, thread)` that asks, and a row
+//! another thread owns answers exactly as a row that does not exist. No count, conflict or replay names it.
+//!
+//! Intake is idempotent on two levels, both in the one transaction that allocates the Project's next number, inserts
+//! the row and stores the request receipt:
+//!
+//! - A caller's request key with the normalized request fingerprint. The same key with another fingerprint is a
+//!   conflict; with the same one it replays.
+//! - The capture itself, `(capture_environment_id, capture_id)`, with the fingerprint of its immutable content. It
+//!   holds across request keys, reassignment and removal: the same capture replays, comes back as moved, or as removed
+//!   (a tombstone keeps its identity), and the same capture ID with other content is a conflict.
+//!
+//! A key's receipt names the capture, never a stored response, so a replay reads the row as it is now, through the
+//! caller's visibility.
+//!
+//! The display binding's `attempt_id` names a Tasks conversation row (`task_agent_conversations`) that this crate does
+//! not own. Each write and read asks [`Attempts`] whether it still exists; a missing row is no binding.
+
+use std::future::Future;
+
+use chrono::{DateTime, Utc};
+use laravel::db::Row;
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+use super::{Result, opt_time, sql, time, ts};
+
+/// The thread that owns an annotation, in the Conn environment it lives in. A thread id is unique only within its
+/// environment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Owner {
+    pub environment_id: String,
+    pub thread_id: String,
+}
+
+/// Where an annotation is shown: a Task and one of its attempts (a `task_agent_conversations` row).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Binding {
+    pub task_id: Option<i64>,
+    pub attempt_id: Option<i64>,
+}
+
+/// An annotation's workflow state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Todo,
+    InProgress,
+    Done,
+}
+
+impl Status {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Todo => "todo",
+            Self::InProgress => "in_progress",
+            Self::Done => "done",
+        }
+    }
+
+    fn parse(value: &str) -> Result<Self> {
+        match value {
+            "todo" => Ok(Self::Todo),
+            "in_progress" => Ok(Self::InProgress),
+            "done" => Ok(Self::Done),
+            other => Err(laravel::Error::msg(format!(
+                "stored annotation status {other:?}"
+            ))),
+        }
+    }
+}
+
+/// What a client captured, as the API validated and normalized it. Never changed after intake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Capture {
+    /// The Conn environment the capture came from.
+    pub environment_id: String,
+    /// The client's ID for this capture, unique within its environment.
+    pub capture_id: String,
+    pub surface: String,
+    pub comment: String,
+    /// Every other captured field (origin, element, geometry, metadata), as a JSON object.
+    pub payload: Map<String, Value>,
+}
+
+/// One annotation to accept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewAnnotation {
+    pub capture: Capture,
+    /// The authenticated caller that sent it.
+    pub created_by: String,
+    pub owner: Owner,
+    /// The destination the resolver answered at intake.
+    pub project_id: i64,
+    pub instance_id: Option<i64>,
+    pub binding: Binding,
+}
+
+/// A caller-scoped request key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestKey {
+    pub caller: String,
+    pub key: String,
+}
+
+/// One annotation as its owner sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Annotation {
+    pub id: i64,
+    pub project_id: i64,
+    pub instance_id: Option<i64>,
+    pub number: i64,
+    pub revision: i64,
+    pub status: Status,
+    pub comment: String,
+    pub payload: Map<String, Value>,
+    pub summary: Option<String>,
+    pub question: bool,
+    pub surface: String,
+    pub capture_environment_id: String,
+    pub capture_id: String,
+    pub created_by: String,
+    pub owner: Owner,
+    /// `attempt_id` only while its Tasks row exists.
+    pub binding: Binding,
+    pub claimant_thread_id: Option<String>,
+    pub claimed_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Whether a display binding's attempt still exists. The Tasks extension answers when it is enabled; [`NoTasks`]
+/// otherwise.
+pub trait Attempts: Sync {
+    /// Whether `attempt_id` names a Tasks conversation row, of `task_id` when one is given.
+    fn exists(
+        &self,
+        task_id: Option<i64>,
+        attempt_id: i64,
+    ) -> impl Future<Output = Result<bool>> + Send;
+}
+
+/// Tasks is disabled: no attempt exists, so no annotation carries one.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoTasks;
+
+impl Attempts for NoTasks {
+    async fn exists(&self, _task_id: Option<i64>, _attempt_id: i64) -> Result<bool> {
+        Ok(false)
+    }
+}
+
+/// The binding with its attempt dropped when the attempt's row is gone.
+async fn checked(binding: Binding, attempts: &impl Attempts) -> Result<Binding> {
+    let attempt_id = match binding.attempt_id {
+        Some(attempt) if attempts.exists(binding.task_id, attempt).await? => Some(attempt),
+        _ => None,
+    };
+    Ok(Binding {
+        task_id: binding.task_id,
+        attempt_id,
+    })
+}
+
+/// JSON text with every object's keys in order, whatever the map type, so equal values hash alike.
+fn canonical(value: &Value) -> String {
+    match value {
+        Value::Object(fields) => {
+            let mut keys: Vec<&String> = fields.keys().collect();
+            keys.sort();
+            let body: Vec<String> = keys
+                .into_iter()
+                .map(|key| format!("{}:{}", Value::from(key.as_str()), canonical(&fields[key])))
+                .collect();
+            format!("{{{}}}", body.join(","))
+        }
+        Value::Array(items) => {
+            let body: Vec<String> = items.iter().map(canonical).collect();
+            format!("[{}]", body.join(","))
+        }
+        other => other.to_string(),
+    }
+}
+
+fn sha256(value: &Value) -> String {
+    format!("{:x}", Sha256::digest(canonical(value).as_bytes()))
+}
+
+/// The fingerprint of a capture's immutable content.
+#[must_use]
+pub fn capture_fingerprint(capture: &Capture) -> String {
+    sha256(&json!({
+        "surface": capture.surface,
+        "comment": capture.comment,
+        "payload": capture.payload,
+    }))
+}
+
+/// The fingerprint of a whole request: the capture and everything the client chose for it. The destination is left
+/// out: the resolver derives it from the capture.
+#[must_use]
+pub fn request_fingerprint(new: &NewAnnotation) -> String {
+    sha256(&json!({
+        "capture_environment_id": new.capture.environment_id,
+        "capture_id": new.capture.capture_id,
+        "capture": capture_fingerprint(&new.capture),
+        "owner_environment_id": new.owner.environment_id,
+        "owner_thread_id": new.owner.thread_id,
+        "task_id": new.binding.task_id,
+        "attempt_id": new.binding.attempt_id,
+    }))
+}
+
+macro_rules! columns {
+    () => {
+        "id, project_id, instance_id, number, revision, status, comment, payload, summary, question, surface,
+         capture_environment_id, capture_id, created_by, owner_environment_id, owner_thread_id, task_id, attempt_id,
+         claimant_thread_id, claimed_at, completed_at, created_at, updated_at"
+    };
+}
+
+/// A row as stored, before its binding is checked.
+fn row(r: &Row) -> Result<Annotation> {
+    let payload: String = r.try_get(7)?;
+    let payload = match serde_json::from_str(&payload) {
+        Ok(Value::Object(fields)) => fields,
+        _ => {
+            return Err(laravel::Error::msg(
+                "stored annotation payload is no object",
+            ));
+        }
+    };
+    Ok(Annotation {
+        id: r.try_get(0)?,
+        project_id: r.try_get(1)?,
+        instance_id: r.try_get(2)?,
+        number: r.try_get(3)?,
+        revision: r.try_get(4)?,
+        status: Status::parse(&r.try_get::<String>(5)?)?,
+        comment: r.try_get(6)?,
+        payload,
+        summary: r.try_get(8)?,
+        question: r.try_get::<i64>(9)? != 0,
+        surface: r.try_get(10)?,
+        capture_environment_id: r.try_get(11)?,
+        capture_id: r.try_get(12)?,
+        created_by: r.try_get(13)?,
+        owner: Owner {
+            environment_id: r.try_get(14)?,
+            thread_id: r.try_get(15)?,
+        },
+        binding: Binding {
+            task_id: r.try_get(16)?,
+            attempt_id: r.try_get(17)?,
+        },
+        claimant_thread_id: r.try_get(18)?,
+        claimed_at: opt_time(r, 19)?,
+        completed_at: opt_time(r, 20)?,
+        created_at: time(r, 21)?,
+        updated_at: time(r, 22)?,
+    })
+}
+
+/// The row as its owner sees it: with its binding checked.
+async fn seen(r: &Row, attempts: &impl Attempts) -> Result<Annotation> {
+    let mut annotation = row(r)?;
+    annotation.binding = checked(annotation.binding, attempts).await?;
+    Ok(annotation)
+}
+
+/// `id` as `owner` sees it, if `owner` owns it.
+async fn visible(id: i64, owner: &Owner, attempts: &impl Attempts) -> Result<Option<Annotation>> {
+    match sql(concat!(
+        "SELECT ",
+        columns!(),
+        " FROM annotations WHERE id = ?1 AND owner_environment_id = ?2 AND owner_thread_id = ?3"
+    ))?
+    .bind(id)
+    .bind(&owner.environment_id)
+    .bind(&owner.thread_id)
+    .select_one()
+    .await?
+    {
+        Some(r) => Ok(Some(seen(&r, attempts).await?)),
+        None => Ok(None),
+    }
+}
+
+/// The answer to an intake. Only `Created` and `Replayed` carry a row, and only one the asking owner owns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Intake {
+    Created(Annotation),
+    /// The capture was accepted before and the asking owner still owns it.
+    Replayed(Annotation),
+    /// The capture was accepted before and another thread owns it now.
+    Moved,
+    /// The capture was accepted and removed since: it is not created again.
+    Removed,
+    /// The request key was used before for another request.
+    KeyConflict,
+    /// The capture ID was used before for other content.
+    CaptureConflict,
+}
+
+/// Where a known capture stands, as the asking owner may learn it.
+async fn known_capture(
+    capture: &Capture,
+    fingerprint: &str,
+    owner: &Owner,
+    attempts: &impl Attempts,
+) -> Result<Option<Intake>> {
+    let live = sql(concat!(
+        "SELECT ",
+        columns!(),
+        ", capture_fingerprint FROM annotations WHERE capture_environment_id = ?1 AND capture_id = ?2"
+    ))?
+    .bind(&capture.environment_id)
+    .bind(&capture.capture_id)
+    .select_one()
+    .await?;
+    if let Some(r) = live {
+        if r.try_get::<String>(23)? != fingerprint {
+            return Ok(Some(Intake::CaptureConflict));
+        }
+        let annotation = seen(&r, attempts).await?;
+        return Ok(Some(if annotation.owner == *owner {
+            Intake::Replayed(annotation)
+        } else {
+            Intake::Moved
+        }));
+    }
+    let removed: Option<String> = sql("SELECT capture_fingerprint FROM annotation_tombstones
+         WHERE capture_environment_id = ?1 AND capture_id = ?2")?
+    .bind(&capture.environment_id)
+    .bind(&capture.capture_id)
+    .scalar()
+    .await?;
+    Ok(removed.map(|stored| {
+        if stored == fingerprint {
+            Intake::Removed
+        } else {
+            Intake::CaptureConflict
+        }
+    }))
+}
+
+async fn store_receipt(
+    key: &RequestKey,
+    fingerprint: &str,
+    capture: &Capture,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    sql("INSERT INTO annotation_requests (caller, key, fingerprint, capture_environment_id, capture_id, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?
+    .bind(&key.caller)
+    .bind(&key.key)
+    .bind(fingerprint)
+    .bind(&capture.environment_id)
+    .bind(&capture.capture_id)
+    .bind(ts(now))
+    .statement()
+    .await?;
+    Ok(())
+}
+
+/// Accepts `new` once: allocates its Project's next number, inserts the row and stores `key`'s receipt in one
+/// transaction, or answers what an earlier request with the same key or capture left. A refused or failed intake
+/// writes nothing, and no number is used up.
+pub async fn intake(
+    new: &NewAnnotation,
+    key: Option<&RequestKey>,
+    attempts: &impl Attempts,
+    now: DateTime<Utc>,
+) -> Result<Intake> {
+    let capture_print = capture_fingerprint(&new.capture);
+    let request_print = request_fingerprint(new);
+    super::transaction(async |_| {
+        if let Some(key) = key {
+            let stored: Option<String> =
+                sql("SELECT fingerprint FROM annotation_requests WHERE caller = ?1 AND key = ?2")?
+                    .bind(&key.caller)
+                    .bind(&key.key)
+                    .scalar()
+                    .await?;
+            if let Some(stored) = stored {
+                if stored != request_print {
+                    return Ok(Intake::KeyConflict);
+                }
+                // The receipt's capture is gone without a tombstone only when its Project was deleted.
+                return Ok(
+                    known_capture(&new.capture, &capture_print, &new.owner, attempts)
+                        .await?
+                        .unwrap_or(Intake::Removed),
+                );
+            }
+        }
+        if let Some(known) =
+            known_capture(&new.capture, &capture_print, &new.owner, attempts).await?
+        {
+            if let (Some(key), Intake::Replayed(_) | Intake::Moved | Intake::Removed) = (key, &known)
+            {
+                store_receipt(key, &request_print, &new.capture, now).await?;
+            }
+            return Ok(known);
+        }
+
+        let number: i64 = sql(
+            "INSERT INTO annotation_project_sequences (project_id, last_number) VALUES (?1, 1)
+             ON CONFLICT (project_id) DO UPDATE SET last_number = last_number + 1
+             RETURNING last_number",
+        )?
+        .bind(new.project_id)
+        .scalar()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("annotation sequence gave no number"))?;
+        let binding = checked(new.binding, attempts).await?;
+        let payload = Value::Object(new.capture.payload.clone()).to_string();
+        let id: i64 = sql(
+            "INSERT INTO annotations (project_id, instance_id, number, revision, status, comment, payload, surface,
+                 capture_environment_id, capture_id, capture_fingerprint, created_by, owner_environment_id,
+                 owner_thread_id, task_id, attempt_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 1, 'todo', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)
+             RETURNING id",
+        )?
+        .bind(new.project_id)
+        .bind(new.instance_id)
+        .bind(number)
+        .bind(&new.capture.comment)
+        .bind(payload)
+        .bind(&new.capture.surface)
+        .bind(&new.capture.environment_id)
+        .bind(&new.capture.capture_id)
+        .bind(&capture_print)
+        .bind(&new.created_by)
+        .bind(&new.owner.environment_id)
+        .bind(&new.owner.thread_id)
+        .bind(binding.task_id)
+        .bind(binding.attempt_id)
+        .bind(ts(now))
+        .scalar()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("INSERT RETURNING gave no id"))?;
+        if let Some(key) = key {
+            store_receipt(key, &request_print, &new.capture, now).await?;
+        }
+        let created = visible(id, &new.owner, attempts)
+            .await?
+            .ok_or_else(|| laravel::Error::msg("inserted annotation missing"))?;
+        Ok(Intake::Created(created))
+    })
+    .await
+}
+
+/// Which of its annotations an owner lists.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Filter {
+    pub project_id: Option<i64>,
+    pub status: Option<Status>,
+}
+
+/// The annotations `owner` owns, by Project and number. Nothing another thread owns is read.
+pub async fn list(
+    owner: &Owner,
+    filter: Filter,
+    attempts: &impl Attempts,
+) -> Result<Vec<Annotation>> {
+    let rows = sql(concat!(
+        "SELECT ",
+        columns!(),
+        " FROM annotations WHERE owner_environment_id = ?1 AND owner_thread_id = ?2
+          AND (?3 IS NULL OR project_id = ?3) AND (?4 IS NULL OR status = ?4)
+          ORDER BY project_id, number"
+    ))?
+    .bind(&owner.environment_id)
+    .bind(&owner.thread_id)
+    .bind(filter.project_id)
+    .bind(filter.status.map(Status::as_str))
+    .select()
+    .await?;
+    let mut annotations = Vec::with_capacity(rows.len());
+    for r in &rows {
+        annotations.push(seen(r, attempts).await?);
+    }
+    Ok(annotations)
+}
+
+/// `id` as `owner` sees it, if `owner` owns it.
+pub async fn get(id: i64, owner: &Owner, attempts: &impl Attempts) -> Result<Option<Annotation>> {
+    visible(id, owner, attempts).await
+}
+
+/// The answer to a claim, release or completion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Transition {
+    Done(Box<Annotation>),
+    /// No such annotation, or another thread owns it: the two are never told apart.
+    NotFound,
+    /// The annotation is in another status than the change needs.
+    Conflict(Status),
+    /// Another thread holds the claim. Its holder is not named.
+    NotHolder,
+}
+
+/// Why a visible annotation refused a change: its status, or another claimant.
+async fn refusal(id: i64, owner: &Owner, claimant: &str) -> Result<Transition> {
+    let current = sql("SELECT status, claimant_thread_id FROM annotations
+         WHERE id = ?1 AND owner_environment_id = ?2 AND owner_thread_id = ?3")?
+    .bind(id)
+    .bind(&owner.environment_id)
+    .bind(&owner.thread_id)
+    .select_one()
+    .await?;
+    let Some(r) = current else {
+        return Ok(Transition::NotFound);
+    };
+    let status = Status::parse(&r.try_get::<String>(0)?)?;
+    let holder: Option<String> = r.try_get(1)?;
+    Ok(match holder {
+        Some(holder) if holder != claimant => Transition::NotHolder,
+        _ => Transition::Conflict(status),
+    })
+}
+
+/// Claims `id` for `claimant`, in one statement: from `todo` only, and only in `owner`'s scope. A retry by the thread
+/// that holds the claim answers the claimed annotation unchanged; any other claimant of an `in_progress` annotation
+/// is `NotHolder`.
+pub async fn claim(
+    id: i64,
+    owner: &Owner,
+    claimant: &str,
+    attempts: &impl Attempts,
+    now: DateTime<Utc>,
+) -> Result<Transition> {
+    super::transaction(async |_| {
+        let claimed = sql(
+            "UPDATE annotations SET status = 'in_progress', claimant_thread_id = ?4, claimed_at = ?5,
+                 completed_at = NULL, summary = CASE WHEN question = 1 THEN NULL ELSE summary END, question = 0,
+                 revision = revision + 1, updated_at = ?5
+             WHERE id = ?1 AND owner_environment_id = ?2 AND owner_thread_id = ?3 AND status = 'todo'",
+        )?
+        .bind(id)
+        .bind(&owner.environment_id)
+        .bind(&owner.thread_id)
+        .bind(claimant)
+        .bind(ts(now))
+        .update()
+        .await?;
+        let current = visible(id, owner, attempts).await?;
+        Ok(match current {
+            None => Transition::NotFound,
+            Some(a) if claimed > 0 => Transition::Done(Box::new(a)),
+            Some(a) if a.claimant_thread_id.as_deref() == Some(claimant) => {
+                Transition::Done(Box::new(a))
+            }
+            Some(_) => refusal(id, owner, claimant).await?,
+        })
+    })
+    .await
+}
+
+/// Gives `claimant`'s claim on `id` back: `in_progress` to `todo`.
+pub async fn release(
+    id: i64,
+    owner: &Owner,
+    claimant: &str,
+    attempts: &impl Attempts,
+    now: DateTime<Utc>,
+) -> Result<Transition> {
+    super::transaction(async |_| {
+        let released = sql(
+            "UPDATE annotations SET status = 'todo', claimant_thread_id = NULL, claimed_at = NULL,
+                 revision = revision + 1, updated_at = ?5
+             WHERE id = ?1 AND owner_environment_id = ?2 AND owner_thread_id = ?3
+               AND status = 'in_progress' AND claimant_thread_id = ?4",
+        )?
+        .bind(id)
+        .bind(&owner.environment_id)
+        .bind(&owner.thread_id)
+        .bind(claimant)
+        .bind(ts(now))
+        .update()
+        .await?;
+        if released == 0 {
+            return refusal(id, owner, claimant).await;
+        }
+        Ok(visible(id, owner, attempts)
+            .await?
+            .map_or(Transition::NotFound, |a| Transition::Done(Box::new(a))))
+    })
+    .await
+}
+
+/// Finishes `claimant`'s claim on `id`: `in_progress` to `done`, with `summary`. A `done` annotation answers
+/// unchanged.
+pub async fn complete(
+    id: i64,
+    owner: &Owner,
+    claimant: &str,
+    summary: Option<&str>,
+    attempts: &impl Attempts,
+    now: DateTime<Utc>,
+) -> Result<Transition> {
+    super::transaction(async |_| {
+        let completed = sql(
+            "UPDATE annotations SET status = 'done', claimant_thread_id = NULL, completed_at = ?5,
+                 summary = ?6, question = 0, revision = revision + 1, updated_at = ?5
+             WHERE id = ?1 AND owner_environment_id = ?2 AND owner_thread_id = ?3
+               AND status = 'in_progress' AND claimant_thread_id = ?4",
+        )?
+        .bind(id)
+        .bind(&owner.environment_id)
+        .bind(&owner.thread_id)
+        .bind(claimant)
+        .bind(ts(now))
+        .bind(summary)
+        .update()
+        .await?;
+        let current = visible(id, owner, attempts).await?;
+        Ok(match current {
+            None => Transition::NotFound,
+            Some(a) if completed > 0 || a.status == Status::Done => Transition::Done(Box::new(a)),
+            Some(_) => refusal(id, owner, claimant).await?,
+        })
+    })
+    .await
+}
+
+/// The answer to a reassignment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reassign {
+    /// The annotation as its new owner sees it.
+    Reassigned(Annotation),
+    /// No such annotation, or the old owner named does not own it.
+    NotFound,
+    /// The annotation changed since `expected_revision`; it is answered as the old owner sees it now.
+    Stale(Annotation),
+}
+
+/// Moves `id` from `from` to `to` with a new display binding, if it is still at `expected_revision`. Its capture
+/// source, destination and number are kept; a claim on it ends (`in_progress` goes back to `todo`) in the same
+/// statement. The API checks access to both owners first.
+pub async fn reassign(
+    id: i64,
+    from: &Owner,
+    expected_revision: i64,
+    to: &Owner,
+    binding: Binding,
+    attempts: &impl Attempts,
+    now: DateTime<Utc>,
+) -> Result<Reassign> {
+    super::transaction(async |_| {
+        let binding = checked(binding, attempts).await?;
+        let moved = sql(
+            "UPDATE annotations SET owner_environment_id = ?5, owner_thread_id = ?6, task_id = ?7, attempt_id = ?8,
+                 status = CASE WHEN status = 'in_progress' THEN 'todo' ELSE status END,
+                 claimant_thread_id = NULL, claimed_at = NULL, revision = revision + 1, updated_at = ?9
+             WHERE id = ?1 AND owner_environment_id = ?2 AND owner_thread_id = ?3 AND revision = ?4",
+        )?
+        .bind(id)
+        .bind(&from.environment_id)
+        .bind(&from.thread_id)
+        .bind(expected_revision)
+        .bind(&to.environment_id)
+        .bind(&to.thread_id)
+        .bind(binding.task_id)
+        .bind(binding.attempt_id)
+        .bind(ts(now))
+        .update()
+        .await?;
+        if moved > 0 {
+            return Ok(visible(id, to, attempts)
+                .await?
+                .map_or(Reassign::NotFound, Reassign::Reassigned));
+        }
+        Ok(visible(id, from, attempts)
+            .await?
+            .map_or(Reassign::NotFound, Reassign::Stale))
+    })
+    .await
+}
+
+/// The answer to a removal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removal {
+    Removed,
+    /// `owner` removed it before.
+    AlreadyRemoved,
+    /// No such annotation, or another thread owns it (or removed it).
+    NotFound,
+}
+
+/// Removes `id` from `owner`'s annotations and keeps a tombstone of its capture, in one transaction. Its number is
+/// never used again, and the same capture is never accepted again.
+pub async fn remove(id: i64, owner: &Owner, now: DateTime<Utc>) -> Result<Removal> {
+    super::transaction(async |_| {
+        let tombstoned = sql(
+            "INSERT INTO annotation_tombstones (annotation_id, project_id, number, capture_environment_id,
+                 capture_id, capture_fingerprint, owner_environment_id, owner_thread_id, removed_at)
+             SELECT id, project_id, number, capture_environment_id, capture_id, capture_fingerprint,
+                 owner_environment_id, owner_thread_id, ?4
+             FROM annotations WHERE id = ?1 AND owner_environment_id = ?2 AND owner_thread_id = ?3",
+        )?
+        .bind(id)
+        .bind(&owner.environment_id)
+        .bind(&owner.thread_id)
+        .bind(ts(now))
+        .update()
+        .await?;
+        if tombstoned > 0 {
+            sql("DELETE FROM annotations WHERE id = ?1")?
+                .bind(id)
+                .delete()
+                .await?;
+            return Ok(Removal::Removed);
+        }
+        let before: Option<i64> = sql("SELECT 1 FROM annotation_tombstones
+             WHERE annotation_id = ?1 AND owner_environment_id = ?2 AND owner_thread_id = ?3")?
+        .bind(id)
+        .bind(&owner.environment_id)
+        .bind(&owner.thread_id)
+        .scalar()
+        .await?;
+        Ok(if before.is_some() {
+            Removal::AlreadyRemoved
+        } else {
+            Removal::NotFound
+        })
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::projects::{ProjectFields, insert_project};
+
+    async fn project(slug: &str, code: &str) -> i64 {
+        insert_project(
+            &ProjectFields {
+                name: slug.into(),
+                slug: slug.into(),
+                code: code.into(),
+                kind: "generic".into(),
+                repository_url: None,
+                repository_identity: None,
+                source_access: "github_app".into(),
+                default_branch: None,
+                root: None,
+                node: None,
+                instructions: None,
+                mail: orbit_proto::DevelopmentMail::default(),
+                php_version: None,
+                bun_version: None,
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .id
+    }
+
+    fn owner(thread: &str) -> Owner {
+        Owner {
+            environment_id: "env-1".into(),
+            thread_id: thread.into(),
+        }
+    }
+
+    fn new(project_id: i64, capture_id: &str, comment: &str) -> NewAnnotation {
+        let mut payload = Map::new();
+        payload.insert("origin".into(), "https://shop.example.com".into());
+        NewAnnotation {
+            capture: Capture {
+                environment_id: "env-1".into(),
+                capture_id: capture_id.into(),
+                surface: "chrome".into(),
+                comment: comment.into(),
+                payload,
+            },
+            created_by: "node:station".into(),
+            owner: owner("t1"),
+            project_id,
+            instance_id: None,
+            binding: Binding::default(),
+        }
+    }
+
+    fn key(key: &str) -> RequestKey {
+        RequestKey {
+            caller: "node:station".into(),
+            key: key.into(),
+        }
+    }
+
+    fn created(intake: Intake) -> Annotation {
+        match intake {
+            Intake::Created(a) => a,
+            other => panic!("expected a created annotation, got {other:?}"),
+        }
+    }
+
+    async fn count(table: &'static str) -> i64 {
+        let query = match table {
+            "annotations" => "SELECT count(*) FROM annotations",
+            "annotation_requests" => "SELECT count(*) FROM annotation_requests",
+            _ => "SELECT count(*) FROM annotation_tombstones",
+        };
+        sql(query).unwrap().scalar().await.unwrap().unwrap()
+    }
+
+    /// Attempt 7 exists; nothing else does.
+    struct OnlySeven;
+
+    impl Attempts for OnlySeven {
+        async fn exists(&self, _task_id: Option<i64>, attempt_id: i64) -> Result<bool> {
+            Ok(attempt_id == 7)
+        }
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn concurrent_identical_intake_creates_one_annotation_and_replays_the_other() {
+        let p = project("shop", "SHP").await;
+        let request = new(p, "cap-1", "Fix the button");
+        let k1 = key("k1");
+        let (a, b) = tokio::join!(
+            intake(&request, Some(&k1), &NoTasks, Utc::now()),
+            intake(&request, Some(&k1), &NoTasks, Utc::now()),
+        );
+        let (a, b) = (a.unwrap(), b.unwrap());
+        let (first, second) = match (a, b) {
+            (Intake::Created(c), Intake::Replayed(r))
+            | (Intake::Replayed(r), Intake::Created(c)) => (c, r),
+            other => panic!("expected one created and one replayed, got {other:?}"),
+        };
+        assert_eq!(first, second);
+        assert_eq!(first.number, 1);
+        assert_eq!(count("annotations").await, 1);
+
+        // Another request key for the same capture replays too, and is remembered.
+        let replay = intake(&request, Some(&key("k2")), &NoTasks, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(replay, Intake::Replayed(first.clone()));
+        assert_eq!(count("annotation_requests").await, 2);
+
+        // Numbers continue per Project.
+        let next = created(
+            intake(&new(p, "cap-2", "Another"), None, &NoTasks, Utc::now())
+                .await
+                .unwrap(),
+        );
+        assert_eq!(next.number, 2);
+        let other = project("blog", "BLG").await;
+        let elsewhere = created(
+            intake(
+                &new(other, "cap-3", "Elsewhere"),
+                None,
+                &NoTasks,
+                Utc::now(),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(elsewhere.number, 1);
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn reused_keys_and_capture_ids_with_other_content_conflict() {
+        let p = project("shop", "SHP").await;
+        created(
+            intake(
+                &new(p, "cap-1", "Fix the button"),
+                Some(&key("k1")),
+                &NoTasks,
+                Utc::now(),
+            )
+            .await
+            .unwrap(),
+        );
+        // The same key for another request.
+        let reused_key = intake(
+            &new(p, "cap-9", "Other"),
+            Some(&key("k1")),
+            &NoTasks,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(reused_key, Intake::KeyConflict);
+        // The same capture ID with other content, under a fresh key and with none.
+        let changed = new(p, "cap-1", "Changed comment");
+        for k in [Some(key("k2")), None] {
+            let reused = intake(&changed, k.as_ref(), &NoTasks, Utc::now())
+                .await
+                .unwrap();
+            assert_eq!(reused, Intake::CaptureConflict);
+        }
+        // The payload counts as content whatever its key order.
+        let mut reordered = new(p, "cap-1", "Fix the button");
+        reordered.capture.payload =
+            serde_json::from_str(r#"{"origin":"https://shop.example.com"}"#).unwrap();
+        assert!(matches!(
+            intake(&reordered, None, &NoTasks, Utc::now())
+                .await
+                .unwrap(),
+            Intake::Replayed(_)
+        ));
+        assert_eq!(count("annotations").await, 1);
+        assert_eq!(count("annotation_requests").await, 1);
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn one_of_two_simultaneous_claimants_wins_and_siblings_see_nothing() {
+        let p = project("shop", "SHP").await;
+        let a = created(
+            intake(&new(p, "cap-1", "Fix"), None, &NoTasks, Utc::now())
+                .await
+                .unwrap(),
+        );
+        let t1 = owner("t1");
+        let (x, y) = tokio::join!(
+            claim(a.id, &t1, "worker-a", &NoTasks, Utc::now()),
+            claim(a.id, &t1, "worker-b", &NoTasks, Utc::now()),
+        );
+        let outcomes = [x.unwrap(), y.unwrap()];
+        let won: Vec<_> = outcomes
+            .iter()
+            .filter_map(|o| match o {
+                Transition::Done(a) => Some(a.claimant_thread_id.clone().unwrap()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(won.len(), 1);
+        assert!(outcomes.contains(&Transition::NotHolder));
+        let winner = won[0].clone();
+        let loser = if winner == "worker-a" {
+            "worker-b"
+        } else {
+            "worker-a"
+        };
+
+        // The winner's retry is answered; the loser cannot release or complete.
+        assert!(matches!(
+            claim(a.id, &t1, &winner, &NoTasks, Utc::now())
+                .await
+                .unwrap(),
+            Transition::Done(_)
+        ));
+        assert_eq!(
+            release(a.id, &t1, loser, &NoTasks, Utc::now())
+                .await
+                .unwrap(),
+            Transition::NotHolder
+        );
+        assert_eq!(
+            complete(a.id, &t1, loser, None, &NoTasks, Utc::now())
+                .await
+                .unwrap(),
+            Transition::NotHolder
+        );
+
+        // A sibling thread learns nothing: not by list, claim, release, completion, reassignment or removal.
+        let sibling = owner("t2");
+        assert!(
+            list(&sibling, Filter::default(), &NoTasks)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            claim(a.id, &sibling, "worker-c", &NoTasks, Utc::now())
+                .await
+                .unwrap(),
+            Transition::NotFound
+        );
+        assert_eq!(
+            release(a.id, &sibling, &winner, &NoTasks, Utc::now())
+                .await
+                .unwrap(),
+            Transition::NotFound
+        );
+        assert_eq!(
+            complete(a.id, &sibling, &winner, None, &NoTasks, Utc::now())
+                .await
+                .unwrap(),
+            Transition::NotFound
+        );
+        assert_eq!(
+            reassign(
+                a.id,
+                &sibling,
+                1,
+                &sibling,
+                Binding::default(),
+                &NoTasks,
+                Utc::now()
+            )
+            .await
+            .unwrap(),
+            Reassign::NotFound
+        );
+        assert_eq!(
+            remove(a.id, &sibling, Utc::now()).await.unwrap(),
+            Removal::NotFound
+        );
+
+        let Transition::Done(done) =
+            complete(a.id, &t1, &winner, Some("Fixed"), &NoTasks, Utc::now())
+                .await
+                .unwrap()
+        else {
+            panic!("the holder completes");
+        };
+        assert_eq!(done.status, Status::Done);
+        assert_eq!(done.claimant_thread_id, None);
+        assert_eq!(done.summary.as_deref(), Some("Fixed"));
+        assert_eq!(
+            claim(a.id, &t1, "worker-c", &NoTasks, Utc::now())
+                .await
+                .unwrap(),
+            Transition::Conflict(Status::Done)
+        );
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_stale_reassignment_is_refused_and_a_claim_ends_with_its_owner() {
+        let p = project("shop", "SHP").await;
+        let a = created(
+            intake(
+                &new(p, "cap-1", "Fix"),
+                Some(&key("k1")),
+                &NoTasks,
+                Utc::now(),
+            )
+            .await
+            .unwrap(),
+        );
+        let (t1, t2, t3) = (owner("t1"), owner("t2"), owner("t3"));
+        let Transition::Done(claimed) = claim(a.id, &t1, "worker", &NoTasks, Utc::now())
+            .await
+            .unwrap()
+        else {
+            panic!("claimed");
+        };
+
+        let (x, y) = tokio::join!(
+            reassign(
+                a.id,
+                &t1,
+                claimed.revision,
+                &t2,
+                Binding::default(),
+                &NoTasks,
+                Utc::now()
+            ),
+            reassign(
+                a.id,
+                &t1,
+                claimed.revision,
+                &t3,
+                Binding::default(),
+                &NoTasks,
+                Utc::now()
+            ),
+        );
+        let (x, y) = (x.unwrap(), y.unwrap());
+        let moved = match (&x, &y) {
+            (Reassign::Reassigned(m), Reassign::NotFound)
+            | (Reassign::NotFound, Reassign::Reassigned(m)) => m.clone(),
+            other => panic!("expected one reassignment, got {other:?}"),
+        };
+        // The claim ended, the provenance stayed.
+        assert_eq!(moved.status, Status::Todo);
+        assert_eq!(moved.claimant_thread_id, None);
+        assert_eq!(moved.number, a.number);
+        assert_eq!(moved.capture_id, a.capture_id);
+        assert_eq!(moved.created_by, a.created_by);
+        assert_eq!(moved.revision, claimed.revision + 1);
+        assert_eq!(
+            release(a.id, &moved.owner, "worker", &NoTasks, Utc::now())
+                .await
+                .unwrap(),
+            Transition::Conflict(Status::Todo)
+        );
+
+        // The new owner's stale revision is answered with the row it can see.
+        assert_eq!(
+            reassign(
+                a.id,
+                &moved.owner,
+                claimed.revision,
+                &t1,
+                Binding::default(),
+                &NoTasks,
+                Utc::now()
+            )
+            .await
+            .unwrap(),
+            Reassign::Stale(moved.clone())
+        );
+        // The capture's earlier owner replays it as moved, without the row.
+        let replay = intake(
+            &new(p, "cap-1", "Fix"),
+            Some(&key("k1")),
+            &NoTasks,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replay, Intake::Moved);
+        assert!(
+            list(&t1, Filter::default(), &NoTasks)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            list(
+                &moved.owner,
+                Filter {
+                    project_id: Some(p),
+                    status: Some(Status::Todo)
+                },
+                &NoTasks
+            )
+            .await
+            .unwrap(),
+            [moved]
+        );
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn an_attempt_binding_holds_only_while_its_tasks_row_exists() {
+        let p = project("shop", "SHP").await;
+        let mut bound = new(p, "cap-1", "Fix");
+        bound.binding = Binding {
+            task_id: Some(3),
+            attempt_id: Some(7),
+        };
+        let a = created(intake(&bound, None, &OnlySeven, Utc::now()).await.unwrap());
+        assert_eq!(a.binding.attempt_id, Some(7));
+        // Read without Tasks, the binding has no attempt.
+        let seen = get(a.id, &owner("t1"), &NoTasks).await.unwrap().unwrap();
+        assert_eq!(
+            seen.binding,
+            Binding {
+                task_id: Some(3),
+                attempt_id: None
+            }
+        );
+
+        // An attempt that does not exist is stored as no binding.
+        let mut invalid = new(p, "cap-2", "Fix");
+        invalid.binding.attempt_id = Some(8);
+        let b = created(
+            intake(&invalid, None, &OnlySeven, Utc::now())
+                .await
+                .unwrap(),
+        );
+        assert_eq!(b.binding.attempt_id, None);
+        let stored: Option<bool> = sql("SELECT attempt_id IS NULL FROM annotations WHERE id = ?1")
+            .unwrap()
+            .bind(b.id)
+            .scalar()
+            .await
+            .unwrap();
+        assert_eq!(stored, Some(true));
+        let Reassign::Reassigned(rebound) = reassign(
+            b.id,
+            &owner("t1"),
+            b.revision,
+            &owner("t1"),
+            Binding {
+                task_id: None,
+                attempt_id: Some(9),
+            },
+            &OnlySeven,
+            Utc::now(),
+        )
+        .await
+        .unwrap() else {
+            panic!("reassigned");
+        };
+        assert_eq!(rebound.binding, Binding::default());
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_removed_capture_stays_removed_and_its_number_is_never_reused() {
+        let p = project("shop", "SHP").await;
+        let request = new(p, "cap-1", "Fix");
+        let a = created(
+            intake(&request, Some(&key("k1")), &NoTasks, Utc::now())
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            remove(a.id, &owner("t1"), Utc::now()).await.unwrap(),
+            Removal::Removed
+        );
+        assert_eq!(
+            remove(a.id, &owner("t1"), Utc::now()).await.unwrap(),
+            Removal::AlreadyRemoved
+        );
+        assert_eq!(
+            remove(a.id, &owner("t2"), Utc::now()).await.unwrap(),
+            Removal::NotFound
+        );
+
+        for k in [Some(key("k1")), Some(key("k2")), None] {
+            assert_eq!(
+                intake(&request, k.as_ref(), &NoTasks, Utc::now())
+                    .await
+                    .unwrap(),
+                Intake::Removed
+            );
+        }
+        assert_eq!(
+            intake(
+                &new(p, "cap-1", "Other content"),
+                None,
+                &NoTasks,
+                Utc::now()
+            )
+            .await
+            .unwrap(),
+            Intake::CaptureConflict
+        );
+        assert_eq!(count("annotations").await, 0);
+        assert_eq!(count("annotation_tombstones").await, 1);
+        let next = created(
+            intake(&new(p, "cap-2", "Fix"), None, &NoTasks, Utc::now())
+                .await
+                .unwrap(),
+        );
+        assert_eq!(next.number, 2);
+        assert!(next.id > a.id);
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_failed_intake_gives_its_number_back_and_keeps_no_receipt() {
+        let p = project("shop", "SHP").await;
+        created(
+            intake(&new(p, "cap-1", "Fix"), None, &NoTasks, Utc::now())
+                .await
+                .unwrap(),
+        );
+        // A row holds number 2 without the sequence knowing, so the next insert fails after the number is taken.
+        sql("INSERT INTO annotations (project_id, number, revision, status, comment, payload, surface,
+                 capture_environment_id, capture_id, capture_fingerprint, created_by, owner_environment_id,
+                 owner_thread_id, created_at, updated_at)
+             VALUES (?1, 2, 1, 'todo', 'x', '{}', 'chrome', 'env-1', 'planted', 'x', 'x', 'env-1', 'tx', 't', 't')")
+        .unwrap()
+        .bind(p)
+        .statement()
+        .await
+        .unwrap();
+        let _ = intake(
+            &new(p, "cap-2", "Fix"),
+            Some(&key("k2")),
+            &NoTasks,
+            Utc::now(),
+        )
+        .await
+        .unwrap_err();
+        let last: Option<i64> =
+            sql("SELECT last_number FROM annotation_project_sequences WHERE project_id = ?1")
+                .unwrap()
+                .bind(p)
+                .scalar()
+                .await
+                .unwrap();
+        assert_eq!(last, Some(1));
+        assert_eq!(count("annotation_requests").await, 0);
+        assert_eq!(count("annotations").await, 2);
+    }
+}

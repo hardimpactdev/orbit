@@ -4849,6 +4849,221 @@
         }
       }
     },
+    "/api/v1/annotations": {
+      "get": {
+        "operationId": "annotation-list",
+        "summary": "List one thread's annotations",
+        "tags": [
+          "Annotations"
+        ],
+        "description": "Lists the annotations one owner thread holds, by Project and number. Needs the owner environment's direct access edge. Only the named thread's rows are read: another thread's annotations are never counted or named. A row in a Project the caller no longer reaches is left out; naming such a Project in `project_id` is refused. `attempt_id` is shown only while its Tasks conversation row exists and Tasks is enabled. HTTP only, never an MCP tool.",
+        "parameters": [
+          {
+            "name": "environment_id",
+            "in": "query",
+            "required": true,
+            "description": "The owner thread's Conn environment. The caller must be its serving node or hold a direct grant to that node.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "example": "env-acme-dev"
+          },
+          {
+            "name": "thread_id",
+            "in": "query",
+            "required": true,
+            "description": "The owner thread, unique only within its environment. Only this thread's annotations are read or changed.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "example": "thread-1"
+          },
+          {
+            "name": "project_id",
+            "in": "query",
+            "required": false,
+            "description": "Only this Project's annotations.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "description": "Only annotations in this status.",
+            "schema": {
+              "$ref": "#/components/schemas/AnnotationStatus"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The thread's annotations.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Annotation"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found (`not_found`): no Instance or host Node registers the environment, whoever asks.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      },
+      "post": {
+        "operationId": "annotation-create",
+        "summary": "Accept a capture as a Hub annotation",
+        "tags": [
+          "Annotations"
+        ],
+        "description": "Accepts one capture for an owner thread and numbers it in its destination Project. The destination is never the client's choice: `target` is resolved again with the `annotation:resolve-target` rules and access checks, in the same transaction that allocates the Project's next number, inserts the annotation and stores the request key. A refused or failed intake writes nothing and uses no number. Needs the direct access edge to the owner environment and, when it differs, the capture's environment. Intake is idempotent on two levels: an optional `Idempotency-Key` (scoped to the calling node) replays the same request and refuses another request; the capture's own `(environment_id, capture_id)` replays the same capture under any key, refuses other content under the same ID, and is never accepted again after removal. A replay reads the annotation as it is now, through the owner thread's visibility: a capture another thread holds now answers `annotation.capture_moved` and names nothing. `attempt_id` binds only while its Tasks conversation row exists and Tasks is enabled; a missing row is no binding. HTTP only, never an MCP tool. Activity keeps no input.",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "description": "Optional request key (1 to 128 characters from `A-Z`, `a-z`, `0-9`, `.`, `_`, `:`, `-`), scoped to the calling node. The same key with the same request replays the annotation (HTTP 200, `meta.replayed`); with another request it is refused (`409 annotation.idempotency_conflict`). It is kept with the annotation store, not as an Operation key.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnnotationCreateRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The annotation, numbered in its Project.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Annotation"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "A replay: the same request key or capture was accepted before for this owner thread. The annotation as it is now.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Annotation"
+                    },
+                    "meta": {
+                      "type": "object",
+                      "required": [
+                        "replayed"
+                      ],
+                      "properties": {
+                        "replayed": {
+                          "const": true
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found (`not_found`): no Instance or host Node registers a named environment, whoever asks.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict: the target does not resolve to a destination the caller may annotate (`annotation.target_unavailable`, with `details.outcome` `unresolved`, `ambiguous`, `stale` or `unauthorized` and nothing else); the request key was used for another request (`annotation.idempotency_conflict`); the capture ID was used for other content (`annotation.capture_conflict`); another thread holds the capture now (`annotation.capture_moved`); or the capture was removed (`annotation.capture_removed`). None names another thread's annotation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
     "/api/v1/annotations/resolve-target": {
       "post": {
         "operationId": "annotation-resolve-target",
@@ -4888,6 +5103,345 @@
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/annotations/{annotation}": {
+      "delete": {
+        "operationId": "annotation-delete",
+        "summary": "Remove an annotation and keep its tombstone",
+        "tags": [
+          "Annotations"
+        ],
+        "description": "Removes the owner thread's annotation and keeps a tombstone of its capture in one transaction. Its number and ID are never used again, and the same capture is never accepted again (`annotation.capture_removed`). Repeating the removal answers `removed: false`. Needs the owner environment's direct access edge; the Project is not checked, so an owner that lost the Project can still remove its own annotation. HTTP only, never an MCP tool.",
+        "parameters": [
+          {
+            "name": "annotation",
+            "in": "path",
+            "required": true,
+            "description": "The annotation's ID. An ID another thread owns answers exactly as one that does not exist.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "example": 12
+          },
+          {
+            "name": "environment_id",
+            "in": "query",
+            "required": true,
+            "description": "The owner thread's Conn environment. The caller must be its serving node or hold a direct grant to that node.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          },
+          {
+            "name": "thread_id",
+            "in": "query",
+            "required": true,
+            "description": "The owner thread, unique only within its environment. Only this thread's annotations are read or changed.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Whether this request removed it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "removed"
+                      ],
+                      "properties": {
+                        "removed": {
+                          "type": "boolean"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found (`not_found`): the environment is unknown, or the owner thread holds no such annotation and never removed it. Another thread's annotation answers the same.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/annotations/{annotation}/claim": {
+      "post": {
+        "operationId": "annotation-claim",
+        "summary": "Claim a todo annotation for a thread",
+        "tags": [
+          "Annotations"
+        ],
+        "description": "Claims the owner thread's `todo` annotation for `claimant_thread_id` (the owner thread when left out) in one statement: it becomes `in_progress` and its revision grows. A retry by the thread that holds the claim answers the annotation unchanged. Needs the owner environment's direct access edge and the annotation's Project. HTTP only, never an MCP tool.",
+        "parameters": [
+          {
+            "name": "annotation",
+            "in": "path",
+            "required": true,
+            "description": "The annotation's ID. An ID another thread owns answers exactly as one that does not exist.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "example": 12
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "environment_id",
+                  "thread_id"
+                ],
+                "properties": {
+                  "environment_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "description": "The owner thread's Conn environment. The caller must be its serving node or hold a direct grant to that node."
+                  },
+                  "thread_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "description": "The owner thread, unique only within its environment. Only this thread's annotations are read or changed."
+                  },
+                  "claimant_thread_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "description": "The thread that works on the annotation, in the owner's environment. Defaults to `thread_id`."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The claimed annotation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Annotation"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found (`not_found`): the environment is unknown, or the owner thread holds no such annotation. Another thread's annotation answers the same.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict: another thread holds the claim (`annotation.claimed`; the holder is not named), or the annotation is not `todo` (`annotation.not_claimable`, with `details.status`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/annotations/{annotation}/reassign": {
+      "post": {
+        "operationId": "annotation-reassign",
+        "summary": "Move an annotation to another owner thread",
+        "tags": [
+          "Annotations"
+        ],
+        "description": "Moves the owner thread's annotation to the thread `to` names, with a new display binding, only while it is still at `expected_revision`. Its capture source, creator, Project, Instance and number are kept. A claim on it ends in the same statement: `in_progress` goes back to `todo`. Needs the direct access edge to both the current and the new environment, and the annotation's Project. A stale revision moves nothing. `attempt_id` binds only while its Tasks conversation row exists and Tasks is enabled. HTTP only, never an MCP tool.",
+        "parameters": [
+          {
+            "name": "annotation",
+            "in": "path",
+            "required": true,
+            "description": "The annotation's ID. An ID another thread owns answers exactly as one that does not exist.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "example": 12
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "environment_id",
+                  "thread_id",
+                  "expected_revision",
+                  "to"
+                ],
+                "properties": {
+                  "environment_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "description": "The current owner thread's Conn environment."
+                  },
+                  "thread_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "description": "The current owner thread."
+                  },
+                  "expected_revision": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "The revision the caller last read."
+                  },
+                  "to": {
+                    "$ref": "#/components/schemas/AnnotationOwner"
+                  },
+                  "task_id": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 1,
+                    "description": "The new display binding's Task."
+                  },
+                  "attempt_id": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "minimum": 1,
+                    "description": "The new display binding's Task attempt (a Tasks conversation row). Needs `task_id`."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The annotation as its new owner sees it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Annotation"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (`node_access.required`): the caller is neither the serving node of a named environment nor holds a direct grant to it, or lacks access to the annotation's Project. A caller with no node access at all is refused at admission (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found (`not_found`): a named environment is unknown, or the current owner thread holds no such annotation. Another thread's annotation answers the same.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Conflict (`annotation.revision_conflict`): the annotation changed since `expected_revision`; `details.current_revision` is the revision now.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           },
           "422": {
             "$ref": "#/components/responses/ValidationFailed"
@@ -37883,6 +38437,289 @@
             }
           }
         ]
+      },
+      "AnnotationStatus": {
+        "type": "string",
+        "enum": [
+          "todo",
+          "in_progress",
+          "done"
+        ],
+        "description": "An annotation's workflow state."
+      },
+      "AnnotationOwner": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "environment_id",
+          "thread_id"
+        ],
+        "description": "A Conn thread in the environment it lives in. A thread ID is unique only within its environment.",
+        "properties": {
+          "environment_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "thread_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          }
+        }
+      },
+      "AnnotationCreateRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "environment_id",
+          "thread_id",
+          "capture",
+          "target"
+        ],
+        "description": "One capture for an owner thread. The destination comes from `target` alone, resolved by the Gateway; a Project or Instance ID is never sent.",
+        "properties": {
+          "environment_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "The owner thread's Conn environment. The caller must be its serving node or hold a direct grant to that node."
+          },
+          "thread_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "The owner thread, unique only within its environment. Only this thread's annotations are read or changed."
+          },
+          "capture": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "environment_id",
+              "capture_id",
+              "comment"
+            ],
+            "description": "What the client captured. Never changed after intake.",
+            "properties": {
+              "environment_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "description": "The Conn environment the capture came from. The caller needs its direct access edge too when it is not the owner environment."
+              },
+              "capture_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9._:-]{1,128}$",
+                "description": "The client's ID for this capture, unique within its environment."
+              },
+              "comment": {
+                "type": "string",
+                "maxLength": 10000,
+                "description": "The capture's comment, at most 10000 bytes."
+              },
+              "details": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "additionalProperties": true,
+                "description": "Every other captured field (for example the page URL, element and geometry), at most 65536 bytes of JSON."
+              }
+            }
+          },
+          "target": {
+            "$ref": "#/components/schemas/AnnotationTargetRequest"
+          },
+          "task_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "The display binding's Task."
+          },
+          "attempt_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "The display binding's Task attempt (a Tasks conversation row). Needs `task_id`."
+          }
+        }
+      },
+      "Annotation": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "project_id",
+          "instance_id",
+          "number",
+          "revision",
+          "status",
+          "comment",
+          "summary",
+          "question",
+          "capture",
+          "created_by",
+          "owner",
+          "binding",
+          "claim",
+          "completed_at",
+          "created_at",
+          "updated_at"
+        ],
+        "description": "A Hub annotation as its owner thread sees it. Capture source, owner, display binding, destination and claimant are kept apart.",
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "project_id": {
+            "type": "integer",
+            "description": "The destination Project the resolver answered at intake."
+          },
+          "instance_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The destination Instance, `null` for a Project-only target."
+          },
+          "number": {
+            "type": "integer",
+            "description": "The annotation's number in its Project. Never used again, even after removal."
+          },
+          "revision": {
+            "type": "integer",
+            "description": "Grows with every change; `annotation:reassign` fences on it."
+          },
+          "status": {
+            "$ref": "#/components/schemas/AnnotationStatus"
+          },
+          "comment": {
+            "type": "string"
+          },
+          "summary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "question": {
+            "type": "boolean"
+          },
+          "capture": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "environment_id",
+              "capture_id",
+              "surface",
+              "details"
+            ],
+            "description": "The capture source: never changed after intake.",
+            "properties": {
+              "environment_id": {
+                "type": "string"
+              },
+              "capture_id": {
+                "type": "string"
+              },
+              "surface": {
+                "type": "string",
+                "enum": [
+                  "chrome",
+                  "commander_browser",
+                  "native_app",
+                  "conn_panel"
+                ]
+              },
+              "origin": {
+                "type": "string",
+                "description": "The canonical HTTPS origin, for `chrome` and `commander_browser`."
+              },
+              "app_bundle_id": {
+                "type": "string",
+                "description": "The lowercased bundle ID, for `native_app`."
+              },
+              "panel_id": {
+                "type": "string",
+                "description": "The panel ID, for `conn_panel`."
+              },
+              "details": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          },
+          "created_by": {
+            "type": "string",
+            "description": "The node that sent the capture."
+          },
+          "owner": {
+            "$ref": "#/components/schemas/AnnotationOwner"
+          },
+          "binding": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "task_id",
+              "attempt_id"
+            ],
+            "description": "Where the annotation is shown. `attempt_id` is `null` unless its Tasks conversation row exists and Tasks is enabled.",
+            "properties": {
+              "task_id": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "attempt_id": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            }
+          },
+          "claim": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "required": [
+              "thread_id",
+              "claimed_at"
+            ],
+            "description": "The temporary claimant while `in_progress`.",
+            "properties": {
+              "thread_id": {
+                "type": "string"
+              },
+              "claimed_at": {
+                "type": "string",
+                "format": "date-time"
+              }
+            }
+          },
+          "completed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
       }
     }
   }

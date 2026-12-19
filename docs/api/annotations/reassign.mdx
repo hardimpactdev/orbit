@@ -1,0 +1,38 @@
+---
+title: "annotation:reassign"
+sidebarTitle: "annotation:reassign"
+openapi: "/openapi.json POST /api/v1/annotations/{annotation}/reassign"
+description: "Move a Hub annotation to another owner thread at an expected revision."
+---
+
+Moves the owner thread's annotation to another thread, only while it is still at `expected_revision`.
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/annotations/12/reassign" \
+  -H 'Content-Type: application/json' \
+  -d '{"environment_id":"env-acme-dev","thread_id":"thread-1","expected_revision":2,
+       "to":{"environment_id":"env-acme-dev","thread_id":"thread-9"},"task_id":41,"attempt_id":88}'
+```
+
+## Behavior
+
+- **Provenance**: The capture source, creator, Project, Instance and number stay as they are. Only the owner and the display binding change.
+- **Claims end**: A claim on the annotation ends in the same statement. `in_progress` goes back to `todo`.
+- **Revision fence**: When the annotation changed since `expected_revision`, nothing moves and the answer is `409 annotation.revision_conflict` with `details.current_revision`.
+- **Access to both owners**: The caller needs the direct access edge to the current and the new environment, and must reach the annotation's Project.
+- **Display binding**: `attempt_id` needs `task_id`, and binds only while its Tasks conversation row exists and Tasks is enabled.
+- **Owner thread**: Every request names its owner thread with `environment_id` and `thread_id`. A thread ID is unique only within its environment. The environment must be registered by an Instance or a host Node, or the answer is `404 not_found` for every caller. The caller must be the environment's serving node or hold a direct grant to it, or the answer is `403 node_access.required`. Gateway authority alone does not reach another node's threads.
+- **Sibling threads**: Only the owner thread's annotations are read or changed. An annotation another thread owns answers exactly as one that does not exist. No list count, claim error, replay or conflict names it.
+- **Activity**: Activity records the command with the method and the literal path. It never keeps the body, the comment or the capture.
+
+This operation is HTTP only. No MCP tool offers it.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, no node access at all, or no direct access edge to a named environment's serving node. |
+| `404` | `not_found` | No Instance or host Node registers a named environment, whoever asks. |
+| `422` | `validation.failed` | The body or query is malformed, or an unknown field was sent. The error names the field with a fixed rule and never repeats what was sent. |
+| `404` | `not_found` | The current owner thread holds no such annotation. Another thread's annotation answers the same. |
+| `409` | `annotation.revision_conflict` | The annotation changed since `expected_revision`. |

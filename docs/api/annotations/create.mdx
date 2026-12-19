@@ -1,0 +1,72 @@
+---
+title: "annotation:create"
+sidebarTitle: "annotation:create"
+openapi: "/openapi.json POST /api/v1/annotations"
+description: "Accept a capture as a numbered Hub annotation for one thread, with its destination resolved by the Gateway."
+---
+
+Accepts one capture for an owner thread and numbers it in its destination Project. Chrome, Commander Browser, a native app capture and a registered Conn panel send the capture with the same lookup they send to [`annotation:resolve-target`](/api/annotations/resolve-target). The Gateway resolves it again and decides the destination itself.
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/annotations" \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: cap-7f3a' \
+  -d '{"environment_id":"env-acme-dev","thread_id":"thread-1",
+       "capture":{"environment_id":"env-acme-dev","capture_id":"cap-7f3a","comment":"The pay button overlaps the total",
+                  "details":{"url":"https://ludix.test/cart","selector":"#pay"}},
+       "target":{"surface":"chrome","origin":"https://ludix.test"}}'
+```
+
+```json
+{"data":{"id":12,"project_id":3,"instance_id":9,"number":4,"revision":1,"status":"todo",
+  "comment":"The pay button overlaps the total","summary":null,"question":false,
+  "capture":{"environment_id":"env-acme-dev","capture_id":"cap-7f3a","surface":"chrome","origin":"https://ludix.test",
+             "details":{"url":"https://ludix.test/cart","selector":"#pay"}},
+  "created_by":"mac","owner":{"environment_id":"env-acme-dev","thread_id":"thread-1"},
+  "binding":{"task_id":null,"attempt_id":null},"claim":null,"completed_at":null,
+  "created_at":"2026-12-19T12:00:00Z","updated_at":"2026-12-19T12:00:00Z"}}
+```
+
+## Behavior
+
+- **Resolved destination**: `target` is resolved with the `annotation:resolve-target` rules and access checks, in the same transaction that numbers and stores the annotation. A Project or Instance ID is never sent. When the target does not resolve for the caller, the answer is `409 annotation.target_unavailable` with `details.outcome` (`unresolved`, `ambiguous`, `stale` or `unauthorized`) and nothing else.
+- **Numbering**: The Project's next number is allocated in the intake's transaction. A refused or failed intake writes nothing and uses no number. A number is never used again, even after removal.
+- **Request key**: An optional `Idempotency-Key`, scoped to the calling node, replays the same request with `200` and `meta.replayed: true`. The same key with another request is `409 annotation.idempotency_conflict`. The key is kept with the annotation store, not as an Operation key.
+- **Capture identity**: The capture's `(environment_id, capture_id)` replays the same capture under any key. The same capture ID with other content is `409 annotation.capture_conflict`. A capture another thread holds now is `409 annotation.capture_moved`, which names nothing else. A removed capture is never accepted again: `409 annotation.capture_removed`.
+- **Replays read the present**: A replay answers the annotation as it is now, as the owner thread sees it.
+- **Capture environment**: When `capture.environment_id` differs from the owner's, the caller needs the direct access edge to it too.
+- **Display binding**: `task_id` and `attempt_id` say where the annotation is shown. `attempt_id` names a Tasks conversation row and needs `task_id`. It binds only while that row exists and Tasks is enabled. A missing row is no binding, and the annotation is still accepted.
+- **Owner thread**: Every request names its owner thread with `environment_id` and `thread_id`. A thread ID is unique only within its environment. The environment must be registered by an Instance or a host Node, or the answer is `404 not_found` for every caller. The caller must be the environment's serving node or hold a direct grant to it, or the answer is `403 node_access.required`. Gateway authority alone does not reach another node's threads.
+- **Sibling threads**: Only the owner thread's annotations are read or changed. An annotation another thread owns answers exactly as one that does not exist. No list count, claim error, replay or conflict names it.
+- **Activity**: Activity records the command with the method and the literal path. It never keeps the body, the comment or the capture.
+
+This operation is HTTP only. No MCP tool offers it.
+
+## Request body
+
+| Field | Description |
+| --- | --- |
+| `environment_id`, `thread_id` | Required. The owner thread, 1 to 256 characters each, without control characters. |
+| `capture.environment_id` | Required. The Conn environment the capture came from. |
+| `capture.capture_id` | Required. The client's ID for the capture, 1 to 128 characters from `A-Z a-z 0-9 . _ : -`, unique within its environment. |
+| `capture.comment` | Required. At most 10000 bytes. |
+| `capture.details` | Optional. A JSON object of every other captured field, such as the page URL, element and geometry, at most 65536 bytes. |
+| `target` | Required. The lookup [`annotation:resolve-target`](/api/annotations/resolve-target) takes: `surface`, its one lookup field and an optional `expected_target`. |
+| `task_id`, `attempt_id` | Optional positive integers. The display binding. |
+
+## Flow
+
+<div className="flow-at" data-chart="annotations/annotation"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, no node access at all, or no direct access edge to a named environment's serving node. |
+| `404` | `not_found` | No Instance or host Node registers a named environment, whoever asks. |
+| `422` | `validation.failed` | The body or query is malformed, or an unknown field was sent. The error names the field with a fixed rule and never repeats what was sent. |
+| `409` | `annotation.target_unavailable` | The target does not resolve to a destination the caller may annotate. `details.outcome` says why. |
+| `409` | `annotation.idempotency_conflict` | The request key was used for another request. |
+| `409` | `annotation.capture_conflict` | The capture ID was used for other content. |
+| `409` | `annotation.capture_moved` | Another thread holds the capture now. |
+| `409` | `annotation.capture_removed` | The capture was removed and is not accepted again. |
