@@ -2441,6 +2441,10 @@ impl Render for WebPanelHost {
     }
 }
 
+#[path = "web_panel_network_policy.rs"]
+pub mod network_policy;
+pub use network_policy::{PanelNetworkPolicy, PanelRequestKind};
+
 #[cfg(all(test, feature = "panel-api", feature = "panel-web-toolbar"))]
 #[path = "web_panel_requests_tests.rs"]
 mod requests_toolbar_tests;
