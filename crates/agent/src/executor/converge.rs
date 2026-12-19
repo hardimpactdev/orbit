@@ -316,7 +316,10 @@ fn converge_with_hooks(
             outcomes["app-dev"]["problems"] = json!(app_dev_problems);
         }
     }
-    let state = observe_state(&after, &ctx.node, &ctx.session_key);
+    let state = crate::observer::state::with_instance_stations(
+        observe_state(&after, &ctx.node, &ctx.session_key),
+        &ctx.deferred_stations,
+    );
     drop(lock);
     if prune {
         roles::runtime::prune_after_reconcile(&after);

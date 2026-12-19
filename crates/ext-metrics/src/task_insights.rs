@@ -101,7 +101,7 @@ fn exposition(projects: &[ProjectTaskInsights]) -> String {
     gauge(
         &mut text,
         metric,
-        "Task failures by attention reason in the last 30 days.",
+        "Task attention flags raised in the last 30 days, by reason.",
     );
     for project in projects {
         let id = project.project_id;

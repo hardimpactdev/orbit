@@ -71,6 +71,8 @@ PROFILE_ONLY_KEYCHAIN_GROUPS = frozenset({"com.apple.token"})
 BUNDLE_NAME = "Conn.app"
 BUNDLE_ID = "com.nckrtl.conn.ios"
 EXECUTABLE_NAME = "Conn"
+# The name the Home Screen shows. The executable, bundle and module stay Conn.
+DISPLAY_NAME = "Commander"
 EXECUTABLE_PATH = f"{BUNDLE_NAME}/{EXECUTABLE_NAME}"
 INFO_PLIST_PATH = f"{BUNDLE_NAME}/Info.plist"
 EMBEDDED_PROFILE_PATH = f"{BUNDLE_NAME}/embedded.mobileprovision"
@@ -1780,8 +1782,8 @@ def validate_info_plist(
         raise ReleaseError("info_plist_mismatch", "Info.plist CFBundleExecutable must be Conn")
     if info.get("CFBundlePackageType") != "APPL":
         raise ReleaseError("info_plist_mismatch", "Info.plist CFBundlePackageType must be APPL")
-    if info.get("CFBundleDisplayName") != EXECUTABLE_NAME:
-        raise ReleaseError("info_plist_mismatch", "Info.plist CFBundleDisplayName must be Conn")
+    if info.get("CFBundleDisplayName") != DISPLAY_NAME:
+        raise ReleaseError("info_plist_mismatch", f"Info.plist CFBundleDisplayName must be {DISPLAY_NAME}")
     if info.get("CFBundleShortVersionString") != expected_version:
         raise ReleaseError("info_plist_mismatch", "Info.plist CFBundleShortVersionString does not match release evidence")
     if info.get("CFBundleVersion") != expected_build:

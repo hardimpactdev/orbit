@@ -21977,7 +21977,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Reports task delivery for the period and the period before it, with trends, a breakdown by implementer model, and the per-Project summary. A row is a top-level task that completed, failed or was cancelled, counted when it ended, or a task whose pull request merged while it is still open, counted at the merge. Every number with no sample is null. Merges are recorded from signed GitHub deliveries while Factory is enabled.",
+        "description": "Reports task delivery for the period and the period before it, with trends, a breakdown by implementer model, and the per-Project summary. A row is a top-level task whose pull request merged, counted at the merge, or that completed, failed or was cancelled without one, counted when it ended. It also reports the open tasks now and the attention flags raised in the period. Every number with no sample is null. Merges are recorded from signed GitHub deliveries while Factory is enabled.",
         "parameters": [
           {
             "name": "period",
@@ -23484,7 +23484,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Sends an approved automated task back for one round on its own copy and branch. An approval held for review before publication (`waiting_for_review` under `review_before_pr`, no pull request, no release started) gets a correction round. An approval that is the head of the task's open pull request, with no publication, conflict round, merge or attention holding the task, gets the fixup round trusted GitHub feedback starts: GitHub must still show the pull request open on that head, a queued pull request leaves the merge queue before anything is recorded, a sleeping task instance wakes, and the approved fixup is published to the same pull request. Bind the request to the approval `task:show` names in `hub.review_approval_id`. The approval is revoked in the same step that records the request, so `task:complete` refuses the task until a new approval exists. The implementer receives the exact feedback once with the prior candidate, the Project check requires a changed commit, and a fresh independent reviewer reviews the whole combined candidate. Before publication the new approval is held again, even if the Project switched to `pr_when_done`, with a new `review_approval_id`, and nothing is pushed, published, merged or removed. Repeat a `request_id` with the same `feedback` and `review_approval_id` to get the original Operation back after a lost response, a restart or later rounds.",
+        "description": "Sends an approved task back for one round on its own copy and branch. An approval held for review before publication (`waiting_for_review` under `review_before_pr`, no pull request, no release started) gets a correction round. An approval that is the head of the task's open pull request, with no publication, conflict round, merge or attention holding the task, gets the fixup round trusted GitHub feedback starts: GitHub must still show the pull request open on that head, a queued pull request leaves the merge queue before anything is recorded, a sleeping task instance wakes, and the approved fixup is published to the same pull request. Bind the request to the approval `task:show` names in `hub.review_approval_id`. The approval is revoked in the same step that records the request, so `task:complete` refuses the task until a new approval exists. The implementer receives the exact feedback once with the prior candidate, the Project check requires a changed commit, and a fresh independent reviewer reviews the whole combined candidate. Before publication the new approval is held again, even if the Project switched to `pr_when_done`, with a new `review_approval_id`, and nothing is pushed, published, merged or removed. Repeat a `request_id` with the same `feedback` and `review_approval_id` to get the original Operation back after a lost response, a restart or later rounds.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -31730,6 +31730,7 @@
           "project",
           "route",
           "schedule",
+          "task",
           "tool",
           "websocket_app"
         ],
@@ -34713,7 +34714,7 @@
               "type": "integer",
               "minimum": 0
             },
-            "description": "Failed tasks by recorded attention reason. Missing reasons count as unknown."
+            "description": "The needs_attention flags of the Project's top-level tasks raised in the period, by reason, whether still open or cleared since."
           }
         }
       },
@@ -35651,7 +35652,7 @@
               "null"
             ],
             "minimum": 0,
-            "description": "Median from ready to deployed. Orbit records no deploy of a merged task yet, so this is null."
+            "description": "Median from ready to the verified live release that contains the merge, over merged rows with a recorded deploy."
           },
           "deploy_wait_ms": {
             "type": [
@@ -35659,7 +35660,7 @@
               "null"
             ],
             "minimum": 0,
-            "description": "Median from merged to deployed. Null for the same reason."
+            "description": "Median from merged to the verified live release that contains the merge, over merged rows with a recorded deploy."
           },
           "pr_merge_wait_ms": {
             "type": [
@@ -35676,7 +35677,7 @@
             ],
             "minimum": 0,
             "maximum": 1,
-            "description": "Share of merged rows that needed no feedback fixup subtask."
+            "description": "Share of merged rows whose first conclusive CI result passed with no feedback fixup, conflict round, failed Project check or commit pushed outside Orbit, of the merged rows with a recorded first CI result, whatever their rework. A draft's CI is not recorded. Null when none has one."
           },
           "wasted_share": {
             "type": [
@@ -35685,7 +35686,7 @@
             ],
             "minimum": 0,
             "maximum": 1,
-            "description": "Share of known tokens spent on rows that did not merge."
+            "description": "Share of known tokens that went to waste: every token of a failed or cancelled row that did not merge, and on a merged row the tokens of the agents of its feedback fixup subtasks. A completed row that did not merge wasted nothing."
           },
           "review_rounds": {
             "type": [
@@ -35694,6 +35695,15 @@
             ],
             "minimum": 0,
             "description": "Review verdicts per reviewed subtask. A blocked review is no verdict and does not count."
+          },
+          "touchless_share": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 1,
+            "description": "Share of judged rows that were touchless: merged at a head Orbit produced, with its deploy verified when a Gateway release or the live Instance's automatic deploy ships the Project's merges (its production Instance, or its default when it has none), and with no succeeded task:start, task:wake, task:turn, task:resolve-conflicts, task:complete, task:request-changes, task:model-set or task:cancel after the task was ready. Only tasks created since Orbit records task Activity targets are judged; a merge still waiting for its verified deploy, or with no merge commit recorded to verify it by, is not judged. Null when no row is judged; absent from older Gateways."
           }
         },
         "description": "The numbers of the rows in one window. Medians use the nearest rank."
@@ -35744,7 +35754,7 @@
           },
           "weekly": {
             "type": "array",
-            "description": "The last 12 whole UTC weeks, oldest first, whatever the period.",
+            "description": "The last 12 whole UTC weeks, each from Monday 00:00 UTC, oldest first and the current one last, whatever the period.",
             "items": {
               "type": "object",
               "required": [
@@ -35887,6 +35897,15 @@
                       "minimum": 0,
                       "maximum": 1,
                       "description": "Share of the rows that merged."
+                    },
+                    "touchless_share": {
+                      "type": [
+                        "number",
+                        "null"
+                      ],
+                      "minimum": 0,
+                      "maximum": 1,
+                      "description": "As the summary's touchless_share, over the model's rows. Absent from older Gateways."
                     }
                   }
                 }
@@ -35898,6 +35917,132 @@
             "description": "The per-Project summary of the same period, as Metrics scrapes it.",
             "items": {
               "$ref": "#/components/schemas/ProjectTaskInsights"
+            }
+          },
+          "open": {
+            "type": "object",
+            "description": "The top-level tasks that have not ended and are out of the backlog, as they are at the time of the read, whatever the period. Absent from older Gateways.",
+            "required": [
+              "total",
+              "by_status",
+              "stuck_count",
+              "stuck_by_reason",
+              "median_age_ms_by_status",
+              "oldest_red_pr"
+            ],
+            "properties": {
+              "total": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "by_status": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Open tasks by status."
+              },
+              "stuck_count": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Open tasks that need attention."
+              },
+              "stuck_by_reason": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Open tasks that need attention, by attention reason."
+              },
+              "median_age_ms_by_status": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Nearest-rank median time since each open task was ready, or created when it never was, by status."
+              },
+              "oldest_red_pr": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "required": [
+                      "task_id",
+                      "project_id",
+                      "pull_request",
+                      "failed_at",
+                      "failed_check",
+                      "age_ms"
+                    ],
+                    "properties": {
+                      "task_id": {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      "project_id": {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      "pull_request": {
+                        "type": "integer",
+                        "minimum": 1
+                      },
+                      "failed_at": {
+                        "type": "string",
+                        "description": "When Factory recorded the red check on the pull request's head."
+                      },
+                      "failed_check": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "age_ms": {
+                        "type": "integer",
+                        "minimum": 0
+                      }
+                    }
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The open task pull request, not merged, whose recorded red check is the oldest; null when there is none. A pull request closed unmerged is left out."
+              }
+            }
+          },
+          "attention_causes": {
+            "type": "object",
+            "description": "The needs_attention flags of top-level tasks raised in the period, by reason: still open, cleared since (by a clear, another reason or the task's end), and both. Absent from older Gateways.",
+            "required": [
+              "active",
+              "cleared",
+              "total"
+            ],
+            "properties": {
+              "active": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "cleared": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "total": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
             }
           }
         }

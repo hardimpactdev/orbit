@@ -12,6 +12,12 @@
 //! container's `/etc/<prefix>/instance.env` gives every development unit `APP_URL` and
 //! `ORBIT_DEV_SERVER_ORIGIN=https://<domain>/__orbit/vite`, which a project's Vite config uses as
 //! `server.origin`.
+//!
+//! The static panel recipe is the production counterpart: a Vite frontend whose web root is its build output `dist/`
+//! ([`STATIC_BUILD_DIR`]). Its release builds in preparation with the Project's frozen lockfile
+//! ([`static_build_steps`]) and FrankenPHP serves only `dist/` without PHP ([`WEB_SERVE_STATIC`]): HTML revalidates and
+//! Vite's fingerprinted `/assets/*` are immutable. The application folder is the parent of `dist/`, so `.env`, the
+//! sources, the lockfile and the repository's `.git` stay outside the web root.
 
 use serde_json::{Map, Value, json};
 
@@ -30,6 +36,62 @@ pub const RESERVED_ENVIRONMENT_KEYS: [&str; 2] = ["PATH", "NODE_USE_SYSTEM_CA"];
 
 /// The placeholder a vp-dev definition names its port with; the container port replaces it.
 const PORT_PLACEHOLDER: &str = "${ORBIT_DEV_SERVER_PORT}";
+
+/// The build output folder a static panel serves: Vite's `build.outDir`.
+pub const STATIC_BUILD_DIR: &str = "dist";
+
+/// The release plan's `web.serve` for a static panel; anything else is a PHP app.
+pub const WEB_SERVE_STATIC: &str = "static";
+/// The release plan's `web.serve` for a PHP app.
+pub const WEB_SERVE_PHP: &str = "php";
+
+/// How long each static panel build step may run.
+const STATIC_BUILD_TIMEOUT_SECONDS: i64 = 600;
+
+/// Whether a web root (`<application>/dist`, relative or absolute) is a static panel's build output.
+pub fn serves_static_build(root: &str) -> bool {
+    root.trim_end_matches('/').rsplit('/').next() == Some(STATIC_BUILD_DIR)
+}
+
+/// The release plan's `web.serve` for a web root.
+pub fn web_serve(root: &str) -> &'static str {
+    if serves_static_build(root) {
+        WEB_SERVE_STATIC
+    } else {
+        WEB_SERVE_PHP
+    }
+}
+
+/// The `before_activation` steps a static panel's release runs in preparation, in the application folder, before the
+/// Instance's own: a frozen-lockfile install, skipped while the manifest and lockfile are unchanged, then the build
+/// that writes `dist/`. Both are required, so a failed build never reaches a candidate and the live release keeps
+/// serving. `application_relative` is the application folder relative to the repository root.
+pub fn static_build_steps(application_relative: &str) -> Vec<Value> {
+    let input = |file: &str| {
+        let dir = application_relative.trim_matches('/');
+        if dir.is_empty() {
+            file.to_owned()
+        } else {
+            format!("{dir}/{file}")
+        }
+    };
+    vec![
+        json!({
+            "name": "panel-install",
+            "command": "bun install --frozen-lockfile",
+            "timeout_seconds": STATIC_BUILD_TIMEOUT_SECONDS,
+            "required": true,
+            "inputs": [input("package.json"), input("bun.lock")],
+        }),
+        json!({
+            "name": "panel-build",
+            "command": "bun run build",
+            "timeout_seconds": STATIC_BUILD_TIMEOUT_SECONDS,
+            "required": true,
+            "inputs": [],
+        }),
+    ]
+}
 
 /// Whether `preset` names a known preset.
 pub fn is_known(preset: &str) -> bool {
@@ -175,6 +237,34 @@ mod tests {
         );
         assert!(definition_command("other").is_none());
         assert!(!is_known("other"));
+    }
+
+    #[test]
+    fn a_dist_root_is_a_static_panel_built_from_its_frozen_lockfile() {
+        assert!(serves_static_build(
+            "/srv/workspace/conn/apps/gpui/panels/tasks/dist"
+        ));
+        assert!(serves_static_build("dist/"));
+        assert!(!serves_static_build("/srv/workspace/public"));
+        assert!(!serves_static_build("/srv/workspace/distribution"));
+        assert_eq!(web_serve("/srv/workspace/public"), WEB_SERVE_PHP);
+        assert_eq!(web_serve("/srv/workspace/panel/dist"), WEB_SERVE_STATIC);
+
+        let steps = static_build_steps("conn/apps/gpui/panels/tasks");
+        assert_eq!(steps[0]["command"], "bun install --frozen-lockfile");
+        assert_eq!(
+            steps[0]["inputs"],
+            json!([
+                "conn/apps/gpui/panels/tasks/package.json",
+                "conn/apps/gpui/panels/tasks/bun.lock"
+            ])
+        );
+        assert_eq!(steps[1]["command"], "bun run build");
+        assert!(steps.iter().all(|s| s["required"] == true));
+        assert_eq!(
+            static_build_steps("")[0]["inputs"],
+            json!(["package.json", "bun.lock"])
+        );
     }
 
     #[test]
