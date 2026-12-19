@@ -1064,6 +1064,9 @@ pub struct WebPanelHost {
     retry_focus: gpui_kit::FocusHandle,
     calls: usize,
     pub last_used: std::time::Instant,
+    /// Whether the panel has a tab open in its thread, so its page stays alive while hidden.
+    /// A host without one was mounted only for an agent and may be released when idle.
+    tab_open: bool,
     next_tool_call_id: u64,
     pending_tool_calls: Vec<PendingToolCall>,
     pending_notices: Vec<PendingNotice>,
@@ -1341,6 +1344,9 @@ impl WebPanelHost {
             );
             // A page that does not load shows why, and is never treated as loaded.
             surface.report_load_failures();
+            // An open panel out of sight (another tab, another thread, behind the task agent)
+            // keeps its timers, streams and bridge running; it only stops painting.
+            surface.keep_running_while_hidden();
             surface.set_annotator_surface(
                 annotator_id,
                 label,
@@ -1439,6 +1445,7 @@ impl WebPanelHost {
             next_tool_call_id: 1,
             calls: 0,
             last_used: std::time::Instant::now(),
+            tab_open: false,
             pending_tool_calls: Vec::new(),
             pending_notices: Vec::new(),
             target_url,
@@ -1959,6 +1966,7 @@ impl WebPanelHost {
     /// Remove agent control immediately. Only an API page with a saved-request store
     /// keeps its surface and bridge until the page acknowledges its last write.
     pub fn tab_closed(&mut self, cx: &mut Context<'_, Self>) {
+        self.tab_open = false;
         self.detach_preview();
         let Some(bridge) = self.bridge.take() else {
             return;
@@ -2078,6 +2086,18 @@ impl WebPanelHost {
         })
         .detach();
         rx
+    }
+
+    /// Records whether the panel has a tab open in its thread. An open panel that is hidden
+    /// keeps its page; only a host without a tab is disposable.
+    pub fn set_tab_open(&mut self, open: bool) {
+        self.tab_open = open;
+    }
+
+    /// Whether the panel has a tab open in its thread.
+    #[must_use]
+    pub fn tab_open(&self) -> bool {
+        self.tab_open
     }
 
     pub fn last_use(&self) -> std::time::Instant {
