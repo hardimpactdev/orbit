@@ -631,6 +631,57 @@ final class ConnSpikeUITests: XCTestCase {
         XCTAssertTrue(app.workspaceTab("Threads").isHittable)
     }
 
+    /// A live task agent in each interactive state opens an editable native chat from the Tasks
+    /// panel, and Back returns to Tasks. Each `CONN_TEST_TASK_AGENT_<STATE>` names the panel
+    /// control of an agent in that state: `ASKING` shows the question card, `APPROVAL` the
+    /// approval card, `ERRORED` an editable follow-up composer. `CONN_TEST_TASK_AGENT_HISTORY`, if
+    /// set, names a sleeping or deleted task's agent, which stays on the panel (no native thread).
+    func testLiveTaskAgentStatesOpenEditableChat() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let gateway = env["CONN_TEST_TASK_GATEWAY"], !gateway.isEmpty else {
+            throw XCTSkip("Set CONN_TEST_TASK_GATEWAY and CONN_TEST_TASK_AGENT_{ASKING,APPROVAL,ERRORED} to a Gateway whose Tasks panel lists live agents")
+        }
+        let states: [(key: String, card: String?)] = [
+            ("CONN_TEST_TASK_AGENT_ASKING", "thread.question."), ("CONN_TEST_TASK_AGENT_APPROVAL", "thread.approval."),
+            ("CONN_TEST_TASK_AGENT_ERRORED", nil),
+        ].filter { env[$0.key].map { !$0.isEmpty } ?? false }
+        guard !states.isEmpty || env["CONN_TEST_TASK_AGENT_HISTORY"] != nil else {
+            throw XCTSkip("Set at least one CONN_TEST_TASK_AGENT_{ASKING,APPROVAL,ERRORED,HISTORY}")
+        }
+        let app = XCUIApplication()
+        launchThroughGateway(app, gateway, arguments: ["--test-selected-tab=tasks"])
+        let tasks = app.workspaceTab("Tasks")
+        XCTAssertTrue(tasks.waitForExistence(timeout: 25))
+        func agent(_ label: String) -> XCUIElement {
+            app.webViews.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS[c] %@", label)).firstMatch
+        }
+        for (key, card) in states {
+            let label = env[key]!
+            XCTAssertTrue(agent(label).waitForExistence(timeout: 30), "\(key): the Tasks panel lists the agent")
+            agent(label).tap()
+            let composer = app.descendants(matching: .any)["thread.composer"]
+            XCTAssertTrue(composer.waitForExistence(timeout: 20), "\(key): openTaskAgent pushes the native chat")
+            XCTAssertTrue(composer.isEnabled, "\(key): the chat is editable")
+            if let card {
+                XCTAssertTrue(app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", card)).firstMatch
+                    .waitForExistence(timeout: 15), "\(key): the \(card)* card is offered")
+            }
+            XCTAssertFalse(app.workspaceTabBar.isHittable, "\(key): the pushed chat covers the tab bar")
+            app.navigationBars.buttons["Back"].tap()
+            XCTAssertTrue(tasks.wait(for: \.isSelected, toEqual: true, timeout: 5), "\(key): Back returns to Tasks")
+            XCTAssertTrue(app.hostedTasksAnswer.waitForExistence(timeout: 10))
+            XCTAssertTrue(app.workspaceTab("Threads").isHittable, "\(key): the tab bar is back")
+        }
+        if let history = env["CONN_TEST_TASK_AGENT_HISTORY"], !history.isEmpty {
+            XCTAssertTrue(agent(history).waitForExistence(timeout: 30))
+            agent(history).tap()
+            XCTAssertTrue(app.alerts.firstMatch.waitForExistence(timeout: 15), "history explains why no chat opened")
+            XCTAssertFalse(app.descendants(matching: .any)["thread.composer"].exists, "history opens no native thread")
+            app.alerts.firstMatch.buttons["agentLink.dismiss"].tap()
+            XCTAssertTrue(tasks.wait(for: \.isSelected, toEqual: true, timeout: 5))
+        }
+    }
+
     func testWorkspaceRecords() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let gateway = env["CONN_TEST_TASK_GATEWAY"] else {
