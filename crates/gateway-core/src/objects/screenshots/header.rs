@@ -89,8 +89,9 @@ pub struct Header {
 /// Why a prefix is not (yet) a screenshot header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sniff {
-    /// The prefix ends before the header does; more bytes may complete it.
-    NeedMore,
+    /// The prefix ends before the header does. Reading again can only get further once the prefix holds `need`
+    /// bytes, and a JPEG scan picks up at `resume` (a marker's `0xFF`) instead of the start.
+    NeedMore { need: usize, resume: usize },
     /// No PNG, JPEG or WebP signature.
     Unrecognized,
     /// The signature is `mime`'s, but the header is broken.
@@ -107,14 +108,14 @@ pub fn magic(prefix: &[u8]) -> Result<Mime, Sniff> {
             return if n == signature.len() {
                 Ok(mime)
             } else {
-                Err(Sniff::NeedMore)
+                Err(more(signature.len(), 0))
             };
         }
     }
     let riff = prefix.len().min(4);
     if prefix[..riff] == b"RIFF"[..riff] {
         if prefix.len() < 12 {
-            return Err(Sniff::NeedMore);
+            return Err(more(12, 0));
         }
         if &prefix[8..12] == b"WEBP" {
             return Ok(Mime::Webp);
@@ -123,12 +124,53 @@ pub fn magic(prefix: &[u8]) -> Result<Mime, Sniff> {
     Err(Sniff::Unrecognized)
 }
 
-/// Reads the header at the start of `prefix`.
+const fn more(need: usize, resume: usize) -> Sniff {
+    Sniff::NeedMore { need, resume }
+}
+
+/// Reads the header at the start of `prefix`, from scratch.
 pub fn sniff(prefix: &[u8]) -> Result<Header, Sniff> {
+    sniff_from(prefix, 0)
+}
+
+fn sniff_from(prefix: &[u8], resume: usize) -> Result<Header, Sniff> {
     match magic(prefix)? {
         Mime::Png => png(prefix),
-        Mime::Jpeg => jpeg(prefix),
+        Mime::Jpeg => jpeg(prefix, resume.max(2)),
         Mime::Webp => webp(prefix),
+    }
+}
+
+/// Reads a header from a prefix that only grows, such as an upload's first bytes as they stream in. It reads again
+/// only once the prefix holds the bytes the last read said it needs, and a JPEG scan continues where the last one
+/// stopped, so the work stays linear in the prefix whatever the chunk sizes.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Reader {
+    need: usize,
+    resume: usize,
+}
+
+impl Reader {
+    /// The header, once `prefix` (the last prefix with more bytes after it) holds it.
+    pub fn read(&mut self, prefix: &[u8]) -> Result<Option<Header>, Sniff> {
+        if prefix.len() < self.need {
+            return Ok(None);
+        }
+        match sniff_from(prefix, self.resume) {
+            Ok(header) => Ok(Some(header)),
+            Err(Sniff::NeedMore { need, resume }) => {
+                self.need = need;
+                self.resume = resume;
+                Ok(None)
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    /// How long the prefix must be before reading can get further.
+    #[must_use]
+    pub const fn need(&self) -> usize {
+        self.need
     }
 }
 
@@ -169,7 +211,7 @@ fn crc32(bytes: &[u8]) -> u32 {
 fn png(b: &[u8]) -> Result<Header, Sniff> {
     let broken = |why| Err(Sniff::Malformed(Mime::Png, why));
     if b.len() < 33 {
-        return Err(Sniff::NeedMore);
+        return Err(more(33, 0));
     }
     if be32(b, 8) != 13 || &b[12..16] != b"IHDR" {
         return broken("the first chunk is not a 13-byte IHDR");
@@ -202,13 +244,16 @@ fn png(b: &[u8]) -> Result<Header, Sniff> {
 
 /// `SOI`, then marker segments up to the first start-of-frame (`SOF0`–`SOF15` but `DHT`, `JPG` and `DAC`), whose
 /// precision, height, width and component count follow its length.
-fn jpeg(b: &[u8]) -> Result<Header, Sniff> {
+///
+/// The scan starts at `start`, the `0xFF` of a marker an earlier scan of a shorter prefix stopped at. Every
+/// [`Sniff::NeedMore`] names such a byte: the one before the marker code, or the last fill byte read.
+fn jpeg(b: &[u8], start: usize) -> Result<Header, Sniff> {
     let broken = |why| Err(Sniff::Malformed(Mime::Jpeg, why));
-    let mut at = 2;
+    let mut at = start;
     loop {
         // A marker is one or more 0xFF fill bytes and a code.
         if at >= b.len() {
-            return Err(Sniff::NeedMore);
+            return Err(more(at + 1, at));
         }
         if b[at] != 0xFF {
             return broken("a segment does not start with a marker");
@@ -217,7 +262,7 @@ fn jpeg(b: &[u8]) -> Result<Header, Sniff> {
             at += 1;
         }
         let Some(&code) = b.get(at) else {
-            return Err(Sniff::NeedMore);
+            return Err(more(at + 1, at - 1));
         };
         at += 1;
         match code {
@@ -228,8 +273,9 @@ fn jpeg(b: &[u8]) -> Result<Header, Sniff> {
             }
             _ => {}
         }
+        // `at - 2` is the 0xFF just before the code.
         if at + 2 > b.len() {
-            return Err(Sniff::NeedMore);
+            return Err(more(at + 2, at - 2));
         }
         let length = usize::from(be16(b, at));
         if length < 2 {
@@ -241,7 +287,7 @@ fn jpeg(b: &[u8]) -> Result<Header, Sniff> {
                 return broken("the frame header is too short");
             }
             if at + 8 > b.len() {
-                return Err(Sniff::NeedMore);
+                return Err(more(at + 8, at - 2));
             }
             let height = u32::from(be16(b, at + 3));
             let width = u32::from(be16(b, at + 5));
@@ -269,7 +315,7 @@ fn jpeg(b: &[u8]) -> Result<Header, Sniff> {
 fn webp(b: &[u8]) -> Result<Header, Sniff> {
     let broken = |why| Err(Sniff::Malformed(Mime::Webp, why));
     if b.len() < 20 {
-        return Err(Sniff::NeedMore);
+        return Err(more(20, 0));
     }
     let riff = le32(b, 4);
     let chunk = le32(b, 16);
@@ -280,7 +326,7 @@ fn webp(b: &[u8]) -> Result<Header, Sniff> {
     let (width, height) = match &b[12..16] {
         b"VP8 " => {
             if b.len() < 30 {
-                return Err(Sniff::NeedMore);
+                return Err(more(30, 0));
             }
             if chunk < 10 {
                 return broken("the VP8 chunk is too short");
@@ -295,7 +341,7 @@ fn webp(b: &[u8]) -> Result<Header, Sniff> {
         }
         b"VP8L" => {
             if b.len() < 25 {
-                return Err(Sniff::NeedMore);
+                return Err(more(25, 0));
             }
             if chunk < 5 || b[20] != 0x2F {
                 return broken("the VP8L chunk has no lossless signature");
@@ -308,7 +354,7 @@ fn webp(b: &[u8]) -> Result<Header, Sniff> {
         }
         b"VP8X" => {
             if b.len() < 30 {
-                return Err(Sniff::NeedMore);
+                return Err(more(30, 0));
             }
             if chunk != 10 {
                 return broken("the VP8X chunk is not 10 bytes");
@@ -449,7 +495,9 @@ mod tests {
             let mut complete_at = None;
             for n in 0..file.len() {
                 match sniff(&file[..n]) {
-                    Err(Sniff::NeedMore) => assert!(complete_at.is_none(), "{n} after a header"),
+                    Err(Sniff::NeedMore { .. }) => {
+                        assert!(complete_at.is_none(), "{n} after a header")
+                    }
                     Ok(header) => {
                         assert_eq!(header, full);
                         complete_at.get_or_insert(n);
@@ -458,6 +506,64 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Feeds `bytes` to a [`Reader`] one byte longer each time and answers the header and how many bytes the reads
+    /// scanned: what each read that ran had between its resume point and the end of its prefix.
+    fn read_bytewise(bytes: &[u8]) -> (Option<Header>, usize) {
+        let mut reader = Reader::default();
+        let mut scanned = 0;
+        for n in 1..=bytes.len() {
+            if n >= reader.need {
+                scanned += n - reader.resume;
+            }
+            if let Some(header) = reader.read(&bytes[..n]).unwrap() {
+                return (Some(header), scanned);
+            }
+        }
+        (None, scanned)
+    }
+
+    #[test]
+    fn a_reader_finds_what_a_whole_read_finds() {
+        for file in [
+            fixtures::png(3, 4),
+            fixtures::jpeg(3, 4),
+            webp_lossy(3, 4),
+            webp_lossless(3, 4),
+            webp_extended(3, 4),
+        ] {
+            assert_eq!(read_bytewise(&file).0, Some(sniff(&file).unwrap()));
+        }
+    }
+
+    #[test]
+    fn a_reader_scans_a_growing_jpeg_prefix_in_linear_work() {
+        const LEN: usize = 1 << 20;
+        let mut fill = vec![0xFF, 0xD8];
+        fill.resize(LEN, 0xFF);
+        let mut short_segments = vec![0xFF, 0xD8];
+        while short_segments.len() < LEN {
+            short_segments.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x02]);
+        }
+        let mut long_segments = vec![0xFF, 0xD8];
+        while long_segments.len() < LEN {
+            long_segments.extend_from_slice(&[0xFF, 0xE1, 0xFF, 0xFF]);
+            long_segments.resize(long_segments.len() + 0xFFFD, 0);
+        }
+        let mut late_frame = long_segments[..LEN / 2].to_vec();
+        late_frame.truncate(2 + (LEN / 2 - 2) / 0x10001 * 0x10001);
+        late_frame.extend_from_slice(&fixtures::jpeg(7, 9)[20..]);
+
+        for bytes in [&fill, &short_segments, &long_segments] {
+            let (header, scanned) = read_bytewise(bytes);
+            assert_eq!(header, None);
+            // Re-reading every prefix from the start would scan about LEN^2 / 2 bytes.
+            assert!(scanned <= 4 * bytes.len(), "{scanned} for {}", bytes.len());
+        }
+        let (header, scanned) = read_bytewise(&late_frame);
+        assert_eq!(header.map(|h| (h.width, h.height)), Some((7, 9)));
+        assert!(scanned <= 4 * late_frame.len());
     }
 
     #[test]

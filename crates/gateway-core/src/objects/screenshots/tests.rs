@@ -178,6 +178,30 @@ async fn a_jpeg_without_a_frame_header_in_the_first_mebibyte_is_malformed() {
 }
 
 #[tokio::test]
+async fn a_mebibyte_of_jpeg_markers_in_tiny_chunks_is_refused_after_linear_work() {
+    let (_dir, store) = store();
+    let mut fill = vec![0xFF, 0xD8];
+    fill.resize(HEADER_WINDOW + 64, 0xFF);
+    let mut segments = vec![0xFF, 0xD8];
+    while segments.len() < HEADER_WINDOW + 64 {
+        segments.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x02]);
+    }
+    // At 16 bytes a chunk, re-reading the whole head for each chunk took seconds; the bound in
+    // `header::tests::a_reader_scans_a_growing_jpeg_prefix_in_linear_work` keeps it linear.
+    for bytes in [fill, segments] {
+        let error = store
+            .ingest(Mime::Jpeg, chunks(&bytes, 16))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, IngestError::Malformed(Mime::Jpeg, _)),
+            "{error}"
+        );
+        assert!(files(store.root()).is_empty());
+    }
+}
+
+#[tokio::test]
 async fn a_declared_type_that_is_not_the_bytes_is_refused_from_the_signature() {
     let (_dir, store) = store();
     for (bytes, declared, actual) in [

@@ -242,6 +242,7 @@ impl Store {
         let mut body = std::pin::pin!(body);
         let mut tally = Tally::default();
         let mut head = Vec::new();
+        let mut reader = header::Reader::default();
         let mut header: Option<Header> = None;
         let mut tail = Vec::with_capacity(2 * header::IEND.len());
         while let Some(chunk) = body.next().await {
@@ -254,7 +255,7 @@ impl Store {
             if header.is_none() {
                 let room = HEADER_WINDOW - head.len();
                 head.extend_from_slice(&chunk[..chunk.len().min(room)]);
-                header = read_header(&head, declared, head.len() == HEADER_WINDOW)?;
+                header = read_header(&mut reader, &head, declared)?;
                 if header.is_some() {
                     head = Vec::new();
                 }
@@ -267,9 +268,8 @@ impl Store {
         if tally.bytes == 0 {
             return Err(IngestError::Empty);
         }
-        let header = match header {
-            Some(header) => header,
-            None => read_header(&head, declared, true)?.ok_or(IngestError::Truncated)?,
+        let Some(header) = header else {
+            return Err(IngestError::Truncated);
         };
         if !header.trailer.holds(tally.bytes, &tail) {
             return Err(IngestError::Truncated);
@@ -373,8 +373,12 @@ impl Store {
     }
 }
 
-/// The header of `head`, once there is one. `last` says no more bytes will come for it.
-fn read_header(head: &[u8], declared: Mime, last: bool) -> Result<Option<Header>, IngestError> {
+/// The header of `head`, once there is one. `reader` has read every shorter `head` of this upload.
+fn read_header(
+    reader: &mut header::Reader,
+    head: &[u8],
+    declared: Mime,
+) -> Result<Option<Header>, IngestError> {
     // The signature alone tells a mismatch, before the whole header is in.
     match header::magic(head) {
         Ok(actual) if actual != declared => {
@@ -383,15 +387,15 @@ fn read_header(head: &[u8], declared: Mime, last: bool) -> Result<Option<Header>
         Err(Sniff::Unrecognized) => return Err(IngestError::Unrecognized),
         _ => {}
     }
-    match header::sniff(head) {
-        Ok(header) => Ok(Some(header)),
-        Err(Sniff::NeedMore) if last && head.len() >= HEADER_WINDOW => Err(IngestError::Malformed(
+    match reader.read(head) {
+        Ok(Some(header)) => Ok(Some(header)),
+        // The header would end past the window: refused now, without reading the rest of it.
+        Ok(None) if reader.need() > HEADER_WINDOW => Err(IngestError::Malformed(
             declared,
             "no frame header in the first MiB",
         )),
-        Err(Sniff::NeedMore) if last => Err(IngestError::Truncated),
-        Err(Sniff::NeedMore) => Ok(None),
-        Err(Sniff::Unrecognized) => Err(IngestError::Unrecognized),
+        Ok(None) => Ok(None),
+        Err(Sniff::NeedMore { .. } | Sniff::Unrecognized) => Err(IngestError::Unrecognized),
         Err(Sniff::Malformed(mime, why)) => Err(IngestError::Malformed(mime, why)),
     }
 }
