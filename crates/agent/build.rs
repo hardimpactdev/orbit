@@ -14,7 +14,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("php-data-bridge", "PHP_DATA_BRIDGE_VERSION"),
         ("composer", "COMPOSER_VERSION"),
         ("vp", "VITE_PLUS_VERSION"),
-        ("conn-server", "CONN_SERVER_VERSION"),
         ("claude-code", "CLAUDE_CODE_VERSION"),
         ("codex", "CODEX_VERSION"),
         ("agy", "AGY_VERSION"),

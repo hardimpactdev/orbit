@@ -180,17 +180,6 @@ class ScenarioTests(unittest.TestCase):
         self.assertIsNone(preview["release"])
         self.assertEqual(preview["reason"], "no recipe change and no shipped change")
 
-    def test_station_pin_control_rebuilds_hub_and_technicians_today_but_only_the_recipe_in_phase7(self):
-        today = scenario("recipe-station-pin")
-        self.check_release(today, [fx.HUB, *fx.TECHNICIANS])  # the recipe is compiled in today
-        recipe = today["preview"]["release"]["proposed"]["recipe"]
-        self.assertEqual(recipe["revision"], today["commits"][-1])
-        self.assertEqual([p["package"] for p in today["preview"]["recipe"]["packages"]], ["conn-server"])
-        target = scenario("recipe-station-pin", target="phase7-simulated")
-        self.check_release(target, [])
-        self.assertEqual(target["preview"]["release"]["kind"], "recipe-only")
-        self.assertEqual(target["preview"]["release"]["proposed"]["recipe"], recipe)
-
     def test_caddy_pin_needs_its_role_checks_and_places_the_change_on_nodes(self):
         result = scenario("recipe-caddy-pin")
         self.check_release(result, [fx.HUB, *fx.TECHNICIANS])

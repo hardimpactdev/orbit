@@ -67,23 +67,6 @@ def caddy_pin(old: bytes) -> bytes:
                         hashlib.sha256(b"synthetic caddy 2.12.0").hexdigest().encode()))
 
 
-CONN_SERVER_PIN = re.compile(
-    rb'(\n  conn-server:\n(?:    .*\n)*?    version: ")([^"]+)("\n(?:    .*\n)*?'
-    rb'        url: \S*?conn-server-v)\2(/conn-server-)\2(-\S*\n        sha256: )([0-9a-f]{64})')
-
-
-def conn_server_pin(old: bytes) -> bytes:
-    """Bump whichever conn-server release the base pins to the next patch, with a synthetic digest."""
-    match = CONN_SERVER_PIN.search(old)
-    assert match, "conn-server pin"
-    head, pinned, mid, sep, tail, _ = match.groups()
-    major, minor, patch = pinned.split(b".")
-    new = b"%s.%s.%d" % (major, minor, int(patch) + 1)
-    digest = hashlib.sha256(b"synthetic conn-server " + new).hexdigest().encode()
-    return (old[:match.start()] + head + new + mid + new + sep + new + tail + digest
-            + old[match.end():])
-
-
 GATEWAY_MANIFEST = "crates/gateway/Cargo.toml"
 gateway_description = replaced('name = "orbit-gateway"\n', 'name = "orbit-gateway"\ndescription = "Orbit Gateway"\n')
 
@@ -198,11 +181,6 @@ SCENARIOS = {
     "docs-only": {
         "commits": [("docs page", {"docs/api/activity/list.mdx": appended("\n{/* preview */}\n")})],
         "today": [],
-    },
-    "recipe-station-pin": {
-        "commits": [("Station pin in the recipe", {rp.RECIPE: conn_server_pin})],
-        "today": [HUB, *TECHNICIANS],
-        "phase7-simulated": [],
     },
     "recipe-caddy-pin": {
         "commits": [("Caddy pin in the recipe", {rp.RECIPE: caddy_pin})],

@@ -7,6 +7,8 @@ Enable [automatic releases](/api/gateway/auto-release-enable) to update an adopt
 
 The Gateway uses the configured release repository and Required check. It looks for binaries with checksums on the `builds-main` release. Set `ORBIT_GATEWAY_RELEASE_URL` to the HTTPS origin the Nodes use to download private Agent assets. The Gateway verifies an Agent tarball before changing any pins and supplies short-lived download grants to Nodes.
 
+The Hub's promoted release is the only source of product builds. The Gateway, the Linux and macOS Agents, `orbit-dns` and the Linux Station move only to the build the active promotion approves for them, and only when it advances what they run. A newer green build on `main` that no promotion approves is never selected. A Hub without a promotion, or whose promotion it cannot read, selects, pins and mirrors nothing and reports `release_promotion.missing`. Nodes and Instances keep the builds they run. The Gateway refuses any downloaded or published build whose SHA-256 digest is not the promoted one.
+
 A release rollout replaces binaries and never restores Hub data. The Gateway also backs up the Hub database every hour to the same private S3 storage; see [Hub backups](/concepts/hub-backups) and [Restore a Hub](/guides/restore-a-hub).
 
 For each binary, the Gateway follows the first parent of each commit on `main`, newest first, for up to 10 pages of 100 commits. It checks up to 20 published builds with matching checksums. Commits without that binary and previously failed Gateway releases consume no check requests. The Required check must pass on the exact commit, and a replacement must descend from the current Gateway or last rolled-out Agent commit.

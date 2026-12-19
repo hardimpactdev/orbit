@@ -359,14 +359,14 @@ class RecipeEntryTests(unittest.TestCase):
     def test_recipe_changes_name_the_changed_core_yaml_entries(self):
         text = (ROOT / rs.CORE_YAML).read_text()
         import yaml
-        pinned = yaml.safe_load(text)["packages"]["conn-server"]["version"]
+        pinned = yaml.safe_load(text)["packages"]["codex"]["version"]
         line = f'version: "{pinned}"'
-        # The first version line under conn-server, so the edit follows whatever Station release is pinned.
-        at = text.index(line, text.index("\n  conn-server:\n"))
-        station = text[:at] + 'version: "0.0.0"' + text[at + len(line):]
-        self.assertNotEqual(station, text)
-        with mock.patch.object(rs, "git_show", return_value=station):
-            self.assertEqual(rs.recipe_changes(ROOT, "base"), {"conn-server": "recipe changed"})
+        # The first version line under codex, so the edit follows whatever Codex release is pinned.
+        at = text.index(line, text.index("\n  codex:\n"))
+        codex = text[:at] + 'version: "0.0.0"' + text[at + len(line):]
+        self.assertNotEqual(codex, text)
+        with mock.patch.object(rs, "git_show", return_value=codex):
+            self.assertEqual(rs.recipe_changes(ROOT, "base"), {"codex": "recipe changed"})
         document = yaml.safe_load(text)
         document["packages"]["caddy"]["version"] = "0.0.0"
         with mock.patch.object(rs, "git_show", return_value=yaml.safe_dump(document)):

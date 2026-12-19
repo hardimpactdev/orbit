@@ -9,12 +9,6 @@ use serde::Deserialize;
 
 use super::github::output;
 
-/// Where new Conn Server releases are published (the release workflow
-/// `.github/workflows/conn-server-release.yml` of this repository). Pins made before the move name
-/// `nckrtl/conn` download URLs and keep working: a pin is a URL and a SHA-256, and only a newer
-/// release found here replaces it.
-pub(super) const CONN_SERVER_RELEASES: &str = "hardimpactdev/orbit";
-
 #[path = "asset.rs"]
 mod asset;
 use asset::{CODEX_ASSET, CODEX_REPO, CODEX_TAG, GitHubRelease};
@@ -177,7 +171,8 @@ pub(super) fn newer(name: &str, pin: &Package) -> Result<Option<Package>> {
     };
     let current = Version::parse(current).with_context(|| format!("invalid {name} release pin"))?;
     // PHP is built by the static-PHP pipeline. Incus is pinned to the charter's 7.0.2
-    // packages. pnpm is part of the vp release; WireGuard and the agent are node-managed.
+    // packages. pnpm is part of the vp release; WireGuard and the agent are node-managed. The Linux
+    // Station is no Core YAML package: the Gateway's promoted release manifest pins it.
     let result = match name {
         "caddy" => github_release("caddyserver/caddy", "v", &current, |version| {
             format!("caddy_{version}_linux_amd64.deb")
@@ -187,11 +182,6 @@ pub(super) fn newer(name: &str, pin: &Package) -> Result<Option<Package>> {
         "vp" => github_release("voidzero-dev/vite-plus", "v", &current, |_| {
             "vp-x86_64-unknown-linux-gnu.tar.gz".into()
         })?,
-        "conn-server" => {
-            github_release(CONN_SERVER_RELEASES, "conn-server-v", &current, |version| {
-                format!("conn-server-{version}-linux-x64.tar.gz")
-            })?
-        }
         "codex" => github_release(CODEX_REPO, CODEX_TAG, &current, |_| CODEX_ASSET.into())?,
         "mailpit" => github_release("axllent/mailpit", "v", &current, |_| {
             "mailpit-linux-amd64.tar.gz".into()
@@ -221,8 +211,11 @@ mod tests {
     use orbit_core_yaml::{Recipe, SOURCE};
     use semver::Version;
 
-    use super::{CONN_SERVER_RELEASES, GitHubRelease, select_release};
+    use super::{GitHubRelease, select_release};
 
+    /// A repository that publishes several products, each under its own tag prefix.
+    const REPOSITORY: &str = "example/monorepo";
+    const PREFIX: &str = "tool-v";
     const DIGEST: &str = "sha256:9191c6445cf1c6e17b4557d176139294a154e5b076964f0933cf80ec70433d08";
 
     #[derive(Clone, Copy, PartialEq)]
@@ -246,8 +239,8 @@ mod tests {
         .unwrap()
     }
 
-    fn conn_asset(version: &Version) -> String {
-        format!("conn-server-{version}-linux-x64.tar.gz")
+    fn asset(version: &Version) -> String {
+        format!("tool-{version}-linux-x64.tar.gz")
     }
 
     fn pick(
@@ -256,17 +249,17 @@ mod tests {
     ) -> anyhow::Result<Option<(Version, String)>> {
         select_release(
             releases,
-            CONN_SERVER_RELEASES,
-            "conn-server-v",
+            REPOSITORY,
+            PREFIX,
             &Version::parse(current).unwrap(),
-            conn_asset,
+            asset,
         )
         .map(|found| found.map(|(version, artifact)| (version, artifact.url)))
     }
 
     #[test]
-    fn conn_server_comes_from_this_repository_among_its_other_releases() {
-        let repo = CONN_SERVER_RELEASES;
+    fn a_release_is_chosen_by_its_tag_prefix_among_the_repositorys_other_releases() {
+        let repo = REPOSITORY;
         let found = pick(
             vec![
                 release(
@@ -279,37 +272,37 @@ mod tests {
                     repo,
                     "agent-v0.7.9",
                     State::Published,
-                    "conn-server-0.7.9-linux-x64.tar.gz",
+                    "tool-0.7.9-linux-x64.tar.gz",
                 ),
                 release(
                     repo,
-                    "conn-server-v0.7.9",
+                    "tool-v0.7.9",
                     State::Draft,
-                    "conn-server-0.7.9-linux-x64.tar.gz",
+                    "tool-0.7.9-linux-x64.tar.gz",
                 ),
                 release(
                     repo,
-                    "conn-server-v0.7.8-rc.1",
+                    "tool-v0.7.8-rc.1",
                     State::Prerelease,
-                    "conn-server-0.7.8-rc.1-linux-x64.tar.gz",
+                    "tool-0.7.8-rc.1-linux-x64.tar.gz",
                 ),
                 release(
                     repo,
-                    "conn-server-v0.8.0",
+                    "tool-v0.8.0",
                     State::Published,
-                    "conn-server-0.8.0-linux-x64.tar.gz",
+                    "tool-0.8.0-linux-x64.tar.gz",
                 ),
                 release(
                     repo,
-                    "conn-server-v0.7.5",
+                    "tool-v0.7.5",
                     State::Published,
-                    "conn-server-0.7.5-linux-x64.tar.gz",
+                    "tool-0.7.5-linux-x64.tar.gz",
                 ),
                 release(
                     repo,
-                    "conn-server-v0.7.4",
+                    "tool-v0.7.4",
                     State::Published,
-                    "conn-server-0.7.4-linux-x64.tar.gz",
+                    "tool-0.7.4-linux-x64.tar.gz",
                 ),
             ],
             "0.7.3",
@@ -319,79 +312,67 @@ mod tests {
             found,
             Some((
                 Version::new(0, 7, 5),
-                "https://github.com/hardimpactdev/orbit/releases/download/conn-server-v0.7.5/conn-server-0.7.5-linux-x64.tar.gz".into()
+                "https://github.com/example/monorepo/releases/download/tool-v0.7.5/tool-0.7.5-linux-x64.tar.gz".into()
             ))
         );
         assert_eq!(
             pick(
                 vec![release(
                     repo,
-                    "conn-server-v0.7.3",
+                    "tool-v0.7.3",
                     State::Published,
-                    "conn-server-0.7.3-linux-x64.tar.gz"
+                    "tool-0.7.3-linux-x64.tar.gz"
                 )],
                 "0.7.3"
             )
             .unwrap(),
             None
         );
+        assert_eq!(pick(vec![], "0.7.3").unwrap(), None);
     }
 
     #[test]
     fn an_asset_served_from_another_repository_or_tag_is_refused() {
         let error = pick(
             vec![release(
-                "nckrtl/conn",
-                "conn-server-v0.7.5",
+                "someone/else",
+                "tool-v0.7.5",
                 State::Published,
-                "conn-server-0.7.5-linux-x64.tar.gz",
+                "tool-0.7.5-linux-x64.tar.gz",
             )],
             "0.7.3",
         )
         .unwrap_err()
         .to_string();
         assert!(
-            error.contains(
-                "not https://github.com/hardimpactdev/orbit/releases/download/conn-server-v0.7.5/"
-            ),
+            error
+                .contains("not https://github.com/example/monorepo/releases/download/tool-v0.7.5/"),
             "{error}"
         );
         let mut moved = release(
-            CONN_SERVER_RELEASES,
-            "conn-server-v0.7.5",
+            REPOSITORY,
+            "tool-v0.7.5",
             State::Published,
-            "conn-server-0.7.5-linux-x64.tar.gz",
+            "tool-0.7.5-linux-x64.tar.gz",
         );
         moved.assets[0].browser_download_url = moved.assets[0]
             .browser_download_url
-            .replace("conn-server-v0.7.5/", "conn-server-v0.7.4/");
+            .replace("tool-v0.7.5/", "tool-v0.7.4/");
         assert!(pick(vec![moved], "0.7.3").is_err());
     }
 
-    /// The pin made before the move keeps its nckrtl/conn URL until a newer release replaces it.
+    /// The Linux Station comes only from the Gateway's promoted release manifest: Core YAML pins no Conn Server, so
+    /// the nightly check never proposes one.
     #[test]
-    fn the_current_pin_keeps_its_url_until_an_upgrade() {
+    fn core_yaml_pins_no_station() {
         let recipe = Recipe::parse(SOURCE).unwrap();
-        let pin = &recipe.packages["conn-server"];
-        let artifact = &pin.artifacts["CONN_SERVER"];
-        let version = pin.version.as_deref().unwrap();
+        assert!(!recipe.packages.contains_key("conn-server"));
         assert!(
-            artifact
-                .url
-                .starts_with("https://github.com/nckrtl/conn/releases/download/conn-server-v")
-                || artifact.url.starts_with(
-                    "https://github.com/hardimpactdev/orbit/releases/download/conn-server-v"
-                ),
-            "{}",
-            artifact.url
+            recipe
+                .packages
+                .values()
+                .flat_map(|package| package.artifacts.keys())
+                .all(|identifier| identifier != "CONN_SERVER")
         );
-        assert!(
-            artifact.url.ends_with(&format!(
-                "/conn-server-v{version}/conn-server-{version}-linux-x64.tar.gz"
-            )),
-            "{}",
-            artifact.url
-        );
-        assert_eq!(pick(vec![], version).unwrap(), None);
     }
 }

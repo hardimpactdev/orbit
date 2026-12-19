@@ -867,7 +867,16 @@ mod tests {
         listener.set_nonblocking(true).unwrap();
         let listener = tokio::net::TcpListener::from_std(listener).unwrap();
         tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
-        format!("{:x}", Sha256::digest(DNS_BINARY))
+        let digest = format!("{:x}", Sha256::digest(DNS_BINARY));
+        // The promoted release approves this `orbit-dns` build: it is the only DNS version source.
+        {
+            use crate::gateway_release::automation::promoted::{DNS, tests};
+            tests::store(&tests::promoted_manifest_with(&[(
+                DNS, DNS_COMMIT, &digest,
+            )]))
+            .await;
+        }
+        digest
     }
 
     /// The VPN hub the migration adopted holds an active `dns` row but only a `vpn` mark. An agent from before `dns`

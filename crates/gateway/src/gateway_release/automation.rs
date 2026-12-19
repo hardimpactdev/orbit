@@ -923,40 +923,22 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                     retry,
                 )
                 .await?;
-                // The promoted Hub build, never an independent newer green one, once promoted.
-                let green = inspection.green.take();
+                // The promoted Hub build, never an independent newer green one; nothing without a promotion.
                 inspection.green = promoted::select(
                     promoted::HUB,
                     Some(&commit),
                     |sha| failed.contains(sha),
-                    async || Ok(green),
                     async |head, base| descends_on_main(&gateway, &release, head, base, retry).await,
                 )
                 .await?;
                 Ok(inspection)
             },
             async |previous| {
+                // The promoted Linux Technician only; there is no latest-green agent selection.
                 promoted::select(
                     promoted::TECHNICIAN_LINUX,
                     previous.as_deref(),
                     |_| false,
-                    async || {
-                        github::retry_webhook_read(
-                            || async {
-                                time::timeout(
-                                    CHECK_TIMEOUT,
-                                    release.source.newer_green_agent(
-                                        &gateway.github_api,
-                                        previous.as_deref(),
-                                    ),
-                                )
-                                .await
-                                .unwrap_or(Err(github::GitHubError::Unavailable))
-                            },
-                            retry,
-                        )
-                        .await
-                    },
                     async |head, base| descends_on_main(&gateway, &release, head, base, retry).await,
                 )
                 .await

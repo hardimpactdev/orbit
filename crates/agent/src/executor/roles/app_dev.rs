@@ -120,17 +120,19 @@ mod tests {
         let dev_steps = install(&base);
         let prod_steps = super::super::app_prod::install(&base);
 
-        // Fallback (no StationPin) installs embedded pins::CONN_SERVER on app-dev only.
-        assert!(dev_steps.iter().any(|st| matches!(
-            st,
-            Step::RuntimeStation { id, .. } if id == super::super::pins::CONN_SERVER_VERSION
-        )));
-        assert!(dev_steps.iter().any(|st| matches!(
-            st,
-            Step::Link { path, target }
-                if path == "/opt/orbit-runtime/conn-server/current"
-                    && target == super::super::pins::CONN_SERVER_VERSION
-        )));
+        // Without a StationPin there is no embedded fallback: neither role plans any Station.
+        for steps in [&dev_steps, &prod_steps] {
+            assert!(
+                !steps.iter().any(|st| matches!(
+                    st,
+                    Step::RuntimeStation { .. } | Step::FetchStation { .. }
+                ))
+            );
+            assert!(!steps.iter().any(|st| matches!(
+                st,
+                Step::Link { path, .. } if path.contains("conn-server")
+            )));
+        }
         assert!(
             !prod_steps
                 .iter()
@@ -157,6 +159,16 @@ mod tests {
             url: "https://s3.example.test/station.tar.gz?X-Amz-Signature=second-secret".into(),
         };
         let s1 = base.with_station_pin(&pin1);
+        // A pinned Station installs on app-dev only.
+        assert!(install(&s1).iter().any(|st| matches!(
+            st,
+            Step::RuntimeStation { id, .. } if id == &identity.sha256
+        )));
+        assert!(
+            !super::super::app_prod::install(&s1)
+                .iter()
+                .any(|st| matches!(st, Step::RuntimeStation { .. } | Step::FetchStation { .. }))
+        );
         let s2 = base.with_station_pin(&pin2);
         let mut offline = base.clone();
         offline.station = Some(identity);
