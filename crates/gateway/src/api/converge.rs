@@ -1038,6 +1038,52 @@ mod tests {
     }
 
     #[laravel::test(app = crate::app::testing)]
+    async fn a_promotion_without_a_verified_recipe_refuses_before_any_order(app: Application) {
+        use crate::gateway_release::automation::promoted::{
+            self,
+            tests::{promoted_manifest, store},
+        };
+        use orbit_gateway_projects::github::release::manifest::canonical;
+
+        let state = state(&app).await;
+        node("n1", &[("websocket", "active")]).await;
+        // The node drifted and is offline: planning would send it work and fail with `node is offline`.
+        report(&state, "n1", &[("websocket", false)]).await;
+        let mut value: Value = serde_json::from_slice(&promoted_manifest()).unwrap();
+        value["recipe"].as_object_mut().unwrap().remove("sha256");
+        store(&canonical(&value)).await;
+        let (_, body) = post(&state, "/api/v1/nodes/n1/converge", None).await;
+        let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert_eq!(done["error_code"], promoted::RECIPE_UNVERIFIED, "{done}");
+        assert_eq!(db::list_roles("n1").await.unwrap()[0].status, "active");
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_promotion_whose_hub_build_is_not_running_plans_from_the_built_in_recipe_and_names_it(
+        app: Application,
+    ) {
+        use crate::gateway_release::automation::promoted::{
+            self,
+            tests::{promoted_manifest, store},
+        };
+
+        let state = state(&app).await;
+        node("n1", &[("websocket", "active")]).await;
+        store(&promoted_manifest()).await;
+        report(&state, "n1", &[("websocket", true)]).await;
+        let (_, body) = post(&state, "/api/v1/nodes/n1/converge", None).await;
+        let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(done["result"]["nodes"]["n1"]["status"], "unchanged");
+        assert_eq!(done["result"]["recipe"]["status"], "divergent", "{done}");
+        assert_eq!(
+            done["result"]["recipe"]["hub"]["sha256"],
+            promoted::built_in_recipe_sha256()
+        );
+    }
+
+    #[laravel::test(app = crate::app::testing)]
     async fn a_node_without_a_fresh_state_gets_work(app: Application) {
         let state = state(&app).await;
         node("n1", &[("websocket", "active")]).await;

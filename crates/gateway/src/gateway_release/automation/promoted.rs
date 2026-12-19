@@ -109,6 +109,117 @@ pub(crate) async fn check_digest(artifact: &str, commit: &str, sha256: &str) -> 
 /// The error code of a build whose digest is not the promoted entry's.
 pub(crate) const DIGEST_MISMATCH: &str = "release_promotion.digest_mismatch";
 
+/// The error code of a converge refused before any order because the active promotion binds no verified recipe
+/// the Hub can read: the stored manifest is missing its recipe reference, or it cannot be read at all.
+pub(crate) const RECIPE_UNVERIFIED: &str = "release_promotion.recipe_unverified";
+
+/// The error code of a converge refused before any order because the Hub runs the promoted Hub build, but the
+/// recipe compiled into it is not the recipe the promotion verified and tested.
+pub(crate) const RECIPE_MISMATCH: &str = "release_promotion.recipe_mismatch";
+
+/// The SHA-256 of the machine recipe compiled into this Hub ([`orbit_core_yaml::SOURCE`]), the bytes the
+/// promotion's `recipe.sha256` binds at its source commit.
+pub(crate) fn built_in_recipe_sha256() -> String {
+    manifest::sha256_hex(orbit_core_yaml::SOURCE.as_bytes())
+}
+
+/// Which recipe a converge plans roles from, decided before anything is sent. Roles are always planned from the
+/// recipe compiled into the Hub (the only one it can apply); this records how that recipe stands against the
+/// promotion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RecipeCheck {
+    /// The Hub holds no promotion: there is nothing to verify against.
+    Unpromoted,
+    /// The built-in recipe is the promoted, verified recipe.
+    Verified,
+    /// The Hub runs another build than the promoted Hub (mid-rollout or a manual rollback), whose built-in recipe
+    /// differs from the promoted one. Planning uses the built-in recipe, and the converge result names both.
+    Divergent {
+        promoted: manifest::Recipe,
+        hub_commit: String,
+        built_in_sha256: String,
+    },
+}
+
+impl RecipeCheck {
+    /// What a converge result records: nothing unless the recipes diverge.
+    pub(crate) fn report(&self) -> Option<serde_json::Value> {
+        let Self::Divergent {
+            promoted,
+            hub_commit,
+            built_in_sha256,
+        } = self
+        else {
+            return None;
+        };
+        Some(serde_json::json!({
+            "status": "divergent",
+            "promoted": {"revision": promoted.revision, "sha256": promoted.sha256},
+            "hub": {"commit": hub_commit, "sha256": built_in_sha256},
+        }))
+    }
+}
+
+/// A converge refused before any order: an error code of this module and its message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecipeRefused {
+    pub code: &'static str,
+    pub message: String,
+}
+
+/// Checks the recipe the Hub plans from against `release` (the active promotion, if any). `hub_commit` is the
+/// commit this Hub was built at and `built_in_sha256` its compiled recipe's digest. A Hub that runs the promoted
+/// Hub build must carry exactly the promoted recipe; a Hub on another build plans from its own recipe and the
+/// divergence is surfaced, so a rollout or rollback is never blocked and an untested recipe is never presented as
+/// the promoted one.
+pub(crate) fn check_recipe(
+    release: Option<&PromotedRelease>,
+    hub_commit: &str,
+    built_in_sha256: &str,
+) -> Result<RecipeCheck, RecipeRefused> {
+    let Some(release) = release else {
+        return Ok(RecipeCheck::Unpromoted);
+    };
+    if orbit_gateway_core::api::constant_time_eq(
+        release.recipe.sha256.as_bytes(),
+        built_in_sha256.as_bytes(),
+    ) {
+        return Ok(RecipeCheck::Verified);
+    }
+    let runs_promoted_hub = release
+        .artifact(HUB)
+        .is_some_and(|hub| hub.built_at == hub_commit);
+    if runs_promoted_hub {
+        return Err(RecipeRefused {
+            code: RECIPE_MISMATCH,
+            message: format!(
+                "the Hub runs the promoted {HUB} build {hub_commit}, but its recipe has SHA-256 {built_in_sha256}, \
+                 not the verified {} at {} of promoted release {}",
+                release.recipe.sha256, release.recipe.revision, release.sha256
+            ),
+        });
+    }
+    Ok(RecipeCheck::Divergent {
+        promoted: release.recipe.clone(),
+        hub_commit: hub_commit.to_owned(),
+        built_in_sha256: built_in_sha256.to_owned(),
+    })
+}
+
+/// [`check_recipe`] against the active promotion and this Hub's build. An active promotion that cannot be read
+/// (a manifest missing its verified recipe among them) refuses with [`RECIPE_UNVERIFIED`].
+pub(crate) async fn converge_recipe() -> Result<RecipeCheck, RecipeRefused> {
+    let release = active_release().await.map_err(|message| RecipeRefused {
+        code: RECIPE_UNVERIFIED,
+        message,
+    })?;
+    check_recipe(
+        release.as_ref(),
+        crate::gateway_release::VERSION,
+        &built_in_recipe_sha256(),
+    )
+}
+
 /// The error code of a macOS Station delivery refused because the promoted `station-darwin-arm64`
 /// build has no Hub-retained Mini-signed output whose signing provenance names the promoted entry.
 pub(crate) const STATION_NOT_READY: &str = "release_promotion.station_not_ready";
