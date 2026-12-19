@@ -798,6 +798,140 @@ impl OrbitProjectSync {
     }
 }
 
+/// The Gateway error code of an icon write that named a stale `expected_icon_revision`.
+pub const ICON_REVISION_CONFLICT: &str = "project.icon_revision_conflict";
+
+/// A Project's icon after an accepted write, as `PATCH /api/v1/projects/{project}` returned it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectIconWritten {
+    pub icon: Option<OrbitProjectIcon>,
+    pub icon_revision: i64,
+}
+
+/// Why a Project icon write did not happen.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ProjectIconWriteError {
+    /// No confirmed `icon_revision` was known: read the Project from Orbit first.
+    #[error("Refresh the Project from Orbit before changing its icon.")]
+    MissingRevision,
+    /// The revision is not one Orbit ever issues.
+    #[error("A Project icon revision is a non-negative integer, not {0}.")]
+    InvalidRevision(i64),
+    /// The Project slug cannot be a single Gateway path segment.
+    #[error("That Project cannot be addressed on the Orbit Gateway.")]
+    InvalidProject,
+    /// `409 project.icon_revision_conflict`: the icon changed since the revision the write named.
+    /// Refresh from Orbit and let the user retry deliberately; never resend with
+    /// `current_revision` automatically.
+    #[error("The Project icon changed in Orbit. Refresh it and try again.")]
+    Conflict {
+        /// The revision Orbit holds now, when its answer named one.
+        current_revision: Option<i64>,
+    },
+    /// Any other transport, Gateway or response error.
+    #[error(transparent)]
+    Gateway(#[from] ProfileError),
+}
+
+impl OrbitProjectsClient {
+    /// Sets (`Some`) or clears (`None`) a Project's shared icon with a compare-and-set on the
+    /// confirmed `icon_revision`, from `project:sync`, of the Project.
+    ///
+    /// # Errors
+    /// See [`Self::write_project_icon`].
+    pub async fn write_synced_project_icon(
+        &self,
+        project: &ProjectSyncProject,
+        icon: Option<&OrbitProjectIcon>,
+    ) -> Result<ProjectIconWritten, ProjectIconWriteError> {
+        self.write_project_icon(&project.slug, icon, Some(project.icon_revision))
+            .await
+    }
+
+    /// Sets (`Some`) or clears (`None`) the icon of the Project `slug` with
+    /// `PATCH /api/v1/projects/{slug}`, sending only `icon` and `expected_icon_revision`. A clear
+    /// sends an explicit `"icon": null`.
+    ///
+    /// `expected_icon_revision` is the `icon_revision` last confirmed by Orbit. It is required and
+    /// is never defaulted: `None` is refused before anything is sent.
+    ///
+    /// # Errors
+    /// [`ProjectIconWriteError::MissingRevision`], [`ProjectIconWriteError::InvalidRevision`] or
+    /// [`ProjectIconWriteError::InvalidProject`] before any request;
+    /// [`ProjectIconWriteError::Conflict`] on `409 project.icon_revision_conflict`; otherwise
+    /// [`ProjectIconWriteError::Gateway`] with the transport, HTTP or response error.
+    pub async fn write_project_icon(
+        &self,
+        slug: &str,
+        icon: Option<&OrbitProjectIcon>,
+        expected_icon_revision: Option<i64>,
+    ) -> Result<ProjectIconWritten, ProjectIconWriteError> {
+        let request = project_icon_request(slug, icon, expected_icon_revision)?;
+        let path = request.path.clone();
+        let response = self
+            .transport
+            .send(request)
+            .await
+            .map_err(|error| ProfileError::Unreachable(error.to_string()))?;
+        if response.status == 409
+            && let Some(current_revision) = icon_revision_conflict(&response.body)
+        {
+            return Err(ProjectIconWriteError::Conflict { current_revision });
+        }
+        let envelope = super::thread_start::parse_response_envelope(&path, response)?;
+        decode_icon_written(&envelope).ok_or_else(|| ProfileError::InvalidResponse { path }.into())
+    }
+}
+
+/// The icon-only `PATCH` for `slug`, or why it cannot be sent.
+fn project_icon_request(
+    slug: &str,
+    icon: Option<&OrbitProjectIcon>,
+    expected_icon_revision: Option<i64>,
+) -> Result<GatewayRequest, ProjectIconWriteError> {
+    let revision = expected_icon_revision.ok_or(ProjectIconWriteError::MissingRevision)?;
+    if revision < 0 {
+        return Err(ProjectIconWriteError::InvalidRevision(revision));
+    }
+    let slug = slug.trim();
+    let addressable = (1..=128).contains(&slug.len())
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    if !addressable {
+        return Err(ProjectIconWriteError::InvalidProject);
+    }
+    let body = serde_json::json!({ "icon": icon, "expected_icon_revision": revision });
+    Ok(GatewayRequest::patch(format!("/projects/{slug}"))
+        .at_root()
+        .with_body(body.to_string()))
+}
+
+/// `Some(current revision, if named)` when `body` is a `project.icon_revision_conflict` error.
+fn icon_revision_conflict(body: &str) -> Option<Option<i64>> {
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    let error = parsed.get("error")?;
+    (error.get("code")?.as_str()? == ICON_REVISION_CONFLICT).then(|| {
+        error
+            .pointer("/details/icon_revision")
+            .and_then(Value::as_i64)
+            .filter(|revision| *revision >= 0)
+    })
+}
+
+fn decode_icon_written(envelope: &Value) -> Option<ProjectIconWritten> {
+    let data = envelope.get("data")?;
+    let icon_revision = data.get("icon_revision")?.as_i64().filter(|r| *r >= 0)?;
+    let icon = match data.get("icon")? {
+        Value::Null => None,
+        icon => Some(serde_json::from_value(icon.clone()).ok()?),
+    };
+    Some(ProjectIconWritten {
+        icon,
+        icon_revision,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
@@ -1422,6 +1556,260 @@ mod tests {
                     request
                 )
                 .is_some()
+            );
+        }
+    }
+
+    fn conflict(revision: Value) -> Result<GatewayResponse, GatewayError> {
+        Ok(GatewayResponse {
+            status: 409,
+            body: json!({ "error": {
+                "code": ICON_REVISION_CONFLICT,
+                "message": "the Project icon changed since revision 3; read the Project and send expected_icon_revision 4",
+                "details": { "icon_revision": revision }
+            } })
+            .to_string(),
+        })
+    }
+
+    fn written(icon: Value, revision: i64) -> Result<GatewayResponse, GatewayError> {
+        ok(&json!({ "data": { "id": 1, "slug": "acme", "name": "Acme",
+                              "icon": icon, "icon_revision": revision } }))
+    }
+
+    fn body_of(request: &GatewayRequest) -> Value {
+        serde_json::from_str(request.body.as_deref().expect("a body")).expect("json body")
+    }
+
+    #[tokio::test]
+    async fn projects_icon_write_sends_exactly_the_icon_and_revision() {
+        let (transport, seen) = queued(vec![written(
+            json!({ "kind": "lucide", "name": "rocket", "color": "sky" }),
+            4,
+        )]);
+        let client = OrbitProjectsClient::new(transport);
+        let icon = OrbitProjectIcon::Lucide {
+            name: "rocket".to_owned(),
+            color: ProjectIconColor::Sky,
+        };
+        let done = client
+            .write_project_icon("acme", Some(&icon), Some(3))
+            .await
+            .expect("written");
+        assert_eq!(
+            done,
+            ProjectIconWritten {
+                icon: Some(icon),
+                icon_revision: 4
+            }
+        );
+        let seen = seen.lock().expect("log");
+        assert_eq!(seen.len(), 1);
+        let request = &seen[0];
+        assert_eq!(request.method, GatewayMethod::Patch);
+        assert!(request.root);
+        assert_eq!(request.path, "/projects/acme");
+        assert!(request.query.is_empty());
+        assert_eq!(
+            body_of(request),
+            json!({
+                "icon": { "kind": "lucide", "name": "rocket", "color": "sky" },
+                "expected_icon_revision": 3
+            })
+        );
+        let url = crate::gateway::resolve_root_url_with_base(
+            &url::Url::parse("https://gateway.orbit").expect("url"),
+            request,
+        )
+        .expect("allowed");
+        assert_eq!(url.as_str(), "https://gateway.orbit/api/v1/projects/acme");
+    }
+
+    #[tokio::test]
+    async fn projects_icon_write_sends_emoji_and_monogram_exactly() {
+        let (transport, seen) = queued(vec![
+            written(json!({ "kind": "emoji", "emoji": "🚀" }), 1),
+            written(
+                json!({ "kind": "monogram", "text": "AC", "color": "rose" }),
+                2,
+            ),
+        ]);
+        let client = OrbitProjectsClient::new(transport);
+        let emoji = OrbitProjectIcon::Emoji {
+            emoji: "🚀".to_owned(),
+        };
+        let monogram = OrbitProjectIcon::Monogram {
+            text: "AC".to_owned(),
+            color: ProjectIconColor::Rose,
+        };
+        client
+            .write_project_icon("acme", Some(&emoji), Some(0))
+            .await
+            .expect("emoji");
+        client
+            .write_project_icon("acme", Some(&monogram), Some(1))
+            .await
+            .expect("monogram");
+        let seen = seen.lock().expect("log");
+        assert_eq!(
+            body_of(&seen[0]),
+            json!({ "icon": { "kind": "emoji", "emoji": "🚀" }, "expected_icon_revision": 0 })
+        );
+        assert_eq!(
+            body_of(&seen[1]),
+            json!({
+                "icon": { "kind": "monogram", "text": "AC", "color": "rose" },
+                "expected_icon_revision": 1
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn projects_icon_clear_sends_an_explicit_null_with_the_synced_revision() {
+        let (transport, seen) = queued(vec![written(Value::Null, 2)]);
+        let client = OrbitProjectsClient::new(transport);
+        let snapshot = decode_project_sync(&base_sync()).expect("snapshot");
+        let acme = snapshot.project(1).expect("acme");
+        assert_eq!(acme.icon_revision, 1);
+        let done = client
+            .write_synced_project_icon(acme, None)
+            .await
+            .expect("cleared");
+        assert_eq!(
+            done,
+            ProjectIconWritten {
+                icon: None,
+                icon_revision: 2
+            }
+        );
+        let seen = seen.lock().expect("log");
+        let raw = seen[0].body.as_deref().expect("a body");
+        assert!(raw.contains(r#""icon":null"#), "{raw}");
+        assert_eq!(
+            body_of(&seen[0]),
+            json!({ "icon": null, "expected_icon_revision": 1 })
+        );
+        assert_eq!(seen[0].path, "/projects/acme");
+    }
+
+    #[tokio::test]
+    async fn projects_icon_write_refuses_a_missing_or_invalid_revision_before_sending() {
+        let (transport, seen) = queued(vec![]);
+        let client = OrbitProjectsClient::new(transport);
+        let emoji = OrbitProjectIcon::Emoji {
+            emoji: "🚀".to_owned(),
+        };
+        assert_eq!(
+            client.write_project_icon("acme", Some(&emoji), None).await,
+            Err(ProjectIconWriteError::MissingRevision)
+        );
+        assert_eq!(
+            client.write_project_icon("acme", None, None).await,
+            Err(ProjectIconWriteError::MissingRevision)
+        );
+        assert_eq!(
+            client.write_project_icon("acme", None, Some(-1)).await,
+            Err(ProjectIconWriteError::InvalidRevision(-1))
+        );
+        for slug in ["", "  ", "a/b", "..", "%2e%2e", "or.bit", &"x".repeat(129)] {
+            assert_eq!(
+                client.write_project_icon(slug, None, Some(0)).await,
+                Err(ProjectIconWriteError::InvalidProject),
+                "{slug:?}"
+            );
+        }
+        assert!(seen.lock().expect("log").is_empty(), "nothing was sent");
+    }
+
+    #[tokio::test]
+    async fn projects_icon_revision_conflict_is_distinct_from_other_errors() {
+        let (transport, seen) = queued(vec![
+            conflict(json!(4)),
+            conflict(Value::Null),
+            Ok(GatewayResponse {
+                status: 409,
+                body: json!({ "error": { "code": "project.slug_conflict", "message": "taken" } })
+                    .to_string(),
+            }),
+            Ok(GatewayResponse {
+                status: 422,
+                body: json!({ "error": { "code": "validation_failed", "message": "bad icon" } })
+                    .to_string(),
+            }),
+            Ok(GatewayResponse {
+                status: 404,
+                body:
+                    json!({ "error": { "code": "not_found", "message": "project acme not found" } })
+                        .to_string(),
+            }),
+            Err(GatewayError::Timeout),
+            ok(&json!({ "data": { "id": 1, "slug": "acme" } })),
+        ]);
+        let client = OrbitProjectsClient::new(transport);
+        let write = || client.write_project_icon("acme", None, Some(3));
+        assert_eq!(
+            write().await,
+            Err(ProjectIconWriteError::Conflict {
+                current_revision: Some(4)
+            })
+        );
+        assert_eq!(
+            write().await,
+            Err(ProjectIconWriteError::Conflict {
+                current_revision: None
+            })
+        );
+        assert!(matches!(
+            write().await,
+            Err(ProjectIconWriteError::Gateway(ProfileError::Gateway { status: 409, ref code, .. }))
+                if code == "project.slug_conflict"
+        ));
+        assert!(matches!(
+            write().await,
+            Err(ProjectIconWriteError::Gateway(ProfileError::Gateway {
+                status: 422,
+                ..
+            }))
+        ));
+        assert!(matches!(
+            write().await,
+            Err(ProjectIconWriteError::Gateway(ref e)) if e.reason() == crate::OrbitErrorReason::NotFound
+        ));
+        assert!(matches!(
+            write().await,
+            Err(ProjectIconWriteError::Gateway(ProfileError::Unreachable(_)))
+        ));
+        assert_eq!(
+            write().await,
+            Err(ProjectIconWriteError::Gateway(
+                ProfileError::InvalidResponse {
+                    path: "/projects/acme".to_owned()
+                }
+            ))
+        );
+        assert_eq!(
+            seen.lock().expect("log").len(),
+            7,
+            "a conflict is never retried"
+        );
+    }
+
+    #[test]
+    fn projects_icon_write_is_the_only_project_patch_the_allowlist_admits() {
+        let base = url::Url::parse("https://gateway.orbit").expect("url");
+        let request = project_icon_request("acme", None, Some(0)).expect("request");
+        assert!(crate::gateway::checked_url_with_base(&base, &request).is_ok());
+        for denied in [
+            GatewayRequest::patch("/projects/acme/processes").at_root(),
+            GatewayRequest::patch("/projects").at_root(),
+            GatewayRequest::put("/projects/acme").at_root(),
+            GatewayRequest::delete("/projects/acme").at_root(),
+            GatewayRequest::patch("/projects/acme"),
+        ] {
+            assert_eq!(
+                crate::gateway::checked_url_with_base(&base, &denied),
+                Err(GatewayError::PathNotAllowed),
+                "{denied:?}"
             );
         }
     }
