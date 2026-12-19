@@ -62,6 +62,8 @@ pub(super) struct ViewContext<'a> {
     pub task_slots_used: usize,
     /// [`crate::vpn::default_resolver`], the resolver of a node without an override.
     pub default_resolver: Option<std::net::Ipv4Addr>,
+    /// [`crate::vpn::gateway_destination`], the private destination every node's `gateway.orbit` should resolve to.
+    pub gateway_destination: Option<std::net::Ipv4Addr>,
 }
 
 /// A node as the API shows it, with its health word. `detail` adds the drift record: each item
@@ -78,6 +80,9 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
     let reported = state.node_states.reported(&n.name, now);
     let wireguard = converge::wireguard_health(&n, liveness, reported.as_ref());
     let broker = converge::broker_health(&n, liveness, reported.as_ref(), state.broker.agent_url());
+    let dns_resolution = converge::dns_resolution_health(&n, liveness, reported.as_ref());
+    let private_route =
+        converge::private_route_health(&n, liveness, reported.as_ref(), ctx.gateway_destination);
     let mut desired = converge::desired(&n, ctx.tools, ctx.fleet_root_ca);
     desired.runtimes = ctx.runtimes;
     let items = converge::items(&desired, fresh.map(|(s, _)| s), heartbeat.as_ref());
@@ -93,6 +98,8 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
         "dns": fresh.and_then(|(report, _)| converge::dns_observation(&n, report)),
         "wireguard": wireguard,
         "broker": broker,
+        "dns_resolution": dns_resolution,
+        "private_route": private_route,
         "agent": liveness.agent_json(),
         "last_seen": state.presence.last_seen(&n.name),
         "version": n.version,
@@ -730,6 +737,7 @@ async fn add_without_agent(
     .await?;
     crate::vpn::refresh(state).await;
     let default_resolver = crate::vpn::default_resolver().await?;
+    let gateway_destination = crate::vpn::gateway_destination(state).await?;
     Ok((
         StatusCode::CREATED,
         data(view(
@@ -743,6 +751,7 @@ async fn add_without_agent(
                 fleet_root_ca: None,
                 task_slots_used: 0,
                 default_resolver,
+                gateway_destination,
             },
         )),
     )
@@ -809,6 +818,7 @@ async fn credentials(state: Inject<AppState>, Path(node): Path<String>) -> ApiRe
                 fleet_root_ca: fleet_root_ca.as_deref(),
                 task_slots_used,
                 default_resolver: crate::vpn::default_resolver().await?,
+                gateway_destination: crate::vpn::gateway_destination(&state).await?,
             },
         ),
         &nats_seed,
@@ -963,6 +973,7 @@ async fn list(
     let fleet_root_ca = db::pki::root_certificate().await?;
     let task_slots_used = db::instances::awake_task_copy_counts().await?;
     let default_resolver = crate::vpn::default_resolver().await?;
+    let gateway_destination = crate::vpn::gateway_destination(&state).await?;
     for n in nodes {
         let tools = db::tools::list(&n.name).await?;
         let runtimes = converge::runtimes_digest(&n).await?;
@@ -988,6 +999,7 @@ async fn list(
                 fleet_root_ca: fleet_root_ca.as_deref(),
                 task_slots_used: used,
                 default_resolver,
+                gateway_destination,
             },
         ));
     }
@@ -1024,6 +1036,7 @@ async fn show(
             fleet_root_ca: fleet_root_ca.as_deref(),
             task_slots_used,
             default_resolver: crate::vpn::default_resolver().await?,
+            gateway_destination: crate::vpn::gateway_destination(&state).await?,
         },
     );
     node["access"] = json!({"can_access": can_access, "accessible_by": accessible_by});
@@ -1602,6 +1615,10 @@ async fn run_action(
 }
 
 pub use orbit_gateway_core::api::{check_managed_node_eligible, find_node};
+
+#[cfg(test)]
+#[path = "dns_health_tests.rs"]
+mod dns_health_tests;
 
 #[cfg(test)]
 mod tests {

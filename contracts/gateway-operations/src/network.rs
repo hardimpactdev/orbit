@@ -252,6 +252,17 @@ pub enum HealthReason {
     Disconnected,
     /// Failing: the agent's NATS client has not connected yet.
     Pending,
+    /// Unknown: the agent found no resolver to ask, so it sent no query.
+    NoResolver,
+    /// Failing: the DNS query got no address: an error answer, no answer in time, or an unreachable resolver.
+    /// `outcome` names which.
+    ResolutionFailed,
+    /// Unknown: the private DNS probe got no address for `gateway.orbit`, so no private route was observed.
+    RouteUnobserved,
+    /// Unknown: the Hub has no intended private destination for `gateway.orbit` to compare with.
+    NoIntendedRoute,
+    /// Failing: the private destination the Node resolved differs from the one the Hub intends.
+    RouteMismatch,
 }
 
 /// One WireGuard peer and how its handshake reads.
@@ -317,6 +328,65 @@ pub struct BrokerHealth {
     pub configured_target: Option<String>,
     /// Whether `target` names the same servers as `configured_target`; null when either is unknown.
     pub target_matches: Option<bool>,
+}
+
+/// One DNS resolution probe as the Hub reads the agent's latest report. An observation only: it never marks the Node
+/// out of sync and never triggers a repair.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DnsProbeHealth {
+    /// `ok` when the query resolved, `failing` when a fresh probe got no address, else `unknown`.
+    pub status: HealthStatus,
+    /// Why the probe is not `ok`; null when it is.
+    pub reason: Option<HealthReason>,
+    /// UTC time the agent sent the query (RFC 3339), or null without a usable observation.
+    #[cfg_attr(feature = "schema", schemars(extend("format" = "date-time")))]
+    pub observed_at: Option<String>,
+    /// Where the agent found the resolver it asked: the resolver it selected.
+    pub source: Option<DnsResolverSource>,
+    /// The resolver asked, as `address:port`.
+    pub resolver: Option<String>,
+    /// The name asked for.
+    pub name: Option<String>,
+    /// What the query got.
+    pub outcome: Option<DnsProbeOutcome>,
+    /// The answered IPv4 addresses, sorted; null unless `outcome` is `resolved`.
+    pub addresses: Option<Vec<String>>,
+}
+
+/// The Node's private and public DNS resolution as the Hub reads them, each on its own: a private DNS outage, a
+/// public DNS outage and a broker outage (`broker`) read apart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DnsResolutionHealth {
+    /// `gateway.orbit` asked of the Node's private resolver.
+    pub private: DnsProbeHealth,
+    /// A fixed public name asked of the Node's host resolver.
+    pub public: DnsProbeHealth,
+}
+
+/// The private destination the Node's resolver gives `gateway.orbit`, compared with the one the Hub intends. Read
+/// from the private DNS probe; never claimed verified without fresh evidence of the intended destination alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PrivateRouteHealth {
+    /// `ok` when the observed destination is the intended one, `failing` when it differs, else `unknown`.
+    pub status: HealthStatus,
+    /// Why the route is not `ok`; null when it is.
+    pub reason: Option<HealthReason>,
+    /// UTC time of the private DNS probe (RFC 3339), or null without a usable observation.
+    #[cfg_attr(feature = "schema", schemars(extend("format" = "date-time")))]
+    pub observed_at: Option<String>,
+    /// The private name the route is read for, `gateway.orbit`.
+    pub name: String,
+    /// The private resolver the Node selected and asked, as `address:port`, or null when unknown.
+    pub resolver: Option<String>,
+    /// The IPv4 addresses the Node's resolver answered, sorted: the active private destination. Null when unknown.
+    pub observed: Option<Vec<String>>,
+    /// The IPv4 address the Hub's private zone answers for the name, or null when it has none.
+    pub intended: Option<String>,
+    /// Whether fresh evidence shows the intended destination and nothing else. True exactly when `status` is `ok`.
+    pub verified: bool,
 }
 
 #[cfg(test)]

@@ -10,11 +10,11 @@ use std::net::IpAddr;
 
 use chrono::{DateTime, Utc};
 pub use orbit_gateway_operations::{
-    BrokerConnectionState, BrokerHealth, BrokerObservation, DnsObservation, DnsProbeObservation,
-    DnsProbeOutcome, DnsResolutionObservation, DnsResolverSource, HealthReason, HealthStatus,
-    KernelObservation, MAX_HEALTHY_OFFSET_MICROS, ObservedUdpEndpoint, TimeObservation,
-    TimeSourceKind, WireGuardHealth, WireGuardInterfaceState, WireGuardObservation,
-    WireGuardPeerHealth, WireGuardPeerObservation,
+    BrokerConnectionState, BrokerHealth, BrokerObservation, DnsObservation, DnsProbeHealth,
+    DnsProbeObservation, DnsProbeOutcome, DnsResolutionHealth, DnsResolutionObservation,
+    DnsResolverSource, HealthReason, HealthStatus, KernelObservation, MAX_HEALTHY_OFFSET_MICROS,
+    ObservedUdpEndpoint, PrivateRouteHealth, TimeObservation, TimeSourceKind, WireGuardHealth,
+    WireGuardInterfaceState, WireGuardObservation, WireGuardPeerHealth, WireGuardPeerObservation,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
