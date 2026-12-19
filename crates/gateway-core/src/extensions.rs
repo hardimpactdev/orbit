@@ -97,20 +97,6 @@ pub async fn node_converged(node: &str) {
     }
 }
 
-/// Spawns the post-converge hooks of every node in `nodes`, counted with the admission signals, so a test that settles
-/// those settles these too. A node Operation that holds node locks calls this instead of awaiting [`node_converged`]: a
-/// hook may wait for work queued behind those locks, such as a task wake's `instance.wake`, and the Operation must end
-/// and release them first.
-pub async fn spawn_node_converged(nodes: Vec<String>) {
-    if nodes.is_empty() {
-        return;
-    }
-    spawn_admission_signal(async move {
-        futures::future::join_all(nodes.iter().map(|node| node_converged(node))).await;
-    })
-    .await;
-}
-
 /// The admission signals one Gateway application spawned that its enabled extensions have not handled yet. Each
 /// application's [`crate::AppState`] holds its own, so waiting for one application's signals never waits for another's,
 /// such as a parallel test's.

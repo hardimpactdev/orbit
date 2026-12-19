@@ -4818,9 +4818,10 @@ async fn settled_within(id: uuid::Uuid, max_wait: std::time::Duration) -> db::St
 }
 
 /// The 2026-12-19 deadlock: a fleet `node.converge` (`*`) holds every Linux node while a task's `tasks.wake` waits for
-/// its `instance.wake`, queued behind the converge. The converge's post-converge hook retries the deferred wakes, which
-/// admit that task a second time. The converge ends and releases its node locks at once, without waiting for that
-/// admission; then the queued `instance.wake` runs and the one `tasks.wake` succeeds, never doubled.
+/// its `instance.wake`, queued behind the converge. The Tasks post-converge hook retries the deferred wakes, which admit
+/// that task a second time. The hook detaches that retry, and the second admission never waits behind the running wake,
+/// so the converge ends and releases its node locks at once; then the queued `instance.wake` runs and the one
+/// `tasks.wake` succeeds, never doubled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fleet_node_converge_finishes_while_a_task_wake_waits_behind_it() {
     let node = std::sync::Arc::new(WakeNode::default());
@@ -4899,7 +4900,9 @@ async fn fleet_node_converge_finishes_while_a_task_wake_waits_behind_it() {
             orbit_extension::OperationStatus::Succeeded,
             "{op:?}"
         );
+        // The Tasks hook's detached deferred-wake retry ended too, and found nothing left to wake.
         admission_signals_settled(&app).await;
+        crate::extensions::settle_background().await;
         assert_eq!(
             agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)),
             1

@@ -44,6 +44,8 @@ pub(crate) const KIND: &str = "tasks.wake";
 /// never share wake counters or reservations across isolated Gateway instances.
 pub(crate) struct WakeState {
     pending: tokio::sync::watch::Sender<u64>,
+    /// Detached hook work ([`detach`]) that has not ended yet.
+    detached: tokio::sync::watch::Sender<u64>,
     node_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     in_flight: Mutex<HashMap<String, Vec<i64>>>,
 }
@@ -52,6 +54,7 @@ impl Default for WakeState {
     fn default() -> Self {
         Self {
             pending: tokio::sync::watch::Sender::new(0),
+            detached: tokio::sync::watch::Sender::new(0),
             node_locks: Mutex::default(),
             in_flight: Mutex::default(),
         }
@@ -127,9 +130,40 @@ pub(crate) async fn settled_claims() {
         .await;
 }
 
-/// Alias used by `Extension::background_settled`.
+/// Waits until the detached hook work started so far ([`detach`]) and every wake admission it started have ended. Used
+/// by `Extension::background_settled`.
 pub(crate) async fn settled() {
+    let state = state().await;
+    let _ = state
+        .detached
+        .subscribe()
+        .wait_for(|detached| *detached == 0)
+        .await;
     settled_claims().await;
+}
+
+/// One detached piece of hook work, counted until it ends or is dropped.
+struct Detached {
+    state: Arc<WakeState>,
+}
+
+impl Drop for Detached {
+    fn drop(&mut self) {
+        self.state.detached.send_modify(|detached| *detached -= 1);
+    }
+}
+
+/// Runs `work` in the background, counted for [`settled`]. A hook that an Operation awaits while it holds node locks
+/// detaches the work that can wait for Operations queued behind those locks, such as a deferred wake's
+/// `instance.wake`, so that Operation can end and free the nodes.
+pub(crate) async fn detach(work: impl std::future::Future<Output = ()> + Send + 'static) {
+    let state = state().await;
+    state.detached.send_modify(|detached| *detached += 1);
+    let detached = Detached { state };
+    laravel::task::spawn(async move {
+        let _detached = detached;
+        work.await;
+    });
 }
 
 /// Counts in-flight wake reservations on `node` whose instances are still `asleep` and not yet

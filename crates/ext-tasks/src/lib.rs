@@ -262,11 +262,19 @@ impl Extension for Tasks {
                 .into();
             let nodes = host.linux_task_nodes().await?;
             if queue::is_eligible_linux_task_node(&nodes, node) {
-                wake::wake_deferred(&host).await?;
-                wake::settled_claims().await;
-                if store::has_linux_queued_starts().await? {
-                    queue::wake_linux(&host).await;
-                }
+                // `node.converge` awaits this hook while it holds its node locks, and a deferred wake's `instance.wake`
+                // can queue behind them: the wakes run detached, so the Operation ends and frees the nodes first.
+                let node = node.to_owned();
+                wake::detach(async move {
+                    if let Err(error) = wake_after_converge(&host).await {
+                        tracing::warn!(
+                            node,
+                            code = error.code,
+                            "Could not wake the tasks waiting after node convergence"
+                        );
+                    }
+                })
+                .await;
             }
             Ok(())
         })
@@ -450,6 +458,17 @@ impl Extension for Tasks {
             Ok(())
         })
     }
+}
+
+/// The deferred task wakes, then the queued Linux task starts, after a Linux task node converged. The deferred wakes
+/// claim the freed slots first, so a queued `todo` start cannot take a slot a parked task waits for.
+async fn wake_after_converge(host: &std::sync::Arc<dyn Host>) -> HostResult<()> {
+    wake::wake_deferred(host).await?;
+    wake::settled_claims().await;
+    if store::has_linux_queued_starts().await? {
+        queue::wake_linux(host).await;
+    }
+    Ok(())
 }
 
 /// Adds the tasks extension to the Gateway's registry.
