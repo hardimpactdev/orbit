@@ -341,6 +341,12 @@
             ]
           },
           {
+            "group": "Annotations",
+            "pages": [
+              "api/annotations/resolve-target"
+            ]
+          },
+          {
             "group": "Databases",
             "pages": [
               "api/database/server-create",
