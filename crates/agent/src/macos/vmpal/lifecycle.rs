@@ -906,6 +906,7 @@ pub(crate) mod fake {
         Ok(conn_guest::Environment {
             id: "env-1".into(),
             version: None,
+            label: None,
         })
     }
 
