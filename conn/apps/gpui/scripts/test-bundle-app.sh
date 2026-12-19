@@ -317,7 +317,8 @@ plist = plistlib.loads(plist_entry[1])
 assert plist.get("CFBundleIdentifier") == "com.nckrtl.conn", f"bad CFBundleIdentifier: {plist.get('CFBundleIdentifier')!r}"
 assert plist.get("CFBundleExecutable") == "conn-app", f"bad CFBundleExecutable: {plist.get('CFBundleExecutable')!r}"
 assert plist.get("CFBundlePackageType") == "APPL", f"bad CFBundlePackageType: {plist.get('CFBundlePackageType')!r}"
-assert plist.get("CFBundleName") == "Conn GPUI", f"bad CFBundleName: {plist.get('CFBundleName')!r}"
+assert plist.get("CFBundleName") == "Commander", f"bad CFBundleName: {plist.get('CFBundleName')!r}"
+assert plist.get("CFBundleDisplayName") == "Commander", f"bad CFBundleDisplayName: {plist.get('CFBundleDisplayName')!r}"
 assert plist.get("CFBundleShortVersionString") == want_version, f"bad CFBundleShortVersionString: {plist.get('CFBundleShortVersionString')!r} != {want_version!r}"
 assert plist.get("OrbitSourceCommit") == want_commit, f"bad OrbitSourceCommit: {plist.get('OrbitSourceCommit')!r} != {want_commit!r}"
 cef_keys = ("OrbitCefVersion", "OrbitCefArchiveSha256", "OrbitCefArchiveBytes")
@@ -442,6 +443,12 @@ for profile in debug release; do
   fi
   verify_plist_keys "$repo/apps/gpui/target/$profile/Conn GPUI.app/Contents/Info.plist" "0.1.0" "" \
     || fail "$profile: default mode Info.plist version/OrbitSourceCommit changed"
+  want_name="Commander Dev"
+  [[ "$profile" == "release" ]] && want_name="Commander"
+  for key in CFBundleName CFBundleDisplayName; do
+    got_name="$(/usr/libexec/PlistBuddy -c "Print :$key" "$repo/apps/gpui/target/$profile/Conn GPUI.app/Contents/Info.plist" 2>/dev/null || true)"
+    [[ "$got_name" == "$want_name" ]] || fail "$profile: $key is '$got_name', expected '$want_name'"
+  done
   # Even if caller env had CONN_WEB_OFFICIAL_RELEASE=1, dev/default mode must explicitly unset it.
   if ! grep -qxF "${want_args}|CONN_WEB_OFFICIAL_RELEASE=<unset>" "$repo/cargo-env.log"; then
     fail "$profile: default mode leaked CONN_WEB_OFFICIAL_RELEASE: $(cat "$repo/cargo-env.log" 2>/dev/null)"
