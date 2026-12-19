@@ -1,8 +1,8 @@
 //! The screen protocol: a Mac's desktop as H.264 video plus input and clipboard messages.
 //!
-//! Three parties speak it. `ConnScreen.app` captures and encodes the desktop and injects input.
-//! `conn-server` relays between that helper and its clients on `GET /api/screen/ws`. Conn clients
-//! decode the video and send input.
+//! Three parties speak it. `ConnScreen.app` (Agent Station Screen) captures and encodes the
+//! desktop and injects input. `conn-server` relays between that helper and its clients on
+//! `GET /api/screen/ws`. Commander decodes the video and sends input.
 //!
 //! Two framings carry the same messages:
 //!
