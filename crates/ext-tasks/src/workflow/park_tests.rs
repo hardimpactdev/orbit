@@ -878,10 +878,9 @@ async fn a_turn_failed_task_parks_and_wakes_on_task_start(_app: Application) {
 }
 
 #[laravel::test(app = app)]
-async fn a_publish_failed_task_parks_and_cancels_without_waking_or_resumes_on_complete(
-    _app: Application,
-) {
-    // 1. Background publish failure automatically parks and frees its slot, and cancel destroys without waking.
+async fn a_publish_failed_task_parks_and_cancels_after_one_safety_wake(_app: Application) {
+    // 1. Background publish failure automatically parks and frees its slot; cancel wakes it once to read its unsaved
+    //    work, then destroys it.
     let group = task_with_instance().await;
     approved(&group).await;
     let fake = fake("awake").await;
@@ -897,14 +896,34 @@ async fn a_publish_failed_task_parks_and_cancels_without_waking_or_resumes_on_co
     );
     assert_eq!(fake.power(), "asleep");
 
-    // Cancelling a parked `publish_failed` task destroys it without waking.
+    // Cancelling a parked `publish_failed` task spends its one safety wake without the task lock, reads its work once
+    // the task instance is awake, and destroys it.
     let before = fake.calls().len();
-    lifecycle::close(&fake.host(), group.id, lifecycle::End::Cancel)
-        .await
-        .unwrap();
+    let waiting = lifecycle::close(
+        &fake.host(),
+        group.id,
+        lifecycle::End::Cancel,
+        crate::teardown::Check::Work,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(waiting.code, crate::teardown::WAKING);
+    woken(&fake).await;
     let after = &fake.calls()[before..];
-    assert!(!after.contains(&"instance_wake"), "{after:?}");
-    assert!(after.contains(&"instance_destroy"), "{after:?}");
+    assert_eq!(
+        after
+            .iter()
+            .filter(|call| **call == "instance_wake")
+            .count(),
+        1,
+        "{after:?}"
+    );
+    let read = after.iter().position(|call| *call == "task_work").unwrap();
+    let destroyed = after
+        .iter()
+        .position(|call| *call == "instance_destroy")
+        .unwrap();
+    assert!(read < destroyed, "{after:?}");
     assert_eq!(
         tasks::status_of(&tasks::find(group.id).await.unwrap()).unwrap(),
         TaskStatus::Cancelled

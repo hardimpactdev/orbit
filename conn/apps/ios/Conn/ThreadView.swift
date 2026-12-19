@@ -46,6 +46,19 @@ struct ThreadView: View {
     /// The chip's provider and the sheet; `model_picker` in conn-ffi builds both.
     @State private var modelPicker: FfiModelPicker?
     @State private var showingModelPicker = false
+    /// The brief proposal preview that is open. Its edits live only in the sheet.
+    @State private var briefPreview: BriefPreviewRequest?
+
+    /// Who may edit a proposal preview here: only the live open thread at its tail.
+    private var briefAccess: BriefProposalAccess {
+        BriefProposalAccess(connected: store.status == .connected, readingHistory: readingHistory,
+                            openThread: store.openThread?.threadId == threadId)
+    }
+
+    /// A change of thread, server identity, account, connection or access closes the preview and drops its edits.
+    private var briefSessionKey: String {
+        "\(threadId)|\(store.identityEpoch)|\(store.environmentId ?? "")|\(briefAccess)"
+    }
 
     init(
         store: CoreStore,
@@ -311,12 +324,39 @@ struct ThreadView: View {
         .task(id: "\(threadId)|\(store.providersRevision)|\(snapshot?.modelLabel ?? "")") {
             modelPicker = await store.modelPicker(threadId: threadId)
         }
+        .sheet(item: $briefPreview) { request in
+            briefSheet(request)
+        }
+        .onChange(of: briefSessionKey) { _, _ in briefPreview = nil }
         .sheet(isPresented: $showingModelPicker) {
             ModelPickerSheet(store: store, threadId: threadId)
                 .presentationDetents([.large])
         }
         .onDisappear {
+            briefPreview = nil
             store.closeThread(threadId)
+        }
+    }
+
+    /// The preview sheet for `request`, built from the validated proposal the snapshot holds now.
+    @ViewBuilder private func briefSheet(_ request: BriefPreviewRequest) -> some View {
+        if let snapshot, let proposal = BriefProposalFeed.proposal(snapshot.feedDetails[request.proposalId]) {
+            let access = briefAccess
+            BriefProposalSheet(
+                proposal: proposal,
+                base: BriefProposalFeed.baseCheck(for: request.proposalId, orderedEntryIds: snapshot.entries.map(\.entryId),
+                                                  details: snapshot.feedDetails),
+                access: access,
+                onClose: { briefPreview = nil }
+            )
+            // A changed proposal or access starts a fresh editor: no edit carries over.
+            .id(feedSignature(proposal, access))
+        } else {
+            NavigationStack {
+                Text("This proposal is no longer in the thread.")
+                    .foregroundStyle(.secondary)
+                    .toolbar { Button("Close") { briefPreview = nil } }
+            }
         }
     }
 
@@ -396,6 +436,9 @@ struct ThreadView: View {
                 Self.isUserMessage(pair.0) && Self.isUserMessage(pair.1) ? pair.1.id : nil
             })
             let interactive = !readingHistory && store.status == .connected
+            let hasProposals = snapshot.feedDetails.values.contains { BriefProposalFeed.proposal($0) != nil }
+            let orderedIds = hasProposals ? snapshot.entries.map(\.entryId) : []
+            let openBrief: (String) -> Void = { briefPreview = BriefPreviewRequest(proposalId: $0) }
             var lastItem: String?
             for item in items {
                 let extra = afterFold.contains(item.id) && logRows.contains(item.id) ? -ThreadFeed.spacing
@@ -427,7 +470,9 @@ struct ThreadView: View {
                             rowItemIds.append(baseId)
                         }
                     }
-                    add(item.id, itemIds: rowItemIds, extra: extra, key: feedSignature(entry, detail, interactive, shellStamp)) {
+                    let briefBase: BriefProposalBaseCheck = BriefProposalFeed.proposal(detail) == nil ? .unverified
+                        : BriefProposalFeed.baseCheck(for: entry.entryId, orderedEntryIds: orderedIds, details: snapshot.feedDetails)
+                    add(item.id, itemIds: rowItemIds, extra: extra, key: feedSignature(entry, detail, interactive, shellStamp, briefBase)) {
                         [store, threadId, onOpenThread, onTemplate] in
                         TimelineEntryRow(
                             threadId: threadId,
@@ -436,7 +481,9 @@ struct ThreadView: View {
                             detail: detail,
                             interactive: interactive,
                             onOpenThread: onOpenThread,
-                            onTemplate: onTemplate
+                            onTemplate: onTemplate,
+                            briefBase: briefBase,
+                            onOpenBriefProposal: openBrief
                         )
                         .equatable()
                     }

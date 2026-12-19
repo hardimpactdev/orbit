@@ -1206,3 +1206,5 @@ async fn a_remote_task_from_a_bound_parent_needs_a_project_there() {
     assert!(thread["folderPath"].is_null(), "{thread}");
     assert_eq!(thread["projectId"], project_id());
 }
+
+mod rowless;

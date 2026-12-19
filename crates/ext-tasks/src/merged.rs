@@ -299,7 +299,8 @@ async fn run(task: i64, merged: MergedHead) -> HostResult<()> {
             crate::operation_input(task),
             lock,
             Box::pin(async move {
-                lifecycle::close(&worker, task, End::Complete).await?;
+                lifecycle::close(&worker, task, End::Complete, crate::teardown::Check::Work)
+                    .await?;
                 Ok(OperationOutput::default())
             }),
         )

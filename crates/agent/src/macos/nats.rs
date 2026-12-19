@@ -139,7 +139,7 @@ fn conn_guest(ctx: &MacContext) -> vmpal::SystemGuest {
 }
 
 /// Core NATS RPC handler for macOS nodes (`node.doctor`, `tool.scan`, `task:turn`, `task.metrics`,
-/// `operation.cancel`).
+/// `task.work`, `operation.cancel`).
 pub struct MacRpcHandler {
     ctx: Arc<MacContext>,
     relay: Arc<MacRelay>,
@@ -264,6 +264,10 @@ impl rpc::Handler for MacRpcHandler {
         call: rpc::TaskReceipt,
     ) -> Result<orbit_proto::conn::ReceiptFile, String> {
         self.relay.task_receipt(call).await
+    }
+
+    async fn task_work(&self, call: rpc::TaskWork) -> Result<orbit_proto::conn::Work, String> {
+        self.relay.task_work(call).await
     }
 
     fn cancel_order(&self, call: rpc::CancelOrder) -> Result<rpc::CancelOrderReply, String> {

@@ -76,10 +76,37 @@ fn default_origin(config: &WorktreeConfig, project: &Value) -> bool {
         .or_else(|| settings["newWorktreesStartFromOrigin"].as_bool()).unwrap_or(true)
 }
 
+/// The folder a bound thread works in, checked on disk
+/// ([`conn_engine::directory::bound_folder`]); `None` for an unbound thread. A malformed binding
+/// or a folder that is gone or moved refuses the use and names the folder.
+async fn bound_folder(thread: &Value) -> Result<Option<String>, ToolError> {
+    conn_engine::directory::bound_folder(thread)
+        .await
+        .map_err(|message| failure("invalid_request", message))
+}
+
 pub(super) async fn status(cx: &Cx<'_>) -> ToolResult {
     let config = config(cx)?;
     let projection = load(cx).await?;
     let thread = &projection["thread"];
+    // A thread bound to its own folder needs no project row: with none, the folder is the
+    // only root it has.
+    if let Some(folder) = bound_folder(thread).await? {
+        let project = project(cx, thread).await.ok();
+        let root = project
+            .as_ref()
+            .map_or_else(|| json!(folder), |p| p["workspaceRoot"].clone());
+        let origin = default_origin(
+            config,
+            project
+                .as_ref()
+                .unwrap_or(&json!({"id": thread["projectId"]})),
+        );
+        return Ok(
+            json!({"attached":false,"worktreePath":Value::Null,"branch":thread["branch"],
+            "projectWorkspaceRoot":root,"folderPath":folder,"defaultStartFromOrigin":origin}),
+        );
+    }
     let project = project(cx, thread).await?;
     Ok(
         json!({"attached":!thread["worktreePath"].is_null(),"worktreePath":thread["worktreePath"],"branch":thread["branch"],
@@ -103,20 +130,30 @@ pub(super) async fn list(cx: &Cx<'_>, args: &Args) -> ToolResult {
             )
         })?;
     let projection = cx.projection(id).await?;
-    let project = project(cx, &projection["thread"])
+    // A bound thread's refs are its own folder's, with or without a project row.
+    let cwd = match conn_engine::directory::bound_folder(&projection["thread"])
         .await
-        .map_err(|_| fail("invalid_request", "The project was not found."))?;
-    let root = project["workspaceRoot"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
-    let path = projection["thread"]["worktreePath"]
-        .as_str()
-        .map(str::to_owned);
-    let cwd =
-        tokio::task::spawn_blocking(move || path.filter(|p| Path::new(p).exists()).unwrap_or(root))
+        .map_err(|message| fail("invalid_request", message))?
+    {
+        Some(folder) => folder,
+        None => {
+            let project = project(cx, &projection["thread"])
+                .await
+                .map_err(|_| fail("invalid_request", "The project was not found."))?;
+            let root = project["workspaceRoot"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            let path = projection["thread"]["worktreePath"]
+                .as_str()
+                .map(str::to_owned);
+            tokio::task::spawn_blocking(move || {
+                path.filter(|p| Path::new(p).exists()).unwrap_or(root)
+            })
             .await
-            .map_err(internal)?;
+            .map_err(internal)?
+        }
+    };
     let mut input = Value::Object(args.clone());
     if let Some(map) = input.as_object_mut() {
         map.remove("threadId");
@@ -193,6 +230,16 @@ async fn perform(cx: &Cx<'_>, args: &Args) -> ToolResult {
         return Err(failure(
             "invalid_request",
             format!("Thread '{thread_id}' is archived and cannot be handed off to a worktree."),
+        ));
+    }
+    // A thread bound to its own folder never moves to a managed worktree (the engine refuses
+    // the move too): refused here before any project lookup or git work.
+    if conn_engine::directory::is_bound(thread) {
+        return Err(failure(
+            "invalid_request",
+            format!(
+                "Thread '{thread_id}' is bound to its own folder; it cannot move to a managed worktree."
+            ),
         ));
     }
     let project = project(cx, thread).await?;

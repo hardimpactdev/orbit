@@ -30,7 +30,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
-    SLUG,
+    SLUG, lifecycle,
     model::{AttentionReason, TaskStatus},
     store::{self, Row, TaskInstance},
     tasks, workflow,
@@ -489,7 +489,16 @@ async fn wake_and_resume(
         }
         return replaced(host, task).await;
     }
+    // The one safety wake of a teardown has its own short deadline: its end must not wait long for a task instance that
+    // cannot wake (`crate::teardown`).
+    let teardown = store::teardown(task).await?.is_some();
     let woken = match instance {
+        Some(instance) if teardown => tokio::time::timeout(
+            crate::teardown::safety_wake_timeout(),
+            host.instance_wake(instance),
+        )
+        .await
+        .unwrap_or_else(|_| Err(crate::teardown::timed_out())),
         Some(instance) => host.instance_wake(instance).await,
         None => Ok(()),
     };
@@ -520,6 +529,21 @@ async fn wake_and_resume(
                 Err(error)
             }
         };
+    }
+    // A teardown that waited for its safety wake runs again now, with the task lock, and reads the unsaved work; a wake
+    // that failed or timed out holds it as unknown work. Neither asks for another wake.
+    if let Some(end) = store::teardown(task)
+        .await?
+        .as_deref()
+        .and_then(lifecycle::End::parse)
+    {
+        let failed = woken.is_err();
+        let resumed = teardown_resume(host, task, end, lock, woken, output).await;
+        if failed && had_slot {
+            // The wake that failed released its node's task slot: a deferred wake may use it now.
+            let _ = wake_deferred(host).await;
+        }
+        return resumed;
     }
     // A merged task that only waits resumes nothing: its end follows the wake.
     let row = tasks::find(task).await?;
@@ -616,6 +640,53 @@ async fn wake_and_resume(
         );
     }
     resumed?;
+    output()
+}
+
+/// The end of a teardown's safety wake, with the task lock: the wake request and the pending teardown go, and the end
+/// runs again in its own Operation, which takes over the task lock, or is held when the task instance did not wake.
+async fn teardown_resume(
+    host: &Arc<dyn Host>,
+    task: i64,
+    end: lifecycle::End,
+    lock: HostLock,
+    woken: HostResult<()>,
+    output: impl FnOnce() -> HostResult<OperationOutput>,
+) -> HostResult<OperationOutput> {
+    tasks::transaction(async {
+        store::clear_wake(task).await?;
+        store::clear_teardown(task).await?;
+        store::set_wake_operation(task, None).await?;
+        workflow::changed(task).await
+    })
+    .await?;
+    if let Err(error) = woken {
+        let held = crate::teardown::wake_failed(task, end, &error).await;
+        drop(lock);
+        tracing::warn!(
+            task,
+            code = error.code,
+            held = held.code,
+            "The teardown's safety wake failed"
+        );
+        return Err(error);
+    }
+    let merged = tasks::find(task).await?.merged_at.is_some();
+    let kind = match end {
+        lifecycle::End::Complete if merged => crate::merged::KIND,
+        _ => lifecycle::CLOSE,
+    };
+    let worker = Arc::clone(host);
+    host.start_internal_operation_with_input(
+        kind,
+        crate::operation_input(task),
+        lock,
+        Box::pin(async move {
+            lifecycle::close(&worker, task, end, crate::teardown::Check::Work).await?;
+            Ok(OperationOutput::default())
+        }),
+    )
+    .await?;
     output()
 }
 

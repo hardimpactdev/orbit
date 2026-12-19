@@ -315,6 +315,10 @@ struct TimelineEntryRow: View, Equatable {
     let interactive: Bool
     let onOpenThread: (String, String?) -> Void
     let onTemplate: (String) -> Void
+    /// How a proposal's base compares with the latest base the thread knows (`BriefProposalFeed`).
+    var briefBase: BriefProposalBaseCheck = .unverified
+    /// Opens the proposal's preview sheet for this entry.
+    var onOpenBriefProposal: (String) -> Void = { _ in }
     @Environment(\.connTheme) private var theme
     @ScaledMetric(relativeTo: .body) private var messageSize: CGFloat = ThreadText.size
     @Environment(\.colorScheme) private var appearance
@@ -322,7 +326,7 @@ struct TimelineEntryRow: View, Equatable {
     /// The closures and store never change for a thread's rows; the drawn inputs decide.
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.threadId == rhs.threadId && lhs.entry == rhs.entry && lhs.detail == rhs.detail
-            && lhs.interactive == rhs.interactive && lhs.store === rhs.store
+            && lhs.interactive == rhs.interactive && lhs.briefBase == rhs.briefBase && lhs.store === rhs.store
     }
 
     var body: some View {
@@ -334,6 +338,11 @@ struct TimelineEntryRow: View, Equatable {
             ThreadEmbed(store: store, thread: sourceThread, item: entry.entryId, attachment: attachment, title: title, height: 260, mcp: true)
         case let .task(task):
             TaskReceiptCard(task: task)
+        case let .briefProposal(proposal):
+            // Never a task receipt or link: a proposal opens only its own read or edit preview.
+            BriefProposalCard(proposal: proposal, base: briefBase) { [entry, onOpenBriefProposal] in
+                onOpenBriefProposal(entry.entryId)
+            }
         default:
             entryView
         }
@@ -934,5 +943,56 @@ struct ThreadNotice: View {
         } else {
             row.accessibilityElement(children: .combine)
         }
+    }
+}
+
+/// An accepted Orbit task brief proposal in the feed: its confirmed Project, repo and base, the
+/// title, the scope and Rust's readiness. A tap opens the preview sheet; nothing is sent to Hub.
+struct BriefProposalCard: View {
+    let proposal: FfiBriefProposal
+    let base: BriefProposalBaseCheck
+    let onOpen: () -> Void
+    @ScaledMetric(relativeTo: .body) private var size: CGFloat = ThreadText.size
+    @Environment(\.colorScheme) private var appearance
+    @Environment(\.connTheme) private var theme
+
+    var body: some View {
+        let ready = proposal.readiness.ready
+        ThreadCard {
+            Image(systemName: "doc.text.magnifyingglass")
+                .font(.system(size: 13))
+                .frame(width: 14, height: 14)
+                .cardStatusDot(ready ? AdaptiveColor.emerald600400.color(appearance) : theme.mutedForeground)
+            Text("Task brief proposal").lineLimit(1)
+            Spacer(minLength: 0)
+            Text(BriefProposalText.readiness(proposal.readiness)).lineLimit(1).fixedSize()
+        } content: {
+            Button(action: onOpen) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(proposal.title).font(.system(size: size, weight: .medium))
+                        .foregroundStyle(theme.foreground)
+                        .multilineTextAlignment(.leading)
+                    Text("\(BriefProposalText.project(proposal)) · \(proposal.repo)")
+                        .font(.caption).foregroundStyle(theme.mutedForeground)
+                    Text("\(proposal.baseRef) @ \(proposal.baseCommit.prefix(12)) · \(BriefProposalText.scope(proposal))")
+                        .font(.caption.monospaced()).foregroundStyle(theme.mutedForeground)
+                    if base.isChanged {
+                        Label("Base changed", systemImage: "exclamationmark.triangle")
+                            .font(.caption).foregroundStyle(theme.destructive)
+                    }
+                    if !ready, let first = proposal.readiness.issues.first {
+                        Text(first.message).font(.caption).foregroundStyle(theme.mutedForeground).lineLimit(2)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(11)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint("Opens the brief preview")
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Task brief proposal: \(proposal.title), \(BriefProposalText.readiness(proposal.readiness))")
+        .accessibilityIdentifier("thread.briefProposal")
     }
 }

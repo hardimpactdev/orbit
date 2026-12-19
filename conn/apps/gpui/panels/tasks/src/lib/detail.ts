@@ -12,6 +12,7 @@ import type {
   HistoryStatus,
   Subtask,
   TaskAgent,
+  TaskAttention,
   TaskDetail,
   TaskEvidence,
   TaskHistoryState,
@@ -21,7 +22,16 @@ import type {
 import { DASH, formatDuration, formatTokens, localeNumber } from "./format";
 import { hubEvidenceText } from "./hub";
 import { decodeTaskDetail } from "./omega";
-import { type DisplayStatus, pullRequestDisplayStatus, subtaskDisplayStatus } from "./status";
+import {
+  type DisplayStatus,
+  agentAttention,
+  agentDisplayStatus,
+  attentionIndicator,
+  attentionReasonText,
+  pullRequestDisplayStatus,
+  subtaskDisplayStatus,
+  taskDisplayStatus,
+} from "./status";
 
 export type ImplementerMode = "per_subtask" | "shared" | "task";
 
@@ -41,10 +51,6 @@ function agentSubtaskIds(agent: TaskAgent): number[] {
 
 function agentAttempt(agent: TaskAgent): number {
   return typeof agent.attempt === "number" && agent.attempt >= 1 ? agent.attempt : 1;
-}
-
-function asksForInput(agent: TaskAgent): boolean {
-  return agent.needs_input === true || agent.state === "asking_for_input" || agent.state === "awaiting_approval";
 }
 
 /** The implementer that works on every subtask when Orbit runs a task with one shared agent. */
@@ -68,14 +74,11 @@ function currentImplementer(task: TaskDetail, subtask: Subtask): TaskAgent | nul
   return null;
 }
 
-function waitsForInput(subtask: Subtask, implementer: TaskAgent | null): boolean {
-  return subtask.attention?.kind === "question" || (implementer !== null && asksForInput(implementer));
-}
-
 export function subtaskStatusText(subtask: Subtask, task: TaskDetail): string {
   const implementer =
     implementerMode(task) === "shared" ? sharedImplementer(task) : currentImplementer(task, subtask);
-  if (waitsForInput(subtask, implementer)) return "Needs input";
+  const status = subtaskStatus(task, subtask, implementer);
+  if (status.state === "question" || status.state === "approval") return status.label;
   if (task.status === "waiting_for_review" && subtask.status === "reviewing") {
     return pullRequestDisplayStatus(task.pull_request)?.label ?? "Waiting for review";
   }
@@ -104,7 +107,7 @@ function started(subtask: Subtask): boolean {
 }
 
 function subtaskStatus(task: TaskDetail, subtask: Subtask, implementer: TaskAgent | null): DisplayStatus {
-  return subtaskDisplayStatus(task, subtask, implementer !== null && asksForInput(implementer));
+  return subtaskDisplayStatus(task, subtask, implementer !== null ? agentDisplayStatus(implementer) : null);
 }
 
 /**
@@ -207,14 +210,15 @@ export function agentRowText(
 }
 
 export function agentStateText(agent: TaskAgent): string {
-  if (agent.needs_input === true) return "Needs input";
+  if (agent.state === "awaiting_approval") return "Needs approval";
+  if (agent.needs_input === true) return "Needs answer";
   switch (agent.state) {
     case "working":
       return "Working";
     case "asking_for_input":
-      return "Needs input";
-    case "awaiting_approval":
-      return "Needs approval";
+      return "Needs answer";
+    case "stopped":
+      return "Stopped";
     case "idle":
       return "Idle";
     case "done":
@@ -227,6 +231,145 @@ export function agentStateText(agent: TaskAgent): string {
     default:
       return "Unknown state";
   }
+}
+
+/**
+ * The attention an agent holds, in plain words: its reason, then Hub's safe message. `null` when it
+ * needs none.
+ */
+export function agentAttentionText(agent: TaskAgent): string | null {
+  const attention = agentAttention(agent);
+  if (!attention || !attentionIndicator(attention)) return null;
+  const reason = capitalise(attentionReasonText(attention.reason));
+  return attentionText({ reason, message: attention.question ?? attention.message ?? null }) || null;
+}
+
+/** One thing the task needs from a person, or that keeps it waiting, with who holds it. */
+export interface AttentionItem {
+  key: string;
+  /** Who holds it: one agent, a subtask, or the task itself (an attention no agent holds). */
+  source: "agent" | "subtask" | "task";
+  agentId: number | null;
+  /** The attention's kind (`AttentionKind`), named from Hub's reason. */
+  kind: TaskAttention["kind"];
+  indicator: DisplayStatus & { title: string };
+  /** The holder in plain words: the agent's row label, the subtask's title, or "Task". */
+  who: string;
+  /** The reason in plain words, capitalised; `null` when Hub named none. */
+  reason: string | null;
+  /** Hub's safe plain-language message, or the agent's question. */
+  message: string | null;
+  since: string | null;
+  /** The full accessible label: indicator, holder, reason and message. */
+  label: string;
+}
+
+const INDICATOR_ORDER: Record<string, number> = { approval: 0, question: 1, attention: 2, waiting: 3 };
+
+function capitalise(text: string | null): string | null {
+  return text ? text[0]!.toUpperCase() + text.slice(1) : null;
+}
+
+/** The attention's text as the view shows it: its reason, then Hub's message or question. */
+export function attentionText(item: Pick<AttentionItem, "reason" | "message">): string {
+  if (item.reason && item.message) return `${item.reason}: ${item.message}`;
+  return item.reason ?? item.message ?? "";
+}
+
+function attentionItem(
+  key: string,
+  source: AttentionItem["source"],
+  agentId: number | null,
+  who: string,
+  attention: TaskAttention,
+): AttentionItem | null {
+  const indicator = attentionIndicator(attention);
+  if (!indicator) return null;
+  const reason = capitalise(attentionReasonText(attention.reason));
+  const message = attention.question ?? attention.message ?? null;
+  const text = attentionText({ reason, message });
+  return {
+    key,
+    source,
+    agentId,
+    kind: attention.kind,
+    indicator,
+    who,
+    reason,
+    message,
+    since: attention.since ?? null,
+    label: [`${indicator.title}: ${who}`, text].filter(Boolean).join(" — "),
+  };
+}
+
+/**
+ * The agents whose attention counts now: current agents only, and in each (role, assignment)
+ * group only the latest, so a superseded attempt never keeps flagging the task.
+ */
+function attendingAgents(rows: AgentRow[]): AgentRow[] {
+  const latest = new Map<string, AgentRow>();
+  for (const row of rows) {
+    const ids = agentSubtaskIds(row.agent);
+    const key = `${row.agent.role}:${ids.length > 0 ? ids.join(",") : "task"}`;
+    const prev = latest.get(key);
+    if (!prev || agentAttempt(row.agent) >= agentAttempt(prev.agent)) latest.set(key, row);
+  }
+  return rows.filter((row) => [...latest.values()].includes(row));
+}
+
+/**
+ * Everything the task (`subtaskId` null) or one subtask needs from a person now, each held by its
+ * own agent: sibling agents' questions, approvals and failures show side by side. The task's (and
+ * a subtask's) own attention shows too when no current agent holds that reason, so an attention
+ * with no agent (a failed cleanup, an offline node) is never lost. An approval comes first, then
+ * questions, failures and waits.
+ */
+export function attentionItems(task: TaskDetail, subtaskId: number | null): AttentionItem[] {
+  const items: AttentionItem[] = [];
+  const held = new Set<string>();
+  const all = attendingAgents(agentsFor(task, null).current);
+  for (const row of all) {
+    const attention = agentAttention(row.agent);
+    const reason = attention?.reason;
+    if (reason) held.add(reason);
+  }
+  const relevant = subtaskId === null ? all : attendingAgents(agentsFor(task, subtaskId).current);
+  for (const row of relevant) {
+    const attention = agentAttention(row.agent);
+    if (!attention) continue;
+    const item = attentionItem(`agent-${row.agent.id}`, "agent", row.agent.id, row.label, attention);
+    if (item) items.push(item);
+  }
+  const unheld = (attention: TaskAttention | null | undefined): attention is TaskAttention =>
+    !!attention && !(attention.reason && held.has(attention.reason));
+  const subtasks = subtaskId === null ? task.subtasks : task.subtasks.filter((s) => s.id === subtaskId);
+  for (const sub of subtasks) {
+    if (!unheld(sub.attention)) continue;
+    const item = attentionItem(`subtask-${sub.id}`, "subtask", null, sub.title, sub.attention);
+    if (item) items.push(item);
+  }
+  if (unheld(task.attention)) {
+    const item = attentionItem("task", "task", null, "Task", task.attention);
+    if (item) items.push(item);
+  }
+  return items
+    .map((item, index) => ({ item, index }))
+    .sort((a, b) => (INDICATOR_ORDER[a.item.indicator.state] ?? 9) - (INDICATOR_ORDER[b.item.indicator.state] ?? 9) || a.index - b.index)
+    .map(({ item }) => item);
+}
+
+/**
+ * The open task's status, reading its agents too: an approval or a question any current agent
+ * holds comes first, then the task's own state. A failure an agent holds shows while the task is
+ * not finished.
+ */
+export function detailDisplayStatus(task: TaskDetail, items: AttentionItem[] = attentionItems(task, null)): DisplayStatus {
+  const ask = items.find((item) => item.indicator.state === "approval" || item.indicator.state === "question");
+  if (ask) return { state: ask.indicator.state, label: ask.indicator.title };
+  const status = taskDisplayStatus(task);
+  if (status.state === "attention" || task.status === "completed" || task.status === "cancelled") return status;
+  const failure = items.find((item) => item.indicator.state === "attention");
+  return failure ? { state: "attention", label: failure.indicator.label } : status;
 }
 
 /** Orbit names providers by CLI; Conn's marks are keyed by brand. */

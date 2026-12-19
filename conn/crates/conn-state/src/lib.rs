@@ -13,6 +13,7 @@
 
 mod agent_wakeups;
 mod annotations;
+pub mod brief_proposal_edit;
 pub mod conn_tools;
 pub mod custom_model_editor;
 pub mod diff_parser;

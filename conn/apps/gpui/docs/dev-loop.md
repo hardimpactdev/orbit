@@ -40,10 +40,12 @@ CONN_APP_DEST=/tmp/ConnDailyTest.app scripts/dev-daily.sh   # try it without tou
 ```
 
 The bundle holds `conn-app`, `conn-browser-panel` and `conn-database-helper`, so the browser and
-Database panels work when the app starts from the Dock, and it declares the `conn-dev://` URL
-scheme. Set `CONN_URL_SCHEMES="conn conn-dev"` to declare other schemes as well; the install then
-makes the app their default handler, so `conn://` links no longer open an older app such as Conn
-Legacy (`CONN_CLAIM_URL_SCHEMES=0` only declares them). The two helpers are members of the Conn shared workspace only, so they build there with the
+Database panels work when the app starts from the Dock, and it declares the `orbit-dev://` and
+`conn-dev://` URL schemes. An ordinary install claims no scheme, so it never takes the production
+`orbit://` or `conn://` from the installed Commander. Set
+`CONN_URL_SCHEMES="orbit conn orbit-dev conn-dev"` to declare other schemes as well; the install
+then makes the app their default handler, so `orbit://` and `conn://` links no longer open an
+older app such as Conn Legacy (`CONN_CLAIM_URL_SCHEMES=0` only declares them). The two helpers are members of the Conn shared workspace only, so they build there with the
 `dev-daily` profile in the `conn/Cargo.toml`. The script replaces what is at the destination only when its `Info.plist` states the
 bundle id `com.nckrtl.conn.dev`. A relative `CARGO_TARGET_DIR` is read against `apps/gpui`.
 
@@ -94,7 +96,7 @@ scripts/bundle-app.sh release --unsigned \
   `CONN_INSTALL_APPLICATIONS=1`, and any non-release `CONN_BUNDLE_ID`.
 - Writes `CFBundleIdentifier=com.nckrtl.conn`, `CFBundleName=Commander`, `CFBundleDisplayName=Commander`,
   `CFBundleExecutable=conn-app`, `CFBundleShortVersionString=<version>`,
-  `OrbitSourceCommit=<commit>`, and URL scheme `conn` in canonical XML1 `Contents/Info.plist`.
+  `OrbitSourceCommit=<commit>`, and URL schemes `orbit` and `conn` in canonical XML1 `Contents/Info.plist`.
 - Builds and requires both approved helpers (`conn-browser-panel`, `conn-database-helper`) with
   `--locked --release` and stages bundled web panels through `scripts/stage-panels.sh`.
 - Stages in a fresh temporary directory, never invokes `codesign` or `security`, omits

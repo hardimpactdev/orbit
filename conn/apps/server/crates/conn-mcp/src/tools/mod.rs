@@ -32,6 +32,7 @@ pub(crate) mod preview_run;
 mod projects;
 mod pull_request_forge;
 mod pull_requests;
+mod rowless;
 mod scheduled;
 mod script_completion;
 mod secrets;

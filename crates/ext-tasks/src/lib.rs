@@ -53,6 +53,7 @@ mod runner;
 mod store;
 mod task_checks;
 mod tasks;
+mod teardown;
 mod wake;
 mod workflow;
 
@@ -666,20 +667,30 @@ async fn finish_route(
     .await
 }
 
-async fn cancel_route(host: Inject<dyn Host>, Path(task): Path<String>) -> HostResult<Response> {
+async fn cancel_route(
+    host: Inject<dyn Host>,
+    Path(task): Path<String>,
+    body: Bytes,
+) -> HostResult<Response> {
     lifecycle::end(
         host.into(),
         tasks::task_id(&json!(task))?,
         lifecycle::End::Cancel,
+        teardown::EndInput::parse(&body)?,
     )
     .await
 }
 
-async fn complete_route(host: Inject<dyn Host>, Path(task): Path<String>) -> HostResult<Response> {
+async fn complete_route(
+    host: Inject<dyn Host>,
+    Path(task): Path<String>,
+    body: Bytes,
+) -> HostResult<Response> {
     lifecycle::end(
         host.into(),
         tasks::task_id(&json!(task))?,
         lifecycle::End::Complete,
+        teardown::EndInput::parse(&body)?,
     )
     .await
 }

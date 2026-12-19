@@ -168,13 +168,20 @@ else
   [[ "$(plist CFBundleName)" == "Commander Dev" ]] || fail "install: wrong bundle name"
   [[ "$(plist CFBundleDisplayName)" == "Commander Dev" ]] || fail "install: wrong display name"
   [[ "$(plist CFBundleIconFile)" == "icon.icns" ]] || fail "install: wrong icon file"
-  # macOS hands `conn-dev://` links to the app that declares the scheme.
-  [[ "$(plist CFBundleURLTypes:0:CFBundleURLSchemes:0)" == "conn-dev" ]] \
+  # macOS hands `orbit-dev://` and `conn-dev://` links to the app that declares the schemes.
+  [[ "$(plist CFBundleURLTypes:0:CFBundleURLSchemes:0)" == "orbit-dev" ]] \
+    || fail "install: Info.plist does not declare the orbit-dev URL scheme first"
+  [[ "$(plist CFBundleURLTypes:0:CFBundleURLSchemes:1)" == "conn-dev" ]] \
     || fail "install: Info.plist does not declare the conn-dev URL scheme"
   [[ "$(plist CFBundleURLTypes:0:CFBundleURLName)" == "com.nckrtl.conn.dev" ]] \
     || fail "install: wrong URL type name"
-  [[ -z "$(plist CFBundleURLTypes:0:CFBundleURLSchemes:1)" ]] \
-    || fail "install: Info.plist declares more than conn-dev by default"
+  [[ -z "$(plist CFBundleURLTypes:0:CFBundleURLSchemes:2)" ]] \
+    || fail "install: Info.plist declares more than orbit-dev and conn-dev by default"
+  # An ordinary dev install never declares the production schemes.
+  if /usr/libexec/PlistBuddy -c "Print :CFBundleURLTypes" "$dest/Contents/Info.plist" 2>/dev/null \
+    | grep -Eqx '[[:space:]]*(orbit|conn)'; then
+    fail "install: Info.plist declares a production URL scheme by default"
+  fi
   # The bundle is registered again, and claims no scheme unless asked.
   [[ "$(cat "$repo/ls.log")" == "lsregister -f $dest" ]] \
     || fail "install: unexpected LaunchServices calls: $(cat "$repo/ls.log")"
@@ -230,12 +237,20 @@ claim com.nckrtl.conn.dev conn conn-dev" ]] || fail "schemes: unexpected LaunchS
   [[ "$(schemes_plist 0)|$(schemes_plist 1)" == "conn|" ]] || fail "schemes without claim: wrong schemes"
   [[ "$(cat "$repo/ls.log")" == "lsregister -f $schemes" ]] \
     || fail "schemes without claim: unexpected LaunchServices calls: $(cat "$repo/ls.log")"
-  # CONN_CLAIM_URL_SCHEMES=1 claims the default scheme.
+  # CONN_CLAIM_URL_SCHEMES=1 claims the default schemes, and only the dev ones.
   : > "$repo/ls.log"
   run_daily "$repo" "$schemes" CONN_CLAIM_URL_SCHEMES=1 \
     || fail "claim default: dev-daily.sh failed: $(cat "$repo/out.log")"
-  grep -qx "claim com.nckrtl.conn.dev conn-dev" "$repo/ls.log" \
-    || fail "claim default: conn-dev was not claimed: $(cat "$repo/ls.log")"
+  grep -qx "claim com.nckrtl.conn.dev orbit-dev conn-dev" "$repo/ls.log" \
+    || fail "claim default: orbit-dev and conn-dev were not claimed: $(cat "$repo/ls.log")"
+  # Naming the production schemes claims them, so only an explicit opt-in takes `orbit://`.
+  : > "$repo/ls.log"
+  run_daily "$repo" "$schemes" "CONN_URL_SCHEMES=orbit conn orbit-dev conn-dev" \
+    || fail "claim production: dev-daily.sh failed: $(cat "$repo/out.log")"
+  [[ "$(schemes_plist 0)|$(schemes_plist 1)|$(schemes_plist 2)|$(schemes_plist 3)|$(schemes_plist 4)" \
+    == "orbit|conn|orbit-dev|conn-dev|" ]] || fail "claim production: wrong schemes"
+  grep -qx "claim com.nckrtl.conn.dev orbit conn orbit-dev conn-dev" "$repo/ls.log" \
+    || fail "claim production: the named schemes were not claimed: $(cat "$repo/ls.log")"
   # LaunchServices failing never undoes the install; the script warns.
   run_daily "$repo" "$schemes" "CONN_URL_SCHEMES=conn" STUB_LS_FAIL=1 STUB_SWIFT_FAIL=1 \
     || fail "LaunchServices failures: dev-daily.sh failed: $(cat "$repo/out.log")"

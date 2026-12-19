@@ -130,7 +130,7 @@ UNSHIPPED_LEGAL = (
     "conn/apps/gpui/crates/conn-panel-files/assets/themes/ayu/LICENSE",
     "conn/apps/gpui/vendor/gpui-pre-apple/LICENSE-APACHE",
     "conn/apps/gpui/vendor/gpui-pre-macos/LICENSE-APACHE",
-    "conn/apps/gpui/panels/tasks/src/assets/brand/PROVENANCE.md",
+    "conn/apps/gpui/panels/api/src/assets/superhero/PROVENANCE.md",
     "conn/LICENSE",
 )
 # Added beside the embedded icons, outside the folder's `*.svg` filter.
