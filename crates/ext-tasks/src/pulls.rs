@@ -495,7 +495,8 @@ async fn enqueue(
         .enqueue(&pull.node_id, head.as_str())
         .await
     {
-        Ok(_) => Ok(()),
+        // A new queue cycle: what GitHub said when it last dequeued the head no longer applies.
+        Ok(_) => state::release_dequeue(repository.project, pull.number).await,
         Err(Error::GraphQl) => {
             // Mergeability can be unknown on the first read or change as the base advances.
             let current = repository.pull(pull.number).await?;

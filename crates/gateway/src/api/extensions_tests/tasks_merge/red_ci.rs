@@ -844,6 +844,32 @@ async fn a_destroyed_group_before_its_dequeue_holds_the_head_until_the_reason_ar
         assert_eq!(enqueues(63), 1);
         assert_eq!(enqueues(61) + enqueues(62), 0);
         assert!(subtasks(&s, tasks[1]).await.is_empty());
+
+        // A second queue cycle of the same head, again destroyed before its dequeue: the earlier `QUEUE_CLEARED` no
+        // longer applies, so the head waits for this cycle's reason and is never queued in between.
+        github.lock().unwrap().queued.retain(|&pr| pr != 63);
+        deliver_signed(&s, "merge_group", &destroyed(63)).await;
+        rounds_settled(&app, &[tasks[2]]).await;
+        assert_eq!(enqueues(63), 1);
+        assert_eq!(
+            admission_refusal(&s, tasks[2]).await,
+            "tasks.pr_merge.dequeue_pending"
+        );
+        tick().await;
+        rounds_settled(&app, &tasks).await;
+        assert_eq!(enqueues(63), 1);
+        deliver_signed(&s, "pull_request", &dequeued(63, "CI_FAILURE")).await;
+        rounds_settled(&app, &[tasks[2]]).await;
+        assert_eq!(enqueues(63), 1);
+        let work = subtasks(&s, tasks[2]).await;
+        assert_eq!(work.len(), 1, "{work:?}");
+        assert!(
+            work[0]["brief"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("CI failed on merge queue group {GROUP}")),
+            "{work:?}"
+        );
     })
     .await;
 }

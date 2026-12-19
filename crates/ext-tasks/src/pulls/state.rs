@@ -328,7 +328,8 @@ pub(super) async fn record_group(
     .await
 }
 
-/// Ends a dequeue's hold: the pull request was reopened, a fresh request to queue it. The recorded failure stays.
+/// Ends a dequeue's hold: the pull request was reopened, a fresh request to queue it, or Orbit queued it again, a new
+/// queue cycle whose own dequeue and destroyed group decide. The recorded failure stays.
 pub(super) async fn release_dequeue(project: i64, pull: u64) -> HostResult<()> {
     execute(
         default_connection()
