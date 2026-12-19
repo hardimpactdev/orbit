@@ -1021,6 +1021,7 @@ impl ConnApp {
                     linked_env.is_none() && self.primary_confirmed,
                 ),
                 owner_key: format!("{}:{}", owner.environment, owner.thread),
+                environment_id: Some(owner.environment.clone()),
                 thread_id: Some(owner.thread.clone()),
                 project_id,
                 workspace_root,

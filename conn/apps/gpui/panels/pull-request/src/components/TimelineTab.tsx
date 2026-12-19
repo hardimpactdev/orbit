@@ -5,19 +5,13 @@ import { MarkdownBody } from "@/components/MarkdownBody";
 import { ReactionsBar } from "@/components/ReactionsBar";
 import { ReviewThreadBody } from "@/components/ReviewThread";
 import type { SuperheroIconName } from "@/lib/icons";
-import {
-  availableReviewVerdicts,
-  canSubmitReview,
-  formatRelativeTime,
-  summarizeChecks,
-} from "@/lib/prLogic";
+import { formatRelativeTime, summarizeChecks } from "@/lib/prLogic";
 import { useDismiss } from "@/lib/useDismiss";
 import type {
   IssueReactionContent,
   PullRequestActivity,
   PullRequestDetail,
   PullRequestReviewThread,
-  PullRequestReviewVerdict,
 } from "@/types";
 
 interface TimelineTabProps {
@@ -25,9 +19,6 @@ interface TimelineTabProps {
   activity: PullRequestActivity | null;
   loadingActivity: boolean;
   onAddComment: (body: string) => Promise<void>;
-  onReplyThread: (threadId: string, body: string) => Promise<void>;
-  onResolveThread: (threadId: string, resolved: boolean) => Promise<void>;
-  onSubmitReview: (verdict: PullRequestReviewVerdict, body: string) => Promise<void>;
   onToggleReaction: (
     subjectId: string | null,
     content: IssueReactionContent,
@@ -46,12 +37,6 @@ interface TimelineEvent {
   icon: SuperheroIconName;
   content: ReactNode;
 }
-
-const VERDICT_LABELS: Record<PullRequestReviewVerdict, string> = {
-  approve: "Approve",
-  comment: "Comment",
-  "request-changes": "Request changes",
-};
 
 function timeOf(iso: string | null | undefined): number {
   const ts = iso ? Date.parse(iso) : Number.NaN;
@@ -75,9 +60,6 @@ export function TimelineTab({
   activity,
   loadingActivity,
   onAddComment,
-  onReplyThread,
-  onResolveThread,
-  onSubmitReview,
   onToggleReaction,
   onFixReviewThreads,
   onOpenExternal,
@@ -88,18 +70,11 @@ export function TimelineTab({
   const [newestFirst, setNewestFirst] = useState(false);
   const [commentText, setCommentText] = useState("");
   const [submittingComment, setSubmittingComment] = useState(false);
-  const [reviewOpen, setReviewOpen] = useState(false);
-  const verdicts = useMemo(() => availableReviewVerdicts(detail), [detail]);
-  const [verdict, setVerdict] = useState<PullRequestReviewVerdict>(verdicts[0] ?? "comment");
-  const [reviewBody, setReviewBody] = useState("");
-  const [submittingReview, setSubmittingReview] = useState(false);
   const filterRef = useRef<HTMLDivElement>(null);
   const closeFilter = useCallback(() => setFilterOpen(false), []);
   useDismiss(filterOpen, filterRef, closeFilter);
 
   const canComment = detail.capabilities.comment && detail.viewerPermissions.comment;
-  const canReply = detail.capabilities.review.reply && detail.viewerPermissions.comment;
-  const canResolve = detail.capabilities.review.resolve && detail.viewerPermissions.resolve;
   const reactionsEnabled = Boolean(detail.capabilities.reactions);
 
   const reviewThreads = activity?.reviewThreads ?? [];
@@ -109,10 +84,6 @@ export function TimelineTab({
   );
   const comments = activity?.comments ?? [];
   const commits = activity?.commits ?? [];
-
-  const effectiveVerdict = verdicts.includes(verdict) ? verdict : (verdicts[0] ?? "comment");
-  const reviewValid =
-    verdicts.length > 0 && canSubmitReview(effectiveVerdict, reviewBody, detail.provider);
 
   const handlePostComment = async () => {
     const trimmed = commentText.trim();
@@ -125,20 +96,6 @@ export function TimelineTab({
       // App.tsx surfaces the error notice; preserve draft text for retry.
     } finally {
       setSubmittingComment(false);
-    }
-  };
-
-  const handleReviewSubmit = async () => {
-    if (!reviewValid) return;
-    setSubmittingReview(true);
-    try {
-      await onSubmitReview(effectiveVerdict, reviewBody.trim());
-      setReviewBody("");
-      setReviewOpen(false);
-    } catch {
-      // App.tsx surfaces the error notice; keep the review composer open for retry.
-    } finally {
-      setSubmittingReview(false);
     }
   };
 
@@ -198,12 +155,8 @@ export function TimelineTab({
           <ReviewThreadBody
             thread={thread}
             showPath
-            canReply={canReply}
-            canResolve={canResolve}
             reactionsEnabled={reactionsEnabled}
             onJumpToFile={onJumpToFile}
-            onReplyThread={onReplyThread}
-            onResolveThread={onResolveThread}
             onToggleReaction={onToggleReaction}
             onOpenExternal={onOpenExternal}
           />
@@ -253,10 +206,9 @@ export function TimelineTab({
     `${commits.length} ${commits.length === 1 ? "commit" : "commits"}`,
   ].filter(Boolean);
 
-  // The lab's timeline has no toolbar; show it only when it has a job: a review to submit,
-  // threads to fix, or more than one kind of activity to filter.
+  // The lab's timeline has no toolbar; show it only when it has a job: threads to fix, or more
+  // than one kind of activity to filter. Review verdicts are submitted from native Code.
   const showToolbar =
-    verdicts.length > 0 ||
     unresolvedThreads.length > 0 ||
     reviewThreads.length > 0 ||
     commits.length > 0 ||
@@ -274,16 +226,6 @@ export function TimelineTab({
             <button type="button" onClick={() => onFixReviewThreads(unresolvedThreads)}>
               <Icon name="ai" />
               Fix comments
-            </button>
-          )}
-          {verdicts.length > 0 && (
-            <button
-              type="button"
-              aria-expanded={reviewOpen}
-              onClick={() => setReviewOpen((open) => !open)}
-            >
-              <Icon name="check-circle" />
-              Review
             </button>
           )}
           <div className="pr-anchor" ref={filterRef}>
@@ -312,54 +254,6 @@ export function TimelineTab({
                 ))}
               </div>
             )}
-          </div>
-        </div>
-      )}
-
-      {reviewOpen && verdicts.length > 0 && (
-        <div className="pr-review-panel">
-          <div className="pr-segmented" role="group" aria-label="Review verdict">
-            {verdicts.map((v) => (
-              <button
-                key={v}
-                type="button"
-                aria-pressed={effectiveVerdict === v}
-                onClick={() => setVerdict(v)}
-              >
-                {VERDICT_LABELS[v]}
-              </button>
-            ))}
-          </div>
-          <textarea
-            rows={3}
-            className="pr-field"
-            aria-label="Review summary"
-            value={reviewBody}
-            onChange={(e) => setReviewBody(e.target.value)}
-            placeholder={
-              effectiveVerdict === "approve" ? "Optional approval note…" : "Write review summary…"
-            }
-          />
-          <div className="pr-composer-actions">
-            <button
-              type="button"
-              className="pr-pill"
-              data-size="small"
-              onClick={() => setReviewOpen(false)}
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              className="pr-pill"
-              data-size="small"
-              data-variant="primary"
-              disabled={!reviewValid || submittingReview}
-              onClick={() => void handleReviewSubmit()}
-            >
-              {submittingReview && <Icon name="spinner" className="pr-spin" />}
-              Submit review
-            </button>
           </div>
         </div>
       )}

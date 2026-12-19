@@ -314,6 +314,45 @@ fn open_pull_request_code_opens_with_no_thread_or_workspace(cx: &mut TestAppCont
     });
 }
 
+/// The Pull requests page reads `environmentId` from its context to build `openPullRequestCode`,
+/// so the context names exactly the environment the host accepts, and a request built from it
+/// opens while another environment is still refused.
+#[gpui_kit::test]
+fn open_pull_request_code_accepts_the_environment_the_page_context_names(cx: &mut TestAppContext) {
+    let f = fixture(cx);
+    // The app shows the tab, which mounts the Pull requests page.
+    cx.update(|cx| {
+        f.app.update(cx, |app, cx| {
+            app.select_right_panel_tab(RightPanelTab::PullRequests, cx)
+        });
+    });
+    render_twice(cx, f.window);
+    let host = cx
+        .read(|cx| {
+            f.panel
+                .read(cx)
+                .addon_host_for_test(crate::panels::addons::PULL_REQUEST_ADDON_ID)
+        })
+        .expect("the Pull requests page is mounted");
+    let context = cx.read(|cx| host.read(cx).context_for_test().clone());
+    let environment = context
+        .environment_id
+        .clone()
+        .expect("the page knows its environment");
+    assert_eq!(environment, f.environment);
+    let page_context = serde_json::to_value(&context).expect("context serializes");
+    assert_eq!(page_context["environmentId"], json!(f.environment));
+
+    assert_eq!(
+        open(cx, &f, None, &decode(body("some-other-station"))),
+        Err(PullRequestCodeRefusal::EnvironmentMismatch)
+    );
+    assert_eq!(f.station.count(), 0);
+    open(cx, &f, None, &decode(body(&environment))).expect("its own environment opens");
+    assert_eq!(f.station.count(), 1);
+    assert_eq!(tab(cx, &f), RightPanelTab::Diff);
+}
+
 #[gpui_kit::test]
 fn open_pull_request_code_rejects_stale_and_unauthorized_requests(cx: &mut TestAppContext) {
     let f = fixture(cx);

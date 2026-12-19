@@ -346,7 +346,12 @@ pub struct WebPanelContext {
     pub requests_scope: Option<conn_api_client::store::ApiProjectScope>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub settings: Option<Map<String, Value>>,
+    /// An opaque key for the owner's panels. Never parse it: it is not an environment id.
     pub owner_key: String,
+    /// The Station environment that owns the panel: the one a host action such as
+    /// `openPullRequestCode` must name as its `environmentId`. `None` when no environment is
+    /// known yet; a page must then not send environment-bound actions.
+    pub environment_id: Option<String>,
     pub thread_id: Option<String>,
     pub project_id: Option<String>,
     pub workspace_root: Option<String>,
@@ -2006,6 +2011,12 @@ impl WebPanelHost {
         }
     }
 
+    /// The context the page last received (or will receive) in `setContext`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn context_for_test(&self) -> &WebPanelContext {
+        &self.context
+    }
+
     /// The bridge address and token, as the page receives them in `setBridge`.
     #[cfg(any(test, feature = "test-support"))]
     pub fn bridge_for_test(&self) -> Option<(String, String)> {
@@ -2499,6 +2510,7 @@ mod tests {
                 #[cfg(feature = "panel-api")]
                 requests_scope: None,
                 owner_key: "env:thread".to_owned(),
+                environment_id: None,
                 thread_id: Some("thread".to_owned()),
                 project_id: None,
                 workspace_root: None,
@@ -2775,6 +2787,7 @@ mod tests {
     fn a_bound_queued_call_runs_only_in_its_own_thread_and_project() {
         let context = |thread: &str, project: &str| WebPanelContext {
             owner_key: format!("env:{thread}"),
+            environment_id: None,
             thread_id: Some(thread.to_owned()),
             project_id: Some(project.to_owned()),
             workspace_root: Some(format!("/work/{project}")),
@@ -2855,6 +2868,37 @@ mod tests {
             light_payload.get("appearance").and_then(Value::as_str),
             Some("light"),
             "light theme maps to light appearance"
+        );
+    }
+
+    /// `openPullRequestCode` must name the sending panel's environment, so the page gets it
+    /// explicitly in `setContext`, never as something to parse out of the opaque owner key.
+    #[test]
+    fn open_pull_request_code_environment_id_reaches_the_page_context() {
+        let context = WebPanelContext {
+            owner_key: "env-1:thread-42".to_owned(),
+            environment_id: Some("env-1".to_owned()),
+            thread_id: Some("thread-42".to_owned()),
+            ..WebPanelContext::default()
+        };
+        let payload = serde_json::to_value(&context).expect("context serializes");
+        assert_eq!(payload["environmentId"], json!("env-1"));
+        assert_eq!(payload["ownerKey"], json!("env-1:thread-42"));
+        let Some(js) = build_panel_call_js("context", "setContext", &payload) else {
+            panic!("JS call should serialize");
+        };
+        assert!(js.contains("\"environmentId\":\"env-1\""), "{js}");
+
+        // With no known environment the page gets an explicit null: nothing to guess from.
+        let unknown = WebPanelContext {
+            owner_key: "env-1:thread-42".to_owned(),
+            ..WebPanelContext::default()
+        };
+        let payload = serde_json::to_value(&unknown).expect("context serializes");
+        assert_eq!(
+            payload.get("environmentId"),
+            Some(&Value::Null),
+            "present and null, never derived from the owner key"
         );
     }
 
@@ -3839,6 +3883,7 @@ mc.registerTool({{
                     let ctx = WebPanelContext {
                         requests_scope: None,
                         owner_key: "env:thread".to_owned(),
+                        environment_id: None,
                         thread_id: Some("thread".to_owned()),
                         project_id: None,
                         workspace_root: None,
@@ -3972,6 +4017,7 @@ mc.registerTool({{
                         #[cfg(feature = "panel-api")]
                         requests_scope: None,
                         owner_key: "env:thread".to_owned(),
+                        environment_id: None,
                         thread_id: Some("thread".to_owned()),
                         project_id: None,
                         workspace_root: None,
@@ -4118,6 +4164,7 @@ mc.registerTool({{
                         #[cfg(feature = "panel-api")]
                         requests_scope: None,
                         owner_key: "env:thread".to_owned(),
+                        environment_id: None,
                         thread_id: Some("thread".to_owned()),
                         project_id: None,
                         workspace_root: None,

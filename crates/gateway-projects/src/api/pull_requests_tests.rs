@@ -236,13 +236,10 @@ async fn uninstall_purge_and_head_sha_resolution_work(app: Application) {
     );
 }
 
-#[laravel::test(app = crate::app::testing)]
-async fn lookup_detail_activity_diff_and_refresh_work_against_mock_github(app: Application) {
-    let s = state(&app).await;
-    store_app_with_secret(TEST_KEY, Some("whsec-test")).await;
-    let project = seed_project("orbit", "OR", "hardimpactdev/orbit").await;
-
-    let _http = client::fake()
+/// GitHub answering installation, token, GraphQL and diff reads for `hardimpactdev/orbit#383`,
+/// whose head is `SHA_A` and base is `SHA_B`.
+fn mock_github_pr_383() -> impl Sized {
+    client::fake()
         .with(
             "api.github.com/repos/hardimpactdev/orbit/installation",
             json!({"id": 42}),
@@ -268,14 +265,14 @@ async fn lookup_detail_activity_diff_and_refresh_work_against_mock_github(app: A
                 let op = body["operationName"].as_str().unwrap_or("");
                 if op == "OrbitInstallationPrSummary" {
                     let payload: Value = serde_json::from_str(&format!(
-                        r#"{{"data":{{"repository":{{"databaseId":500,"nameWithOwner":"hardimpactdev/orbit","pullRequest":{{"id":"PR_383","number":383,"title":"Fix station merge batch","url":"https://github.com/hardimpactdev/orbit/pull/383","state":"OPEN","isDraft":false,"headRefName":"fix/batch","headRefOid":"{SHA_A}","baseRefName":"main","createdAt":"2026-12-17T10:00:00Z","updatedAt":"2026-12-17T12:00:00Z","closedAt":null,"mergedAt":null,"additions":20,"deletions":5,"changedFiles":3,"mergeable":"MERGEABLE","reviewDecision":"APPROVED","comments":{{"totalCount":2}},"author":{{"__typename":"User","login":"nckrtl","name":"Nick","avatarUrl":null}},"labels":{{"nodes":[]}},"reviewRequests":{{"nodes":[]}},"latestReviews":{{"nodes":[]}},"commits":{{"nodes":[{{"commit":{{"oid":"{SHA_A}","statusCheckRollup":{{"state":"SUCCESS"}}}}}}]}}}}}}}}}}"#
+                        r#"{{"data":{{"repository":{{"databaseId":500,"nameWithOwner":"hardimpactdev/orbit","pullRequest":{{"id":"PR_383","number":383,"title":"Fix station merge batch","url":"https://github.com/hardimpactdev/orbit/pull/383","state":"OPEN","isDraft":false,"headRefName":"fix/batch","headRefOid":"{SHA_A}","baseRefName":"main","baseRefOid":"{SHA_B}","createdAt":"2026-12-17T10:00:00Z","updatedAt":"2026-12-17T12:00:00Z","closedAt":null,"mergedAt":null,"additions":20,"deletions":5,"changedFiles":3,"mergeable":"MERGEABLE","reviewDecision":"APPROVED","comments":{{"totalCount":2}},"author":{{"__typename":"User","login":"nckrtl","name":"Nick","avatarUrl":null}},"labels":{{"nodes":[]}},"reviewRequests":{{"nodes":[]}},"latestReviews":{{"nodes":[]}},"commits":{{"nodes":[{{"commit":{{"oid":"{SHA_A}","statusCheckRollup":{{"state":"SUCCESS"}}}}}}]}}}}}}}}}}"#
                     ))
                     .unwrap();
                     return FakeResponse::default().json(payload);
                 }
                 if op == "OrbitInstallationPrDetail" {
                     let payload: Value = serde_json::from_str(&format!(
-                        r#"{{"data":{{"repository":{{"databaseId":500,"nameWithOwner":"hardimpactdev/orbit","mergeCommitAllowed":true,"squashMergeAllowed":true,"rebaseMergeAllowed":false,"autoMergeAllowed":true,"pullRequest":{{"id":"PR_383","number":383,"title":"Fix station merge batch","body":"Body text","url":"https://github.com/hardimpactdev/orbit/pull/383","state":"OPEN","isDraft":false,"headRefName":"fix/batch","headRefOid":"{SHA_A}","baseRefName":"main","createdAt":"2026-12-17T10:00:00Z","updatedAt":"2026-12-17T12:00:00Z","closedAt":null,"mergedAt":null,"additions":20,"deletions":5,"changedFiles":3,"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":"APPROVED","isCrossRepository":false,"autoMergeRequest":null,"author":{{"__typename":"User","login":"nckrtl","name":"Nick","avatarUrl":null}},"labels":{{"nodes":[]}},"reviewRequests":{{"nodes":[]}},"latestReviews":{{"nodes":[]}},"commits":{{"nodes":[{{"commit":{{"oid":"{SHA_A}","statusCheckRollup":{{"state":"SUCCESS","contexts":{{"pageInfo":{{"hasNextPage":false,"endCursor":null}},"nodes":[{{"__typename":"CheckRun","name":"ci","status":"COMPLETED","conclusion":"SUCCESS","detailsUrl":"https://github.com/check/1","startedAt":"2026-12-17T10:00:00Z","completedAt":"2026-12-17T10:01:00Z","isRequired":true}}]}}}}}}}}]}}}}}}}}}}"#
+                        r#"{{"data":{{"repository":{{"databaseId":500,"nameWithOwner":"hardimpactdev/orbit","mergeCommitAllowed":true,"squashMergeAllowed":true,"rebaseMergeAllowed":false,"autoMergeAllowed":true,"pullRequest":{{"id":"PR_383","number":383,"title":"Fix station merge batch","body":"Body text","url":"https://github.com/hardimpactdev/orbit/pull/383","state":"OPEN","isDraft":false,"headRefName":"fix/batch","headRefOid":"{SHA_A}","baseRefName":"main","baseRefOid":"{SHA_B}","createdAt":"2026-12-17T10:00:00Z","updatedAt":"2026-12-17T12:00:00Z","closedAt":null,"mergedAt":null,"additions":20,"deletions":5,"changedFiles":3,"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":"APPROVED","isCrossRepository":false,"autoMergeRequest":null,"author":{{"__typename":"User","login":"nckrtl","name":"Nick","avatarUrl":null}},"labels":{{"nodes":[]}},"reviewRequests":{{"nodes":[]}},"latestReviews":{{"nodes":[]}},"commits":{{"nodes":[{{"commit":{{"oid":"{SHA_A}","statusCheckRollup":{{"state":"SUCCESS","contexts":{{"pageInfo":{{"hasNextPage":false,"endCursor":null}},"nodes":[{{"__typename":"CheckRun","name":"ci","status":"COMPLETED","conclusion":"SUCCESS","detailsUrl":"https://github.com/check/1","startedAt":"2026-12-17T10:00:00Z","completedAt":"2026-12-17T10:01:00Z","isRequired":true}}]}}}}}}}}]}}}}}}}}}}"#
                     ))
                     .unwrap();
                     return FakeResponse::default().json(payload);
@@ -296,7 +293,36 @@ async fn lookup_detail_activity_diff_and_refresh_work_against_mock_github(app: A
                 "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n",
             ),
         )
-        .prevent_stray_requests();
+        .prevent_stray_requests()
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn pull_requests_detail_includes_base_sha(app: Application) {
+    let s = state(&app).await;
+    store_app_with_secret(TEST_KEY, Some("whsec-test")).await;
+    seed_project("orbit", "OR", "hardimpactdev/orbit").await;
+    let _http = mock_github_pr_383();
+
+    let (status, detail) = call(
+        &s,
+        Method::GET,
+        "/api/v1/pull-requests/orbit/383?view=detail",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "detail: {detail}");
+    // The exact revision pair a native Code handoff needs, both from GitHub, never derived.
+    assert_eq!(detail["data"]["data"]["headSha"], SHA_A);
+    assert_eq!(detail["data"]["data"]["baseSha"], SHA_B);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn lookup_detail_activity_diff_and_refresh_work_against_mock_github(app: Application) {
+    let s = state(&app).await;
+    store_app_with_secret(TEST_KEY, Some("whsec-test")).await;
+    let project = seed_project("orbit", "OR", "hardimpactdev/orbit").await;
+
+    let _http = mock_github_pr_383();
 
     // Direct lookup resolves on-demand & persists into projection
     let (status, lookup) = call(

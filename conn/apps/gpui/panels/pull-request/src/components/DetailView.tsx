@@ -1,6 +1,6 @@
 import { type ReactNode, useCallback, useMemo, useRef, useState } from "react";
 import { ChecksTab } from "@/components/ChecksTab";
-import { CodeTab, type FileDiffState } from "@/components/CodeTab";
+import { CodeTab, type CodeOpenRequest } from "@/components/CodeTab";
 import { Counts } from "@/components/Counts";
 import { Icon, Tool } from "@/components/Icon";
 import { MarkdownBody } from "@/components/MarkdownBody";
@@ -27,7 +27,6 @@ import type {
   PullRequestMergeMethod,
   PullRequestReviewerCandidate,
   PullRequestReviewThread,
-  PullRequestReviewVerdict,
 } from "@/types";
 
 interface DetailViewProps {
@@ -42,7 +41,6 @@ interface DetailViewProps {
   loadingCodeFiles: boolean;
   codeFilesError: string | null;
   viewedStates: Record<string, PullRequestFileViewedState>;
-  diffsByPath: Record<string, FileDiffState>;
   selectedFilePath: string | null;
   reviewerCandidates: PullRequestReviewerCandidate[];
   reviewersLoading: boolean;
@@ -53,6 +51,11 @@ interface DetailViewProps {
    * where only Hub `api.send` is relayed: those controls are hidden, never left to fail.
    */
   stationExtras?: boolean;
+  /**
+   * Opens a changed file in Conn's native Code view. Present only when the host declared the
+   * `openPullRequestCode` handoff and the pull request names its exact base and head commits.
+   */
+  onOpenInCode?: (request: CodeOpenRequest) => void;
   /** Whether the host can send a prompt to the active thread (`Fix failing checks`, `Fix comments`). */
   canSendPrompt?: boolean;
   onDismissNotice: () => void;
@@ -70,15 +73,12 @@ interface DetailViewProps {
   onLoadLabels: () => void;
   onToggleLabel: (candidate: PullRequestLabelCandidate) => Promise<void>;
   onAddComment: (body: string) => Promise<void>;
-  onReplyThread: (threadId: string, body: string) => Promise<void>;
-  onResolveThread: (threadId: string, resolved: boolean) => Promise<void>;
-  onSubmitReview: (verdict: PullRequestReviewVerdict, body: string) => Promise<void>;
   onToggleReaction: (
     subjectId: string | null,
     content: IssueReactionContent,
     reacted: boolean,
   ) => void;
-  onSelectFile: (path: string, opts?: { forceFullContents?: boolean }) => void;
+  onSelectFile: (path: string) => void;
   onJumpToFile: (path: string) => void;
   onToggleViewed: (path: string, viewed: boolean) => void;
   onFixFailingChecks: (checks: PullRequestCheck[]) => void;
@@ -133,7 +133,6 @@ export function DetailView({
   loadingCodeFiles,
   codeFilesError,
   viewedStates,
-  diffsByPath,
   selectedFilePath,
   reviewerCandidates,
   reviewersLoading,
@@ -141,6 +140,7 @@ export function DetailView({
   labelsLoading,
   stationExtras = true,
   canSendPrompt = true,
+  onOpenInCode,
   onDismissNotice,
   onTabChange,
   onBackToInbox,
@@ -153,9 +153,6 @@ export function DetailView({
   onLoadLabels,
   onToggleLabel,
   onAddComment,
-  onReplyThread,
-  onResolveThread,
-  onSubmitReview,
   onToggleReaction,
   onSelectFile,
   onJumpToFile,
@@ -821,9 +818,6 @@ export function DetailView({
             activity={activity}
             loadingActivity={loadingActivity}
             onAddComment={onAddComment}
-            onReplyThread={onReplyThread}
-            onResolveThread={onResolveThread}
-            onSubmitReview={onSubmitReview}
             onToggleReaction={onToggleReaction}
             onFixReviewThreads={canSendPrompt ? onFixReviewThreads : undefined}
             onOpenExternal={onOpenExternal}
@@ -838,16 +832,12 @@ export function DetailView({
             filesError={codeFilesError}
             viewedStates={viewedStates}
             canToggleViewed={canToggleViewed}
-            diffsByPath={diffsByPath}
             selectedPath={selectedFilePath}
             reviewThreads={activity?.reviewThreads ?? []}
-            canReply={detail.capabilities.review.reply && detail.viewerPermissions.comment}
-            canResolve={detail.capabilities.review.resolve && detail.viewerPermissions.resolve}
             reactionsEnabled={reactionsEnabled}
+            onOpenInCode={onOpenInCode}
             onSelectFile={onSelectFile}
             onToggleViewed={onToggleViewed}
-            onReplyThread={onReplyThread}
-            onResolveThread={onResolveThread}
             onToggleReaction={onToggleReaction}
             onOpenExternal={onOpenExternal}
           />
