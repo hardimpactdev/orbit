@@ -1,24 +1,28 @@
 """`candidate_station`: run a candidate Conn Server (Station) built from the clone's own checkout in task copies.
 
-A task copy gets its Station from the catalog pin: `instance.create`'s `conn` phase unpacks the pinned release into
-`/opt/conn-server/<version>/` and `conn-server.service` runs `/opt/conn-server/current/conn-server`. The pin
-(`crates/core-yaml/core.yaml`, `conn-server`) is the last published release, so it lacks what the checkout's Station
-adds. This step proves the checkout's Station without touching the pin, the catalog, the node's release cache or the
-agent's install code:
+A task copy gets its Station from the Gateway's promoted release manifest: Hub pins the approved
+`station-linux-x86_64` entry to the proof node (`app-dev`), and the agent downloads it, checks its sha256 and size,
+installs it under `/opt/orbit-runtime/conn-server/<sha256>/` and records that identity in
+`/var/lib/orbit/agent/station.json`. `conn-server.service` in each Instance runs
+`/opt/orbit-runtime/conn-server/current/conn-server` from the host's read-only runtime mount. The approved build is a
+published release, so it lacks what the checkout's Station adds. This step proves the checkout's Station without
+touching the promotion, the manifest, the node's release cache or the agent's install code:
 
-1. It reads the candidate release tarball that the pre-step `tools/release-tarball.mjs` built from
+1. It reads the proof node's manifest-backed Station identity (`station.json`: commit, sha256 and size). Without one
+   the step fails closed: there is no embedded Station to fall back to, so the Gateway needs a promoted release.
+2. It reads the candidate release tarball that the pre-step `tools/release-tarball.mjs` built from
    `conn/apps/server` in the clone (`conn-server` plus its `sdk-host`), checks its sha256 against the sidecar file,
-   and refuses the pinned archive itself, because that would prove nothing.
-2. It copies the tarball to the proof node (`app-dev`) once, and unpacks it into `/opt/orbit-proof-station/<id>/`.
+   and refuses the approved archive itself, because that would prove nothing.
+3. It copies the tarball to the proof node once, and unpacks it into `/opt/orbit-proof-station/<id>/`.
    There the candidate binary is `conn-server.candidate`, and `conn-server` is a small wrapper that writes the
    Station's `settings.json` into its `--base-dir` when none exists yet (the custom provider instances of the
    case, such as `codex-work` on the codex driver), then runs the candidate.
-3. It adds one read-only disk device to the node's `default` Incus profile that mounts that folder over
-   `/opt/conn-server/<pinned version>`. Every Instance container on the proof node, the seed and each task copy
-   included, then runs the candidate from its first start: the copy does not exist yet when the case sets up, and its
-   first turn starts inside `task:start`, so a later install into the copy would race the first turn. The agent's
-   `install` still sees the pinned version's binary in place and keeps it.
-4. Its cleanup removes the device again. The fleet reset between batches restores the node as well.
+4. It adds one read-only disk device to the node's `default` Incus profile that mounts that folder over
+   `/opt/orbit-runtime/conn-server/<approved sha256>`. Every Instance container on the proof node, the seed and each
+   task copy included, then runs the candidate from its first start: the copy does not exist yet when the case sets
+   up, and its first turn starts inside `task:start`, so a later install into the copy would race the first turn. The
+   agent on the host still sees the approved build in place and keeps it.
+5. Its cleanup removes the device again. The fleet reset between batches restores the node as well.
 
 Only the clone's proof node changes. The synthetic provider is `swamp/proof/task/scripted_model.py`.
 """
@@ -33,7 +37,9 @@ import fleet
 import registry
 import steps
 
-CATALOG = fleet.CHECKOUT / 'crates' / 'core-yaml' / 'core.yaml'
+# Where the proof node's agent records the Station it installed from the Gateway's promoted release manifest.
+STATION_IDENTITY = '/var/lib/orbit/agent/station.json'
+RUNTIME_STATIONS = '/opt/orbit-runtime/conn-server'
 TARBALL_DIR = fleet.CHECKOUT / 'conn' / 'apps' / 'server' / 'target' / 'release-tarball'
 TARBALL_ENV = 'ORBIT_PROOF_STATION_TARBALL'
 ROOT = '/opt/orbit-proof-station'
@@ -42,10 +48,8 @@ INCUS_PROJECT = 'orbit-instances'
 INSTANCE_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')
 DRIVERS = ('claudeAgent', 'codex')
 
-CONN_SERVER_PIN = re.compile(
-    r'^  conn-server:\n(?:(?:    .*|\s*#.*|)\n)*?    version: "(?P<version>[0-9A-Za-z.+-]+)"\n'
-    r'(?:(?:    .*|\s*#.*|)\n)*?        sha256: (?P<sha256>[0-9a-f]{64})\n',
-    re.M)
+SHA256 = re.compile(r'[0-9a-f]{64}')
+COMMIT = re.compile(r'[0-9a-f]{40}')
 
 # What `conn-server` is in the proof folder: seed the Station's settings once, then run the candidate beside it.
 WRAPPER = """#!/bin/sh
@@ -86,21 +90,40 @@ rm -rf "$folder"
 mv -T "$folder.new" "$folder"
 '''.strip()
 
-# $1 Incus project, $2 folder, $3 pinned version.
+# $1 Incus project, $2 folder, $3 the approved Station's runtime folder.
 ACTIVATE = r'''
 set -eu
 incus --project "$1" profile device remove default orbit-proof-station >/dev/null 2>&1 || true
 incus --project "$1" profile device add default orbit-proof-station disk \
-  source="$2" path="/opt/conn-server/$3" readonly=true
+  source="$2" path="$3" readonly=true
 '''.strip()
 
 
-def pinned(text):
-    """The catalog's pinned Conn Server as `{'version', 'sha256'}`, read from `core.yaml`'s text."""
-    found = CONN_SERVER_PIN.search(text)
-    if not found:
-        raise steps.Infra('candidate_station: no conn-server version and sha256 in the catalog')
-    return found.groupdict()
+def approved(text):
+    """The manifest-backed Station identity `{'commit', 'sha256', 'bytes'}` from the proof node's `station.json`.
+
+    The agent writes that file only after it downloaded, checksummed and activated the Gateway's approved
+    `station-linux-x86_64` entry, so it is the proof identity. Anything missing or malformed fails closed.
+    """
+    try:
+        identity = json.loads(text)
+    except (TypeError, ValueError):
+        identity = None
+    if not isinstance(identity, dict):
+        raise steps.Infra('candidate_station: the proof node holds no approved Station release '
+                          f'({STATION_IDENTITY}); promote a release with a station-linux-x86_64 entry first')
+    commit, sha256, size = identity.get('commit'), identity.get('sha256'), identity.get('bytes')
+    if not (isinstance(commit, str) and COMMIT.fullmatch(commit)
+            and isinstance(sha256, str) and SHA256.fullmatch(sha256)
+            and type(size) is int and size > 0):
+        raise steps.Infra(f'candidate_station: {STATION_IDENTITY} is not a verified Station identity')
+    return {'commit': commit, 'sha256': sha256, 'bytes': size}
+
+
+def node_station(run, node):
+    """The approved Station the proof node's agent installed, read from its `station.json`."""
+    done = run.fleet.sh(node, shlex.join(['cat', '--', STATION_IDENTITY]), timeout=30, read=True)
+    return approved(done.stdout if done.returncode == 0 else '')
 
 
 def file_sha256(path):
@@ -128,7 +151,7 @@ def find_tarball(args, environ=os.environ, folder=None):
 
 
 def checked_digest(path, pin):
-    """The tarball's sha256 once it equals its sidecar and is not the pinned archive."""
+    """The tarball's sha256 once it equals its sidecar and is not the approved archive."""
     sidecar = Path(str(path) + '.sha256')
     if not sidecar.is_file():
         raise steps.Infra(f'candidate_station: {sidecar} is missing; rebuild with tools/release-tarball.mjs')
@@ -137,7 +160,7 @@ def checked_digest(path, pin):
     if named != [actual]:
         raise steps.Infra(f'candidate_station: {path.name} does not match its .sha256 sidecar; rebuild it')
     if actual == pin['sha256']:
-        raise steps.Infra('candidate_station: the tarball is the pinned release, so it proves nothing about the checkout')
+        raise steps.Infra('candidate_station: the tarball is the approved release, so it proves nothing about the checkout')
     return actual
 
 
@@ -173,13 +196,13 @@ def remove_device(project):
     binds=lambda args: (f"{args['as']}.sha256",),
 )
 def candidate_station(run, args):
-    """Mount the candidate Station over the pinned one on the proof node; `${as}.sha256` is the tarball's digest."""
+    """Mount the candidate Station over the approved one on the proof node; `${as}.sha256` is the tarball's digest."""
     node = args.get('on', 'app-dev')
     project = args.get('incus_project', INCUS_PROJECT)
     if not isinstance(project, str) or not re.fullmatch(r'[a-z][a-z0-9-]{0,62}', project):
         raise steps.Infra('candidate_station: incus_project is not a project name')
-    pin = pinned(CATALOG.read_text())
     tarball = find_tarball(args)
+    pin = node_station(run, node)
     sha = checked_digest(tarball, pin)
     seed = settings_seed(args.get('provider_instances'))
     variant = hashlib.sha256(seed.encode()).hexdigest()[:12] if seed else 'plain'
@@ -197,13 +220,15 @@ def candidate_station(run, args):
                         timeout=300, stdin_text=WRAPPER)
     if done.returncode:
         raise steps.Infra(f'candidate_station {node}: install: {done.stderr.strip()[-240:]}')
-    done = run.fleet.sh(node, shlex.join(['bash', '-c', ACTIVATE, 'activate', project, folder, pin['version']]),
+    target = f"{RUNTIME_STATIONS}/{pin['sha256']}"
+    done = run.fleet.sh(node, shlex.join(['bash', '-c', ACTIVATE, 'activate', project, folder, target]),
                         timeout=60)
     if done.returncode:
         raise steps.Infra(f'candidate_station {node}: mount: {done.stderr.strip()[-240:]}')
     run.names[f"{args['as']}.sha256"] = sha
     run.evidence_text('candidate-station.json', json.dumps({
-        'node': node, 'tarball': tarball.name, 'sha256': sha, 'pinned_version': pin['version'],
-        'pinned_sha256': pin['sha256'], 'folder': folder, 'provider_instances': json.loads(seed or '{}'),
+        'node': node, 'tarball': tarball.name, 'sha256': sha, 'approved_commit': pin['commit'],
+        'approved_sha256': pin['sha256'], 'approved_bytes': pin['bytes'], 'mounted_over': target,
+        'folder': folder, 'provider_instances': json.loads(seed or '{}'),
     }, indent=2, sort_keys=True))
     return []

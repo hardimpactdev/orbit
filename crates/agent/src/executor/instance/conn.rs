@@ -3,8 +3,8 @@
 //!
 //! - `instance.create`'s `conn` phase ([`start`]): ensures the host runtime holds an active Station. A new
 //!   Instance requires the verified pinned release under `<runtime_root>/conn-server/<sha256>` and fails with a
-//!   named error without one; an Instance whose server already ran keeps the active install (or embedded
-//!   `pins::CONN_SERVER` on a cold node) when the Gateway has no active release. Writes `conn-server.service`
+//!   named error without one; an Instance whose server already ran keeps the active install when the Gateway has
+//!   no active release, and fails closed with the same named error on a node with none. Writes `conn-server.service`
 //!   run by `agent` on the container's loopback port 3773 with a state folder of the Instance's
 //!   own, starts/restarts the service against the host's canonical pinned binary, removes legacy
 //!   `/opt/conn-server` inside the guest once running from the host mount, publishes the `conn`
@@ -1772,6 +1772,9 @@ mod tests {
         }
     }
 
+    /// A semver Station folder an earlier agent installed from the retired embedded pin.
+    const LEGACY_SEMVER_STATION: &str = "0.7.5";
+
     /// A complete Station install under `<root>/conn-server/<id>`, with `current` pointing at it when `active`.
     fn station_tree(root: &Path, id: &str, active: bool) {
         use std::os::unix::fs::PermissionsExt as _;
@@ -1823,8 +1826,8 @@ mod tests {
         let err = resolve_host_station(&root, None, StationUse::NewInstance).unwrap_err();
         assert!(err.starts_with("conn.station_release_missing:"), "{err}");
 
-        // An embedded-fallback or earlier commit-keyed install stays stale for a new Instance.
-        station_tree(&root, roles::pins::CONN_SERVER_VERSION, true);
+        // A legacy semver or earlier commit-keyed install stays stale for a new Instance.
+        station_tree(&root, LEGACY_SEMVER_STATION, true);
         let err = resolve_host_station(&root, None, StationUse::NewInstance).unwrap_err();
         assert!(err.starts_with("conn.station_release_missing:"), "{err}");
         station_tree(&root, &"a".repeat(40), true);
@@ -1862,9 +1865,7 @@ mod tests {
         // Only the verified, active digest install starts a new Instance.
         station_tree(&root, &digest, true);
         let (id, binary) =
-            resolve_host_station(&root, Some(&verified(&digest)), StationUse::NewInstance)
-                .unwrap()
-                .unwrap();
+            resolve_host_station(&root, Some(&verified(&digest)), StationUse::NewInstance).unwrap();
         assert_eq!(id, digest);
         assert!(binary.ends_with(format!("conn-server/{digest}/conn-server")));
     }
@@ -1879,23 +1880,27 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("opt/orbit-runtime");
 
-        // A cold node may still install the embedded fallback for an existing Instance: no error.
-        assert_eq!(
-            resolve_host_station(&root, None, StationUse::ExistingInstance),
-            Ok(None)
-        );
+        // A cold node installs nothing for an existing Instance either: it fails closed with the named error.
+        let err = resolve_host_station(&root, None, StationUse::ExistingInstance).unwrap_err();
+        assert!(err.starts_with("conn.station_release_missing:"), "{err}");
+        let err = resolve_host_station(
+            &root,
+            Some(&verified(&"f".repeat(64))),
+            StationUse::ExistingInstance,
+        )
+        .unwrap_err();
+        assert!(err.starts_with("conn.station_release_unverified:"), "{err}");
 
         // The Gateway has no active release (no `station.json`): whatever complete install is active keeps the
-        // Instance running, whether the embedded fallback, an earlier commit-keyed or a digest-keyed one.
+        // Instance running, whether a legacy semver, an earlier commit-keyed or a digest-keyed one.
         for id in [
-            roles::pins::CONN_SERVER_VERSION.to_owned(),
+            LEGACY_SEMVER_STATION.to_owned(),
             "a".repeat(40),
             "e".repeat(64),
         ] {
             station_tree(&root, &id, true);
-            let (active, _) = resolve_host_station(&root, None, StationUse::ExistingInstance)
-                .unwrap()
-                .unwrap();
+            let (active, _) =
+                resolve_host_station(&root, None, StationUse::ExistingInstance).unwrap();
             assert_eq!(active, id);
             // `reconcile_running_station` resolves the same active install without any release.
             assert_eq!(
@@ -1910,7 +1915,6 @@ mod tests {
             Some(&verified(&"f".repeat(64))),
             StationUse::ExistingInstance,
         )
-        .unwrap()
         .unwrap();
         assert_eq!(active, "e".repeat(64));
     }
@@ -2449,7 +2453,7 @@ mod tests {
         assert!(running_from_runtime(
             &format!(
                 "/opt/orbit-runtime/conn-server/{}/conn-server",
-                roles::pins::CONN_SERVER_VERSION
+                LEGACY_SEMVER_STATION
             ),
             "/opt/orbit-runtime"
         ));
@@ -2876,9 +2880,9 @@ mod tests {
 
         let fallback = format!(
             "/opt/orbit-runtime/conn-server/{}/conn-server",
-            roles::pins::CONN_SERVER_VERSION
+            LEGACY_SEMVER_STATION
         );
-        // 5. Rollback to the embedded fallback binary (without LISTEN_FDS) stops & disables
+        // 5. Rollback to an older Station binary (without LISTEN_FDS) stops & disables
         //    `conn-server.socket` before starting `conn-server.service` so port 3773 is free.
         let rollback = run_start_script(&StartCase {
             changed: true,

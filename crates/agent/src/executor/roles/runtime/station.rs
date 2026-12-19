@@ -9,10 +9,11 @@
 //! - `<runtime_root>/conn-server/current -> <id>` (atomic relative symlink)
 //!
 //! `<id>` is the 64-character lowercase hex SHA-256 of the verified Station archive when pinned via
-//! `Settings.station` (so two builds of one version never share a folder), a semver release ID
-//! (e.g. `0.7.7`) for the embedded `pins::CONN_SERVER` fallback that only an existing Instance's
-//! restart may use, or a 40-character lowercase hex Git commit SHA left by the earlier layout.
-//! A new Instance never falls back: it requires the verified pinned release ([`require_verified_station`]).
+//! `Settings.station` (so two builds of one version never share a folder). A semver release ID
+//! (e.g. `0.7.7`) or a 40-character lowercase hex Git commit SHA is a folder an earlier agent left;
+//! an existing Instance keeps running it while it is the active install, but nothing installs one now.
+//! Without a verified pinned release nothing falls back: a new Instance requires it
+//! ([`require_verified_station`]), and a node with no active install fails closed.
 //!
 //! Unpacking stages under a sibling hidden directory, validates the single top-level directory and
 //! rejects symlinks/path traversal, checks all required files, runs smoke tests (`conn-server
@@ -29,7 +30,7 @@ use orbit_agent_tools::tarball::{self, Compression, Symlinks};
 use orbit_command::BoundedCommand;
 
 use super::stage::{self, Existing, Staged};
-use crate::executor::roles::{Owned, Settings, Step, fetch, pins};
+use crate::executor::roles::Settings;
 
 /// Subdirectory under `<runtime_root>` holding versioned Station releases.
 pub const DIR_NAME: &str = "conn-server";
@@ -158,18 +159,18 @@ pub(crate) fn active_station(root: &Path) -> Option<(String, PathBuf)> {
     }
 }
 
-/// Why the `conn` phase needs the host Station: it decides whether a missing verified release may fall back.
+/// Why the `conn` phase needs the host Station: it decides whether an active install other than the verified release may serve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StationUse {
     /// A new Instance's first Conn Server start: only the verified pinned release will do.
     NewInstance,
-    /// An Instance whose Conn Server already ran: keeps working when the Gateway has no active release.
+    /// An Instance whose Conn Server already ran: keeps any complete active install when the Gateway has no release.
     ExistingInstance,
 }
 
 /// The verified Station a new Instance runs: `<state>/station.json` must hold a valid identity (written only after
 /// `app-dev` downloaded, checksummed, installed and activated it) and `<root>/conn-server/current` must resolve to
-/// that identity's digest folder. Never falls back to the embedded pin or to whatever else `current` names.
+/// that identity's digest folder. Never falls back to whatever else `current` names.
 ///
 /// # Errors
 ///
@@ -199,64 +200,46 @@ pub(crate) fn require_verified_station(
     }
 }
 
-/// The host Station `purpose` may run, without installing anything: `Ok(None)` only when an existing Instance may
-/// install the embedded fallback because no complete Station is active.
+/// The host Station `purpose` may run, without installing anything.
+///
+/// A new Instance needs the verified pinned release ([`require_verified_station`]). An existing Instance keeps any
+/// complete active install, including a semver folder an earlier agent installed. Nothing ever falls back to an
+/// embedded version: without an active install the node fails closed until an `app-dev` converge installs the
+/// Gateway's approved Station.
 ///
 /// # Errors
 ///
-/// What [`require_verified_station`] returns, for [`StationUse::NewInstance`].
+/// What [`require_verified_station`] returns, for [`StationUse::NewInstance`]. For [`StationUse::ExistingInstance`],
+/// `conn.station_release_missing` when no complete Station is active and no verified release is pinned, and
+/// `conn.station_release_unverified` when a verified release is pinned but not yet active.
 pub(crate) fn resolve_host_station(
     root: &Path,
     station: Option<&orbit_proto::station::StationIdentity>,
     purpose: StationUse,
-) -> Result<Option<(String, PathBuf)>, String> {
+) -> Result<(String, PathBuf), String> {
     match purpose {
-        StationUse::NewInstance => require_verified_station(root, station).map(Some),
-        StationUse::ExistingInstance => Ok(active_station(root)),
+        StationUse::NewInstance => require_verified_station(root, station),
+        StationUse::ExistingInstance => match active_station(root) {
+            Some(active) => Ok(active),
+            None => require_verified_station(root, station),
+        },
     }
 }
 
-/// Ensures host `<runtime_root>/conn-server/current/conn-server` exists and returns
-/// `(active_id, canonical_binary_path)`.
+/// The host `<runtime_root>/conn-server/current/conn-server` the `conn` phase runs, as
+/// `(active_id, canonical_binary_path)`. Installs nothing: only an `app-dev` converge of the Gateway's approved
+/// Station release installs one.
 ///
-/// For [`StationUse::NewInstance`] only the verified pinned release qualifies ([`require_verified_station`]). For
-/// [`StationUse::ExistingInstance`] any complete active install does, and on a cold node the embedded
-/// `pins::CONN_SERVER` is installed into `<runtime_root>/conn-server/<version>` so a restart never depends on the
-/// Gateway having an active release.
+/// # Errors
+///
+/// What [`resolve_host_station`] returns.
 pub(crate) fn ensure_host_station(
     s: &Settings,
     purpose: StationUse,
 ) -> Result<(String, String), String> {
     let root = super::root(s);
-    let found = |(id, binary): (String, PathBuf)| (id, binary.to_string_lossy().into_owned());
-    if let Some(active) = resolve_host_station(Path::new(&root), s.station.as_ref(), purpose)? {
-        return Ok(found(active));
-    }
-    let _lock = crate::executor::role::lock(s)?;
-    if let Some(active) = active_station(Path::new(&root)) {
-        return Ok(found(active));
-    }
-    let cache_dir = super::cache(s);
-    let archive = super::cached(s, pins::CONN_SERVER.sha256);
-    let steps = [
-        Step::Dir(Owned::root(root.clone(), 0o755)),
-        Step::Dir(Owned::root(cache_dir, 0o755)),
-        fetch(&pins::CONN_SERVER, archive.clone()),
-        Step::RuntimeStation {
-            root: root.clone(),
-            id: pins::CONN_SERVER_VERSION.into(),
-            archive,
-        },
-        Step::Link {
-            path: format!("{root}/{DIR_NAME}/current"),
-            target: pins::CONN_SERVER_VERSION.into(),
-        },
-    ];
-    crate::executor::roles::runner::run(&steps)
-        .map_err(|e| format!("conn.server_unavailable: {e}"))?;
-    active_station(Path::new(&root)).map(found).ok_or_else(|| {
-        format!("conn.server_unavailable: {root}/{DIR_NAME}/current is missing after install")
-    })
+    let (id, binary) = resolve_host_station(Path::new(&root), s.station.as_ref(), purpose)?;
+    Ok((id, binary.to_string_lossy().into_owned()))
 }
 
 /// Unpacks a Station `.tar.gz` `archive` into `<root>/conn-server/<id>`, validates all required
@@ -445,6 +428,7 @@ fn smoke_test(root: &Path, staged: &Path, id: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::executor::roles::Step;
     use flate2::Compression as GzCompression;
     use flate2::write::GzEncoder;
 

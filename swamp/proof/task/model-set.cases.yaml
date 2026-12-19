@@ -17,19 +17,21 @@
 # models, so the refusal reaches the task as `turn_failed` with `model_refused <text>` or `effort_refused <text>`
 # (docs/api/task/start.mdx), never a fallback. The scripted provider must then see no new call.
 #
-# The candidate Station. The Station that a task copy installs is the catalog pin (conn-server-v0.7.3). It does not
-# apply the neutral `effort`, so a live turn with an effort cannot pass on it: the Technician refuses the thread with
+# The candidate Station. The Station that a task copy runs is the approved `station-linux-x86_64` entry of the
+# Gateway's promoted release manifest, which the proof node's agent records in its `station.json`. A Station that does
+# not apply the neutral `effort` cannot pass a live turn with an effort: the Technician refuses the thread with
 # `effort_refused ... Update the Conn Server.` (the case `an-old-station-is-refused-visibly...` proves that refusal on
-# the pin). Every other live case runs on a candidate Station built from the clone's own checkout and mounted over the
-# pinned release on the proof node by the `candidate_station` step (swamp/proof/runner/step_ops/candidate_station.py).
-# The catalog pin, the node's release cache and the agent's install code stay as they are. Synthetic providers only.
+# such a release). Every other live case runs on a candidate Station built from the clone's own checkout and mounted
+# over the approved release on the proof node by the `candidate_station` step
+# (swamp/proof/runner/step_ops/candidate_station.py). The promotion, the node's release cache and the agent's install
+# code stay as they are. Synthetic providers only.
 #
 # Build the candidate once per clone, before the proof, as separate pre-steps (the parent holds the host's cargo slots):
 #   dev/fanout/fanout-build.sh <host> --clone <clone> --cwd conn/apps/server -- build-musl-release
 #   dev/fanout/fanout-x.sh --host <host> --cwd /srv/workspace/conn/apps/server <clone> -- \
 #     node tools/release-tarball.mjs --binary target/x86_64-unknown-linux-musl/release/conn-server --out target/release-tarball
 # The step reads the tarball at conn/apps/server/target/release-tarball (or ORBIT_PROOF_STATION_TARBALL), checks its
-# .sha256 sidecar and refuses the pinned archive.
+# .sha256 sidecar and refuses the approved archive.
 #
 # Not run on a fan-out clone, and `pending` below, each with its reason: a Station descriptor that is not `effort` or
 # `reasoningEffort` (an ACP provider), and a task whose Instance guard predates the policy record.
