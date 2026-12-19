@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import unittest
+from unittest.mock import patch, call
 import urllib.parse
 from pathlib import Path
 
@@ -244,6 +245,34 @@ class FleetRemoveTest(unittest.TestCase):
         self.assertNotIn("None", err)
         self.assertEqual([r["method"] for r in gw.requests], ["DELETE", "GET"])
 
+    def test_healthy_join_checks_running_work_without_repolling(self):
+        def online(name):
+            return {"online": True, "roles": [{"role": r, "status": "active"} for r in fleet.NODES[name]["roles"]]}
+
+        with (patch.object(fleet, "agent_of", return_value=("v1", "digest")) as agent,
+              patch.object(fleet, "node", side_effect=online) as node,
+              patch.object(fleet, "api", return_value=(200, {"data": []})) as api,
+              patch.object(fleet, "wait_online", side_effect=AssertionError("duplicate poll"))):
+            self.assertEqual(fleet.join(), 0)
+            self.assertEqual(agent.call_args_list.count(call(fleet.GATEWAY)), 1)
+            self.assertEqual(node.call_args_list, [call(name) for name in fleet.NODES])
+            self.assertEqual(api.call_args_list, [
+                call("GET", f"/operations?status=running&node={scope}&limit=50")
+                for name in fleet.NODES for scope in (name, "*")])
+
+    def test_switched_agent_waits_and_inactive_role_is_repaired(self):
+        active = {"online": True, "roles": [{"role": "app", "status": "active"}]}
+        inactive = {"online": True, "roles": [{"role": "app", "status": "failed"}]}
+        with (patch.object(fleet, "NODES", {"app": {"roles": ["app"]}}),
+              patch.object(fleet, "agent_of", return_value=("v1", "digest")),
+              patch.object(fleet, "agent_current", return_value=True),
+              patch.object(fleet, "settle"), patch.object(fleet, "node", return_value=active),
+              patch.object(fleet, "wait_online", side_effect=[inactive, inactive, active]),
+              patch.object(fleet, "api", return_value=(202, {"data": {"id": "repair"}})) as api,
+              patch.object(fleet, "follow")):
+            self.assertEqual(fleet.join(), 0)
+            api.assert_called_once_with("POST", "/nodes/app/roles", {"role": "app"})
+
     def test_join_rejoins_offline_node_with_offline_force_and_waits(self):
         state = {"removed": False, "added": False, "role_added": False}
         remove_polls = [
@@ -283,7 +312,7 @@ class FleetRemoveTest(unittest.TestCase):
         old_agent_current = fleet.agent_current
         old_agent_of = fleet.agent_of
         fleet.NODES = {"app-prod": {"host": "10.232.2.13", "roles": ["app-prod"]}}
-        fleet.agent_current = lambda _n: False
+        fleet.agent_current = lambda _n, _gateway: False
         fleet.agent_of = lambda _n: ("v1", "deadbeef")
 
         def fake_guest(_name, *argv, check=True):
@@ -310,7 +339,8 @@ class FleetRemoveTest(unittest.TestCase):
         self.assertEqual(len(deletes), 1)
         self.assertEqual(deletes[0]["body"], {"offline": True, "force": True})
 
-    def test_join_aborts_when_offline_remove_refused_by_guard(self):
+    @patch.object(fleet, "agent_of", return_value=("v1", "deadbeef"))
+    def test_join_aborts_when_offline_remove_refused_by_guard(self, _agent_of):
         def handle(req):
             if req["method"] == "GET" and req["path"] == "/api/v1/nodes/app-prod":
                 return 200, {"data": {"name": "app-prod", "online": False, "roles": [{"role": "app-prod", "status": "active"}]}}
@@ -321,7 +351,7 @@ class FleetRemoveTest(unittest.TestCase):
         old_nodes = fleet.NODES
         old_agent_current = fleet.agent_current
         fleet.NODES = {"app-prod": {"host": "10.232.2.13", "roles": ["app-prod"]}}
-        fleet.agent_current = lambda _n: False
+        fleet.agent_current = lambda _n, _gateway: False
         try:
             with MockGateway(handle) as gw:
                 with self.assertRaises(SystemExit) as ctx:
@@ -350,7 +380,7 @@ class FleetRemoveTest(unittest.TestCase):
                 return 200, {"data": {"id": "op-add", "kind": "node.add", "status": "succeeded", "poll_after_seconds": None}}
             raise AssertionError(f"unexpected request: {req}")
 
-        def fake_agent_current(name):
+        def fake_agent_current(name, gateway):
             events.append(f"agent {name}")
             return True
 
@@ -406,7 +436,7 @@ class FleetRemoveTest(unittest.TestCase):
 
         saved = (fleet.NODES, fleet.agent_current, fleet.agent_of)
         fleet.NODES = {"app-prod": {"host": "10.232.2.13", "roles": ["app-prod"]}}
-        fleet.agent_current = lambda _n: False
+        fleet.agent_current = lambda _n, _gateway: False
         fleet.agent_of = lambda _n: ("v1", "deadbeef")
         try:
             with MockGateway(handle, running={"app-prod": [{"id": "op-old", "kind": "node.add", "status": "running"}]}) as gw:
@@ -440,7 +470,7 @@ class FleetRemoveTest(unittest.TestCase):
         fleet.subprocess.run = fake_run
         fleet.guest = fake_guest
         try:
-            changed = fleet.agent_current("app-dev")
+            changed = fleet.agent_current("app-dev", fleet.agent_of(fleet.GATEWAY))
         finally:
             fleet.agent_of, fleet.subprocess.run, fleet.guest = saved
 
@@ -455,3 +485,53 @@ suite = unittest.defaultTestLoader.loadTestsFromTestCase(FleetRemoveTest)
 result = unittest.TextTestRunner(verbosity=2).run(suite)
 sys.exit(0 if result.wasSuccessful() else 1)
 PY
+
+# Exercise the real publication and guest restart logic with local files and fake units.
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export RT_TEST="$tmp/runtime" PATH="$tmp:$PATH"
+mkdir -p "$RT_TEST/cache" "$tmp/release"
+sed -e "s|^RT=.*|RT=$RT_TEST|" -e "s|^AG=.*|AG=$tmp/agent|" -e "s|^SRC=.*|SRC=$tmp/release|" \
+    -e 's|^commit=.*|commit=$TEST_COMMIT|' -e "s|/opt/orbit-runtime/current/bin/|$RT_TEST/current/bin/|g" \
+    -e "s|/proc/\$pid/exe|$tmp/running/\$u|g" "$HERE/orbit-runtime-refresh" >"$tmp/refresh"
+mkdir "$tmp/running"
+printf '#!/bin/sh\nexit 0\n' >"$tmp/chown"
+cat >"$tmp/incus" <<'SH'
+#!/bin/sh
+[ "$1" = config ] && exit 0
+shift 3
+exec "$@"
+SH
+cat >"$tmp/systemctl" <<'SH'
+#!/bin/sh
+case "$1" in
+  is-enabled) [ "$3" != "$disabled" ] ;;
+  is-active) [ "$3" != "$inactive" ] ;;
+  show) echo 123 ;;
+  restart) echo "$2" >>"$RT_TEST/restarts"; cp "$RT_TEST/current/bin/$2" "$RT_TEST/../running/$2" ;;
+  *) exit 1 ;;
+esac
+SH
+chmod +x "$tmp"/{chown,incus,systemctl}
+refresh() {
+    : >"$RT_TEST/restarts"
+    TEST_COMMIT="$RANDOM" inactive="${2:-}" disabled="${3:-}" bash "$tmp/refresh"
+    diff -u <(printf '%s' "$1") "$RT_TEST/restarts"
+}
+nats="$RT_TEST/cache/nats-server-v$(sed -n 's/^NATS_VERSION=//p' "$tmp/refresh")"
+echo nats >"$nats"; chmod +x "$nats"
+echo gateway >"$tmp/release/orbit-gateway"
+echo agent >"$tmp/release/orbit-agent"
+refresh $'nats-server\norbit-gateway\n'
+echo newer >"$tmp/release/orbit-agent"
+refresh ''
+echo newer >"$tmp/release/orbit-gateway"
+refresh $'orbit-gateway\n'
+echo newer >"$nats"
+refresh $'nats-server\n'
+for unit in nats-server orbit-gateway; do
+    refresh "$unit"$'\n' "$unit"
+    refresh '' "$unit" "$unit"
+    echo stale >"$tmp/running/$unit"
+    refresh "$unit"$'\n'
+done

@@ -601,7 +601,13 @@ pub fn converge(
     records: &Records,
     origin: Origin<'_>,
 ) -> Result<Value, ActionError> {
-    let budget = Budget(sh.now() + Duration::from_secs(PHASE_SECONDS));
+    let mut last = sh.now();
+    let budget = Budget(last + Duration::from_secs(PHASE_SECONDS));
+    let mut lap = |now: Instant| {
+        let elapsed = now.duration_since(last).as_millis();
+        last = now;
+        elapsed
+    };
     // 1. The inner Incus and its guests.
     let mut started = Vec::new();
     for (guest, state) in states(sh, fleet)? {
@@ -612,6 +618,7 @@ pub fn converge(
         }
     }
 
+    let start_ms = lap(sh.now());
     // 2. The runtime for the commit, kept or published, and the Gateway's guest then holding and running it.
     // Read once the Gateway's guest has brought its units up: a guest just started is Running in Incus before systemd
     // starts the Gateway and NATS, and that moment must not count as an unfinished publish.
@@ -678,6 +685,7 @@ pub fn converge(
         }
     }
 
+    let runtime_ms = lap(sh.now());
     // 3. The inner Gateway answers with its database and NATS up.
     let mut ready = gateway_ready(sh, fleet);
     for wait in ProbeBackoff::new(GATEWAY_WAIT) {
@@ -690,6 +698,7 @@ pub fn converge(
     }
     ready.map_err(|e| unhealthy("gateway", e))?;
 
+    let gateway_ready_ms = lap(sh.now());
     // 4. Every node runs the Gateway's agent: the ones that do not switch at once; after a runtime switch, the join.
     let wanted = agent_digest(sh, &fleet.gateway).ok_or_else(|| {
         unhealthy(
@@ -716,6 +725,7 @@ pub fn converge(
         switch_agents(sh, fleet, &behind, &wanted, &budget)?;
         changed.push("agents");
     }
+    let agents_ms = lap(sh.now());
     // A publish that completed before an earlier attempt failed is joined again too: its join may not have run.
     if rt.published || rt.kept == Some("pending") {
         tool(sh, FLEET_TOOL, "join")?;
@@ -724,6 +734,7 @@ pub fn converge(
             .map_err(|e| unhealthy("join", e))?;
     }
 
+    let join_ms = lap(sh.now());
     // 5. One full converge after any change, or when this runtime and agent were never converged here.
     let runtime_id = runtime_id(sh, fleet).map_err(|e| unhealthy("runtime", e))?;
     let marked = format!("{runtime_id}:{wanted}");
@@ -736,6 +747,7 @@ pub fn converge(
             .map_err(|e| unhealthy("converge", e))?;
     }
 
+    let converge_ms = lap(sh.now());
     // 6. Proof, read until every node reported after the converge, within a bound.
     let mut waits = ProbeBackoff::new(HEALTH_WAIT);
     let mut problems = Vec::new();
@@ -769,6 +781,17 @@ pub fn converge(
             "the Gateway's guest changed its runtime during the proof",
         ));
     }
+    let proof_ms = lap(sh.now());
+    tracing::debug!(
+        start_ms,
+        runtime_ms,
+        gateway_ready_ms,
+        agents_ms,
+        join_ms,
+        converge_ms,
+        proof_ms,
+        "fleet convergence timings"
+    );
     let provenance = runtime::Record {
         commit: commit.to_owned(),
         runtime_id,
