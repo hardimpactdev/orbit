@@ -23,13 +23,15 @@ use conn_contract::{
 };
 use conn_theme::{Appearance, Rgba, Tokens, color_mix_srgb};
 use gpui_kit::TestSupportExt as _;
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, CursorStyle, FontWeight, Hsla, InteractiveElement, IntoElement,
+    AnyElement, Context, CursorStyle, Entity, FontWeight, Hsla, InteractiveElement, IntoElement,
     ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Render, SharedString, Styled, Window, deferred, div, list, px,
+    MouseUpEvent, ParentElement, Render, SharedString, Styled, Subscription, Window, deferred, div,
+    list, px,
 };
 use serde_json::{Value, json};
 
@@ -44,11 +46,13 @@ use conn_ui::icons::superhero_icon;
 pub mod chat_fence;
 pub mod pull_request;
 pub mod review_threads;
+mod thread_rows;
 
 pub use pull_request::{
     InvalidPullRequestSource, PullRequestContentsFuture, PullRequestContentsLoader,
     PullRequestDiffError, PullRequestDiffSource,
 };
+use review_threads::ThreadsLoad;
 pub use review_threads::{
     PullRequestThreadsLoader, PullRequestThreadsStation, ReviewThreadError, ReviewThreadLayout,
     ReviewThreadsState,
@@ -119,10 +123,26 @@ enum DiffRow {
         left: Option<usize>,
         right: Option<usize>,
     },
+    /// A review thread of the pull request file, under its row or in the unplaced section.
+    Thread {
+        file: usize,
+        slot: ThreadSlot,
+    },
+    /// The review threads' load state and the heading of the unplaced section.
+    ThreadsStatus {
+        file: usize,
+    },
     FileEnd {
         file: usize,
     },
     Tail,
+}
+
+/// Where a [`DiffRow::Thread`] finds its thread in the loaded [`ReviewThreadLayout`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThreadSlot {
+    Placed(usize),
+    Unplaced(usize),
 }
 
 /// Syntax spans of one file. The file's lines are highlighted together, so a string or comment
@@ -235,7 +255,34 @@ impl DiffPalette {
 }
 
 /// Flattens files into list rows and returns each file's header row index.
+#[cfg(test)]
 fn build_rows(files: &[DiffFile], mode: DiffViewMode) -> (Vec<DiffRow>, Vec<usize>) {
+    build_rows_with_threads(files, mode, None)
+}
+
+/// Flattens files into list rows like [`build_rows`], with the review threads of the pull
+/// request file (always file 0) under the exact row each is anchored on, and every thread that
+/// cannot be anchored in a section after the file's lines.
+fn build_rows_with_threads(
+    files: &[DiffFile],
+    mode: DiffViewMode,
+    threads: Option<&ThreadsLoad>,
+) -> (Vec<DiffRow>, Vec<usize>) {
+    let layout = match threads {
+        Some(ThreadsLoad::Loaded(layout)) => Some(layout),
+        _ => None,
+    };
+    // Placed threads anchored on one hunk line, in provider order.
+    let placed_at = |hunk: usize, line: usize| {
+        layout.into_iter().flat_map(move |layout| {
+            layout
+                .placed
+                .iter()
+                .enumerate()
+                .filter(move |(_, placed)| placed.anchor.hunk == hunk && placed.anchor.row == line)
+                .map(|(index, _)| ThreadSlot::Placed(index))
+        })
+    };
     let mut rows = Vec::new();
     let mut starts = Vec::with_capacity(files.len());
     for (file_idx, file) in files.iter().enumerate() {
@@ -266,6 +313,18 @@ fn build_rows(files: &[DiffFile], mode: DiffViewMode) -> (Vec<DiffRow>, Vec<usiz
                                 left,
                                 right,
                             });
+                            if file_idx == 0 {
+                                // A context line sits on both sides: its threads come once.
+                                let right = right.filter(|right| Some(*right) != left);
+                                for line in left.into_iter().chain(right) {
+                                    rows.extend(placed_at(hunk_idx, line).map(|slot| {
+                                        DiffRow::Thread {
+                                            file: file_idx,
+                                            slot,
+                                        }
+                                    }));
+                                }
+                            }
                         }
                     }
                     DiffViewMode::Unified => {
@@ -275,9 +334,35 @@ fn build_rows(files: &[DiffFile], mode: DiffViewMode) -> (Vec<DiffRow>, Vec<usiz
                                 hunk: hunk_idx,
                                 line,
                             });
+                            if file_idx == 0 {
+                                rows.extend(placed_at(hunk_idx, line).map(|slot| {
+                                    DiffRow::Thread {
+                                        file: file_idx,
+                                        slot,
+                                    }
+                                }));
+                            }
                         }
                     }
                 }
+            }
+        }
+        if file_idx == 0
+            && let Some(load) = threads
+        {
+            let status = match load {
+                ThreadsLoad::Idle => false,
+                ThreadsLoad::Loading | ThreadsLoad::Failed(_) => true,
+                ThreadsLoad::Loaded(layout) => layout.truncated || !layout.unplaced.is_empty(),
+            };
+            if status {
+                rows.push(DiffRow::ThreadsStatus { file: file_idx });
+            }
+            if let Some(layout) = layout {
+                rows.extend((0..layout.unplaced.len()).map(|index| DiffRow::Thread {
+                    file: file_idx,
+                    slot: ThreadSlot::Unplaced(index),
+                }));
             }
         }
         rows.push(DiffRow::FileEnd { file: file_idx });
@@ -440,6 +525,8 @@ impl DiffScope {
 struct PullRequestView {
     source: PullRequestDiffSource,
     loader: PullRequestContentsLoader,
+    /// Reads and changes the file's review threads; `None` shows the diff alone.
+    threads: Option<PullRequestThreadsLoader>,
 }
 
 /// Thread & git diff panel displaying changed files on the left and unified or split diff hunks on the right.
@@ -494,6 +581,15 @@ pub struct DiffPanel {
     /// The pull request file on show. While set, it replaces the thread and Git scopes, which
     /// keep their state for when it closes.
     pull_request: Option<PullRequestView>,
+    /// Review threads, reply drafts and in-flight changes of the pull request file, while it
+    /// shows with a threads loader.
+    review: Option<ReviewThreadsState>,
+    /// Bumped whenever `review` is replaced, so an action begun on an earlier state, whose
+    /// generations count from zero again, is never applied to a later one.
+    review_epoch: u64,
+    /// The reply field of each thread, created on first render. Its text mirrors the thread's
+    /// draft in `review`.
+    reply_inputs: HashMap<String, (Entity<InputState>, Subscription)>,
 }
 
 impl fmt::Debug for DiffPanel {
@@ -545,6 +641,9 @@ impl DiffPanel {
             active: false,
             stale: false,
             pull_request: None,
+            review: None,
+            review_epoch: 0,
+            reply_inputs: HashMap::new(),
         }
     }
 
@@ -645,6 +744,7 @@ impl DiffPanel {
         let focus = DiffFocus { turn, file };
         // An explicit turn request leaves the pull request.
         if self.pull_request.take().is_some() {
+            self.drop_review();
             self.loaded_scope_key.clear();
             self.state = DiffLoadState::Empty;
             self.rebuild_rows();
@@ -682,8 +782,37 @@ impl DiffPanel {
         loader: PullRequestContentsLoader,
         cx: &mut Context<'_, Self>,
     ) -> Result<(), InvalidPullRequestSource> {
+        self.open_pull_request_review(source, loader, None, cx)
+    }
+
+    /// [`Self::open_pull_request_diff`] with the file's review threads, read and changed through
+    /// `threads` once the diff has loaded. Threads sit under the exact row they name; any thread
+    /// that cannot be placed exactly is listed after the file's lines.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open_pull_request_diff`].
+    pub fn open_pull_request_review(
+        &mut self,
+        source: PullRequestDiffSource,
+        loader: PullRequestContentsLoader,
+        threads: Option<PullRequestThreadsLoader>,
+        cx: &mut Context<'_, Self>,
+    ) -> Result<(), InvalidPullRequestSource> {
         source.validate()?;
-        self.pull_request = Some(PullRequestView { source, loader });
+        if threads.is_some() {
+            if self.review.is_none() {
+                self.review_epoch = self.review_epoch.wrapping_add(1);
+                self.review = Some(ReviewThreadsState::new(source.clone()));
+            }
+        } else {
+            self.drop_review();
+        }
+        self.pull_request = Some(PullRequestView {
+            source,
+            loader,
+            threads,
+        });
         self.scope_menu_open = false;
         self.base_ref_menu_open = false;
         self.pending_reveal = None;
@@ -703,7 +832,12 @@ impl DiffPanel {
         connection: Connection,
         cx: &mut Context<'_, Self>,
     ) -> Result<(), InvalidPullRequestSource> {
-        self.open_pull_request_diff(source, PullRequestContentsLoader::station(connection), cx)
+        self.open_pull_request_review(
+            source,
+            PullRequestContentsLoader::station(connection.clone()),
+            Some(PullRequestThreadsLoader::station(connection)),
+            cx,
+        )
     }
 
     /// Leaves the pull request and reloads the thread or Git scope that was on show before.
@@ -711,6 +845,7 @@ impl DiffPanel {
         if self.pull_request.take().is_none() {
             return;
         }
+        self.drop_review();
         self.loaded_scope_key.clear();
         self.selected_index = 0;
         self.reload(cx);
@@ -735,10 +870,14 @@ impl DiffPanel {
         view: PullRequestView,
         cx: &mut Context<'_, Self>,
     ) {
-        let PullRequestView { source, loader } = view;
+        let PullRequestView { source, loader, .. } = view;
         let scope_key = source.scope_key();
+        // Thread results and changes begun on the previous load are stale from here on; drafts
+        // of the same file stay.
+        self.rebind_review(&source);
         if source.binary {
             self.install_files(vec![source.binary_file()], scope_key, None);
+            self.load_review_threads(cx);
             cx.notify();
             return;
         }
@@ -762,7 +901,10 @@ impl DiffPanel {
                     return;
                 }
                 match file {
-                    Ok(file) => panel.install_files(vec![file], scope_key, None),
+                    Ok(file) => {
+                        panel.install_files(vec![file], scope_key, None);
+                        panel.load_review_threads(cx);
+                    }
                     Err(error) => {
                         panel.state = DiffLoadState::Error(error.to_string());
                         panel.rebuild_rows();
@@ -823,8 +965,9 @@ impl DiffPanel {
 
     /// Rebuilds the list rows for the loaded files and view mode, and resets the list to the top.
     fn rebuild_rows(&mut self) {
+        let threads = self.review.as_ref().map(ReviewThreadsState::load_state);
         let (rows, starts) = match &self.state {
-            DiffLoadState::Loaded(files) => build_rows(files, self.view_mode),
+            DiffLoadState::Loaded(files) => build_rows_with_threads(files, self.view_mode, threads),
             _ => (Vec::new(), Vec::new()),
         };
         self.list_state
@@ -2075,7 +2218,12 @@ impl DiffPanel {
     }
 
     /// One virtualized row of the continuous diff.
-    fn render_row(&mut self, ix: usize, cx: &mut Context<'_, Self>) -> AnyElement {
+    fn render_row(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
         let Some(row) = self.rows.get(ix).copied() else {
             return div().into_any_element();
         };
@@ -2149,6 +2297,8 @@ impl DiffPanel {
                     .child(side(right))
                     .into_any_element()
             }
+            DiffRow::Thread { slot, .. } => self.render_thread_row(slot, &pal, window, cx),
+            DiffRow::ThreadsStatus { .. } => self.render_threads_status(&pal, cx),
             DiffRow::FileEnd { file } => {
                 let last = file + 1 >= files.len();
                 div()
@@ -2166,7 +2316,7 @@ impl DiffPanel {
         let list_state = self.list_state.clone();
         let virtual_list = list(
             list_state.clone(),
-            cx.processor(|this, ix: usize, _window, cx| this.render_row(ix, cx)),
+            cx.processor(|this, ix: usize, window, cx| this.render_row(ix, window, cx)),
         )
         .size_full()
         .min_h_0();

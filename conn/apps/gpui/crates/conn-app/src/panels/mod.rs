@@ -539,6 +539,9 @@ pub struct RightPanel {
     /// connection; `Some(None)` stands for a disconnected environment.
     #[cfg(test)]
     pull_request_loader_for_test: Option<Option<diff::PullRequestContentsLoader>>,
+    /// Tests read and change review threads through this; without it they show none.
+    #[cfg(test)]
+    pull_request_threads_for_test: Option<diff::PullRequestThreadsLoader>,
     device: Option<Entity<DevicePanel>>,
     /// Environments the Device panel probes for Mac VM screens, handed over when it mounts.
     screen_candidates: Vec<device::ScreenCandidate>,
@@ -782,6 +785,8 @@ impl RightPanel {
             pull_request_code_return: None,
             #[cfg(test)]
             pull_request_loader_for_test: None,
+            #[cfg(test)]
+            pull_request_threads_for_test: None,
             device: None,
             screen_candidates: Vec::new(),
             server_config: None,
@@ -3057,8 +3062,8 @@ impl RightPanel {
         if sender_environment != Some(target.environment_id.as_str()) {
             return Err(PullRequestCodeRefusal::EnvironmentMismatch);
         }
-        let loader = self
-            .pull_request_loader()
+        let (loader, threads) = self
+            .pull_request_loaders()
             .ok_or(PullRequestCodeRefusal::NotConnected)?;
         let source = diff::PullRequestDiffSource {
             environment_id: target.environment_id.clone(),
@@ -3075,7 +3080,9 @@ impl RightPanel {
             binary: target.file.binary,
         };
         self.ensure_diff(cx)
-            .update(cx, |p, cx| p.open_pull_request_diff(source, loader, cx))
+            .update(cx, |p, cx| {
+                p.open_pull_request_review(source, loader, threads, cx)
+            })
             .map_err(|_| {
                 PullRequestCodeRefusal::Invalid("file paths do not match the change type")
             })?;
@@ -3095,15 +3102,26 @@ impl RightPanel {
         Ok(())
     }
 
-    /// The reader for the sending panel's environment: its live connection.
-    fn pull_request_loader(&self) -> Option<diff::PullRequestContentsLoader> {
+    /// The contents reader and review threads loader for the sending panel's environment, both
+    /// on its live, authorized Station connection.
+    fn pull_request_loaders(
+        &self,
+    ) -> Option<(
+        diff::PullRequestContentsLoader,
+        Option<diff::PullRequestThreadsLoader>,
+    )> {
         #[cfg(test)]
         if let Some(loader) = &self.pull_request_loader_for_test {
-            return loader.clone();
+            return loader
+                .clone()
+                .map(|loader| (loader, self.pull_request_threads_for_test.clone()));
         }
-        self.web_panel_connection
-            .clone()
-            .map(diff::PullRequestContentsLoader::station)
+        self.web_panel_connection.clone().map(|connection| {
+            (
+                diff::PullRequestContentsLoader::station(connection.clone()),
+                Some(diff::PullRequestThreadsLoader::station(connection)),
+            )
+        })
     }
 
     /// Leaves the pull request file and returns to the panel that opened it, on the same pull
@@ -3157,6 +3175,16 @@ impl RightPanel {
         loader: Option<diff::PullRequestContentsLoader>,
     ) {
         self.pull_request_loader_for_test = Some(loader);
+    }
+
+    /// Reads and changes review threads through `loader` as the owning environment's
+    /// connection, for tests.
+    #[cfg(test)]
+    pub(crate) fn set_pull_request_threads_for_test(
+        &mut self,
+        loader: diff::PullRequestThreadsLoader,
+    ) {
+        self.pull_request_threads_for_test = Some(loader);
     }
 
     /// Handles `action` as a bridged panel of `owner` sends it, for tests.

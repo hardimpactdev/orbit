@@ -586,3 +586,175 @@ fn open_pull_request_code_handles_removed_and_renamed_files(cx: &mut TestAppCont
     ));
     assert_eq!(f.station.count(), 4);
 }
+
+/// Review threads the test serves from the same environment, recording every write.
+#[derive(Default)]
+struct FakeThreads {
+    calls: RefCell<Vec<&'static str>>,
+    replies: RefCell<Vec<conn_contract::PullRequestThreadReplyInput>>,
+    replied: std::cell::Cell<bool>,
+}
+
+struct ThreadsStation(Rc<FakeThreads>);
+
+fn review_thread(comments: usize) -> conn_contract::PullRequestReviewThread {
+    conn_contract::PullRequestReviewThread {
+        id: "thread-1".to_owned(),
+        path: "src/lib.rs".to_owned(),
+        line: Some(3),
+        side: conn_contract::PullRequestDiffSide::Right,
+        is_resolved: false,
+        is_outdated: false,
+        comments: (0..comments)
+            .map(|n| conn_contract::PullRequestThreadComment {
+                id: format!("c{n}"),
+                author: None,
+                body: format!("comment {n}"),
+                created_at: "2026-12-01T00:00:00Z".to_owned(),
+                edited_at: None,
+                url: None,
+                review_url: None,
+                reactions: None,
+                can_edit: None,
+            })
+            .collect(),
+        comment_count: Some(i64::try_from(comments).expect("small")),
+        next_comments_cursor: None,
+        can_resolve: Some(true),
+    }
+}
+
+impl conn_panel_diff::PullRequestThreadsStation for ThreadsStation {
+    fn revision(
+        &self,
+        _input: conn_contract::PullRequestRef,
+    ) -> conn_panel_diff::review_threads::ReviewThreadFuture<
+        conn_panel_diff::review_threads::CurrentRevision,
+    > {
+        self.0.calls.borrow_mut().push("detail");
+        Box::pin(async {
+            Ok(conn_panel_diff::review_threads::CurrentRevision {
+                base_sha: Some("1".repeat(40)),
+                head_sha: Some("2".repeat(40)),
+            })
+        })
+    }
+
+    fn activity(
+        &self,
+        input: conn_contract::PullRequestRef,
+    ) -> conn_panel_diff::review_threads::ReviewThreadFuture<conn_contract::PullRequestActivity>
+    {
+        assert_eq!(input.project_id, "proj-station");
+        assert_eq!(input.expected_account_id.as_deref(), Some("acct-1"));
+        self.0.calls.borrow_mut().push("activity");
+        let comments = if self.0.replied.get() { 2 } else { 1 };
+        Box::pin(async move {
+            Ok(conn_contract::PullRequestActivity {
+                author: None,
+                reviewers: None,
+                comments: Vec::new(),
+                comment_count: 0,
+                comments_truncated: false,
+                review_threads_truncated: Some(false),
+                review_threads: vec![review_thread(comments)],
+                overview_threads: None,
+                commits: Vec::new(),
+                reactions: None,
+            })
+        })
+    }
+
+    fn thread_comments(
+        &self,
+        _input: conn_contract::PullRequestThreadCommentsInput,
+    ) -> conn_panel_diff::review_threads::ReviewThreadFuture<
+        conn_contract::PullRequestThreadCommentsResult,
+    > {
+        Box::pin(async { Err(conn_panel_diff::ReviewThreadError::NoMoreComments) })
+    }
+
+    fn reply_to_thread(
+        &self,
+        input: conn_contract::PullRequestThreadReplyInput,
+    ) -> conn_panel_diff::review_threads::ReviewThreadFuture<()> {
+        self.0.calls.borrow_mut().push("replyToThread");
+        self.0.replies.borrow_mut().push(input);
+        self.0.replied.set(true);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn set_thread_resolution(
+        &self,
+        _input: conn_contract::PullRequestThreadResolutionInput,
+    ) -> conn_panel_diff::review_threads::ReviewThreadFuture<()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[gpui_kit::test]
+fn open_pull_request_code_shows_review_threads_replies_and_back_still_returns(
+    cx: &mut TestAppContext,
+) {
+    let f = fixture(cx);
+    let threads = Rc::new(FakeThreads::default());
+    cx.update(|cx| {
+        f.panel.update(cx, |panel, cx| {
+            panel.set_pull_request_threads_for_test(
+                conn_panel_diff::PullRequestThreadsLoader::new(ThreadsStation(Rc::clone(&threads))),
+            );
+            panel.set_tab(RightPanelTab::PullRequests, cx);
+        });
+    });
+    dispatch(cx, &f, &decode(body(&f.environment)));
+    assert_eq!(tab(cx, &f), RightPanelTab::Diff);
+    assert!(
+        threads.calls.borrow().is_empty(),
+        "threads load only after the pinned diff"
+    );
+    f.station.answer(0, contents("a\nb\nold\n", "a\nb\nnew\n"));
+    cx.run_until_parked();
+
+    let diff = cx
+        .read(|cx| f.panel.read(cx).diff_for_test())
+        .expect("diff mounted");
+    let rows = cx.read(|cx| diff.read(cx).review_rows_for_test());
+    let at = rows
+        .iter()
+        .position(|row| row == "T thread-1")
+        .unwrap_or_else(|| panic!("the thread sits on its line: {rows:?}"));
+    // New line 3 is the added line, row 3 of the only hunk.
+    assert_eq!(rows[at - 1], "L 0:3");
+    render_twice(cx, f.window);
+
+    cx.update(|cx| {
+        diff.update(cx, |diff, cx| {
+            diff.set_review_reply_draft("thread-1", "Thanks", cx);
+            diff.submit_review_reply("thread-1", cx)
+                .expect("the reply starts");
+        });
+    });
+    cx.run_until_parked();
+    let sent = threads.replies.borrow()[0].clone();
+    assert_eq!(sent.allow_stale, Some(false));
+    assert_eq!(sent.expected_account_id.as_deref(), Some("acct-1"));
+    assert_eq!(sent.project_id, "proj-station");
+    cx.read(|cx| {
+        let review = diff.read(cx).review_threads().expect("review threads");
+        let thread = review
+            .layout()
+            .and_then(|layout| layout.thread("thread-1"))
+            .expect("refreshed thread");
+        assert_eq!(thread.comments.len(), 2, "the refresh shows the reply");
+        assert_eq!(review.draft("thread-1"), "");
+    });
+    render_twice(cx, f.window);
+
+    back(cx, &f);
+    assert_eq!(tab(cx, &f), RightPanelTab::PullRequests);
+    cx.read(|cx| {
+        let diff = diff.read(cx);
+        assert!(diff.pull_request_source().is_none());
+        assert!(diff.review_threads().is_none(), "Back drops the threads");
+    });
+}
