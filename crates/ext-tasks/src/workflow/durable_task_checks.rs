@@ -78,6 +78,7 @@ fn checked(exit_code: i64, output: &str) -> Checked {
     Checked {
         exit_code,
         output: output.into(),
+        report: None,
     }
 }
 

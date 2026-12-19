@@ -21,7 +21,7 @@ use orbit_git::{
 use orbit_incus::{Local, LocalCommand};
 use orbit_proto::{
     ActionError,
-    instance_check::{Check, Commit, MergeRound, TIMEOUT},
+    instance_check::{Check, Commit, MergeRound, REPORT_BYTES, TIMEOUT},
 };
 use serde_json::{Value, json};
 
@@ -47,10 +47,18 @@ code=0
 exit "$code"
 "#;
 
-/// Runs an argv in the container: in a folder, with standard input, within a time. Answers its exit status and the end
-/// of its standard output.
-type Exec<'a> =
-    dyn Fn(&[String], &str, Option<&[u8]>, Duration) -> Result<(i64, Vec<u8>), ActionError> + 'a;
+/// A new private file for the check script's report, outside the checkout, named on standard output.
+const REPORT_FILE: &str =
+    r#"umask 077 && /usr/bin/mktemp "${TMPDIR:-/tmp}/orbit-check-report.XXXXXX""#;
+/// At most `$2` bytes of the report file `$1`.
+const REPORT_READ: &str = r#"/usr/bin/head -c "$2" -- "$1""#;
+/// Removes the report file `$1`.
+const REPORT_REMOVE: &str = r#"/bin/rm -f -- "$1""#;
+
+/// Runs an argv in the container: in a folder, with standard input, within a time. Answers its exit status and at most
+/// the last `limit` bytes of its standard output.
+type Exec<'a> = dyn Fn(&[String], &str, Option<&[u8]>, Duration, usize) -> Result<(i64, Vec<u8>), ActionError>
+    + 'a;
 
 /// The task instance's checkout and execs, for [`task_check::check`].
 struct Instance<'a> {
@@ -67,7 +75,7 @@ impl Steps for Instance<'_> {
             task_check::RESOLVE,
             &["orbit-resolve", self.workspace, application],
         );
-        match (self.exec)(&argv, self.workspace, None, RESOLVE_TIMEOUT)? {
+        match (self.exec)(&argv, self.workspace, None, RESOLVE_TIMEOUT, OUTPUT_BYTES)? {
             (0, stdout) => task_check::resolved(&stdout).ok_or_else(task_check::unavailable),
             _ => Err(task_check::unavailable()),
         }
@@ -128,11 +136,57 @@ impl Steps for Instance<'_> {
 
     fn run(&self, folder: &str, command: &str) -> Result<(i64, Vec<u8>), ActionError> {
         let argv = agent_argv(LAUNCH, &["orbit-check", &self.profile]);
-        (self.exec)(&argv, folder, Some(command.as_bytes()), TIMEOUT)
+        (self.exec)(
+            &argv,
+            folder,
+            Some(command.as_bytes()),
+            TIMEOUT,
+            OUTPUT_BYTES,
+        )
     }
 
     fn checkpoint(&self) -> Result<(), ActionError> {
         cancellation::checkpoint()
+    }
+
+    fn report_file(&self) -> Result<Option<String>, ActionError> {
+        let argv = agent_argv(REPORT_FILE, &["orbit-report"]);
+        let (code, stdout) =
+            (self.exec)(&argv, self.workspace, None, RESOLVE_TIMEOUT, OUTPUT_BYTES)?;
+        let path = String::from_utf8(stdout).ok();
+        let path = path.as_deref().and_then(|text| text.strip_suffix('\n'));
+        match path {
+            Some(path)
+                if code == 0
+                    && path.starts_with('/')
+                    && !path.contains(['\n', '\0'])
+                    && !task_check::inside(self.workspace, path) =>
+            {
+                Ok(Some(path.to_owned()))
+            }
+            // No private file: the command runs as configured, with no report.
+            _ => Ok(None),
+        }
+    }
+
+    fn read_report(&self, path: &str) -> Option<Vec<u8>> {
+        let limit = REPORT_BYTES + 1;
+        let argv = agent_argv(REPORT_READ, &["orbit-report", path, &limit.to_string()]);
+        match (self.exec)(&argv, self.workspace, None, RESOLVE_TIMEOUT, limit) {
+            Ok((0, raw)) => Some(raw),
+            _ => None,
+        }
+    }
+
+    fn remove_report(&self, path: &str) {
+        let argv = agent_argv(REPORT_REMOVE, &["orbit-report", path]);
+        if let Err(error) = (self.exec)(&argv, self.workspace, None, RESOLVE_TIMEOUT, OUTPUT_BYTES)
+        {
+            tracing::warn!(
+                code = error.code(),
+                "Could not remove the task check report file"
+            );
+        }
     }
 }
 
@@ -176,31 +230,32 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
     let project = project_of(&ctx.roles, order.instance_id)?;
     let name = container_name(order.instance_id);
     let signal = cancellation::signal().unwrap_or_default();
-    let exec = |argv: &[String], cwd: &str, stdin: Option<&[u8]>, timeout: Duration| {
-        let cmd = LocalCommand {
-            argv,
-            uid: 0,
-            gid: 0,
-            cwd,
-            stdin,
-            max_output: OUTPUT_BYTES,
+    let exec =
+        |argv: &[String], cwd: &str, stdin: Option<&[u8]>, timeout: Duration, limit: usize| {
+            let cmd = LocalCommand {
+                argv,
+                uid: 0,
+                gid: 0,
+                cwd,
+                stdin,
+                max_output: limit,
+            };
+            let result = Local::default().exec_read_stdout_cancellable(
+                &project,
+                &name,
+                &cmd,
+                Instant::now() + timeout,
+                &signal,
+                move |reader: &mut dyn BufRead| output_tail(reader, limit),
+            );
+            cancellation::checkpoint()?;
+            result.map(|ran| (ran.code, ran.stdout)).map_err(|error| {
+                ActionError::coded(
+                    error.code,
+                    "Could not run the Project check in the Instance.",
+                )
+            })
         };
-        let result = Local::default().exec_read_stdout_cancellable(
-            &project,
-            &name,
-            &cmd,
-            Instant::now() + timeout,
-            &signal,
-            output_tail,
-        );
-        cancellation::checkpoint()?;
-        result.map(|ran| (ran.code, ran.stdout)).map_err(|error| {
-            ActionError::coded(
-                error.code,
-                "Could not run the Project check in the Instance.",
-            )
-        })
-    };
     let instance = Instance {
         workspace: WORKSPACE,
         at: Some(git_at(&project, &name)?),
@@ -210,9 +265,9 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
     task_check::check(&instance, &order).map(|checked| json!(checked))
 }
 
-/// The last [`OUTPUT_BYTES`] of the output.
-fn output_tail(reader: &mut dyn BufRead) -> io::Result<Vec<u8>> {
-    let mut output = Vec::with_capacity(OUTPUT_BYTES);
+/// The last `limit` bytes of the output.
+fn output_tail(reader: &mut dyn BufRead, limit: usize) -> io::Result<Vec<u8>> {
+    let mut output = Vec::with_capacity(limit.min(OUTPUT_BYTES));
     let mut chunk = [0; 8192];
     loop {
         let count = reader.read(&mut chunk)?;
@@ -220,7 +275,7 @@ fn output_tail(reader: &mut dyn BufRead) -> io::Result<Vec<u8>> {
             return Ok(output);
         }
         output.extend_from_slice(&chunk[..count]);
-        let excess = output.len().saturating_sub(OUTPUT_BYTES);
+        let excess = output.len().saturating_sub(limit);
         output.drain(..excess);
     }
 }
@@ -275,6 +330,7 @@ mod tests {
         cwd: &str,
         stdin: Option<&[u8]>,
         _: Duration,
+        limit: usize,
     ) -> Result<(i64, Vec<u8>), ActionError> {
         let bash = argv.iter().position(|arg| arg == "/bin/bash").unwrap();
         let mut child = Command::new(&argv[bash])
@@ -292,7 +348,7 @@ mod tests {
             .write_all(stdin.unwrap_or_default())
             .unwrap();
         let done = child.wait_with_output().unwrap();
-        let kept = output_tail(&mut std::io::Cursor::new(done.stdout)).unwrap();
+        let kept = output_tail(&mut std::io::Cursor::new(done.stdout), limit).unwrap();
         Ok((i64::from(done.status.code().unwrap_or(-1)), kept))
     }
 
@@ -666,5 +722,43 @@ mod tests {
             argv[argv.len() - 2..],
             ["orbit-check", "/etc/profile.d/90-orbit-runtime.sh"]
         );
+    }
+
+    #[test]
+    fn task_check_script_report_round_trips_through_the_instance_and_its_file_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        repository(ws);
+        let script = ws.join("app/monorepo/task-check.sh");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        // Records the report path it was given, writes a setup-failure report there, and exits 2.
+        std::fs::write(
+            &script,
+            "#!/bin/bash\n[ \"$1\" = --report ] || exit 9\nprintf '%s' \"$2\" > \"$(dirname \"$0\")/../../given\"\n\
+             printf '{\"status\":\"setup_failure\",\"exit_code\":2,\"failures\":{\"check\":0,\"setup\":1},\"steps\":[]}' > \"$2\"\n\
+             echo no toolchain; exit 2\n",
+        )
+        .unwrap();
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+        std::fs::write(ws.join(".gitignore"), "given\n").unwrap();
+        git(ws, &["add", "-A"]);
+        git(ws, &["commit", "-qm", "script"]);
+        let head = git(ws, &["rev-parse", "HEAD"]);
+
+        let answer = check(ws, &head, Some("task"), "monorepo/task-check.sh");
+        assert_eq!(answer.exit_code, 2, "{}", answer.output);
+        assert!(answer.report.expect("the report").is_setup_failure(2));
+        let given = std::fs::read_to_string(ws.join("given")).unwrap();
+        assert!(
+            given.starts_with('/') && !given.starts_with(ws.to_str().unwrap()),
+            "{given}"
+        );
+        assert!(!Path::new(&given).exists(), "the report file is removed");
+
+        // Any other command runs as configured, with no report.
+        let other = check(ws, &head, Some("task"), "monorepo/task-check.sh --plan");
+        assert_eq!((other.exit_code, other.report), (9, None));
     }
 }

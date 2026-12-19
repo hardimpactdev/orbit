@@ -26,8 +26,15 @@ fn at(minute: u32) -> DateTime<Utc> {
 }
 
 fn entry(name: &str, built_at: &str) -> Value {
+    entry_with(
+        name,
+        built_at,
+        &sha256_hex(format!("{name}-{built_at}").as_bytes()),
+    )
+}
+
+fn entry_with(name: &str, built_at: &str, sha: &str) -> Value {
     let (_, component, platform) = COMPONENTS.iter().find(|(id, ..)| *id == name).unwrap();
-    let sha = sha256_hex(format!("{name}-{built_at}").as_bytes());
     let mut build = json!({"source_commit": built_at, "run_id": 100, "run_attempt": 1});
     if name == STATION_LINUX {
         build["workflow"] = json!(".github/workflows/station-linux.yml");
@@ -42,10 +49,19 @@ fn entry(name: &str, built_at: &str) -> Value {
 /// A promoted manifest: the Hub, the Linux Technician and Station rebuilt at [`SOURCE`], everything
 /// else carried from [`OLDER`], and the iPhone app pending.
 pub(crate) fn promoted_manifest() -> Vec<u8> {
+    promoted_manifest_with(&[])
+}
+
+/// [`promoted_manifest`] with each `(artifact, built_at, sha256)` entry of `overrides` in place of
+/// its default entry.
+pub(crate) fn promoted_manifest_with(overrides: &[(&str, &str, &str)]) -> Vec<u8> {
     let rebuilt = [HUB, TECHNICIAN_LINUX, STATION_LINUX];
     let artifacts: Map<String, Value> = COMPONENTS
         .iter()
         .map(|(name, ..)| {
+            if let Some((_, built_at, sha)) = overrides.iter().find(|(id, ..)| id == name) {
+                return ((*name).to_owned(), entry_with(name, built_at, sha));
+            }
             let built_at = if rebuilt.contains(name) {
                 SOURCE
             } else {

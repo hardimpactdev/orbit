@@ -28910,9 +28910,11 @@
             "enum": [
               "release_failed",
               "fleet_rollout_failed",
+              "mac_install_failed",
               "rollback",
               "manual_deploy"
-            ]
+            ],
+            "description": "Only `fleet_rollout_failed` clears itself when a newer verified commit arrives. `mac_install_failed` follows a terminal macOS Technician or Station install, signature, receipt or health failure and stays until an operator resumes."
           },
           "since": {
             "type": "string",
@@ -28923,7 +28925,7 @@
               "integer",
               "null"
             ],
-            "description": "Gateway release record ID. Null for a fleet rollout pause."
+            "description": "Gateway release record ID. Null for a fleet rollout or macOS install pause."
           },
           "release": {
             "type": "string",
@@ -28944,6 +28946,10 @@
               "string",
               "null"
             ]
+          },
+          "node": {
+            "type": "string",
+            "description": "The macOS Node whose install failed. Present only for `mac_install_failed`."
           }
         }
       },

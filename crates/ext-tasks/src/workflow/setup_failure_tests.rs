@@ -1,0 +1,248 @@
+//! A setup failure the node's structured `monorepo/task-check.sh` report declares waits in its check for the Gateway to
+//! run it again, without a repair turn, at most `SETUP_FAILURE_RECOVERY_LIMIT` times per delivery; then the task flags
+//! `check_failed`. A raw exit status 2 without a valid report stays an ordinary check failure that spends a repair
+//! attempt.
+
+use laravel::Application;
+use orbit_proto::instance_check::CheckReport;
+
+use super::review_guard_tests::{deliver, flagged, group_task, sha};
+use super::tests::app;
+use super::*;
+
+/// The bounded, redacted report a node sends for a setup failure, read from what the script wrote.
+fn setup_report() -> CheckReport {
+    let raw = json!({
+        "head": sha(1).as_str(),
+        "status": "setup_failure",
+        "exit_code": 2,
+        "failures": {"check": 0, "setup": 1},
+        "steps": [{"group": "task-check", "step": "setup", "result": "failed", "failure": "setup",
+                   "message": "cannot start cargo: GITHUB_TOKEN=ghp_secret"}],
+    });
+    CheckReport::parse(&serde_json::to_vec(&raw).unwrap(), 2).expect("a valid report")
+}
+
+fn setup_failure() -> Checked {
+    Checked {
+        exit_code: 2,
+        output: "task-check: cannot start cargo: GITHUB_TOKEN=ghp_secret".into(),
+        report: Some(setup_report()),
+    }
+}
+
+fn failure(exit_code: i64, output: &str) -> Checked {
+    Checked {
+        exit_code,
+        output: output.into(),
+        report: None,
+    }
+}
+
+/// Settles the pending check under a new Operation as `check_finished` does inside its transaction.
+async fn settle(task: i64, checked: Checked) -> Option<Refusal> {
+    record_check(task, Uuid::new_v4()).await.unwrap();
+    let pending = pending_check(task).await.unwrap().expect("a pending check");
+    let run = task_checks::Run {
+        kind: task_checks::Kind::Command,
+        refusal: None,
+    };
+    Box::pin(tasks::transaction(Box::pin(settle_and_record(
+        task,
+        pending.handoff_id,
+        pending.commit,
+        run,
+        Ok(checked),
+    ))))
+    .await
+    .unwrap()
+}
+
+async fn saved(task: i64) -> Workflow {
+    store::workflow(task).await.unwrap().unwrap()
+}
+
+/// The task's kept checks: status, exit code, failure class, report and summary, oldest first.
+async fn kept(task: i64) -> Vec<(String, Option<i64>, Option<String>, Option<String>, String)> {
+    tasks_store::sql(
+        "SELECT status, exit_code, failure, report, safe_summary FROM task_checks WHERE task_id = ?1 ORDER BY id",
+    )
+    .unwrap()
+    .bind(task)
+    .select()
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| {
+        (
+            row.try_get(0).unwrap(),
+            row.try_get(1).unwrap(),
+            row.try_get(2).unwrap(),
+            row.try_get(3).unwrap(),
+            row.try_get(4).unwrap(),
+        )
+    })
+    .collect()
+}
+
+#[laravel::test(app = app)]
+async fn setup_failure_routes_to_recovery_without_spending_repair_budget(_app: Application) {
+    let group = group_task().await;
+    deliver(group.id, "deliver-1", &sha(1)).await;
+    let handoff = pending_check(group.id).await.unwrap().unwrap().handoff_id;
+
+    let refusal = settle(group.id, setup_failure()).await.expect("a failure");
+    assert_eq!(refusal.code, "tasks.check_failed");
+    let workflow = saved(group.id).await;
+    assert!(
+        matches!(workflow.step, Step::Checking { handoff: h, operation: None, .. } if h == handoff),
+        "the delivery waits in its check: {:?}",
+        workflow.step
+    );
+    assert_eq!(workflow.check_failures, 0, "no repair attempt is spent");
+    assert_eq!(workflow.last_failed_check_commit, None);
+    assert_eq!(
+        workflow.setup_recoveries,
+        Some(SetupRecoveries { handoff, count: 1 })
+    );
+    assert!(flagged(group.id).await.is_none());
+    assert!(awaits_setup_recovery(group.id, handoff).await.unwrap());
+
+    // The check runs again on the same delivery and passes: the reviewer is next, with the repair budget whole.
+    assert!(settle(group.id, failure(0, "ok")).await.is_none());
+    let workflow = saved(group.id).await;
+    assert!(
+        matches!(workflow.step, Step::Agent(_)),
+        "{:?}",
+        workflow.step
+    );
+    assert_eq!(workflow.check_failures, 0);
+}
+
+#[laravel::test(app = app)]
+async fn setup_failure_records_bounded_redacted_observation(_app: Application) {
+    let group = group_task().await;
+    deliver(group.id, "deliver-1", &sha(1)).await;
+    settle(group.id, setup_failure()).await.expect("a failure");
+
+    let rows = kept(group.id).await;
+    let [(status, exit_code, failure, report, summary)] = rows.as_slice() else {
+        panic!("one kept check: {rows:?}");
+    };
+    assert_eq!(
+        (status.as_str(), *exit_code, failure.as_deref()),
+        ("failed", Some(2), Some("setup"))
+    );
+    assert_eq!(
+        summary,
+        "The Project check could not set up: exit code 2, 1 setup and 0 check failures."
+    );
+    let report = report.as_deref().expect("the report is kept");
+    assert!(
+        !report.contains("ghp_secret") && !report.contains("cannot start cargo"),
+        "{report}"
+    );
+    assert!(!summary.contains("ghp_secret"));
+    let kept: CheckReport = serde_json::from_str(report).unwrap();
+    assert_eq!(kept, setup_report());
+}
+
+#[laravel::test(app = app)]
+async fn setup_failure_recovery_cap_flags_attention(_app: Application) {
+    let group = group_task().await;
+    deliver(group.id, "deliver-1", &sha(1)).await;
+    let handoff = pending_check(group.id).await.unwrap().unwrap().handoff_id;
+    for n in 1..=SETUP_FAILURE_RECOVERY_LIMIT {
+        settle(group.id, setup_failure()).await.expect("a failure");
+        assert!(flagged(group.id).await.is_none(), "recovery {n}");
+        assert!(awaits_setup_recovery(group.id, handoff).await.unwrap());
+    }
+    let refusal = settle(group.id, setup_failure()).await.expect("a failure");
+    assert_eq!(refusal.code, "tasks.check_failed");
+    let (reason, message) = flagged(group.id).await.expect("flagged after the cap");
+    assert_eq!(reason, "check_failed");
+    assert!(message.contains("could not set up"), "{message}");
+    assert!(message.contains("3 times in a row"), "{message}");
+    assert!(!message.contains("ghp_secret"));
+    assert!(!awaits_setup_recovery(group.id, handoff).await.unwrap());
+    let workflow = saved(group.id).await;
+    assert_eq!(
+        workflow.check_failures, 0,
+        "still no repair attempt is spent"
+    );
+    assert!(matches!(
+        workflow.step,
+        Step::Checking {
+            operation: None,
+            ..
+        }
+    ));
+    assert_eq!(kept(group.id).await.len(), 3);
+}
+
+#[laravel::test(app = app)]
+async fn setup_failure_raw_exit_2_without_report_stays_check_failure(_app: Application) {
+    let group = group_task().await;
+    deliver(group.id, "deliver-1", &sha(1)).await;
+    // `pytest` and `grep` exit 2 too: without a valid report that is a failed check the implementer repairs.
+    settle(group.id, failure(2, "ERROR: usage"))
+        .await
+        .expect("a failure");
+    let workflow = saved(group.id).await;
+    assert_eq!(workflow.check_failures, 1, "a repair attempt is spent");
+    assert_eq!(workflow.setup_recoveries, None);
+    assert!(matches!(workflow.step, Step::Agent(_)));
+
+    // A report that disagrees with the exit status is no setup failure either.
+    deliver(group.id, "deliver-2", &sha(2)).await;
+    let mut lying = setup_report();
+    lying.exit_code = 1;
+    let result = Checked {
+        exit_code: 2,
+        output: String::new(),
+        report: Some(lying),
+    };
+    settle(group.id, result).await.expect("a failure");
+    assert_eq!(saved(group.id).await.check_failures, 2);
+    let failures: Vec<_> = kept(group.id)
+        .await
+        .into_iter()
+        .map(|(_, code, failure, _, summary)| (code, failure, summary))
+        .collect();
+    assert_eq!(
+        failures,
+        [
+            (
+                Some(2),
+                Some("check".to_owned()),
+                "The Project check exited with code 2.".to_owned()
+            ),
+            (
+                Some(2),
+                Some("check".to_owned()),
+                "The Project check exited with code 2.".to_owned()
+            ),
+        ]
+    );
+}
+
+#[laravel::test(app = app)]
+async fn check_failure_still_spends_three_repair_attempts(_app: Application) {
+    let group = group_task().await;
+    for n in 1..=3_u8 {
+        deliver(group.id, &format!("deliver-{n}"), &sha(n)).await;
+        // A setup failure on the way neither spends an attempt nor resets the count.
+        settle(group.id, setup_failure()).await.expect("a failure");
+        assert_eq!(saved(group.id).await.check_failures, n - 1);
+        settle(group.id, failure(1, "assertion failed"))
+            .await
+            .expect("a failure");
+        assert_eq!(saved(group.id).await.check_failures, n, "attempt {n}");
+        assert!(flagged(group.id).await.is_none(), "attempt {n}");
+    }
+    deliver(group.id, "deliver-4", &sha(4)).await;
+    settle(group.id, failure(1, "assertion failed"))
+        .await
+        .expect("a failure");
+    assert_eq!(flagged(group.id).await.unwrap().0, "check_failed");
+}
