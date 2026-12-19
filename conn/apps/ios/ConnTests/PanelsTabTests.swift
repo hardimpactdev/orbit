@@ -114,6 +114,53 @@ final class PanelsTabTests: XCTestCase {
         XCTAssertEqual(WorkspaceTab.panels.searchPlaceholder, "Search panels")
     }
 
+    func testTaskAgentOpensItsThreadAboveThePanelSoBackReturnsToIt() throws {
+        let panelPath: [WorkspaceRoute] = [.panel("tasks-addon")]
+        let thread = WorkspaceRoute.thread("thread_9f2c-1", scope: "env-task")
+        let pushed = WorkspaceRootView.pushing(thread, onto: panelPath)
+        XCTAssertEqual(pushed, [.panel("tasks-addon"), thread])
+        XCTAssertEqual(Array(pushed.dropLast()), panelPath, "Back pops to the same panel")
+        XCTAssertEqual(WorkspaceRootView.pushing(thread, onto: pushed), pushed, "a repeated tap pushes nothing more")
+        let decoded = try JSONDecoder().decode([WorkspaceRoute].self, from: JSONEncoder().encode(pushed))
+        XCTAssertEqual(decoded, pushed, "the restored stack keeps the panel beneath the thread")
+    }
+
+    func testTaskAgentOpensOnlyOnTheStoreThatHoldsItsEnvironment() {
+        let primary: (environmentId: String?, fleetID: String?) = ("env-primary", "fleet-primary")
+        let linked: [String: (environmentId: String?, fleetID: String?)] = [
+            "env-task": ("env-task", "fleet-task"),
+            "scope-b": ("env-b", "fleet-b"),
+            "scope-pending": (nil, "fleet-pending"),
+        ]
+        func scope(_ id: String) -> String? { WorkspaceRootView.linkScope(for: id, primary: primary, linked: linked) }
+        XCTAssertEqual(scope("env-primary"), "")
+        XCTAssertEqual(scope("fleet-primary"), "")
+        XCTAssertEqual(scope("env-task"), "env-task")
+        XCTAssertEqual(scope("fleet-task"), "env-task")
+        XCTAssertEqual(scope("env-b"), "scope-b")
+        XCTAssertEqual(scope("fleet-pending"), "scope-pending")
+        XCTAssertNil(scope("env-asleep"), "an environment no store holds is never guessed")
+        XCTAssertNil(WorkspaceRootView.linkScope(for: "env-1", primary: (nil, nil), linked: [:]))
+    }
+
+    func testPanelsModelAuthorizesHostActionsThroughItsAuthorizer() async throws {
+        let actions = PanelHostActionRecorder()
+        let model = PanelsModel(loader: { nil }, send: { _ in throw FfiPanelBridgeError.Closed }, authorizeHostAction: actions.authorize)
+        let request = FfiPanelHostActionRequest(
+            registrationId: "tasks", profileId: 42, route: "https://tasks.orbit/app", committedOrigin: "https://tasks.orbit",
+            action: .openTaskAgent(environmentId: "env-1", threadId: "t-1", taskId: 7, agentLabel: nil)
+        )
+        try await model.authorizeHostAction(request)
+        XCTAssertEqual(actions.requests, [request])
+        actions.fail(with: .NotRegistered)
+        do {
+            try await model.authorizeHostAction(request)
+            XCTFail("a refused action was authorized")
+        } catch FfiPanelBridgeError.NotRegistered {
+            // Refused as Rust refused it.
+        }
+    }
+
     func testRegistrationChangeProfileChangeAndTeardownRevokeTheBridge() {
         let host = PanelWebHost(send: { _ in throw FfiPanelBridgeError.Closed })
         let tasks = Self.panel("tasks", url: "https://localhost:1/app")
