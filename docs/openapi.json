@@ -3730,6 +3730,32 @@
                       }
                     ],
                     "description": "Optional. The Project's first icon, which answers with `icon_revision` 1. `null` or omitted means none. A retry with another icon is `409 project.identity_conflict`."
+                  },
+                  "external_domains": {
+                    "type": "array",
+                    "maxItems": 100,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 253
+                    },
+                    "description": "External website hostnames whose annotation captures belong to the Project, matched exactly: no wildcard or suffix rule. Each is a hostname of at least two DNS labels (ASCII; send an internationalized name in its punycode `xn--` form) with no scheme, credentials, port, path, query, fragment or trailing dot, and not an IP address. Stored lowercase, sorted, each once. Another Project may declare the same hostname; annotation target resolution then answers `ambiguous`. Optional; omitted means none. Each refused value is reported under `external_domains.<index>`. A retry with other values is `409 project.identity_conflict`.",
+                    "example": [
+                      "shop.example.com"
+                    ]
+                  },
+                  "app_bundle_ids": {
+                    "type": "array",
+                    "maxItems": 100,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 255
+                    },
+                    "description": "Native application bundle IDs whose annotation captures belong to the Project, matched exactly: a reverse-DNS identifier of at least two dot-separated segments of ASCII letters, digits and hyphens, at most 255 bytes, with no wildcard. Stored lowercase, sorted, each once. Another Project may declare the same bundle ID; annotation target resolution then answers `ambiguous`. Optional; omitted means none. Each refused value is reported under `app_bundle_ids.<index>`. A retry with other values is `409 project.identity_conflict`.",
+                    "example": [
+                      "com.acme.shop"
+                    ]
                   }
                 }
               }
@@ -4052,6 +4078,26 @@
                     "type": "integer",
                     "minimum": 0,
                     "description": "Required with `icon`, and refused without it: the `icon_revision` the client last read. A stale revision is `409 project.icon_revision_conflict`, even when the icon sent matches the stored one; the error's `details.icon_revision` is the current revision. The icon and the update's other fields change together or not at all."
+                  },
+                  "external_domains": {
+                    "type": "array",
+                    "maxItems": 100,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 253
+                    },
+                    "description": "External website hostnames whose annotation captures belong to the Project, matched exactly: no wildcard or suffix rule. Each is a hostname of at least two DNS labels (ASCII; send an internationalized name in its punycode `xn--` form) with no scheme, credentials, port, path, query, fragment or trailing dot, and not an IP address. Stored lowercase, sorted, each once. Another Project may declare the same hostname; annotation target resolution then answers `ambiguous`. Replaces the stored list; `[]` clears it and omitting it keeps it. Each refused value is reported under `external_domains.<index>`. Not accepted with a generic Project's conversion."
+                  },
+                  "app_bundle_ids": {
+                    "type": "array",
+                    "maxItems": 100,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 255
+                    },
+                    "description": "Native application bundle IDs whose annotation captures belong to the Project, matched exactly: a reverse-DNS identifier of at least two dot-separated segments of ASCII letters, digits and hyphens, at most 255 bytes, with no wildcard. Stored lowercase, sorted, each once. Another Project may declare the same bundle ID; annotation target resolution then answers `ambiguous`. Replaces the stored list; `[]` clears it and omitting it keeps it. Each refused value is reported under `app_bundle_ids.<index>`. Not accepted with a generic Project's conversion."
                   }
                 }
               }
@@ -29671,6 +29717,8 @@
           "mail",
           "icon",
           "icon_revision",
+          "external_domains",
+          "app_bundle_ids",
           "created_at",
           "updated_at"
         ],
@@ -29794,6 +29842,26 @@
             "type": "integer",
             "minimum": 0,
             "description": "How many icon changes the Project has accepted, clears included; 0 for a Project that never had one. Send it as `expected_icon_revision` with an icon change."
+          },
+          "external_domains": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "External website hostnames whose annotation captures belong to the Project, matched exactly: no wildcard or suffix rule. Each is a hostname of at least two DNS labels (ASCII; send an internationalized name in its punycode `xn--` form) with no scheme, credentials, port, path, query, fragment or trailing dot, and not an IP address. Stored lowercase, sorted, each once. Another Project may declare the same hostname; annotation target resolution then answers `ambiguous`. Empty when the Project declares none.",
+            "example": [
+              "shop.example.com"
+            ]
+          },
+          "app_bundle_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Native application bundle IDs whose annotation captures belong to the Project, matched exactly: a reverse-DNS identifier of at least two dot-separated segments of ASCII letters, digits and hyphens, at most 255 bytes, with no wildcard. Stored lowercase, sorted, each once. Another Project may declare the same bundle ID; annotation target resolution then answers `ambiguous`. Empty when the Project declares none.",
+            "example": [
+              "com.acme.shop"
+            ]
           }
         }
       },

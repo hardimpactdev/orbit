@@ -1031,6 +1031,8 @@ mod tests {
             "ALTER TABLE projects DROP COLUMN pr_actor".to_owned(),
             "ALTER TABLE projects DROP COLUMN icon_revision".to_owned(),
             "ALTER TABLE projects DROP COLUMN icon".to_owned(),
+            "DROP TABLE project_external_domains".to_owned(),
+            "DROP TABLE project_app_bundle_ids".to_owned(),
             "ALTER TABLE nodes DROP COLUMN dns_server_override".to_owned(),
             "ALTER TABLE vpn DROP COLUMN dns_applied".to_owned(),
             "ALTER TABLE github_app DROP COLUMN webhook_domain".to_owned(),
@@ -1585,6 +1587,10 @@ mod tests {
                 "ALTER TABLE projects DROP COLUMN icon_revision",
                 "ALTER TABLE projects DROP COLUMN icon",
                 "DELETE FROM migrations WHERE migration = '2026_12_18_090000_project_icons'",
+                // A Gateway from before Project target metadata: no external domain or bundle ID tables.
+                "DROP TABLE project_external_domains",
+                "DROP TABLE project_app_bundle_ids",
+                "DELETE FROM migrations WHERE migration = '2026_12_19_000000_project_target_metadata'",
                 "DROP TABLE ai_router_instance_credentials",
                 "DELETE FROM migrations WHERE migration = '2026_12_18_000000_ai_router_instance_credentials'",
                 "UPDATE migrations SET batch = 42 WHERE migration = '2026_12_07_000000_schema'",
@@ -1604,6 +1610,22 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(icon, Some(true));
+            // A Project from before target metadata declares none, and takes values once migrated.
+            let id = db::sql("SELECT id FROM projects WHERE slug = 'existing'")
+                .unwrap()
+                .scalar::<i64>()
+                .await
+                .unwrap()
+                .unwrap();
+            let target = db::projects::ProjectTarget::ExternalDomain;
+            assert!(db::projects::projects_with_target(target, "existing.example.com").await.unwrap().is_empty());
+            db::projects::set_project_targets(id, target, &["existing.example.com".to_owned()])
+                .await
+                .unwrap();
+            assert_eq!(
+                db::projects::projects_with_target(target, "existing.example.com").await.unwrap(),
+                [id]
+            );
             let initial = db::sql("SELECT enabled FROM gateway_release_automation WHERE id = 1")
                 .unwrap()
                 .scalar::<i64>()

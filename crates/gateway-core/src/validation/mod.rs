@@ -1,6 +1,7 @@
 pub mod domain;
 pub mod instance;
 pub mod process;
+pub mod project_target;
 pub mod schedule;
 pub mod steps;
 
