@@ -25,7 +25,9 @@
 # the empty-body compatibility and the safety wake's timeout are proven in crates/ext-tasks against a fake Host
 # (`task_teardown_safety`). A Backlog draft's private source link refused for a caller without Gateway access, read
 # back as null by one, and the whole draft rolled back when its record fails are proven in crates/ext-tasks against a
-# fake Host (`brief::draft::tests`), since every proof caller holds Gateway access; concurrent retries of one
+# fake Host (`brief::draft::tests`), since every proof caller holds Gateway access; a Save and start that fails to record
+# its start rolling back, and its pending start left in backlog by a Gateway restart, are proven there and in
+# `workflow::durable_start_tests`; concurrent retries of one
 # `submission_id` are proven in crates/gateway (`a_backlog_draft_keeps_its_provenance_and_answers_its_retries_once`).
 command: task:create
 commands:
@@ -382,6 +384,125 @@ cases:
                 json:
                   - {path: data, type: array, len: 1}
                   - {path: data.0.id, equals: "${draft_id}"}
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${draft_id}/cancel"
+              expect:
+                status: 202
+                operation:
+                  - {path: kind, equals: tasks.cancel}
+                  - {path: status, equals: succeeded}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${draft_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: cancelled}
+
+  - id: backlog-save-and-start-records-the-start-in-backlog-once
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "POST /api/v1/tasks with start: true and a submission_id answers 201 with the task in backlog, ready_at null and start_requested_at set"
+      - "Save, then Save and start of the same submission_id answer the same task; a retry of either creates nothing and keeps the first start_requested_at"
+      - "start: true without a submission_id is refused with 422 validation_failed"
+      - "a saved-and-started backlog task has no Instance and is not started"
+    summary: Save a Backlog draft, then Save and start it under the same submission ID, and retry both without a second task or a start.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, slug: proof-tasks-save-start}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: tasks
+              body:
+                project_id: "${proj.id}"
+                title: Proof Save and start
+                brief: Draft.
+                submission_id: 4f2a9c1e-6b3d-4e8f-a7c5-1d2e3f4a5b6c
+                base_ref: main
+                base_commit: 0123456789abcdef0123456789abcdef01234567
+              save:
+                data.id: draft_id
+              expect:
+                status: 201
+                request: none
+                json:
+                  - {path: data.status, equals: backlog}
+                  - {path: data.start_requested_at, is_null: true}
+          - api:
+              method: POST
+              path: tasks
+              body:
+                project_id: "${proj.id}"
+                title: Proof Save and start
+                brief: Draft.
+                submission_id: 4f2a9c1e-6b3d-4e8f-a7c5-1d2e3f4a5b6c
+                base_ref: main
+                base_commit: 0123456789abcdef0123456789abcdef01234567
+                start: true
+              save:
+                data.start_requested_at: requested_at
+              expect:
+                status: 201
+                request: none
+                json:
+                  - {path: data.id, equals: "${draft_id}"}
+                  - {path: data.status, equals: backlog}
+                  - {path: data.ready_at, is_null: true}
+                  - {path: data.start_requested_at, not_null: true}
+          - api:
+              method: POST
+              path: tasks
+              body:
+                project_id: "${proj.id}"
+                title: Proof Save and start
+                brief: Draft.
+                submission_id: 4f2a9c1e-6b3d-4e8f-a7c5-1d2e3f4a5b6c
+                base_ref: main
+                base_commit: 0123456789abcdef0123456789abcdef01234567
+              expect:
+                status: 201
+                request: none
+                json:
+                  - {path: data.id, equals: "${draft_id}"}
+                  - {path: data.start_requested_at, equals: "${requested_at}"}
+          - api:
+              method: POST
+              path: tasks
+              body:
+                project_id: "${proj.id}"
+                title: Unkeyed Save and start
+                brief: Draft.
+                start: true
+              expect: {status: 422, code: validation_failed, request: none}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${draft_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: backlog}
+                  - {path: data.ready_at, is_null: true}
+                  - {path: data.instance_id, is_null: true}
+                  - {path: data.start_requested_at, equals: "${requested_at}"}
+          - api:
+              method: GET
+              path: tasks
+              query: {project_id: "${proj.id}"}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, type: array, len: 1}
       - act:
           - api:
               method: POST

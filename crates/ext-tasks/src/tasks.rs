@@ -206,6 +206,7 @@ async fn task_view(
         "project": project_view(project.as_ref(), r.project_id),
         "instance_id": instance,
         "start_waiting": start_waiting,
+        "start_requested_at": time(binding.as_ref().and_then(|i| i.requested_at)),
         "title": r.title,
         "brief": r.brief,
         "status": status,
@@ -652,6 +653,7 @@ pub(crate) async fn create(by: Option<Reader<'_>>, body: &Value) -> Result<Value
             "deliverables",
             "subtasks",
             "submission_id",
+            "start",
             "repo",
             "base_ref",
             "base_commit",
@@ -746,6 +748,10 @@ pub(crate) async fn create(by: Option<Reader<'_>>, body: &Value) -> Result<Value
             && let Some(submission) = draft.submission
             && let Some(task) = draft::replay(scope, submission, &draft.fingerprint).await?
         {
+            // A retry, or Save followed by Save and start: the same task, with its start recorded once.
+            if draft.start && draft::start(task).await? {
+                publish(UPDATED, task).await?;
+            }
             return created(task).await;
         }
         let id = create_group(NewTaskGroup {
@@ -766,6 +772,9 @@ pub(crate) async fn create(by: Option<Reader<'_>>, body: &Value) -> Result<Value
             return show(id).await;
         };
         draft::record(id, scope.as_deref().unwrap_or_default(), draft, Utc::now()).await?;
+        if draft.start {
+            draft::start(id).await?;
+        }
         created(id).await
     })
     .await

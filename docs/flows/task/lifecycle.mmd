@@ -24,6 +24,7 @@ sequenceDiagram
   %%> Request:
   %%> - a body with `project_id`, `title`, `brief`, optional `mode` (`automated` default or `interactive`), optional `runner`, and either the task's own `deliverables` or a list of `subtasks` (`automated` only); `status` is `backlog` (the default) or `todo`
   %%> - a Backlog draft adds an optional caller-scoped `submission_id` (a non-nil UUID) and provenance: `repo`, `base_ref` with its full `base_commit`, `excluded_changes`, and `source_link`, a private opaque reference with no credentials or transcript text
+  %%> - Save and start adds `start: true` to a draft with a `submission_id`
   %%> - MCP: `tools/call` `task-create`
   Note over G: Check the task<br/>Project · GitHub App · todo contract
   %%> Checks:
@@ -31,17 +32,20 @@ sequenceDiagram
   %%> - a task created in `todo` must already meet the todo brief contract (see `task/update`)
   %%> - a draft is saved in `backlog` only (`422 validation_failed` for `todo`), even when its `todo_readiness` is not ready; its own deliverables and subtasks still exclude each other, and nothing starts it
   %%> - a draft's `repo` must be the Project's GitHub repository (`422 tasks.repository_mismatch`), and a draft with a `source_link` needs Gateway access (`403 node_access.required`), so a task instance cannot submit one
-  %%> - the same caller's earlier `submission_id` with the same normalized request answers the task it created, with `201`, and records nothing; with another request it is refused `409 tasks.submission_conflict`
+  %%> - the same caller's earlier `submission_id` with the same normalized request answers the task it created, with `201`, and records nothing new; with another request it is refused `409 tasks.submission_conflict`. `start` is not part of that request, so Save and Save and start of one `submission_id` answer the same task
+  %%> - `start: true` without a `submission_id` is refused `422 validation_failed`
   alt refused
     G--xC: Error reply<br/>403 · 409 · 422
   else created
     G->>D: Record the task and its subtasks<br/>backlog or todo · subtasks todo
     %%> What it records:
     %%> - in the same transaction, a draft's provenance and its submission keyed by caller, `submission_id` and request fingerprint; a refusal or failure records none of them. `base_ref` and `base_commit` are provenance only and pin no checkout
+    %%> - Save and start, in the same transaction: the task's reserved Instance name (`task_instances`) and `start_requested_at`, also on the task an earlier Save of the same `submission_id` created while it is still in `backlog`. The task stays in `backlog` with no `ready_at`; no resume or Gateway restart selects a `backlog` task, so its start waits for its brief review and the move to `todo`
     G-->>C: 201 Created<br/>status · todo_readiness
     %%> Result:
     %%> - a `backlog` task shows `todo_readiness`: whether it can move to `todo` and each issue that stops it
     %%> - `provenance` shows a draft's recorded provenance; reads show its `source_link` only to a caller with Gateway access
+    %%> - `start_requested_at` shows a requested start that has not gone through or failed for good, such as a Save and start waiting in `backlog`
   end
   opt read a task or list tasks
     C->>G: task:show or task:list<br/>GET · same Gateway access as start, complete and cancel
