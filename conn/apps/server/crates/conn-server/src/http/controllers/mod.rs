@@ -56,7 +56,6 @@ pub(crate) fn is_registered_path(path: &str) -> bool {
         | "/api/auth/session"
         | "/oauth/token"
         | "/api/auth/websocket-ticket"
-        | "/api/auth/pairing-token"
         | "/api/auth/pairing-links/revoke"
         | "/api/auth/clients"
         | "/api/auth/clients/revoke"
@@ -111,9 +110,6 @@ pub fn register_routes(routing: &mut laravel::routing::Routing) {
             route.post("/oauth/token", auth::token);
             route.post("/api/auth/websocket-ticket", auth::ticket);
             route.post("/api/auth/websocket-ticket/{use}", auth::ticket_for);
-            route
-                .post("/api/auth/pairing-token", auth::pairing_token)
-                .middleware(require_scope("access:write"));
             route
                 .post("/api/auth/pairing-links/revoke", auth::revoke_pairing_link)
                 .middleware(require_scope("access:write"));
