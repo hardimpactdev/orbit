@@ -30,8 +30,9 @@ pub use conn_orbit::{
     ProfileDeviceSection, ProfileError, ProfilePanelsSection, ProfileResult,
     ProfileThemeAppearance, ProfileThemeSlot, ProfileThemeSlots, ProjectIconFace,
     ProjectIdentityCache, PullRequestState, PullRequestViewKind, PullRequestViewQuery,
-    PullRequestsListQuery, SectionMeta, SectionPatch, TaskDetail, TaskInsights, TaskInsightsQuery,
-    TaskLane, TaskSummary, TasksError, TasksErrorReason, TasksFollower, TasksInvalidation,
+    PullRequestsListQuery, SectionMeta, SectionPatch, TaskDetail, TaskDraftSubmission,
+    TaskInsights, TaskInsightsQuery, TaskLane, TaskReadinessIssue, TaskRunner, TaskSubmitError,
+    TaskSummary, TaskTodoReadiness, TasksError, TasksErrorReason, TasksFollower, TasksInvalidation,
     TasksListQuery, TasksLiveStatus, TasksPage, TasksResult, ThemeSlotSource, agent_links, board,
     client, decode_instance_routes, decode_panels, decode_projects, detail, documents,
     extract_section, find_project, find_project_by_name, find_project_by_slug, fixtures, fleet,
@@ -43,3 +44,41 @@ pub use conn_orbit::{
 };
 pub use linked_store::{LinkedEnvironmentSettings, LinkedStore, ShellStamp};
 pub use storage::{CachedOrbitSession, OrbitSessionStore, OrbitSyncSnapshot};
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        TaskDraftSubmission, TaskReadinessIssue, TaskRunner, TaskSubmitError, TaskTodoReadiness,
+    };
+
+    /// The Mac brief card submits through these paths: they name `conn-orbit`'s own types.
+    #[test]
+    fn submission_types_are_re_exported() {
+        let draft = TaskDraftSubmission {
+            project_id: 78,
+            title: "Title".to_owned(),
+            brief: "Brief".to_owned(),
+            runner: Some(TaskRunner {
+                node: "nick".to_owned(),
+                vm_template: "nick-vm".to_owned(),
+            }),
+            ..TaskDraftSubmission::default()
+        };
+        let same: conn_orbit::TaskDraftSubmission = draft.clone();
+        assert_eq!(same, draft);
+        assert!(
+            TaskSubmitError::Unreachable {
+                message: String::new()
+            }
+            .is_retryable()
+        );
+        let readiness = TaskTodoReadiness {
+            ready: false,
+            issues: vec![TaskReadinessIssue {
+                code: "brief.proof".to_owned(),
+                message: "Add a Proof step.".to_owned(),
+            }],
+        };
+        assert_eq!(readiness.issues.len(), 1);
+    }
+}

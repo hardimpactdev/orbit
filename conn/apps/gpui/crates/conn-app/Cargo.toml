@@ -56,6 +56,8 @@ tokio.workspace = true
 # The hosted panel preview probe opens Vite's HMR WebSocket (`app/panel_route.rs`).
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 url.workspace = true
+# Brief proposal submissions mint one `submission_id` per draft (`app/brief_submit.rs`).
+uuid = { version = "=1.18.1", features = ["v4", "serde"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Tag each window's CAMetalLayer as sRGB (`colour_space.rs`), matching
@@ -83,7 +85,6 @@ conn-state-testkit.workspace = true
 conn-ui = { workspace = true, features = ["test-support"] }
 conn-ws.workspace = true
 gpui-kit = { workspace = true, features = ["test-support"] }
-uuid = { version = "=1.18.1", features = ["v4", "serde"] }
 
 # The `#[ignore]`d screenshot tests build their own text system: libtest runs a test off the main
 # thread, and `current_platform(true)` needs the main thread on macOS.

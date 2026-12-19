@@ -27,6 +27,7 @@ mod auth_rejection_tests;
 #[cfg(feature = "automation")]
 mod automation_hooks;
 mod branches;
+mod brief_submit;
 mod chat_file_links;
 mod child_approvals;
 mod connection;
@@ -430,6 +431,8 @@ pub(crate) struct ConnApp {
     orbit_tasks: std::sync::Arc<crate::orbit_tasks::OrbitTasksRuntime>,
     /// Orbit task previews being opened in a Browser tab.
     task_previews: preview::TaskPreviews,
+    /// Brief proposal submissions (Save draft, Save and start), in memory only.
+    brief_submissions: brief_submit::BriefSubmissions,
     /// Task previews offered to hosted web panels, and the panel routes tasks claimed.
     panel_routes: panel_route::HostedPanelRoutes,
     right_panel_add_menu_open: bool,
@@ -866,6 +869,17 @@ impl ConnApp {
                 crate::chat::ChatEvent::OpenTask { task_id } => {
                     app.open_task_in_panel(*task_id, cx);
                 }
+                crate::chat::ChatEvent::SubmitBrief {
+                    thread_id,
+                    item,
+                    start,
+                } => app.submit_brief(thread_id, item, *start, cx),
+                crate::chat::ChatEvent::DiscardBriefSubmission { thread_id, item } => {
+                    app.discard_brief_submission(thread_id, item, cx);
+                }
+                crate::chat::ChatEvent::OpenBriefSource { thread_id, item } => {
+                    app.open_brief_source(thread_id, item, cx);
+                }
                 crate::chat::ChatEvent::OpenThread {
                     thread_id,
                     environment_id,
@@ -1205,6 +1219,7 @@ impl ConnApp {
             offline_demo,
             orbit_tasks,
             task_previews: preview::TaskPreviews::default(),
+            brief_submissions: brief_submit::BriefSubmissions::default(),
             panel_routes: panel_route::HostedPanelRoutes::default(),
             right_panel_add_menu_open: false,
             right_panel_maximized: false,

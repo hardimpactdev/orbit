@@ -435,6 +435,8 @@ impl ConnApp {
                 self.orbit.status = crate::orbit_sync::OrbitSyncStatus::Offline(err.to_string());
             }
         }
+        // Another profile, Hub or account hides the brief submissions made under the old one.
+        self.push_brief_submissions(cx);
         self.refresh_settings_orbit_info(cx);
         cx.notify();
     }

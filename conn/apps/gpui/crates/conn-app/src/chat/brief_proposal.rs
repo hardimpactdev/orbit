@@ -13,6 +13,13 @@
 //! - The confirmed `base_ref` and full `base_commit` always show as proposed. An edit never
 //!   changes them, so a branch that moves later never replaces the confirmed base.
 //! - A read-only chat (a task agent's page) shows the proposal without Edit.
+//! - Save draft and Save and start belong to [`crate::app::ConnApp`]: it owns the Orbit client,
+//!   the in-memory submission store and the account guard, and pushes each step back with
+//!   [`ChatView::set_brief_submissions`]. The card only draws that state and emits
+//!   [`super::ChatEvent::SubmitBrief`], [`super::ChatEvent::DiscardBriefSubmission`],
+//!   [`super::ChatEvent::OpenTask`] and [`super::ChatEvent::OpenBriefSource`].
+//! - A request in flight, a request without an answer, and a saved task lock the editor: the
+//!   card then shows exactly the draft that was sent.
 
 use std::collections::HashMap;
 use std::hash::{Hash as _, Hasher as _};
@@ -21,6 +28,7 @@ use conn_contract::brief_proposal::{
     Deliverable, FieldError, FileChange, Guardrail, GuardrailKind, OrbitTaskBriefProposal,
     Readiness,
 };
+use conn_desktop::orbit::{TaskDraftSubmission, TaskSubmitError, TaskSummary, TaskTodoReadiness};
 use conn_state::{ThreadState, TimelineEntry};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::{
@@ -34,12 +42,169 @@ use super::card_face::{
     card_header, card_shell,
 };
 use super::color::{hsla, hsla_alpha, prose_foreground};
-use super::{ChatView, icons, markdown};
+use super::{ChatEvent, ChatView, icons, markdown};
 use crate::a11y::ConnA11yExt as _;
 use crate::theme::MONO_FONT;
 
 /// An edit's key: the thread, then the proposal's tool item.
-pub(super) type BriefKey = (String, String);
+pub(crate) type BriefKey = (String, String);
+
+/// The longest `source_link` sent, in bytes.
+const SOURCE_LINK_MAX: usize = 200;
+
+/// The private source reference of a draft proposed in `thread_id` on `environment_id`:
+/// `orbit://thread/<env>/<thread>`. `None` without an environment, or when the link would be
+/// longer than [`SOURCE_LINK_MAX`] or hold anything but `[A-Za-z0-9._~:/-]`.
+pub(crate) fn source_link(environment_id: Option<&str>, thread_id: &str) -> Option<String> {
+    let environment = environment_id.filter(|e| !e.is_empty())?;
+    if thread_id.is_empty() {
+        return None;
+    }
+    let link = conn_desktop::control::format_thread_link(environment, thread_id);
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || b"._~:/-".contains(&b);
+    (link.len() <= SOURCE_LINK_MAX && link.bytes().all(allowed)).then_some(link)
+}
+
+/// The `task:create` draft of a validated `proposal`: its Project id, title and rendered brief,
+/// a Backlog status, the confirmed base and excluded changes, `submission_id` and
+/// `source_link`. Nothing else of the thread goes in. `Err` names each missing required field.
+pub(crate) fn draft_submission(
+    proposal: &OrbitTaskBriefProposal,
+    submission_id: &str,
+    source_link: Option<String>,
+) -> Result<TaskDraftSubmission, Vec<String>> {
+    let mut missing = Vec::new();
+    let project_id = u64::try_from(proposal.project.id).ok().filter(|id| *id > 0);
+    if project_id.is_none() {
+        missing.push("project_id: must be a Project id, a whole number from 1".to_owned());
+    }
+    let title = proposal.title.trim();
+    if title.is_empty() {
+        missing.push("title: is required".to_owned());
+    }
+    let brief = proposal.render_brief();
+    if brief.trim().is_empty() {
+        missing.push("brief: is required".to_owned());
+    }
+    let (Some(project_id), true) = (project_id, missing.is_empty()) else {
+        return Err(missing);
+    };
+    Ok(TaskDraftSubmission {
+        project_id,
+        title: title.to_owned(),
+        brief,
+        status: Some("backlog".to_owned()),
+        issue: None,
+        mode: None,
+        runner: None,
+        submission_id: Some(submission_id.to_owned()),
+        repo: Some(proposal.repo.clone()),
+        base_ref: Some(proposal.base_ref.clone()),
+        base_commit: Some(proposal.base_commit.clone()),
+        excluded_changes: Some(proposal.excluded_changes.clone()),
+        source_link,
+    })
+}
+
+/// The task Hub saved for a proposal, as its `task:create` answer reported it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SavedBriefTask {
+    pub(crate) id: i64,
+    /// Hub's status, such as `Backlog`.
+    pub(crate) status: String,
+    /// Hub's own todo readiness, apart from the editor's checks. `None` from an older Hub.
+    pub(crate) todo_readiness: Option<TaskTodoReadiness>,
+    /// Why a requested start waits, such as a queued VM.
+    pub(crate) start_waiting: Option<String>,
+    /// Save and start went through: `start_requested_at` is set.
+    pub(crate) start_requested: bool,
+}
+
+impl SavedBriefTask {
+    pub(crate) fn of(task: &TaskSummary) -> Self {
+        let raw = task.status.as_str().replace('_', " ");
+        let mut chars = raw.chars();
+        let status = chars
+            .next()
+            .map(|first| first.to_uppercase().chain(chars).collect())
+            .unwrap_or_default();
+        Self {
+            id: task.id,
+            status,
+            todo_readiness: task.todo_readiness.clone(),
+            start_waiting: task.start_waiting.as_ref().map(|w| w.message.clone()),
+            start_requested: task.start_requested_at.is_some(),
+        }
+    }
+}
+
+/// Where the latest submission of a proposal stands.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum BriefSubmitStatus {
+    #[default]
+    Idle,
+    /// A request is on its way; `start` for Save and start.
+    InFlight { start: bool },
+    /// No answer: the draft may be saved. Only Retry (the same request) or Discard follow.
+    Unreachable { start: bool, message: String },
+    /// Hub's definitive refusal. Nothing changed, so the editor stays open.
+    Refused(TaskSubmitError),
+}
+
+/// What [`crate::app::ConnApp`] tells the card about one proposal's submission.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BriefSubmissionView {
+    pub(crate) saved: Option<SavedBriefTask>,
+    pub(crate) status: BriefSubmitStatus,
+    /// The sent draft names its source thread, so the saved card can open it.
+    pub(crate) has_source: bool,
+}
+
+impl BriefSubmissionView {
+    /// The editor is read-only: a request is out, went unanswered, or saved a task.
+    pub(crate) fn locks_editor(&self) -> bool {
+        self.saved.is_some()
+            || matches!(
+                self.status,
+                BriefSubmitStatus::InFlight { .. } | BriefSubmitStatus::Unreachable { .. }
+            )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_flight(&self) -> bool {
+        matches!(self.status, BriefSubmitStatus::InFlight { .. })
+    }
+
+    /// Save draft is offered: nothing saved yet and no request out or unanswered.
+    fn offers_save(&self) -> bool {
+        self.saved.is_none()
+            && matches!(
+                self.status,
+                BriefSubmitStatus::Idle | BriefSubmitStatus::Refused(_)
+            )
+    }
+
+    /// Save and start is offered: as Save draft, or a saved draft whose start was not asked.
+    fn offers_start(&self) -> bool {
+        match &self.saved {
+            Some(saved) => {
+                !saved.start_requested
+                    && matches!(
+                        self.status,
+                        BriefSubmitStatus::Idle | BriefSubmitStatus::Refused(_)
+                    )
+            }
+            None => self.offers_save(),
+        }
+    }
+}
+
+/// What a submission reads from the chat: the validated draft and the chat's environment.
+#[derive(Clone, Debug)]
+pub(crate) struct BriefSubmitInput {
+    pub(crate) proposal: OrbitTaskBriefProposal,
+    pub(crate) environment_id: Option<String>,
+}
 
 /// The guardrail kinds in the order an editor line may name them.
 const GUARDRAIL_KINDS: [GuardrailKind; 4] = [
@@ -228,6 +393,12 @@ pub(crate) struct BriefCardModel {
     pub(crate) editing: bool,
     /// The chat is read-only: no Edit.
     pub(crate) read_only: bool,
+    /// The submission [`crate::app::ConnApp`] pushed for this proposal.
+    pub(crate) submission: BriefSubmissionView,
+    /// The editor is read-only (see [`BriefSubmissionView::locks_editor`]).
+    pub(crate) locked: bool,
+    pub(crate) can_save_draft: bool,
+    pub(crate) can_save_and_start: bool,
 }
 
 impl BriefCardModel {
@@ -267,7 +438,21 @@ impl BriefCardModel {
             edited: false,
             editing: false,
             read_only: false,
+            submission: BriefSubmissionView::default(),
+            locked: false,
+            can_save_draft: false,
+            can_save_and_start: false,
         }
+    }
+
+    /// Settles which submit actions the card offers, after the edit and submission are known.
+    /// Never with local errors, missing required fields, a read-only chat or a request out.
+    fn settle_actions(&mut self, required_ok: bool) {
+        self.locked = self.submission.locks_editor();
+        let replay = self.submission.saved.is_some();
+        let local_ok = !self.read_only && (replay || (self.errors.is_empty() && required_ok));
+        self.can_save_draft = local_ok && self.submission.offers_save();
+        self.can_save_and_start = local_ok && self.submission.offers_start();
     }
 
     /// Every piece of text the card can show, for tests that check what reaches the preview.
@@ -293,6 +478,11 @@ impl BriefCardModel {
         }
         out.extend(self.readiness.issues.iter().map(|i| i.message.clone()));
         out.extend(self.errors.iter().cloned());
+        out.extend(
+            submission_lines(&self.submission)
+                .into_iter()
+                .map(|(_, t)| t),
+        );
         out
     }
 }
@@ -409,6 +599,9 @@ impl ChatView {
                 if let Some(edit) = self.brief_edit(id) {
                     edit.fingerprint().hash(&mut hasher);
                 }
+                if let Some(submission) = self.brief_submission(id) {
+                    format!("{submission:?}").hash(&mut hasher);
+                }
                 (id.clone(), hasher.finish())
             })
             .collect()
@@ -427,24 +620,89 @@ impl ChatView {
     pub(crate) fn brief_card_model(&self, item: &str) -> Option<BriefCardModel> {
         let proposal = self.brief_proposals.get(item)?;
         let edit = self.brief_edit(item).filter(|e| &e.original == proposal);
-        let mut model = BriefCardModel::new(edit.map_or(proposal, |e| &e.last_valid));
+        let shown = edit.map_or(proposal, |e| &e.last_valid);
+        let mut model = BriefCardModel::new(shown);
         model.read_only = self.read_only;
+        model.submission = self.brief_submission(item).cloned().unwrap_or_default();
         if let Some(edit) = edit {
             model.edited = edit.last_valid != *proposal || !edit.errors.is_empty();
-            model.editing = edit.open && !self.read_only;
+            model.editing = edit.open && !self.read_only && !model.submission.locks_editor();
             model.errors = edit.errors.iter().map(field_error_text).collect();
         }
+        let required_ok = draft_submission(shown, "", None).is_ok();
+        model.settle_actions(required_ok);
         Some(model)
     }
 
+    fn brief_submission(&self, item: &str) -> Option<&BriefSubmissionView> {
+        self.brief_submissions.get(&self.brief_key(item)?)
+    }
+
+    /// The submission of `item` locks its editor.
+    fn brief_locked(&self, item: &str) -> bool {
+        self.brief_submission(item)
+            .is_some_and(BriefSubmissionView::locks_editor)
+    }
+
+    /// Takes every proposal submission [`crate::app::ConnApp`] holds for the active account,
+    /// by thread and item. A card whose submission locks it closes its editor.
+    pub(crate) fn set_brief_submissions(
+        &mut self,
+        submissions: HashMap<BriefKey, BriefSubmissionView>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.brief_submissions == submissions {
+            return;
+        }
+        for (key, submission) in &submissions {
+            if submission.locks_editor()
+                && let Some(edit) = self.brief_edits.get_mut(key)
+            {
+                edit.open = false;
+            }
+        }
+        self.brief_submissions = submissions;
+        self.refresh_brief_card(cx);
+    }
+
+    /// What a submission of `item` in `thread_id` sends: the validated draft the card shows.
+    /// Refused in a read-only chat, for another thread than the open one, and while the edit
+    /// does not validate, so an invalid edit never goes out as its last valid draft.
+    pub(crate) fn brief_submit_input(
+        &self,
+        thread_id: &str,
+        item: &str,
+    ) -> Result<BriefSubmitInput, String> {
+        if self.read_only {
+            return Err("A read-only chat cannot submit a brief.".to_owned());
+        }
+        if self.thread_id.as_deref() != Some(thread_id) {
+            return Err("The proposal's thread is no longer open.".to_owned());
+        }
+        let proposal = self
+            .brief_proposals
+            .get(item)
+            .ok_or_else(|| "The thread holds no valid proposal for this card.".to_owned())?;
+        let edit = self.brief_edit(item).filter(|e| &e.original == proposal);
+        if let Some(edit) = edit
+            && !edit.errors.is_empty()
+        {
+            return Err("Fix the brief's errors before saving it.".to_owned());
+        }
+        Ok(BriefSubmitInput {
+            proposal: edit.map_or(proposal, |e| &e.last_valid).clone(),
+            environment_id: self.server_config.environment_id().map(str::to_owned),
+        })
+    }
+
     /// Opens the editor on `item`, keeping a previous edit's text.
-    pub(super) fn start_brief_edit(
+    pub(crate) fn start_brief_edit(
         &mut self,
         item: &str,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.read_only {
+        if self.read_only || self.brief_locked(item) {
             return;
         }
         let Some(key) = self.brief_key(item) else {
@@ -535,7 +793,11 @@ impl ChatView {
     }
 
     /// Cancel: drops every edit of `item`; the proposal shows as it was proposed.
-    pub(super) fn cancel_brief_edit(&mut self, item: &str, cx: &mut Context<'_, Self>) {
+    pub(crate) fn cancel_brief_edit(&mut self, item: &str, cx: &mut Context<'_, Self>) {
+        // A locked card shows exactly the draft that was sent; its edit stays.
+        if self.brief_locked(item) {
+            return;
+        }
         if let Some(key) = self.brief_key(item)
             && self.brief_edits.remove(&key).is_some()
         {
@@ -689,8 +951,11 @@ impl ChatView {
                     .test_support(),
             );
         // The actions sit in the header, so they stay in reach however tall the brief grows.
-        if !model.read_only {
+        if !model.read_only && !model.locked {
             header = header.child(self.render_brief_actions(item, &model, cx));
+        }
+        if let Some(buttons) = self.render_brief_submit_buttons(item, &model, cx) {
+            header = header.child(buttons);
         }
 
         let mut body = card_body(colors).flex().flex_col().gap(px(8.0));
@@ -705,6 +970,9 @@ impl ChatView {
                 .child(model.title.clone())
                 .test_support(),
         );
+        if let Some(lines) = self.render_brief_submission_lines(item, &model) {
+            body = body.child(lines);
+        }
         body = body
             .child(field_row("project", "Project", text(model.project.clone())))
             .child(field_row("repo", "Repository", text(model.repo.clone())))
@@ -995,6 +1263,307 @@ impl ChatView {
         }
         row.into_any_element()
     }
+
+    /// Where Save draft or Save and start stands, or `None` before either was used.
+    fn render_brief_submission_lines(
+        &self,
+        item: &str,
+        model: &BriefCardModel,
+    ) -> Option<AnyElement> {
+        let tokens = &self.tokens;
+        let muted = hsla(tokens.muted_foreground);
+        let lines = submission_lines(&model.submission);
+        if lines.is_empty() {
+            return None;
+        }
+        let mut section = div()
+            .id(SharedString::from(format!("brief-{item}-submission")))
+            .a11y_group(format!("chat.brief.{item}.submission"), "Brief submission")
+            .flex()
+            .flex_col()
+            .gap(px(4.0));
+        for (i, (tone, line)) in lines.into_iter().enumerate() {
+            let color = match tone {
+                Tone::Muted => muted,
+                Tone::Success => hsla(tokens.success),
+                Tone::Warning => hsla(tokens.warning),
+                Tone::Destructive => hsla(tokens.destructive),
+            };
+            section = section.child(
+                div()
+                    .id(SharedString::from(format!("brief-{item}-submission-{i}")))
+                    .a11y_group(format!("chat.brief.{item}.submission.{i}"), line.clone())
+                    .text_size(px(12.0))
+                    .line_height(px(CARD_META_LINE_PX))
+                    .text_color(color)
+                    .child(line)
+                    .test_support(),
+            );
+        }
+        Some(section.test_support().into_any_element())
+    }
+
+    /// Save draft, Save and start, Retry, Discard and start over and the task links, in the
+    /// header. None in a read-only chat.
+    fn render_brief_submit_buttons(
+        &self,
+        item: &str,
+        model: &BriefCardModel,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<AnyElement> {
+        let thread_id = self.thread_id.clone().filter(|_| !model.read_only)?;
+        let tokens = &self.tokens;
+        let fg = hsla(tokens.foreground);
+        let muted = hsla(tokens.muted_foreground);
+        let hover = hsla_alpha(tokens.foreground, 0.06);
+        let border = hsla_alpha(tokens.shell_divider, 0.9);
+        let submission = &model.submission;
+
+        let button = |id: &str, label: &str, enabled: bool| {
+            let el = div()
+                .id(SharedString::from(format!("brief-{item}-{id}")))
+                .a11y_button(format!("chat.brief.{item}.{id}"), label.to_owned())
+                .px(px(8.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(border)
+                .text_size(px(12.0))
+                .line_height(px(24.0))
+                .child(label.to_owned());
+            if enabled {
+                el.cursor_pointer()
+                    .text_color(fg)
+                    .hover(move |s| s.bg(hover))
+            } else {
+                el.text_color(muted).opacity(0.5)
+            }
+        };
+        let submit = |start: bool| {
+            let event = ChatEvent::SubmitBrief {
+                thread_id: thread_id.clone(),
+                item: item.to_owned(),
+                start,
+            };
+            cx.listener(move |_, _, _, cx| cx.emit(event.clone()))
+        };
+        let mut row = div().flex().flex_row().flex_none().gap(px(4.0));
+        let push = |row: gpui_kit::Div, el: gpui_kit::Stateful<gpui_kit::Div>| {
+            row.child(el.test_support())
+        };
+        match &submission.status {
+            BriefSubmitStatus::Unreachable { start, .. } => {
+                row = push(row, button("retry", "Retry", true).on_click(submit(*start)));
+                if submission.saved.is_none() {
+                    row = push(
+                        row,
+                        self.discard_submission_button(item, &thread_id, &button, cx),
+                    );
+                }
+            }
+            status => {
+                if submission.saved.is_none() {
+                    let save = button("save-draft", "Save draft", model.can_save_draft);
+                    row = push(
+                        row,
+                        if model.can_save_draft {
+                            save.on_click(submit(false))
+                        } else {
+                            save
+                        },
+                    );
+                }
+                if !submission
+                    .saved
+                    .as_ref()
+                    .is_some_and(|saved| saved.start_requested)
+                {
+                    let start =
+                        button("save-and-start", "Save and start", model.can_save_and_start);
+                    row = push(
+                        row,
+                        if model.can_save_and_start {
+                            start.on_click(submit(true))
+                        } else {
+                            start
+                        },
+                    );
+                }
+                if let BriefSubmitStatus::Refused(TaskSubmitError::SubmissionConflict {
+                    task_id,
+                    ..
+                }) = status
+                    && submission.saved.is_none()
+                {
+                    if let Some(task_id) = task_id.and_then(|id| i64::try_from(id).ok()) {
+                        row = push(
+                            row,
+                            button("open-existing-task", "Open existing task", true).on_click(
+                                cx.listener(move |_, _, _, cx| {
+                                    cx.emit(ChatEvent::OpenTask { task_id })
+                                }),
+                            ),
+                        );
+                    }
+                    row = push(
+                        row,
+                        self.discard_submission_button(item, &thread_id, &button, cx),
+                    );
+                }
+            }
+        }
+        if let Some(saved) = &submission.saved {
+            let task_id = saved.id;
+            row = push(
+                row,
+                button("open-task", "Open task", true).on_click(
+                    cx.listener(move |_, _, _, cx| cx.emit(ChatEvent::OpenTask { task_id })),
+                ),
+            );
+            if submission.has_source {
+                let event = ChatEvent::OpenBriefSource {
+                    thread_id: thread_id.clone(),
+                    item: item.to_owned(),
+                };
+                row = push(
+                    row,
+                    button("open-source", "Open source thread", true)
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(event.clone()))),
+                );
+            }
+        }
+        Some(row.into_any_element())
+    }
+
+    fn discard_submission_button<B>(
+        &self,
+        item: &str,
+        thread_id: &str,
+        button: &B,
+        cx: &mut Context<'_, Self>,
+    ) -> gpui_kit::Stateful<gpui_kit::Div>
+    where
+        B: Fn(&str, &str, bool) -> gpui_kit::Stateful<gpui_kit::Div>,
+    {
+        let event = ChatEvent::DiscardBriefSubmission {
+            thread_id: thread_id.to_owned(),
+            item: item.to_owned(),
+        };
+        button("discard-submission", "Discard and start over", true)
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(event.clone())))
+    }
+}
+
+/// How a submission line reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tone {
+    Muted,
+    Success,
+    Warning,
+    Destructive,
+}
+
+/// The lines the submission section shows, in order. Hub's todo readiness is labelled as Hub's,
+/// apart from the editor's own errors.
+pub(crate) fn submission_lines(view: &BriefSubmissionView) -> Vec<(Tone, String)> {
+    let mut lines = Vec::new();
+    if let Some(saved) = &view.saved {
+        lines.push((
+            Tone::Success,
+            format!("Saved as #{} · {}", saved.id, saved.status),
+        ));
+        if saved.start_requested {
+            lines.push((Tone::Success, "Start requested".to_owned()));
+        }
+        match &saved.todo_readiness {
+            Some(readiness) if readiness.ready => {
+                lines.push((Tone::Success, "Hub: ready for todo".to_owned()));
+            }
+            Some(readiness) => {
+                let count = match readiness.issues.len() {
+                    1 => "1 issue".to_owned(),
+                    n => format!("{n} issues"),
+                };
+                lines.push((Tone::Warning, format!("Hub: not ready for todo · {count}")));
+                for issue in &readiness.issues {
+                    lines.push((
+                        Tone::Warning,
+                        format!("Hub {}: {}", issue.code, issue.message),
+                    ));
+                }
+            }
+            None => {}
+        }
+        if let Some(waiting) = &saved.start_waiting {
+            lines.push((Tone::Muted, format!("Start waiting: {waiting}")));
+        }
+    }
+    match &view.status {
+        BriefSubmitStatus::Idle => {}
+        BriefSubmitStatus::InFlight { start } => lines.push((
+            Tone::Muted,
+            if *start {
+                "Saving and starting…"
+            } else {
+                "Saving draft…"
+            }
+            .to_owned(),
+        )),
+        BriefSubmitStatus::Unreachable { message, .. } => {
+            lines.push((Tone::Warning, format!("No answer from Orbit: {message}")));
+            lines.push((
+                Tone::Warning,
+                "The draft may already be saved. Retry sends the same request, which never makes a second task."
+                    .to_owned(),
+            ));
+            if view.saved.is_none() {
+                lines.push((
+                    Tone::Destructive,
+                    "Discard and start over sends a new request: the earlier one may already have created a Backlog task."
+                        .to_owned(),
+                ));
+            }
+        }
+        BriefSubmitStatus::Refused(error) => lines.extend(refusal_lines(error)),
+    }
+    lines
+}
+
+fn refusal_lines(error: &TaskSubmitError) -> Vec<(Tone, String)> {
+    let bad = |text: String| (Tone::Destructive, text);
+    match error {
+        TaskSubmitError::SubmissionConflict { task_id, message } => {
+            let mut lines = vec![bad(match task_id {
+                Some(id) => format!("{message} Existing task #{id}."),
+                None => message.clone(),
+            })];
+            lines.push((
+                Tone::Muted,
+                "This draft keeps its submission id: open the existing task, or discard and start over."
+                    .to_owned(),
+            ));
+            lines
+        }
+        TaskSubmitError::Validation { fields, .. } if !fields.is_empty() => {
+            let mut lines = vec![bad("Orbit refused the draft:".to_owned())];
+            lines.extend(fields.iter().map(|(f, m)| bad(format!("{f}: {m}"))));
+            lines
+        }
+        TaskSubmitError::Validation { message, .. } => {
+            vec![bad(format!("Orbit refused the draft: {message}"))]
+        }
+        TaskSubmitError::RepositoryMismatch { message } => vec![bad(message.clone())],
+        TaskSubmitError::Forbidden { code, message } => vec![bad(format!("{message} ({code})"))],
+        TaskSubmitError::Rejected {
+            status,
+            code,
+            message,
+        } => vec![bad(match (status, code) {
+            (0, _) => message.clone(),
+            (status, Some(code)) => format!("{message} ({status} {code})"),
+            (status, None) => format!("{message} ({status})"),
+        })],
+        TaskSubmitError::Unreachable { message } => vec![bad(message.clone())],
+    }
 }
 
 #[cfg(test)]
@@ -1084,6 +1653,219 @@ mod tests {
             ProposedWork::Deliverables(vec![
                 "Command tests: Tests pass (`cargo test` in .)".to_owned()
             ])
+        );
+    }
+
+    const ID: &str = "0b6f6c4e-3f1a-4a5e-9d63-2f4b1c0d9e7a";
+
+    #[test]
+    fn brief_proposal_draft_carries_only_accepted_fields() {
+        let original = proposal();
+        let mut fields = BriefFields::of(&original);
+        fields.title = "  Rebuild proposals  ".to_owned();
+        let edited = revalidate(&original, &fields).expect("valid");
+        let link = source_link(Some("env-main"), "thread-1");
+        let draft = draft_submission(&edited, ID, link.clone()).expect("draft");
+        assert_eq!(
+            draft.project_id, 78,
+            "from the proposal's Project id, not the label"
+        );
+        assert_eq!(draft.title, "Rebuild proposals");
+        assert_eq!(draft.brief, edited.render_brief());
+        assert_eq!(draft.status.as_deref(), Some("backlog"));
+        assert_eq!(draft.submission_id.as_deref(), Some(ID));
+        assert_eq!(draft.repo.as_deref(), Some("hardimpactdev/orbit"));
+        assert_eq!(draft.base_ref.as_deref(), Some("main"));
+        assert_eq!(
+            draft.base_commit.as_deref(),
+            Some(original.base_commit.as_str())
+        );
+        assert_eq!(draft.excluded_changes, Some(Vec::new()));
+        assert_eq!(draft.source_link, link);
+        assert_eq!((draft.issue, draft.mode, draft.runner), (None, None, None));
+    }
+
+    #[test]
+    fn brief_proposal_draft_refuses_a_missing_project_id() {
+        let mut original = proposal();
+        original.project.id = 0;
+        let errors = draft_submission(&original, ID, None).expect_err("no Project");
+        assert!(errors[0].starts_with("project_id"), "{errors:?}");
+        original.project.id = -4;
+        assert!(draft_submission(&original, ID, None).is_err());
+    }
+
+    #[test]
+    fn brief_proposal_source_link_is_bounded_and_needs_an_environment() {
+        assert_eq!(source_link(None, "thread-1"), None);
+        assert_eq!(source_link(Some(""), "thread-1"), None);
+        assert_eq!(
+            source_link(Some("env-main"), "thread-1").as_deref(),
+            Some("orbit://thread/env-main/thread-1")
+        );
+        assert_eq!(source_link(Some("env main"), "thread-1"), None);
+        assert_eq!(source_link(Some("env-main"), "thread?x=1"), None);
+        assert_eq!(source_link(Some("env-main"), &"t".repeat(200)), None);
+        let fits = "t".repeat(200 - "orbit://thread/e/".len());
+        assert!(source_link(Some("e"), &fits).is_some());
+    }
+
+    fn summary(start_requested: bool, ready: bool) -> TaskSummary {
+        serde_json::from_value(json!({
+            "id": 812, "title": "Restart reconstruction", "status": "backlog",
+            "project": {"id": 78, "slug": "orbit", "name": "Orbit"},
+            "todo_readiness": {"ready": ready, "issues": if ready { json!([]) } else {
+                json!([{"code": "brief.proof", "message": "Add a Proof step."}]) }},
+            "start_waiting": {"code": "vm.queue", "message": "Waiting for a VM"},
+            "start_requested_at": if start_requested { json!("2026-12-19T10:00:00Z") } else { json!(null) },
+        }))
+        .expect("task summary")
+    }
+
+    #[test]
+    fn brief_proposal_saved_task_shows_hub_readiness_and_start() {
+        let saved = SavedBriefTask::of(&summary(true, false));
+        assert_eq!(saved.id, 812);
+        assert_eq!(saved.status, "Backlog");
+        assert!(saved.start_requested);
+        let view = BriefSubmissionView {
+            saved: Some(saved),
+            ..BriefSubmissionView::default()
+        };
+        let lines: Vec<String> = submission_lines(&view)
+            .into_iter()
+            .map(|(_, t)| t)
+            .collect();
+        assert_eq!(lines[0], "Saved as #812 · Backlog");
+        assert!(lines.contains(&"Start requested".to_owned()));
+        assert!(lines.contains(&"Hub: not ready for todo · 1 issue".to_owned()));
+        assert!(lines.contains(&"Hub brief.proof: Add a Proof step.".to_owned()));
+        assert!(lines.contains(&"Start waiting: Waiting for a VM".to_owned()));
+        assert!(view.locks_editor());
+        assert!(
+            !view.offers_save() && !view.offers_start(),
+            "start was asked: complete"
+        );
+    }
+
+    #[test]
+    fn brief_proposal_submission_gates_its_actions() {
+        let original = proposal();
+        let model = |view: BriefSubmissionView, errors: Vec<String>, read_only: bool| {
+            let mut model = BriefCardModel::new(&original);
+            model.submission = view;
+            model.errors = errors;
+            model.read_only = read_only;
+            model.settle_actions(true);
+            model
+        };
+        let idle = model(BriefSubmissionView::default(), Vec::new(), false);
+        assert!(idle.can_save_draft && idle.can_save_and_start && !idle.locked);
+
+        let invalid = model(
+            BriefSubmissionView::default(),
+            vec!["title: x".into()],
+            false,
+        );
+        assert!(!invalid.can_save_draft && !invalid.can_save_and_start);
+        let read_only = model(BriefSubmissionView::default(), Vec::new(), true);
+        assert!(!read_only.can_save_draft && !read_only.can_save_and_start);
+        let mut missing = BriefCardModel::new(&original);
+        missing.settle_actions(false);
+        assert!(!missing.can_save_draft, "required fields missing");
+
+        let in_flight = model(
+            BriefSubmissionView {
+                status: BriefSubmitStatus::InFlight { start: false },
+                ..BriefSubmissionView::default()
+            },
+            Vec::new(),
+            false,
+        );
+        assert!(in_flight.locked && !in_flight.can_save_draft && !in_flight.can_save_and_start);
+
+        let unreachable = BriefSubmissionView {
+            status: BriefSubmitStatus::Unreachable {
+                start: true,
+                message: "timeout".into(),
+            },
+            ..BriefSubmissionView::default()
+        };
+        let lines = submission_lines(&unreachable);
+        assert!(
+            lines
+                .iter()
+                .any(|(_, t)| t.contains("may already have created a Backlog task"))
+        );
+        assert!(model(unreachable, Vec::new(), false).locked);
+
+        let saved_draft = model(
+            BriefSubmissionView {
+                saved: Some(SavedBriefTask::of(&summary(false, true))),
+                ..BriefSubmissionView::default()
+            },
+            Vec::new(),
+            false,
+        );
+        assert!(saved_draft.locked && !saved_draft.can_save_draft);
+        assert!(
+            saved_draft.can_save_and_start,
+            "a saved draft may still start"
+        );
+
+        let refused = model(
+            BriefSubmissionView {
+                status: BriefSubmitStatus::Refused(TaskSubmitError::Forbidden {
+                    code: "node_access.required".into(),
+                    message: "No access.".into(),
+                }),
+                ..BriefSubmissionView::default()
+            },
+            Vec::new(),
+            false,
+        );
+        assert!(
+            !refused.locked && refused.can_save_draft,
+            "a refusal keeps the editor open"
+        );
+        assert!(
+            refused
+                .texts()
+                .contains(&"No access. (node_access.required)".to_owned())
+        );
+    }
+
+    #[test]
+    fn brief_proposal_refusals_read_clearly() {
+        let lines = |error: TaskSubmitError| -> Vec<String> {
+            refusal_lines(&error).into_iter().map(|(_, t)| t).collect()
+        };
+        let conflict = lines(TaskSubmitError::SubmissionConflict {
+            task_id: Some(77),
+            message: "Already saved.".into(),
+        });
+        assert_eq!(conflict[0], "Already saved. Existing task #77.");
+        let validation = lines(TaskSubmitError::Validation {
+            fields: [("title".to_owned(), "is required".to_owned())].into(),
+            message: "title: is required".into(),
+        });
+        assert_eq!(
+            validation,
+            ["Orbit refused the draft:", "title: is required"]
+        );
+        assert_eq!(
+            lines(TaskSubmitError::RepositoryMismatch {
+                message: "Not the Project's repository.".into()
+            }),
+            ["Not the Project's repository."]
+        );
+        assert_eq!(
+            lines(TaskSubmitError::Rejected {
+                status: 429,
+                code: Some("rate_limited".into()),
+                message: "Slow down.".into()
+            }),
+            ["Slow down. (429 rate_limited)"]
         );
     }
 }
