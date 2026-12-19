@@ -625,6 +625,7 @@ impl Host for Fake {
                 Ok(Checked {
                     exit_code: 0,
                     output: String::new(),
+                    report: None,
                 })
             })
         })

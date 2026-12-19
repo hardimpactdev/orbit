@@ -63,6 +63,7 @@ pub(super) async fn run_check(task: i64) -> Option<Refusal> {
     let result = Ok(Checked {
         exit_code: i64::from(refused.is_some()),
         output: refused.unwrap_or("ok").into(),
+        report: None,
     });
     Box::pin(tasks::transaction(async {
         Box::pin(settle_check(
@@ -230,6 +231,7 @@ async fn consecutive_identical_sha_check_failures_fail_fast(_app: Application) {
     let failed = Ok(Checked {
         exit_code: 1,
         output: "tests failed".into(),
+        report: None,
     });
     let err = settle_check(same.id, pending.handoff_id, pending.commit, failed)
         .await
@@ -243,6 +245,7 @@ async fn consecutive_identical_sha_check_failures_fail_fast(_app: Application) {
     let failed = Ok(Checked {
         exit_code: 1,
         output: "tests failed again".into(),
+        report: None,
     });
     let err = settle_check(same.id, pending.handoff_id, pending.commit, failed)
         .await
@@ -265,6 +268,7 @@ async fn distinct_failing_commits_keep_the_three_repair_attempt_budget(_app: App
         let failed = Ok(Checked {
             exit_code: 1,
             output: format!("failure {n}"),
+            report: None,
         });
         assert!(
             settle_check(distinct.id, pending.handoff_id, pending.commit, failed)
@@ -280,6 +284,7 @@ async fn distinct_failing_commits_keep_the_three_repair_attempt_budget(_app: App
     let failed = Ok(Checked {
         exit_code: 1,
         output: "failure 4".into(),
+        report: None,
     });
     assert!(
         settle_check(distinct.id, pending.handoff_id, pending.commit, failed)
@@ -655,6 +660,7 @@ async fn task_start_after_an_exhausted_repair_streak_sends_a_new_implementer_tur
         let failed = Ok(Checked {
             exit_code: 1,
             output: "tests failed".into(),
+            report: None,
         });
         settle_check(group.id, pending.handoff_id, pending.commit, failed)
             .await
