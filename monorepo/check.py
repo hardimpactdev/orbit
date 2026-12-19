@@ -125,7 +125,7 @@ def pinned_bun(panel: str) -> str:
     return m.group(1) if m else ""
 
 
-def panel_steps(panels: list[str], bundle: bool) -> list[Step]:
+def panel_steps(panels: list[str]) -> list[Step]:
     bun = os.environ.get("CONN_BUN", "bun")
     # Package scripts call `bun` by name (`"test": "bun test"`), so the pinned binary leads PATH too.
     env = {}
@@ -136,16 +136,13 @@ def panel_steps(panels: list[str], bundle: bool) -> list[Step]:
         cwd = f"conn/{panel}"
         scripts = json.loads((ROOT / cwd / "package.json").read_text()).get("scripts", {})
         pin = pinned_bun(panel)
-        # The starter is a template and pins no Bun; every bundled panel does.
+        # The starter is a template and pins no Bun; every hosted panel does.
         if pin:
             steps.append(Step("conn-panels", f"{panel}: bun {pin}", cwd, [sys.executable, "-I", str(ROOT / "monorepo/check.py"), "bun-version", pin], env))
         steps.append(Step("conn-panels", f"{panel}: install", cwd, [bun, "install", "--frozen-lockfile"], env))
         for script in ("typecheck", "test", "build"):
             if script in scripts:
                 steps.append(Step("conn-panels", f"{panel}: {script}", cwd, [bun, "run", script], env))
-    if bundle:
-        steps.append(Step("conn-panels", "stage bundled panels", "conn/apps/gpui",
-                          ["scripts/stage-panels.sh", "target/monorepo-check/bundled-panels"], env))
     return steps
 
 
@@ -312,10 +309,10 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
     if sel.decode_check:
         steps.append(Step("conn-decode-check", "decode-check", "conn/apps/server",
                           ["cargo", "test", "--locked", "--manifest-path", "fixtures/decode-check/Cargo.toml"], {"CARGO_INCREMENTAL": "0"}))
-    if sel.panels or sel.bundle:
-        steps += panel_steps(sorted(sel.panels), bundle=sel.bundle)
+    if sel.panels:
+        steps += panel_steps(sorted(sel.panels))
     if sel.panel_starter:
-        steps += panel_steps(["tools/panel-starter"], bundle=False)
+        steps += panel_steps(["tools/panel-starter"])
     if sel.overlay:
         # Interactively the suite skips without a browser. `run --strict`, like CI, runs it through the
         # required runner, which fails on no browser or WebSocket, zero cases or any skipped case.
@@ -837,7 +834,6 @@ def main() -> int:
     bv.add_argument("pin", nargs="+", help="every pin must be the same version, and bun --version that one")
     sub.add_parser("typescript", help="contracts/typescript/check.sh with its pinned Bun; CI's panels lane")
     pn = sub.add_parser("panels", help="run the steps for these panel folders (relative to conn/); CI's panel job")
-    pn.add_argument("--bundle", action="store_true", help="also stage every bundled panel")
     pn.add_argument("folders", nargs="*")
     args = ap.parse_args()
     if args.cmd == "workspaces":
@@ -860,7 +856,7 @@ def main() -> int:
         if unknown:
             print(f"not a panel package: {', '.join(unknown)}")
             return 2
-        return run_steps(panel_steps(args.folders, args.bundle), None)
+        return run_steps(panel_steps(args.folders), None)
     report = getattr(args, "report", None)
     try:
         return plan_and_run(args, report)

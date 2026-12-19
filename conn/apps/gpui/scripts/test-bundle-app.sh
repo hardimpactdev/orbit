@@ -2,8 +2,10 @@
 # Offline fixture checks for bundle-app.sh (runs on Linux and macOS without a Rust build or
 # signing identity):
 # 1. Default signed mode (`debug` and `release`): builds `conn-browser-panel`, fails when missing,
-#    stages fixture panels via stage-panels.sh, signs with codesign, leaves an existing bundle
-#    untouched on a failed rebuild, and enforces the pinned Bun version.
+#    signs with codesign, leaves an existing bundle untouched on a failed rebuild, never runs
+#    Bun, and ships no packaged web panels (hosted panels load from Orbit, not the bundle): the
+#    fixture panel source trees stay out of `Contents/Resources/panels`, and a panel tree left
+#    in an earlier bundle is removed.
 # 2. Unsigned release assembly (`--unsigned-release` / `release --unsigned`): builds and requires
 #    all four approved Commander helpers (`conn-browser-panel`, `conn-database-helper`, and both
 #    flat CEF helper executables `conn-cef-helper` + `conn-cef-renderer` staged byte-identically
@@ -14,7 +16,7 @@
 #    `ditto -c -k --keepParent --norsrc --noextattr --noacl`, verifies every `macos.app_sign`
 #    archive/plist/executable/mode invariant, and fails closed on bad profiles, `--install`,
 #    non-release bundle IDs, partial/invalid `--cef-*` flags, missing helpers, symlinks, or
-#    `.dylib`s.
+#    `.dylib`s, and ships no `Contents/Resources/panels`.
 set -euo pipefail
 SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK="$(mktemp -d)"
@@ -26,16 +28,7 @@ fail() {
   FAILURES=$((FAILURES + 1))
 }
 
-PINNED_BUN=1.4.3
-# The stub bun's `-e` scripts (manifest reads, the atomic exchange) run on real Bun (any 1.x;
-# STUB_BUN_VERSION controls what `--version` reports so pin checks still run offline on Linux).
-REAL_BUN="${CONN_BUN:-$(command -v bun || true)}"
-if [[ -z "$REAL_BUN" ]]; then
-  echo "test-bundle-app.sh needs bun on PATH or CONN_BUN" >&2
-  exit 1
-fi
 command -v python3 >/dev/null 2>&1 || { echo "test-bundle-app.sh needs python3" >&2; exit 1; }
-export REAL_BUN
 
 # Writes a minimal valid 64-bit little-endian arm64 Mach-O header stub (matches app_sign.rs).
 write_macho_stub() {
@@ -53,19 +46,19 @@ PY
 setup() {
   local repo="$WORK/$1"
   mkdir -p "$repo/apps/gpui/scripts" "$repo/stubs"
-  cp "$SCRIPTS/bundle-app.sh" "$SCRIPTS/stage-panels.sh" "$repo/apps/gpui/scripts/"
+  cp "$SCRIPTS/bundle-app.sh" "$repo/apps/gpui/scripts/"
   mkdir -p "$repo/apps/gpui/icons"
   printf 'icns\0\0\0\x08' > "$repo/apps/gpui/icons/Conn.icns"
-  # Two fixture panels, independent of the production list: folder:id pairs.
+  # Two hosted panel source trees, already built: Orbit serves them, so none may reach the bundle.
   for pair in one:panel-one two:panel-two; do
-    mkdir -p "$repo/apps/gpui/panels/${pair%%:*}"
-    printf '{ "name": "%s", "packageManager": "bun@%s" }\n' "${pair%%:*}" "$PINNED_BUN" \
+    mkdir -p "$repo/apps/gpui/panels/${pair%%:*}/dist"
+    printf '{ "name": "%s", "packageManager": "bun@1.4.3" }\n' "${pair%%:*}" \
       > "$repo/apps/gpui/panels/${pair%%:*}/package.json"
     : > "$repo/apps/gpui/panels/${pair%%:*}/bun.lock"
     printf '{ "id": "%s", "entry": "dist/index.html" }\n' "${pair#*:}" \
       > "$repo/apps/gpui/panels/${pair%%:*}/conn-panel.json"
+    printf '<!doctype html>' > "$repo/apps/gpui/panels/${pair%%:*}/dist/index.html"
   done
-  printf 'apps/gpui/panels/one\napps/gpui/panels/two\n' > "$repo/apps/gpui/panels/bundled-panels.txt"
   for profile in debug release; do
     write_macho_stub "$repo/apps/gpui/target/$profile/conn-app"
   done
@@ -105,22 +98,11 @@ if [[ "${STUB_CARGO_CREATES:-0}" == "1" ]]; then
 fi
 STUB
 
-  # Stub bun: reports STUB_BUN_VERSION, records its args and cwd, and `run build` writes dist/.
-  # Optional STUB_PANEL_BUILD_HOOK runs inside the panel dir after writing dist/ to inject
-  # edge-case fixtures (stray +x modes, symlinks, .dylib files).
+  # Stub bun: records every call and fails, so a bundle that still builds panels fails loudly.
   cat > "$repo/stubs/bun" <<'STUB'
 #!/usr/bin/env bash
-if [[ "$1" == "--version" ]]; then echo "$STUB_BUN_VERSION"; exit 0; fi
-if [[ "$1" == "-e" ]]; then exec "$REAL_BUN" "$@"; fi
 echo "$PWD|$*" >> "$STUB_BUN_LOG"
-if [[ "$*" == "run build" ]]; then
-  mkdir -p dist/assets
-  printf '<!doctype html>' > dist/index.html
-  printf 'console.log(1);\n' > dist/assets/index.js
-  if [[ -n "${STUB_PANEL_BUILD_HOOK:-}" ]]; then
-    eval "$STUB_PANEL_BUILD_HOOK"
-  fi
-fi
+exit 1
 STUB
 
   # Stub codesign & security: log every call so unsigned release tests prove neither runs.
@@ -136,6 +118,9 @@ exit 0
 STUB
 
   # Stub plutil: verifies `-convert xml1 <plist>` and re-serializes via Python plistlib.
+  # Optional STUB_PLIST_HOOK runs in the bundle's `Contents` folder afterwards, the last step
+  # before bundle-app.sh audits the staged tree, to inject edge-case fixtures (stray +x modes,
+  # symlinks, .dylib files).
   cat > "$repo/stubs/plutil" <<'STUB'
 #!/usr/bin/env bash
 [[ -z "${STUB_PLUTIL_LOG:-}" ]] || echo "$*" >> "$STUB_PLUTIL_LOG"
@@ -146,6 +131,9 @@ p = pathlib.Path(sys.argv[1])
 data = plistlib.loads(p.read_bytes())
 p.write_bytes(plistlib.dumps(data, fmt=plistlib.FMT_XML, sort_keys=True))
 PY
+  if [[ -n "${STUB_PLIST_HOOK:-}" ]]; then
+    (cd "$(dirname "$3")" && eval "$STUB_PLIST_HOOK")
+  fi
   exit 0
 fi
 echo "stub plutil: unexpected args: $*" >&2
@@ -308,8 +296,9 @@ browser_panel_bytes = files[f"{bundle_name}/Contents/MacOS/conn-browser-panel"][
 assert cef_helper_bytes == cef_renderer_bytes, "conn-cef-helper and conn-cef-renderer must be byte-identical pre-sign"
 assert cef_helper_bytes != browser_panel_bytes, "conn-cef-helper must come from conn-web, not conn-browser-panel"
 assert f"{bundle_name}/Contents/Resources/Conn.icns" in files, "missing Conn.icns"
-assert f"{bundle_name}/Contents/Resources/panels/panel-one/dist/index.html" in files, "missing panel-one"
-assert f"{bundle_name}/Contents/Resources/panels/panel-two/dist/index.html" in files, "missing panel-two"
+packaged_panels = sorted(n for n in seen_lower if n == f"{bundle_name}/contents/resources/panels".lower()
+                         or n.startswith(f"{bundle_name}/contents/resources/panels/".lower()))
+assert not packaged_panels, f"packaged web panels must not ship: {packaged_panels}"
 
 plist_entry = files.get(f"{bundle_name}/Contents/Info.plist")
 assert plist_entry is not None, "missing Info.plist"
@@ -385,11 +374,11 @@ SAMPLE_CEF_SHA256="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 SAMPLE_CEF_BYTES="142345678"
 
 run_bundle() {
-  local repo="$1" profile="$2" creates="$3" bun_version="${4:-$PINNED_BUN}"
+  local repo="$1" profile="$2" creates="$3"
   env -u CARGO_TARGET_DIR -u CONN_BUN -u CONN_BUNDLE_ID -u CONN_INSTALL_APPLICATIONS \
     PATH="$repo/stubs:$PATH" STUB_CARGO_LOG="$repo/cargo.log" \
     STUB_CARGO_ENV_LOG="$repo/cargo-env.log" \
-    STUB_BUN_LOG="$repo/bun.log" STUB_BUN_VERSION="$bun_version" \
+    STUB_BUN_LOG="$repo/bun.log" \
     STUB_CODESIGN_LOG="$repo/codesign.log" STUB_SECURITY_LOG="$repo/security.log" \
     STUB_PLUTIL_LOG="$repo/plutil.log" STUB_DITTO_LOG="$repo/ditto.log" \
     STUB_CARGO_CREATES="$creates" CONN_DEV_SIGNING_IDENTITY=- \
@@ -404,7 +393,7 @@ run_unsigned() {
     -u CONN_WEB_OFFICIAL_RELEASE \
     PATH="$repo/stubs:$PATH" STUB_CARGO_LOG="$repo/cargo.log" \
     STUB_CARGO_ENV_LOG="$repo/cargo-env.log" \
-    STUB_BUN_LOG="$repo/bun.log" STUB_BUN_VERSION="$PINNED_BUN" \
+    STUB_BUN_LOG="$repo/bun.log" \
     STUB_CODESIGN_LOG="$repo/codesign.log" STUB_SECURITY_LOG="$repo/security.log" \
     STUB_PLUTIL_LOG="$repo/plutil.log" STUB_DITTO_LOG="$repo/ditto.log" \
     STUB_CARGO_CREATES="${STUB_CARGO_CREATES:-1}" \
@@ -466,19 +455,22 @@ for profile in debug release; do
     fail "$profile: default mode leaked CONN_WEB_OFFICIAL_RELEASE: $(cat "$repo/cargo-env.log" 2>/dev/null)"
   fi
 
-  # Both fixture panels land where conn-app looks, Contents/Resources/panels/<manifest id>.
-  for pair in one:panel-one two:panel-two; do
-    panel="$repo/apps/gpui/target/$profile/$bundle/Contents/Resources/panels/${pair#*:}"
-    cmp -s "$panel/conn-panel.json" "$repo/apps/gpui/panels/${pair%%:*}/conn-panel.json" \
-      || fail "$profile: ${pair%%:*} manifest not staged at $panel"
-    [[ -f "$panel/dist/index.html" ]] || fail "$profile: ${pair%%:*} entry not staged at $panel/dist"
-  done
-  want_bun="$repo/apps/gpui/panels/one|install --frozen-lockfile
-$repo/apps/gpui/panels/one|run build
-$repo/apps/gpui/panels/two|install --frozen-lockfile
-$repo/apps/gpui/panels/two|run build"
-  if [[ "$(cat "$repo/bun.log" 2>/dev/null)" != "$want_bun" ]]; then
-    fail "$profile: expected frozen bun install + build per panel, got: $(cat "$repo/bun.log" 2>/dev/null)"
+  # No packaged web panels: hosted panels load from Orbit, and the bundle never runs Bun.
+  if [[ -e "$repo/apps/gpui/target/$profile/$bundle/Contents/Resources/panels" ]]; then
+    fail "$profile: bundle ships packaged panels: $(find "$repo/apps/gpui/target/$profile/$bundle/Contents/Resources/panels")"
+  fi
+  if [[ -s "$repo/bun.log" ]]; then
+    fail "$profile: bundle-app.sh ran bun: $(cat "$repo/bun.log")"
+  fi
+
+  # A panel tree left in an earlier bundle at the same path is removed, not signed into the app.
+  repo="$(setup "stale-panels-$profile")"
+  mkdir -p "$repo/apps/gpui/target/$profile/$bundle/Contents/Resources/panels/panel-one/dist"
+  printf '<!doctype html>' > "$repo/apps/gpui/target/$profile/$bundle/Contents/Resources/panels/panel-one/dist/index.html"
+  if ! run_bundle "$repo" "$profile" 1; then
+    fail "$profile: bundle-app.sh failed over a bundle with stale panels: $(cat "$repo/out.log")"
+  elif [[ -e "$repo/apps/gpui/target/$profile/$bundle/Contents/Resources/panels" ]]; then
+    fail "$profile: stale packaged panels survived the rebuild"
   fi
 
   # Rebuilding over that working bundle with a failing browser-helper build changes nothing.
@@ -494,27 +486,18 @@ $repo/apps/gpui/panels/two|run build"
     fail "$profile: a failed rebuild changed the working bundle: $(cat "$repo/diff.log")"
   fi
 
-  # A different bun than the pinned one must stop the bundle rather than build unpinned assets.
-  repo="$(setup "wrong-bun-$profile")"
-  if run_bundle "$repo" "$profile" 1 "0.0.1"; then
-    fail "$profile: bundle-app.sh succeeded with an unpinned bun"
-  elif ! grep -q "needs bun $PINNED_BUN (found 0.0.1)" "$repo/out.log"; then
-    fail "$profile: no clear bun pin message: $(cat "$repo/out.log")"
-  elif [[ -e "$repo/apps/gpui/target/$profile/$bundle/Contents/MacOS" || -s "$repo/cargo.log" ]]; then
-    fail "$profile: bundle-app.sh changed the bundle before the panel build failed"
-  fi
 done
 
 # ---- 2. Unsigned release assembly (`--unsigned-release` / `release --unsigned`) --------------
 
 # Happy path: clean unsigned bundle + macos.app_sign-compatible resource ZIP, ignoring any
-# pre-existing signed target bundle and stripping stray +x modes on panel resources.
+# pre-existing signed target bundle and stripping stray +x modes on resources.
 repo="$(setup "unsigned-happy")"
 mkdir -p "$repo/apps/gpui/target/release/Commander.app/Contents/_CodeSignature"
 echo "signed-local" > "$repo/apps/gpui/target/release/Commander.app/Contents/_CodeSignature/CodeResources"
 mkdir -p "$repo/out/Commander.app/Contents/_CodeSignature"
 echo "stale-out" > "$repo/out/Commander.app/Contents/_CodeSignature/CodeResources"
-if ! STUB_PANEL_BUILD_HOOK='chmod 755 dist/assets/index.js' \
+if ! STUB_PLIST_HOOK='chmod 755 Resources/Conn.icns' \
   run_unsigned "$repo" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" \
     --out "$repo/out" --zip "$repo/out/conn-gpui-unsigned.zip"; then
   fail "unsigned-happy: bundle-app.sh --unsigned-release failed: $(cat "$repo/out.log")"
@@ -543,6 +526,10 @@ $repo/apps/gpui|build --locked --release -p conn-web --bin conn-cef-helper"
     || fail "unsigned-happy: modified unrelated signed target/release/Commander.app"
   verify_unsigned_commander_zip "$repo/out/conn-gpui-unsigned.zip" "$SAMPLE_VERSION" "$SAMPLE_COMMIT" \
     || fail "unsigned-happy: ZIP failed macos.app_sign contract verification"
+  [[ ! -e "$repo/out/Commander.app/Contents/Resources/panels" ]] \
+    || fail "unsigned-happy: --out bundle ships packaged panels"
+  [[ ! -s "$repo/bun.log" ]] \
+    || fail "unsigned-happy: unsigned assembly ran bun: $(cat "$repo/bun.log")"
 fi
 
 # Pinned official unsigned release: records verified Chromium release pins in Info.plist.
@@ -605,7 +592,7 @@ write_macho_stub "$repo/apps/gpui/custom-target/release/conn-app"
 if ! env -u CONN_BUN -u CONN_BUNDLE_ID -u CONN_INSTALL_APPLICATIONS \
   CARGO_TARGET_DIR="custom-target" \
   PATH="$repo/stubs:$PATH" STUB_CARGO_LOG="$repo/cargo.log" \
-  STUB_BUN_LOG="$repo/bun.log" STUB_BUN_VERSION="$PINNED_BUN" \
+  STUB_BUN_LOG="$repo/bun.log" \
   STUB_CODESIGN_LOG="$repo/codesign.log" STUB_SECURITY_LOG="$repo/security.log" \
   STUB_PLUTIL_LOG="$repo/plutil.log" STUB_DITTO_LOG="$repo/ditto.log" \
   STUB_CARGO_CREATES=1 \
@@ -710,24 +697,24 @@ elif [[ -e "$repo/out.zip" ]]; then
   fail "refuse-missing-cef-helper: wrote output zip despite missing CEF helper"
 fi
 
-repo="$(setup "refuse-symlink-in-panel")"
-if STUB_PANEL_BUILD_HOOK='ln -s index.html dist/alias.html' \
+repo="$(setup "refuse-symlink")"
+if STUB_PLIST_HOOK='ln -s Conn.icns Resources/alias.icns' \
   run_unsigned "$repo" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" --zip "$repo/out.zip"; then
-  fail "refuse-symlink-in-panel: succeeded with symlink in panel dist"
+  fail "refuse-symlink: succeeded with a symlink in the bundle"
 elif ! grep -qF "contains symlink" "$repo/out.log"; then
-  fail "refuse-symlink-in-panel: unclear error: $(cat "$repo/out.log")"
+  fail "refuse-symlink: unclear error: $(cat "$repo/out.log")"
 elif [[ -e "$repo/out.zip" ]]; then
-  fail "refuse-symlink-in-panel: wrote output zip despite symlink"
+  fail "refuse-symlink: wrote output zip despite symlink"
 fi
 
-repo="$(setup "refuse-dylib-in-panel")"
-if STUB_PANEL_BUILD_HOOK='printf x > dist/assets/rogue.dylib' \
+repo="$(setup "refuse-dylib")"
+if STUB_PLIST_HOOK='printf x > Resources/rogue.dylib' \
   run_unsigned "$repo" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" --zip "$repo/out.zip"; then
-  fail "refuse-dylib-in-panel: succeeded with .dylib in panel dist"
+  fail "refuse-dylib: succeeded with a .dylib in the bundle"
 elif ! grep -qF "disallowed shared library" "$repo/out.log"; then
-  fail "refuse-dylib-in-panel: unclear error: $(cat "$repo/out.log")"
+  fail "refuse-dylib: unclear error: $(cat "$repo/out.log")"
 elif [[ -e "$repo/out.zip" ]]; then
-  fail "refuse-dylib-in-panel: wrote output zip despite .dylib"
+  fail "refuse-dylib: wrote output zip despite .dylib"
 fi
 
 if [[ "$FAILURES" -gt 0 ]]; then

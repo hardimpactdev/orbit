@@ -815,9 +815,10 @@ class GitHubTests(unittest.TestCase):
     def test_trusted_inputs_cover_every_definition_selector_and_gate_input(self):
         for name in (".github/workflows/ci.yml", ".github/workflows/conn-gpui-checks.yml",
                      ".github/workflows/conn-server-checks.yml", ".github/workflows/conn-server-ci.yml",
-                     ".github/workflows/conn-checks.yml", "tools/ci-plan", "monorepo",
-                     "conn/apps/gpui/panels/bundled-panels.txt"):
+                     ".github/workflows/conn-checks.yml", "tools/ci-plan", "monorepo"):
             self.assertIn(name, github.TRUSTED)
+        # Commander.app ships no panels, so no panel list is a selector input any more.
+        self.assertNotIn("conn/apps/gpui/panels/bundled-panels.txt", github.TRUSTED)
 
     def test_proofs_from_before_a_trusted_input_existed_on_main_never_count(self):
         # main before this CI had no conn-checks.yml: nothing it proved is reused afterwards.

@@ -5,7 +5,7 @@ Paths and command examples here start in `conn/`, the Conn product root. Conn ha
 ## Workspaces
 
 - `crates/` is the shared Rust workspace. Desktop and iOS use it. A change to a wire type belongs in the server's `conn-contract` or `conn-ws` crate. Check both clients when changing protocol behavior. Preserve compatibility with installed clients and saved state.
-- `apps/gpui/` is the macOS workspace. Its bundled web panels live in `panels/` and are built with their pinned Bun versions. The reusable template lives in `tools/panel-starter/`; run its generator from `conn/`.
+- `apps/gpui/` is the macOS workspace. Its Orbit-hosted web panels live in `panels/` and are checked with their pinned Bun versions; the app bundle ships none of them. The reusable template lives in `tools/panel-starter/`; run its generator from `conn/`.
 - `apps/ios/` contains the SwiftUI app and the scripts that build its Rust bindings. Regenerate its Xcode project when changing `project.yml` and commit both.
 - `apps/server/` has a separate workspace and lockfile. Keep the server and its Linux releases independent of desktop dependencies.
 - `tools/design-labs/` contains the desktop and iPhone design mocks and their shared fixtures. Run them with their own npm package from `conn/` (`cd conn` at the monorepo root). Check affected labs locally. They have no CI jobs.

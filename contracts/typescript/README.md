@@ -46,7 +46,7 @@ package does not close that path: only the desktop can (see the hand-back).
   `operation-show` alone and lists what the allowlist keeps out.
 
 Plain TypeScript, with no native or Conn runtime. The only dependency is `typescript` 5.9.3, the
-version the bundled panels lock, used as a dev dependency.
+version the hosted panels lock, used as a dev dependency.
 
 ## Check
 

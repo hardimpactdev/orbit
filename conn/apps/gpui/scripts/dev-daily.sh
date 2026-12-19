@@ -16,7 +16,7 @@
 #   stops here if it ever does not.
 #
 # The bundle matches the one `dev-hot.sh` installs: name `Commander Dev`, id `com.nckrtl.conn.dev`,
-# `icon.icns`, the web panels in `Contents/Resources/panels`, signed with the Developer ID of
+# `icon.icns`, no packaged web panels (they load from Orbit), signed with the Developer ID of
 # team `9SVJ4SYB9B` without hardened runtime (CEF loads on demand). It also carries
 # `conn-browser-panel` and `conn-database-helper` beside the app binary, so the app needs no
 # checkout to find them, and declares the URL schemes in CONN_URL_SCHEMES (`orbit-dev://` and
@@ -55,8 +55,9 @@
 #   CONN_LSREGISTER           the lsregister binary (default: the system's). Tests point it at a
 #                             stub, as they put a stub `swift` on PATH, so a scratch bundle never
 #                             reaches LaunchServices.
-#   CONN_BUNDLE_ID, CONN_APPLE_TEAM_ID, CONN_BUN, CONN_GPUI_EXTRA_FEATURES
-#                             as in dev-hot.sh, bundle-app.sh and stage-panels.sh.
+#   CONN_BUN                  the Bun binary that runs the atomic install rename (default `bun`).
+#   CONN_BUNDLE_ID, CONN_APPLE_TEAM_ID, CONN_GPUI_EXTRA_FEATURES
+#                             as in dev-hot.sh and bundle-app.sh.
 #   CARGO_TARGET_DIR          a relative path is read against apps/gpui, not the caller's folder.
 set -euo pipefail
 
@@ -214,9 +215,6 @@ for helper in "$BROWSER_PANEL_BIN" "$DATABASE_HELPER_BIN"; do
   [[ -x "$helper" ]] || die "missing $helper after building it"
 done
 
-PANEL_CACHE="$TARGET_DIR/$PROFILE/bundled-panels"
-"$ROOT/scripts/stage-panels.sh" "$PANEL_CACHE"
-
 pick_signing_identity() {
   if [[ -n "${CONN_DEV_SIGNING_IDENTITY:-}" ]]; then
     echo "$CONN_DEV_SIGNING_IDENTITY"
@@ -259,7 +257,6 @@ cp "$BIN" "$APP/Contents/MacOS/conn-app"
 cp "$BROWSER_PANEL_BIN" "$APP/Contents/MacOS/conn-browser-panel"
 cp "$DATABASE_HELPER_BIN" "$APP/Contents/MacOS/conn-database-helper"
 cp "$ROOT/icons/Conn.icns" "$APP/Contents/Resources/icon.icns"
-"$ROOT/scripts/stage-panels.sh" --publish "$PANEL_CACHE" "$APP/Contents/Resources/panels"
 # The keys and values of the bundle `dev-hot.sh` installs (dx's Info.plist after the codesign
 # wrapper's edits), so macOS, Vault and the Dock see the same app, plus the URL schemes (by
 # default `conn-dev://`, as `bundle-app.sh` declares it for this bundle id), so macOS hands those
@@ -315,9 +312,9 @@ codesign "${SIGN_ARGS[@]}" --identifier "$BUNDLE_ID" "$APP/Contents/MacOS/conn-a
 codesign "${SIGN_ARGS[@]}" --identifier "$BUNDLE_ID" "$APP"
 codesign --verify --deep --strict "$APP" || die "the staged bundle does not verify; $DEST is unchanged"
 
-# rename_bundle create|exchange <from> <to>: one atomic `renameatx_np`, the way stage-panels.sh
-# publishes panels. `create` (RENAME_EXCL) fails when anything is at <to>; `exchange`
-# (RENAME_SWAP) makes the two trade places. On failure both are untouched.
+# rename_bundle create|exchange <from> <to>: one atomic `renameatx_np` through Bun's FFI. `create`
+# (RENAME_EXCL) fails when anything is at <to>; `exchange` (RENAME_SWAP) makes the two trade
+# places. On failure both are untouched.
 rename_bundle() {
   "$BUN_BIN" -e '
     const { dlopen, FFIType } = require("bun:ffi");

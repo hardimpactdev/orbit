@@ -5,6 +5,7 @@
 # a bundle id, or when the install itself fails. What appears at the destination during the
 # build, or replaces the bundle that was checked, is never replaced or deleted. A relative
 # CARGO_TARGET_DIR is read against apps/gpui wherever the script is called from. The bundle
+# ships no packaged web panels (they load from Orbit) and Bun builds nothing. The bundle
 # declares the schemes in CONN_URL_SCHEMES, is registered with LaunchServices, and claims its
 # schemes only when asked. Stub `cargo`, `size`, `security` and `bun` stand in for the builds (the
 # stub bun's `-e` scripts run on the real pinned Bun); stub `lsregister` and `swift` keep scratch
@@ -30,19 +31,21 @@ fail() {
   FAILURES=$((FAILURES + 1))
 }
 
-# Scratch layout: <repo>/apps/gpui/scripts/dev-daily.sh, one fixture panel, stubs on PATH.
+# Scratch layout: <repo>/apps/gpui/scripts/dev-daily.sh, one hosted panel source tree that must
+# stay out of the bundle, stubs on PATH.
 setup() {
   local repo="$WORK/$1"
   mkdir -p "$repo/apps/gpui/scripts" "$repo/apps/gpui/icons" "$repo/apps/gpui/panels/one" \
     "$repo/stubs" "$repo/out"
-  cp "$SCRIPTS/dev-daily.sh" "$SCRIPTS/stage-panels.sh" "$repo/apps/gpui/scripts/"
+  cp "$SCRIPTS/dev-daily.sh" "$repo/apps/gpui/scripts/"
   : > "$repo/apps/gpui/icons/Conn.icns"
   printf '{ "name": "one", "packageManager": "bun@%s" }\n' "$PINNED_BUN" \
     > "$repo/apps/gpui/panels/one/package.json"
   : > "$repo/apps/gpui/panels/one/bun.lock"
   printf '{ "id": "panel-one", "entry": "dist/index.html" }\n' \
     > "$repo/apps/gpui/panels/one/conn-panel.json"
-  printf 'apps/gpui/panels/one\n' > "$repo/apps/gpui/panels/bundled-panels.txt"
+  mkdir -p "$repo/apps/gpui/panels/one/dist"
+  printf '<!doctype html>' > "$repo/apps/gpui/panels/one/dist/index.html"
   # Stub cargo: records its args and cwd and writes a real Mach-O where the build would, so the
   # real codesign can sign it. STUB_CARGO_FAIL names the package whose build fails. The conn-app
   # build first runs $STUB_DURING_BUILD, which stands in for whatever changes the destination
@@ -71,9 +74,10 @@ STUB
 #!/usr/bin/env bash
 printf 'Segment __TEXT: 4096\n\tSection __text: 100\n\tSection __eh_frame: %s\n\ttotal 4096\n' "$STUB_EH_FRAME"
 STUB
+  # Stub bun: only the install's atomic rename may run, on the real Bun. Anything else, such as a
+  # panel build, is recorded and fails.
   cat > "$repo/stubs/bun" <<'STUB'
 #!/usr/bin/env bash
-if [[ "$1" == "--version" ]]; then echo "$STUB_BUN_VERSION"; exit 0; fi
 if [[ "$1" == "-e" ]]; then
   if [[ "$2" == *renameatx_np* && "$*" == *"$STUB_DEST" ]]; then
     [[ "${STUB_SWAP_FAILS:-0}" != "1" ]] || exit 1
@@ -98,10 +102,8 @@ if [[ "$1" == "-e" ]]; then
   fi
   exec "$REAL_BUN" "$@"
 fi
-if [[ "$*" == "run build" ]]; then
-  mkdir -p dist
-  printf '<!doctype html>' > dist/index.html
-fi
+echo "$PWD|$*" >> "$STUB_BUN_LOG"
+exit 1
 STUB
   printf '#!/bin/sh\nexit 0\n' > "$repo/stubs/security"
   # Stub lsregister and swift: record what LaunchServices would be told. STUB_LS_FAIL and
@@ -140,7 +142,7 @@ run_daily() {
     -u CONN_GPUI_EXTRA_FEATURES -u CONN_URL_SCHEMES -u CONN_CLAIM_URL_SCHEMES \
     CONN_LSREGISTER="$repo/stubs/lsregister" STUB_LS_LOG="$repo/ls.log" \
     PATH="$repo/stubs:$PATH" STUB_CARGO_LOG="$repo/cargo.log" \
-    STUB_BUN_VERSION="$PINNED_BUN" STUB_EH_FRAME=1000 STUB_DEST="$dest" \
+    STUB_BUN_LOG="$repo/bun.log" STUB_EH_FRAME=1000 STUB_DEST="$dest" \
     CONN_DEV_SIGNING_IDENTITY=- CONN_APP_DEST="$dest" ${extra[@]+"${extra[@]}"} \
     "$repo/apps/gpui/scripts/dev-daily.sh" "$@" > "$repo/out.log" 2>&1
   )
@@ -159,10 +161,12 @@ else
   [[ -d "$dest" && ! -L "$dest" ]] || fail "install: $dest is not a real folder"
   [[ "$(tail -n 1 "$repo/out.log")" == "$dest" ]] || fail "install: last line is not the bundle path"
   for file in MacOS/conn-app MacOS/conn-browser-panel MacOS/conn-database-helper \
-    Resources/icon.icns Info.plist \
-    Resources/panels/panel-one/conn-panel.json Resources/panels/panel-one/dist/index.html; do
+    Resources/icon.icns Info.plist; do
     [[ -f "$dest/Contents/$file" ]] || fail "install: missing Contents/$file"
   done
+  [[ ! -e "$dest/Contents/Resources/panels" ]] \
+    || fail "install: the bundle ships packaged panels: $(find "$dest/Contents/Resources/panels")"
+  [[ ! -s "$repo/bun.log" ]] || fail "install: dev-daily.sh ran bun beyond the rename: $(cat "$repo/bun.log")"
   plist() { /usr/libexec/PlistBuddy -c "Print :$1" "$dest/Contents/Info.plist" 2>/dev/null; }
   [[ "$(plist CFBundleIdentifier)" == "com.nckrtl.conn.dev" ]] || fail "install: wrong bundle id"
   [[ "$(plist CFBundleName)" == "Commander Dev" ]] || fail "install: wrong bundle name"
@@ -295,10 +299,6 @@ claim com.nckrtl.conn.dev conn conn-dev" ]] || fail "schemes: unexpected LaunchS
     fail "large __eh_frame: no clear message: $(cat "$repo/out.log")"
   fi
   unchanged "large __eh_frame"
-  if run_daily "$repo" "$dest" STUB_BUN_VERSION=0.0.1; then
-    fail "unpinned bun: dev-daily.sh succeeded"
-  fi
-  unchanged "unpinned bun"
   if run_daily "$repo" "$dest" STUB_SWAP_FAILS=1; then
     fail "failed install: dev-daily.sh succeeded"
   elif ! grep -q "could not install $dest; it is unchanged" "$repo/out.log"; then
@@ -485,8 +485,10 @@ claim com.nckrtl.conn.dev conn conn-dev" ]] || fail "schemes: unexpected LaunchS
     done
     [[ -x "$repo/apps/gpui/rel-target/dev-daily/conn-app" ]] \
       || fail "relative target dir: conn-app was not built under apps/gpui/rel-target"
-    [[ -d "$repo/apps/gpui/rel-target/dev-daily/bundled-panels" ]] \
-      || fail "relative target dir: panels were not staged under apps/gpui/rel-target"
+    [[ ! -e "$repo/apps/gpui/rel-target/dev-daily/bundled-panels" ]] \
+      || fail "relative target dir: panels were staged under apps/gpui/rel-target"
+    [[ ! -e "$repo/out/Rel.app/Contents/Resources/panels" ]] \
+      || fail "relative target dir: the bundle ships packaged panels"
     [[ "$(cut -d'|' -f3 "$repo/cargo.log" | sort -u)" == "$repo/apps/gpui/rel-target" ]] \
       || fail "relative target dir: cargo did not get one absolute target dir: $(cat "$repo/cargo.log")"
   fi

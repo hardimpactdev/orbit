@@ -122,9 +122,12 @@ class RealSourceTests(unittest.TestCase):
             "conn-cef-helper",
             "conn-cef-renderer",
             "Conn.icns",
-            "stage-panels.sh",
         ):
             self.assertIn(name, bundle)
+        # Commander.app ships no web panels: Orbit hosts them.
+        self.assertNotIn("stage-panels.sh", bundle)
+        self.assertFalse((ROOT / rs.GPUI / "scripts/stage-panels.sh").exists())
+        self.assertFalse((ROOT / rs.GPUI / "panels/bundled-panels.txt").exists())
         self.assertIn("-p conn-ffi", (ROOT / rs.IOS / "scripts/build-core.sh").read_text().replace("--package", "-p"))
         tarball = (ROOT / rs.TARBALL).read_text()
         self.assertIn("crates/conn-preview/chrome.json", tarball)

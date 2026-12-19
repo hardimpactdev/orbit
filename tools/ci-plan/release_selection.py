@@ -105,8 +105,6 @@ PACKAGING = {
     f"{GPUI}/icons/Conn.icns": ((COMMANDER_MACOS, STATION_DARWIN),
                                 "copied into Commander.app (bundle-app.sh) and Conn Server.app (macos-app.sh)"),
     f"{GPUI}/scripts/bundle-app.sh": ((COMMANDER_MACOS,), "assembles Commander.app"),
-    f"{GPUI}/scripts/stage-panels.sh": ((COMMANDER_MACOS,), "builds the panels bundled in Commander.app"),
-    surfaces.BUNDLED_PANELS: ((COMMANDER_MACOS,), "lists the panels bundled in Commander.app"),
     f"{IOS}/project.yml": ((COMMANDER_IOS,), "the iPhone app's XcodeGen spec"),
     f"{IOS}/scripts/build-core.sh": ((COMMANDER_IOS,), "builds ConnCore.xcframework from conn-ffi"),
     f"{IOS}/scripts/ios-bindings.sh": ((COMMANDER_IOS,), "generates the committed Swift bindings"),
@@ -152,7 +150,7 @@ CONN_NONE = (
     ((f"{GPUI}/lints/**", f"{SERVER}/lints/**"), "lint configuration"),
     ((f"{GPUI}/references.pin",), "reference checkout pin, read by sync-refs.sh only"),
     ((f"{GPUI}/icons/**",), "icon source; only Conn.icns is copied into an app"),
-    ((f"{GPUI}/panels/**",), "not a bundled panel's shipped file"),
+    ((f"{GPUI}/panels/**",), "hosted web panel source; Orbit serves it and Commander.app ships no panel"),
     ((f"{IOS}/ConnTests/**", f"{IOS}/ConnUITests/**"), "iPhone app tests"),
     ((f"{IOS}/scripts/**",), "iPhone check or QA script"),
     ((f"{SDK_HOST}/**",), "SDK host file release-tarball.mjs does not copy"),
@@ -1042,7 +1040,6 @@ def _conn(root, paths, result, graph, older, generated_unchanged, unknown):
     """Station and Commander, plus the shared contracts crates, through Conn's Cargo graphs."""
     includes = surfaces.included_by(root)
     test_only = surfaces.test_readers(root)
-    bundled = None
     exporter_inputs = []
     embeds = None
 
@@ -1132,24 +1129,6 @@ def _conn(root, paths, result, graph, older, generated_unchanged, unknown):
             rel = path.removeprefix(SDK_HOST + "/")
             if any(rel == f or rel.startswith(f + "/") for f in shipped) and not plan.test_path(path):
                 result.add(STATION, f"{path}: SDK host file release-tarball.mjs copies", path)
-                continue
-        if path.startswith(GPUI + "/panels/"):
-            if bundled is None:
-                bundled = surfaces.panel_folders(root)
-            rel = path.removeprefix("conn/")
-            panel = next((p for p in bundled if rel.startswith(p + "/")), None)
-            if panel is not None and LEGAL_NAME.match(PurePosixPath(path).name) and not _panel_test(rel):
-                # stage-panels.sh ships conn-panel.json and the build's dist/ only: a licence text gets
-                # there only when the panel's sources import it by name.
-                readers = _panel_readers(root, f"conn/{panel}", path)
-                if readers:
-                    result.add((COMMANDER_MACOS,), f"{path}: named by {readers[0]} of bundled panel {panel}", path)
-                else:
-                    result.excluded[path] = (f"licence or provenance text of bundled panel {panel}: stage-panels.sh "
-                                             "ships only conn-panel.json and dist/, and no panel source names it")
-                continue
-            if panel is not None and not _panel_test(rel.removeprefix(panel + "/")) and not path.endswith(".md"):
-                result.add((COMMANDER_MACOS,), f"{path}: bundled panel {panel} (stage-panels.sh)", path)
                 continue
         if path in surfaces.CONN_ALL:
             for ids in CONN_PRODUCTS.values():
@@ -1312,20 +1291,6 @@ def _exporter_feature(root, folder, feature):
             if (root / EXPORTER / dep["path"]).resolve() == (root / folder).resolve():
                 return True
     return False
-
-
-def _panel_readers(root, panel, path):
-    """The tracked non-Markdown files of a bundled panel that name `path`'s file name."""
-    found = subprocess.run(["git", "grep", "-l", "-F", "-i", PurePosixPath(path).name, "--", panel, ":!*.md"],
-                           cwd=root, capture_output=True, text=True)
-    if found.returncode not in (0, 1):
-        raise ValueError(f"git grep in {panel} failed: {found.stderr.strip()}")
-    return [line for line in found.stdout.splitlines() if line != path]
-
-
-def _panel_test(rel):
-    name = PurePosixPath(rel).name
-    return plan.test_path(rel) or ".test." in name or ".spec." in name or rel.startswith(("e2e/", "test/"))
 
 
 def _workspace_config(path):
