@@ -73,10 +73,6 @@ pub struct Context {
     pub schedule_runs_queued: std::sync::Arc<tokio::sync::Notify>,
     /// The node's live log streams.
     pub logs: logs::Hub,
-    /// The private DNS server the `dns` role holder runs in-process until `<prefix>-dns.service` owns port 53
-    /// ([`roles::dns`]): the fallback that keeps a node answering through an upgrade. Started by
-    /// [`roles::dns::start_in_process`], which skips the listener when the service owns the port.
-    pub dns: orbit_agent_vpn::dns::Dns,
     /// The orders running now; background host changes hold it so the agent's own restart waits
     /// for them ([`bus::Running::hold`]).
     pub running: bus::Running,
@@ -388,7 +384,6 @@ pub(crate) mod tests {
             subject_prefix: "orbit".into(),
             schedule_runs_queued: Default::default(),
             logs: logs::Hub::detached(),
-            dns: orbit_agent_vpn::dns::Dns::detached(&state),
             running: bus::Running::default(),
             hibernation: crate::wake::idle::Settings::default(),
             recent_use: std::sync::Arc::new(crate::wake::idle::RecentUse::default()),
@@ -635,13 +630,22 @@ pub(crate) mod tests {
         let marks = ctx.roles.role_marks();
         std::fs::create_dir_all(&marks).unwrap();
         std::fs::write(format!("{marks}/dns"), b"").unwrap();
+        // No orbit-dns build is staged: the zone is saved for the service, and the Technician never serves it.
         let res = dispatch(&ctx, &req_with(action::DNS_CONVERGE, zone.clone()));
-        assert!(res.ok, "{res:?}");
+        assert!(
+            res.error
+                .as_deref()
+                .unwrap()
+                .starts_with("dns.service_missing: "),
+            "{res:?}"
+        );
         let expected: orbit_vpn_zone::Published = serde_json::from_value(zone).unwrap();
-        assert_eq!(res.output["digest"], expected.digest());
-        assert_eq!(res.output["lan"], "192.168.6.10");
-        assert_eq!(res.output["served_by"], "agent");
-        assert_eq!(ctx.dns.saved_zone().unwrap(), Some(expected));
+        assert_eq!(
+            orbit_agent_vpn::dns::ZoneFile::new(&ctx.roles.state)
+                .saved()
+                .unwrap(),
+            Some(expected)
+        );
         assert!(!std::path::Path::new(&format!("{marks}/vpn")).exists());
         let _ = std::fs::remove_dir_all(&ctx.roles.state);
     }
