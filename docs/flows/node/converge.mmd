@@ -87,13 +87,19 @@ sequenceDiagram
       %%> - the other nodes get the agent change only when this node succeeds; otherwise they fail with `node.converge_held` (`not converged`)
       %%> - each held node's `result.nodes.<node>` records `held_by` with the first node's name, `error_code` and `busy_reason`, read from that node's outcome in this Operation; a hold carries no other cause
     end
+    opt a node's plan converges nats
+      Note over GW: Converge each broker host alone<br/>after every other node
+      %%> What it does:
+      %%> - a node whose plan includes `nats` reloads or restarts the broker the other nodes' orders travel through, so it starts only after every other node finished, one broker host at a time, keeping the agent canary hold
+      %%> - a broker host whose `nats` role is in sync gets no `nats` work, no broker config and no reload
+    end
     alt everything matches and the listener is configured
       %% path: unchanged
       Note over GW: Skip the node's roles and Tools<br/>no node.converge or tool.converge order
       %%> Result:
       %%> - the node's status is `unchanged`; its roles become `active`
       %%> - an online node still gets the VPN step below
-    else items differ or listener needs configuration, each node in parallel
+    else items differ or listener needs configuration, each other node in parallel
       %% path: converge
       GW->>B: Publish node.converge order<br/>&lt;op&gt;.node.converge.node-&lt;i&gt; on orbit.agent.{node}.orders
       B->>N: Pull node.converge order

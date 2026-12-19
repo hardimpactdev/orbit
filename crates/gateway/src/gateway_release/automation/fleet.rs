@@ -213,6 +213,18 @@ impl State {
         self.last_rolled_out_gateway_sha.as_deref() != Some(sha)
     }
 
+    /// Whether the last fleet converge that succeeded for this Gateway and agent target reached every one of
+    /// `nodes`. A node that was offline then, or joined since, is not covered: on its next presence it is planned
+    /// again from its own report, so a fleet-wide "nothing changed" never skips it.
+    fn covers(&self, gateway_sha: &str, agent_sha: Option<&str>, nodes: &[String]) -> bool {
+        self.latest.as_ref().is_some_and(|latest| {
+            latest.status == Status::Succeeded
+                && latest.gateway_sha == gateway_sha
+                && latest.agent_sha.as_deref() == agent_sha
+                && nodes.iter().all(|node| latest.nodes.contains(node))
+        })
+    }
+
     pub(super) fn latest_agent_sha(&self) -> Option<&str> {
         self.latest
             .as_ref()
@@ -633,7 +645,6 @@ async fn retry(
         "auto-release:{gateway_sha}:{}:retry-{attempt}",
         agent_sha.unwrap_or("none")
     );
-    let full = fleet.gateway_changed(gateway_sha);
     let mut rollout = deferred.clone();
     let result = api::transaction(async || {
         if !gate.open().await? {
@@ -669,7 +680,8 @@ async fn retry(
         let Some(targets) = retry_targets(gateway, deferred, agent_sha).await? else {
             return Ok(None);
         };
-        let admitted = converge::admit_many(gateway, &targets, full).await?;
+        // Automatic convergence is never full: each node reconciles only its drifted roles.
+        let admitted = converge::admit_many(gateway, &targets, false).await?;
         idb::store(
             &idb::NewRecord {
                 caller: RETRY_CALLER,
@@ -682,7 +694,8 @@ async fn retry(
             Utc::now(),
         )
         .await?;
-        rollout.nodes = targets;
+        // The rollout keeps every node of the target: those that converged in an earlier attempt stay covered
+        // ([`State::covers`]), the retry admits only the waiting ones.
         rollout.operation_id = Some(admitted.operation.id);
         save(&rollout).await?;
         Ok(Some(Work::Fleet(admitted)))
@@ -1543,8 +1556,16 @@ impl Batch {
         Ok(batch)
     }
 
-    fn needs_rollout(&self, full: bool, agent_changed: bool) -> bool {
-        !self.nodes.is_empty() && (full || agent_changed || self.behind || !self.repin.is_empty())
+    /// Whether the fleet takes a converge: a new Gateway or agent target, an agent behind or to repin, or a node the
+    /// last converge for this target did not reach (`uncovered`). None of these makes it full: each node plans from
+    /// its own report and an in-sync role gets no order.
+    fn needs_rollout(&self, gateway_changed: bool, agent_changed: bool, uncovered: bool) -> bool {
+        !self.nodes.is_empty()
+            && (gateway_changed
+                || agent_changed
+                || uncovered
+                || self.behind
+                || !self.repin.is_empty())
     }
 }
 
@@ -2210,8 +2231,9 @@ where
     B: FnMut(String) -> BF + Send,
     BF: Future<Output = Result<MigrationEligibility>> + Send,
 {
-    let full = fleet.gateway_changed(gateway_sha);
+    let gateway_changed = fleet.gateway_changed(gateway_sha);
     let agent_changed = fleet.last_rolled_out_agent_sha.as_deref() != agent_sha;
+    let uncovered = |batch: &Batch| !fleet.covers(gateway_sha, agent_sha, &batch.nodes);
     let targets = match Targets::read(fleet, agent_sha).await {
         Ok(targets) => targets,
         Err(Refusal::Stale) => {
@@ -2278,7 +2300,7 @@ where
             darwin_sha,
         });
     }
-    if !batch.needs_rollout(full, agent_changed) {
+    if !batch.needs_rollout(gateway_changed, agent_changed, uncovered(&batch)) {
         return Ok(RolloutOutcome {
             work: Work::Idle,
             macos_wait,
@@ -2302,7 +2324,7 @@ where
             return Ok(Work::Idle);
         }
         let batch = Batch::select(gateway, linux_sha, darwin_sha.as_deref()).await?;
-        if !batch.needs_rollout(full, agent_changed) {
+        if !batch.needs_rollout(gateway_changed, agent_changed, uncovered(&batch)) {
             return Ok(Work::Idle);
         }
         rollout.nodes = batch.nodes;
@@ -2335,7 +2357,8 @@ where
         let admitted = converge::admit_many_with_pin(
             gateway,
             &rollout.nodes,
-            full,
+            // Automatic convergence is never full, also for a new Gateway: only drifted roles reconcile.
+            false,
             &batch.repin,
             resolved_pin,
         )

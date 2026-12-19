@@ -1265,6 +1265,75 @@ mod tests {
         assert_eq!(done["status"], "succeeded", "{done}");
     }
 
+    /// A fleet converge sends each node only its drifted roles, and the broker host's `nats` converge goes after the
+    /// other node finished. Once both report in sync, a second pass sends no role order: no role mutation and no
+    /// broker reload.
+    #[laravel::test(app = with_converge_agent)]
+    async fn broker_work_goes_last_and_a_second_pass_sends_no_role_order(app: Application) {
+        let state = state(&app).await;
+        let agent = state.bus.agent().unwrap();
+        node("broker", &[("nats", "active"), ("vpn", "active")]).await;
+        node("db", &[("database", "active"), ("app-prod", "active")]).await;
+        for name in ["broker", "db"] {
+            db::record_seal_key(name, &agent.seal_key(name))
+                .await
+                .unwrap();
+            crate::presence::test_heartbeat(name, Utc::now())
+                .await
+                .unwrap();
+        }
+        report(&state, "broker", &[("nats", false), ("vpn", true)]).await;
+        report(&state, "db", &[("database", false), ("app-prod", true)]).await;
+        let role_orders = || {
+            agent
+                .runs()
+                .into_iter()
+                .filter(|run| run.kind == orbit_proto::action::NODE_CONVERGE)
+                .map(|run| (run.node, run.params["roles"].clone()))
+                .collect::<Vec<_>>()
+        };
+
+        let (status, reply) = post(
+            &state,
+            "/api/v1/nodes/converge",
+            Some(json!({"nodes": ["broker", "db"]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+        assert_eq!(reply["data"]["input"]["full"], false);
+        let done = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        assert_eq!(
+            role_orders(),
+            [
+                ("db".to_owned(), json!(["database"])),
+                ("broker".to_owned(), json!(["nats"])),
+            ]
+        );
+
+        report(&state, "broker", &[("nats", true), ("vpn", true)]).await;
+        report(&state, "db", &[("database", true), ("app-prod", true)]).await;
+        let (_, reply) = post(
+            &state,
+            "/api/v1/nodes/converge",
+            Some(json!({"nodes": ["broker", "db"]})),
+        )
+        .await;
+        let done = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+        for name in ["broker", "db"] {
+            assert_eq!(
+                done["result"]["nodes"][name]["status"], "unchanged",
+                "{done}"
+            );
+        }
+        assert_eq!(
+            role_orders().len(),
+            2,
+            "the second pass sends no role order"
+        );
+    }
+
     #[laravel::test(app = crate::app::testing)]
     async fn converging_many_nodes_skips_matching_nodes_and_reports_each(app: Application) {
         let state = state(&app).await;
