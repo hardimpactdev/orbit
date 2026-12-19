@@ -184,8 +184,8 @@ jobs:
       && github.event.sender.id == 331678173))
       && 'orbit-linux' || 'ubuntu-24.04'
       }}
-    # A cold Orbit Gateway test build plus conn-gateway-api and conn-orbit.
-    timeout-minutes: 60
+    # A cold Orbit Gateway test build plus conn-gateway-api and conn-orbit (p90 ~9m, cold max ~16m).
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: conn/apps/server
@@ -641,6 +641,20 @@ jobs:
         run: python3 -m unittest contracts/test_check_boundaries.py
       - name: Cargo dependency boundaries
         run: python3 -I contracts/check_boundaries.py
+      - name: Ensure PyYAML is available
+        run: |
+          if ! python3 -c 'import yaml' 2>/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends python3-yaml
+          fi
+      # Real Cargo release-selection and Apple signing-plan graphs (~25s, metadata only):
+      # catches manifest/lockfile changes that pull unintended crates into shipped binaries
+      # even when the Linux Station archive job itself is not selected.
+      - name: Release selection and Apple signing graph tests
+        run: |
+          set -euo pipefail
+          ORBIT_TEST_RELEASE_GRAPH=1 python3 -m unittest discover -s tools/ci-plan -p 'test_release_selection.py'
+          ORBIT_TEST_RELEASE_GRAPH=1 python3 -m unittest discover -s tools/ci-plan -p 'test_apple_signing_plan.py'
       - name: Clean up self-hosted work and temp directories
         if: always() && runner.environment != 'github-hosted'
         run: |

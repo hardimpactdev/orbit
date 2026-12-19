@@ -37,33 +37,80 @@ pub(crate) mod history {
         )
     }
 
-    /// Maps a write the archive guard refused to [`archived`]; any other failure is a database error.
+    /// Maps a write the archive guard refused to [`archived`] and one the metadata guard refused to a validation
+    /// failure; any other failure is a database error.
     fn export_error(error: laravel::Error) -> Refusal {
-        if error.to_string().contains("tasks.archived") {
+        let text = error.to_string();
+        if text.contains("tasks.archived") {
             archived()
+        } else if text.contains("tasks.export_metadata") {
+            crate::validation(
+                "export: an incomplete capture names its reason and the envelope version is at least 1",
+            )
         } else {
             crate::database_error(error)
         }
     }
 
-    /// One redacted export: its message content and its tool activity, as Station redacted them.
+    /// One redacted export: its message content and its tool activity, as Station redacted them, and how complete
+    /// the capture is.
     #[derive(Debug, Clone, Copy)]
     pub(crate) struct Export<'a> {
         pub messages: &'a str,
         pub tool_activity: &'a str,
+        pub capture: Capture<'a>,
+    }
+
+    /// How a capture went, in the `task.history` vocabulary: the envelope version it read, `incomplete` with a safe
+    /// `reason` when entries are missing or the capture failed part-way, and a JSON description of what it left out.
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct Capture<'a> {
+        pub envelope_version: u32,
+        pub status: orbit_proto::rpc::TaskHistoryStatus,
+        pub reason: Option<&'a str>,
+        pub omitted: Option<&'a serde_json::Value>,
+    }
+
+    impl Capture<'_> {
+        /// A capture of every entry with the current envelope version.
+        pub(crate) const COMPLETE: Capture<'static> = Capture {
+            envelope_version: orbit_proto::conn::TASK_HISTORY_VERSION,
+            status: orbit_proto::rpc::TaskHistoryStatus::Complete,
+            reason: None,
+            omitted: None,
+        };
+
+        fn status(&self) -> &'static str {
+            match self.status {
+                orbit_proto::rpc::TaskHistoryStatus::Complete => "complete",
+                orbit_proto::rpc::TaskHistoryStatus::Incomplete => "incomplete",
+            }
+        }
+
+        fn omitted(&self) -> Option<String> {
+            self.omitted.map(serde_json::Value::to_string)
+        }
     }
 
     /// Stores the temporary export of a recorded conversation (`task_agent_conversations.id`), replacing an earlier one.
     /// Refuses with `tasks.archived` once the conversation's task is archived.
     pub(crate) async fn store_export(conversation: i64, export: Export<'_>) -> HostResult<()> {
-        sql("INSERT INTO task_conversation_exports (conversation_id, messages, tool_activity, exported_at)
-             VALUES (?1, ?2, ?3, ?4)
+        let capture = export.capture;
+        sql("INSERT INTO task_conversation_exports
+                (conversation_id, messages, tool_activity, exported_at, envelope_version, status, reason, omitted)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT (conversation_id) DO UPDATE SET
-                 messages = excluded.messages, tool_activity = excluded.tool_activity, exported_at = excluded.exported_at")?
+                 messages = excluded.messages, tool_activity = excluded.tool_activity, exported_at = excluded.exported_at,
+                 envelope_version = excluded.envelope_version, status = excluded.status, reason = excluded.reason,
+                 omitted = excluded.omitted")?
         .bind(conversation)
         .bind(export.messages)
         .bind(export.tool_activity)
         .bind(ts(Utc::now()))
+        .bind(i64::from(capture.envelope_version))
+        .bind(capture.status())
+        .bind(capture.reason)
+        .bind(capture.omitted())
         .statement()
         .await
         .map_err(export_error)?;
@@ -78,17 +125,25 @@ pub(crate) mod history {
         child_thread: &str,
         export: Export<'_>,
     ) -> HostResult<()> {
+        let capture = export.capture;
         sql("INSERT INTO task_conversation_child_exports
-                (conversation_id, environment_id, child_thread_id, messages, tool_activity, exported_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                (conversation_id, environment_id, child_thread_id, messages, tool_activity, exported_at,
+                 envelope_version, status, reason, omitted)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT (conversation_id, environment_id, child_thread_id) DO UPDATE SET
-                 messages = excluded.messages, tool_activity = excluded.tool_activity, exported_at = excluded.exported_at")?
+                 messages = excluded.messages, tool_activity = excluded.tool_activity, exported_at = excluded.exported_at,
+                 envelope_version = excluded.envelope_version, status = excluded.status, reason = excluded.reason,
+                 omitted = excluded.omitted")?
         .bind(conversation)
         .bind(environment)
         .bind(child_thread)
         .bind(export.messages)
         .bind(export.tool_activity)
         .bind(ts(Utc::now()))
+        .bind(i64::from(capture.envelope_version))
+        .bind(capture.status())
+        .bind(capture.reason)
+        .bind(capture.omitted())
         .statement()
         .await
         .map_err(export_error)?;

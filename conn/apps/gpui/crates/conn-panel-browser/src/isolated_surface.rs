@@ -23,8 +23,9 @@ use std::time::Duration;
 
 use conn_theme::Tokens;
 use conn_web::{
-    BrowserProfile, BrowserView, LoadOutcome, LoadReport, LoadSignal, LoadStamp, PageFailure,
-    PageLoadState, ProfileStatus, Rect as WebRect, WebError, WebRuntime, WebRuntimeState,
+    BrowserProfile, BrowserView, HiddenMode, LoadOutcome, LoadReport, LoadSignal, LoadStamp,
+    PageFailure, PageLoadState, ProfileStatus, Rect as WebRect, WebError, WebRuntime,
+    WebRuntimeState,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -200,6 +201,8 @@ pub struct IsolatedSurface {
     visible: Rc<Cell<bool>>,
     /// Make the page even while hidden, so an agent can drive it.
     view_while_hidden: Rc<Cell<bool>>,
+    /// What hiding does to the page: an open web panel keeps running, other pages suspend.
+    hidden_mode: Rc<Cell<HiddenMode>>,
     /// The only origin the page's main frame may load (a web panel's); `None` leaves it open.
     navigation_origin: Rc<RefCell<Option<String>>>,
     /// Optional document-start script hook (used by web panels for the WebMCP bootstrap).
@@ -340,6 +343,7 @@ impl IsolatedSurface {
             creating_view: Rc::new(Cell::new(false)),
             visible: Rc::new(Cell::new(true)),
             view_while_hidden: Rc::new(Cell::new(false)),
+            hidden_mode: Rc::new(Cell::new(HiddenMode::Suspend)),
             navigation_origin: Rc::new(RefCell::new(None)),
             document_start_script: Rc::new(RefCell::new(None)),
             profile: BrowserProfile::Shared,
@@ -416,6 +420,7 @@ impl IsolatedSurface {
             creating_view: Rc::new(Cell::new(false)),
             visible: Rc::new(Cell::new(true)),
             view_while_hidden: Rc::new(Cell::new(false)),
+            hidden_mode: Rc::new(Cell::new(HiddenMode::Suspend)),
             navigation_origin: Rc::new(RefCell::new(None)),
             document_start_script: Rc::new(RefCell::new(None)),
             profile,
@@ -499,6 +504,22 @@ impl IsolatedSurface {
             view.set_navigation_origin(origin.clone());
         }
         *self.navigation_origin.borrow_mut() = origin;
+    }
+
+    /// Keeps the page running while the surface is hidden, as an open web panel must: its
+    /// timers, event streams and bridge calls go on, while it paints nothing, is muted and
+    /// loses focus. Other surfaces suspend their page when hidden, as a background tab does.
+    pub fn keep_running_while_hidden(&mut self) {
+        self.hidden_mode.set(HiddenMode::KeepRunning);
+        if let Some(view) = self.view.borrow().as_ref() {
+            view.set_hidden_mode(HiddenMode::KeepRunning);
+        }
+    }
+
+    /// What hiding does to the page.
+    #[must_use]
+    pub fn hidden_mode(&self) -> HiddenMode {
+        self.hidden_mode.get()
     }
 
     /// Reports the main frame's failures as [`SurfaceEvent::LoadFailed`] and sends
@@ -739,6 +760,7 @@ impl IsolatedSurface {
         let last_scale = self.last_scale.clone();
         let visible = self.visible.clone();
         let view_while_hidden = self.view_while_hidden.clone();
+        let hidden_mode = self.hidden_mode.clone();
         let applied_hidden = self.applied_hidden.clone();
         let navigation_origin = self.navigation_origin.clone();
         let document_start_script = self.document_start_script.clone();
@@ -877,6 +899,7 @@ impl IsolatedSurface {
                     });
 
                     let hidden = !visible.get();
+                    browser_view.set_hidden_mode(hidden_mode.get());
                     browser_view.set_hidden(hidden);
                     applied_hidden.set(Some(hidden));
                     *hit_tester_slot.borrow_mut() =

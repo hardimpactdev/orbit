@@ -4,6 +4,7 @@ account's tool folders and Homebrew ahead of the system). Both launchers' shell 
 sources, so a change there runs here. Scratch repositories hold a copy of the script and a stub check.py that
 records its arguments and environment; HOME holds stub cargo, rustup and node."""
 
+import json
 import os
 from pathlib import Path
 import re
@@ -26,7 +27,17 @@ open(__file__ + ".args", "w").write(" ".join(sys.argv[1:]))
 open(__file__ + ".env", "w").write("\\n".join([os.environ["PATH"], os.environ.get("ORBIT_TEST_NATS_SERVER", "-"),
                                                os.environ.get("CARGO_BUILD_JOBS", "-"),
                                                shutil.which("vp") or "-"]))
+# A scripted outcome: `check.py.exit` holds the exit code, and `check.py.report` a report to write for --report
+# (with no such file, a stub report; with an empty one, none).
+outcome = __file__ + ".exit"
+code = int(open(outcome).read()) if os.path.exists(outcome) else 0
+if "--report" in sys.argv:
+    scripted = __file__ + ".report"
+    text = open(scripted).read() if os.path.exists(scripted) else '{"stub": %d}' % code
+    if text:
+        open(sys.argv[sys.argv.index("--report") + 1], "w").write(text)
 print("stub", *sys.argv[1:])
+sys.exit(code)
 """
 GIT_ENV = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t",
            "GIT_AUTHOR_EMAIL": "t@example.invalid", "GIT_COMMITTER_NAME": "t",
@@ -88,10 +99,11 @@ class TaskCheckTests(unittest.TestCase):
         self.git("commit", "-qm", text)
         return self.git("rev-parse", "HEAD")
 
-    def run_check(self, *args, base=None, mac=False, nats=None):
+    def run_check(self, *args, base=None, mac=False, nats=None, tmpdir=None):
         # The documented command, started from a `docs` application folder.
         command = " ".join(["cd", shlex.quote(str(self.repo)), "&&"]
                            + ([f"TASK_CHECK_BASE={shlex.quote(base)}"] if base is not None else [])
+                           + ([f"TMPDIR={shlex.quote(tmpdir)}"] if tmpdir is not None else [])
                            + ["monorepo/task-check.sh", *map(shlex.quote, args)])
         folder = str(self.repo / "docs")
         if mac:
@@ -182,16 +194,16 @@ class TaskCheckTests(unittest.TestCase):
         self.git("branch", "main", self.first)
         self.git("update-ref", "refs/remotes/origin/task-7", self.first)
         code, out, seen = self.run_check()
-        self.assertEqual((code, seen), (1, None), out)
+        self.assertEqual((code, seen), (2, None), out)
         self.assertIn("no refs/remotes/origin/main in this clone", out)
 
     def test_head_already_in_the_base_fails(self):
         self.git("update-ref", "refs/remotes/origin/main", self.second)
         code, out, seen = self.run_check()
-        self.assertEqual((code, seen), (1, None), out)
+        self.assertEqual((code, seen), (2, None), out)
         self.assertIn("is already in refs/remotes/origin/main", out)
         code, out, seen = self.run_check(base=self.second)
-        self.assertEqual((code, seen), (1, None), out)
+        self.assertEqual((code, seen), (2, None), out)
         self.assertIn("is already in TASK_CHECK_BASE", out)
 
     def test_a_pinned_base_must_be_a_full_known_commit_id(self):
@@ -202,7 +214,7 @@ class TaskCheckTests(unittest.TestCase):
                               (self.first + "\nrm -rf /", "full 40-character")):
             with self.subTest(base=base):
                 code, out, seen = self.run_check(base=base)
-                self.assertEqual((code, seen), (1, None), out)
+                self.assertEqual((code, seen), (2, None), out)
                 self.assertIn(message, out)
 
     def test_unrelated_history_fails(self):
@@ -211,7 +223,7 @@ class TaskCheckTests(unittest.TestCase):
         self.git("checkout", "-q", "work")
         self.git("update-ref", "refs/remotes/origin/main", other)
         code, out, seen = self.run_check()
-        self.assertEqual((code, seen), (1, None), out)
+        self.assertEqual((code, seen), (2, None), out)
         self.assertIn("shares no history", out)
 
     def test_missing_platform_tools_fail_before_any_check(self):
@@ -220,7 +232,7 @@ class TaskCheckTests(unittest.TestCase):
         if not system:
             self.tools(["rustup", "node"])
             code, out, seen = self.run_check()
-            self.assertEqual((code, seen), (1, None), out)
+            self.assertEqual((code, seen), (2, None), out)
             self.assertIn("needs cargo", out)
         self.tools(["cargo", "rustup", "node"])
         bin_dir = self.home / ".cargo/bin"
@@ -247,7 +259,7 @@ class TaskCheckTests(unittest.TestCase):
         for name in ("python3.15", "python3.14", "python3.13", "python3.12", "python3.11"):
             old_python(name)
         code, out, seen = self.run_check(mac=True)
-        self.assertEqual((code, seen), (1, None), out)
+        self.assertEqual((code, seen), (2, None), out)
         self.assertIn("needs Python 3.11 or later", out)
         self.assertIn("3.10.12", out)
 
@@ -259,12 +271,102 @@ class TaskCheckTests(unittest.TestCase):
             self.assertNotIn(construct, text)
         for mac in (False, True):
             code, out, _ = self.run_check(base="not a commit", mac=mac)
-            self.assertEqual(code, 1)
+            self.assertEqual(code, 2)
             self.assertIn(r"not not\ a\ commit", out)
 
     def test_it_takes_no_other_argument(self):
-        code, _, seen = self.run_check("--diff", "x..y")
-        self.assertEqual((code, seen), (2, None))
+        self.git("update-ref", "refs/remotes/origin/main", self.first)
+        for args in (("--diff", "x..y"), ("--report",), ("--report", ""), ("--plan", "--report", "r.json"),
+                     ("--report", "r.json", "--plan"), ("--plan", "x")):
+            with self.subTest(args=args):
+                code, out, seen = self.run_check(*args)
+                self.assertEqual((code, seen), (2, None), out)
+                self.assertIn("usage:", out)
+
+    def test_report_is_forwarded_to_the_strict_run(self):
+        self.git("update-ref", "refs/remotes/origin/main", self.first)
+        report = self.tmp / "out/report.json"
+        report.parent.mkdir()
+        report.write_text("stale")
+        for mac in (False, True):
+            with self.subTest(mac=mac):
+                code, out, seen = self.run_check("--report", str(report), mac=mac)
+                self.assertEqual((code, seen),
+                                 (0, f"run --strict --diff {self.first}..{self.second} --report {report}"), out)
+                self.assertEqual(json.loads(report.read_text()), {"stub": 0})
+        # A relative path is the caller's: the launcher starts in the `docs` application folder, and the
+        # documented command changes to the checkout first.
+        code, out, seen = self.run_check("--report", "rel.json")
+        self.assertEqual((code, seen),
+                         (0, f"run --strict --diff {self.first}..{self.second} --report {self.repo / 'rel.json'}"), out)
+
+    def test_check_py_exit_codes_pass_through(self):
+        self.git("update-ref", "refs/remotes/origin/main", self.first)
+        report = self.tmp / "report.json"
+        for status in (0, 1, 2):
+            with self.subTest(status=status):
+                (self.repo / "monorepo/check.py.exit").write_text(str(status))
+                self.assertEqual(self.run_check()[0], status)
+                self.assertEqual(self.run_check("--report", str(report))[0], status)
+                self.assertEqual(json.loads(report.read_text()), {"stub": status})
+
+    def test_a_crash_or_missing_report_is_a_setup_failure(self):
+        self.git("update-ref", "refs/remotes/origin/main", self.first)
+        report = self.tmp / "report.json"
+        # Killed by a signal, or any status outside the contract: no verdict, exit 2.
+        (self.repo / "monorepo/check.py.exit").write_text("137")
+        code, out, _ = self.run_check("--report", str(report))
+        self.assertEqual(code, 2, out)
+        self.assertIn("status 137", out)
+        self.assertEqual(json.loads(report.read_text())["status"], "setup_failure")
+        # Exit 1 with an empty report (check.py crashed before its verdict): a setup failure, not a check failure.
+        (self.repo / "monorepo/check.py.exit").write_text("1")
+        (self.repo / "monorepo/check.py.report").write_text("")
+        code, out, _ = self.run_check("--report", str(report))
+        self.assertEqual(code, 2, out)
+        self.assertIn("without writing the report", out)
+        self.assertEqual(json.loads(report.read_text())["failures"], {"check": 0, "setup": 1})
+
+    def test_an_unusable_tmpdir_is_a_setup_failure_with_a_report(self):
+        # A missing or unwritable TMPDIR (or a full disk) stops the private python3 link: infrastructure, not a check.
+        self.git("update-ref", "refs/remotes/origin/main", self.first)
+        report = self.tmp / "report.json"
+        for mac in (False, True):
+            with self.subTest(mac=mac):
+                report.write_text("stale")
+                code, out, seen = self.run_check("--report", str(report), mac=mac, tmpdir=str(self.tmp / "no-such/x"))
+                self.assertEqual((code, seen), (2, None), out)
+                self.assertIn("cannot create a temporary folder", out)
+                document = json.loads(report.read_text())
+                self.assertEqual({k: document[k] for k in ("head", "status", "exit_code", "failures")},
+                                 {"head": self.second, "status": "setup_failure", "exit_code": 2,
+                                  "failures": {"check": 0, "setup": 1}})
+                self.assertIn("cannot create a temporary folder", document["steps"][0]["message"])
+        # Without --report the code is the same.
+        code, out, _ = self.run_check(tmpdir=str(self.tmp / "no-such/x"))
+        self.assertEqual(code, 2, out)
+
+    def test_setup_failures_before_check_py_write_a_report(self):
+        report = self.tmp / "report.json"
+        # No remote main: HEAD is already resolved, so the report names it.
+        code, out, seen = self.run_check("--report", str(report))
+        self.assertEqual((code, seen), (2, None), out)
+        document = json.loads(report.read_text())
+        self.assertEqual({k: document[k] for k in ("head", "status", "exit_code", "failures")},
+                         {"head": self.second, "status": "setup_failure", "exit_code": 2,
+                          "failures": {"check": 0, "setup": 1}})
+        (step,) = document["steps"]
+        self.assertEqual((step["result"], step["failure"]), ("failed", "setup"))
+        self.assertIn("no refs/remotes/origin/main", step["message"])
+        # A message with quotes, backslashes and a newline stays valid JSON.
+        code, out, _ = self.run_check("--report", str(report), base='a"b\\c\nd')
+        self.assertEqual(code, 2, out)
+        self.assertIn("TASK_CHECK_BASE must be", json.loads(report.read_text())["steps"][0]["message"])
+        # An unwritable report: still exit 2, and the reason is printed.
+        missing = self.tmp / "no-such-folder/report.json"
+        code, out, _ = self.run_check("--report", str(missing))
+        self.assertEqual(code, 2, out)
+        self.assertIn("cannot write the report", out)
 
 
 if __name__ == "__main__":
