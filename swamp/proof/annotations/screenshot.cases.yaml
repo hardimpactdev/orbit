@@ -1,0 +1,264 @@
+# Swamp proof cases for Hub annotation screenshots.
+# PUT/GET /api/v1/annotations/{annotation}/screenshot: one streamed PNG, JPEG or WebP screenshot per annotation, at most
+# 8 MiB, kept under <data_dir>/annotation-assets/ beside the Gateway database with its metadata in annotation_assets;
+# a retry of the same bytes replays by SHA-256, other bytes conflict, and only the owner thread with access to the
+# environment and the Project uploads to or downloads from a live annotation. Records and files only: no Operation
+# starts. The 8 MiB ceiling itself is proven through the real router in
+# crates/gateway/src/api/annotation_screenshot_tests.rs, which sends 8,388,609 bytes.
+command: annotation:screenshot:upload
+commands:
+  - annotation:screenshot:download
+chart: annotations/screenshot
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unknown-environment-type-and-validation
+    batch: fresh-fleet
+    covers: [refused, validation, unsupported-type, no-operation]
+    summary: >-
+      A malformed owner query answers 422 validation.failed and a missing or unsupported Content-Type answers 415
+      annotation_asset.unsupported_type before any lookup; an unknown Conn environment answers 404 for both commands,
+      even with Gateway authority. Nothing starts and no file is kept.
+    act:
+      - api:
+          method: PUT
+          path: annotations/1/screenshot
+          query: {thread_id: thread-proof}
+          headers: {Content-Type: image/png}
+          raw_body_base64: iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAADElEQVR4nGNgIBkAAAAzAAGHXpxVAAAAAElFTkSuQmCC
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PUT
+          path: annotations/1/screenshot
+          query: {environment_id: nonexistent-env-proof, thread_id: thread-proof}
+          headers: {Content-Type: image/gif}
+          raw_body_base64: iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAADElEQVR4nGNgIBkAAAAzAAGHXpxVAAAAAElFTkSuQmCC
+          expect: {status: 415, code: annotation_asset.unsupported_type, request: none}
+      - api:
+          method: PUT
+          path: annotations/1/screenshot
+          query: {environment_id: nonexistent-env-proof, thread_id: thread-proof}
+          headers: {Content-Type: image/png}
+          raw_body_base64: iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAADElEQVR4nGNgIBkAAAAzAAGHXpxVAAAAAElFTkSuQmCC
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: GET
+          path: annotations/1/screenshot
+          query: {environment_id: nonexistent-env-proof, thread_id: thread-proof}
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - node_sh:
+          on: gateway
+          cmd: echo "temp-files=$(find /var/lib/orbit/annotation-assets/.tmp -type f 2>/dev/null | wc -l)"
+          contains: [temp-files=0]
+      - unchanged: {since: act, what: [operations]}
+
+  - id: upload-replay-download-and-refuse-per-owner
+    batch: no-grant
+    covers: [main, replay, conflict, download, summary, sibling-isolation, mismatch, truncated, tombstone, refused,
+             no-operation]
+    timeout: 900
+    summary: >-
+      With a direct grant to an Instance environment's node, app-prod uploads a 4x3 PNG to its annotation (201 with the
+      measured SHA-256, size and dimensions), replays the same bytes without storing them twice, is refused other bytes,
+      downloads the exact bytes with their type and SHA-256 ETag, and sees the metadata, never the bytes, in the list. A
+      sibling thread is answered as a missing annotation; a truncated PNG and a JPEG declared as PNG are refused and
+      leave no temp file; a removed annotation takes no screenshot. Without the grant every request is refused.
+    setup:
+      - project_fixture: {as: proj}
+      - instance_fixture: {as: inst, project: "${proj.slug}"}
+      - api:
+          method: GET
+          path: "instances/${inst.id}"
+          expect:
+            status: 200
+            json:
+              - {path: data.conn.environment_id, type: string, min_len: 1}
+          save: {data.conn.environment_id: env_id}
+      - api:
+          method: PATCH
+          path: "projects/${proj.slug}"
+          body: {external_domains: [proof-screenshot.example.com]}
+          expect: {status: 200}
+    act:
+      - api:
+          method: PUT
+          path: nodes/app-dev/access/app-prod
+          expect: {status: 200, request: none, json: [{path: data.already_exists, equals: false}]}
+      - api:
+          method: POST
+          path: annotations
+          as: app-prod
+          body:
+            environment_id: "${env_id}"
+            thread_id: thread-proof
+            capture: {environment_id: "${env_id}", capture_id: cap-shot-1, comment: Proof}
+            target: {surface: chrome, origin: "https://proof-screenshot.example.com"}
+          save: {data.id: annotation_id}
+          expect: {status: 201, request: none, json: [{path: data.screenshot, equals: null}]}
+      - api:
+          method: PUT
+          path: "annotations/${annotation_id}/screenshot"
+          query: {environment_id: "${env_id}", thread_id: thread-proof}
+          as: app-prod
+          headers: {Content-Type: image/png}
+          raw_body_base64: iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAADElEQVR4nGNgIBkAAAAzAAGHXpxVAAAAAElFTkSuQmCC
+          expect:
+            status: 201
+            request: none
+            json:
+              - {path: data.annotation_id, equals: '${annotation_id}'}
+              - {path: data.sha256, equals: 10d0e59e9b8917b35bb2f836f2e3de79ebaebc44c1a0b6eec625a383c2ad2c89}
+              - {path: data.bytes, equals: 69}
+              - {path: data.mime, equals: image/png}
+              - {path: data.width, equals: 4}
+              - {path: data.height, equals: 3}
+              - {path: data, lacks_keys: [storage_key]}
+      - api:
+          method: PUT
+          path: "annotations/${annotation_id}/screenshot"
+          query: {environment_id: "${env_id}", thread_id: thread-proof}
+          as: app-prod
+          key: screenshot-proof-retry
+          headers: {Content-Type: image/png}
+          raw_body_base64: iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAADElEQVR4nGNgIBkAAAAzAAGHXpxVAAAAAElFTkSuQmCC
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: meta.replayed, equals: true}
+              - {path: data.sha256, equals: 10d0e59e9b8917b35bb2f836f2e3de79ebaebc44c1a0b6eec625a383c2ad2c89}
+      - api:
+          method: PUT
+          path: "annotations/${annotation_id}/screenshot"
+          query: {environment_id: "${env_id}", thread_id: thread-proof}
+          as: app-prod
+          headers: {Content-Type: image/jpeg}
+          raw_body_base64: /9j/4AAQSkZJRgABAQAAAQABAAD/wAARCAAGAAgDASIAAhEBAxEB/9oAAhI0/9k=
+          expect: {status: 409, code: annotation_asset.conflict, request: none}
+      - api:
+          method: GET
+          path: "annotations/${annotation_id}/screenshot"
+          query: {environment_id: "${env_id}", thread_id: thread-proof}
+          as: app-prod
+          expect:
+            status: 200
+            request: none
+            headers:
+              content-type: image/png
+              content-length: "69"
+              etag: '"10d0e59e9b8917b35bb2f836f2e3de79ebaebc44c1a0b6eec625a383c2ad2c89"'
+      - api:
+          method: GET
+          path: annotations
+          query: {environment_id: "${env_id}", thread_id: thread-proof}
+          as: app-prod
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, len: 1}
+              - {path: data.0.screenshot.sha256, equals: 10d0e59e9b8917b35bb2f836f2e3de79ebaebc44c1a0b6eec625a383c2ad2c89}
+              - {path: data.0.screenshot.bytes, equals: 69}
+              - {path: data.0.screenshot, lacks_keys: [storage_key]}
+      - api:
+          method: PUT
+          path: "annotations/${annotation_id}/screenshot"
+          query: {environment_id: "${env_id}", thread_id: thread-sibling}
+          as: app-prod
+          headers: {Content-Type: image/png}
+          raw_body_base64: iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAADElEQVR4nGNgIBkAAAAzAAGHXpxVAAAAAElFTkSuQmCC
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: GET
+          path: "annotations/${annotation_id}/screenshot"
+          query: {environment_id: "${env_id}", thread_id: thread-sibling}
+          as: app-prod
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: POST
+          path: annotations
+          as: app-prod
+          body:
+            environment_id: "${env_id}"
+            thread_id: thread-proof
+            capture: {environment_id: "${env_id}", capture_id: cap-shot-2, comment: Second}
+            target: {surface: chrome, origin: "https://proof-screenshot.example.com"}
+          save: {data.id: second_id}
+          expect: {status: 201, request: none}
+      - api:
+          method: PUT
+          path: "annotations/${second_id}/screenshot"
+          query: {environment_id: "${env_id}", thread_id: thread-proof}
+          as: app-prod
+          headers: {Content-Type: image/png}
+          raw_body_base64: iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAADElEQVR4nGNgIBkAAAAzAAGHXpxVAAAAAElFTkSuQmA=
+          expect: {status: 422, code: annotation_asset.truncated, request: none}
+      - api:
+          method: PUT
+          path: "annotations/${second_id}/screenshot"
+          query: {environment_id: "${env_id}", thread_id: thread-proof}
+          as: app-prod
+          headers: {Content-Type: image/png}
+          raw_body_base64: /9j/4AAQSkZJRgABAQAAAQABAAD/wAARCAAGAAgDASIAAhEBAxEB/9oAAhI0/9k=
+          expect: {status: 422, code: annotation_asset.type_mismatch, request: none}
+      - api:
+          method: GET
+          path: "annotations/${second_id}/screenshot"
+          query: {environment_id: "${env_id}", thread_id: thread-proof}
+          as: app-prod
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: DELETE
+          path: "annotations/${second_id}"
+          query: {environment_id: "${env_id}", thread_id: thread-proof}
+          as: app-prod
+          expect: {status: 200, request: none, json: [{path: data.removed, equals: true}]}
+      - api:
+          method: PUT
+          path: "annotations/${second_id}/screenshot"
+          query: {environment_id: "${env_id}", thread_id: thread-proof}
+          as: app-prod
+          headers: {Content-Type: image/png}
+          raw_body_base64: iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAADElEQVR4nGNgIBkAAAAzAAGHXpxVAAAAAElFTkSuQmCC
+          expect: {status: 409, code: annotation.removed, request: none}
+      - api:
+          method: GET
+          path: "annotations/${second_id}/screenshot"
+          query: {environment_id: "${env_id}", thread_id: thread-proof}
+          as: app-prod
+          expect: {status: 409, code: annotation.removed, request: none}
+      - api:
+          method: DELETE
+          path: nodes/app-dev/access/app-prod
+          expect: {status: 200, json: [{path: data.already_absent, equals: false}]}
+    expect:
+      - api:
+          method: GET
+          path: "annotations/${annotation_id}/screenshot"
+          query: {environment_id: "${env_id}", thread_id: thread-proof}
+          as: app-prod
+          expect: {status: 403, code: node_access.required, request: none}
+      - api:
+          method: PUT
+          path: "annotations/${annotation_id}/screenshot"
+          query: {environment_id: "${env_id}", thread_id: thread-proof}
+          as: app-prod
+          headers: {Content-Type: image/png}
+          raw_body_base64: iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAYAAAC09K7GAAAADElEQVR4nGNgIBkAAAAzAAGHXpxVAAAAAElFTkSuQmCC
+          expect: {status: 403, code: node_access.required, request: none}
+      - sqlite_facts:
+          query: "SELECT annotation_id, bytes, mime, width, height FROM annotation_assets WHERE sha256 = '10d0e59e9b8917b35bb2f836f2e3de79ebaebc44c1a0b6eec625a383c2ad2c89'"
+          expect:
+            - {path: count, equals: 1}
+            - {path: rows.0.bytes, equals: 69}
+      - node_sh:
+          on: gateway
+          cmd: >-
+            echo "temp-files=$(find /var/lib/orbit/annotation-assets/.tmp -type f 2>/dev/null | wc -l)
+            stored=$(find /var/lib/orbit/annotation-assets/${annotation_id} -type f -name '*.png' | wc -l)"
+          contains: [temp-files=0, stored=1]
+      - unchanged: {since: act, what: [operations]}

@@ -348,7 +348,9 @@
               "api/annotations/list",
               "api/annotations/claim",
               "api/annotations/reassign",
-              "api/annotations/delete"
+              "api/annotations/delete",
+              "api/annotations/screenshot-upload",
+              "api/annotations/screenshot-download"
             ]
           },
           {

@@ -92,6 +92,7 @@ fn idempotency(operation: &Operation) -> Value {
             Replay::Cluster(command, status) => format!("cluster:{command}:{}", status.as_u16()),
             Replay::DatabaseQuery => "database-query".to_owned(),
             Replay::FirewallRule => "firewall-rule".to_owned(),
+            Replay::StoredDigest => "stored-digest".to_owned(),
         };
         json!({
             "scope": scope,

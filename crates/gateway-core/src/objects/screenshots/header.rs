@@ -378,8 +378,8 @@ fn webp(b: &[u8]) -> Result<Header, Sniff> {
     })
 }
 
-/// Whole minimal files of each format, for tests here and in the store.
-#[cfg(test)]
+/// Whole minimal files of each format, for tests here, in the store and of the API.
+#[cfg(any(test, feature = "test-fixtures"))]
 pub mod fixtures {
     use super::{IEND, crc32};
 
@@ -419,13 +419,21 @@ pub mod fixtures {
     fn riff(chunk: &[u8; 4], data: &[u8]) -> Vec<u8> {
         let mut body = b"WEBP".to_vec();
         body.extend_from_slice(chunk);
-        body.extend_from_slice(&u32::try_from(data.len()).unwrap().to_le_bytes());
+        body.extend_from_slice(
+            &u32::try_from(data.len())
+                .expect("a fixture chunk fits in u32")
+                .to_le_bytes(),
+        );
         body.extend_from_slice(data);
         if data.len() % 2 == 1 {
             body.push(0);
         }
         let mut out = b"RIFF".to_vec();
-        out.extend_from_slice(&u32::try_from(body.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(
+            &u32::try_from(body.len())
+                .expect("a fixture file fits in u32")
+                .to_le_bytes(),
+        );
         out.extend_from_slice(&body);
         out
     }

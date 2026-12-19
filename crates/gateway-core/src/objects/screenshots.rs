@@ -185,14 +185,6 @@ impl Store {
         Self::new(database.parent().unwrap_or(Path::new("")).join(DIR))
     }
 
-    /// The store beside `ORBIT_DB`.
-    #[must_use]
-    pub fn configured() -> Self {
-        Self::beside(Path::new(
-            &std::env::var_os("ORBIT_DB").unwrap_or_else(|| "orbit.db".into()),
-        ))
-    }
-
     #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
@@ -294,6 +286,20 @@ impl Store {
         staged: Staged,
         now: DateTime<Utc>,
     ) -> laravel::Result<Attach> {
+        self.attach_admitted(annotation_id, owner, staged, now, async || Ok(()))
+            .await
+    }
+
+    /// [`Self::attach`] once `admit` passes, first thing in the same transaction, so the caller's own access checks
+    /// and the publish see one state of the records. An error from `admit` publishes nothing and is returned.
+    pub async fn attach_admitted(
+        &self,
+        annotation_id: i64,
+        owner: &Owner,
+        staged: Staged,
+        now: DateTime<Utc>,
+        admit: impl AsyncFnOnce() -> laravel::Result<()>,
+    ) -> laravel::Result<Attach> {
         // Unique per upload, so a losing concurrent upload of the same bytes never names the winner's file.
         let storage_key = format!(
             "{annotation_id}/{}.{}",
@@ -313,6 +319,7 @@ impl Store {
         };
         let published = std::sync::atomic::AtomicBool::new(false);
         let answer = crate::db::transaction(async |_| {
+            admit().await?;
             match annotation_assets::standing(annotation_id, owner).await? {
                 Standing::Owned => {}
                 Standing::Removed => return Ok(Attach::Removed),

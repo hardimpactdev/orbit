@@ -96,6 +96,22 @@ pub async fn get(id: i64, owner: &Owner) -> Result<Option<Asset>> {
     .transpose()
 }
 
+/// The screenshots of every annotation `owner` owns, by annotation ID: what a list shows beside its rows.
+pub async fn of_owner(owner: &Owner) -> Result<std::collections::BTreeMap<i64, Asset>> {
+    sql(
+        "SELECT a.annotation_id, a.storage_key, a.sha256, a.bytes, a.mime, a.width, a.height, a.created_at
+         FROM annotation_assets a JOIN annotations n ON n.id = a.annotation_id
+         WHERE n.owner_environment_id = ?1 AND n.owner_thread_id = ?2",
+    )?
+    .bind(&owner.environment_id)
+    .bind(&owner.thread_id)
+    .select()
+    .await?
+    .iter()
+    .map(|r| row(r).map(|asset| (asset.annotation_id, asset)))
+    .collect()
+}
+
 /// Records `asset`. The caller checked, in the same transaction, that the annotation stands and has no screenshot.
 pub async fn insert(asset: &Asset) -> Result<()> {
     sql(

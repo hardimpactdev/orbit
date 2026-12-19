@@ -2,6 +2,8 @@
 
 Declarative HTTP API, MCP, NATS/agent, SQLite, and local fixture steps for Orbit's Gateway -> NATS -> agent stack.
 """
+import base64
+import binascii
 import copy
 import json
 import os
@@ -427,11 +429,15 @@ def _op_ids(run):
     'api',
     ('setup', 'act', 'expect'),
     {'method', 'path'},
-    {'query', 'body', 'raw_body', 'headers', 'as', 'key', 'expect', 'save', 'follow_path', 'operation_seconds',
+    {'query', 'body', 'raw_body', 'raw_body_base64', 'headers', 'as', 'key', 'expect', 'save', 'follow_path',
+     'operation_seconds',
      'until_seconds', 'retry_on_extension_busy'},
 )
 def api(run, args):
-    """Send one HTTP request to the inner Gateway API (or root path starting with `/`)."""
+    """Send one HTTP request to the inner Gateway API (or root path starting with `/`).
+
+    The body is one of `body` (JSON), `raw_body` (text, sent as UTF-8) or `raw_body_base64` (bytes, such as an image).
+    """
     method = str(args['method']).upper()
     raw_path = str(args['path'])
     path = raw_path if raw_path.startswith('/') else '/api/v1/' + raw_path
@@ -443,6 +449,16 @@ def api(run, args):
     if expect.get('request', 'none') != 'none':
         raise Infra(f'{label} expect request must be none')
 
+    bodies = [name for name in ('body', 'raw_body', 'raw_body_base64') if args.get(name) is not None]
+    if len(bodies) > 1:
+        raise Infra(f'{label}: send one of {bodies}, not several')
+    raw_body_base64 = args.get('raw_body_base64')
+    if raw_body_base64 is not None:
+        try:
+            base64.b64decode(str(raw_body_base64), validate=True)
+        except (binascii.Error, ValueError) as error:
+            raise Infra(f'{label}: raw_body_base64 is not base64: {error}') from error
+        raw_body_base64 = str(raw_body_base64)
     headers = {str(k): str(v) for k, v in (args.get('headers') or {}).items()}
     if args.get('key') is not None:
         headers['Idempotency-Key'] = str(args['key'])
@@ -454,6 +470,7 @@ def api(run, args):
         'query': args.get('query'),
         'body': args.get('body'),
         'raw_body': args.get('raw_body'),
+        'raw_body_base64': raw_body_base64,
         'headers': headers,
         'as': args.get('as'),
         'follow': (args.get('follow_path') or 'data.id') if 'operation' in expect else None,

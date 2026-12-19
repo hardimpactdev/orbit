@@ -228,6 +228,16 @@ pub fn serve(
                 crate::access::record_serving(serving).await?;
             }
             let state = app.resolve::<AppState>().await?;
+            // Uploads a stopped Gateway left half way: no upload runs before the listener opens.
+            match state.screenshots.sweep().await {
+                Ok(0) => {}
+                Ok(removed) => {
+                    tracing::info!(removed, "removed unfinished annotation screenshot uploads");
+                }
+                Err(err) => {
+                    tracing::warn!(err = %err, "sweep unfinished annotation screenshot uploads");
+                }
+            }
             let release = app.resolve::<crate::gateway_release::Service>().await?;
             // Every required listener subscribes before the NATS auth callout admits an agent, so no agent request
             // meets `NoResponders`. Each listener runs supervised: the Gateway exits when one ends.
