@@ -107,6 +107,7 @@ impl ConnApp {
         self.prepare_history(cx);
         if self.sync_panel_owner() {
             self.save_thread_panels(cx);
+            self.sync_device_screen_discovery(cx);
         }
         self.schedule_session_state_save(cx);
         self.sync_preview_host(cx);

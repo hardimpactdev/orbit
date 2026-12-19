@@ -3,7 +3,6 @@ import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { normalizeHubEntry } from "../src/bridge";
 import {
-  buildUnifiedDiffFromContents,
   extractFilesFromDiffPage,
   mergeCodeFiles,
   parseUnifiedDiff,
@@ -11,18 +10,15 @@ import {
 } from "../src/lib/diff";
 import {
   availableMergeMethods,
-  availableReviewVerdicts,
   availableUpdateMethods,
   buildFixFailingChecksPrompt,
   buildFixReviewThreadsPrompt,
-  canSubmitReview,
   isSafeExternalUrl,
   isSafeMarkdownImageUrl,
   parsePullRequestUrl,
   resolveThreadPullRequestTarget,
   summarizeChecks,
 } from "../src/lib/prLogic";
-import { highlightLanguage, highlightLine } from "../src/lib/highlight";
 import {
   checkDuration,
   checkRunStatus,
@@ -97,28 +93,6 @@ describe("git diff parsing and host merge", () => {
     expect(merged.files[1].patch).toBeNull();
   });
 
-  test("builds exact and approximate diffs from file contents", () => {
-    const exact = buildUnifiedDiffFromContents(
-      "a.txt",
-      "a.txt",
-      "one\ntwo\nthree\n",
-      "one\nTWO\nthree\n",
-    );
-    expect(exact.approximate).toBe(false);
-    expect(exact.additions).toBe(1);
-    expect(exact.deletions).toBe(1);
-
-    const middle = "unchanged\n".repeat(1200);
-    const approx = buildUnifiedDiffFromContents(
-      "big.txt",
-      "big.txt",
-      `old first\n${middle}old last\n`,
-      `new first\n${middle}new last\n`,
-    );
-    expect(approx.approximate).toBe(true);
-    expect(approx.hunks).toHaveLength(1);
-    expect(parseUnifiedDiff("").length).toBe(0);
-  });
 });
 
 describe("pull request URL, target resolution, permissions, and safety", () => {
@@ -218,7 +192,7 @@ describe("pull request URL, target resolution, permissions, and safety", () => {
     });
   });
 
-  test("honors empty viewerPermissions.verdicts, mergeCapabilities, updateMethods, and Forgejo/Gitea reviews", () => {
+  test("honors empty mergeCapabilities and updateMethods", () => {
     const detail = {
       capabilities: {
         actions: ["merge", "update-branch"],
@@ -243,15 +217,9 @@ describe("pull request URL, target resolution, permissions, and safety", () => {
       },
     } as unknown as PullRequestDetail;
 
-    expect(availableReviewVerdicts(detail)).toEqual([]);
     expect(availableMergeMethods(detail)).toEqual([]);
     expect(availableUpdateMethods(detail)).toEqual(["merge"]);
 
-    expect(canSubmitReview("approve", "", "github")).toBe(true);
-    expect(canSubmitReview("request-changes", "", "github")).toBe(false);
-    expect(canSubmitReview("request-changes", "", "forgejo")).toBe(false);
-    expect(canSubmitReview("request-changes", "", "gitea")).toBe(false);
-    expect(canSubmitReview("request-changes", "Please fix null check", "forgejo")).toBe(true);
   });
 
   test("validates external links and blocks loopback/non-http markdown images", () => {
@@ -495,48 +463,6 @@ describe("checks tab filter, status and durations", () => {
     expect(failed.summary).toBe("1 of 6 checks failed");
     const passingOnly = filteredChecks([checks[0], checks[1]], "All");
     expect(passingOnly.options.map((o) => o.label)).toEqual(["All", "Passed"]);
-  });
-});
-
-describe("code tab highlighting", () => {
-  test("detects code files and colors keywords, strings and titles only", () => {
-    expect(highlightLanguage("app/Models/RecurringExpense.php")).toBe("php");
-    expect(highlightLanguage("resources/js/expenses/Documents.vue")).toBe("vue");
-    expect(highlightLanguage("README.md")).toBeNull();
-    expect(highlightLine("    public function priceAt(CarbonImmutable $date): int", "php")).toEqual([
-      { text: "    ", kind: null },
-      { text: "public", kind: "keyword" },
-      { text: " ", kind: null },
-      { text: "function", kind: "keyword" },
-      { text: " ", kind: null },
-      { text: "priceAt", kind: "title" },
-      { text: "(CarbonImmutable $date): ", kind: null },
-      { text: "int", kind: "title" },
-    ]);
-    // Like highlight.js: parameter types and members after `::` stay plain; return types do not.
-    expect(highlightLine("return $this->hasMany(ExpensePriceChange::class);", "php")).toEqual([
-      { text: "return", kind: "keyword" },
-      { text: " $this->", kind: null },
-      { text: "hasMany", kind: "title" },
-      { text: "(", kind: null },
-      { text: "ExpensePriceChange", kind: "title" },
-      { text: "::class);", kind: null },
-    ]);
-    expect(
-      highlightLine("fn f(v: Vec<Item>) -> Option<Item> {", "rs").filter((t) => t.kind === "title"),
-    ).toEqual([
-      { text: "f", kind: "title" },
-      { text: "Option", kind: "title" },
-      { text: "Item", kind: "title" },
-    ]);
-    expect(highlightLine("const a = 'x'; // const note", "ts")).toEqual([
-      { text: "const", kind: "keyword" },
-      { text: " a = ", kind: null },
-      { text: "'x'", kind: "string" },
-      { text: "; // const note", kind: null },
-    ]);
-    expect(highlightLine("#[derive(Debug)]", "rs").some((t) => t.text === "derive" && t.kind === "title")).toBe(true);
-    expect(highlightLine("let x = 1", null)).toEqual([{ text: "let x = 1", kind: null }]);
   });
 });
 

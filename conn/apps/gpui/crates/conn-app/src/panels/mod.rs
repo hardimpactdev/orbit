@@ -1725,6 +1725,8 @@ impl RightPanel {
             #[cfg(feature = "panel-api")]
             requests_scope: self.requests_scope.clone(),
             owner_key,
+            // Exactly the environment `open_pull_request_code` checks a request against.
+            environment_id: self.browser_owner_environment().map(str::to_owned),
             thread_id: self.thread_id.clone(),
             project_id: self.project_id.clone(),
             workspace_root: self.workspace_root.clone(),

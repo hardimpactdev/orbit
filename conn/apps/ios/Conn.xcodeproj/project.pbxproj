@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		05B79414B3B03F9A61D8BE94 /* WorkspaceStartup.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2149EA1175850002BC50C2D7 /* WorkspaceStartup.swift */; };
 		065568327293027BBAC6D5A6 /* ConnCore.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 2FD75455596219E78B67B80B /* ConnCore.xcframework */; };
 		075A78D9DCAA19616A8EBC0C /* ProjectIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D55E800DE9F4E946919C4D /* ProjectIdentity.swift */; };
 		086E11C4D2557C0F73E0B7FA /* ConnSymbols.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 5E65CBEE5DAA2A531FDBEFB8 /* ConnSymbols.xcassets */; };
@@ -134,6 +135,7 @@
 		1A1EC2E9D961B52A03AA5595 /* ComposerUploads.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComposerUploads.swift; sourceTree = "<group>"; };
 		1B9E5245F4E95FC79202BCF9 /* ConnUITests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = ConnUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		1CE3181F6E68461F996404BA /* conn_ffi.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = conn_ffi.swift; sourceTree = "<group>"; };
+		2149EA1175850002BC50C2D7 /* WorkspaceStartup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceStartup.swift; sourceTree = "<group>"; };
 		2518B65B36CD547EC3769209 /* OpenThreadStrip.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenThreadStrip.swift; sourceTree = "<group>"; };
 		27FB848CF1FE14FE7EEDC47A /* PrettyJSONTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrettyJSONTests.swift; sourceTree = "<group>"; };
 		29BD14F6B899536B2C891165 /* FeedScrollUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FeedScrollUITests.swift; sourceTree = "<group>"; };
@@ -397,6 +399,7 @@
 				7008F6E4031009E6DD67DF79 /* TimelineEntryViews.swift */,
 				B7E66C7A039E6AF64A272AF6 /* VoiceSettings.swift */,
 				9801FA3C8411705F36721B72 /* WorkspaceRootView.swift */,
+				2149EA1175850002BC50C2D7 /* WorkspaceStartup.swift */,
 			);
 			path = Conn;
 			sourceTree = "<group>";
@@ -627,6 +630,7 @@
 				A399F8620E541780A63B7B9B /* TimelineEntryViews.swift in Sources */,
 				40853AC6C7D49A4AAA5C19F9 /* VoiceSettings.swift in Sources */,
 				9ADD2E6E60470D1BC518EDF1 /* WorkspaceRootView.swift in Sources */,
+				05B79414B3B03F9A61D8BE94 /* WorkspaceStartup.swift in Sources */,
 				418D760D3144BAD26EF87FFA /* conn_ffi.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

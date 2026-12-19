@@ -48,6 +48,7 @@ fn context() -> WebPanelContext {
     WebPanelContext {
         requests_scope: None,
         owner_key: "env:thread".to_owned(),
+        environment_id: None,
         thread_id: Some("thread".to_owned()),
         project_id: Some("project".to_owned()),
         workspace_root: None,
