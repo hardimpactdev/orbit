@@ -1838,6 +1838,8 @@ impl OrbitCore {
                         Ok(OrbitRealtimeEvent::PullRequestsInvalidated) => {
                             listener.on_pull_requests_changed();
                         }
+                        // iPhone annotation consumers subscribe in a later slice.
+                        Ok(OrbitRealtimeEvent::AnnotationsInvalidated) => {}
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             listener.on_fleet_changed();
                             listener.on_profile_changed();

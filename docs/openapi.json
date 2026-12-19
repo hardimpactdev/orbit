@@ -4856,7 +4856,7 @@
         "tags": [
           "Annotations"
         ],
-        "description": "Lists the annotations one owner thread holds, by Project and number. Needs the owner environment's direct access edge. Only the named thread's rows are read: another thread's annotations are never counted or named. A row in a Project the caller no longer reaches is left out; naming such a Project in `project_id` is refused. `attempt_id` is shown only while its Tasks conversation row exists and Tasks is enabled. HTTP only, never an MCP tool.",
+        "description": "Lists the annotations one owner thread holds, by Project and number, with an opaque `meta.cursor`. Sent back as `cursor` with the same owner and filters, it answers only what changed in the thread's view since that read (`meta.mode` `changes`): each annotation created, changed, claimed, released, completed, given a screenshot or reassigned to the thread, as it is now, in `data`, and the ID of each that left the view, removed, reassigned to another thread, deleted with its Project or out of the status filter, in `meta.removed`. The cursor follows a change sequence the Hub advances in each change's own transaction and keeps for 7 days. A cursor that is malformed, written for another owner, filter or Hub, ahead of the sequence, older than the retained changes, read before the caller's reach to one of the thread's Projects changed, or behind a change that left a Project the thread no longer holds and the caller no longer reaches, is never answered with changes: the whole list comes back with `meta.full_refresh_required` `true`, and the client replaces what it holds. The cursor is separate from the realtime replay sequence. Needs the owner environment's direct access edge. Only the named thread's rows are read: another thread's annotations are never counted or named. A row in a Project the caller no longer reaches is left out, and no change in it is answered; naming such a Project in `project_id` is refused. `attempt_id` is shown only while its Tasks conversation row exists and Tasks is enabled. HTTP only, never an MCP tool.",
         "parameters": [
           {
             "name": "environment_id",
@@ -4900,6 +4900,17 @@
             "schema": {
               "$ref": "#/components/schemas/AnnotationStatus"
             }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "description": "The `meta.cursor` of an earlier read with the same owner, `project_id` and `status`. Answers only what changed since; any cursor the Hub cannot resume answers the whole list with `meta.full_refresh_required`. Never refused as malformed.",
+            "schema": {
+              "type": "string",
+              "maxLength": 4096
+            },
+            "example": "42-3f9c0a1b2c3d4e5f"
           }
         ],
         "responses": {
@@ -4910,13 +4921,49 @@
                 "schema": {
                   "type": "object",
                   "required": [
-                    "data"
+                    "data",
+                    "meta"
                   ],
                   "properties": {
                     "data": {
                       "type": "array",
                       "items": {
                         "$ref": "#/components/schemas/Annotation"
+                      },
+                      "description": "In `full` mode, every annotation the thread holds in a reached Project, by Project and number. In `changes` mode, only the ones changed since the cursor, as they are now."
+                    },
+                    "meta": {
+                      "type": "object",
+                      "required": [
+                        "cursor",
+                        "mode",
+                        "full_refresh_required",
+                        "removed"
+                      ],
+                      "properties": {
+                        "cursor": {
+                          "type": "string",
+                          "description": "Opaque. Send it back as `cursor`, with the same owner and filters, to read only what changes after this answer."
+                        },
+                        "mode": {
+                          "type": "string",
+                          "enum": [
+                            "full",
+                            "changes"
+                          ],
+                          "description": "`full`: `data` is the whole list and replaces what the client holds. `changes`: `data` holds the changed annotations to add or replace and `removed` the IDs to drop."
+                        },
+                        "full_refresh_required": {
+                          "type": "boolean",
+                          "description": "`true` when a cursor was sent and could not be resumed, so `data` is the whole list (`mode` `full`)."
+                        },
+                        "removed": {
+                          "type": "array",
+                          "items": {
+                            "type": "integer"
+                          },
+                          "description": "In `changes` mode, the IDs that left the thread's view since the cursor: removed, reassigned to another thread, deleted with their Project, or out of the status filter. Empty in `full` mode."
+                        }
                       }
                     }
                   }

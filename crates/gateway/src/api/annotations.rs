@@ -5,7 +5,11 @@
 //!   ([`resolver::resolve`]), in the same transaction that allocates the Project's next number. An optional
 //!   `Idempotency-Key` replays the same request; the capture's own `(environment_id, capture_id)` replays it across
 //!   keys, and a removed capture is never accepted again.
-//! - `GET /annotations` (`annotation:list`): the annotations one owner thread holds.
+//! - `GET /annotations` (`annotation:list`): the annotations one owner thread holds, with an opaque `meta.cursor`.
+//!   Sent back as `cursor`, it answers only what changed since: the changed rows as they are now and the IDs that left
+//!   the thread's view (`meta.removed`: removed, reassigned away, out of the filter). A cursor that is malformed, from
+//!   another owner, filter or Hub, older than the retained change log, or read before the caller's reach to the
+//!   thread's Projects changed answers the whole list again with `meta.full_refresh_required`.
 //! - `POST /annotations/{annotation}/claim` (`annotation:claim`): claims a `todo` annotation for a thread.
 //! - `POST /annotations/{annotation}/reassign` (`annotation:reassign`): moves an annotation to another owner thread
 //!   at an expected revision, ending any claim.
@@ -23,6 +27,7 @@
 //! ([`access::allows_project`]), and a list leaves out the Projects the caller does not reach. A row another thread
 //! owns answers exactly as a row that does not exist: no count, error, replay or conflict names it.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use axum::{
@@ -52,8 +57,8 @@ use crate::{
         self,
         annotation_assets::{self as asset_db, Asset, Standing},
         annotations::{
-            self as adb, Annotation, Attempts, Binding, Capture, Filter, Intake, NewAnnotation,
-            NoTasks, Owner, Reassign, Removal, RequestKey, Status, Transition,
+            self as adb, Annotation, Attempts, Binding, Capture, CursorScope, Filter, Intake,
+            NewAnnotation, NoTasks, Owner, Reassign, Removal, RequestKey, Status, Transition,
         },
     },
 };
@@ -542,6 +547,7 @@ struct ListQuery {
     thread_id: Option<String>,
     project_id: Option<String>,
     status: Option<String>,
+    cursor: Option<String>,
 }
 
 const STATUS_RULE: &str = "status must be todo, in_progress or done";
@@ -555,7 +561,7 @@ async fn list(
     let Ok(Query(query)) = query else {
         return Err(ApiError::validation(
             "query",
-            "only environment_id, thread_id, project_id and status may be sent",
+            "only environment_id, thread_id, project_id, status and cursor may be sent",
         ));
     };
     let mut errors = Vec::new();
@@ -589,35 +595,123 @@ async fn list(
         Some(owner) if errors.is_empty() => owner,
         _ => return Err(ApiError::validation_errors(errors)),
     };
-    let annotations = super::transaction(async || {
+    let filter = Filter { project_id, status };
+    let page = super::transaction(async || {
         require_environment(&caller, &owner.environment_id).await?;
         if let Some(project_id) = project_id {
             require_project(&state, &caller, project_id).await?;
         }
-        let attempts = TaskAttempts::current().await?;
-        let rows = adb::list(&owner, Filter { project_id, status }, &attempts).await?;
-        let screenshots = asset_db::of_owner(&owner).await?;
-        // Rows in a Project the caller no longer reaches are left out, not counted.
-        let mut reached = std::collections::BTreeMap::new();
-        let mut shown = Vec::with_capacity(rows.len());
-        for row in rows {
-            let allowed = match reached.get(&row.project_id) {
-                Some(allowed) => *allowed,
-                None => {
-                    let allowed =
-                        access::allows_project(&state, &caller.node, row.project_id).await?;
-                    reached.insert(row.project_id, allowed);
-                    allowed
-                }
-            };
-            if allowed {
-                shown.push(view(&row, screenshots.get(&row.id)));
-            }
+        // Every Project the owner holds annotations in, reached or not: rows in one the caller no longer reaches are
+        // left out, not counted, and a change in the unreached ones refuses an earlier cursor.
+        let mut reached = BTreeMap::new();
+        for project in adb::owner_projects(&owner).await? {
+            reached.insert(
+                project,
+                access::allows_project(&state, &caller.node, project).await?,
+            );
         }
-        Ok(shown)
+        let unreached: Vec<i64> = reached
+            .iter()
+            .filter(|(_, allowed)| !**allowed)
+            .map(|(project, _)| *project)
+            .collect();
+        let scope = CursorScope {
+            owner: &owner,
+            filter,
+            unreached: &unreached,
+        };
+        let log = adb::change_log().await?;
+        let next = adb::cursor(&log, &scope);
+        let resume = query
+            .cursor
+            .as_deref()
+            .map(|token| adb::resume_from(token, &log, &scope));
+        let attempts = TaskAttempts::current().await?;
+        let screenshots = asset_db::of_owner(&owner).await?;
+        let changes = match resume {
+            Some(Some(after)) => {
+                changes_since(&state, &caller, &owner, filter, &reached, after, &attempts).await?
+            }
+            _ => None,
+        };
+        if let Some((changed, removed)) = changes {
+            let data: Vec<Value> = changed
+                .iter()
+                .map(|row| view(row, screenshots.get(&row.id)))
+                .collect();
+            return Ok(json!({
+                "data": data,
+                "meta": {
+                    "cursor": next,
+                    "mode": "changes",
+                    "full_refresh_required": false,
+                    "removed": removed,
+                },
+            }));
+        }
+        let rows = adb::list(&owner, filter, &attempts).await?;
+        let data: Vec<Value> = rows
+            .iter()
+            .filter(|row| reached.get(&row.project_id) == Some(&true))
+            .map(|row| view(row, screenshots.get(&row.id)))
+            .collect();
+        Ok(json!({
+            "data": data,
+            "meta": {
+                "cursor": next,
+                "mode": "full",
+                // A cursor was sent and cannot be resumed: the client replaces what it holds with this list.
+                "full_refresh_required": resume.is_some(),
+                "removed": [],
+            },
+        }))
     })
     .await?;
-    Ok(data(annotations))
+    Ok(Json(page))
+}
+
+/// What changed in `owner`'s view after sequence `after`: the rows still in it and the filter, as they are now, and the
+/// IDs that left it, both in order. `reached` holds every Project the owner holds annotations in now, with whether the
+/// caller reaches it. A change in a Project the caller does not reach is never named. `None` asks for the whole list:
+/// a row left a Project the owner no longer holds and the caller no longer reaches, so the client may still hold a
+/// row it can no longer be told about.
+async fn changes_since(
+    state: &AppState,
+    caller: &Caller,
+    owner: &Owner,
+    filter: Filter,
+    reached: &BTreeMap<i64, bool>,
+    after: i64,
+    attempts: &impl Attempts,
+) -> ApiResult<Option<(Vec<Annotation>, Vec<i64>)>> {
+    let mut changed = Vec::new();
+    let mut removed = Vec::new();
+    for (id, project) in adb::changed_since(owner, after).await? {
+        // A filtered client never held a row of another Project.
+        if filter.project_id.is_some_and(|wanted| wanted != project) {
+            continue;
+        }
+        let allowed = match reached.get(&project) {
+            Some(allowed) => *allowed,
+            None => access::allows_project(state, &caller.node, project).await?,
+        };
+        if !allowed {
+            if reached.contains_key(&project) {
+                // The unreached set is in the cursor's fingerprint: the client never held this row.
+                continue;
+            }
+            return Ok(None);
+        }
+        match adb::get(id, owner, attempts).await? {
+            Some(row) if filter.status.is_none_or(|wanted| wanted == row.status) => {
+                changed.push(row);
+            }
+            _ => removed.push(id),
+        }
+    }
+    changed.sort_by_key(|row| (row.project_id, row.number));
+    removed.sort_unstable();
+    Ok(Some((changed, removed)))
 }
 
 /// The owner thread a claim, reassignment or removal acts for.

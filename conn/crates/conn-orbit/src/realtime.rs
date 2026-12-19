@@ -38,6 +38,12 @@ pub enum OrbitRealtimeEvent {
     ProfileChanged,
     /// Orbit Hub updated the fleet-wide pull request projection.
     PullRequestsInvalidated,
+    /// Orbit Hub committed an annotation change somewhere in the fleet, or the follower may
+    /// have missed one. The notice is opaque: re-read `GET /api/v1/annotations` with the
+    /// stored annotation cursor, and read the full list when Hub answers
+    /// `full_refresh_required`. The annotation cursor is separate from the realtime replay
+    /// sequence.
+    AnnotationsInvalidated,
 }
 
 /// Classifies non-task Orbit realtime events into app-wide invalidations.
@@ -55,6 +61,7 @@ pub fn orbit_realtime_event(event: &str) -> Option<OrbitRealtimeEvent> {
         | "conn.environment.removed" => Some(OrbitRealtimeEvent::FleetChanged),
         "conn.profile.updated" | "profile.updated" => Some(OrbitRealtimeEvent::ProfileChanged),
         "pull_request.invalidated" => Some(OrbitRealtimeEvent::PullRequestsInvalidated),
+        "annotation.invalidated" => Some(OrbitRealtimeEvent::AnnotationsInvalidated),
         other if other.starts_with("deployment.") => Some(OrbitRealtimeEvent::FleetChanged),
         _ => None,
     }
@@ -481,6 +488,7 @@ struct Pending {
     fleet_dirty: bool,
     profile_dirty: bool,
     pull_requests_dirty: bool,
+    annotations_dirty: bool,
     batch_at: Option<Instant>,
 }
 
@@ -501,6 +509,7 @@ impl Pending {
             OrbitRealtimeEvent::FleetChanged => self.fleet_dirty = true,
             OrbitRealtimeEvent::ProfileChanged => self.profile_dirty = true,
             OrbitRealtimeEvent::PullRequestsInvalidated => self.pull_requests_dirty = true,
+            OrbitRealtimeEvent::AnnotationsInvalidated => self.annotations_dirty = true,
         }
         if self.batch_at.is_none() {
             self.batch_at = Some(Instant::now() + BATCH);
@@ -521,13 +530,30 @@ impl Pending {
         if std::mem::take(&mut self.pull_requests_dirty) {
             let _ = events.send(OrbitRealtimeEvent::PullRequestsInvalidated);
         }
+        if std::mem::take(&mut self.annotations_dirty) {
+            let _ = events.send(OrbitRealtimeEvent::AnnotationsInvalidated);
+        }
     }
 
+    /// Asks every consumer for an authoritative read. Runs on each new connection, which
+    /// covers a first connect, a reconnect after missed frames, and a replay cursor that
+    /// Orbit no longer retains (`realtime.cursor_unavailable`).
     fn refresh_all(&mut self) {
         self.enqueue(TasksInvalidation::List);
         self.enqueue_orbit_event(OrbitRealtimeEvent::FleetChanged);
         self.enqueue_orbit_event(OrbitRealtimeEvent::ProfileChanged);
         self.enqueue_orbit_event(OrbitRealtimeEvent::PullRequestsInvalidated);
+        self.enqueue_orbit_event(OrbitRealtimeEvent::AnnotationsInvalidated);
+    }
+
+    /// The periodic poll. Without a live connection no notice can arrive, so annotation
+    /// consumers read again too.
+    fn poll(&mut self, live: bool) {
+        self.enqueue(TasksInvalidation::List);
+        if !live {
+            self.enqueue_orbit_event(OrbitRealtimeEvent::ProfileChanged);
+            self.enqueue_orbit_event(OrbitRealtimeEvent::AnnotationsInvalidated);
+        }
     }
 }
 
@@ -598,10 +624,7 @@ async fn run(
                     }
                 } => pending.flush(&client, &events),
                 _ = poll.tick() => {
-                    pending.enqueue(TasksInvalidation::List);
-                    if live.is_none() {
-                        pending.enqueue_orbit_event(OrbitRealtimeEvent::ProfileChanged);
-                    }
+                    pending.poll(live.is_some());
                     pending.flush(&client, &events);
                 }
             }
@@ -797,6 +820,12 @@ mod tests {
                 "pull_request.invalidated",
                 Some(OrbitRealtimeEvent::PullRequestsInvalidated),
             ),
+            (
+                "annotation.invalidated",
+                Some(OrbitRealtimeEvent::AnnotationsInvalidated),
+            ),
+            ("annotation.created", None),
+            ("annotations.invalidated", None),
             ("task.updated", None),
         ] {
             let event = legacy(name, json!(1), json!({}));
@@ -888,5 +917,117 @@ mod tests {
             "the request Orbit accepts"
         );
         assert_eq!(sent[1], json!({}));
+    }
+
+    /// Never sent: the follower only reads `invalidate` broadcasts in these tests.
+    struct Offline;
+
+    impl GatewayTransport for Offline {
+        fn send(&self, _: GatewayRequest) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+            panic!("offline")
+        }
+    }
+
+    /// Flushes `pending` and returns the app-wide notices it sent.
+    fn flushed(pending: &mut Pending) -> Vec<OrbitRealtimeEvent> {
+        let client = OrbitTasksClient::new(std::sync::Arc::new(Offline));
+        let (events, mut rx) = broadcast::channel(16);
+        pending.flush(&client, &events);
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
+    fn notice(value: Value) -> RecordNotice {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn annotation_invalidated_is_an_opaque_app_wide_notice() {
+        for data in [
+            json!({}),
+            Value::Null,
+            json!("{}"),
+            json!({"project_id": 3, "annotation_id": 9}),
+        ] {
+            let mut pending = Pending::default();
+            notice(json!({"type":"annotation.invalidated","id":null,"data":data}))
+                .apply(&mut pending);
+            assert!(pending.annotations_dirty, "{data}");
+            assert!(pending.batch.is_none(), "no task invalidation for {data}");
+            assert!(!pending.pull_requests_dirty && !pending.fleet_dirty && !pending.profile_dirty);
+            assert!(pending.batch_at.is_some());
+            assert_eq!(
+                flushed(&mut pending),
+                [OrbitRealtimeEvent::AnnotationsInvalidated]
+            );
+        }
+        let mut pending = Pending::default();
+        notice(json!({"type":"annotation.updated","id":4,"data":{}})).apply(&mut pending);
+        assert!(!pending.annotations_dirty && pending.batch_at.is_none());
+    }
+
+    #[test]
+    fn annotation_notices_in_one_batch_coalesce_into_one_refresh() {
+        let mut pending = Pending::default();
+        for _ in 0..5 {
+            notice(json!({"type":"annotation.invalidated","id":1,"data":{}})).apply(&mut pending);
+        }
+        notice(json!({"type":"pull_request.invalidated","id":1,"data":{}})).apply(&mut pending);
+        let deadline = pending.batch_at;
+        notice(json!({"type":"annotation.invalidated","id":2,"data":{}})).apply(&mut pending);
+        assert_eq!(
+            pending.batch_at, deadline,
+            "later notices keep the first deadline"
+        );
+        assert_eq!(
+            flushed(&mut pending),
+            [
+                OrbitRealtimeEvent::PullRequestsInvalidated,
+                OrbitRealtimeEvent::AnnotationsInvalidated
+            ]
+        );
+        assert!(pending.batch_at.is_none() && !pending.annotations_dirty);
+        assert!(
+            flushed(&mut pending).is_empty(),
+            "a flush sends each notice once"
+        );
+        notice(json!({"type":"annotation.invalidated","id":3,"data":{}})).apply(&mut pending);
+        assert_eq!(
+            flushed(&mut pending),
+            [OrbitRealtimeEvent::AnnotationsInvalidated],
+            "a notice after the flush starts a new batch"
+        );
+    }
+
+    #[test]
+    fn a_new_connection_or_lost_live_stream_recovers_annotations_with_a_full_read() {
+        // Every (re)connect, including one after `realtime.cursor_unavailable` reset the replay
+        // cursor, asks for an authoritative read, folded into any notices already pending.
+        let mut pending = Pending::default();
+        notice(json!({"type":"annotation.invalidated","id":1,"data":{}})).apply(&mut pending);
+        pending.refresh_all();
+        assert_eq!(pending.batch, Some(TasksInvalidation::List));
+        assert_eq!(
+            flushed(&mut pending),
+            [
+                OrbitRealtimeEvent::FleetChanged,
+                OrbitRealtimeEvent::ProfileChanged,
+                OrbitRealtimeEvent::PullRequestsInvalidated,
+                OrbitRealtimeEvent::AnnotationsInvalidated
+            ]
+        );
+
+        // Polling without a live stream cannot hear notices, so each poll re-reads annotations.
+        pending.poll(false);
+        assert_eq!(
+            flushed(&mut pending),
+            [
+                OrbitRealtimeEvent::ProfileChanged,
+                OrbitRealtimeEvent::AnnotationsInvalidated
+            ]
+        );
+        // A live stream delivers notices, so its poll leaves annotations alone.
+        pending.poll(true);
+        assert_eq!(pending.batch, Some(TasksInvalidation::List));
+        assert!(flushed(&mut pending).is_empty());
     }
 }

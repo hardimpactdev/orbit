@@ -51,6 +51,9 @@ impl ConnApp {
                     conn_desktop::orbit::OrbitRealtimeEvent::PullRequestsInvalidated => {
                         // Bridged web panels receive `orbit.pull_requests.invalidation` directly over SSE.
                     }
+                    conn_desktop::orbit::OrbitRealtimeEvent::AnnotationsInvalidated => {
+                        // Commander annotation views subscribe in a later slice (8D-1b).
+                    }
                 });
                 if alive.is_err() {
                     break;

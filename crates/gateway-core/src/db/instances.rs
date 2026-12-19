@@ -1069,6 +1069,12 @@ pub async fn delete(id: i64) -> Result<()> {
         realtime::processes_deleted(&processes).await?;
         realtime::deleted(Record::Instance(id)).await?;
         super::conn::release_ports(id).await?;
+        // Deleting the Instance clears its annotations' instance_id.
+        super::annotations::record_destination_change(
+            super::annotations::Destination::Instance(id),
+            Utc::now(),
+        )
+        .await?;
         sql("DELETE FROM instances WHERE id = ?1")?
             .bind(id)
             .update()

@@ -329,3 +329,198 @@ cases:
           query: "SELECT number FROM annotation_tombstones WHERE capture_id = 'cap-proof-1'"
           expect: [{path: count, equals: 1}]
       - unchanged: {since: act, what: [operations]}
+
+  - id: cursor-refresh-follows-changes-reassignment-removal-and-reach
+    batch: no-grant
+    covers: [main, refresh, reassign, tombstone, sibling-isolation, full-refresh, refused, no-operation]
+    timeout: 900
+    summary: >-
+      A list answers an opaque cursor. Sent back, it answers only what changed in that thread's view: a creation and a
+      claim as the rows are now, a reassignment as a removal for the old owner and an arrival for the new one, a
+      removal as a tombstone ID, and nothing for a sibling thread. A malformed cursor and another owner's cursor answer
+      the whole list again with full_refresh_required; once the grant is gone, a cursor read is refused like any read.
+      Nothing starts.
+    setup:
+      - project_fixture: {as: proj}
+      - instance_fixture: {as: inst, project: "${proj.slug}"}
+      - api:
+          method: GET
+          path: "instances/${inst.id}"
+          expect:
+            status: 200
+            json:
+              - {path: data.conn.environment_id, type: string, min_len: 1}
+          save: {data.conn.environment_id: env_id}
+      - api:
+          method: PATCH
+          path: "projects/${proj.slug}"
+          body: {external_domains: [proof-annotation-cursor.example.com]}
+          expect: {status: 200}
+      - api:
+          method: PUT
+          path: nodes/app-dev/access/app-prod
+          expect: {status: 200}
+    act:
+      - api:
+          method: GET
+          path: annotations
+          query: {environment_id: "${env_id}", thread_id: thread-cursor}
+          as: app-prod
+          save: {meta.cursor: cursor_start}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, len: 0}
+              - {path: meta.mode, equals: full}
+              - {path: meta.full_refresh_required, equals: false}
+              - {path: meta.cursor, type: string, min_len: 1}
+      - api:
+          method: GET
+          path: annotations
+          query: {environment_id: "${env_id}", thread_id: thread-cursor-next}
+          as: app-prod
+          save: {meta.cursor: cursor_next_start}
+          expect: {status: 200, request: none}
+      - api:
+          method: POST
+          path: annotations
+          as: app-prod
+          body:
+            environment_id: "${env_id}"
+            thread_id: thread-cursor
+            capture: {environment_id: "${env_id}", capture_id: cap-cursor-1, comment: One}
+            target: {surface: chrome, origin: "https://proof-annotation-cursor.example.com"}
+          save: {data.id: first_id}
+          expect: {status: 201, request: none}
+      - api:
+          method: POST
+          path: annotations
+          as: app-prod
+          body:
+            environment_id: "${env_id}"
+            thread_id: thread-cursor
+            capture: {environment_id: "${env_id}", capture_id: cap-cursor-2, comment: Two}
+            target: {surface: chrome, origin: "https://proof-annotation-cursor.example.com"}
+          save: {data.id: second_id}
+          expect: {status: 201, request: none}
+      - api:
+          method: POST
+          path: annotations
+          as: app-prod
+          body:
+            environment_id: "${env_id}"
+            thread_id: thread-cursor-sibling
+            capture: {environment_id: "${env_id}", capture_id: cap-cursor-3, comment: Sibling}
+            target: {surface: chrome, origin: "https://proof-annotation-cursor.example.com"}
+          expect: {status: 201, request: none}
+      - api:
+          method: POST
+          path: "annotations/${first_id}/claim"
+          as: app-prod
+          body: {environment_id: "${env_id}", thread_id: thread-cursor}
+          expect: {status: 200, request: none}
+      - api:
+          method: GET
+          path: annotations
+          query: {environment_id: "${env_id}", thread_id: thread-cursor, cursor: "${cursor_start}"}
+          as: app-prod
+          save: {meta.cursor: cursor_claimed}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: meta.mode, equals: changes}
+              - {path: meta.full_refresh_required, equals: false}
+              - {path: data, len: 2}
+              - {path: data.0.id, equals: '${first_id}'}
+              - {path: data.0.status, equals: in_progress}
+              - {path: data.1.id, equals: '${second_id}'}
+              - {path: meta.removed, len: 0}
+      - api:
+          method: POST
+          path: "annotations/${first_id}/reassign"
+          as: app-prod
+          body:
+            environment_id: "${env_id}"
+            thread_id: thread-cursor
+            expected_revision: 2
+            to: {environment_id: "${env_id}", thread_id: thread-cursor-next}
+          expect: {status: 200, request: none}
+      - api:
+          method: DELETE
+          path: "annotations/${second_id}"
+          query: {environment_id: "${env_id}", thread_id: thread-cursor}
+          as: app-prod
+          expect: {status: 200, request: none, json: [{path: data.removed, equals: true}]}
+      - api:
+          method: GET
+          path: annotations
+          query: {environment_id: "${env_id}", thread_id: thread-cursor, cursor: "${cursor_claimed}"}
+          as: app-prod
+          save: {meta.cursor: cursor_removed}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: meta.mode, equals: changes}
+              - {path: data, len: 0}
+              - {path: meta.removed, len: 2}
+      - api:
+          method: GET
+          path: annotations
+          query: {environment_id: "${env_id}", thread_id: thread-cursor-next, cursor: "${cursor_next_start}"}
+          as: app-prod
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: meta.mode, equals: changes}
+              - {path: data, len: 1}
+              - {path: data.0.id, equals: '${first_id}'}
+              - {path: data.0.owner.thread_id, equals: thread-cursor-next}
+              - {path: meta.removed, len: 0}
+      - api:
+          method: GET
+          path: annotations
+          query: {environment_id: "${env_id}", thread_id: thread-cursor, cursor: not-a-cursor}
+          as: app-prod
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: meta.mode, equals: full}
+              - {path: meta.full_refresh_required, equals: true}
+              - {path: data, len: 0}
+      - api:
+          method: GET
+          path: annotations
+          query: {environment_id: "${env_id}", thread_id: thread-cursor, cursor: "${cursor_next_start}"}
+          as: app-prod
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: meta.full_refresh_required, equals: true}
+      - api:
+          method: GET
+          path: annotations
+          query: {environment_id: "${env_id}", thread_id: thread-cursor-next}
+          as: app-prod
+          save: {meta.cursor: cursor_next_reached}
+          expect: {status: 200, request: none, json: [{path: data, len: 1}]}
+      - api:
+          method: DELETE
+          path: nodes/app-dev/access/app-prod
+          expect: {status: 200, json: [{path: data.already_absent, equals: false}]}
+    expect:
+      - api:
+          method: GET
+          path: annotations
+          query: {environment_id: "${env_id}", thread_id: thread-cursor-next, cursor: "${cursor_next_reached}"}
+          as: app-prod
+          expect: {status: 403, code: node_access.required, request: none}
+      - sqlite_facts:
+          query: "SELECT seq FROM annotation_changes WHERE owner_thread_id = 'thread-cursor-sibling'"
+          expect: [{path: count, equals: 1}]
+      - unchanged: {since: act, what: [operations]}
