@@ -544,6 +544,34 @@ fn work_checkouts_list_both_the_folder_and_the_worktree_of_a_thread() {
     );
 }
 
+/// A legacy project root stored with a trailing separator and a folder bound without one are
+/// one checkout, so teardown matches the task checkout by its one path. A worktree path is
+/// keyed the same way; a relative stored path is kept as stored, not dropped.
+#[test]
+fn work_checkouts_merge_a_legacy_root_spelling_with_its_bound_folder() {
+    let shell = json!({
+        "projects": [
+            {"id": "p1", "workspaceRoot": "/srv/workspace/"},
+            {"id": "p2", "workspaceRoot": "legacy/root"},
+            {"id": "p3", "workspaceRoot": ""},
+        ],
+        "threads": [
+            {"id": "t1", "projectId": null, "worktreePath": null,
+             "folderPath": "/srv/workspace"},
+            {"id": "t2", "projectId": "p1", "worktreePath": "//srv/wt/./"},
+            {"id": "t3", "projectId": "p1", "worktreePath": "/srv/wt"},
+        ],
+    });
+    assert_eq!(
+        listed(&shell),
+        [
+            ("/srv/workspace".into(), json!("p1"), ids(&["t1"])),
+            ("/srv/wt".into(), json!("p1"), ids(&["t2", "t3"])),
+            ("legacy/root".into(), json!("p2"), vec![]),
+        ]
+    );
+}
+
 /// A folder binding that is not a well-formed absolute path names no checkout.
 #[test]
 fn work_checkouts_skip_malformed_folder_bindings() {
@@ -653,6 +681,43 @@ async fn work_lists_rowless_bound_folders_on_a_station_with_no_projects() {
     let (_, body) = server.get("/api/orbit/work", Some(&server.token)).await;
     assert!(row(&body, &workspace).is_none(), "{body}");
     assert!(row(&body, &other).is_some(), "{body}");
+}
+
+/// A bound folder replaced by a link to a clean repository is not read through: its row has no
+/// work and says why, and the answer is `unknown`, never `clean`. The real folder read clean.
+#[tokio::test(flavor = "current_thread")]
+async fn work_does_not_read_through_a_bound_folder_replaced_by_a_link() {
+    let dir = TempDir::new();
+    clean_repo(&dir.0.join("workspace"));
+    clean_repo(&dir.0.join("decoy"));
+    let workspace = dir.0.join("workspace").join("repo");
+    let decoy = dir.0.join("decoy").join("repo");
+    let server = serve_with(dir, workspace.clone(), vec![]).await;
+    let launch = json!({
+        "commandId": "launch-t1", "threadId": "t1", "projectId": "project:rowless", "title": "t1",
+        "modelSelection": {"instanceId": "claudeAgent", "model": "claude-haiku-4-5"},
+        "runtimeMode": "full-access", "interactionMode": "default",
+        "workspaceStrategy": {"type": "existing_folder", "folderPath": workspace.to_string_lossy()},
+    });
+    if let Err(error) = server.engine.launch_thread(launch).await {
+        panic!("the rowless launch was refused: {error:?}");
+    }
+    let (_, body) = server.get("/api/orbit/work", Some(&server.token)).await;
+    assert_eq!(body["state"], "clean", "{body}");
+    assert_eq!(body["checkouts"][0]["reason"], Value::Null, "{body}");
+
+    // The folder holds work, and is then moved away and replaced by a link to a clean repo.
+    std::fs::write(workspace.join("new.txt"), "n\n").unwrap();
+    std::fs::rename(&workspace, workspace.with_file_name("moved")).unwrap();
+    std::os::unix::fs::symlink(&decoy, &workspace).unwrap();
+    let (status, body) = server.get("/api/orbit/work", Some(&server.token)).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["state"], "unknown", "{body}");
+    let row = &body["checkouts"][0];
+    assert_eq!(row["path"], workspace.to_string_lossy().as_ref(), "{body}");
+    assert_eq!(row["threadIds"], json!(["t1"]));
+    assert_eq!(row["work"], Value::Null);
+    assert_eq!(row["reason"], "folder_unavailable");
 }
 
 /// Reads server-sent events from `stream` until `done` holds for the events so far.
