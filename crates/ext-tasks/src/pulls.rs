@@ -5,10 +5,7 @@
 //! Every reaction needs only the Tasks extension. Queue admission also needs the Factory's [`TaskMergePolicy`]: the
 //! Project's `auto_merge` and its declared dependency groups.
 
-use std::{
-    collections::BTreeSet,
-    sync::{Arc, OnceLock},
-};
+use std::sync::{Arc, OnceLock};
 
 use futures::future::BoxFuture;
 use orbit_extension::{
@@ -171,27 +168,6 @@ impl TaskMergeQueue for PullRequestReactions {
             .await
         })
     }
-
-    fn start_dependency_merge(&self, tasks: Vec<i64>) -> BoxFuture<'_, HostResult<OperationFacts>> {
-        Box::pin(async move {
-            let (host, reviews) = services().await?;
-            admission_enabled(&*host).await?;
-            if tasks.len() < 2 || tasks.iter().collect::<BTreeSet<_>>().len() != tasks.len() {
-                return Err(invalid_group());
-            }
-            let locks = tasks
-                .iter()
-                .map(|task| host.try_lock(TASKS, &task.to_string()))
-                .collect::<HostResult<Vec<_>>>()?;
-            let worker = Arc::clone(&host);
-            host.start_internal_operation(
-                "tasks.dependency_merge",
-                HostLock::new(locks),
-                Box::pin(async move { ordered(&*worker, &*reviews, &tasks).await }),
-            )
-            .await
-        })
-    }
 }
 
 async fn services() -> HostResult<(Arc<dyn Host>, Arc<dyn TaskReviews>)> {
@@ -231,61 +207,6 @@ async fn single(
         return Err(outside_task());
     }
     admit(host, reviews, task, &repository, &pull).await
-}
-
-async fn ordered(host: &dyn Host, reviews: &dyn TaskReviews, tasks: &[i64]) -> HostResult<()> {
-    let mut targets = Vec::with_capacity(tasks.len());
-    for &task in tasks {
-        targets.push(
-            reviews
-                .merge_target(task)
-                .await?
-                .ok_or_else(invalid_group)?,
-        );
-    }
-    let project = targets.first().ok_or_else(invalid_group)?.project;
-    let mut numbers = BTreeSet::new();
-    if targets.iter().any(|target| {
-        target.project != project
-            || target
-                .pull_request
-                .as_ref()
-                .is_some_and(|pr| pr.number == 0 || !numbers.insert(pr.number))
-    }) {
-        return Err(invalid_group());
-    }
-    host_policy(host)
-        .await?
-        .register_dependency_group(project, tasks.to_vec())
-        .await?;
-    let repository = repository(host, project).await?;
-
-    // A queue admission is not a merge. Each invocation reads GitHub's confirmed prefix and
-    // returns after the first unresolved PR. A later GitHub event can advance the group.
-    for (&task, target) in tasks.iter().zip(targets) {
-        let publication = target.pull_request.ok_or_else(|| {
-            Refusal::conflict(
-                "tasks.dependency_merge.unpublished",
-                format!("Task {task} has not published its pull request."),
-            )
-        })?;
-        let pull = repository.pull(publication.number).await?;
-        if pull.merged {
-            continue;
-        }
-        if pull.state != "open" {
-            return Err(Refusal::conflict(
-                "tasks.dependency_merge.closed_unmerged",
-                format!("Pull request #{} closed without merging.", pull.number),
-            ));
-        }
-        let branch = reviews.branch(host, task).await?.ok_or_else(outside_task)?;
-        if pull.head.name != branch.name {
-            return Err(outside_task());
-        }
-        return admit(host, reviews, task, &repository, &pull).await;
-    }
-    Ok(())
 }
 
 /// One connection to a Project's repository. A reconciliation pass shares it, so clones share the App bot's account ID
@@ -644,13 +565,6 @@ async fn auto_merge_enabled(host: &dyn Host, project: i64) -> HostResult<()> {
         ));
     }
     Ok(())
-}
-
-pub(super) fn invalid_group() -> Refusal {
-    Refusal::conflict(
-        "tasks.dependency_merge.invalid_group",
-        "Supply the complete group of distinct tasks from one Project in dependency order.",
-    )
 }
 
 fn outside_author() -> Refusal {

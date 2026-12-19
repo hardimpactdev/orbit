@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-pub use conn_desktop::orbit::panels::{is_loopback_url, is_valid_panel_url};
+pub use conn_desktop::orbit::panels::{is_loopback_url, is_valid_panel_url, panel_url_origin};
 use conn_desktop::orbit::profile::{PanelDriver, ProfilePanelRow, ProfilePanelsSection};
 use conn_desktop::orbit::{OrbitPanelDescriptor, OrbitPanelPlatform};
 use serde::{Deserialize, Serialize};
@@ -58,6 +58,24 @@ pub struct PanelAddonTool {
     pub annotations: Option<serde_json::Value>,
 }
 
+/// The Orbit Project and Instance whose route a profile panel registration mounts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct OrbitRoute {
+    pub project_id: u64,
+    pub instance_id: u64,
+}
+
+impl OrbitRoute {
+    /// Both ids of a registration row, when each is a positive integer.
+    #[must_use]
+    pub fn from_registration(project_id: Option<i64>, instance_id: Option<i64>) -> Option<Self> {
+        Some(Self {
+            project_id: u64::try_from(project_id?).ok().filter(|id| *id >= 1)?,
+            instance_id: u64::try_from(instance_id?).ok().filter(|id| *id >= 1)?,
+        })
+    }
+}
+
 /// On-disk `conn-panel.json` manifest for an installable or remote web-panel add-on.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -85,6 +103,10 @@ pub struct PanelAddonManifest {
     /// never a registered address.
     #[serde(skip)]
     pub profile_origins: Option<std::collections::BTreeSet<String>>,
+    /// For a profile row, the Orbit Project and Instance route it registers (`orbitProjectId`
+    /// and `orbitInstanceId`). Never read from a local manifest file or from the page.
+    #[serde(skip)]
+    pub orbit_route: Option<OrbitRoute>,
     #[serde(skip)]
     pub settings: Option<serde_json::Map<String, serde_json::Value>>,
     #[serde(skip)]
@@ -220,6 +242,7 @@ impl PanelAddon {
             && self.manifest.settings == next.manifest.settings
             && self.bridge_capabilities() == next.bridge_capabilities()
             && self.registered_origins() == next.registered_origins()
+            && self.manifest.orbit_route == next.manifest.orbit_route
             && self.root_dir == next.root_dir
             && self.entry_rel_path == next.entry_rel_path
     }
@@ -746,6 +769,10 @@ pub fn addon_from_orbit_panel(descriptor: &OrbitPanelDescriptor) -> Result<Panel
             orbit_project,
             dev_url: None,
             profile_origins: None,
+            orbit_route: OrbitRoute::from_registration(
+                descriptor.orbit_project_id,
+                descriptor.orbit_instance_id,
+            ),
             settings: None,
             order: None,
             capabilities: descriptor.capabilities.clone(),
@@ -860,6 +887,7 @@ fn registry_manifest(id: &str) -> PanelAddonManifest {
             orbit_project: None,
             dev_url: None,
             profile_origins: None,
+            orbit_route: None,
             settings: None,
             order: None,
             capabilities: Vec::new(),
@@ -1150,6 +1178,7 @@ fn placeholder_for(
             orbit_project: None,
             dev_url: None,
             profile_origins: None,
+            orbit_route: None,
             settings: None,
             order: row
                 .and_then(|row| row.item.as_ref())
@@ -2059,6 +2088,7 @@ mod tests {
             preview_url: preview.map(str::to_owned),
             orbit_project: None,
             orbit_project_id: None,
+            orbit_instance_id: None,
             needs_project: false,
             platforms: Vec::new(),
             capabilities: vec![crate::web_bridge::CAPABILITY_API_SEND.to_owned()],
@@ -2080,6 +2110,7 @@ mod tests {
                 orbit_project: Some("orbit-panel".to_owned()),
                 dev_url: None,
                 profile_origins: None,
+                orbit_route: None,
                 settings: None,
                 order: None,
                 capabilities: capabilities.iter().map(|cap| (*cap).to_owned()).collect(),
@@ -2199,6 +2230,7 @@ mod tests {
             preview_url: None,
             orbit_project: None,
             orbit_project_id: None,
+            orbit_instance_id: None,
             needs_project: false,
             platforms: Vec::new(),
             capabilities: capabilities.iter().map(|cap| (*cap).to_owned()).collect(),
@@ -2931,6 +2963,7 @@ mod tests {
                 orbit_project: None,
                 dev_url: None,
                 profile_origins: None,
+                orbit_route: None,
                 settings: None,
                 order: None,
                 capabilities: Vec::new(),

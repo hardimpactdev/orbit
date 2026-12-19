@@ -61,13 +61,20 @@ sequenceDiagram
     %%> Hub FIFO node ownership:
     %%> - acquires exclusive ownership of every target node all-or-none in stable acceptance (`rowid`) order
     %%> - if earlier shared work (such as `instance.deploy`, `instance.create`, `instance.replica`, split attachments, transfers, or database imports) or an independent Tool write holds any target node, admits with `status: queued`, retains its place on every target node so later readers do not overtake it while unrelated nodes proceed, and waits before writing deferred fleet agent pins, planning, or sending orders
+    Note over GW: Check the promoted recipe<br/>before any pin or order
+    %%> What it does:
+    %%> - roles are always planned from the machine recipe compiled into the Gateway (`crates/core-yaml/core.yaml`); with an active promoted release, its digest is compared with the release's verified `recipe.sha256`
+    %%> - an active promotion that binds no verified recipe, or cannot be read, refuses the converge with `release_promotion.recipe_unverified`
+    %%> - a Gateway running the promoted Hub build whose recipe differs from the verified one refuses with `release_promotion.recipe_mismatch`
+    %%> - a Gateway running another build (mid-rollout or after a rollback) plans from its own recipe and records `result.recipe` with `status` `divergent`, the promoted `revision` and `sha256`, and its own `commit` and `sha256`
     Note over GW: Compare each node's state, record the plan<br/>roles · Tools · host
     %%> What it does:
     %%> - records each node's work as the Operation's `plan` step before it sends anything, and takes each node's order IDs up front; after a Gateway restart the job sends the recorded work under the same IDs, and the agent answers an order it already ran from its journal
     %%> - a role matches when its last apply used its current steps and nothing has drifted
     %%> - `dns` is held back (the plan's `held`) until the node's agent says it accepts the role: every node state report from an agent built with `dns` lists it in `known_roles`; an agent from before `dns` lists nothing and keeps converging its other roles, Tools and VPN peers, so it can take the agent update that brings `dns`
     %%> - a converge that sends `dns` carries the verified `orbit-dns` build in `dns` (commit, SHA-256 and a download URL only that node can use); without a release origin or build it carries none and the node keeps the DNS it serves
-    %%> - every role is applied again when the node's role settings, certificates, or PHP and Bun runtime set differ from what the node reports
+    %%> - every role is applied again when the node's role settings or certificates differ from what the node reports; only the app roles (`app-dev`, `app-prod`) are applied again when its PHP and Bun runtime set differs
+    %%> - a role whose own inputs match gets no work, so a new promoted release, or a carried artifact the node already runs at an older revision, leaves in-sync roles untouched
     %%> - the host needs work when its firewall policy does not match the Gateway's transport ports or needs a reconcile, or when unattended apt upgrades are still on
     %%> - an owned apt or release Tool matches when its installed version satisfies its pin or constraint. Orbit records the observed version without sending an order for the Tool.
     %%> - a pinned agent Tool matches when its heartbeat reports the desired runtime version and the confirmed binary digest
@@ -80,13 +87,19 @@ sequenceDiagram
       %%> - the other nodes get the agent change only when this node succeeds; otherwise they fail with `node.converge_held` (`not converged`)
       %%> - each held node's `result.nodes.<node>` records `held_by` with the first node's name, `error_code` and `busy_reason`, read from that node's outcome in this Operation; a hold carries no other cause
     end
+    opt a node's plan converges nats
+      Note over GW: Converge each broker host alone<br/>after every other node
+      %%> What it does:
+      %%> - a node whose plan includes `nats` reloads or restarts the broker the other nodes' orders travel through, so it starts only after every other node finished, one broker host at a time, keeping the agent canary hold
+      %%> - a broker host whose `nats` role is in sync gets no `nats` work, no broker config and no reload
+    end
     alt everything matches and the listener is configured
       %% path: unchanged
       Note over GW: Skip the node's roles and Tools<br/>no node.converge or tool.converge order
       %%> Result:
       %%> - the node's status is `unchanged`; its roles become `active`
       %%> - an online node still gets the VPN step below
-    else items differ or listener needs configuration, each node in parallel
+    else items differ or listener needs configuration, each other node in parallel
       %% path: converge
       GW->>B: Publish node.converge order<br/>&lt;op&gt;.node.converge.node-&lt;i&gt; on orbit.agent.{node}.orders
       B->>N: Pull node.converge order
@@ -198,6 +211,7 @@ sequenceDiagram
       Note over GW: Record failure<br/>status: failed
       %%> Result:
       %%> - the error names each failed node; the other nodes still converge
+      %%> - a refused recipe check (`release_promotion.recipe_unverified`, `release_promotion.recipe_mismatch`) fails the Operation before any node gets an order
       %%> - each failed node's `result.nodes.<node>` holds `status` `failed` or `held`, `error_code`, and, when present, `busy_reason` and `held_by`; release automation reads only these fields
       %%> - the first failing role stops the run; an `active` role stays `active`, a `failed` role stays `failed`
       %%> - conflicting host paths or packages report `role.prerequisite_conflict`

@@ -3101,13 +3101,27 @@ pub(crate) async fn pending_check(task: i64) -> HostResult<Option<PendingCheck>>
         .and_then(Workflow::pending_check))
 }
 
+/// Records the check Operation that started for the task's candidate. A new check in flight supersedes the last
+/// check's `check_failed` diagnosis, so that hold is cleared with it; any other hold stays.
 pub(crate) async fn record_check(task: i64, id: Uuid) -> HostResult<()> {
-    let mut workflow = store::workflow(task).await?.ok_or_else(stale_check)?;
-    let Step::Checking { operation, .. } = &mut workflow.step else {
-        return Err(stale_check());
-    };
-    *operation = Some(id);
-    store::save(task, &workflow).await
+    tasks::transaction(async {
+        let mut workflow = store::workflow(task).await?.ok_or_else(stale_check)?;
+        let Step::Checking { operation, .. } = &mut workflow.step else {
+            return Err(stale_check());
+        };
+        *operation = Some(id);
+        store::save(task, &workflow).await?;
+        if tasks::find(task)
+            .await?
+            .attention
+            .is_some_and(|attention| attention.reason == AttentionReason::CheckFailed)
+        {
+            tasks_store::clear(task, Utc::now()).await?;
+            changed(task).await?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 pub(crate) async fn record_publish(task: i64, operation: Option<Uuid>) -> HostResult<()> {
@@ -4002,13 +4016,38 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
                 reason,
                 message,
             } => {
-                if let Some(id) = operation
-                    && host
-                        .operation(id)
-                        .await?
-                        .is_some_and(|op| op.status == OperationStatus::Running)
+                let op = match operation {
+                    Some(id) => host.operation(id).await?,
+                    None => None,
+                };
+                if op
+                    .as_ref()
+                    .is_some_and(|op| op.status == OperationStatus::Running)
                 {
                     continue;
+                }
+                // A check a Gateway restart cut off starts again once, sending its order again; a check that failed, was
+                // cancelled or was cut off by a database restore is flagged as before, and so is a restart that does not
+                // start. Another hold on the task stays as it is: its own verb resumes the check.
+                let interrupted = reason == AttentionReason::CheckFailed
+                    && op.as_ref().is_some_and(check::interrupted);
+                if interrupted && group.attention.is_some() {
+                    settled.push(task);
+                    continue;
+                }
+                if interrupted && let Some(pending) = pending_check(task).await? {
+                    tracing::info!(
+                        task,
+                        "Restarting a task check the Gateway restart interrupted"
+                    );
+                    match check::start(host, task, pending).await {
+                        Ok(()) => continue,
+                        Err(error) => tracing::warn!(
+                            task,
+                            code = error.code,
+                            "The interrupted task check did not restart"
+                        ),
+                    }
                 }
                 // An automatic publication a restart cut off runs again; a failure flags `publish_failed` as before.
                 if reason == AttentionReason::PublishFailed && should_publish(task).await? {
@@ -5563,7 +5602,13 @@ pub(crate) async fn interactive_finish(
                 base_branch: target.base_branch,
             };
             let checked = host
-                .instance_check(plan.instance_id, plan.commit.clone(), None, Some(baseline))
+                .instance_check(
+                    plan.instance_id,
+                    plan.commit.clone(),
+                    None,
+                    Some(baseline),
+                    None,
+                )
                 .await?;
             if checked.exit_code != 0 {
                 return Err(recovery_checkout_refusal(

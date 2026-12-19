@@ -1,4 +1,8 @@
-//! One explicit desktop selection, owned by a mounted Orbit Panel WebBridge.
+//! One explicit desktop selection, owned by the WebBridge of a bridged registered panel.
+//!
+//! The relay's broker and target come from the trusted registration alone: the WebSocket
+//! endpoint is the registered mounted origin plus [`NODES_PATH`], and the only selectable
+//! `(project_id, instance_id)` is the route the registration binds. A page can name neither.
 use std::{
     future::Future,
     pin::Pin,
@@ -20,7 +24,10 @@ use tokio_tungstenite::{
 };
 use uuid::Uuid;
 
-const ENDPOINT: &str = "wss://panel-dev.orbit-panel.test:5173/__conn/nodes-v1";
+use super::addons::OrbitRoute;
+
+/// The fixed broker path under a registered panel's mounted origin.
+pub const NODES_PATH: &str = "/__conn/nodes-v1";
 const LEASE: Duration = Duration::from_secs(8);
 const PAIRING: Duration = Duration::from_secs(120);
 
@@ -76,8 +83,34 @@ impl State {
     }
 }
 
-#[derive(Clone, Default)]
-pub struct Relay(Arc<Mutex<State>>);
+/// What the registration fixed when the relay was made.
+#[derive(Debug, PartialEq, Eq)]
+struct Target {
+    endpoint: String,
+    route: OrbitRoute,
+}
+
+#[derive(Clone)]
+pub struct Relay(Arc<Mutex<State>>, Arc<Target>);
+
+/// The broker endpoint for a registered mounted origin: `wss://` for an `https://` origin,
+/// `ws://` for a loopback `http://` dev origin, then the fixed [`NODES_PATH`]. `None` unless
+/// `origin` is exactly an origin (no path, query, fragment or credentials) a panel may be
+/// registered at.
+#[must_use]
+pub fn endpoint_for(origin: &str) -> Option<String> {
+    if !super::addons::is_valid_panel_url(origin)
+        || super::addons::origin_of_url(origin).as_deref() != Some(origin)
+    {
+        return None;
+    }
+    let (scheme, authority) = match origin.split_once("://")? {
+        ("https", authority) => ("wss", authority),
+        ("http", authority) => ("ws", authority),
+        _ => return None,
+    };
+    Some(format!("{scheme}://{authority}{NODES_PATH}"))
+}
 
 impl std::fmt::Debug for Relay {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -104,6 +137,20 @@ type Rejection = (u16, &'static str);
 type ReadFuture = Pin<Box<dyn Future<Output = (Value, Value)> + Send>>;
 
 impl Relay {
+    /// A relay for one trusted registration: its mounted `origin` and its bound `route`.
+    /// `None` when `origin` cannot name a broker.
+    #[must_use]
+    pub fn new(origin: &str, route: OrbitRoute) -> Option<Self> {
+        let endpoint = endpoint_for(origin)?;
+        Some(Self(Arc::default(), Arc::new(Target { endpoint, route })))
+    }
+
+    /// The broker endpoint this relay connects to.
+    #[must_use]
+    pub fn endpoint(&self) -> &str {
+        &self.1.endpoint
+    }
+
     pub fn user_input(&self) {
         self.0
             .lock()
@@ -140,12 +187,13 @@ impl Relay {
                     .take()
                     .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
                 {
-                    return Err((403, "Select a target in the Orbit Panel"));
+                    return Err((403, "Select a target in the panel"));
                 }
                 state.stop.take();
                 state.selection_deadline = None;
                 state.status = Status::default();
-                if (input.project_id, input.instance_id) != (89, 4197) {
+                let route = self.1.route;
+                if (input.project_id, input.instance_id) != (route.project_id, route.instance_id) {
                     return Err((400, "Unsupported target"));
                 }
                 let selection = Uuid::new_v4();
@@ -222,7 +270,8 @@ async fn session(
     origin: &str,
     mut stop: oneshot::Receiver<()>,
 ) -> Result<(), &'static str> {
-    let mut request = ENDPOINT
+    let mut request = relay
+        .endpoint()
         .into_client_request()
         .map_err(|_| "Invalid relay endpoint")?;
     // The broker binds its desktop role to this actual, ephemeral native WebBridge origin.
@@ -404,6 +453,18 @@ mod tests {
 
     type TestSocket = tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>;
 
+    /// A registration that is neither `orbit` nor the old panel-dev instance.
+    const ORIGIN: &str = "https://fleet-tools.example.test:8443";
+    const ROUTE: OrbitRoute = OrbitRoute {
+        project_id: 31,
+        instance_id: 502,
+    };
+    const TARGET: &[u8] = br#"{"projectId":31,"instanceId":502}"#;
+
+    fn relay() -> Relay {
+        Relay::new(ORIGIN, ROUTE).unwrap()
+    }
+
     async fn test_session(
         reader: impl FnMut(Uuid) -> ReadFuture + Send + 'static,
     ) -> (
@@ -415,7 +476,7 @@ mod tests {
         let (client, server) = tokio::io::duplex(4096);
         let client = WebSocketStream::from_raw_socket(client, Role::Client, None).await;
         let server = WebSocketStream::from_raw_socket(server, Role::Server, None).await;
-        let relay = Relay::default();
+        let relay = relay();
         let selection = Uuid::new_v4();
         let browser = Uuid::new_v4();
         let (stop, cancelled) = oneshot::channel();
@@ -552,9 +613,9 @@ mod tests {
 
     #[test]
     fn nodes_relay_selection_consumes_input_and_revocation_invalidates_pending_pair() {
-        let relay = Relay::default();
+        let relay = relay();
         let select = "/api/desktop-nodes/select";
-        let target = br#"{"projectId":89,"instanceId":4197}"#;
+        let target = TARGET;
         let origin = "http://127.0.0.1:12345";
         assert_eq!(relay.command(select, target, origin).err().unwrap().0, 403);
         relay.user_input();
@@ -586,8 +647,15 @@ mod tests {
         );
         assert!(relay.status().state == Phase::Detached);
         for bad in [
-            br#"{"projectId":89,"instanceId":4198}"#.as_slice(),
-            br#"{"projectId":89,"instanceId":4197,"url":"https://other.invalid"}"#.as_slice(),
+            br#"{"projectId":89,"instanceId":4197}"#.as_slice(),
+            br#"{"projectId":31,"instanceId":503}"#.as_slice(),
+            br#"{"projectId":32,"instanceId":502}"#.as_slice(),
+            br#"{"projectId":31,"instanceId":502,"url":"wss://other.invalid/__conn/nodes-v1"}"#
+                .as_slice(),
+            br#"{"projectId":31,"instanceId":502,"endpoint":"wss://other.invalid"}"#.as_slice(),
+            br#"{"projectId":31,"instanceId":502,"origin":"https://other.invalid"}"#.as_slice(),
+            br#"{"projectId":"31","instanceId":502}"#.as_slice(),
+            br#"{"instanceId":502}"#.as_slice(),
         ] {
             relay.user_input();
             assert_eq!(relay.command(select, bad, origin).err().unwrap().0, 400);
@@ -597,12 +665,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn awaiting_browser_expires_in_status_and_pair() {
         for check_status_first in [true, false] {
-            let relay = Relay::default();
+            let relay = relay();
             relay.user_input();
             let selected = relay
                 .command(
                     "/api/desktop-nodes/select",
-                    br#"{"projectId":89,"instanceId":4197}"#,
+                    TARGET,
                     "http://127.0.0.1:12345",
                 )
                 .unwrap();
@@ -628,6 +696,75 @@ mod tests {
             assert!(expired.selection_id.is_none());
             assert!(!relay.update(selected.selection_id.unwrap(), |s| s.state = Phase::Ready));
         }
+    }
+
+    #[test]
+    fn nodes_relay_endpoint_derives_only_from_the_registered_origin() {
+        assert_eq!(
+            relay().endpoint(),
+            "wss://fleet-tools.example.test:8443/__conn/nodes-v1"
+        );
+        for (origin, endpoint) in [
+            (
+                "https://tools.example.test",
+                "wss://tools.example.test/__conn/nodes-v1",
+            ),
+            (
+                "http://127.0.0.1:5173",
+                "ws://127.0.0.1:5173/__conn/nodes-v1",
+            ),
+            (
+                "http://localhost:4000",
+                "ws://localhost:4000/__conn/nodes-v1",
+            ),
+        ] {
+            assert_eq!(endpoint_for(origin).as_deref(), Some(endpoint), "{origin}");
+        }
+        for origin in [
+            "",
+            "null",
+            "http://tools.example.test",
+            "https://tools.example.test/",
+            "https://tools.example.test/other",
+            "https://tools.example.test?u=wss://evil.test",
+            "https://user@tools.example.test",
+            "https://tools.example.test:443",
+            "wss://tools.example.test",
+            "ftp://tools.example.test",
+        ] {
+            assert_eq!(endpoint_for(origin), None, "{origin}");
+            assert!(Relay::new(origin, ROUTE).is_none(), "{origin}");
+        }
+    }
+
+    #[test]
+    fn nodes_relay_selects_only_the_registration_route() {
+        let other = Relay::new(
+            "https://other.example.test",
+            OrbitRoute {
+                project_id: 7,
+                instance_id: 8,
+            },
+        )
+        .unwrap();
+        let origin = "http://127.0.0.1:12345";
+        other.user_input();
+        assert_eq!(
+            other
+                .command("/api/desktop-nodes/select", TARGET, origin)
+                .err(),
+            Some((400, "Unsupported target"))
+        );
+        other.user_input();
+        let selected = other
+            .command(
+                "/api/desktop-nodes/select",
+                br#"{"projectId":7,"instanceId":8}"#,
+                origin,
+            )
+            .unwrap();
+        assert!(selected.state == Phase::AwaitingBrowser);
+        assert_eq!(other.endpoint(), "wss://other.example.test/__conn/nodes-v1");
     }
 
     #[test]

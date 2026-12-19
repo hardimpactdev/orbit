@@ -278,9 +278,10 @@ async fn rolls_out_combined_agent_only_and_gateway_only_releases(app: Applicatio
     let Work::Fleet(rollout) = check(&gateway, GATEWAY, Some(NEXT), Some(AGENT)).await else {
         panic!("verified Gateway handover needs a fleet rollout before another release");
     };
+    // A new Gateway still rolls out, but never full: each node reconciles only its drifted roles.
     assert_eq!(
         rollout.operation.input,
-        json!({"nodes": ["already-current", "prod1", "db"], "full": true})
+        json!({"nodes": ["already-current", "prod1", "db"], "full": false})
     );
     let canary = tool("prod1").await;
     assert_eq!(canary.desired_version.as_deref(), Some(AGENT));
@@ -290,18 +291,18 @@ async fn rolls_out_combined_agent_only_and_gateway_only_releases(app: Applicatio
     let agent = gateway.bus.agent().unwrap();
     agent.hold_kind(action::TOOL_CONVERGE);
     rollout.start(&gateway);
-    // The current agent checks in parallel with the canary. Only db waits for prod1.
-    while agent.pending_count() < 2 {
+    // The canary swaps first and db waits for it. The agent already running the target is in sync:
+    // a selective converge sends it no `tool.converge` at all.
+    while agent.pending_count() < 1 {
         agent.wait_for_held_receipt().await;
     }
-    let mut sent: Vec<_> = agent
+    let sent: Vec<_> = agent
         .runs()
         .into_iter()
         .filter(|run| run.kind == action::TOOL_CONVERGE)
         .map(|run| run.node)
         .collect();
-    sent.sort_unstable();
-    assert_eq!(sent, ["already-current", "prod1"]);
+    assert_eq!(sent, ["prod1"]);
     assert!(
         matches!(settle(&state().await.unwrap()).await.unwrap(), Some(Work::WaitForFleet(waiting)) if waiting == id)
     );
@@ -343,9 +344,9 @@ async fn rolls_out_combined_agent_only_and_gateway_only_releases(app: Applicatio
     };
     verify(release).await;
     let Work::Fleet(gateway_only) = check(&gateway, NEXT, None, None).await else {
-        panic!("Gateway-only release needs a full fleet converge");
+        panic!("Gateway-only release needs a selective fleet converge");
     };
-    assert_eq!(gateway_only.operation.input["full"], true);
+    assert_eq!(gateway_only.operation.input["full"], false);
     assert_eq!(tool("prod1").await.release, Some(pin(NEXT, DIGEST)));
     let id = gateway_only.operation.id;
     gateway_only.start(&gateway);
@@ -362,6 +363,97 @@ async fn rolls_out_combined_agent_only_and_gateway_only_releases(app: Applicatio
     assert_eq!(fleet["last_rolled_out_agent_sha"], NEXT);
     assert_eq!(fleet["latest"]["operation_id"], id.to_string());
     assert_eq!(fleet["latest"]["status"], "succeeded");
+}
+
+/// Marks `name`'s agent Tool installed at `sha` and its heartbeat running it, so the agent is neither behind nor
+/// to repin, and brings the node online.
+async fn run_agent(gateway: &TestState, name: &str, sha: &str) {
+    let agent = tool(name).await;
+    tools::set_intent(
+        agent.id,
+        Some(sha),
+        None,
+        Some(&pin(sha, DIGEST)),
+        "installed",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    tools::set_installed(agent.id, Some(sha), Some(DIGEST), Utc::now())
+        .await
+        .unwrap();
+    let mut heartbeat = crate::presence::test_beat(name);
+    heartbeat.seal_key = gateway.bus.agent().unwrap().seal_key(name);
+    db::record_seal_key(name, &heartbeat.seal_key)
+        .await
+        .unwrap();
+    heartbeat.runtime_version = Some(sha.into());
+    heartbeat.sha256 = Some(DIGEST.into());
+    gateway.presence.test_put(heartbeat, Utc::now());
+}
+
+/// A node that was offline while a promotion rolled out is planned again on its next presence, from its own
+/// report: the fleet-wide "nothing changed" (same Gateway, same agent, nothing behind) never skips it. Once it
+/// converged, a second pass admits nothing.
+#[laravel::test(app = testing)]
+async fn a_node_offline_during_a_rollout_catches_up_on_return_and_a_second_pass_is_idle(
+    app: Application,
+) {
+    record_serving().await;
+    let gateway = gateway_state(&app).await;
+    change(Change::Enable).await.unwrap();
+    node(&gateway, "prod1", &[], true).await;
+    node(&gateway, "late", &["database"], false).await;
+    run_agent(&gateway, "prod1", AGENT).await;
+
+    let Work::Gateway(release) = check(&gateway, ORIGINAL, Some(GATEWAY), Some(AGENT)).await else {
+        panic!("Gateway release must be first");
+    };
+    verify(release).await;
+    let Work::Fleet(rollout) = check(&gateway, GATEWAY, None, Some(AGENT)).await else {
+        panic!("the verified Gateway rolls out to the fleet");
+    };
+    assert_eq!(
+        rollout.operation.input,
+        json!({"nodes": ["prod1"], "full": false}),
+        "the offline node is not admitted"
+    );
+    let id = rollout.operation.id;
+    rollout.start(&gateway);
+    finish(&gateway, id, db::Status::Succeeded).await;
+    assert!(
+        matches!(
+            check(&gateway, GATEWAY, None, Some(AGENT)).await,
+            Work::Idle
+        ),
+        "nothing changed while the node stays offline"
+    );
+
+    // It returns already running the target agent: only its missed converge brings it into a rollout.
+    run_agent(&gateway, "late", AGENT).await;
+    let Work::Fleet(catch_up) = check(&gateway, GATEWAY, None, Some(AGENT)).await else {
+        panic!("a returning node that missed the rollout is planned again");
+    };
+    assert_eq!(catch_up.operation.input["full"], false);
+    assert!(
+        catch_up.operation.input["nodes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("late")),
+        "{}",
+        catch_up.operation.input
+    );
+    let id = catch_up.operation.id;
+    catch_up.start(&gateway);
+    finish(&gateway, id, db::Status::Succeeded).await;
+
+    // The second pass: every node reached for this target, nothing behind, so no converge at all.
+    let orders = gateway.bus.agent().unwrap().runs().len();
+    assert!(matches!(
+        check(&gateway, GATEWAY, None, Some(AGENT)).await,
+        Work::Idle
+    ));
+    assert_eq!(gateway.bus.agent().unwrap().runs().len(), orders);
 }
 
 #[laravel::test(app = testing)]
@@ -2988,7 +3080,7 @@ async fn a_superseding_release_or_changed_pin_invalidates_the_deferred_retry(app
     let Work::Fleet(admitted) = &stale_sha else {
         panic!("another Gateway commit starts a fresh attempt, got {stale_sha:?}");
     };
-    assert_eq!(admitted.operation.input["full"], true);
+    assert_eq!(admitted.operation.input["full"], false);
     let fresh = latest().await;
     assert_eq!(fresh.gateway_sha, ORIGINAL);
     assert!(fresh.retries.is_empty());

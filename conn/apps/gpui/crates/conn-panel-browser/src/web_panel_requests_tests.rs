@@ -34,6 +34,7 @@ fn registration(id: &str, capabilities: &[&str], preview_url: Option<&str>) -> P
         preview_url: preview_url.map(str::to_owned),
         orbit_project: None,
         orbit_project_id: None,
+        orbit_instance_id: None,
         needs_project: false,
         platforms: Vec::new(),
         capabilities: capabilities.iter().map(|cap| (*cap).to_owned()).collect(),
@@ -227,6 +228,7 @@ fn requests_and_toolbar_refuse_unbridged_or_wrong_origin_panel() {
     // A store handed over without the grant is dropped by the bridge setup.
     let forced = WebPanelConfig {
         requests_store: Some(std::path::PathBuf::from("/tmp/forced.json")),
+        orbit_route: None,
         ..unbridged
     };
     assert!(forced.bridge_config().requests_store.is_none());

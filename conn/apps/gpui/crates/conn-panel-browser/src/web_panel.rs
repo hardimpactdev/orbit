@@ -88,6 +88,10 @@ pub struct WebPanelConfig {
     /// This panel's saved-requests file, keyed by its registration id. The host sets it from the
     /// registration's bridge grant (never from a manifest path); the bridge drops it without one.
     pub requests_store: Option<std::path::PathBuf>,
+    /// The Orbit Project and Instance route this panel's profile registration binds. With the
+    /// bridge switch at the registered origin it enables the desktop Nodes relay for that route
+    /// only. The host sets it from the registration, never from a manifest file or the page.
+    pub orbit_route: Option<super::addons::OrbitRoute>,
 }
 
 impl WebPanelConfig {
@@ -110,6 +114,10 @@ impl WebPanelConfig {
             capabilities: addon.bridge_capabilities(),
             registered_origins: addon.registered_origins(),
             requests_store: trusted_requests_store(addon),
+            orbit_route: addon
+                .manifest
+                .orbit_route
+                .filter(|_| addon.synced && addon.placeholder.is_none()),
         }
     }
 
@@ -218,13 +226,19 @@ impl WebPanelConfig {
             .requests_store
             .clone()
             .filter(|_| super::web_host_bridge::bridge_enabled(&capabilities));
-        let allowed_origins = self
+        let mounted = self
             .credential_origin(None)
-            .filter(|_| !capabilities.is_empty())
-            .into_iter()
-            .collect();
+            .filter(|_| !capabilities.is_empty());
+        // The Nodes relay follows the bridge grant, not the panel id: its broker is the
+        // registered origin the panel is mounted at, and its one target is the registration's
+        // route. A bundled panel at the bridge's own origin has no mounted origin and no relay.
+        let nodes = mounted
+            .clone()
+            .zip(self.orbit_route)
+            .map(|(origin, route)| super::web_bridge::NodesTarget { origin, route });
+        let allowed_origins = mounted.into_iter().collect();
         WebBridgeConfig {
-            orbit_panel: self.id == "orbit",
+            nodes,
             static_roots,
             capabilities,
             allowed_origins,
@@ -1346,6 +1360,11 @@ impl WebPanelHost {
             .map(|(bridge, url)| (url, bridge.token()));
         let (target_url, attach_bridge_credentials) = config.resolve_target_url(bridge_parts);
         let config_bridge_origin = config.credential_origin(bridge_url_owned.as_deref());
+        // The page reaches its exact mounted origin and its own bridge, and nothing else: Chromium
+        // refuses every other request before it leaves.
+        let network_policy: Arc<dyn conn_web::RequestPolicy> = Arc::new(
+            PanelNetworkPolicy::for_panel(&config, bridge_url_owned.as_deref()),
+        );
         let ax_id = format!("web-panel-{}", config.id);
         let panel_id = config.id.clone();
         let annotator_id = format!("web-panel.{}.{}", config.id, cx.entity_id().as_u64());
@@ -1386,8 +1405,10 @@ impl WebPanelHost {
                     bridge.as_ref().map(WebBridge::token),
                 ),
             );
-            // The panel never leaves the origin it was made with, whatever it clicks or follows.
+            // The panel never leaves the origin it was made with, whatever it clicks or follows,
+            // and its page loads nothing beyond that origin and its bridge.
             surface.set_navigation_origin(expected_origin);
+            surface.set_request_policy(network_policy);
             surface.set_console_prefix(webmcp_console_prefix);
             surface.set_document_start_script(move |url| {
                 let origin = bootstrap_origin.as_deref()?;
@@ -2427,6 +2448,10 @@ impl Render for WebPanelHost {
     }
 }
 
+#[path = "web_panel_network_policy.rs"]
+pub mod network_policy;
+pub use network_policy::{PanelNetworkPolicy, PanelRequestKind};
+
 #[cfg(all(test, feature = "panel-api", feature = "panel-web-toolbar"))]
 #[path = "web_panel_requests_tests.rs"]
 mod requests_toolbar_tests;
@@ -2452,7 +2477,7 @@ mod tests {
         let mut ctx = crate::shots::context();
         let tokens = crate::shots::tokens_for("dark-ocean");
         ctx.update(|cx| {
-            cx.set_global(TestViewOpener(Rc::new(move |profile| {
+            cx.set_global(TestViewOpener(Rc::new(move |profile, _| {
                 recorder.borrow_mut().push(profile.clone());
                 Err(WebError::Profile("the disk is read-only".to_owned()))
             })));
@@ -2468,6 +2493,7 @@ mod tests {
                 capabilities: Vec::new(),
                 registered_origins: HashSet::new(),
                 requests_store: None,
+                orbit_route: None,
             };
             let context = WebPanelContext {
                 #[cfg(feature = "panel-api")]
@@ -2531,7 +2557,7 @@ mod tests {
         let mut ctx = crate::shots::context();
         let tokens = crate::shots::tokens_for("dark-ocean");
         ctx.update(|cx| {
-            cx.set_global(TestViewOpener(Rc::new(|_| {
+            cx.set_global(TestViewOpener(Rc::new(|_, _| {
                 Err(WebError::Profile("the disk is read-only".to_owned()))
             })));
         });
@@ -2546,6 +2572,7 @@ mod tests {
                 capabilities: Vec::new(),
                 registered_origins: HashSet::new(),
                 requests_store: None,
+                orbit_route: None,
             };
             WebPanelHost::new(
                 config,
@@ -2604,6 +2631,99 @@ mod tests {
             assert_eq!(host.pending_tool_calls_for_test(), 0);
             assert_eq!(host.take_deliveries_for_test(), Vec::<&str>::new());
         });
+    }
+
+    /// A web panel's view is asked for with the panel's own network policy, from its first
+    /// request: its exact mounted origin, and nothing at another loopback port or host. Every other
+    /// surface (an embedded document here; Browser tabs make their views without a surface) is
+    /// asked for with no policy at all, so its page loads as it always did.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_panel_view_is_made_with_the_panel_network_policy() {
+        use crate::isolated_surface::{IsolatedSurface, SurfaceRequestPolicy, TestViewOpener};
+        use conn_web::{RequestKind, WebError};
+        use gpui_kit::test::TestWindowExt as _;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let asked = Rc::new(RefCell::new(Vec::<SurfaceRequestPolicy>::new()));
+        let recorder = asked.clone();
+        let mut ctx = crate::shots::context();
+        let tokens = crate::shots::tokens_for("dark-ocean");
+        ctx.update(|cx| {
+            cx.set_global(TestViewOpener(Rc::new(move |_, policy| {
+                recorder.borrow_mut().push(policy.clone());
+                Err(WebError::Profile("stand-in".to_owned()))
+            })));
+        });
+        let host_tokens = tokens.clone();
+        let (window, _host) =
+            crate::shots::open(&mut ctx, &tokens, (480.0, 320.0), move |w, cx| {
+                let config = WebPanelConfig {
+                    id: "probe".to_owned(),
+                    label: "Probe".to_owned(),
+                    external_url: Some("http://127.0.0.1:5199/app".to_owned()),
+                    is_preview_route: false,
+                    static_root: None,
+                    capabilities: Vec::new(),
+                    registered_origins: HashSet::new(),
+                    requests_store: None,
+                    orbit_route: None,
+                };
+                WebPanelHost::new(
+                    config,
+                    host_tokens,
+                    WebPanelContext::default(),
+                    conn_ui::chrome::CardClip::default(),
+                    w,
+                    cx,
+                )
+            });
+        for _ in 0..3 {
+            ctx.update_window(window, |_, w, cx| w.render_frame(cx))
+                .expect("render");
+        }
+        let panel = asked
+            .borrow()
+            .first()
+            .cloned()
+            .expect("the panel asked for a view")
+            .expect("the panel view carries a policy");
+        assert!(panel.allows(RequestKind::Navigation, "http://127.0.0.1:5199/route"));
+        assert!(panel.allows(RequestKind::Subresource, "http://127.0.0.1:5199/a.js"));
+        for (kind, url) in [
+            (RequestKind::Fetch, "http://127.0.0.1:5200/api"),
+            (RequestKind::Subresource, "https://cdn.example.test/a.js"),
+            (RequestKind::WebSocket, "ws://127.0.0.1:5200/"),
+            (RequestKind::Navigation, "http://localhost:5199/"),
+            (RequestKind::Popup, "http://127.0.0.1:5199/"),
+        ] {
+            assert!(!panel.allows(kind, url), "{kind:?} {url}");
+        }
+
+        asked.borrow_mut().clear();
+        let doc_tokens = tokens.clone();
+        let (doc_window, _doc) =
+            crate::shots::open(&mut ctx, &tokens, (480.0, 320.0), move |w, cx| {
+                IsolatedSurface::new(
+                    |_| "<!doctype html><p>doc</p>".to_owned(),
+                    "doc",
+                    "Doc",
+                    doc_tokens,
+                    w,
+                    cx,
+                )
+            });
+        for _ in 0..3 {
+            ctx.update_window(doc_window, |_, w, cx| w.render_frame(cx))
+                .expect("render");
+        }
+        let asked = asked.borrow();
+        assert!(!asked.is_empty(), "the document asked for a view");
+        assert!(
+            asked.iter().all(Option::is_none),
+            "a surface that is not a panel is never held to a policy"
+        );
     }
 
     #[test]
@@ -3059,6 +3179,7 @@ mc.registerTool({{
                 orbit_project: None,
                 dev_url: None,
                 profile_origins: None,
+                orbit_route: None,
                 settings: None,
                 order: None,
                 capabilities: Vec::new(),
@@ -3121,6 +3242,7 @@ mc.registerTool({{
                 orbit_project: Some("orbit-panel".to_owned()),
                 dev_url: None,
                 profile_origins: None,
+                orbit_route: None,
                 settings: None,
                 order: None,
                 capabilities: vec![
@@ -3174,6 +3296,7 @@ mc.registerTool({{
             capabilities: vec![CAPABILITY_API_SEND.to_owned()],
             registered_origins: HashSet::from(["https://example.com".to_owned()]),
             requests_store: None,
+            orbit_route: None,
         };
         assert!(
             public_cfg.needs_bridge(),
@@ -3214,6 +3337,7 @@ mc.registerTool({{
             capabilities: vec![CAPABILITY_API_SEND.to_owned()],
             registered_origins: HashSet::new(),
             requests_store: None,
+            orbit_route: None,
         };
 
         let remote = config(Some("https://orbit-panel.test")).bridge_config();
@@ -3263,6 +3387,7 @@ mc.registerTool({{
             capabilities: capabilities.iter().map(|cap| (*cap).to_owned()).collect(),
             registered_origins: HashSet::new(),
             requests_store: None,
+            orbit_route: None,
         };
         let older = [
             "mcp.call",
@@ -3306,38 +3431,171 @@ mc.registerTool({{
     }
 
     #[test]
-    fn bridge_config_scopes_nodes_by_id_and_keeps_saved_requests_for_bridged_panels() {
+    fn bridge_config_scopes_nodes_by_grant_and_keeps_saved_requests_for_bridged_panels() {
+        use super::super::addons::OrbitRoute;
         let store = std::path::PathBuf::from("/tmp/requests.json");
+        let route = OrbitRoute {
+            project_id: 31,
+            instance_id: 502,
+        };
         for id in ["orbit", "api", "other", "orbit-other", "Orbit"] {
-            for (url, requests, origin) in [
-                (None, Some(store.clone()), None),
+            for (url, requests, origin, mounted) in [
+                // Bundled files at the bridge's own origin name no broker.
+                (None, Some(store.clone()), None, None),
                 (
                     Some("http://127.0.0.1:5173/panel"),
                     Some(store.clone()),
+                    Some("http://127.0.0.1:5173"),
                     Some("http://127.0.0.1:5173"),
                 ),
                 (
                     Some("https://orbit-panel.test/panel"),
                     Some(store.clone()),
                     Some("https://orbit-panel.test"),
+                    Some("https://orbit-panel.test"),
                 ),
             ] {
-                let bridge = WebPanelConfig {
-                    id: id.into(),
-                    label: id.into(),
-                    external_url: url.map(str::to_owned),
-                    is_preview_route: false,
-                    static_root: None,
-                    capabilities: vec![CAPABILITY_API_SEND.into()],
-                    registered_origins: HashSet::new(),
-                    requests_store: Some(store.clone()),
+                for (orbit_route, switch) in
+                    [(Some(route), true), (None, true), (Some(route), false)]
+                {
+                    let bridge = WebPanelConfig {
+                        id: id.into(),
+                        label: id.into(),
+                        external_url: url.map(str::to_owned),
+                        is_preview_route: false,
+                        static_root: None,
+                        capabilities: if switch {
+                            vec![CAPABILITY_API_SEND.into()]
+                        } else {
+                            Vec::new()
+                        },
+                        registered_origins: HashSet::new(),
+                        requests_store: Some(store.clone()),
+                        orbit_route,
+                    }
+                    .bridge_config();
+                    // The panel id never matters: the switch, the registered mounted origin and
+                    // the registration's route decide the relay target.
+                    let expected =
+                        mounted
+                            .filter(|_| switch)
+                            .zip(orbit_route)
+                            .map(|(origin, route)| super::super::web_bridge::NodesTarget {
+                                origin: origin.to_owned(),
+                                route,
+                            });
+                    assert_eq!(
+                        bridge.nodes, expected,
+                        "{id} {url:?} {orbit_route:?} {switch}"
+                    );
+                    if switch {
+                        assert_eq!(bridge.requests_store, requests);
+                        assert_eq!(bridge.requests_origin.as_deref(), origin);
+                    } else {
+                        assert!(bridge.requests_store.is_none());
+                    }
                 }
-                .bridge_config();
-                assert_eq!(bridge.orbit_panel, id == "orbit");
-                assert_eq!(bridge.requests_store, requests);
-                assert_eq!(bridge.requests_origin.as_deref(), origin);
             }
         }
+    }
+
+    fn nodes_profile_panel(
+        preview_url: Option<&str>,
+        capabilities: &[&str],
+        project: Option<i64>,
+        instance: Option<i64>,
+    ) -> PanelAddon {
+        super::super::addons::addon_from_orbit_panel(&conn_desktop::orbit::OrbitPanelDescriptor {
+            id: "fleet-tools".into(),
+            name: "Fleet Tools".into(),
+            icon: None,
+            url: "https://fleet-tools.example.test:8443/app".into(),
+            preview_url: preview_url.map(str::to_owned),
+            orbit_project: Some("fleet-tools".into()),
+            orbit_project_id: project,
+            orbit_instance_id: instance,
+            needs_project: false,
+            platforms: Vec::new(),
+            capabilities: capabilities.iter().map(|c| (*c).to_owned()).collect(),
+            webmcp: false,
+            tools: Vec::new(),
+        })
+        .expect("profile panel")
+    }
+
+    #[test]
+    fn bridge_config_scopes_nodes_to_a_bridged_registration_whatever_its_id() {
+        use super::super::addons::OrbitRoute;
+        let addon = nodes_profile_panel(None, &[CAPABILITY_API_SEND], Some(31), Some(502));
+        let config = WebPanelConfig::for_addon(&addon).bridge_config();
+        assert_eq!(
+            config.nodes,
+            Some(super::super::web_bridge::NodesTarget {
+                origin: "https://fleet-tools.example.test:8443".into(),
+                route: OrbitRoute {
+                    project_id: 31,
+                    instance_id: 502,
+                },
+            })
+        );
+        let bridge = WebBridge::start_with_config(config).expect("bridge");
+        let relay = bridge
+            .nodes
+            .as_ref()
+            .expect("relay for a bridged registration");
+        assert_eq!(
+            relay.endpoint(),
+            "wss://fleet-tools.example.test:8443/__conn/nodes-v1"
+        );
+        relay.user_input();
+        assert!(
+            relay
+                .command(
+                    "/api/desktop-nodes/select",
+                    br#"{"projectId":31,"instanceId":502}"#,
+                    &bridge.url(),
+                )
+                .is_ok()
+        );
+
+        // Unbridged, at a wrong (preview) origin, or without both route ids: no relay.
+        for (why, addon) in [
+            (
+                "unbridged",
+                nodes_profile_panel(None, &[], Some(31), Some(502)),
+            ),
+            (
+                "older names only",
+                nodes_profile_panel(None, &["orbit.gateway"], Some(31), Some(502)),
+            ),
+            (
+                "wrong origin",
+                nodes_profile_panel(
+                    Some("https://elsewhere.example.test/app"),
+                    &[CAPABILITY_API_SEND],
+                    Some(31),
+                    Some(502),
+                ),
+            ),
+            (
+                "no instance",
+                nodes_profile_panel(None, &[CAPABILITY_API_SEND], Some(31), None),
+            ),
+            (
+                "no project",
+                nodes_profile_panel(None, &[CAPABILITY_API_SEND], None, Some(502)),
+            ),
+        ] {
+            let config = WebPanelConfig::for_addon(&addon).bridge_config();
+            assert!(config.nodes.is_none(), "{why}");
+            let bridge = WebBridge::start_with_config(config).expect("bridge");
+            assert!(bridge.nodes.is_none(), "{why}");
+        }
+
+        // A local manifest never binds a route, even when one is set on it.
+        let mut local = addon;
+        local.synced = false;
+        assert!(WebPanelConfig::for_addon(&local).orbit_route.is_none());
     }
 
     #[test]
@@ -3401,6 +3659,7 @@ mc.registerTool({{
                 capabilities: vec![CAPABILITY_API_SEND.to_owned()],
                 registered_origins: HashSet::new(),
                 requests_store: None,
+                orbit_route: None,
             }
             .remote_bridge_origin(),
             None
@@ -3422,6 +3681,7 @@ mc.registerTool({{
                 orbit_project: None,
                 dev_url: None,
                 profile_origins: None,
+                orbit_route: None,
                 settings: None,
                 order: None,
                 capabilities: vec!["api.send".to_owned()],
@@ -3459,6 +3719,7 @@ mc.registerTool({{
             capabilities: vec!["api.send".to_owned()],
             registered_origins: HashSet::new(),
             requests_store: None,
+            orbit_route: None,
         };
         assert!(loopback_dev.needs_bridge());
         let (dev_url, dev_attach) =
@@ -3476,6 +3737,7 @@ mc.registerTool({{
             capabilities: Vec::new(),
             registered_origins: HashSet::new(),
             requests_store: None,
+            orbit_route: None,
         };
         assert!(!loopback_no_caps.needs_bridge());
         let (no_caps_url, no_caps_attach) =
@@ -3495,6 +3757,7 @@ mc.registerTool({{
             capabilities: vec!["api.send".to_owned()],
             registered_origins: HashSet::new(),
             requests_store: Some(std::path::PathBuf::from("/tmp/api-requests.json")),
+            orbit_route: None,
         };
         let origin = dev.credential_origin(Some("http://127.0.0.1:40000"));
         assert_eq!(origin.as_deref(), Some("http://127.0.0.1:5181"));
@@ -3571,6 +3834,7 @@ mc.registerTool({{
                         capabilities: vec![CAPABILITY_API_SEND.to_owned()],
                         registered_origins: HashSet::new(),
                         requests_store: Some(requests),
+                        orbit_route: None,
                     };
                     let ctx = WebPanelContext {
                         requests_scope: None,
@@ -3685,6 +3949,7 @@ mc.registerTool({{
             capabilities: vec![CAPABILITY_API_SEND.to_owned()],
             registered_origins: HashSet::new(),
             requests_store: None,
+            orbit_route: None,
         };
         assert!(
             super::super::web_host_bridge::bridge_enabled(&config.bridge_config().capabilities),
@@ -3847,6 +4112,7 @@ mc.registerTool({{
                         capabilities: Vec::new(),
                         registered_origins: HashSet::new(),
                         requests_store: None,
+                        orbit_route: None,
                     };
                     let ctx = WebPanelContext {
                         #[cfg(feature = "panel-api")]
@@ -3952,6 +4218,7 @@ mc.registerTool({{
                     orbit_project: None,
                     dev_url: None,
                     profile_origins: None,
+                    orbit_route: None,
                     settings: None,
                     order: None,
                     capabilities: capabilities.iter().map(|cap| (*cap).to_owned()).collect(),

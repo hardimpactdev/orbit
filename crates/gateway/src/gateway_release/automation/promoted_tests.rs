@@ -501,3 +501,72 @@ fn a_technician_entry_for_another_platform_or_component_or_without_a_build_is_re
         "{refused}"
     );
 }
+
+#[test]
+fn the_recipe_roles_plan_from_is_the_promoted_one_or_its_divergence_is_named() {
+    let release = PromotedRelease::read(&promoted_manifest()).unwrap();
+    let promoted = release.recipe.sha256.clone();
+    let built_in = sha256_hex(b"another recipe");
+
+    // Without a promotion there is nothing to verify against.
+    assert_eq!(
+        check_recipe(None, SOURCE, &built_in),
+        Ok(RecipeCheck::Unpromoted)
+    );
+    // The promoted Hub build with the promoted recipe plans from it.
+    let verified = check_recipe(Some(&release), SOURCE, &promoted).unwrap();
+    assert_eq!(verified, RecipeCheck::Verified);
+    assert_eq!(verified.report(), None);
+    // The promoted Hub build compiled from another recipe refuses before any order.
+    let refused = check_recipe(Some(&release), SOURCE, &built_in).unwrap_err();
+    assert_eq!(refused.code, RECIPE_MISMATCH);
+    assert!(refused.message.contains(&promoted), "{}", refused.message);
+}
+
+#[test]
+fn a_hub_built_from_a_different_recipe_than_the_promoted_one_plans_from_its_own_and_says_so() {
+    // Mid-rollout or after a manual rollback, the Hub runs another build than the promoted Hub.
+    let release = PromotedRelease::read(&promoted_manifest()).unwrap();
+    let built_in = sha256_hex(b"the older Hub's recipe");
+    let check = check_recipe(Some(&release), RUNNING, &built_in).unwrap();
+    assert_eq!(
+        check,
+        RecipeCheck::Divergent {
+            promoted: release.recipe.clone(),
+            hub_commit: RUNNING.into(),
+            built_in_sha256: built_in.clone(),
+        }
+    );
+    assert_eq!(
+        check.report(),
+        Some(json!({
+            "status": "divergent",
+            "promoted": {"revision": SOURCE, "sha256": release.recipe.sha256},
+            "hub": {"commit": RUNNING, "sha256": built_in},
+        }))
+    );
+    // The same Hub carrying the promoted recipe is simply verified.
+    assert_eq!(
+        check_recipe(Some(&release), RUNNING, &release.recipe.sha256),
+        Ok(RecipeCheck::Verified)
+    );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_promotion_without_its_verified_recipe_refuses_every_converge(_app: Application) {
+    assert_eq!(converge_recipe().await, Ok(RecipeCheck::Unpromoted));
+    let mut value: Value = serde_json::from_slice(&promoted_manifest()).unwrap();
+    value["recipe"].as_object_mut().unwrap().remove("sha256");
+    store(&canonical(&value)).await;
+    let refused = converge_recipe().await.unwrap_err();
+    assert_eq!(refused.code, RECIPE_UNVERIFIED);
+}
+
+#[test]
+fn the_built_in_recipe_digest_is_the_embedded_core_yaml() {
+    assert_eq!(
+        built_in_recipe_sha256(),
+        sha256_hex(orbit_core_yaml::SOURCE.as_bytes())
+    );
+    assert_eq!(built_in_recipe_sha256().len(), 64);
+}

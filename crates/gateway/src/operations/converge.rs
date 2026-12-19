@@ -4,7 +4,9 @@
 //! ([`crate::converge::plan`]) and sends work only for the items that differ: one `node.converge`
 //! action with the roles, then one `tool.converge` action with the Tools. A node whose items all
 //! match gets no request. Nodes run concurrently, except that a change of the agent Tool goes to
-//! one node first: the rest follow only when that node runs the new agent and passed its checks.
+//! one node first: the rest follow only when that node runs the new agent and passed its checks. A node whose work
+//! converges `nats` reloads the broker every order travels through, so it goes alone, after every other node, one
+//! broker host at a time; a broker that is in sync gets no order and no reload.
 //! Each request has the role action timeout as its deadline, so the gather ends within it.
 //!
 //! The plans come from the node states in the node state bucket, so the job records them as its `plan` step before it
@@ -144,6 +146,12 @@ fn needs_runtime_converge(report: Option<&NodeState>, digest: &str) -> bool {
         .is_some_and(|reported| reported != digest)
 }
 
+/// Whether a node's work converges the `nats` role, which reloads or restarts its broker. An in-sync broker is
+/// not in the plan's roles, so it gets no order and no reload.
+fn reloads_broker(p: &Prepared) -> bool {
+    p.work.roles.iter().any(|role| role == "nats")
+}
+
 /// Whether a node's work changes its agent Tool.
 fn changes_agent(p: &Prepared) -> bool {
     // Full plans also check the agent Tool when the verified binary already matches.
@@ -179,6 +187,13 @@ pub async fn run_with_pin(
     deferred_agent_pin: Option<DeferredAgentPin>,
 ) -> JobResult {
     let started = Instant::now();
+    // Before any pin moves or order goes out: the recipe roles are planned from must be the verified one.
+    let recipe = crate::gateway_release::automation::promoted::converge_recipe()
+        .await
+        .map_err(|refused| JobError::coded(refused.code, refused.message))?;
+    if let Some(report) = recipe.report() {
+        tracing::warn!(%report, "node.converge plans from the Hub's built-in recipe, not the promoted one");
+    }
     if let Some(pin) = deferred_agent_pin {
         apply_deferred_agent_pin(&targets, &pin).await?;
     }
@@ -228,7 +243,11 @@ pub async fn run_with_pin(
     for (i, out) in apply_ready(&targets, ready, apply_node).await {
         results[i] = Some(out);
     }
-    finish(&targets, results, started).await
+    let mut out = finish(&targets, results, started).await?;
+    if let Some(report) = recipe.report() {
+        out["recipe"] = report;
+    }
+    Ok(out)
 }
 
 async fn apply_ready<F: Future<Output = (usize, JobResult)>>(
@@ -236,44 +255,73 @@ async fn apply_ready<F: Future<Output = (usize, JobResult)>>(
     ready: Vec<(usize, Prepared)>,
     apply_node: impl Fn((usize, Prepared)) -> F,
 ) -> impl Iterator<Item = (usize, JobResult)> {
+    // A broker host reloads `nats-server`, which every other node's orders travel through: it converges alone,
+    // after every other node, one broker host at a time.
+    let (brokers, ready): (Vec<_>, Vec<_>) =
+        ready.into_iter().partition(|(_, p)| reloads_broker(p));
     let (agent_changes, other_nodes): (Vec<_>, Vec<_>) =
         ready.into_iter().partition(|(_, p)| changes_agent(p));
     // Only the other agent changes wait for the first one.
     let agent_rollout = async {
         let mut changes = agent_changes.into_iter();
         let Some(first) = changes.next() else {
-            return Vec::new();
+            return (Vec::new(), None);
         };
         let (i, first) = apply_node(first).await;
-        let rest = match &first {
-            Ok(_) => join_all(changes.map(&apply_node)).await,
+        let (rest, held_by) = match &first {
+            Ok(_) => (join_all(changes.map(&apply_node)).await, None),
             Err(cause) => {
-                // The hold names the first node's outcome in this Operation, and nothing else.
-                let held_by = json!({
-                    "node": targets[i].node,
-                    "error_code": cause.code(),
-                    "busy_reason": busy_reason(cause),
-                });
-                changes
-                    .map(|(j, _)| {
-                        let error = JobError::from(format!(
-                            "not converged: the agent change failed on node {} first",
-                            targets[i].node
-                        ))
-                        .with_code(HELD)
-                        .with_details(json!({"held_by": held_by}));
-                        (j, Err(error))
-                    })
-                    .collect()
+                let held_by = held_by(targets, i, cause);
+                let held = changes
+                    .map(|(j, _)| (j, Err(held(targets, i, &held_by))))
+                    .collect();
+                (held, Some((i, held_by)))
             }
         };
-        std::iter::once((i, first)).chain(rest).collect()
+        (std::iter::once((i, first)).chain(rest).collect(), held_by)
     };
-    let (ordinary, agent) = futures::join!(
+    let (ordinary, (agent, held_by)) = futures::join!(
         join_all(other_nodes.into_iter().map(&apply_node)),
         agent_rollout
     );
-    ordinary.into_iter().chain(agent)
+    let mut out: Vec<_> = ordinary.into_iter().chain(agent).collect();
+    let mut held_by = held_by;
+    for (j, p) in brokers {
+        if changes_agent(&p) {
+            if let Some((i, cause)) = &held_by {
+                out.push((j, Err(held(targets, *i, cause))));
+                continue;
+            }
+            let (j, result) = apply_node((j, p)).await;
+            if let Err(cause) = &result {
+                held_by = Some((j, self::held_by(targets, j, cause)));
+            }
+            out.push((j, result));
+        } else {
+            out.push(apply_node((j, p)).await);
+        }
+    }
+    out.into_iter()
+}
+
+/// The hold record of a node waiting for node `i`'s failed agent change: it names that node's outcome in this
+/// Operation, and nothing else.
+fn held_by(targets: &[Target], i: usize, cause: &JobError) -> Value {
+    json!({
+        "node": targets[i].node,
+        "error_code": cause.code(),
+        "busy_reason": busy_reason(cause),
+    })
+}
+
+/// The error of a node held behind node `i`'s failed agent change.
+fn held(targets: &[Target], i: usize, held_by: &Value) -> JobError {
+    JobError::from(format!(
+        "not converged: the agent change failed on node {} first",
+        targets[i].node
+    ))
+    .with_code(HELD)
+    .with_details(json!({"held_by": held_by}))
 }
 
 async fn finish(
@@ -1151,6 +1199,139 @@ mod tests {
     async fn full_converge_single_agent_change_does_not_hold_current_node() {
         let results = full_converge(&[false, true], 0).await;
         assert!(results[&1].is_ok());
+    }
+
+    fn prepared(roles: &[&str], agent_change: bool) -> Prepared {
+        let mut work = Plan {
+            roles: roles.iter().map(|r| (*r).to_owned()).collect(),
+            ..Plan::default()
+        };
+        if agent_change {
+            work.tools.push(PlannedTool {
+                id: 1,
+                manager: db::tools::AGENT_MANAGER.into(),
+            });
+        }
+        Prepared {
+            started: Instant::now(),
+            work,
+            observed_at: None,
+            agent_already_current: false,
+        }
+    }
+
+    /// Applies `ready` and returns each node's result with the order the nodes started and finished in.
+    async fn sequence(
+        ready: Vec<Prepared>,
+        failing: Option<usize>,
+    ) -> (HashMap<usize, JobResult>, Vec<String>) {
+        let targets: Vec<_> = (0..ready.len())
+            .map(|i| Target {
+                node: format!("n{i}"),
+                roles: vec![],
+                tools: true,
+            })
+            .collect();
+        let events = &std::cell::RefCell::new(Vec::new());
+        let results = apply_ready(
+            &targets,
+            ready.into_iter().enumerate().collect(),
+            |(i, _)| async move {
+                events.borrow_mut().push(format!("start n{i}"));
+                tokio::task::yield_now().await;
+                events.borrow_mut().push(format!("end n{i}"));
+                let result = if Some(i) == failing {
+                    Err(JobError::from("failed"))
+                } else {
+                    Ok(json!({}))
+                };
+                (i, result)
+            },
+        )
+        .await
+        .collect();
+        (results, events.take())
+    }
+
+    /// A node that converges `nats` reloads the broker the other nodes' orders travel through: it starts only after
+    /// every other node finished, and alone.
+    #[tokio::test]
+    async fn broker_work_converges_alone_after_every_other_node() {
+        let (results, events) = sequence(
+            vec![
+                prepared(&["nats", "vpn"], false),
+                prepared(&["database"], false),
+                prepared(&["app-dev"], false),
+            ],
+            None,
+        )
+        .await;
+        assert!(results.values().all(Result::is_ok));
+        let broker_start = events.iter().position(|e| e == "start n0").unwrap();
+        assert_eq!(broker_start, events.len() - 2, "{events:?}");
+        assert_eq!(events.last().unwrap(), "end n0");
+    }
+
+    /// The broker host keeps the agent canary order: a failed agent change on a node before it holds its own agent
+    /// change, and a broker host whose agent change fails holds the others.
+    #[tokio::test]
+    async fn a_broker_host_keeps_the_agent_canary_hold() {
+        let (results, events) = sequence(
+            vec![prepared(&["app-dev"], true), prepared(&["nats"], true)],
+            Some(0),
+        )
+        .await;
+        let held = failed_outcome(results[&1].as_ref().unwrap_err());
+        assert_eq!(held["error_code"], HELD);
+        assert_eq!(held["held_by"]["node"], "n0");
+        assert!(!events.contains(&"start n1".to_owned()), "{events:?}");
+
+        let (results, _) = sequence(vec![prepared(&["nats"], true)], Some(0)).await;
+        assert_eq!(results[&0].as_ref().unwrap_err().message(), "failed");
+    }
+
+    /// A second pass after the broker converged: it reports `nats` in sync, so the plan holds no role, the node is not
+    /// sequenced as a broker host and it gets no order, so the broker gets no reload.
+    #[test]
+    fn an_in_sync_broker_plans_no_reload_on_a_second_pass() {
+        use orbit_gateway_core::converge::{Desired, plan};
+        let desired = Desired {
+            roles: vec!["nats".into(), "vpn".into()],
+            ..Default::default()
+        };
+        let mut state = report(None, true);
+        state.role_settings = Some(desired.role_settings.clone());
+        state.roles = desired
+            .roles
+            .iter()
+            .map(|r| {
+                (
+                    r.clone(),
+                    serde_json::from_value(json!({"planned": "p", "applied": "q", "drift": []}))
+                        .unwrap(),
+                )
+            })
+            .collect();
+        let first = plan(&desired, Some(&state), None, false);
+        assert_eq!(first.roles, ["vpn", "nats"]);
+        assert!(super::reloads_broker(&Prepared {
+            started: Instant::now(),
+            work: first,
+            observed_at: None,
+            agent_already_current: false,
+        }));
+        for role in state.roles.values_mut() {
+            role.applied = Some(role.planned.clone());
+        }
+        let second = plan(&desired, Some(&state), None, false);
+        assert!(second.is_empty(), "{second:?}");
+        assert_eq!(second.unchanged, ["role:vpn", "role:nats"]);
+        assert!(!super::reloads_broker(&Prepared {
+            started: Instant::now(),
+            work: second,
+            observed_at: None,
+            agent_already_current: false,
+        }));
     }
 
     fn report(runtimes: Option<&str>, app_dev_in_sync: bool) -> NodeState {

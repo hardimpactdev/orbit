@@ -11,6 +11,7 @@
 //! `docs/scope.md`, section "Linked environments".
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -22,7 +23,7 @@ use conn_client::{
 use conn_desktop::orbit::linked::{
     LINKED_PAIRING_RETRY_MS, LinkedPlanInput, plan_linked_environments,
 };
-use conn_desktop::orbit::{LinkedEnvironmentSettings, LinkedStore};
+use conn_desktop::orbit::{LinkedEnvironmentSettings, LinkedStore, ShellStamp};
 use conn_state::ShellChange;
 use conn_state::environments::{LinkedShellSnapshot, LinkedShells, Origins};
 use gpui_kit::Context;
@@ -187,9 +188,46 @@ struct OpenedThread {
     linked_environment: Option<String>,
 }
 
+/// What [`LinkedEnvironments::load`] read at launch, for a handover guest's `handover.log`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct LinkedLoadStats {
+    pub(super) took: Duration,
+    /// Snapshots listed.
+    pub(super) count: usize,
+    /// Bytes of every saved snapshot read.
+    pub(super) bytes: usize,
+}
+
+/// How a primary connection's reset listed the saved linked shells (`handover.log`): the first
+/// one checks the files the launch read and reads only what changed; a later one reads them all.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct LinkedReload {
+    pub(super) took: Duration,
+    /// Every file was read again.
+    pub(super) full: bool,
+    /// Unchanged files whose launch-read shells stayed.
+    pub(super) kept: usize,
+    /// Files read now: new or changed ones, or every one when `full`.
+    pub(super) read: usize,
+    /// Removed files whose shells went.
+    pub(super) dropped: usize,
+}
+
+/// A snapshot file the launch read: its stamp then, and the environment it saves (`None` when
+/// the file is unreadable).
+struct SavedFile {
+    stamp: ShellStamp,
+    environment: Option<String>,
+}
+
 #[derive(Default)]
 pub(super) struct LinkedEnvironments {
     shells: LinkedShells,
+    /// The snapshot files [`Self::load`] listed `shells` from, while no primary connection has
+    /// started since (without one no linked environment connects, so only the files can have
+    /// changed). The first connection reads only the files that changed since.
+    saved_files: Option<HashMap<PathBuf, SavedFile>>,
+    load_stats: LinkedLoadStats,
     /// Where the snapshots and the user's choices live; none in tests and demo runs.
     store: Option<LinkedStore>,
     /// The user's choices: environments switched off, Instances chosen for linking.
@@ -300,6 +338,20 @@ fn now_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
+/// Lists a saved snapshot in `shells` when `settings` leaves its environment on. Returns the
+/// environment it listed.
+fn restore_saved_shell(
+    bytes: &[u8],
+    settings: &LinkedEnvironmentSettings,
+    shells: &mut LinkedShells,
+) -> Option<String> {
+    let snapshot = LinkedShellSnapshot::from_json(bytes)
+        .filter(|snapshot| settings.is_enabled(&snapshot.environment_id))?;
+    let environment_id = snapshot.environment_id.clone();
+    shells.restore_snapshot(snapshot);
+    Some(environment_id)
+}
+
 /// `ICON_BY_KIND` of `EnvironmentMachineIcon.tsx`, as superheroicons. Linux has no glyph of its
 /// own in the set, so it reads as a server.
 fn machine_icon_path(kind: Option<&str>) -> &'static str {
@@ -338,18 +390,85 @@ impl LinkedEnvironments {
         if !crate::orbit_sync::orbit_sync_enabled_by_env() {
             return linked;
         }
+        let started = Instant::now();
         linked.store = LinkedStore::default_store();
         if let Some(store) = &linked.store {
             linked.settings = store.load_settings();
-            for bytes in store.load_shells() {
-                if let Some(snapshot) = LinkedShellSnapshot::from_json(&bytes)
-                    && linked.settings.is_enabled(&snapshot.environment_id)
-                {
-                    linked.shells.restore_snapshot(snapshot);
-                }
+        }
+        linked.list_saved_shells();
+        linked.load_stats.took = started.elapsed();
+        linked
+    }
+
+    /// Lists every saved snapshot of a switched-on environment and remembers which file each
+    /// came from ([`Self::saved_files`]).
+    fn list_saved_shells(&mut self) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let mut files = HashMap::new();
+        for (path, stamp, bytes) in store.load_shells_stamped() {
+            self.load_stats.bytes += bytes.len();
+            let snapshot = LinkedShellSnapshot::from_json(&bytes);
+            let environment = snapshot.as_ref().map(|s| s.environment_id.clone());
+            if let Some(snapshot) =
+                snapshot.filter(|snapshot| self.settings.is_enabled(&snapshot.environment_id))
+            {
+                self.shells.restore_snapshot(snapshot);
+                self.load_stats.count += 1;
+            }
+            files.insert(path, SavedFile { stamp, environment });
+        }
+        self.saved_files = Some(files);
+    }
+
+    /// Brings the shells the launch listed from `files` in line with the files now: an unchanged
+    /// file's shell stays as read, a changed or new file is read, and a removed file's shell goes.
+    /// The environments then merge in file-name order, as after reading every file.
+    fn revalidate_saved_shells(&mut self, files: &HashMap<PathBuf, SavedFile>) -> LinkedReload {
+        let mut reload = LinkedReload::default();
+        let Some(store) = &self.store else {
+            return reload;
+        };
+        let current = store.shell_stamps();
+        let present: HashSet<&PathBuf> = current.iter().map(|(path, _)| path).collect();
+        for (path, file) in files {
+            if !present.contains(path)
+                && let Some(environment_id) = &file.environment
+                && self.shells.remove(environment_id)
+            {
+                reload.dropped += 1;
             }
         }
-        linked
+        // Each file's environment, in file-name order: the order reading them all lists them in.
+        let mut order = Vec::with_capacity(current.len());
+        for (path, stamp) in &current {
+            let saved = files.get(path);
+            if let Some(file) = saved.filter(|file| file.stamp == *stamp) {
+                reload.kept += 1;
+                order.extend(file.environment.clone());
+                continue;
+            }
+            // Changed: what the launch listed from it goes before the new version lists.
+            if let Some(environment_id) = saved.and_then(|file| file.environment.as_ref()) {
+                self.shells.remove(environment_id);
+            }
+            let Some((_, bytes)) = store.read_shell_file(path) else {
+                continue;
+            };
+            reload.read += 1;
+            let Some(snapshot) = LinkedShellSnapshot::from_json(&bytes) else {
+                continue;
+            };
+            order.push(snapshot.environment_id.clone());
+            if self.settings.is_enabled(&snapshot.environment_id) {
+                // The new version replaces whatever its environment lists now.
+                self.shells.remove(&snapshot.environment_id);
+                self.shells.restore_snapshot(snapshot);
+            }
+        }
+        self.shells.reorder(&order);
+        reload
     }
 
     pub(super) fn shell_for_cache(&self, env: &str) -> Option<&conn_state::ShellState> {
@@ -1471,7 +1590,7 @@ impl ConnApp {
         self.drive_older_pages(cx);
         // A thread started on a linked environment opens once it is listed.
         if let Some(pending_id) = self.pending_open_thread.clone()
-            && self.shell.find_thread(&pending_id).is_some()
+            && self.can_open_pending_thread(&pending_id)
         {
             self.pending_open_thread = None;
             self.select_thread(pending_id, cx);
@@ -2216,9 +2335,16 @@ impl ConnApp {
     }
 
     /// Drops every linked environment: the primary connection changed, so the old list is stale.
-    pub(super) fn reset_linked_environments(&mut self) {
+    /// Lists the saved snapshots again. The first connection (no primary connection started
+    /// since the launch listed them) keeps the launch's shells of files that did not change and
+    /// reads only the rest; any later one reads every file.
+    pub(super) fn reset_linked_environments(&mut self) -> LinkedReload {
+        let launch_files = self
+            .linked
+            .saved_files
+            .take()
+            .filter(|_| self.connection.is_none());
         self.linked.set = None;
-        self.linked.shells = LinkedShells::default();
         self.linked.origins = Origins::default();
         self.linked.opened_thread = None;
         self.linked.opened_scratch = None;
@@ -2226,15 +2352,27 @@ impl ConnApp {
         self.connection_watch.forget_linked();
         self.linked.dirty.clear();
         self.linked.saved_at.clear();
-        if let Some(store) = &self.linked.store {
-            for bytes in store.load_shells() {
-                if let Some(snapshot) = LinkedShellSnapshot::from_json(&bytes)
-                    && self.linked.settings.is_enabled(&snapshot.environment_id)
-                {
-                    self.linked.shells.restore_snapshot(snapshot);
+        let started = Instant::now();
+        let mut reload = if let Some(files) = launch_files {
+            // Only a primary server config names the primary; none had connected.
+            self.linked.shells.set_primary_configured_id(None);
+            self.linked.revalidate_saved_shells(&files)
+        } else {
+            self.linked.shells = LinkedShells::default();
+            let mut read = 0;
+            if let Some(store) = &self.linked.store {
+                for bytes in store.load_shells() {
+                    read += 1;
+                    restore_saved_shell(&bytes, &self.linked.settings, &mut self.linked.shells);
                 }
             }
-        }
+            LinkedReload {
+                full: true,
+                read,
+                ..LinkedReload::default()
+            }
+        };
+        reload.took = started.elapsed();
         self.linked.pairing.clear();
         // Another primary connection is another route to Orbit: pairings start over.
         self.linked.pair_failures.clear();
@@ -2246,6 +2384,26 @@ impl ConnApp {
         self.linked.configs.clear();
         self.linked.scratch_roots.clear();
         self.linked.chat_env = None;
+        reload
+    }
+
+    /// Whether a linked environment other than `primary_id` lists `thread_id`: in the merged
+    /// list, or in a saved shell before the primary shell merges them.
+    pub(super) fn thread_of_linked_environment(
+        &self,
+        thread_id: &str,
+        primary_id: Option<&str>,
+    ) -> bool {
+        self.linked_environment_of_thread(thread_id)
+            .is_some_and(|environment| Some(environment) != primary_id)
+            || self.linked.shells.iter().any(|(environment, shell)| {
+                Some(environment) != primary_id && shell.find_thread(thread_id).is_some()
+            })
+    }
+
+    /// What the launch read of the saved linked snapshots.
+    pub(super) fn linked_load_stats(&self) -> LinkedLoadStats {
+        self.linked.load_stats
     }
 
     /// Brings the linked connections in line with the Orbit fleet. Call after the fleet or the
@@ -3628,6 +3786,109 @@ mod tests {
                 .iter()
                 .any(|t| t.id == "t-mini")
         );
+    }
+
+    /// The first primary connection keeps the launch's shell of every snapshot file that did not
+    /// change, reads a changed or new file, and drops a removed file's shell. Any later
+    /// connection reads every file again, so nothing a connection changed outlives it.
+    #[gpui_kit::test]
+    fn the_first_connection_reads_only_the_linked_snapshots_that_changed(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::ui_tests::mount_app;
+
+        let dir = tempfile::tempdir().expect("config directory");
+        let store = LinkedStore::at(dir.path());
+        let save = |environment_id: &str, label: &str| {
+            let mut shells = LinkedShells::default();
+            shells.ensure(environment_id, label);
+            shells.restore(environment_id, shell_with_a_thread());
+            let snapshot = shells.snapshot(environment_id).expect("a shell");
+            store
+                .save_shell(environment_id, &snapshot.to_json().expect("serializes"))
+                .expect("saved");
+        };
+        save("kept", "kept");
+        save("changed", "changed v1");
+        save("removed", "removed");
+        let (_, app) = mount_app(cx);
+        cx.update(|cx| {
+            app.update(cx, |app, _| {
+                assert!(app.connection.is_none());
+                app.linked.store = Some(store.clone());
+                app.linked.list_saved_shells();
+                assert_eq!(app.linked.load_stats.count, 3);
+                // A mark only the launch's read holds: a file read again would lose it.
+                app.linked
+                    .shells
+                    .ensure("kept", "kept as the launch read it");
+
+                // While the guest waited, the outgoing app saved, removed and added files.
+                save("changed", "changed v2");
+                assert!(store.remove_shell("removed"));
+                save("later", "later");
+
+                let reload = app.reset_linked_environments();
+                assert_eq!(
+                    (reload.full, reload.kept, reload.read, reload.dropped),
+                    (false, 1, 2, 1),
+                    "only the changed and the new file are read"
+                );
+                let shells = &app.linked.shells;
+                assert_eq!(
+                    shells.label("kept"),
+                    Some("kept as the launch read it"),
+                    "an unchanged file is not read again"
+                );
+                assert_eq!(shells.label("changed"), Some("changed v2"));
+                assert!(
+                    shells.shell("removed").is_none(),
+                    "a removed file's shell goes"
+                );
+                assert!(
+                    shells
+                        .shell("later")
+                        .is_some_and(|s| s.find_thread("t-mini").is_some())
+                );
+                // Every environment lists `t-mini`: the first in merge order owns it. Only the
+                // earlier file changed, and it keeps its place ahead of the unchanged one.
+                let order = |shells: &LinkedShells| {
+                    shells
+                        .environments()
+                        .into_iter()
+                        .map(|environment| environment.id)
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(
+                    order(shells),
+                    ["changed", "kept", "later"],
+                    "file-name order"
+                );
+                let owner = |shells: &LinkedShells| {
+                    shells
+                        .merged("nick", "nick", &ShellState::default())
+                        .origins
+                        .environment_of_thread("t-mini")
+                        .to_owned()
+                };
+                assert_eq!(owner(shells), "changed");
+
+                // What a connection changes goes with it.
+                app.linked.shells.restore("kept", ShellState::default());
+                let reload = app.reset_linked_environments();
+                assert!(reload.full, "a later connection reads every file");
+                assert_eq!(reload.read, 3);
+                let listed = app.linked.shells.shell("kept").expect("listed again");
+                assert!(listed.find_thread("t-mini").is_some());
+                assert_eq!(app.linked.shells.label("kept"), Some("kept"));
+                assert_eq!(
+                    order(&app.linked.shells),
+                    ["changed", "kept", "later"],
+                    "the order reading every file gives"
+                );
+                assert_eq!(owner(&app.linked.shells), "changed");
+            });
+        });
     }
 
     /// Two writes of one environment land in order: an older one that ran late cannot replace

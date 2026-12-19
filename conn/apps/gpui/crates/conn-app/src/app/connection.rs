@@ -60,11 +60,12 @@ impl ConnApp {
     }
 
     /// Forgets the old server's shell, threads and selection when the app switches servers.
-    /// Right-panel tabs stay: they are not the server's, and the thread may come back.
-    pub(super) fn reset_environment_state(&mut self) {
+    /// Right-panel tabs stay: they are not the server's, and the thread may come back. Returns
+    /// how the saved linked snapshots were listed again.
+    pub(super) fn reset_environment_state(&mut self) -> super::linked::LinkedReload {
         self.threads.reset();
         self.primary_confirmed = false;
-        self.reset_linked_environments();
+        let linked_reload = self.reset_linked_environments();
         self.scratch_project_id = None;
         self.scratch_workspace_root = None;
         self.shell = ShellState::default();
@@ -81,6 +82,7 @@ impl ConnApp {
         // Drafts belong to their environment; this connection ends any launch in flight.
         self.park_active_draft();
         self.drafts.clear_launching();
+        linked_reload
     }
 
     /// Switches the active live `conn-server` connection to a new [`ServerConfig`] (e.g. an Orbit
@@ -93,6 +95,7 @@ impl ConnApp {
         allow_auth_repair: bool,
         cx: &mut Context<'_, Self>,
     ) {
+        let traced = self.mark_guest_connect();
         // This connection replaces any target read still out: stop it.
         self.stop_target_read();
         self.connection_gen = self.connection_gen.wrapping_add(1);
@@ -113,15 +116,28 @@ impl ConnApp {
             self.pending_restore_thread_id = None;
             self.pending_restore_right_panel = None;
         }
-        self.reset_environment_state();
+        let linked_reload = self.reset_environment_state();
 
         let (connection, events) =
             Self::start_connection(config, self.device_name(), orbit_server_id.is_some());
         Self::pump_events(generation, orbit_server_id, events, cx);
 
         self.connection = Some(connection.clone());
+        let engine_started = std::time::Instant::now();
         if let Some(env) = self.server_url.clone() {
             self.start_engine(&env, connection.clone(), cx);
+        }
+        if traced {
+            crate::handover::note(format_args!(
+                "connect engine_open_ms={} linked_reload_ms={} linked_full={} linked_kept={} \
+                 linked_read={} linked_dropped={}",
+                engine_started.elapsed().as_millis(),
+                linked_reload.took.as_millis(),
+                linked_reload.full,
+                linked_reload.kept,
+                linked_reload.read,
+                linked_reload.dropped,
+            ));
         }
         let environment_key = self.server_url.clone();
         self.chat.update(cx, |chat, cx| {

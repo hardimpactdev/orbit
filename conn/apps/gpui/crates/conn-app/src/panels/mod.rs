@@ -5112,14 +5112,18 @@ mod right_panel_bridge_tests {
                 let host = cx.new(|cx| {
                     web_panel::WebPanelHost::new(
                         web_panel::WebPanelConfig {
-                            id: "orbit".into(),
-                            label: "Orbit".into(),
-                            external_url: Some("https://panel-dev.orbit-panel.test:5173".into()),
+                            id: "fleet-tools".into(),
+                            label: "Fleet Tools".into(),
+                            external_url: Some("https://fleet-tools.example.test:8443/app".into()),
                             is_preview_route: false,
                             static_root: None,
                             capabilities: vec![super::web_bridge::CAPABILITY_API_SEND.into()],
                             registered_origins: std::collections::HashSet::new(),
                             requests_store: None,
+                            orbit_route: Some(addons::OrbitRoute {
+                                project_id: 31,
+                                instance_id: 502,
+                            }),
                         },
                         tokens.clone(),
                         context,
@@ -5128,22 +5132,22 @@ mod right_panel_bridge_tests {
                         cx,
                     )
                 });
-                panel.addon_hosts.insert("orbit".into(), host);
+                panel.addon_hosts.insert("fleet-tools".into(), host);
                 panel
             });
             let relay = panel.read_with(cx, |panel, cx| {
-                panel.addon_hosts["orbit"]
+                panel.addon_hosts["fleet-tools"]
                     .read(cx)
                     .nodes_relay_for_test()
                     .unwrap()
             });
-            let orbit = PanelSurface::Kind(RightPanelTab::Addon("orbit".into()));
+            let orbit = PanelSurface::Kind(RightPanelTab::Addon("fleet-tools".into()));
             panel.update(cx, |panel, cx| panel.set_surface(&orbit, cx));
             relay.user_input();
             let selected = relay
                 .command(
                     "/api/desktop-nodes/select",
-                    br#"{"projectId":89,"instanceId":4197}"#,
+                    br#"{"projectId":31,"instanceId":502}"#,
                     "http://127.0.0.1:12345",
                 )
                 .unwrap();
@@ -5158,7 +5162,7 @@ mod right_panel_bridge_tests {
                 } else {
                     panel.close_tab(&orbit, cx);
                 }
-                assert!(!panel.addon_hosts.contains_key("orbit"));
+                assert!(!panel.addon_hosts.contains_key("fleet-tools"));
             });
             let status = serde_json::to_value(relay.status()).unwrap();
             assert_eq!(status["state"], "detached");

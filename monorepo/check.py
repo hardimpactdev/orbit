@@ -3,6 +3,7 @@
 
     python3 monorepo/check.py plan  [--diff A..B | --paths P... | --worktree]   # which checks a change needs
     python3 monorepo/check.py run   [--diff A..B | --paths P... | --worktree] [--report out.json]
+                                    # either with --task-check: monorepo/task-check.sh's profile (TASK_CHECK_DEFERRED)
     python3 monorepo/check.py workspaces      # `cargo metadata --locked` in every Cargo workspace, lockfiles unchanged
     python3 monorepo/check.py verify-import   # the Conn snapshot, its Orbit parent and the history's roots, offline
     python3 monorepo/check.py api-drift [--catalogue F]   # conn-gateway-api's operations and pin against Orbit's
@@ -83,6 +84,8 @@ class Step:
     kind: str = "tool"
     # What `run --strict` runs instead, when hosted CI runs a stricter form than the interactive one.
     strict_argv: list[str] = field(default_factory=list)
+    # Why the step is not run here although it applies (--task-check): reported as skipped, never as passed.
+    deferred: str = ""
 
 
 def git(*args: str) -> str:
@@ -456,9 +459,10 @@ def write_report(report: str | None, results: list[dict]) -> int:
     return code
 
 
-def run_steps(steps: list[Step], report: str | None, strict: bool = False) -> int:
+def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_check: bool = False) -> int:
     """`strict` (task checks): a missing tool fails its step, a platform or live step is reported as
-    inapplicable (never as passed), and a run with no step or no executed step fails. The exit code follows
+    inapplicable (never as passed), and a run with no step or no executed step fails. `task_check` (the
+    --task-check profile) also fails a run with no executed step, strict or not. The exit code follows
     the contract above; each result carries `failure` ("check", "setup" or None) and, when its program ran,
     `exit_code`, the program's own status (negative: the signal that ended it)."""
     results = []
@@ -470,6 +474,10 @@ def run_steps(steps: list[Step], report: str | None, strict: bool = False) -> in
     for s in steps:
         name = f"[{s.group}] {s.label}"
         base = {"group": s.group, "step": s.label}
+        if s.deferred:
+            print(f"SKIP  {name}: {s.deferred}", flush=True)
+            results.append({**base, "result": "skipped", "failure": None, "reason": s.deferred})
+            continue
         if s.needs:
             if not strict:
                 print(f"SKIP  {name}: needs {s.needs}", flush=True)
@@ -506,15 +514,17 @@ def run_steps(steps: list[Step], report: str | None, strict: bool = False) -> in
         print(f"FAIL  lockfiles changed during the run: {', '.join(changed)}")
         results.append(setup_failure("lockfiles", "unchanged", files=changed))
     failed = [r for r in results if r["result"] == "failed"]
+    passed = sum(r["result"] == "passed" for r in results)
+    if (strict or task_check) and not passed and not failed:
+        print("FAIL  no check step ran: every selected step is inapplicable, skipped or deferred here")
+        results.append(setup_failure("task-check", "executed", message="no check step ran"))
+        failed = [results[-1]]
     if strict:
-        passed = sum(r["result"] == "passed" for r in results)
         inapplicable = sum(r["result"] == "inapplicable" for r in results)
-        if not passed and not failed:
-            print("FAIL  no check step ran: every selected step is inapplicable here")
-            results.append(setup_failure("task-check", "executed", message="no check step ran"))
-            failed = [results[-1]]
+        deferred = sum(r["result"] == "skipped" for r in results)
         checks = sum(r["failure"] == "check" for r in failed)
-        print(f"\n{passed} passed, {inapplicable} inapplicable (platform or live), {len(failed)} failed"
+        print(f"\n{passed} passed, {inapplicable} inapplicable (platform or live), "
+              f"{f'{deferred} deferred to hosted CI, ' if deferred else ''}{len(failed)} failed"
               f" ({checks} check, {len(failed) - checks} setup)")
     else:
         print(f"\n{len(results) - len(failed)} of {len(results)} steps passed or skipped; {len(failed)} failed")
@@ -535,10 +545,31 @@ def digest(rel: str) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest() if p.exists() else ""
 
 
+# --task-check (monorepo/task-check.sh): the multi-target, release and negative-proof steps that take 30-45 minutes
+# and 20G+ of disk in a Linux task Instance. Hosted CI's parallel runners run them for every pull request: the `api`
+# and `api-negative` jobs for check-gateway-api.sh, conn-server-checks and conn-server-ci for the Conn Server flows
+# and musl builds. api-drift, Orbit's fmt, clippy and tests and Conn Server's `--group rust` still run locally.
+TASK_CHECK_DEFERRED = {
+    ("api-contract", "contracts/check-gateway-api.sh"),
+    ("conn-server", "tools/check.sh --group flows"),
+    ("conn-server", "cargo build-musl-release"),
+}
+DEFERRED_REASON = "deferred to hosted CI in --task-check mode"
+
+
+def task_check_profile(steps: list[Step]) -> list[Step]:
+    """The task check's selection: TASK_CHECK_DEFERRED steps marked deferred, every other step unchanged. A step this
+    platform cannot run stays inapplicable with its own reason: there is nothing here to defer."""
+    for s in steps:
+        if (s.group, " ".join(s.argv)) in TASK_CHECK_DEFERRED and not (s.needs and s.kind == "platform"):
+            s.deferred = DEFERRED_REASON
+    return steps
+
+
 def print_plan(steps: list[Step], info: dict) -> None:
     print(json.dumps(info, indent=2))
     for s in steps:
-        tag = f"SKIP (needs {s.needs})" if s.needs else "    "
+        tag = f"SKIP ({s.deferred})" if s.deferred else f"SKIP (needs {s.needs})" if s.needs else "    "
         print(f"{tag:>18}  [{s.group}] {s.label}: (cd {s.cwd} && {' '.join(s.argv)})")
 
 
@@ -640,16 +671,18 @@ def load_inventory_module():
 def cmd_api_drift(catalogue: Path | None = None) -> int:
     """conn-gateway-api's operation list and pin against the document Orbit's Gateway serves.
 
-    Generated and `contract` ids must be served, `unsupported` ids must not be, and the pin must be
-    the sha256 of docs/openapi.json. A `contract <id>` is defined once in Rust in
-    contracts/gateway-operations (the Gateway answers from it and the exporter writes it into the
-    document), so its definition must name that id. contracts/check-gateway-api.sh proves the same
+    Generated and `contract` ids must be served, `unsupported` ids must not be, and both pins
+    (openapi.source and the generated tests/openapi.sha256) must be the sha256 of docs/openapi.json.
+    A `contract <id>` is defined once in Rust in contracts/gateway-operations (the Gateway answers
+    from it and the exporter writes it into the document), so its definition must name that id. contracts/check-gateway-api.sh proves the same
     from the served bytes; the generator checks each contract's method and path."""
     api = ROOT / "conn/apps/server/crates/conn-gateway-api"
     source = (api / "openapi.source").read_text()
     document_rel = re.search(r'^document = "([^"]+)"', source, re.M)
     document = (api / document_rel.group(1)).resolve() if document_rel else ROOT / "docs/openapi.json"
     pinned = re.search(r'^sha256 = "([0-9a-f]{64})"', source, re.M)
+    test_pin_file = api / "tests/openapi.sha256"
+    test_pin = test_pin_file.read_text().strip() if test_pin_file.is_file() else ""
     raw = document.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
     orbit = operation_ids(json.loads(raw))
@@ -671,7 +704,8 @@ def cmd_api_drift(catalogue: Path | None = None) -> int:
         else:
             generated.append(words[0])
     defined = shared_operation_ids()
-    print(f"document: {document.relative_to(ROOT)} sha256 {digest}; conn-gateway-api pin {pinned.group(1) if pinned else 'none'}")
+    print(f"document: {document.relative_to(ROOT)} sha256 {digest}; conn-gateway-api pin {pinned.group(1) if pinned else 'none'}"
+          f", tests/openapi.sha256 {test_pin or 'none'}")
     print(f"generated: {len(generated)}; contract ({SHARED_OPERATIONS}): {len(contract)}; "
           f"unsupported: {len(unsupported)}, of them still called by Conn (GAP): {len(gaps)}; "
           f"listed: {len(generated) + len(contract) + len(unsupported)}")
@@ -688,6 +722,9 @@ def cmd_api_drift(catalogue: Path | None = None) -> int:
     if not pinned or pinned.group(1) != digest:
         problems.append("conn-gateway-api's pin is not the sha256 of the document; from the repository root run "
                         "dev/regenerate-gateway-api-pins.sh (AGENTS.orbit.md#gateway-api-pins)")
+    if test_pin != digest:
+        problems.append("conn-gateway-api's tests/openapi.sha256 is not the sha256 of the document; from the repository "
+                        "root run dev/regenerate-gateway-api-pins.sh (AGENTS.orbit.md#gateway-api-pins)")
     # The joined inventory of every Gateway operation (contracts/gateway_inventory.py): counts here, the full JSON from
     # its `report`. Without a catalogue it checks the document against the registering source; with the one the
     # Gateway's route export test wrote, against the real router too.
@@ -782,6 +819,8 @@ def main() -> int:
         g.add_argument("--diff", help="A..B commit range")
         g.add_argument("--paths", nargs="+")
         g.add_argument("--worktree", action="store_true", help="uncommitted changes only")
+        p.add_argument("--task-check", action="store_true",
+                       help="monorepo/task-check.sh's profile: skip the steps hosted CI runs (TASK_CHECK_DEFERRED)")
         if name == "run":
             p.add_argument("--report", help="write the outcome and step results as JSON, also on a setup failure")
             p.add_argument("--group", action="append", help="run only these groups")
@@ -845,12 +884,15 @@ def plan_and_run(args: argparse.Namespace, report: str | None) -> int:
     except subprocess.CalledProcessError as error:
         return early_failure(report, "plan",
                              f"cannot plan the checks: {' '.join(map(str, error.cmd))} exited {error.returncode}")
+    if getattr(args, "task_check", False):
+        steps = task_check_profile(steps)
+        info["deferred"] = [f"[{s.group}] {s.label}" for s in steps if s.deferred]
     if args.cmd == "plan":
         print_plan(steps, info)
         return 0
     if args.group:
         steps = [s for s in steps if s.group in args.group]
-    return run_steps(steps, report, args.strict)
+    return run_steps(steps, report, args.strict, getattr(args, "task_check", False))
 
 if __name__ == "__main__":
     sys.exit(main())

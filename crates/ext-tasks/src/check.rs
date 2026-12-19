@@ -2,9 +2,12 @@
 
 use std::{sync::Arc, time::Duration};
 
-use orbit_extension::{Host, HostResult, OperationOutput, OperationStatus, Refusal};
+use orbit_extension::{
+    Host, HostResult, OperationFacts, OperationOutput, OperationStatus, Refusal,
+};
 use orbit_proto::{instance_check::Checked, rpc};
-use serde_json::Value;
+use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::{
     SLUG, publish, store, task_checks, tasks, wake,
@@ -58,21 +61,48 @@ pub(crate) async fn set_command(project: i64, value: &Value) -> HostResult<()> {
     Ok(())
 }
 
-/// Called with the task lock. The Operation holds a separate claim while the node runs the check.
+/// The `tasks.check` Operation's code when a Gateway restart cut it off while it ran.
+pub(crate) const INTERRUPTED: &str = "operation.interrupted";
+
+/// Whether `op` is a check a Gateway restart cut off: its node may still be running its order, or have run it.
+pub(crate) fn interrupted(op: &OperationFacts) -> bool {
+    op.kind == "tasks.check"
+        && op.status == OperationStatus::Failed
+        && op.error_code.as_deref() == Some(INTERRUPTED)
+}
+
+/// The Operation whose first `instance.check` order the interrupted check `op` sent: its own, or the one it sent again
+/// itself, so any number of restarts keep the first check's order.
+fn order_operation(op: &OperationFacts) -> Uuid {
+    op.input
+        .get("order_operation")
+        .and_then(Value::as_str)
+        .and_then(|id| id.parse().ok())
+        .unwrap_or(op.id)
+}
+
+/// Called with the task lock. The Operation holds a separate claim while the node runs the check. A pending check whose
+/// Operation a Gateway restart cut off sends that check's order again, never a second one.
 pub(crate) fn start(
     host: &Arc<dyn Host>,
     task: i64,
     pending: PendingCheck,
 ) -> futures::future::BoxFuture<'_, HostResult<()>> {
     Box::pin(async move {
-        if let Some(id) = pending.operation
-            && host
-                .operation(id)
-                .await?
-                .is_some_and(|op| op.status == OperationStatus::Running)
+        let previous = match pending.operation {
+            Some(id) => host.operation(id).await?,
+            None => None,
+        };
+        if previous
+            .as_ref()
+            .is_some_and(|op| op.status == OperationStatus::Running)
         {
             return Ok(());
         }
+        let order_operation = previous
+            .as_ref()
+            .filter(|op| interrupted(op))
+            .map(order_operation);
         let group = tasks::find(task).await?;
         let command = command(group.project_id).await?;
         let instance = store::task_instance(task)
@@ -101,10 +131,14 @@ pub(crate) fn start(
             merge_round,
             ..
         } = pending;
+        let mut input = crate::operation_input(task);
+        if let Some(id) = order_operation {
+            input["order_operation"] = json!(id.to_string());
+        }
         let op = host
             .start_internal_operation_with_input(
                 "tasks.check",
-                crate::operation_input(task),
+                input,
                 lock,
                 Box::pin(async move {
                     let result = if let Some(output) = unchanged {
@@ -115,7 +149,13 @@ pub(crate) fn start(
                         })
                     } else {
                         worker
-                            .instance_check(instance, commit.clone(), command, merge_round)
+                            .instance_check(
+                                instance,
+                                commit.clone(),
+                                command,
+                                merge_round,
+                                order_operation,
+                            )
                             .await
                     };
                     if matches!(&result, Err(error) if error.code == rpc::CANCELLED) {

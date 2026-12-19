@@ -705,7 +705,8 @@ pub struct Desired {
     /// reported `pki` differs needs its roles converged. `None` compares nothing.
     pub pki: Option<String>,
     /// The [`orbit_proto::runtimes::NodeRuntimes::digest`] the node should report, for a node with an app role
-    /// ([`runtimes`]). A node whose reported `runtimes` differs needs its roles converged. `None` compares nothing, and
+    /// ([`runtimes`]). A node whose reported `runtimes` differs needs its app roles ([`APP_ROLES`]) converged, and only
+    /// those: no other role installs from the runtime set. `None` compares nothing, and
     /// neither does an agent that reports no runtime set: it predates versioned runtimes and cannot serve one.
     pub runtimes: Option<String>,
     /// The [`orbit_proto::station::StationIdentity::digest`] an `app-dev` node should report when
@@ -736,18 +737,21 @@ impl Default for Desired {
 }
 
 impl Desired {
-    /// Whether the node's reported role settings, PKI and runtime set are the desired ones.
+    /// Whether the node's reported role settings and PKI, the inputs every role installs from, are the desired ones.
     fn settings_match(&self, s: &NodeState) -> bool {
         s.role_settings.as_deref() == Some(self.role_settings.as_str())
             && self.pki.as_ref().is_none_or(|d| s.pki.as_ref() == Some(d))
-            && runtimes_match(self.runtimes.as_deref(), s.runtimes.as_deref())
     }
 
-    /// Whether `role` matches the node's reported role settings, PKI, runtime set, and (for
-    /// `app-dev`) active Linux Station: a converge cannot advance a node whose Station is
-    /// [`StationRollout::Deferred`] or [`StationRollout::Unknown`] ([`StationRollout::needs_converge`]).
+    /// Whether `role` matches its own inputs as the node reports them: the role settings and PKI every role
+    /// installs from, the runtime set for an app role ([`APP_ROLES`]) only, and (for `app-dev`) the active Linux
+    /// Station: a converge cannot advance a node whose Station is [`StationRollout::Deferred`] or
+    /// [`StationRollout::Unknown`] ([`StationRollout::needs_converge`]). An input another role installs from never
+    /// drifts this one, so a change that only one role consumes reconciles only that role.
     fn role_matches(&self, role: &str, s: &NodeState) -> bool {
         self.settings_match(s)
+            && (!APP_ROLES.contains(&role)
+                || runtimes_match(self.runtimes.as_deref(), s.runtimes.as_deref()))
             && (role != "app-dev"
                 || self
                     .station
@@ -1537,25 +1541,27 @@ mod tests {
     }
 
     #[test]
-    fn a_node_serving_other_runtimes_converges_its_roles_and_an_equal_set_does_not() {
+    fn a_node_serving_other_runtimes_converges_its_app_roles_and_an_equal_set_does_not() {
         use orbit_proto::runtimes::{NodeRuntimes, Selection};
         let wanted = NodeRuntimes::serving(&[Selection {
             php: Some("8.5".into()),
             bun: Some(orbit_proto::runtimes::bun().default.into()),
         }]);
         let mut desired = Desired {
-            roles: vec!["websocket".into()],
+            roles: vec!["app-prod".into(), "websocket".into()],
             runtimes: Some(wanted.digest()),
             ..Default::default()
         };
         let mut state = observed();
-        // An agent that serves another set drifts.
+        state.roles.insert("app-prod".into(), role(true));
+        // An agent that serves another set drifts its app role, and only that role.
         state.runtimes = Some(NodeRuntimes::default().digest());
-        assert_eq!(
-            plan(&desired, Some(&state), None, false).roles,
-            ["websocket"]
-        );
-        assert!(!items(&desired, Some(&state))[0].matches);
+        let p = plan(&desired, Some(&state), None, false);
+        assert_eq!(p.roles, ["app-prod"]);
+        assert_eq!(p.unchanged, ["role:websocket"]);
+        let items = items(&desired, Some(&state));
+        let matches = |name: &str| items.iter().find(|i| i.resource == name).unwrap().matches;
+        assert!(!matches("app-prod") && matches("websocket"));
         // An agent that reports no set predates versioned runtimes: converging cannot change it, so it does not drift.
         state.runtimes = None;
         assert!(plan(&desired, Some(&state), None, false).is_empty());
@@ -1572,6 +1578,46 @@ mod tests {
         desired.runtimes = None;
         state.runtimes = None;
         assert!(plan(&desired, Some(&state), None, false).is_empty());
+    }
+
+    #[test]
+    fn one_drifted_role_gets_its_work_and_matching_roles_get_no_order() {
+        // Every role in sync: an unrelated promotion, or a carried artifact at an older revision that the node already
+        // runs, changes no input a role compares, so the node gets no order at all.
+        let desired = Desired {
+            roles: ["gateway", "app-prod", "database", "websocket", "nats"]
+                .map(String::from)
+                .to_vec(),
+            ..Default::default()
+        };
+        let mut state = observed();
+        state.roles = desired
+            .roles
+            .iter()
+            .map(|r| (r.clone(), role(true)))
+            .collect();
+        let p = plan(&desired, Some(&state), None, false);
+        assert!(p.is_empty() && !p.has_node_work());
+        assert_eq!(p.unchanged.len(), desired.roles.len());
+
+        // One role's own steps drift: only it is sent, every other role stays unchanged.
+        state.roles.insert("database".into(), role(false));
+        let p = plan(&desired, Some(&state), None, false);
+        assert_eq!(p.roles, ["database"]);
+        assert_eq!(
+            p.unchanged,
+            [
+                "role:gateway",
+                "role:app-prod",
+                "role:websocket",
+                "role:nats"
+            ]
+        );
+        assert!(!p.firewall && !p.unattended_apt && p.fleet_root_ca.is_none());
+
+        // Once it reports in sync again, a second pass sends nothing.
+        state.roles.insert("database".into(), role(true));
+        assert!(!plan(&desired, Some(&state), None, false).has_node_work());
     }
 
     #[test]

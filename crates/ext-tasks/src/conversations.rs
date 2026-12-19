@@ -19,6 +19,22 @@ use crate::{
     workflow::store::{invalid_record, metric},
 };
 
+/// Whether `attempt` names a conversation row, of a task agent of `task` (its own task or the task it works within)
+/// when one is given. Hub annotations bind to an attempt by this ID without a foreign key, so the binding holds only
+/// while the row exists.
+pub(crate) async fn attempt_exists(task: Option<i64>, attempt: i64) -> HostResult<bool> {
+    let found: Option<i64> = sql(
+        "SELECT 1 FROM task_agent_conversations c JOIN task_agents a ON a.id = c.agent_id
+         WHERE c.id = ?1 AND (?2 IS NULL OR a.task_id = ?2 OR a.scope_id = ?2)",
+    )?
+    .bind(attempt)
+    .bind(task)
+    .scalar()
+    .await
+    .map_err(crate::database_error)?;
+    Ok(found.is_some())
+}
+
 /// Records that `agent` ran a turn in `conversation` on `environment`, with the selection the agent's thread launched
 /// with. A later turn in the same conversation keeps the first record. Called inside the turn's acceptance.
 pub(crate) async fn accept(agent: i64, environment: &str, conversation: &str) -> HostResult<()> {

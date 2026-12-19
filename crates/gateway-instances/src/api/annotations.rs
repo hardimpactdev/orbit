@@ -82,10 +82,7 @@ struct ExpectedTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Request {
     lookup: Lookup,
-    #[allow(
-        dead_code,
-        reason = "validated so a client cannot send an unknown surface; access never reads it"
-    )]
+    /// Validated so a client cannot send an unknown surface; access never reads it.
     surface: Surface,
     expected: Option<ExpectedTarget>,
 }
@@ -360,6 +357,93 @@ async fn outcome(state: &AppState, caller: &Caller, request: &Request) -> ApiRes
         return Ok(Outcome::Stale);
     }
     Ok(Outcome::Resolved { target })
+}
+
+/// A capture's target lookup, validated exactly as a `resolve-target` body is. Hub annotation intake
+/// (`annotation:create`) carries one and resolves it again here, so a client never chooses its own destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetLookup(Request);
+
+impl TargetLookup {
+    /// Validates `body` with the `resolve-target` rules. Each refusal names its field with a fixed rule.
+    ///
+    /// # Errors
+    ///
+    /// The fields that break a rule, with the rule each breaks.
+    pub fn parse(body: &Map<String, Value>) -> Result<Self, Vec<(&'static str, &'static str)>> {
+        request(body).map(Self)
+    }
+
+    /// The surface that captured the target, as the API names it.
+    #[must_use]
+    pub const fn surface(&self) -> &'static str {
+        match self.0.surface {
+            Surface::Chrome => "chrome",
+            Surface::CommanderBrowser => "commander_browser",
+            Surface::NativeApp => "native_app",
+            Surface::ConnPanel => "conn_panel",
+        }
+    }
+
+    /// The lookup context field and its canonical value, as a capture keeps it.
+    #[must_use]
+    pub fn context(&self) -> (&'static str, String) {
+        match &self.0.lookup {
+            Lookup::Origin(host) => ("origin", format!("https://{host}")),
+            Lookup::AppBundleId(bundle) => ("app_bundle_id", bundle.clone()),
+            Lookup::Panel(panel) => ("panel_id", panel.clone()),
+        }
+    }
+}
+
+/// What a [`TargetLookup`] resolves to for a caller. Only `Resolved` names a destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resolution {
+    Resolved {
+        project_id: i64,
+        instance_id: Option<i64>,
+    },
+    Unresolved,
+    Ambiguous,
+    Stale,
+    Unauthorized,
+}
+
+impl Resolution {
+    /// The `resolve-target` outcome name.
+    #[must_use]
+    pub const fn outcome(self) -> &'static str {
+        match self {
+            Self::Resolved { .. } => "resolved",
+            Self::Unresolved => "unresolved",
+            Self::Ambiguous => "ambiguous",
+            Self::Stale => "stale",
+            Self::Unauthorized => "unauthorized",
+        }
+    }
+}
+
+/// Resolves `lookup` for `caller` with the same rules and access checks as `resolve-target`. Run it inside the
+/// caller's transaction, so the answer and the writes it allows see one state of the records.
+///
+/// # Errors
+///
+/// A database failure.
+pub async fn resolve(
+    state: &AppState,
+    caller: &Caller,
+    lookup: &TargetLookup,
+) -> ApiResult<Resolution> {
+    Ok(match outcome(state, caller, &lookup.0).await? {
+        Outcome::Resolved { target } => Resolution::Resolved {
+            project_id: target.project_id,
+            instance_id: target.instance_id,
+        },
+        Outcome::Unresolved => Resolution::Unresolved,
+        Outcome::Ambiguous => Resolution::Ambiguous,
+        Outcome::Stale => Resolution::Stale,
+        Outcome::Unauthorized => Resolution::Unauthorized,
+    })
 }
 
 async fn resolve_target(

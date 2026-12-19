@@ -12,7 +12,8 @@
 //!   `Origin` (native callers and agent tools) or when its `Origin` is the panel's mounted origin,
 //!   the registered address the page runs at (the bridge's own origin for bundled files). Any
 //!   other origin is refused, even with a valid token. The Nodes relay additionally requires the
-//!   mounted origin explicitly.
+//!   mounted origin explicitly, and exists only for a bridged registration that binds an Orbit
+//!   Project and Instance route (see [`NodesTarget`]).
 //! - `GET`/`POST /api/requests` read and write the saved requests of the host's current project,
 //!   only for a bridge the host gave a requests store (the bundled API Client).
 //! - CORS preflights admit `http://localhost:*`, `http://127.0.0.1:*` and the mounted origin while
@@ -52,10 +53,22 @@ pub struct StaticAddonRoot {
     pub entry_rel_path: String,
 }
 
+/// The Nodes relay target a trusted panel registration binds: the origin the registration
+/// mounts the panel at (the relay's WebSocket endpoint is this origin plus `/__conn/nodes-v1`)
+/// and the Orbit Project and Instance route the row names. Set by the host from the
+/// registration, never from the page or a request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodesTarget {
+    pub origin: String,
+    pub route: super::addons::OrbitRoute,
+}
+
 /// Configuration for a [`WebBridge`] instance.
 #[derive(Clone, Debug, Default)]
 pub struct WebBridgeConfig {
-    pub orbit_panel: bool,
+    /// The desktop Nodes relay target, for a bridged registration that binds a route. The bridge
+    /// starts the relay only when this origin is its mounted origin and it holds the switch.
+    pub nodes: Option<NodesTarget>,
     /// Registered add-on static roots keyed by add-on id.
     pub static_roots: HashMap<String, StaticAddonRoot>,
     /// The bridge switch (`{"api.send"}`) when granted, else empty.
@@ -210,11 +223,21 @@ impl WebBridge {
         let mcp = start_mcp_bridge(&config.capabilities);
         #[cfg(feature = "panel-mcp")]
         let mcp_for_drop = mcp.clone();
-        #[cfg(feature = "panel-api")]
-        let nodes = (config.orbit_panel && config.capabilities.contains(CAPABILITY_API_SEND))
-            .then(super::nodes_relay::Relay::default);
         let own_origin = format!("http://127.0.0.1:{port}");
         let mounted_origin = mounted_origin(&config.allowed_origins, &own_origin);
+        // The relay follows the registration's bridge grant: the switch, a route the
+        // registration binds, and its registered origin as this bridge's one mounted origin. The
+        // bridge's own loopback origin serves bundled files and never names a broker.
+        #[cfg(feature = "panel-api")]
+        let nodes = config
+            .nodes
+            .as_ref()
+            .filter(|_| config.capabilities.contains(CAPABILITY_API_SEND))
+            .filter(|target| {
+                target.origin != own_origin
+                    && mounted_origin.as_deref() == Some(target.origin.as_str())
+            })
+            .and_then(|target| super::nodes_relay::Relay::new(&target.origin, target.route));
         let host = config
             .host_runtime
             .map(|rt| super::web_host_bridge::HostBridgeState::new(mounted_origin.clone(), rt));
@@ -1103,11 +1126,11 @@ async fn handle_connection(
                 let (relay, local) = state
                     .nodes
                     .as_ref()
-                    .ok_or((403, "Orbit Panel capability required"))?;
-                // Stricter than the bridge-wide rule: the Nodes relay acts for the mounted Orbit
-                // Panel page only, so it also refuses a request that sends no `Origin`.
+                    .ok_or((403, "Nodes relay grant required"))?;
+                // Stricter than the bridge-wide rule: the Nodes relay acts for the mounted panel
+                // page only, so it also refuses a request that sends no `Origin`.
                 if !origin_ref.is_some_and(|o| state.mounted_origin.as_deref() == Some(o)) {
-                    return Err((403, "Mounted Orbit Panel origin required"));
+                    return Err((403, "Mounted panel origin required"));
                 }
                 match (method, path) {
                     ("GET", "/api/desktop-nodes/status") => Ok(relay.status()),
@@ -2121,15 +2144,29 @@ mod tests {
 
     #[cfg(feature = "panel-api")]
     #[test]
-    fn nodes_relay_requires_the_mounted_orbit_panel_bearer_origin_and_capability() {
-        let origin = "https://panel-dev.orbit-panel.test:5173";
-        for (is_orbit, has_grant, permitted) in [
-            (true, true, true),
-            (false, true, false),
-            (true, false, false),
+    fn nodes_relay_requires_the_registered_target_bearer_origin_and_capability() {
+        use super::super::addons::OrbitRoute;
+        // Neither `orbit` nor the old panel-dev instance: the registration alone decides.
+        let origin = "https://fleet-tools.example.test:8443";
+        let route = OrbitRoute {
+            project_id: 31,
+            instance_id: 502,
+        };
+        let target = |origin: &str| NodesTarget {
+            origin: origin.to_owned(),
+            route,
+        };
+        for (nodes, has_grant, permitted) in [
+            (Some(target(origin)), true, true),
+            // No route bound by the registration: no relay.
+            (None, true, false),
+            // Unbridged: the registration does not hold the switch.
+            (Some(target(origin)), false, false),
+            // A target origin that is not the bridge's mounted origin.
+            (Some(target("https://elsewhere.test")), true, false),
         ] {
             let bridge = WebBridge::start_with_config(WebBridgeConfig {
-                orbit_panel: is_orbit,
+                nodes,
                 capabilities: if has_grant {
                     HashSet::from([CAPABILITY_API_SEND.to_owned()])
                 } else {
@@ -2171,8 +2208,13 @@ mod tests {
                     .unwrap();
                 if !permitted {
                     assert_eq!(r.status(), 403);
+                    assert!(bridge.nodes.is_none());
                     return;
                 }
+                assert_eq!(
+                    bridge.nodes.as_ref().unwrap().endpoint(),
+                    "wss://fleet-tools.example.test:8443/__conn/nodes-v1"
+                );
                 assert_eq!(
                     r.json::<serde_json::Value>().await.unwrap()["state"],
                     "detached"
@@ -2182,9 +2224,27 @@ mod tests {
                         .post(format!("{url}/select"))
                         .header("Origin", origin)
                         .bearer_auth(bridge.token())
-                        .json(&serde_json::json!({"projectId":89,"instanceId":4197}))
+                        .json(&serde_json::json!({"projectId":31,"instanceId":502}))
                 };
                 assert_eq!(select().send().await.unwrap().status(), 403);
+                // A page cannot pick the broker or another Project or Instance.
+                for body in [
+                    serde_json::json!({"projectId":89,"instanceId":4197}),
+                    serde_json::json!({"projectId":31,"instanceId":503}),
+                    serde_json::json!({"projectId":31,"instanceId":502,"url":"wss://evil.test/__conn/nodes-v1"}),
+                    serde_json::json!({"projectId":31,"instanceId":502,"endpoint":"wss://evil.test"}),
+                ] {
+                    bridge.nodes.as_ref().unwrap().user_input();
+                    let refused = client
+                        .post(format!("{url}/select"))
+                        .header("Origin", origin)
+                        .bearer_auth(bridge.token())
+                        .json(&body)
+                        .send()
+                        .await
+                        .unwrap();
+                    assert_eq!(refused.status(), 400, "{body}");
+                }
                 bridge.nodes.as_ref().unwrap().user_input();
                 assert_eq!(
                     select()
@@ -2253,6 +2313,7 @@ mod tests {
             preview_url: None,
             orbit_project: Some("orbit-panel".to_owned()),
             orbit_project_id: None,
+            orbit_instance_id: None,
             needs_project: false,
             platforms: Vec::new(),
             // During rollout, rows may declare both `api.send` and the retired `orbit.gateway`.
@@ -2841,7 +2902,17 @@ mod tests {
             let mounted = mounted_origin(&allowed_origins, &own_origin);
             assert_eq!(mounted.as_deref(), Some(MOUNTED));
             let state = Arc::new(BridgeState {
-                nodes: Some((super::super::nodes_relay::Relay::default(), own_origin)),
+                nodes: Some((
+                    super::super::nodes_relay::Relay::new(
+                        MOUNTED,
+                        super::super::addons::OrbitRoute {
+                            project_id: 1,
+                            instance_id: 2,
+                        },
+                    )
+                    .expect("relay"),
+                    own_origin,
+                )),
                 expected_token: Arc::from(token.as_str()),
                 mcp: Some(mcp),
                 static_roots: HashMap::new(),
@@ -3032,5 +3103,49 @@ mod tests {
             assert!(!origin_served(Some(refused), Some(own)), "{refused}");
         }
         assert!(!origin_served(Some(own), None));
+    }
+
+    /// The panel network policy admits exactly the origin a started bridge serves and the bridge's
+    /// own loopback origin: the page's network allowlist and the bridge's `Origin` rule agree, and
+    /// neither admits another loopback port.
+    #[test]
+    fn the_panel_network_policy_matches_the_bridge_origin_and_its_mounted_origin() {
+        use super::super::web_panel::{PanelNetworkPolicy, PanelRequestKind, WebPanelConfig};
+
+        let hosted = WebPanelConfig {
+            id: "fleet-tools".to_owned(),
+            label: "Fleet tools".to_owned(),
+            external_url: Some("https://fleet-tools.example.test:8443/app".to_owned()),
+            is_preview_route: false,
+            static_root: None,
+            capabilities: vec![CAPABILITY_API_SEND.to_owned()],
+            registered_origins: HashSet::from(["https://fleet-tools.example.test:8443".to_owned()]),
+            requests_store: None,
+            orbit_route: None,
+        };
+        let mut bundled = hosted.clone();
+        bundled.external_url = None;
+        bundled.registered_origins.clear();
+        bundled.static_root = Some(StaticAddonRoot {
+            root_dir: std::path::PathBuf::from("/tmp/fleet-tools"),
+            entry_rel_path: "index.html".to_owned(),
+        });
+        for config in [hosted, bundled] {
+            let bridge_config = config.bridge_config();
+            let bridge = WebBridge::start_with_config(bridge_config.clone()).expect("bridge");
+            let served = mounted_origin(&bridge_config.allowed_origins, &bridge.url());
+            let policy = PanelNetworkPolicy::for_panel(&config, Some(&bridge.url()));
+            assert_eq!(policy.bridge_origin(), Some(bridge.url().as_str()));
+            assert_eq!(policy.mounted_origin(), served.as_deref());
+            let mounted = policy.mounted_origin().expect("a mounted origin");
+            assert!(origin_served(Some(mounted), served.as_deref()));
+            assert!(policy.allows(
+                PanelRequestKind::Fetch,
+                &format!("{}/api/send", bridge.url())
+            ));
+            let other_port = format!("http://127.0.0.1:{}", bridge.port.wrapping_add(1));
+            assert!(!policy.allows(PanelRequestKind::Fetch, &format!("{other_port}/api/send")));
+            assert!(!origin_served(Some(&other_port), served.as_deref()));
+        }
     }
 }

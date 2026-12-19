@@ -1923,6 +1923,7 @@ mod tests {
                     preview_url: None,
                     orbit_project: Some("orbit-panel".to_owned()),
                     orbit_project_id: Some(12),
+                    orbit_instance_id: None,
                     needs_project: false,
                     platforms: vec![OrbitPanelPlatform::Desktop, OrbitPanelPlatform::Mobile],
                     capabilities: Vec::new(),

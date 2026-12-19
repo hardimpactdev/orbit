@@ -33,6 +33,8 @@ final class PanelsModel {
     @ObservationIgnored private let sender: PanelBridgeSend?
     @ObservationIgnored private let hostActionAuthorizer: PanelHostActionAuthorize?
     private static let projectKey = "panels.projectContext"
+    /// The Tasks panel's registration ID. The Tasks tab hosts it, so the Panels tab does not list it.
+    static let tasksPanelId = "tasks-addon"
 
     /// Tests pass a profile loader and a bridge in place of Orbit.
     init(loader: (@Sendable () async throws -> FfiOrbitBoundProfile?)? = nil, send: PanelBridgeSend? = nil,
@@ -49,6 +51,11 @@ final class PanelsModel {
         let query = query.trimmingCharacters(in: .whitespaces)
         guard !query.isEmpty else { return panels }
         return panels.filter { $0.name.localizedCaseInsensitiveContains(query) || ($0.orbitProject ?? "").localizedCaseInsensitiveContains(query) }
+    }
+
+    /// The panels the Panels tab lists for `query`: every visible one but the Tasks panel.
+    func listed(query: String = "") -> [FfiOrbitPanel] {
+        visible(query: query).filter { $0.id != Self.tasksPanelId }
     }
 
     /// A registration the phone may show: an HTTPS route (no loopback `http` dev route), and, when
@@ -175,9 +182,9 @@ struct PanelsTabView: View {
         case let .failed(text):
             notice("Panels unavailable", text, id: "panels.error")
         case .loaded:
-            let panels = model.visible(query: searchQuery)
+            let panels = model.listed(query: searchQuery)
             if panels.isEmpty {
-                notice("No panels", model.registrations.isEmpty
+                notice("No panels", model.registrations.allSatisfy { $0.id == PanelsModel.tasksPanelId }
                        ? "No panel in this profile opts in to iPhone."
                        : "Choose a Project to see the panels that need one.", id: "panels.empty")
             } else {
@@ -256,6 +263,10 @@ struct PanelProjectMenu: View {
 /// native view is pushed above this one: the web view, its document and its scroll position stay
 /// as they were, so Back returns to the same place in the panel. A Tasks panel's authorized
 /// `openTaskAgent` goes to `onTaskAgent`, which pushes the agent's thread the same way.
+///
+/// The Tasks tab embeds the Tasks panel (`embedded`): the workspace's navigation bar keeps its
+/// own title and reload button (`reloadRequest`), and a registration that is missing, disabled,
+/// out of context or unbound shows why the tab cannot open it.
 struct PanelHostView: View {
     let panelId: String
     @Bindable var model: PanelsModel
@@ -263,6 +274,10 @@ struct PanelHostView: View {
     var store: CoreStore?
     /// Opens an authorized task agent's native thread above this panel; `nil` refuses them.
     var onTaskAgent: (@MainActor (TaskAgentHandoff) -> Void)?
+    /// Shown as a workspace tab rather than pushed: no title or toolbar of its own.
+    var embedded = false
+    /// Bumped by the embedding view's reload button.
+    var reloadRequest = 0
     @State private var codeHandoff: PullRequestCodeHandoff?
     @Environment(\.connTheme) private var theme
     @State private var loadState: PanelLoadState = .loading
@@ -273,7 +288,7 @@ struct PanelHostView: View {
             if let panel = model.panel(id: panelId), let profileId = model.profileId {
                 ZStack {
                     PanelWebView(
-                        panel: panel, profileId: profileId, send: model.send, reloadToken: reloadToken,
+                        panel: panel, profileId: profileId, send: model.send, reloadToken: reloadToken &+ reloadRequest,
                         onState: { state in Task { @MainActor in loadState = state } },
                         onRegistrationInvalid: { Task { await model.refresh() } },
                         onPullRequestCode: store == nil ? nil : { @MainActor handoff in codeHandoff = handoff },
@@ -283,13 +298,17 @@ struct PanelHostView: View {
                     .ignoresSafeArea(edges: .bottom)
                     overlay
                 }
-                .navigationTitle(panel.name)
+                .navigationTitle(embedded ? "" : panel.name)
                 .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button { reloadToken &+= 1 } label: { ThreadGlyph(name: "refresh", size: 20) }
-                            .accessibilityLabel("Reload panel").accessibilityIdentifier("panel.reload")
+                    if !embedded {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button { reloadToken &+= 1 } label: { ThreadGlyph(name: "refresh", size: 20) }
+                                .accessibilityLabel("Reload panel").accessibilityIdentifier("panel.reload")
+                        }
                     }
                 }
+            } else if embedded {
+                embeddedUnavailable
             } else {
                 Text(model.state == .loading ? "Loading…" : "This panel is no longer available.")
                     .font(.system(size: 15)).foregroundStyle(theme.mutedForeground)
@@ -302,6 +321,47 @@ struct PanelHostView: View {
         .task { await model.refresh() }
         .navigationDestination(item: $codeHandoff) { handoff in
             PullRequestCodeHandoffView(store: store?.connectedStore(environmentId: handoff.environmentId), handoff: handoff)
+        }
+    }
+
+    /// Why the Tasks tab shows no panel, with pull to read the profile again.
+    @ViewBuilder
+    private var embeddedUnavailable: some View {
+        let reason = Self.unavailableReason(state: model.state, registration: model.registrations.first { $0.id == panelId })
+        ScrollView {
+            if let reason {
+                VStack(spacing: 4) {
+                    Text(reason.title).font(.system(size: 16, weight: .medium)).foregroundStyle(theme.foreground)
+                    Text(reason.detail).font(.system(size: 15)).foregroundStyle(theme.mutedForeground)
+                }
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 32)
+                .padding(.vertical, 40)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("tasks.unavailable")
+            } else {
+                ProgressView().padding(.top, 40).frame(maxWidth: .infinity).accessibilityIdentifier("tasks.loading")
+            }
+        }
+        .refreshable { await model.refresh() }
+    }
+
+    /// The title and detail the Tasks tab shows when it cannot open its panel; `nil` while the
+    /// first profile read runs.
+    static func unavailableReason(state: PanelsModel.State, registration: FfiOrbitPanel?) -> (title: String, detail: String)? {
+        switch state {
+        case .loading: return nil
+        case .unbound: return ("No profile", "Bind this iPhone to an Orbit profile to see its tasks.")
+        case let .failed(text): return ("Tasks unavailable", text)
+        case .loaded:
+            guard let registration else {
+                return ("Tasks unavailable", "This profile has no Tasks panel enabled for iPhone.")
+            }
+            if PanelNavigationPolicy(route: registration.url) == nil || registration.orbitProjectId <= 0 {
+                return ("Tasks unavailable", "This profile’s Tasks panel has no private HTTPS route for iPhone.")
+            }
+            return ("Tasks unavailable", "Choose the Tasks panel’s Project in the Panels tab to see its tasks.")
         }
     }
 

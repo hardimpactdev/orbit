@@ -605,6 +605,28 @@ fn provenance_source_and_recipe_must_match_github() {
         Refusal::Recipe
     );
 
+    // A recipe reference that is altered or incomplete is refused before GitHub's facts count.
+    for change in [
+        (|m: &mut Value| m["recipe"]["path"] = json!("core.yaml")) as fn(&mut Value),
+        |m| m["recipe"]["sha256"] = json!("not-a-digest"),
+        |m| m["recipe"]["revision"] = json!("main"),
+        |m| {
+            m["recipe"].as_object_mut().unwrap().remove("revision");
+        },
+        |m| m["recipe"] = json!(null),
+    ] {
+        let altered = successor(&first, S1, "1.0.1", 101).with(change);
+        assert_eq!(
+            refusal(check(&altered, Some(&first), &successor_facts(S1, 101))),
+            Refusal::Recipe
+        );
+        // A stored manifest with that recipe is never read for consumers either.
+        assert_eq!(
+            PromotedRelease::read(&altered.bytes()).unwrap_err().refusal,
+            Refusal::Recipe
+        );
+    }
+
     let foreign = successor(&first, S1, "1.0.1", 101)
         .with(|m| m["provenance"]["repository"] = json!("someone/fork"));
     assert_eq!(
@@ -652,6 +674,17 @@ fn a_promoted_release_reads_approved_entries_and_keeps_pending_as_the_carried_bu
     let next = successor(&first, S1, "1.0.1", 101);
     let release = PromotedRelease::read(&next.bytes()).unwrap();
     assert_eq!(release.sha256, sha256_hex(&next.bytes()));
+    // The verified recipe identity is carried for role planning.
+    assert_eq!(
+        release.recipe,
+        Recipe {
+            revision: next.manifest["recipe"]["revision"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+            sha256: recipe_digest(),
+        }
+    );
     assert_eq!(
         (release.version.as_str(), release.source_commit.as_str()),
         ("1.0.1", S1)

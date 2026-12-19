@@ -285,13 +285,13 @@ thread_local! {
 
 /// Three-quarter turning arc spinner painted directly on a GPUI canvas.
 #[derive(IntoElement)]
-pub(super) struct TurningArc {
+pub(crate) struct TurningArc {
     side: f32,
     color: Hsla,
 }
 
 impl TurningArc {
-    pub(super) fn new(side: f32, color: Hsla) -> Self {
+    pub(crate) fn new(side: f32, color: Hsla) -> Self {
         Self { side, color }
     }
 }
