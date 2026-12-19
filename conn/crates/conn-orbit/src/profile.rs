@@ -893,6 +893,13 @@ impl OrbitProfileClient {
         Self { transport }
     }
 
+    /// The Hub this client's last verified connection reached, read right after a call it
+    /// answered ([`GatewayTransport::hub_identity`]).
+    #[must_use]
+    pub fn hub_identity(&self) -> Option<String> {
+        self.transport.hub_identity()
+    }
+
     /// Live client targeting `https://gateway.orbit` with macOS system keychain roots.
     pub fn live() -> Result<Self, super::gateway::GatewayError> {
         Ok(Self::new(Arc::new(OrbitGateway::new()?)))
