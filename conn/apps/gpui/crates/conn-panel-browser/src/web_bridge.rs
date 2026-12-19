@@ -2299,8 +2299,7 @@ mod tests {
     #[test]
     fn profile_panel_api_send_relays_any_url_from_registered_https_origin() {
         use crate::addons::{
-            MANIFEST_FILENAME, addon_from_orbit_panel, load_addons, set_test_bundled_panels_dir,
-            set_test_panels_dir,
+            TASKS_ADDON_ID, addon_from_orbit_panel, load_profile_addons, set_test_panels_dir,
         };
         use crate::web_panel::WebPanelConfig;
         use conn_desktop::orbit::OrbitPanelDescriptor;
@@ -2338,30 +2337,36 @@ mod tests {
         let bridge =
             WebBridge::start_with_config(bridge_cfg).expect("start profile api.send bridge");
 
-        // Set up bundled Tasks panel synchronously on the test thread so thread-local dir guards
-        // never cross async boundaries.
+        // Set up the hosted Tasks registration synchronously on the test thread so thread-local
+        // dir guards never cross async boundaries.
         let tasks_temp = TempDir::new().expect("tempdir");
         let tasks_bridge = {
-            let bundled_dir = tasks_temp.path().join("Conn.app/Contents/Resources/panels");
-            let tasks_dir = bundled_dir.join("tasks-addon");
-            fs::create_dir_all(tasks_dir.join("dist")).expect("tasks dist");
-            fs::write(
-                tasks_dir.join(MANIFEST_FILENAME),
-                include_str!("../../../panels/tasks/conn-panel.json"),
-            )
-            .expect("tasks manifest");
-            fs::write(tasks_dir.join("dist/index.html"), "<!doctype html>").expect("tasks entry");
-            let _bundled_guard = set_test_bundled_panels_dir(Some(bundled_dir));
             let _user_guard = set_test_panels_dir(tasks_temp.path().join("empty-user"));
-            let addons = load_addons();
+            let tasks_descriptor = OrbitPanelDescriptor {
+                id: TASKS_ADDON_ID.to_owned(),
+                name: "Tasks".to_owned(),
+                icon: None,
+                url: "https://tasks.orbit.test".to_owned(),
+                preview_url: None,
+                orbit_project: None,
+                orbit_project_id: None,
+                orbit_instance_id: None,
+                needs_project: false,
+                platforms: Vec::new(),
+                capabilities: vec![CAPABILITY_API_SEND.to_owned()],
+                webmcp: true,
+                tools: Vec::new(),
+            };
+            let addons = load_profile_addons(None, std::slice::from_ref(&tasks_descriptor));
             let tasks_addon = addons
                 .iter()
-                .find(|a| a.manifest.id == "tasks-addon")
-                .expect("bundled tasks addon");
+                .find(|a| a.manifest.id == TASKS_ADDON_ID)
+                .expect("hosted tasks addon");
+            assert!(tasks_addon.synced && !tasks_addon.bundled);
             let tasks_bridge_cfg = WebPanelConfig::for_addon(tasks_addon).bridge_config();
             assert!(
                 tasks_bridge_cfg.capabilities.contains(CAPABILITY_API_SEND),
-                "bundled tasks panel must hold api.send"
+                "the hosted tasks panel must hold api.send"
             );
             WebBridge::start_with_config(tasks_bridge_cfg).expect("start tasks bridge")
         };
@@ -2485,10 +2490,12 @@ mod tests {
                 );
             }
 
-            // 4. Bundled Tasks panel declares `api.send` and still reaches Gateway through /api/send.
+            // 4. The hosted Tasks panel declares `api.send` and reaches Gateway through /api/send
+            // from its registered origin.
             let tasks_res = client
                 .post(format!("{}/api/send", tasks_bridge.url()))
                 .header("Authorization", format!("Bearer {}", tasks_bridge.token()))
+                .header("Origin", "https://tasks.orbit.test")
                 .json(&serde_json::json!({
                     "method": "GET",
                     "url": "https://gateway.orbit/api/v1/tasks",
@@ -2502,7 +2509,7 @@ mod tests {
             assert_eq!(
                 tasks_res.status().as_u16(),
                 200,
-                "bundled tasks panel must reach https://gateway.orbit/api/v1/tasks without 403"
+                "the hosted tasks panel must reach https://gateway.orbit/api/v1/tasks without 403"
             );
 
             Ok(())
@@ -3022,15 +3029,12 @@ mod tests {
     #[cfg(feature = "panel-api")]
     #[test]
     fn a_panel_mounted_at_one_registered_origin_refuses_the_other() {
-        use crate::addons::{
-            load_profile_addons, set_test_bundled_panels_dir, set_test_panels_dir,
-        };
+        use crate::addons::{load_profile_addons, set_test_panels_dir};
         use crate::web_panel::WebPanelConfig;
 
         const URL: &str = "https://panel.orbit.test";
         const DEV: &str = "http://localhost:5173";
         let temp = TempDir::new().expect("tempdir");
-        let _bundled = set_test_bundled_panels_dir(None);
         let _user = set_test_panels_dir(temp.path().to_owned());
         let row = |preview: Option<&str>| {
             let mut row = serde_json::json!({

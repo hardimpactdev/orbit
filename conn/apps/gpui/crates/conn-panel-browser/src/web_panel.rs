@@ -3359,19 +3359,17 @@ mc.registerTool({{
         assert!(bundled.allowed_origins.is_empty());
     }
 
-    /// The switch, not the panel id or where its files are, decides the grant: the packaged MCP
+    /// The switch, not the panel id or where its files are, decides the grant: a static MCP
     /// panel, a user copy with its id, another panel, and a registered loopback page all get the
     /// same bridge from `api.send`, and nothing from the older names alone.
     #[test]
     fn the_switch_grants_the_same_bridge_wherever_the_panel_is_served() {
         let temp = tempfile::TempDir::new().expect("temp dir");
-        let bundled_dir = temp.path().join("Conn.app/Contents/Resources/panels");
-        let official = bundled_dir.join("mcp-addon");
+        let official = temp.path().join("static/mcp-addon");
         let user_copy = temp.path().join("home/.conn/panels/mcp-addon");
         for dir in [&official, &user_copy] {
             std::fs::create_dir_all(dir).expect("panel dir");
         }
-        let _bundled = super::super::addons::set_test_bundled_panels_dir(Some(bundled_dir));
         let config = |id: &str,
                       root: &std::path::Path,
                       external: Option<&str>,
@@ -3399,7 +3397,7 @@ mc.registerTool({{
         with_switch.push(CAPABILITY_API_SEND);
         let switch = HashSet::from([CAPABILITY_API_SEND.to_owned()]);
         for (why, id, root, external) in [
-            ("the packaged MCP panel", "mcp-addon", &official, None),
+            ("a static MCP panel", "mcp-addon", &official, None),
             ("a user copy with its id", "mcp-addon", &user_copy, None),
             (
                 "a registered loopback page",
