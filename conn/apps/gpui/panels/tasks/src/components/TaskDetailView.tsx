@@ -10,15 +10,19 @@ import { type TasksError, tasksErrorNotice } from "@/lib/board";
 import { taskFleetLink } from "@/lib/fleet";
 import {
   type AgentRow,
+  type AttentionItem,
   type FindingRow,
   type SubtaskLead,
   type UsageSum,
   FINDING_STATE_TEXT,
+  agentAttentionText,
   agentHistoryText,
   agentRowText,
-  agentStateText,
   agentUsageById,
   agentsFor,
+  attentionItems,
+  attentionText,
+  detailDisplayStatus,
   checkKindText,
   checkStatusText,
   evidenceFor,
@@ -53,8 +57,8 @@ import type {
   TasksLiveStatus,
 } from "@/types";
 import { liveStatusLabel, pullRequestPresentation } from "@/lib/presentation";
-import { type DisplayStatus, agentDisplayStatus, attentionReasonText, taskDisplayStatus } from "@/lib/status";
-import { LoadingState, StatusIndicator, Tooltip } from "./chrome";
+import { type DisplayStatus, agentDisplayStatus, agentObservedStatus } from "@/lib/status";
+import { AttentionBadges, LoadingState, StatusIndicator, Tooltip } from "./chrome";
 import { Icon, type IconName, ProviderMark } from "./Icon";
 
 const DETAIL_PAD_X_PX = 18;
@@ -270,24 +274,31 @@ function DetailBody(props: TaskDetailViewProps & { detail: TaskDetail; subtask: 
   const titleText = subtask?.title ?? task.title;
   const history = props.history && props.history.taskId === task.id ? props.history : null;
   const evidence = evidenceFor(task, subtask?.id ?? null);
+  const attention = useMemo(() => attentionItems(task, subtask?.id ?? null), [task, subtask?.id]);
 
   let tabBody: ReactNode;
   if (tab === "agents") tabBody = <AgentsList {...props} task={task} subtask={subtask} agents={agents} history={history} />;
   else if (tab === "evidence") tabBody = <EvidenceView evidence={evidence} history={history} subtaskId={subtask?.id ?? null} />;
   else if (tab === "subtasks" && showSubtasks) tabBody = <SubtasksList {...props} task={task} />;
-  else tabBody = <Brief task={task} subtask={subtask} onOpenLink={props.onOpenPullRequest} />;
+  else tabBody = <Brief task={task} subtask={subtask} attention={attention} onOpenLink={props.onOpenPullRequest} />;
 
   return (
     <div role="region" aria-label="Task detail" className="flex min-h-0 w-full flex-1 flex-col overflow-hidden">
       {/* The title stays fixed under the breadcrumbs; only the content below it scrolls. */}
       <div className="w-full shrink-0 py-[14px]" style={{ paddingInline: DETAIL_PAD_X_PX }}>
         <h1 className="m-0 text-[18px] leading-[24px] font-medium text-foreground [overflow-wrap:anywhere]">{titleText}</h1>
+        <AttentionBadges items={attention} label={subtask ? "Subtask attention" : "Task attention"} />
         {subtask || !props.actions ? null : <TaskActions {...props.actions} />}
       </div>
       <div className="min-h-0 w-full flex-1 overflow-x-hidden overflow-y-auto">
         {subtask ? null : (
           <div className="w-full py-[16px]" style={{ paddingInline: DETAIL_PAD_X_PX }}>
-            <KeyValues task={task} onOpenPullRequest={props.onOpenPullRequest} onOpenFleetInstance={props.onOpenFleetInstance} />
+            <KeyValues
+              task={task}
+              attention={attention}
+              onOpenPullRequest={props.onOpenPullRequest}
+              onOpenFleetInstance={props.onOpenFleetInstance}
+            />
           </div>
         )}
         <TaskTabs
@@ -485,15 +496,17 @@ function FleetRow({ task, onOpen }: { task: TaskDetail; onOpen?: (instanceId: nu
 
 function KeyValues({
   task,
+  attention,
   onOpenPullRequest,
   onOpenFleetInstance,
 }: {
   task: TaskDetail;
+  attention: AttentionItem[];
   onOpenPullRequest: (url: string) => void;
   onOpenFleetInstance?: (instanceId: number) => void;
 }) {
   const usage = taskUsage(task.metrics);
-  const status = taskDisplayStatus(task);
+  const status = detailDisplayStatus(task, attention);
   const workspace = task.workspace;
   const workspaceRow = taskWorkspaceRow(task);
   const evidence = hubEvidenceText(task.hub);
@@ -509,6 +522,27 @@ function KeyValues({
         <StatusIndicator status={status} size={14} />
         <span className="truncate">{status.label}</span>
       </MetaRow>
+      {attention.length > 0 ? (
+        <MetaRow icon="help" label="Attention">
+          <ul className="m-0 flex min-w-0 list-none flex-col p-0" aria-label="Attention">
+            {attention.map((item) => (
+              <li
+                key={item.key}
+                aria-label={item.label}
+                data-attention-row={item.indicator.state}
+                className="flex min-w-0 items-center gap-[6px]"
+              >
+                <StatusIndicator status={item.indicator} size={14} />
+                <span className="shrink-0">{item.indicator.title}</span>
+                <span className="min-w-0 truncate text-muted-foreground">
+                  {item.who}
+                  {item.reason ? ` · ${item.reason}` : ""}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </MetaRow>
+      ) : null}
       <MetaRow icon="server" label="Workspace">
         {workspaceRow.name ? <span className="min-w-0 truncate">{workspaceRow.name}</span> : null}
         <span
@@ -661,35 +695,63 @@ function Deliverables({ subtask }: { subtask: Subtask }) {
   );
 }
 
-function Brief({ task, subtask, onOpenLink }: { task: TaskDetail; subtask: Subtask | null; onOpenLink: (url: string) => void }) {
-  const attention = subtask?.attention ?? task.attention ?? null;
-  const reasonText = attention ? attentionReasonText(attention.reason) : null;
-  const attentionText =
-    attention && attention.kind !== "observation"
-      ? attention.question || [reasonText ? reasonText[0]!.toUpperCase() + reasonText.slice(1) : null, attention.message].filter(Boolean).join(": ") || null
-      : null;
-  const since = attention?.since ? formatRelativeTimeLabel(attention.since, Date.now()) : "";
-  const warn = attention?.kind === "question" || attention?.kind === "direction";
-  const quiet = attention?.kind === "waiting";
+function attentionTone(item: AttentionItem): string {
+  const state = item.indicator.state;
+  if (state === "question" || state === "approval") return "bg-warning/10 text-warning-foreground";
+  if (state === "waiting") return "bg-shell-control text-muted-foreground";
+  return "bg-destructive/10 text-destructive-foreground";
+}
+
+/** Each attention, held by its agent (or the task), in plain words: never a raw provider error. */
+function AttentionList({ items }: { items: AttentionItem[] }) {
+  if (items.length === 0) return null;
+  const now = Date.now();
+  return (
+    <ul aria-label="What needs attention" className="m-0 flex list-none flex-col gap-2 p-0">
+      {items.map((item) => {
+        const since = item.since ? formatRelativeTimeLabel(item.since, now) : "";
+        const text = attentionText(item);
+        return (
+          <li
+            key={item.key}
+            aria-label={item.label}
+            data-attention={item.kind}
+            data-attention-state={item.indicator.state}
+            data-attention-source={item.source}
+            className={`flex items-start gap-2 rounded-lg px-3 py-2 text-ui ${attentionTone(item)}`}
+          >
+            <span className="mt-0.5 flex shrink-0">
+              <StatusIndicator status={item.indicator} size={14} />
+            </span>
+            <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+              <span className="font-medium">{item.indicator.title}</span>
+              <span className="text-muted-foreground"> · {item.who}</span>
+              {text ? <span className="block">{text}</span> : null}
+            </span>
+            {since ? <span className="shrink-0 text-muted-foreground">{since}</span> : null}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+function Brief({
+  task,
+  subtask,
+  attention,
+  onOpenLink,
+}: {
+  task: TaskDetail;
+  subtask: Subtask | null;
+  attention: AttentionItem[];
+  onOpenLink: (url: string) => void;
+}) {
   const brief = briefText(subtask ? subtask.brief : task.brief);
   return (
     <div className="flex w-full flex-col gap-5">
       {subtask ? <SubtaskSummary task={task} subtask={subtask} /> : null}
-      {attentionText ? (
-        <p
-          data-attention={attention?.kind}
-          className={`m-0 rounded-lg px-3 py-2 text-ui ${
-            warn
-              ? "bg-warning/10 text-warning-foreground"
-              : quiet
-                ? "bg-shell-control text-muted-foreground"
-                : "bg-destructive/10 text-destructive-foreground"
-          }`}
-        >
-          {attentionText}
-          {since ? <span className="text-muted-foreground"> · {since}</span> : null}
-        </p>
-      ) : null}
+      <AttentionList items={attention} />
       {brief.trim() ? (
         <div className={subtask ? "mt-2.5" : undefined}>
           <MarkdownBrief source={brief} onOpenLink={onOpenLink} />
@@ -830,26 +892,31 @@ function SubtasksList(props: TaskDetailViewProps & { task: TaskDetail }) {
   );
 }
 
-function AgentState({ agent }: { agent: TaskAgent }) {
-  const status = agentDisplayStatus(agent);
-  if (status.state === "question") {
+/** The agent's state at the row's end: what it asks, its failure, or its observed state. */
+function AgentState({ status }: { status: DisplayStatus }) {
+  if (status.state === "question" || status.state === "approval") {
     return (
-      <span className="flex shrink-0 items-center gap-1 text-ui font-medium text-warning-foreground">
+      <span data-agent-state={status.state} className="flex shrink-0 items-center gap-1 text-ui font-medium text-warning-foreground">
         <StatusIndicator status={status} size={14} />
-        Input
+        {status.state === "approval" ? "Needs approval" : "Needs answer"}
       </span>
     );
   }
   if (status.state === "working") {
     return (
-      <span className="flex shrink-0 items-center">
+      <span data-agent-state={status.state} className="flex shrink-0 items-center">
         <StatusIndicator status={status} size={14} />
       </span>
     );
   }
+  const alarming = status.state === "attention";
+  const text = alarming ? (status.label.startsWith("Blocked") ? "Blocked" : "Failed") : status.label;
   return (
-    <span className={`shrink-0 text-ui ${agent.state === "failed" ? "text-destructive-foreground" : "text-muted-foreground"}`}>
-      {agentStateText(agent)}
+    <span
+      data-agent-state={status.state}
+      className={`shrink-0 text-ui ${alarming ? "text-destructive-foreground" : "text-muted-foreground"}`}
+    >
+      {text}
     </span>
   );
 }
@@ -859,6 +926,7 @@ function AgentRowView({
   subtask,
   row,
   first,
+  superseded,
   usage,
   history,
   onOpenAgent,
@@ -867,6 +935,8 @@ function AgentRowView({
   subtask: Subtask | null;
   row: AgentRow;
   first: boolean;
+  /** An earlier attempt: its old attention no longer flags anything. */
+  superseded: boolean;
   /** This agent's usage summed over its own conversations, when Hub kept any. */
   usage: UsageSum | null;
   history: TaskHistoryState | null;
@@ -876,10 +946,12 @@ function AgentRowView({
   const conversation = row.conversation;
   const historyText = agentHistoryText(row.agent, history);
   const extra = [usage ? usageSumText(usage) : null, historyText].filter(Boolean).join(" · ");
+  const status = superseded ? agentObservedStatus(row.agent) : agentDisplayStatus(row.agent);
+  const attention = superseded ? null : agentAttentionText(row.agent);
   const content = (
     <>
       <span className="mt-0.5">
-        <AgentIcon agent={row.agent} status={agentDisplayStatus(row.agent)} />
+        <AgentIcon agent={row.agent} status={status} />
       </span>
       <span className="flex min-w-0 flex-1 flex-col text-left">
         <span className="text-sm leading-[21px] font-medium text-foreground [overflow-wrap:anywhere]">{title}</span>
@@ -889,8 +961,19 @@ function AgentRowView({
             {extra}
           </span>
         ) : null}
+        {attention ? (
+          <span
+            data-agent-attention={row.agent.id}
+            aria-label={`${status.label}: ${attention}`}
+            className={`text-ui leading-[19px] [overflow-wrap:anywhere] ${
+              status.state === "attention" ? "text-destructive-foreground" : status.state === "waiting" ? "text-muted-foreground" : "text-warning-foreground"
+            }`}
+          >
+            {attention}
+          </span>
+        ) : null}
       </span>
-      <AgentState agent={row.agent} />
+      <AgentState status={status} />
     </>
   );
   const className = `flex min-h-[46px] w-full items-start gap-2 rounded-lg pb-2 ${first ? "" : "pt-2"}`;
@@ -935,6 +1018,7 @@ function AgentsList(
               subtask={subtask}
               row={row}
               first={index === 0}
+              superseded={false}
               usage={usageById.get(row.agent.id) ?? null}
               history={history}
               onOpenAgent={props.onOpenAgent}
@@ -953,6 +1037,7 @@ function AgentsList(
                 subtask={subtask}
                 row={row}
                 first={false}
+                superseded
                 usage={usageById.get(row.agent.id) ?? null}
                 history={history}
                 onOpenAgent={props.onOpenAgent}
