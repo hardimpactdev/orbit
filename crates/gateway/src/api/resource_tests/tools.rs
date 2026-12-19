@@ -41,6 +41,8 @@ fn report(state: &TestState, name: &str, tools: &[(&str, &str, &str)]) {
             time: None,
             dns: None,
             wireguard_peer: None,
+            wireguard: None,
+            broker: None,
             instance_power: Default::default(),
             node: name.into(),
             observed_at: Utc::now(),

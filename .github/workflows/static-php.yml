@@ -153,7 +153,6 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: .proof
-          sparse-checkout: tools/static-php
           persist-credentials: false
 
       - name: Download the build
@@ -247,7 +246,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: tools/ci-plan
       - id: switch
         run: python3 tools/ci-plan/publishing.py static-php >> "$GITHUB_OUTPUT"
 
@@ -267,7 +265,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: tools/ci-plan
       - name: Require the reviewed publishing switch
         run: python3 tools/ci-plan/publishing.py --require static-php
 

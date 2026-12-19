@@ -47,6 +47,8 @@ cases:
               - {path: data.time.service, in: [chrony, systemd-timesyncd, ntpd, ntpsec, openntpd, host, none, null]}
               - {path: data.time.synchronized, in: [true, false, null]}
               - {path: data.dns.resolver, in: [systemd-resolved, resolv.conf, null]}
+              - {path: data.wireguard.status, in: [ok, failing, unknown]}
+              - {path: data.broker.status, in: [ok, failing, unknown]}
     expect:
       - unchanged: {since: act, what: [operations]}
 

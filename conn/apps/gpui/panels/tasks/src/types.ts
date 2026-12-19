@@ -62,7 +62,9 @@ export type TaskStatus =
   | "waiting_for_review"
   | "completed"
   | "failed"
-  | "cancelled";
+  | "cancelled"
+  /** A status this version does not name; the Gateway's word is kept in `raw_status`. */
+  | "unknown";
 
 /** Board lanes, in board order (native `TaskLane::ALL`): a view over Orbit statuses. */
 export type TaskLane = "backlog" | "todo" | "in_progress" | "done";
@@ -78,25 +80,104 @@ export type SubtaskStatus =
   | "unknown";
 
 export type AttentionKind =
+  /** An agent asked a question (`agent_question`). */
   | "question"
-  | "failure"
+  /** An agent asks for an approval (`approval`). */
   | "direction"
+  /** The work broke: a failed turn, check, publish or start, or a missing receipt. */
+  | "failure"
+  /** The task instance could not be removed (`cleanup_failed`). */
+  | "removal_failure"
+  /** Nothing broke, but the task holds until a person decides (`review_limit`, `review_blocked`,
+   * `wake_failed`, `pull_request_merged`). */
+  | "blocked"
+  /** The task waits on something that is not the user (`node_offline`). */
+  | "waiting"
   | "observation"
-  | "removal_failure";
+  /** A reason this version does not name; it stays visible as-is. */
+  | "unknown";
+
+/** Every attention reason Hub sets (`ext-tasks` `AttentionReason`). */
+export type HubAttentionReason =
+  | "agent_question"
+  | "approval"
+  | "missing_receipt"
+  | "turn_failed"
+  | "check_failed"
+  | "publish_failed"
+  | "start_failed"
+  | "wake_failed"
+  | "review_limit"
+  | "review_blocked"
+  | "cleanup_failed"
+  | "pull_request_merged"
+  | "node_offline";
 
 export interface TaskAttention {
   kind: AttentionKind;
   question?: string | null;
-  /** Omega's attention code (`agent_question`, `check_failed`, `publish_failed`, ...). */
+  /** Hub's attention reason (`HubAttentionReason`), or a word this version does not name. */
   reason?: string | null;
   message?: string | null;
+  /** When the task started to need attention (RFC 3339). */
+  since?: string | null;
 }
 
-/** Why a started task still waits for its Instance (Omega `start_waiting`). */
+/** Why a started task still waits for its Instance (Hub `start_waiting`). */
 export interface TaskStartWaiting {
   code?: string | null;
   message?: string | null;
+  since?: string | null;
   position?: number | null;
+}
+
+/** One reason a `backlog` task cannot move to `todo` yet (Hub `brief::Issue`). */
+export interface TodoReadinessIssue {
+  code: string;
+  message: string;
+}
+
+/** Whether a `backlog` task can move to `todo` now, and what stops it (Hub `todo_readiness`). */
+export interface TodoReadiness {
+  ready: boolean;
+  issues: TodoReadinessIssue[];
+}
+
+export type HubPower = "unknown" | "awake" | "asleep";
+export type HubSetup = "unknown" | "ready" | "not_ready";
+export type HubStation = "unknown" | "unavailable" | "usable";
+export type HubInstanceState =
+  | "unassigned"
+  | "creating"
+  | "asleep"
+  | "waking"
+  | "awake"
+  | "failed"
+  | "removing"
+  | "missing"
+  | "unknown";
+
+/** A `hub` evidence value this version does not name, kept as the Gateway sent it. */
+export interface HubUnrecognized {
+  field: "power" | "setup" | "station" | "instance_state" | "available_actions";
+  value: string;
+}
+
+/**
+ * Hub's read-only snapshot of the task's instance (`HubTaskState`): the authoritative power,
+ * setup, Station and instance evidence. Reading it never wakes anything; the panel offers no
+ * actions from it (`available_actions` is kept for reference only).
+ */
+export interface HubTaskState {
+  power: HubPower;
+  setup: HubSetup;
+  station: HubStation;
+  instance_state: HubInstanceState;
+  instance_id: number | null;
+  available_actions: string[];
+  review_approval_id: string | null;
+  /** Values Hub sent that this version does not name; each reads as `unknown` above. */
+  unrecognized: HubUnrecognized[];
 }
 
 export interface TaskMetrics {
@@ -113,10 +194,16 @@ export interface TaskProject {
   code?: string | null;
 }
 
+/**
+ * Descriptive facts about the task's Instance (name, machine, branch). Never lifecycle evidence:
+ * power, setup and Station come from `TaskSummary.hub`.
+ */
 export interface TaskWorkspace {
   instance_id: number;
   name: string;
+  /** Legacy embedded workspaces only; the Instance inventory join leaves it empty. */
   status: string;
+  /** Legacy embedded workspaces only; the Instance inventory join leaves it null. */
   power_state?: "running" | "stopped" | null;
   node?: { id: number; name: string } | null;
   branch?: string | null;
@@ -144,9 +231,17 @@ export interface TaskSummary {
   id: number;
   title: string;
   status: TaskStatus;
-  /** Omega links the task's Instance by ID; its workspace is read from `GET /api/v1/instances`. */
+  /** The Gateway's status word when `status` is `unknown`. */
+  raw_status?: string | null;
+  /** Hub links the task's Instance by ID; its descriptive workspace is read from `GET /api/v1/instances`. */
   instance_id?: number | null;
   attention?: TaskAttention | null;
+  /** Set on `backlog` tasks only. */
+  todo_readiness?: TodoReadiness | null;
+  /** Why the last start was refused, in Hub's words. */
+  last_admission_refusal?: string | null;
+  /** Hub's instance evidence; absent from older Gateways and callers without Gateway access. */
+  hub?: HubTaskState | null;
   project: TaskProject;
   workspace?: TaskWorkspace | null;
   pull_request?: TaskPullRequest | null;

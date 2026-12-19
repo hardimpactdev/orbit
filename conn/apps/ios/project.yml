@@ -87,3 +87,10 @@ schemes:
         Conn: all
     test:
       targets: [ConnTests, ConnUITests]
+      # PanelBridgeTests serves panels over TLS from a test-only Fleet Root CA; WebKit must trust
+      # it through the simulator's own trust store, never through a serverTrust override.
+      preActions:
+        - name: Trust the panel test Fleet Root CA
+          settingsTarget: ConnTests
+          script: |
+            "${SRCROOT}/scripts/install-panel-test-root-ca.sh"

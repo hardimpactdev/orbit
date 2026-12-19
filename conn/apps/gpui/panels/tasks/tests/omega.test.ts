@@ -12,8 +12,10 @@ import {
   INSIGHTS,
 } from "../src/lib/insights";
 import {
+  decodeHubState,
   decodeOmegaInsights,
   decodeTaskAgents,
+  decodeTodoReadiness,
   decodeTasksPage,
   hydrateTaskWorkspaces,
   hydrateWorkspaces,
@@ -21,6 +23,7 @@ import {
   mergeTaskDetailAgents,
 } from "../src/lib/omega";
 import type { TaskSummary } from "../src/types";
+import { HUB_REASON_KINDS, hubTaskFixture } from "./hubFixtures";
 
 // The Omega task view, as `crates/conn-orbit/src/client.rs` tests read it.
 const omegaTask = {
@@ -91,11 +94,13 @@ describe("Orbit Omega task list", () => {
     expect(task.workspace ?? null).toBeNull();
   });
 
-  test("maps approval to direction and any other reason to failure", () => {
-    const row = (reason: string) => ({ ...omegaTask, attention: { reason, message: "x" } });
-    const page = decodeTasksPage({ data: [row("approval"), row("check_failed")], meta: { next_cursor: null } })!;
-    expect(page.rows.map((t) => t.attention?.kind)).toEqual(["direction", "failure"]);
-    expect(page.rows[0]!.attention?.question).toBeUndefined();
+  test("names each Hub attention reason's kind instead of collapsing it into failure", () => {
+    const row = (reason: string) => ({ ...omegaTask, attention: { reason, message: "x", since: "2026-12-09T12:00:00Z" } });
+    const page = decodeTasksPage({ data: Object.keys(HUB_REASON_KINDS).map(row), meta: { next_cursor: null } })!;
+    expect(Object.fromEntries(page.rows.map((t) => [t.attention?.reason, t.attention?.kind]))).toEqual(HUB_REASON_KINDS);
+    const approval = page.rows.find((t) => t.attention?.reason === "approval")!;
+    expect(approval.attention?.question).toBeUndefined();
+    expect(approval.attention).toMatchObject({ message: "x", since: "2026-12-09T12:00:00Z" });
     expect(page.nextCursor).toBeNull();
   });
 
@@ -109,11 +114,15 @@ describe("Orbit Omega task list", () => {
         { ...omegaTask, id: 46, project: null },
         { id: "47" },
         { ...omegaTask, id: 48, project: { id: 7, slug: null, name: null } },
+        { ...omegaTask, id: 49, attention: "broken" },
       ],
     })!;
-    expect(page.rows.map((t) => t.id)).toEqual([42, 48]);
-    expect(page.skipped).toBe(5);
-    expect(page.rows[1]!.project).toMatchObject({ slug: "", name: "" });
+    // An unknown status or attention stays on the board, named as unknown.
+    expect(page.rows.map((t) => t.id)).toEqual([42, 43, 45, 48]);
+    expect(page.skipped).toBe(4);
+    expect(page.rows[1]).toMatchObject({ status: "unknown", raw_status: "future_status" });
+    expect(page.rows[2]!.attention?.kind).toBe("unknown");
+    expect(page.rows[3]!.project).toMatchObject({ slug: "", name: "" });
   });
 
   test("rejects an envelope that is not a list", () => {
@@ -138,7 +147,7 @@ describe("Orbit Omega task detail", () => {
     const detail = normalizeTaskDetail({
       data: {
         ...omegaTask,
-        attention: { kind: "mystery" },
+        attention: "broken",
         pull_request: { number: 19, url: "u", state: "draft" },
         workspace: { instance_id: 1, name: "w", status: "active", power_state: "hibernating" },
       },
@@ -146,6 +155,84 @@ describe("Orbit Omega task detail", () => {
     expect(detail.attention).toBeNull();
     expect(detail.pull_request?.state).toBeNull();
     expect(detail.workspace?.power_state).toBeNull();
+  });
+});
+
+describe("Hub's full GET task contract (ext-tasks tasks.rs task_view, hub_state)", () => {
+  test("decodes readiness, admission refusal, full attention and hub evidence", () => {
+    const detail = normalizeTaskDetail({ data: hubTaskFixture })!;
+    expect(detail.todo_readiness).toEqual({
+      ready: false,
+      issues: [{ code: "tasks.brief_invalid", message: "The brief has no Problem section." }],
+    });
+    expect(detail.last_admission_refusal).toBe("required check lint is failing");
+    expect(detail.attention).toEqual({
+      kind: "blocked",
+      reason: "review_limit",
+      message: "Changes requested three times",
+      since: "2026-12-17T09:00:00Z",
+    });
+    expect(detail.start_waiting).toMatchObject({ code: "node_capacity", position: 2 });
+    expect(detail.hub).toEqual({
+      power: "asleep",
+      setup: "ready",
+      station: "unavailable",
+      instance_state: "asleep",
+      instance_id: 3482,
+      available_actions: ["start", "cancel", "wake"],
+      review_approval_id: null,
+      unrecognized: [],
+    });
+    // The list reads the same contract.
+    expect(decodeTasksPage({ data: [hubTaskFixture] })!.rows[0]!.hub?.instance_state).toBe("asleep");
+  });
+
+  test("every hub literal Hub returns decodes as itself", () => {
+    for (const power of ["unknown", "awake", "asleep"]) expect(decodeHubState({ power })!.power).toBe(power as never);
+    for (const setup of ["unknown", "ready", "not_ready"]) expect(decodeHubState({ setup })!.setup).toBe(setup as never);
+    for (const station of ["unknown", "unavailable", "usable"]) expect(decodeHubState({ station })!.station).toBe(station as never);
+    for (const s of ["unassigned", "creating", "asleep", "waking", "awake", "failed", "removing", "missing", "unknown"]) {
+      expect(decodeHubState({ instance_state: s })!.instance_state).toBe(s as never);
+    }
+    expect(decodeHubState({ instance_state: "awake" })!.unrecognized).toEqual([]);
+  });
+
+  test("unknown evidence reads as unknown and keeps Hub's word", () => {
+    const hub = decodeHubState({
+      power: "hibernating",
+      setup: 3,
+      station: "usable",
+      instance_state: "migrating",
+      available_actions: ["wake", "teleport", 5],
+    })!;
+    expect(hub).toMatchObject({ power: "unknown", setup: "unknown", station: "usable", instance_state: "unknown" });
+    expect(hub.available_actions).toEqual(["wake", "teleport"]);
+    expect(hub.unrecognized).toEqual([
+      { field: "power", value: "hibernating" },
+      { field: "setup", value: "3" },
+      { field: "instance_state", value: "migrating" },
+      { field: "available_actions", value: "teleport" },
+    ]);
+    // A missing or null `hub` is no evidence, not unknown evidence.
+    expect(decodeHubState(null)).toBeNull();
+    expect(normalizeTaskDetail({ data: { ...hubTaskFixture, hub: undefined } })!.hub ?? null).toBeNull();
+    expect(decodeHubState({})).toMatchObject({ power: "unknown", setup: "unknown", station: "unknown", instance_state: "unknown" });
+  });
+
+  test("readiness off the contract reads as absent; bad issues are dropped", () => {
+    expect(decodeTodoReadiness({ ready: "yes" })).toBeNull();
+    expect(decodeTodoReadiness({ ready: true })).toEqual({ ready: true, issues: [] });
+    expect(decodeTodoReadiness({ ready: false, issues: [{ code: "x" }, { code: "a", message: "b" }] })).toEqual({
+      ready: false,
+      issues: [{ code: "a", message: "b" }],
+    });
+  });
+
+  test("subtask attention uses Hub's reasons too", () => {
+    const detail = normalizeTaskDetail({
+      data: { ...omegaTask, subtasks: [{ id: 43, position: 1, title: "s", status: "running", attention: { reason: "node_offline" } }] },
+    })!;
+    expect(detail.subtasks[0]).toMatchObject({ status: "running", attention: { kind: "waiting", reason: "node_offline" } });
   });
 });
 
@@ -158,8 +245,9 @@ describe("Orbit Omega workspace hydration", () => {
     expect(hydrated!.workspace).toEqual({
       instance_id: 3482,
       name: "task-482",
-      status: "active",
-      power_state: "running",
+      // The inventory's status and power are not lifecycle evidence; Hub's `hub` is.
+      status: "",
+      power_state: null,
       node: { id: 0, name: "beast" },
       branch: "fix/demo",
       conn_environment_id: "env-1",
@@ -168,9 +256,16 @@ describe("Orbit Omega workspace hydration", () => {
     expect(noInstance!.workspace).toBeNull();
   });
 
-  test("maps destroying to removing and asleep to stopped", () => {
+  test("never reads the inventory's status or power as lifecycle evidence", () => {
     const [task] = hydrateWorkspaces([linked(1, 5)], [{ id: 5, name: "x", status: "destroying", power: "asleep" }]);
-    expect(task!.workspace).toMatchObject({ status: "removing", power_state: "stopped", node: null, branch: null });
+    expect(task!.workspace).toMatchObject({ name: "x", status: "", power_state: null, node: null, branch: null });
+  });
+
+  test("joins Hub's verified instance first", () => {
+    const task = { ...linked(1, 7), hub: { ...decodeHubState({ instance_id: 3482 })! } };
+    const [hydrated] = hydrateWorkspaces([task], [instanceRow, { id: 7, name: "stale" }]);
+    expect(hydrated!.workspace?.name).toBe("task-482");
+    expect(instancesQueryFor([{ ...linked(1, null), hub: decodeHubState({ instance_id: 9 }) }])).not.toBeNull();
   });
 
   test("asks for Instances only when needed, narrowed to a lone task's project", () => {
@@ -441,5 +536,17 @@ describe("Orbit Hub task agents (/api/v1/tasks/{task}/agents)", () => {
     const detail = mergeTaskDetailAgents(normalizeTaskDetail({ data: omegaTask })!, agents);
     expect(detail.execution?.implementer_mode).toBe("shared");
     expect(agentsFor(detail, null).current[0]!.label).toBe("Implementer · all subtasks");
+  });
+});
+
+describe("Hub evidence decodes the same twice", () => {
+  test("a detail read keeps every unrecognized value once", () => {
+    const detail = normalizeTaskDetail({
+      data: { ...hubTaskFixture, hub: { ...hubTaskFixture.hub, power: "hibernating", available_actions: ["teleport"] } },
+    })!;
+    expect(detail.hub?.unrecognized).toEqual([
+      { field: "power", value: "hibernating" },
+      { field: "available_actions", value: "teleport" },
+    ]);
   });
 });

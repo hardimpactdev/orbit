@@ -379,6 +379,8 @@ mod tests {
                 time: None,
                 dns: None,
                 wireguard_peer: None,
+                wireguard: None,
+                broker: None,
                 instance_power: Default::default(),
                 node: name.into(),
                 observed_at: Utc::now(),
