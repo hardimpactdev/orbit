@@ -25,6 +25,8 @@ use crate::store::{self, sql, ts};
 pub(crate) const CREATE_READY: &str = "system:create_ready";
 /// The reviewer of the approval recorded with a fix-up subtask from trusted GitHub feedback.
 pub(crate) const GITHUB_FEEDBACK: &str = "system:github_feedback";
+/// The reviewer of the grandfathered approval of a task already in `todo` when brief versions were introduced.
+const LEGACY_TODO: &str = "migrated_legacy_todo";
 
 const REVIEWER_MAX: usize = 200;
 const FINDINGS_MAX: usize = 8000;
@@ -159,6 +161,39 @@ fn stale(task: i64, version: i64, current: Option<i64>) -> Refusal {
     .with_details(json!({"task_id": task, "version": version, "current_version": current}))
 }
 
+/// The code of every refusal for a brief that lacks an approval of its current version.
+pub(crate) const REQUIRED: &str = "tasks.brief_review_required";
+
+/// The refusal for a task whose current brief version carries no approval.
+pub(crate) fn required(task: i64, state: &State) -> Refusal {
+    let status = match &state.verdict {
+        None => "pending",
+        Some(v) => v.verdict.as_str(),
+    };
+    let message = match state.version {
+        Some(version) => format!(
+            "Brief version {version} of task {task} is {status}: approve it with task:brief-review before its first turn."
+        ),
+        None => format!(
+            "Task {task} has no reviewed brief version: approve it with task:brief-review before its first turn."
+        ),
+    };
+    Refusal::conflict(REQUIRED, message)
+        .with_details(json!({"task_id": task, "version": state.version, "state": status}))
+}
+
+/// Refuses `tasks.brief_review_required` (409) unless the latest verdict on the task's current brief version approves
+/// it. An approval of any older version never counts. Read in the caller's transaction, so a check inside the
+/// transaction that queues or binds a start sees every edit committed before it.
+pub(crate) async fn require(task: i64) -> Result<(), Refusal> {
+    let state = state(task).await?;
+    if state.approved() {
+        Ok(())
+    } else {
+        Err(required(task, &state))
+    }
+}
+
 /// A verdict as a reviewer submits it.
 #[derive(Debug, Clone)]
 pub struct VerdictSubmission {
@@ -170,6 +205,71 @@ pub struct VerdictSubmission {
     pub reviewer: String,
     /// What the reviewer found, required with `changes_requested`.
     pub findings: Option<String>,
+}
+
+impl VerdictSubmission {
+    /// Reads `task:brief-review`'s body: `version`, `verdict`, `reviewer` and, with `changes_requested`, `findings`.
+    /// The `system:` reviewers and `migrated_legacy_todo` are the Gateway's own, so a caller can never name them.
+    ///
+    /// # Errors
+    ///
+    /// Refuses with `validation_failed` (422) for a body that is not such an object.
+    pub fn parse(body: &Value) -> Result<Self, Refusal> {
+        let Some(map) = body.as_object() else {
+            return Err(crate::validation("body: must be a JSON object"));
+        };
+        let mut errors = Vec::new();
+        if let Some(unknown) = map
+            .keys()
+            .find(|k| !matches!(k.as_str(), "version" | "verdict" | "reviewer" | "findings"))
+        {
+            errors.push(format!("{unknown}: is not a task:brief-review field"));
+        }
+        let version = match map.get("version") {
+            Some(v) => v.as_i64().filter(|v| *v >= 1),
+            None => None,
+        };
+        if version.is_none() {
+            errors.push(
+                "version: must be the brief version reviewed, a whole number from 1".to_owned(),
+            );
+        }
+        let verdict = map
+            .get("verdict")
+            .and_then(Value::as_str)
+            .and_then(|v| v.parse::<BriefVerdict>().ok());
+        if verdict.is_none() {
+            errors.push("verdict: must be approved or changes_requested".to_owned());
+        }
+        let reviewer = map.get("reviewer").and_then(Value::as_str);
+        match reviewer.map(crate::trim_text) {
+            None => errors.push("reviewer: must be a string".to_owned()),
+            Some(r) if r.starts_with("system:") || r == LEGACY_TODO => {
+                errors.push(format!("reviewer: {r} is reserved for the Gateway"));
+            }
+            Some(_) => {}
+        }
+        let findings = match map.get("findings") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(f)) => Some(f.clone()),
+            Some(_) => {
+                errors.push("findings: must be a string or null".to_owned());
+                None
+            }
+        };
+        if !errors.is_empty() {
+            return Err(crate::validation(errors.join("; ")));
+        }
+        let (Some(version), Some(verdict), Some(reviewer)) = (version, verdict, reviewer) else {
+            unreachable!("every missing field added an error");
+        };
+        Ok(Self {
+            version,
+            verdict,
+            reviewer: reviewer.to_owned(),
+            findings,
+        })
+    }
 }
 
 /// Records a brief-review verdict on a task's current brief version, and answers the task's review state.
@@ -318,6 +418,25 @@ pub(crate) fn view(state: &State) -> Value {
             "created_at": v.created_at,
         })),
     })
+}
+
+/// Records the current brief version of a task a test inserted directly and approves it, as a reviewer would.
+#[cfg(test)]
+pub(crate) async fn approve_for_test(task: i64) {
+    let now = Utc::now();
+    let version = record(task, now).await.unwrap();
+    assert!(
+        insert(
+            task,
+            version,
+            BriefVerdict::Approved,
+            "test-reviewer",
+            None,
+            now
+        )
+        .await
+        .unwrap()
+    );
 }
 
 #[cfg(test)]
@@ -543,7 +662,7 @@ mod tests {
     }
 
     #[laravel::test(app = crate::workflow::wake_tests::app)]
-    async fn brief_review_create_ready_records_a_system_approval(_app: Application) {
+    async fn brief_review_create_ready_records_versioned_approval(_app: Application) {
         project().await;
         let task = tasks::create_ready(
             1,
@@ -557,7 +676,131 @@ mod tests {
         .unwrap();
         let ready = state(task).await.unwrap();
         assert!(ready.approved());
-        assert_eq!(ready.verdict.unwrap().reviewer, CREATE_READY);
+        let verdict = ready.verdict.unwrap();
+        assert_eq!(
+            (verdict.reviewer.as_str(), verdict.version),
+            (CREATE_READY, 1)
+        );
+        // The group entered todo with its start queued, under that approval.
+        let row = tasks::find(task).await.unwrap();
+        assert_eq!(row.status, "todo");
+        assert!(
+            crate::store::task_instance(task)
+                .await
+                .unwrap()
+                .is_some_and(|binding| binding.requested)
+        );
+        crate::lifecycle::check_start(&row, None).await.unwrap();
+
+        // Any later change to the brief is a version the system approval does not cover: the first turn needs a review.
+        sql("UPDATE tasks SET brief = brief || ' Also the docs.' WHERE id = ?1")
+            .unwrap()
+            .bind(task)
+            .statement()
+            .await
+            .unwrap();
+        assert_eq!(
+            tasks::transaction(async { record(task, Utc::now()).await })
+                .await
+                .unwrap(),
+            2
+        );
+        let edited = state(task).await.unwrap();
+        assert_eq!((edited.version, edited.verdict), (Some(2), None));
+        let refused = crate::lifecycle::check_start(&tasks::find(task).await.unwrap(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, REQUIRED);
+        assert_eq!(
+            sql("SELECT count(*) FROM task_brief_reviews WHERE task_id = ?1 AND reviewer = ?2")
+                .unwrap()
+                .bind(task)
+                .bind(CREATE_READY)
+                .scalar::<i64>()
+                .await
+                .unwrap(),
+            Some(1)
+        );
+    }
+
+    #[laravel::test(app = crate::workflow::wake_tests::app)]
+    async fn brief_review_gates_the_move_to_todo_on_the_current_version(_app: Application) {
+        project().await;
+        let brief = "**Problem:**\n- It is broken.\n\n**Expected outcome:**\n- It works.\n\n**Guardrails:**\n- Must hold: nothing else changes.";
+        let commands = json!([{"id": "tests", "type": "command", "description": "Tests pass.", "command": "cargo test"}]);
+        // Created in todo: version 1 has no verdict, so nothing is created.
+        let refused = tasks::create(&json!({"project_id": 1, "title": "t", "brief": brief, "deliverables": commands, "status": "todo"}))
+            .await
+            .unwrap_err();
+        assert_eq!((refused.status, refused.code), (409, REQUIRED));
+        let count: Option<i64> = sql("SELECT count(*) FROM tasks")
+            .unwrap()
+            .scalar()
+            .await
+            .unwrap();
+        assert_eq!(count, Some(0));
+
+        let task = create(
+            json!({"project_id": 1, "title": "t", "brief": brief, "deliverables": commands}),
+        )
+        .await;
+        let readiness = tasks::show(task).await.unwrap()["todo_readiness"].clone();
+        assert_eq!(readiness["ready"], false);
+        assert_eq!(readiness["issues"][0]["code"], REQUIRED);
+        assert_eq!(
+            tasks::update(task, &json!({"status": "todo"}))
+                .await
+                .unwrap_err()
+                .code,
+            REQUIRED
+        );
+        // Changes requested blocks the move as a missing verdict does.
+        submit(task, submission(1, BriefVerdict::ChangesRequested))
+            .await
+            .unwrap();
+        assert_eq!(
+            tasks::update(task, &json!({"status": "todo"}))
+                .await
+                .unwrap_err()
+                .code,
+            REQUIRED
+        );
+        submit(task, submission(1, BriefVerdict::Approved))
+            .await
+            .unwrap();
+        assert_eq!(
+            tasks::show(task).await.unwrap()["todo_readiness"],
+            json!({"ready": true, "issues": []})
+        );
+        let moved = tasks::update(task, &json!({"status": "todo"}))
+            .await
+            .unwrap();
+        assert_eq!(moved["status"], "todo");
+        assert!(tasks::show(task).await.unwrap()["todo_readiness"].is_null());
+    }
+
+    #[test]
+    fn brief_review_submission_refuses_reserved_reviewers_and_bad_fields() {
+        let ok = VerdictSubmission::parse(
+            &json!({"version": 2, "verdict": "approved", "reviewer": "brief-reviewer"}),
+        )
+        .unwrap();
+        assert_eq!((ok.version, ok.verdict), (2, BriefVerdict::Approved));
+        for body in [
+            json!({"version": 1, "verdict": "approved", "reviewer": "system:create_ready"}),
+            json!({"version": 1, "verdict": "approved", "reviewer": "migrated_legacy_todo"}),
+            json!({"version": 0, "verdict": "approved", "reviewer": "r"}),
+            json!({"version": 1, "verdict": "maybe", "reviewer": "r"}),
+            json!({"version": 1, "verdict": "approved"}),
+            json!({"version": 1, "verdict": "approved", "reviewer": "r", "extra": true}),
+            json!([]),
+        ] {
+            assert_eq!(
+                VerdictSubmission::parse(&body).unwrap_err().code,
+                "validation_failed",
+                "{body}"
+            );
+        }
     }
 
     #[laravel::test(app = crate::workflow::wake_tests::app)]

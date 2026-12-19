@@ -148,18 +148,27 @@ async fn task_view(r: &Row, reader: Option<Reader<'_>>) -> Result<Value, Refusal
             "position": queued,
         })
     });
+    let review = brief_review::state(r.id).await?;
     let readiness = if status == TaskStatus::Backlog {
-        Some(brief::readiness(
+        let mut readiness = brief::readiness(
             &r.brief,
             r.deliverables.as_deref(),
             &contract_subtasks(&subtasks)?,
-        ))
+        );
+        // The move to `todo` checks the approval of the current brief version last, after the brief contract.
+        if !review.approved() {
+            readiness.issues.push(brief::Issue {
+                code: brief_review::REQUIRED,
+                message: brief_review::required(r.id, &review).message,
+            });
+            readiness.ready = false;
+        }
+        Some(readiness)
     } else {
         None
     };
     let runner = runner::effective(r).await?;
     let interactive = crate::workflow::interactive_view(r).await?;
-    let review = brief_review::state(r.id).await?;
     let mut view = json!({
         "id": r.id,
         "parent_id": null,

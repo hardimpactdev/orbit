@@ -128,6 +128,11 @@ impl Extension for Tasks {
         route.patch("task:update", "/tasks/{task}", update_route);
         route.delete("task:destroy", "/tasks/{task}", destroy_route);
         route.post("task:archive", "/tasks/{task}/archive", archive_route);
+        route.post(
+            "task:brief-review",
+            "/tasks/{task}/brief-reviews",
+            brief_review_route,
+        );
         route.post("task:start", "/tasks/{task}/start", start_route);
         route.post("task:turn", "/tasks/{task}/turns", turn_route);
         route.post("task:finish", "/tasks/{task}/finish", finish_route);
@@ -655,6 +660,28 @@ async fn archive_route(
 ) -> HostResult<Json<Value>> {
     let id = tasks::task_id(&json!(task))?;
     archive::archive(&*host, id).await?;
+    Ok(data(
+        tasks::read(
+            tasks::Reader {
+                host: &*host,
+                caller: &caller,
+            },
+            id,
+        )
+        .await?,
+    ))
+}
+
+/// `task:brief-review` records a verdict on the task's current brief version and answers the task as `task:show` does.
+async fn brief_review_route(
+    RequestExtension(caller): RequestExtension<Caller>,
+    host: Inject<dyn Host>,
+    Path(task): Path<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> HostResult<Json<Value>> {
+    let id = tasks::task_id(&json!(task))?;
+    let Json(body) = body.map_err(|e| validation(e.body_text()))?;
+    brief_review::submit(id, brief_review::VerdictSubmission::parse(&body)?).await?;
     Ok(data(
         tasks::read(
             tasks::Reader {

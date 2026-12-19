@@ -586,7 +586,7 @@ async fn a_task_choice_reaches_the_next_relay_request_of_its_role_and_survives_a
             "a duplicate is the same record, same updated_at"
         );
 
-        super::move_to_todo_unqueued(&task).await;
+        super::move_to_todo_unqueued(&s, &task).await;
         let instance = started(&app, &s, project, &task).await;
         let turn = conn.last();
         assert_eq!(turn["target"]["type"], "new", "{turn}");
