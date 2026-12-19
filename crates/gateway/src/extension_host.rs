@@ -81,20 +81,25 @@ impl Resources for GatewayResources {
                     )
                 })?;
             let api = self.state.github_api.as_ref();
-            let (token, app_slug) = crate::github::token::merge_queue_token(api, &repository)
+            let unavailable = |error: crate::github::GitHubError| {
+                Refusal::new(
+                    502,
+                    "github.unavailable",
+                    format!("Could not get merge-queue access: {error}."),
+                )
+            };
+            // Every pull request of a reconciliation pass asks again: the cached token spares the App's rate limit.
+            let (token, app_slug) = crate::github::read_cache::resolve()
                 .await
-                .map_err(|error| {
-                    Refusal::new(
-                        502,
-                        "github.unavailable",
-                        format!("Could not get merge-queue access: {error}."),
-                    )
-                })?;
+                .map_err(unavailable)?
+                .merge_queue_token(api, &repository)
+                .await
+                .map_err(unavailable)?;
             Ok(GitHubQueueAccess {
                 api: api.to_owned(),
-                repository: token.repository,
+                repository: format!("{}/{}", repository.owner, repository.name),
                 app_slug,
-                token: Secret::new(token.token),
+                token: Secret::new(token),
             })
         })
     }

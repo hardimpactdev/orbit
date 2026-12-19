@@ -5,7 +5,10 @@
 //! Every reaction needs only the Tasks extension. Queue admission also needs the Factory's [`TaskMergePolicy`]: the
 //! Project's `auto_merge` and its declared dependency groups.
 
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, OnceLock},
+};
 
 use futures::future::BoxFuture;
 use orbit_extension::{
@@ -38,7 +41,7 @@ const GITHUB_ACTIONS_APP_ID: u64 = 15_368;
 const REQUIRED_CHECKS: &str = "Required checks";
 
 /// How often [`PullRequestReactions::reconcile_tick`] runs.
-pub(crate) const RECONCILE_PERIOD: std::time::Duration = std::time::Duration::from_secs(120);
+pub(crate) const RECONCILE_PERIOD: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// The Tasks-owned task merge queue: GitHub deliveries, publications and conflict reads of task pull requests, queue
 /// admission, the periodic reconciliation and the shared repairs of a red base branch.
@@ -285,11 +288,15 @@ async fn ordered(host: &dyn Host, reviews: &dyn TaskReviews, tasks: &[i64]) -> H
     Ok(())
 }
 
+/// One connection to a Project's repository. A reconciliation pass shares it, so clones share the App bot's account ID
+/// once read.
+#[derive(Clone)]
 pub(super) struct Repository {
     pub(super) github: RepositoryClient,
     pub(super) project: i64,
     pub(super) name: String,
     app_slug: String,
+    bot: Arc<OnceLock<u64>>,
 }
 
 async fn repository(host: &dyn Host, project: i64) -> HostResult<Repository> {
@@ -310,6 +317,7 @@ pub(super) async fn connected_repository(host: &dyn Host, project: i64) -> HostR
         project,
         name,
         app_slug,
+        bot: Arc::default(),
     })
 }
 
@@ -342,16 +350,13 @@ impl Repository {
     pub(super) async fn pull(&self, number: u64) -> HostResult<PullRequest> {
         let pull = self.pull_any(number).await?;
         if self.author(&pull).await? != Author::App {
-            return Err(Refusal::conflict(
-                "tasks.pr_merge.outside_author",
-                "The Orbit GitHub App did not open this pull request.",
-            ));
+            return Err(outside_author());
         }
         Ok(pull)
     }
 
-    /// Classifies the pull request's author. Only an author that looks like the App bot costs a read, to confirm the
-    /// bot's account ID.
+    /// Classifies the pull request's author. Only an author that looks like the App bot costs a read, once per
+    /// connection, to confirm the bot's account ID.
     pub(super) async fn author(&self, pull: &PullRequest) -> HostResult<Author> {
         if pull.user.kind == "User" && pull.user.id == TRUSTED_AUTHOR_ID {
             return Ok(Author::Trusted);
@@ -359,12 +364,17 @@ impl Repository {
         if !self.looks_like_app(pull) {
             return Ok(Author::Other);
         }
-        let bot = self
-            .github
-            .app_bot(&self.app_slug)
-            .await
-            .map_err(github_error)?;
-        Ok(if bot.id == pull.user.id {
+        let bot = if let Some(&bot) = self.bot.get() {
+            bot
+        } else {
+            let bot = self
+                .github
+                .app_bot(&self.app_slug)
+                .await
+                .map_err(github_error)?;
+            *self.bot.get_or_init(|| bot.id)
+        };
+        Ok(if bot == pull.user.id {
             Author::App
         } else {
             Author::Other
@@ -620,6 +630,13 @@ pub(super) fn invalid_group() -> Refusal {
     Refusal::conflict(
         "tasks.dependency_merge.invalid_group",
         "Supply the complete group of distinct tasks from one Project in dependency order.",
+    )
+}
+
+fn outside_author() -> Refusal {
+    Refusal::conflict(
+        "tasks.pr_merge.outside_author",
+        "The Orbit GitHub App did not open this pull request.",
     )
 }
 

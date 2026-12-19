@@ -167,8 +167,8 @@ async fn tasks_webhook_requires_authorship_opt_in_and_green_ci_on_the_approved_h
         let pull = pull_json(61, BRANCH);
         github.lock().unwrap().pulls.insert(61, pull.clone());
 
-        let ready = completed_check("check_run", 61, HEAD);
-        accepted(&s, "check_run", &ready, "ignored").await; // auto_merge is off
+        let ready = completed_check("check_suite", 61, HEAD);
+        accepted(&s, "check_suite", &ready, "ignored").await; // auto_merge is off
         // Every check event on the published head reads its runs and statuses once; nothing more here.
         assert_eq!(github.lock().unwrap().ci_reads, 2);
         assert_eq!(
@@ -180,15 +180,15 @@ async fn tasks_webhook_requires_authorship_opt_in_and_green_ci_on_the_approved_h
             StatusCode::OK
         );
         assert_eq!(
-            deliver(&s, "check_run", &ready, false).await.0,
+            deliver(&s, "check_suite", &ready, false).await.0,
             StatusCode::UNAUTHORIZED
         );
         accepted(&s, "push", &json!({"after": HEAD}), "ignored").await;
         // Another author's pull request costs no CI read.
         accepted(
             &s,
-            "check_run",
-            &completed_check("check_run", 44, HEAD),
+            "check_suite",
+            &completed_check("check_suite", 44, HEAD),
             "ignored",
         )
         .await;
@@ -202,7 +202,7 @@ async fn tasks_webhook_requires_authorship_opt_in_and_green_ci_on_the_approved_h
         assert_eq!(github.lock().unwrap().ci_reads, 2);
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["user"] =
             json!({"id": 19, "login": "alice", "type": "User"});
-        accepted(&s, "check_run", &ready, "ignored").await;
+        accepted(&s, "check_suite", &ready, "ignored").await;
         assert_eq!(
             admission_refusal(&s, task).await,
             "tasks.pr_merge.outside_author"
@@ -225,7 +225,7 @@ async fn tasks_webhook_requires_authorship_opt_in_and_green_ci_on_the_approved_h
         github.lock().unwrap().failing_ci = false;
         let status = json!({"state": "success", "sha": HEAD, "branches": [{"name": BRANCH}]});
         accepted(&s, "status", &status, "ignored").await;
-        accepted(&s, "check_run", &ready, "ignored").await;
+        accepted(&s, "check_suite", &ready, "ignored").await;
         assert_eq!(
             admission_refusal(&s, task).await,
             "tasks.pr_merge.failed_check"
@@ -265,8 +265,8 @@ async fn tasks_webhook_requires_authorship_opt_in_and_green_ci_on_the_approved_h
         assert_eq!(github.lock().unwrap().queued, [61]);
         assert_eq!(admission_refusal(&s, task).await, Value::Null);
         // A duplicate delivery finds the pull request queued and changes nothing.
-        let moved = completed_check("check_run", 61, MOVED);
-        accepted(&s, "check_run", &moved, "ignored").await;
+        let moved = completed_check("check_suite", 61, MOVED);
+        accepted(&s, "check_suite", &moved, "ignored").await;
         assert_eq!(operations("tasks.pr_merge").await.len(), 1);
     })
     .await;
@@ -626,8 +626,8 @@ async fn tasks_webhook_signed_default_branch_push_and_resolve_conflicts_start_on
         assert_eq!(later.1["data"]["handled"], "ignored");
         accepted(
             &s,
-            "check_run",
-            &completed_check("check_run", 61, HEAD),
+            "check_suite",
+            &completed_check("check_suite", 61, HEAD),
             "ignored",
         )
         .await;
@@ -726,8 +726,8 @@ async fn tasks_webhook_signed_default_branch_push_and_resolve_conflicts_start_on
         github.lock().unwrap().moved_green = true;
         accepted(
             &s,
-            "check_run",
-            &completed_check("check_run", 61, MOVED),
+            "check_suite",
+            &completed_check("check_suite", 61, MOVED),
             "ignored",
         )
         .await;
@@ -858,8 +858,8 @@ async fn tasks_webhook_withdraws_queued_pr_and_waits_for_a_new_checked_reviewed_
     app.scope(async || {
         let s = state(&app).await;
         let (task, instance) = feedback_task(&s, &github).await;
-        let green = completed_check("check_run", 61, HEAD);
-        accepted(&s, "check_run", &green, "scheduled").await;
+        let green = completed_check("check_suite", 61, HEAD);
+        accepted(&s, "check_suite", &green, "scheduled").await;
         let initial = operations("tasks.pr_merge").await.remove(0);
         assert_eq!(settled(&app, initial.id, task).await.status, db::Status::Succeeded);
         assert_eq!(github.lock().unwrap().queued, [61]);
@@ -879,7 +879,7 @@ async fn tasks_webhook_withdraws_queued_pr_and_waits_for_a_new_checked_reviewed_
         let brief = work[0]["brief"].as_str().unwrap();
         assert!(brief.contains(REQUEST) && brief.contains("#issuecomment-70"));
 
-        accepted(&s, "check_run", &green, "ignored").await;
+        accepted(&s, "check_suite", &green, "ignored").await;
         let queue = app.resolve::<dyn TaskMergeQueue>().await;
         let blocked = run(&app, &*queue, task, 61).await;
         assert_eq!(blocked.error_code.as_deref(), Some("tasks.pr_merge.review_required"));
@@ -892,18 +892,18 @@ async fn tasks_webhook_withdraws_queued_pr_and_waits_for_a_new_checked_reviewed_
         observe(&s, instance, "implementer", receipt(MOVED)).await;
         let check = operations("tasks.check").await.into_iter().find(|op| op.id != check.id).unwrap();
         assert_eq!(settled(&app, check.id, task).await.status, db::Status::Succeeded);
-        let moved = completed_check("check_run", 61, MOVED);
+        let moved = completed_check("check_suite", 61, MOVED);
         // Model the updated GitHub publication without an object-store or git push fixture.
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(MOVED);
         publication(task, 61, MOVED).await;
-        accepted(&s, "check_run", &moved, "ignored").await;
+        accepted(&s, "check_suite", &moved, "ignored").await;
         observe(&s, instance, "reviewer", json!({
             "commit": MOVED, "verdict": "approved", "blocking_findings": [], "title": "Fix checkout", "body": "Reviewed"
         })).await;
         assert_eq!(subtasks(&s, task).await[0]["status"], "completed");
-        accepted(&s, "check_run", &moved, "ignored").await;
+        accepted(&s, "check_suite", &moved, "ignored").await;
         github.lock().unwrap().moved_green = true;
-        accepted(&s, "check_run", &moved, "scheduled").await;
+        accepted(&s, "check_suite", &moved, "scheduled").await;
         let op = operations("tasks.pr_merge").await.into_iter().find(|op| op.id != initial.id && op.id != blocked.id).unwrap();
         assert_eq!(settled(&app, op.id, task).await.status, db::Status::Succeeded);
         assert_eq!(github.lock().unwrap().queued, [61]);
@@ -965,8 +965,8 @@ async fn task_reactions_run_once(app: &Application, s: &TestState, github: &Mock
     let reads = github.lock().unwrap().ci_reads;
     accepted(
         s,
-        "check_run",
-        &completed_check("check_run", 61, HEAD),
+        "check_suite",
+        &completed_check("check_suite", 61, HEAD),
         "ignored",
     )
     .await;
@@ -1186,7 +1186,13 @@ async fn red_ci_on_a_published_head_starts_one_round_once_every_check_settled() 
         let task = red_ci_task(&s, &github).await;
 
         // All green, then a failure while another run still works: nothing starts.
-        accepted(&s, "check_run", &check_run(HEAD, "success"), "ignored").await;
+        accepted(
+            &s,
+            "check_suite",
+            &completed_check("check_suite", 61, HEAD),
+            "ignored",
+        )
+        .await;
         github.lock().unwrap().actions = vec![
             ("lint", "completed", Some("failure")),
             ("test", "in_progress", None),
@@ -1194,12 +1200,18 @@ async fn red_ci_on_a_published_head_starts_one_round_once_every_check_settled() 
         accepted(&s, "check_run", &check_run(HEAD, "failure"), "ignored").await;
         assert!(subtasks(&s, task).await.is_empty());
 
-        // The failed run ended first and the last one passes: the green event still starts the round, once.
+        // The failed run ended first and the last one passes: the suite's completion still starts the round, once.
         github.lock().unwrap().actions = vec![
             ("lint", "completed", Some("failure")),
             ("test", "completed", Some("success")),
         ];
-        accepted(&s, "check_run", &check_run(HEAD, "success"), "scheduled").await;
+        accepted(
+            &s,
+            "check_suite",
+            &completed_check("check_suite", 61, HEAD),
+            "scheduled",
+        )
+        .await;
         for op in operations("tasks.feedback_dispatch").await {
             assert_eq!(
                 settled(&app, op.id, task).await.status,
@@ -1216,7 +1228,13 @@ async fn red_ci_on_a_published_head_starts_one_round_once_every_check_settled() 
         );
         assert_eq!(runs(&s, rpc::kind::TASK_TURN).len(), 1);
         // The same head redelivered, green or red, sends nothing again.
-        accepted(&s, "check_run", &check_run(HEAD, "success"), "ignored").await;
+        accepted(
+            &s,
+            "check_suite",
+            &completed_check("check_suite", 61, HEAD),
+            "ignored",
+        )
+        .await;
         accepted(&s, "check_run", &check_run(HEAD, "failure"), "ignored").await;
         assert_eq!(operations("tasks.feedback_dispatch").await.len(), 1);
         assert_eq!(subtasks(&s, task).await.len(), 1);
@@ -1601,10 +1619,11 @@ async fn feedback_and_green_ci_during_a_park_are_answered_and_the_round_runs_aft
             answered.expect("the /fix delivery was answered").0,
             StatusCode::ACCEPTED
         );
-        let green = completed_check("check_run", 61, HEAD);
-        let (status, body) = tokio::time::timeout(patient, deliver(&s, "check_run", &green, true))
-            .await
-            .expect("the check_run delivery was answered");
+        let green = completed_check("check_suite", 61, HEAD);
+        let (status, body) =
+            tokio::time::timeout(patient, deliver(&s, "check_suite", &green, true))
+                .await
+                .expect("the check_suite delivery was answered");
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         // Acted on in order: the green head does not merge while the round the comment opened is pending.
         assert_eq!(body["data"]["handled"], "ignored", "{body}");

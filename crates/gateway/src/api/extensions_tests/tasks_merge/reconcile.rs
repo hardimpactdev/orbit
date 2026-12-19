@@ -423,3 +423,96 @@ async fn an_unknown_mergeability_waits_for_the_next_read_and_a_conflict_dequeue_
     })
     .await;
 }
+
+/// The tick spends the App's GitHub rate limit sparingly: one token for the pass, one read of the App bot, and on a pull
+/// request whose CI still runs only its own read and its CI, never a conflict read or a second read for admission.
+#[tokio::test]
+async fn a_tick_reads_each_pending_task_pull_request_once_and_mints_and_reads_the_bot_once() {
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        let project = auto_merge_project(&s).await;
+        let mut tasks = Vec::new();
+        for number in [81, 82, 83] {
+            let branch = format!("task-{number}-d3b88a7cb0954fe7adfe94c539c4aec2");
+            let (task, _) = task(project, &branch, SERVING_NODE).await;
+            publication(task, number, PENDING).await;
+            let mut pull = pull_json(number, &branch);
+            pull["head"]["sha"] = json!(PENDING);
+            github.lock().unwrap().pulls.insert(number, pull);
+            tasks.push(task);
+        }
+        requests(&github);
+
+        let per_pull = |number: u64| {
+            [
+                format!("GET /repos/acme/probe-project/pulls/{number}"),
+                format!("GET /repos/acme/probe-project/commits/{PENDING}/check-runs"),
+                format!("GET /repos/acme/probe-project/commits/{PENDING}/status"),
+            ]
+        };
+        let pass = |first: bool| {
+            let mut expected = Vec::new();
+            if first {
+                expected.push("GET /repos/acme/probe-project/installation".to_owned());
+                expected.push("POST /app/installations/5/access_tokens".to_owned());
+            }
+            for (index, number) in [81, 82, 83].into_iter().enumerate() {
+                let mut reads = per_pull(number).to_vec();
+                if index == 0 {
+                    reads.push("GET /users/orbit-acme[bot]".to_owned());
+                }
+                expected.extend(reads);
+            }
+            expected.push("GET /repos/acme/probe-project/pulls".to_owned());
+            expected
+        };
+        tick().await;
+        let mut first = requests(&github);
+        first.sort();
+        let mut expected = pass(true);
+        expected.sort();
+        assert_eq!(first, expected, "the first pass");
+        for &task in &tasks {
+            assert_eq!(
+                admission_refusal(&s, task).await,
+                "tasks.pr_merge.ci_not_green"
+            );
+        }
+        // The next pass reuses the cached token.
+        tick().await;
+        let mut second = requests(&github);
+        second.sort();
+        let mut expected = pass(false);
+        expected.sort();
+        assert_eq!(second, expected, "the second pass");
+
+        // Merge-queue access is cached: asking again mints nothing.
+        let host = app.resolve::<dyn Host>().await;
+        let access = host.github_queue_access(project).await.unwrap();
+        assert_eq!(access.token.expose(), TOKEN);
+        assert_eq!(access.app_slug, "orbit-acme");
+        assert_eq!(access.repository, "acme/probe-project");
+        assert!(requests(&github).is_empty());
+
+        // A passing job reads nothing; a failed one still does, and so does its suite.
+        let job = |conclusion: &str| {
+            json!({"action": "completed", "check_run": {
+                "head_sha": PENDING, "conclusion": conclusion, "pull_requests": [{"number": 81}]
+            }})
+        };
+        for conclusion in ["success", "skipped", "neutral"] {
+            assert_eq!(handled(&s, "check_run", &job(conclusion)).await, "ignored");
+        }
+        assert!(requests(&github).is_empty());
+        handled(&s, "check_run", &job("failure")).await;
+        assert!(!requests(&github).is_empty());
+        let suite = json!({"action": "completed", "check_suite": {
+            "head_sha": PENDING, "conclusion": "success", "pull_requests": [{"number": 81}]
+        }});
+        handled(&s, "check_suite", &suite).await;
+        assert!(!requests(&github).is_empty());
+    })
+    .await;
+}

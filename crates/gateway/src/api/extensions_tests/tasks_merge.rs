@@ -77,6 +77,8 @@ struct GitHub {
     logs: BTreeMap<&'static str, Result<String, u16>>,
     /// GitHub fails each read of [`BASE`]'s check runs while set.
     base_fails: bool,
+    /// Every request GitHub answered, as `METHOD /path`.
+    requests: Vec<String>,
 }
 
 type MockGitHub = Arc<Mutex<GitHub>>;
@@ -128,6 +130,10 @@ fn merge_app_with(
             }),
         )
         .route("/repositories/1/actions/jobs/{job}/logs", get(job_log))
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&github),
+            record_request,
+        ))
         .with_state(github);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -144,6 +150,21 @@ fn merge_app_with(
     crate::app::testing_mcp_from(builder.with_envs(
         reviewers.map(|value| (orbit_extension::task_merge::TRUSTED_REVIEWERS_ENV, value)),
     ))
+}
+
+async fn record_request(
+    State(github): State<MockGitHub>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let line = format!("{} {}", request.method(), request.uri().path());
+    github.lock().unwrap().requests.push(line);
+    next.run(request).await
+}
+
+/// The requests GitHub answered since the last call.
+fn requests(github: &MockGitHub) -> Vec<String> {
+    std::mem::take(&mut github.lock().unwrap().requests)
 }
 
 fn app_auth(headers: &HeaderMap) {
