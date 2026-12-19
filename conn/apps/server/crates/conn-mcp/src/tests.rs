@@ -1587,6 +1587,127 @@ async fn send_to_user_echoes_the_message_to_a_live_thread_caller() {
     );
 }
 
+/// A brief proposal for `propose_orbit_task_brief`, with `subtasks` subtasks.
+fn brief_proposal_args(subtasks: usize) -> Value {
+    json!({
+        "contract_version": 1,
+        "project": {"id": 78, "slug": "orbit"},
+        "repo": "hardimpactdev/orbit",
+        "base_ref": "main",
+        "base_commit": "adc09b33a9de0c95ed4b6efb506a56494ee1a947",
+        "title": "Brief proposal tool",
+        "problem": ["No tool proposes a brief."],
+        "expected_outcome": ["A non-writing proposal tool."],
+        "guardrails": [{"kind": "must_hold", "text": "Zero Hub requests."}],
+        "proof": null,
+        "subtasks": (0..subtasks).map(|i| json!({
+            "title": format!("Subtask {i}"),
+            "slice": "One slice",
+            // A proposed command is only described: the tool never runs it.
+            "deliverables": [{"type": "command", "id": "tests", "description": "Run tests",
+                              "command": "touch /tmp/conn-brief-proposal-must-not-run"}]
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// `propose_orbit_task_brief` checks a proposal and returns it whole, and writes nothing: no Hub request (the
+/// handler holds no Hub client or call context), no task id, no engine change, no command run.
+#[tokio::test(flavor = "current_thread")]
+async fn brief_proposal_tool_checks_and_returns_without_writing() {
+    use conn_contract::brief_proposal::{
+        BRIEF_PROPOSAL_TOOL, ORBIT_TASK_BRIEF_PROPOSAL_KEY, OrbitTaskBriefProposal,
+    };
+    let f = fixture("brief-proposal");
+    let marker = std::path::Path::new("/tmp/conn-brief-proposal-must-not-run");
+    let _ = std::fs::remove_file(marker);
+    let mut swamp = Client::open(&f.service, client(true)).await;
+    let live = launch_as_swamp(&mut swamp, "Live", "hang", "approval-required", "plan").await;
+
+    for caller in [agent_of(&f, &live), client(false), client(true)] {
+        let mut c = Client::open(&f.service, caller).await;
+        let ready = c.ok(BRIEF_PROPOSAL_TOOL, brief_proposal_args(2)).await;
+        let proposal = &ready[ORBIT_TASK_BRIEF_PROPOSAL_KEY];
+        assert_eq!(proposal["readiness"], json!({"ready": true, "issues": []}));
+        assert_eq!(
+            proposal["base_commit"],
+            "adc09b33a9de0c95ed4b6efb506a56494ee1a947"
+        );
+        assert_eq!(proposal["subtasks"][1]["deliverables"][0]["directory"], ".");
+        assert!(OrbitTaskBriefProposal::parse(proposal).is_ok());
+        for key in ["orbitTask", "taskId", "threadId", "data"] {
+            assert!(ready.get(key).is_none(), "{key}");
+            assert!(proposal.get(key).is_none(), "{key}");
+        }
+
+        // An incomplete proposal is still shown, and says honestly that it is not ready.
+        for (subtasks, code) in [(0, "tasks.no_subtasks"), (1, "tasks.one_subtask")] {
+            let draft = c
+                .ok(BRIEF_PROPOSAL_TOOL, brief_proposal_args(subtasks))
+                .await;
+            let readiness = &draft[ORBIT_TASK_BRIEF_PROPOSAL_KEY]["readiness"];
+            assert_eq!(readiness["ready"], false);
+            assert_eq!(readiness["issues"][0]["code"], code);
+            assert!(draft["message"].as_str().unwrap().contains("Not ready"));
+        }
+
+        // A malformed proposal is refused with every field it gets wrong.
+        let mut bad = brief_proposal_args(2);
+        bad["base_commit"] = json!("adc09b33");
+        bad["project"]["slug"] = json!("Not A Slug");
+        let (code, message) = c.failure(BRIEF_PROPOSAL_TOOL, bad).await;
+        assert_eq!(code, "invalid_request");
+        assert!(
+            message.contains("base_commit") && message.contains("project.slug"),
+            "{message}"
+        );
+        // A proposal cannot bring its own readiness or a task id.
+        for extra in ["readiness", "id"] {
+            let mut args = brief_proposal_args(2);
+            args[extra] = json!({"ready": true, "issues": []});
+            let (code, message) = rpc_error(&mut c, BRIEF_PROPOSAL_TOOL, args).await;
+            assert_eq!(code, -32602, "{message}");
+        }
+    }
+
+    // The full result compacts to the whole proposal, never to a task.
+    let mut agent = Client::open(&f.service, agent_of(&f, &live)).await;
+    let reply = agent
+        .request(
+            "tools/call",
+            json!({"name": BRIEF_PROPOSAL_TOOL, "arguments": brief_proposal_args(2)}),
+        )
+        .await;
+    let compact = conn_contract::tool_output::compact_t3_mcp_tool_output(
+        "mcp__conn__propose_orbit_task_brief",
+        &reply["result"],
+    )
+    .unwrap();
+    assert_eq!(
+        compact[ORBIT_TASK_BRIEF_PROPOSAL_KEY],
+        reply["result"]["structuredContent"][ORBIT_TASK_BRIEF_PROPOSAL_KEY]
+    );
+    assert!(!compact.contains_key("orbitTask"));
+
+    // On an engine with no live thread to move it, the calls leave the engine exactly as it was.
+    let quiet = fixture("brief-proposal-quiet");
+    let before = quiet.service.config.engine.shell_snapshot().await.unwrap();
+    for caller in [client(false), client(true)] {
+        let mut c = Client::open(&quiet.service, caller).await;
+        c.ok(BRIEF_PROPOSAL_TOOL, brief_proposal_args(2)).await;
+        c.failure(
+            BRIEF_PROPOSAL_TOOL,
+            json!({"contract_version": 1, "project": {"id": 0, "slug": "x"},
+            "repo": "a/b", "base_ref": "main", "base_commit": "x", "title": "t"}),
+        )
+        .await;
+    }
+    assert_eq!(
+        quiet.service.config.engine.shell_snapshot().await.unwrap(),
+        before
+    );
+    assert!(!marker.exists(), "a proposed command ran");
+}
+
 /// Waits until the thread's provider turn runs, so its session is live.
 async fn until_provider_turn(f: &Fixture, thread_id: &str) {
     for _ in 0..200 {

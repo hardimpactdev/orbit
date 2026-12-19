@@ -49,6 +49,18 @@ python3 swamp/proof/runner/runner.py slice --families gateway,operation,node,dat
 
 A read-only API step uses GET, HEAD, or OPTIONS and expects `request: none`. Run write methods and MCP proofs on a disposable clone. A failed assertion in `act` stops the case before it sends another request.
 
+After each batch's reset and setup, immediately before its cases, the runner attests the fleet. It hashes
+`/proc/<MainPID>/exe` of `orbit-gateway.service` and of `orbit-agent.service` on each participating app node, compares
+them with the staged builds, and records every node's active roles. Each case receipt's `proof` holds that evidence, the
+case's deterministic fixture digest (its expanded definition, batch setup and runner inputs) and the run's identity. The
+verdict JSON lists the selected cases' digests. A stale binary or unobservable evidence, such as `MainPID` 0, leaves the
+batch's cases `unrun` with cause `infrastructure`.
+
+`case ID --negative` first runs the positive case as a control, or reads a control receipt passed with `--control`. It
+runs the negative candidate only when a new attestation matches the control: the same fixture digest, participating
+nodes, role placement and running binaries. Without that match the candidate is refused as `unrun` with cause
+`infrastructure`. That outcome is never a product regression and never a passing negative proof.
+
 Cases whose live topology prerequisites cannot be met inside the 3-guest inner clone carry `pending: <reason>` and are
 reported in plans and verdict JSON without failing a run.
 

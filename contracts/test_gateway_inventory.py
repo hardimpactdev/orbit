@@ -421,8 +421,8 @@ class RealTree(unittest.TestCase):
         self.assertEqual([p for p in problems if not p.startswith("caller")], [])
         c = inventory["counts"]
         self.assertEqual((c["documented"], c["paths"], c["extension"], c["defined_in_rust"], c["historical"]),
-                         (338, 251, 84, 6, 46))
-        self.assertEqual(c["swamp_exercised"], 338)
+                         (339, 252, 85, 6, 46))
+        self.assertEqual(c["swamp_exercised"], 339)
         gaps = sorted(h["id"] for h in inventory["historical"] if h["gap"])
         # 2D-7 removed Station's thread title upload, the last caller of an unserved id.
         self.assertEqual(gaps, [])
@@ -445,7 +445,7 @@ class RealTree(unittest.TestCase):
         self.assertEqual(problems, [])
         k = inventory["counts"]["callers"]
         self.assertEqual((k["shipped_ids"], k["conn_ids"], k["orbit_ids"], k["orbit_local_ids"], k["test_only_ids"],
-                          k["allowlist_arms"]), (55, 51, 4, 2, 0, 46))
+                          k["allowlist_arms"]), (61, 57, 4, 2, 0, 46))
         self.assertEqual(k["unserved"], {"retirement-candidate": 0, "deferred": 0, "repair": 0, "test-only": 0})
         self.assertEqual(k["unserved_historical_gap"], 0)
         self.assertIsNone(k["non_calls"].get("inactive"))
@@ -461,7 +461,7 @@ class RealTree(unittest.TestCase):
                          ["conn-environment-unregister", "operation-cancel"])
         # 8B-1a: annotation:resolve-target has no in-tree client until Commander (8D) and Annotator (8F) call it.
         self.assertEqual(ops["annotation-resolve-target"]["use"]["in_tree"], "none")
-        self.assertEqual(k["no_in_tree_client_ids"], 281)
+        self.assertEqual(k["no_in_tree_client_ids"], 276)
         # Every served id without an in-tree client is still reachable outside the tree, and says so.
         for o in ops.values():
             if o["use"]["in_tree"] == "none":

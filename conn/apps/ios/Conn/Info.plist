@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>Conn</string>
+	<string>Commander</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -25,6 +25,7 @@
 			<string>com.nckrtl.conn.ios</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
+				<string>orbit</string>
 				<string>conn</string>
 			</array>
 		</dict>
@@ -39,11 +40,11 @@
 		<true/>
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Conn connects to your conn-server on the local network.</string>
+	<string>Commander connects to your Agent Station on the local network.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Conn records your voice to dictate messages.</string>
+	<string>Commander records your voice to dictate messages.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>Conn uses speech recognition on this device to turn your dictation into text.</string>
+	<string>Commander uses speech recognition on this device to turn your dictation into text.</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

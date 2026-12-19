@@ -7,6 +7,7 @@
 //! ephemeral `url` from plan digests and logs, and reports [`StationIdentity::digest`] in
 //! [`crate::state::NodeState::station`].
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::net::IpAddr;
 
@@ -225,6 +226,77 @@ impl StationPin {
         self.identity.validate()?;
         validate_url(&self.url).map_err(str::to_owned)?;
         Ok(())
+    }
+}
+
+/// What a Technician observed about its host Station and the Conn Servers of its running Instances, reported in
+/// [`crate::state::NodeState::station_observation`]. Carries release IDs and states only: never a download URL, a
+/// session token or an error message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StationObservation {
+    /// The state of the host install under `<runtime_root>/conn-server`.
+    pub install: StationInstall,
+    /// The release ID `<runtime_root>/conn-server/current` names when that release is complete: the archive SHA-256
+    /// of a pinned release, or the semver or commit ID of an embedded or earlier-layout one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<String>,
+    /// The last Station reconciliation outcome of each running development Instance's Conn Server, by Instance ID.
+    /// An Instance the Technician has not reconciled since it started, or that stopped, has no entry.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub instances: BTreeMap<u64, InstanceStation>,
+}
+
+/// The state of the host Station install.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StationInstall {
+    /// No Station is installed: `<runtime_root>/conn-server/current` does not exist.
+    Missing,
+    /// `current` exists but is not a link to a complete release folder.
+    Corrupt,
+    /// A complete release is active, but it is not the verified release persisted in `<state>/station.json` (or
+    /// none is persisted).
+    Mismatched,
+    /// The verified persisted release is installed, complete and active.
+    Current,
+    /// The install could not be read (for example a permission or I/O error).
+    Unavailable,
+    /// A state this build does not know, from a newer Technician.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The last Station reconciliation outcome of one running Instance's Conn Server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstanceStation {
+    pub state: InstanceStationState,
+    /// The host release ID the reconciliation compared the Conn Server against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+/// How one running Instance's Conn Server stands against the host's active Station.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InstanceStationState {
+    /// Runs the host's active Station (already, or after an idle restart).
+    Current,
+    /// Runs an older Station; the restart waits for its active turns to finish.
+    DeferredBusy,
+    /// Runs an older Station; the active-turn probe failed, so the restart waits (fail-closed).
+    DeferredProbeFailed,
+    /// Reconciling it failed (for example the idle restart or its health check failed).
+    Failed,
+    /// A state this build does not know, from a newer Technician.
+    #[serde(other)]
+    Unknown,
+}
+
+impl InstanceStationState {
+    /// Whether the Conn Server still waits for a restart onto the host's active Station.
+    #[must_use]
+    pub fn is_deferred(self) -> bool {
+        matches!(self, Self::DeferredBusy | Self::DeferredProbeFailed)
     }
 }
 

@@ -2,6 +2,10 @@
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 
+use crate::brief_proposal::{
+    MAX_BRIEF_PROPOSAL_BYTES, ORBIT_TASK_BRIEF_PROPOSAL_KEY, OrbitTaskBriefProposal,
+};
+
 include!("tool-output-constants.rs");
 // packages/shared/src/toolOutput.ts:25-31 (private constants).
 const MAX_PARSED_BYTES: usize = 16_384;
@@ -14,6 +18,11 @@ const MAX_ENVELOPE_NODES: usize = 128;
 // packages/shared/src/mcpApp.ts:16-19 (private constants).
 const MAX_DOMAINS: usize = 32;
 const MAX_RESOURCE_URI_LENGTH: usize = 4096;
+/// The JSON text a result may hold while its `orbitTaskBriefProposal` is read: four times the proposal's own ceiling,
+/// room for the result's envelope and for the escaping of a result quoted as text inside another (Antigravity's
+/// stdout). Only a result over this budget, or a proposal over [`MAX_BRIEF_PROPOSAL_BYTES`], loses its proposal, and
+/// then it loses it whole: a proposal is kept entire or not at all, never cut.
+const MAX_PROPOSAL_PARSED_BYTES: usize = 4 * MAX_BRIEF_PROPOSAL_BYTES;
 
 pub fn resolve_t3_mcp_tool_id(name: &str) -> Option<&str> {
     let name = js_trim(name);
@@ -117,11 +126,23 @@ pub fn resolve_t3_mcp_tool_id(name: &str) -> Option<&str> {
         .max_by_key(|tool| tool.len())
 }
 
-#[derive(Default)]
 struct Budget {
     bytes: usize,
     nodes: usize,
     exceeded: bool,
+    /// The most JSON text the envelope may parse.
+    limit: usize,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            bytes: 0,
+            nodes: 0,
+            exceeded: false,
+            limit: MAX_PARSED_BYTES,
+        }
+    }
 }
 
 struct Envelope {
@@ -148,7 +169,7 @@ fn read(
     match value {
         Value::String(text) => {
             budget.bytes = budget.bytes.saturating_add(text.len());
-            if budget.bytes > MAX_PARSED_BYTES {
+            if budget.bytes > budget.limit {
                 budget.exceeded = true;
                 return empty();
             }
@@ -252,6 +273,10 @@ fn compact_metadata(data: &Value) -> Map<String, Value> {
     {
         output.insert("sentMessage".into(), json!(s));
     }
+    // Taken out again, checked and kept whole by `compact_dynamic_tool_output`.
+    if let Some(proposal) = data.get(ORBIT_TASK_BRIEF_PROPOSAL_KEY) {
+        output.insert(ORBIT_TASK_BRIEF_PROPOSAL_KEY.into(), proposal.clone());
+    }
     if let Some(task) = data.get("data").and_then(read_orbit_task_row) {
         output.insert("orbitTask".into(), task);
     }
@@ -304,6 +329,16 @@ pub fn compact_dynamic_tool_output(value: &Value) -> Option<Map<String, Value>> 
     } else {
         result.data.unwrap_or_default()
     };
+    // A proposal is exempt from the metadata cap below: it is kept whole, under its own ceiling, or dropped whole when
+    // it is not a valid proposal. A failed result keeps none.
+    let proposal = output.remove(ORBIT_TASK_BRIEF_PROPOSAL_KEY);
+    let proposal = if result.failed {
+        None
+    } else if budget.exceeded {
+        read_brief_proposal(value)
+    } else {
+        proposal.and_then(|p| OrbitTaskBriefProposal::parse(&p).ok())
+    };
     if result.failed {
         output.insert("isError".into(), json!(true));
     }
@@ -325,7 +360,28 @@ pub fn compact_dynamic_tool_output(value: &Value) -> Option<Map<String, Value>> 
     if oversized(&output) {
         output.remove(MCP_APP_OUTPUT_KEY);
     }
+    if let Some(proposal) = proposal {
+        output.insert(ORBIT_TASK_BRIEF_PROPOSAL_KEY.into(), proposal.to_value());
+    }
     (!output.is_empty()).then_some(output)
+}
+
+/// The `orbitTaskBriefProposal` a successful result carries, in any envelope a result has (structured content, JSON
+/// text, content blocks, a compact result), read with [`MAX_PROPOSAL_PARSED_BYTES`] of text instead of the generic
+/// budget. `None` for a failed result, a result over that budget, text that only quotes a proposal, or a proposal the
+/// contract refuses ([`OrbitTaskBriefProposal::parse`]).
+#[must_use]
+pub fn read_brief_proposal(value: &Value) -> Option<OrbitTaskBriefProposal> {
+    let mut budget = Budget {
+        limit: MAX_PROPOSAL_PARSED_BYTES,
+        ..Budget::default()
+    };
+    let raw = |value: &Value| value.as_object().cloned().unwrap_or_default();
+    let result = read(value, &mut budget, 0, raw);
+    if result.failed || budget.exceeded {
+        return None;
+    }
+    OrbitTaskBriefProposal::parse(result.data?.get(ORBIT_TASK_BRIEF_PROPOSAL_KEY)?).ok()
 }
 
 /// The task row fields an Orbit task card reads (T3's `ORBIT_TASK_CARD_FIELDS`).
@@ -343,8 +399,49 @@ const ORBIT_TASK_CARD_FIELDS: [&str; 11] = [
     "last_activity_at",
 ];
 
+/// A task row with `subtask_counts` derived from its `subtasks` when the row carries none.
+///
+/// Hub `task:create` returns `subtasks` without precomputed counts. The counts follow
+/// `conn-orbit`'s `normalise_omega_task`: every row adds to `total`, `running` and `reviewing`
+/// both count as running, and an empty array yields zero counts. Explicit counts are kept.
+#[must_use]
+pub fn with_subtask_counts(row: &Value) -> Cow<'_, Value> {
+    let Some(subtasks) = row
+        .as_object()
+        .filter(|object| !object.contains_key("subtask_counts"))
+        .and_then(|object| object.get("subtasks"))
+        .and_then(Value::as_array)
+    else {
+        return Cow::Borrowed(row);
+    };
+    let (mut total, mut todo, mut running, mut completed, mut failed, mut cancelled) =
+        (0_i64, 0_i64, 0_i64, 0_i64, 0_i64, 0_i64);
+    for subtask in subtasks {
+        total += 1;
+        match subtask.get("status").and_then(Value::as_str) {
+            Some("todo") => todo += 1,
+            Some("running" | "reviewing") => running += 1,
+            Some("completed") => completed += 1,
+            Some("failed") => failed += 1,
+            Some("cancelled") => cancelled += 1,
+            _ => {}
+        }
+    }
+    let mut row = row.clone();
+    row["subtask_counts"] = json!({
+        "total": total,
+        "todo": todo,
+        "running": running,
+        "completed": completed,
+        "failed": failed,
+        "cancelled": cancelled,
+    });
+    Cow::Owned(row)
+}
+
 /// `readOrbitTaskRow`: an Orbit task-create result's task row, cut to the card's fields.
 fn read_orbit_task_row(row: &Value) -> Option<Value> {
+    let row = with_subtask_counts(row);
     let object = row.as_object()?;
     let safe_id = object
         .get("id")
@@ -592,6 +689,242 @@ pub fn mcp_app_reference(name: &str, output: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Hub `task:create` row: `subtasks`, no `subtask_counts`.
+    fn hub_row(subtasks: Value) -> Value {
+        json!({
+            "id": 6120,
+            "parent_id": null,
+            "project": { "id": 78, "slug": "orbit", "name": "Orbit", "code": "ORB" },
+            "instance_id": null,
+            "start_waiting": null,
+            "title": "Receipt counts",
+            "brief": "a long brief the card never shows",
+            "status": "backlog",
+            "mode": "automatic",
+            "pull_request": null,
+            "needs_attention": false,
+            "attention": null,
+            "deliverables": null,
+            "subtasks": subtasks,
+            "todo_readiness": null,
+            "created_at": "2026-12-18T09:00:00+00:00",
+            "updated_at": "2026-12-18T09:00:00+00:00",
+        })
+    }
+
+    fn mixed_subtasks() -> Value {
+        json!([
+            { "id": 1, "position": 0, "status": "todo" },
+            { "id": 2, "position": 1, "status": "running" },
+            { "id": 3, "position": 2, "status": "reviewing" },
+            { "id": 4, "position": 3, "status": "completed" },
+            { "id": 5, "position": 4, "status": "failed" },
+            { "id": 6, "position": 5, "status": "cancelled" },
+            { "id": 7, "position": 6, "status": "backlog" },
+        ])
+    }
+
+    const MIXED_COUNTS: &str =
+        r#"{"total":7,"todo":1,"running":2,"completed":1,"failed":1,"cancelled":1}"#;
+    const ZERO_COUNTS: &str =
+        r#"{"total":0,"todo":0,"running":0,"completed":0,"failed":0,"cancelled":0}"#;
+
+    fn counts(text: &str) -> Value {
+        serde_json::from_str(text).expect("counts")
+    }
+
+    #[test]
+    fn hub_task_create_receipts_derive_counts_before_the_cut() {
+        for (subtasks, expected) in [(json!([]), ZERO_COUNTS), (mixed_subtasks(), MIXED_COUNTS)] {
+            let body = json!({ "data": hub_row(subtasks) });
+            for raw in [
+                body.clone(),
+                json!({ "structuredContent": body.clone() }),
+                json!([{ "type": "text", "text": body.to_string() }]),
+            ] {
+                let compact = compact_dynamic_tool_output(&raw).expect("compact receipt");
+                let task = &compact["orbitTask"];
+                assert_eq!(task["subtask_counts"], counts(expected), "{raw}");
+                assert_eq!(task["id"], 6120);
+                let keys: Vec<_> = task.as_object().expect("row").keys().cloned().collect();
+                assert!(
+                    keys.iter()
+                        .all(|key| ORBIT_TASK_CARD_FIELDS.contains(&key.as_str())),
+                    "{keys:?}"
+                );
+                assert!(task.get("subtasks").is_none() && task.get("brief").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_counts_win_and_failures_or_quotes_make_no_task() {
+        let mut row = hub_row(mixed_subtasks());
+        row["subtask_counts"] = json!({ "total": 9 });
+        let compact = compact_dynamic_tool_output(&json!({ "data": row })).expect("compact");
+        assert_eq!(
+            compact["orbitTask"]["subtask_counts"],
+            json!({ "total": 9 })
+        );
+
+        let body = json!({ "data": hub_row(mixed_subtasks()) });
+        let failed = json!({ "isError": true, "structuredContent": body });
+        // The compact receipt keeps the failure flag, so every reader still rejects it.
+        let compact = compact_dynamic_tool_output(&failed).expect("compact failure");
+        assert_eq!(compact.get("isError"), Some(&json!(true)));
+        let quoted = json!([{ "type": "text", "text": format!("Created {body}") }]);
+        assert!(compact_dynamic_tool_output(&quoted).is_none());
+
+        // A row with neither counts nor subtasks still makes no task.
+        let mut bare = hub_row(json!([]));
+        bare.as_object_mut().expect("row").remove("subtasks");
+        assert!(compact_dynamic_tool_output(&json!({ "data": bare })).is_none());
+    }
+
+    /// A proposal with `subtasks` subtasks, each slice `slice` characters long.
+    fn brief_proposal(subtasks: usize, slice: usize) -> Value {
+        json!({
+            "contract_version": 1,
+            "project": {"id": 78, "slug": "orbit"},
+            "repo": "hardimpactdev/orbit",
+            "base_ref": "main",
+            "base_commit": "adc09b33a9de0c95ed4b6efb506a56494ee1a947",
+            "title": "Brief proposal compaction",
+            "problem": ["Compaction drops proposals."],
+            "expected_outcome": ["Proposals survive compaction whole."],
+            "guardrails": [{"kind": "must_hold", "text": "Never truncate a proposal."}],
+            "subtasks": (0..subtasks).map(|i| json!({
+                "title": format!("Subtask {i}"),
+                "slice": "s".repeat(slice),
+                "deliverables": [{"type": "command", "id": "tests", "description": "Run tests", "command": "cargo test"}]
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    /// The envelopes a Station result reaches compaction in.
+    fn envelopes(body: &Value) -> Vec<Value> {
+        let text = body.to_string();
+        vec![
+            body.clone(),
+            json!(text.clone()),
+            json!({"content": [{"type": "text", "text": text}], "structuredContent": body, "isError": false}),
+            json!([{"type": "text", "text": text}]),
+            json!({"content": [{"type": "text", "text": text}]}),
+            json!({"output": format!("Command output:\n{TERMINAL_OUTPUT_MARKER}{}", json!({"structuredContent": body}))}),
+        ]
+    }
+
+    #[test]
+    fn brief_proposal_round_trips_through_compaction_in_every_envelope() {
+        // Small, over the 8 KiB metadata cap, and over the 16 KiB parse budget as text.
+        for (subtasks, slice) in [(2, 10), (2, 5_000), (20, 1_500)] {
+            let proposal = OrbitTaskBriefProposal::parse(&brief_proposal(subtasks, slice))
+                .expect("valid proposal");
+            let body = json!({
+                ORBIT_TASK_BRIEF_PROPOSAL_KEY: proposal.to_value(),
+                "message": "Proposed; nothing was created in Hub.",
+            });
+            for raw in envelopes(&body) {
+                let compact = compact_dynamic_tool_output(&raw)
+                    .unwrap_or_else(|| panic!("{subtasks}x{slice}: no compact output"));
+                assert_eq!(
+                    compact.get(ORBIT_TASK_BRIEF_PROPOSAL_KEY),
+                    Some(&proposal.to_value()),
+                    "{subtasks}x{slice}"
+                );
+                // Never a task: the compact result carries no task, task id or failure.
+                for key in ["orbitTask", "taskId", "isError", "message"] {
+                    assert!(compact.get(key).is_none(), "{key}");
+                }
+                assert_eq!(read_brief_proposal(&raw).as_ref(), Some(&proposal));
+                // A compact result replays: compacting it again reads the same proposal.
+                let again = compact_dynamic_tool_output(&Value::Object(compact.clone()));
+                assert_eq!(again, Some(compact));
+            }
+        }
+    }
+
+    #[test]
+    fn brief_proposal_keeps_other_metadata_and_its_ceiling() {
+        // The proposal does not crowd out the metadata the generic cap keeps.
+        let proposal = OrbitTaskBriefProposal::parse(&brief_proposal(2, 5_000)).expect("valid");
+        let body =
+            json!({ORBIT_TASK_BRIEF_PROPOSAL_KEY: proposal.to_value(), "threadId": "thread-1"});
+        let compact = compact_dynamic_tool_output(&body).expect("compact");
+        assert_eq!(compact["threadId"], "thread-1");
+        assert_eq!(compact[ORBIT_TASK_BRIEF_PROPOSAL_KEY], proposal.to_value());
+
+        // Over the proposal ceiling: refused whole by the contract, never kept cut down.
+        let oversized = brief_proposal(50, 1_500);
+        assert!(OrbitTaskBriefProposal::parse(&oversized).is_err());
+        for raw in envelopes(&json!({ORBIT_TASK_BRIEF_PROPOSAL_KEY: oversized})) {
+            assert!(
+                compact_dynamic_tool_output(&raw)
+                    .is_none_or(|c| !c.contains_key(ORBIT_TASK_BRIEF_PROPOSAL_KEY))
+            );
+            assert!(read_brief_proposal(&raw).is_none());
+        }
+        // An envelope over the proposal text budget holds no proposal either.
+        let padded = json!([{"type": "text", "text": json!({
+            ORBIT_TASK_BRIEF_PROPOSAL_KEY: proposal.to_value(),
+            "padding": "p".repeat(MAX_PROPOSAL_PARSED_BYTES),
+        }).to_string()}]);
+        assert!(read_brief_proposal(&padded).is_none());
+        // A malformed proposal is not kept.
+        let mut malformed = proposal.to_value();
+        malformed["base_commit"] = json!("adc09b33");
+        assert!(
+            compact_dynamic_tool_output(&json!({ORBIT_TASK_BRIEF_PROPOSAL_KEY: malformed}))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn brief_proposal_failed_or_quoted_output_keeps_none() {
+        let proposal = OrbitTaskBriefProposal::parse(&brief_proposal(2, 10)).expect("valid");
+        let body = json!({ORBIT_TASK_BRIEF_PROPOSAL_KEY: proposal.to_value()});
+        for failed in [
+            json!({"isError": true, "structuredContent": body}),
+            json!([{"type": "text", "text": body.to_string()}, {"type": "text", "text": "{\"isError\":true}"}]),
+            json!({"error": "boom", ORBIT_TASK_BRIEF_PROPOSAL_KEY: proposal.to_value()}),
+        ] {
+            assert_eq!(
+                compact_dynamic_tool_output(&failed),
+                Some(Map::from_iter([("isError".to_owned(), json!(true))])),
+                "{failed}"
+            );
+            assert!(read_brief_proposal(&failed).is_none());
+        }
+        let quoted = json!([{"type": "text", "text": format!("Proposed {body}")}]);
+        assert!(compact_dynamic_tool_output(&quoted).is_none());
+        assert!(read_brief_proposal(&quoted).is_none());
+        // A proposal is never read as a task, nor a task row as a proposal.
+        let compact =
+            compact_dynamic_tool_output(&json!({"data": hub_row(json!([]))})).expect("task");
+        assert!(!compact.contains_key(ORBIT_TASK_BRIEF_PROPOSAL_KEY));
+        assert!(compact.contains_key("orbitTask"));
+    }
+
+    #[test]
+    fn brief_proposal_tool_resolves_by_its_own_name() {
+        use crate::brief_proposal::BRIEF_PROPOSAL_TOOL;
+        for name in [
+            "mcp__conn__propose_orbit_task_brief",
+            "conn.propose_orbit_task_brief",
+            "propose_orbit_task_brief",
+        ] {
+            assert_eq!(
+                resolve_t3_mcp_tool_id(name),
+                Some(BRIEF_PROPOSAL_TOOL),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            resolve_t3_mcp_tool_id("mcp__orbit__propose_orbit_task_brief"),
+            None
+        );
+    }
 
     #[test]
     fn compact_conn_mcp_output_keeps_metadata_and_a_recording_id() {

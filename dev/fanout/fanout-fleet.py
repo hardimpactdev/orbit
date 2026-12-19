@@ -14,7 +14,16 @@ holds the inner fleet), where `incus` reaches the inner guests. API requests run
                           one full node.converge of every app node (POST /nodes/converge with `full`), so every role runs
                           with the current agent's steps and settings. Exits 1 when the Operation fails. orbit-base.sh
                           refresh runs it after join.
-  fanout-fleet.py check   one line per node: online, agent, roles. Exits 1 when a node is offline or a role is not active.
+  fanout-fleet.py check   one line per node: online, agent, roles, then the running-binary attestation. Exits 1 when a node
+                          is offline, a role is not active, or the attestation fails.
+  fanout-fleet.py attest [--json] [node...]
+                          running-binary attestation: the SHA-256 of /proc/<MainPID>/exe of orbit-gateway.service in the
+                          gateway guest against its staged /opt/orbit-runtime/current/bin/orbit-gateway, and of
+                          orbit-agent.service on each participating node (every app node by default) against the Gateway's
+                          /opt/orbit-agent/current/bin/orbit-agent. A matching VERSION or `current` symlink proves nothing
+                          about the process that runs. Exits 0 when every process runs its expected binary, 10 when one runs
+                          a stale binary, 12 when the evidence is unobservable (MainPID 0, no /proc/<pid>/exe, no staged
+                          binary): an infrastructure failure, never a product result. --json prints the evidence as JSON.
 
 The nodes, addresses and roles are the inner fleet's (dev/fanout/README.md): app-dev with app-dev, database and websocket;
 app-prod with app-prod. Their Instance containers use the node's own proxy (its HTTP_PROXY) as `instance_proxy`.
@@ -28,6 +37,11 @@ import time
 API = "http://10.232.2.11:8080/api/v1"
 GATEWAY = "gateway"
 AGENT = "/opt/orbit-agent"
+RUNTIME = "/opt/orbit-runtime"
+GATEWAY_UNIT = "orbit-gateway.service"
+AGENT_UNIT = "orbit-agent.service"
+EXIT_STALE = 10
+EXIT_UNOBSERVABLE = 12
 NODES = {
     "app-dev": {"host": "10.232.2.12", "roles": ["app-dev", "database", "websocket"]},
     "app-prod": {"host": "10.232.2.13", "roles": ["app-prod"]},
@@ -134,14 +148,17 @@ def settle(name):
     """Waits until no Operation runs on the node (its own, or a converge of several nodes): one a stopped join left
     behind holds the node, and the Gateway refuses node:add and node:role:add while it runs (operation.target_busy). Its
     outcome does not matter; join checks the node's state afterwards."""
+    waited = False
     for scope in (name, "*"):
         status, res = api("GET", f"/operations?status=running&node={scope}&limit=50")
         if status != 200 or not isinstance(res, dict) or not isinstance(res.get("data"), list):
             _, summary = api_error_summary(res)
             sys.exit(f"{name}: GET /operations answered {status}: {summary}")
         for op in res["data"]:
+            waited = True
             say(f"{name}: waiting for the running {op['kind']} {op['id']}")
             follow(op["id"], ROLE_WAIT, f"{name} earlier {op['kind']}", must_succeed=False)
+    return waited
 
 
 def has_user(name, user):
@@ -217,15 +234,90 @@ def agent_of(name):
     return version, digest
 
 
-def agent_current(name):
+def staged_digest(name, path):
+    """The SHA-256 of a staged binary in a guest, or None when it cannot be read."""
+    r = guest(name, "sha256sum", path, check=False)
+    fields = r.stdout.split() if r.returncode == 0 else []
+    return fields[0] if fields and len(fields[0]) == 64 else None
+
+
+def running_binary(name, unit):
+    """The binary a unit's main process executes in a guest: {"pid", "digest", "problem"}. The digest is the SHA-256 of
+    /proc/<MainPID>/exe, which is the file the process runs even after `current` flipped or the file was replaced. A
+    MainPID of 0 (the unit is not running) or an unreadable exe leaves digest None and names the problem."""
+    r = guest(name, "systemctl", "show", "-p", "MainPID", "--value", unit, check=False)
+    raw = r.stdout.strip() if r.returncode == 0 else ""
+    if not raw.isdigit():
+        return {"pid": None, "digest": None, "problem": f"systemctl show -p MainPID {unit} failed: "
+                f"{(r.stderr or r.stdout).strip() or f'exit {r.returncode}'}"}
+    pid = int(raw)
+    if pid == 0:
+        return {"pid": 0, "digest": None, "problem": f"{unit} has MainPID 0 (no running process)"}
+    digest = staged_digest(name, f"/proc/{pid}/exe")
+    if digest is None:
+        return {"pid": pid, "digest": None, "problem": f"cannot hash /proc/{pid}/exe of {unit}"}
+    return {"pid": pid, "digest": digest, "problem": None}
+
+
+def attest(nodes=None):
+    """Running-binary attestation of the Hub and each participating Technician. Returns (exit code, evidence)."""
+    gateway_expected = staged_digest(GATEWAY, f"{RUNTIME}/current/bin/orbit-gateway")
+    agent_expected = staged_digest(GATEWAY, f"{AGENT}/current/bin/orbit-agent")
+    targets = [(GATEWAY, "hub", GATEWAY_UNIT, gateway_expected, f"{RUNTIME}/current/bin/orbit-gateway")]
+    targets += [(name, "technician", AGENT_UNIT, agent_expected, f"{AGENT}/current/bin/orbit-agent")
+                for name in (nodes or list(NODES))]
+    processes = []
+    for name, role, unit, expected, staged in targets:
+        running = running_binary(name, unit)
+        if expected is None:
+            status, problem = "unobservable", f"no staged {staged} in {GATEWAY} to compare with"
+        elif running["digest"] is None:
+            status, problem = "unobservable", running["problem"]
+        elif running["digest"] != expected:
+            status, problem = "stale", f"runs {running['digest']}, expected {expected}"
+        else:
+            status, problem = "ok", None
+        processes.append({"guest": name, "role": role, "unit": unit, "pid": running["pid"],
+                          "running_sha256": running["digest"], "expected_sha256": expected,
+                          "status": status, "problem": problem})
+    statuses = {p["status"] for p in processes}
+    if "unobservable" in statuses:
+        code, failure = EXIT_UNOBSERVABLE, "infrastructure: running-binary evidence unobservable"
+    elif "stale" in statuses:
+        code, failure = EXIT_STALE, "infrastructure: a running process executes a stale binary"
+    else:
+        code, failure = 0, None
+    return code, {"ok": code == 0, "failure": failure, "processes": processes}
+
+
+def attest_lines(evidence):
+    for p in evidence["processes"]:
+        tag = {"ok": "ok  ", "stale": "FAIL", "unobservable": "INFRA"}[p["status"]]
+        what = f"{p['guest']:<9} {p['unit']}"
+        if p["status"] == "ok":
+            yield f"{tag}  {what} pid {p['pid']} runs {p['running_sha256'][:12]} (staged)"
+        elif p["status"] == "stale":
+            yield (f"{tag}  {what} pid {p['pid']} runs a stale binary {p['running_sha256'][:12]}, staged "
+                   f"{p['expected_sha256'][:12]} (the symlink or VERSION may match; restart the unit)")
+        else:
+            yield f"{tag} {what}: {p['problem']}: infrastructure failure, not a product result"
+
+
+def agent_current(name, gateway):
     """Puts the Gateway's agent on the node: a new version next to the old one, `current` flipped, the unit restarted
     when already installed (a fresh unjoined guest gets the unit during node:add)."""
-    version, digest = agent_of(GATEWAY)
+    version, digest = gateway
     if not version:
         sys.exit(f"the inner gateway has no {AGENT}/current/bin/orbit-agent (orbit-runtime-refresh makes it)")
     have, have_digest = agent_of(name)
     if have_digest == digest:
-        return False
+        # `current` matches, but the unit may still run the binary it started with: restart a stale running agent.
+        running = running_binary(name, AGENT_UNIT)
+        if running["digest"] is None or running["digest"] == digest:
+            return False
+        guest(name, "systemctl", "restart", AGENT_UNIT)
+        say(f"{name}: {AGENT_UNIT} ran {running['digest'][:12]} beside current {version}; restarted")
+        return True
     binary = subprocess.run(["incus", "file", "pull", f"{GATEWAY}{AGENT}/current/bin/orbit-agent", "-"],
                             capture_output=True, check=True).stdout
     if sha256(binary) != digest:
@@ -242,15 +334,16 @@ def agent_current(name):
 
 def agents():
     """The Gateway's agent on every node, and every node online with it."""
+    gateway = agent_of(GATEWAY)
     for name in NODES:
         if node(name) is None:
             sys.exit(f"{name}: unknown to the inner Gateway; join the fleet first (fanout-fleet.py join)")
-        if agent_current(name):
+        if agent_current(name, gateway):
             time.sleep(3)
         n = wait_online(name, ONLINE_WAIT)
         if not n or not n.get("online"):
             sys.exit(f"{name}: not online with the new agent after {ONLINE_WAIT}s")
-    return check()
+    return check(gateway)
 
 
 def converge():
@@ -263,14 +356,29 @@ def converge():
     return check()
 
 
+def role_states(n):
+    return {r["role"]: r["status"] for r in (n or {}).get("roles", [])}
+
+
 def join():
+    gateway = agent_of(GATEWAY)
+    healthy = {}
     for name, spec in NODES.items():
         # The Gateway's agent first: node:add and the online wait need its heartbeat, and the Gateway's NATS permissions
         # refuse the subjects an older agent publishes on, so an older agent never comes online.
-        if agent_current(name):
+        switched = agent_current(name, gateway)
+        if switched:
             time.sleep(3)
-        settle(name)
+        # Even an online node can be held by an interrupted join or fleet converge.
+        if settle(name):
+            healthy.clear()
         n = node(name)
+        if not switched and n and n.get("online"):
+            states = role_states(n)
+            if all(states.get(role) == "active" for role in spec["roles"]):
+                healthy[name] = n
+                continue
+        healthy.clear()  # Repairs can outlast earlier nodes' heartbeats.
         if n is None:
             add(name)
         else:
@@ -284,7 +392,7 @@ def join():
         n = wait_online(name, ONLINE_WAIT)
         if not n or not n.get("online"):
             sys.exit(f"{name}: not online after the join")
-        states = {r["role"]: r["status"] for r in n.get("roles", [])}
+        states = role_states(n)
         for role in spec["roles"]:
             if states.get(role) == "active":
                 continue
@@ -293,32 +401,50 @@ def join():
                 sys.exit(f"{name}: node:role:add {role} answered {status}: {res}")
             say(f"{name}: node:role:add {role} (was {states.get(role, 'absent')})")
             follow(res["data"]["id"], ROLE_WAIT, f"{name} role {role}")
-    return check()
+    return check(gateway, healthy)
 
 
-def check():
+def check(gateway=None, healthy=None):
     failed = False
-    gw_version, gw_digest = agent_of(GATEWAY)
+    gw_version, gw_digest = gateway or agent_of(GATEWAY)
     for name, spec in NODES.items():
-        n = wait_online(name, ONLINE_WAIT)
+        n = (healthy or {}).get(name) or wait_online(name, ONLINE_WAIT)
         version, digest = agent_of(name)
-        states = {r["role"]: r["status"] for r in (n or {}).get("roles", [])}
+        states = role_states(n)
         wanted = {role: states.get(role, "absent") for role in spec["roles"]}
         ok = bool(n and n.get("online")) and all(s == "active" for s in wanted.values())
         failed |= not ok
         agent = version or "none"
         if digest != gw_digest:
             agent += f" (the Gateway has {gw_version})"
+            ok = False
+            failed = True
         roles = " ".join(f"{role}={state}" for role, state in wanted.items())
         online = "online" if n and n.get("online") else ("offline" if n else "unknown to the Gateway")
         print(f"{'ok  ' if ok else 'FAIL'}  {name:<9} {online}, agent {agent}, roles {roles}")
-    return 1 if failed else 0
+    code, evidence = attest()
+    for line in attest_lines(evidence):
+        print(line)
+    return 1 if failed or code else 0
 
 
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
-    if mode not in ("join", "agents", "converge", "check"):
-        sys.exit("usage: fanout-fleet.py join|agents|converge|check")
+    if mode not in ("join", "agents", "converge", "check", "attest"):
+        sys.exit("usage: fanout-fleet.py join|agents|converge|check|attest [--json] [node...]")
+    if mode == "attest":
+        args = sys.argv[2:]
+        as_json = "--json" in args
+        names = [a for a in args if a != "--json"]
+        unknown = [n for n in names if n not in NODES]
+        if unknown:
+            sys.exit(f"attest: unknown node {' '.join(unknown)} (known: {' '.join(NODES)})")
+        code, evidence = attest(names or None)
+        if as_json:
+            print(json.dumps(evidence, sort_keys=True))
+        for line in attest_lines(evidence):
+            print(line, file=sys.stderr if as_json else sys.stdout)
+        sys.exit(code)
     if mode == "join":
         sys.exit(join())
     if mode == "agents":

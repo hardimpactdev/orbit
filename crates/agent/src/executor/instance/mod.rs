@@ -31,6 +31,7 @@ mod environment;
 mod fleet;
 pub(crate) mod github;
 pub(super) mod incus;
+pub(crate) use incus::running_since;
 mod machine;
 pub(super) mod mail;
 mod nested;
@@ -310,22 +311,18 @@ pub(super) fn reconcile_project_after_runtime(
                     name,
                     id,
                     unit_migrated && !model_restarted,
-                )?;
-                let station_restarted = match station_outcome {
-                    conn::StationReconcileOutcome::Restarted => {
-                        ctx.deferred_stations.remove(project, name);
-                        true
-                    }
-                    conn::StationReconcileOutcome::Deferred => {
-                        ctx.deferred_stations.insert(project, name);
-                        false
-                    }
-                    conn::StationReconcileOutcome::UpToDate
-                    | conn::StationReconcileOutcome::NotRunning => {
-                        ctx.deferred_stations.remove(project, name);
-                        false
-                    }
-                };
+                );
+                conn::record_station_outcome(
+                    &ctx.deferred_stations,
+                    project,
+                    name,
+                    station_outcome.as_ref().map_err(String::as_str),
+                    conn::container_run(project, name),
+                );
+                let station_restarted = matches!(
+                    station_outcome?,
+                    conn::StationReconcileOutcome::Restarted { .. }
+                );
                 any_station_restarted |= station_restarted;
                 let restarted = model_restarted || station_restarted;
                 if !restarted && !available.is_empty() {
@@ -341,7 +338,7 @@ pub(super) fn reconcile_project_after_runtime(
                 Ok(())
             }
             "Stopped" => {
-                ctx.deferred_stations.remove(project, name);
+                ctx.deferred_stations.forget(project, name);
                 rebind::sync_model_env(ctx, project, name)?;
                 let _ = conn::migrate_stopped_unit(s, project, name)?;
                 Ok(())
@@ -765,6 +762,11 @@ fn own_machine_id(project: &str, name: &str) -> Result<(), String> {
 /// (Orbit's `unshift`): Incus copies them as they are on disk but drops the copy's record of the map, so the first start
 /// would shift them again from the wrong base. A failed unshift deletes the copy, as in Orbit.
 fn start_container(project: &str, name: &str, unshift: Option<(&str, &str)>) -> Result<(), String> {
+    unshift_start(project, name, unshift)?;
+    wait_systemd(project, name)
+}
+
+fn unshift_start(project: &str, name: &str, unshift: Option<(&str, &str)>) -> Result<(), String> {
     if incus::instance(project, name)?.is_some_and(|c| c.status != "Running") {
         incus::mask_wait_online(project, name)?;
     }
@@ -819,7 +821,7 @@ fn start_container(project: &str, name: &str, unshift: Option<(&str, &str)>) -> 
         }
         return Err(e);
     }
-    wait_systemd(project, name)
+    Ok(())
 }
 
 /// Whether `systemctl is-system-running --wait` reported a booted systemd ready for unit control.
@@ -1170,6 +1172,28 @@ fn check_selection(s: &Settings, selection: &instances::Selection) -> Result<(),
     }
 }
 
+/// Returns whether config changed and whether the container was running.
+fn record_selection_config(
+    s: &Settings,
+    project: &str,
+    name: &str,
+    selection: &instances::Selection,
+) -> Result<(bool, bool), ActionError> {
+    check_selection(s, selection)?;
+    let present =
+        incus::instance(project, name)?.ok_or_else(|| format!("container {name} not found"))?;
+    let changed = orbit_incus::config_ensure(&orbit_incus::ConfigRequest {
+        socket: None,
+        project: project.into(),
+        instance: name.into(),
+        config: instances::selection_config(s, selection),
+        timeout_ms: 60_000,
+    })
+    .map_err(incus::incus_error)?
+        > 0;
+    Ok((changed, present.status == "Running"))
+}
+
 /// Records `selection` on container `name`: its Incus configuration, which names the minors and gives every Incus
 /// session and lifecycle step their `PATH`, and its runtime environment files for systemd units and login shells. A
 /// running container's systemd reloads when its environment changed. Answers whether anything changed.
@@ -1180,18 +1204,20 @@ pub(crate) fn record_selection(
     name: &str,
     selection: &instances::Selection,
 ) -> Result<bool, ActionError> {
-    check_selection(s, selection)?;
-    let present =
-        incus::instance(project, name)?.ok_or_else(|| format!("container {name} not found"))?;
-    let mut changed = orbit_incus::config_ensure(&orbit_incus::ConfigRequest {
-        socket: None,
-        project: project.into(),
-        instance: name.into(),
-        config: instances::selection_config(s, selection),
-        timeout_ms: 60_000,
-    })
-    .map_err(incus::incus_error)?
-        > 0;
+    let (changed, running) = record_selection_config(s, project, name, selection)?;
+    let published = publish_selection(s, flavor, project, name, selection, running)?;
+    Ok(changed || published)
+}
+
+fn publish_selection(
+    s: &Settings,
+    flavor: Flavor,
+    project: &str,
+    name: &str,
+    selection: &instances::Selection,
+    running: bool,
+) -> Result<bool, ActionError> {
+    let mut changed = false;
     let gateway = bridge_gateway(s)?;
     let pkg_cache =
         flavor == Flavor::Development && dev_pkg_cache(s, &orbit_incus::Local::default(), project)?;
@@ -1208,7 +1234,7 @@ pub(crate) fn record_selection(
             systemd |= path.contains("/systemd/system.conf.d/");
         }
     }
-    if systemd && present.status == "Running" {
+    if systemd && running {
         incus::exec(project, name, 30, &["systemctl", "daemon-reload"])?;
     }
     Ok(changed)
@@ -1572,6 +1598,8 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     power_forget(ctx, p.instance_id)?;
     mail::forget(&s.state, p.instance_id).map_err(|e| format!("remove mail state: {e}"))?;
     transfer::forget_import_state(&s.state, p.instance_id);
+    // The Instance no longer runs a Conn Server to report or sweep.
+    ctx.deferred_stations.forget(&project, &name);
     Ok(json!({
         "container": name,
         "removed": existed,

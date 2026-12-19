@@ -10,7 +10,10 @@ It reads `cargo metadata --locked` for each workspace, so a stale lockfile fails
    `contracts/`;
 4. a product crate (Orbit or Conn) that uses an export-only contract crate (the offline OpenAPI
    exporter) or resolves an export-only feature (the wire types' JSON Schemas): no runtime build
-   carries the schema tooling.
+   carries the schema tooling;
+5. any workspace crate that takes a non-dev (`[dependencies]` or `[build-dependencies]`) dependency
+   on a shipped Orbit binary crate (`orbit-gateway`, `orbit-agent`, `orbit-dns`): binaries stay
+   decoupled so release-selection graphs stay narrow, and shared code lives in a library crate.
 
 Usage: python3 contracts/check_boundaries.py [--offline] [--root DIR]
 Exit status 0 when the boundary holds, 1 with one line per violation otherwise.
@@ -41,6 +44,8 @@ RETIRED_SOURCES = {
 EXPORT_ONLY = {"orbit-gateway-openapi"}
 # Contract features only the exporter enables: product graphs resolve these crates without them.
 EXPORT_FEATURES = {"orbit-gateway-operations": {"schema"}}
+# Independent Orbit release binaries: no workspace crate may depend on them in normal or build deps.
+SHIPPED_BINARIES = {"orbit-gateway", "orbit-agent", "orbit-dns"}
 
 
 def project_of(root: Path, manifest: Path) -> str:
@@ -90,6 +95,11 @@ def violations(root: Path, manifest: str, data: dict) -> list[str]:
                 found.append(f"{where}: {own} reaches into {target} ({path}); share it through contracts/")
             if own != "contracts" and dependency["name"] in EXPORT_ONLY:
                 found.append(f"{where}: {dependency['name']} is export-only (contracts/ builds it, no product)")
+            if dependency.get("kind") != "dev" and dependency["name"] in SHIPPED_BINARIES:
+                found.append(
+                    f"{where}: non-dev dependency on shipped binary crate `{dependency['name']}` is forbidden; "
+                    f"extract shared code into a library crate"
+                )
     if project_of(root, root / manifest) != "contracts":
         # Resolved features, so one enabled through another path dependency is refused too.
         names = {package.get("id"): package["name"] for package in data["packages"]}

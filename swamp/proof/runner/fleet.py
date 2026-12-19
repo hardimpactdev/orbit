@@ -22,6 +22,11 @@ TERMINAL_STATUSES = ('succeeded', 'failed', 'cancelled')
 READY_SECONDS = 120
 OPERATION_SECONDS = 180
 INNER_POOL = 'inner'
+GATEWAY_UNIT = 'orbit-gateway.service'
+AGENT_UNIT = 'orbit-agent.service'
+GATEWAY_STAGED = '/opt/orbit-runtime/current/bin/orbit-gateway'
+AGENT_STAGED = '/opt/orbit-agent/current/bin/orbit-agent'
+SHA256 = re.compile(r'[0-9a-f]{64}')
 READ_METHODS = frozenset({'GET', 'HEAD', 'OPTIONS'})
 # Orbit `GET`s that change state: a session mint, the GitHub App manifest callback and an installation token mint.
 MUTATING_GETS = (
@@ -477,6 +482,96 @@ class Fleet:
                 raise FleetError(f'node.role_add {name} {role} ended {op.get("status")}: {op.get("error") or reply.get("operation_error")}')
         show = self.api({'method': 'GET', 'path': f'/api/v1/nodes/{name}'})
         return (show.get('body') or {}).get('data') if isinstance(show.get('body'), dict) else data
+
+    def staged_digest(self, node, path):
+        """The SHA-256 of a file in a guest, or None when it cannot be read."""
+        done = self.sh(node, 'sha256sum ' + shlex.quote(path), timeout=30, read=True)
+        fields = done.stdout.split() if done.returncode == 0 else []
+        return fields[0] if fields and SHA256.fullmatch(fields[0]) else None
+
+    def running_binary(self, node, unit):
+        """What a unit's main process executes: {'pid', 'digest', 'problem'}.
+
+        The digest is the SHA-256 of /proc/<MainPID>/exe: the file the process runs, even after `current` flipped or
+        the file on disk was replaced. A MainPID of 0 (no running process) or an unreadable exe is unobservable.
+        """
+        done = self.sh(node, 'systemctl show -p MainPID --value ' + shlex.quote(unit), timeout=30, read=True)
+        raw = done.stdout.strip() if done.returncode == 0 else ''
+        if not raw.isdigit():
+            detail = (done.stderr or done.stdout or '').strip() or f'exit {done.returncode}'
+            return {'pid': None, 'digest': None, 'problem': f'systemctl show -p MainPID {unit} on {node} failed: {detail[-200:]}'}
+        pid = int(raw)
+        if pid == 0:
+            return {'pid': 0, 'digest': None, 'problem': f'{unit} on {node} has MainPID 0 (no running process)'}
+        digest = self.staged_digest(node, f'/proc/{pid}/exe')
+        if digest is None:
+            return {'pid': pid, 'digest': None, 'problem': f'cannot hash /proc/{pid}/exe of {unit} on {node}'}
+        return {'pid': pid, 'digest': digest, 'problem': None}
+
+    def attest_placement(self):
+        """Running-binary and role-placement evidence of the inner fleet, taken immediately before cases run.
+
+        Hashes /proc/<MainPID>/exe of the Hub (orbit-gateway.service in `gateway`) against the staged
+        orbit-runtime build, and of orbit-agent.service on each participating node (every app guest the Gateway
+        lists with an agent, as `dev/fanout/fanout-fleet.py attest` does) against the agent build the Gateway stages. Records the active roles of every node.
+        A stale binary or any unobservable evidence leaves `ok` false with an infrastructure `failure`.
+        """
+        problems = []
+        roles, participating = {}, []
+        try:
+            reply = self.api({'method': 'GET', 'path': '/api/v1/nodes', 'query': {'limit': 200}}, timeout=30)
+            listed = dot_at(reply.get('body'), 'data')
+            if reply['status'] != 200 or not isinstance(listed, list):
+                raise FleetError(f'node list HTTP {reply["status"]}')
+        except FleetError as error:
+            listed = None
+            problems.append(f'role placement unobservable: {error}')
+        for node in listed or []:
+            if not isinstance(node, dict) or not isinstance(node.get('name'), str):
+                problems.append('role placement unobservable: a node record has no name')
+                continue
+            name = node['name']
+            roles[name] = sorted(item.get('role') for item in node.get('roles') or []
+                                 if isinstance(item, dict) and item.get('status') == 'active' and isinstance(item.get('role'), str))
+            if name in self.nodes and name != 'gateway' and (node.get('agent') or {}).get('state') != 'agentless':
+                participating.append(name)
+                if not node.get('online'):
+                    problems.append(f'participating node {name} is offline')
+        participating.sort()
+
+        targets = [('gateway', 'hub', GATEWAY_UNIT, GATEWAY_STAGED)]
+        targets += [(name, 'technician', AGENT_UNIT, AGENT_STAGED) for name in participating]
+        expected = {staged: self.staged_digest('gateway', staged) for staged in (GATEWAY_STAGED, AGENT_STAGED)}
+        processes = []
+        for node, kind, unit, staged in targets:
+            running = self.running_binary(node, unit)
+            want = expected[staged]
+            if want is None:
+                status, problem = 'unobservable', f'no staged {staged} in gateway to compare with'
+            elif running['digest'] is None:
+                status, problem = 'unobservable', running['problem']
+            elif running['digest'] != want:
+                status, problem = 'stale', f'{unit} on {node} runs {running["digest"]}, staged {want}'
+            else:
+                status, problem = 'ok', None
+            processes.append({'node': node, 'kind': kind, 'unit': unit, 'pid': running['pid'],
+                              'running_sha256': running['digest'], 'expected_sha256': want,
+                              'status': status, 'problem': problem})
+        statuses = {p['status'] for p in processes}
+        if problems or 'unobservable' in statuses:
+            failure = 'running-binary or role-placement evidence unobservable'
+        elif 'stale' in statuses:
+            failure = 'a running process executes a stale binary'
+        else:
+            failure = None
+        return {
+            'ok': failure is None,
+            'failure': failure,
+            'problems': problems + [p['problem'] for p in processes if p['problem']],
+            'processes': processes,
+            'participating': participating,
+            'roles': dict(sorted(roles.items())),
+        }
 
     def fingerprint(self):
         status = self.api({'method': 'GET', 'path': '/api/v1/gateway/status'}).get('body', {}).get('data')

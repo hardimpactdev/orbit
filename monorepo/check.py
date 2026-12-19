@@ -11,6 +11,8 @@
     python3 monorepo/check.py typescript      # contracts/typescript/check.sh with its pinned Bun and Node 24
 
 With no selector, `plan` and `run` use the commits since `main` plus uncommitted changes.
+`run` exits 0 when every check passed, 1 when an executed check failed and 2 on a setup, infrastructure or
+usage failure; a check failure wins when both occur. `--report` is written in every case, early failures included.
 
 Each product keeps its own workspaces, toolchains and commands. The selection comes from
 tools/ci-plan, the planner CI uses, so a local plan and CI's plan never disagree; this file turns
@@ -35,6 +37,16 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+if __name__ == "__main__":
+    def _uncaught(kind, value, traceback):
+        # An uncaught error (an import or a module-level read included) is a setup failure, exit 2, never
+        # Python's default 1, which the exit-code contract reserves for a failed check.
+        sys.__excepthook__(kind, value, traceback)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(2)
+    sys.excepthook = _uncaught
 
 ROOT = Path(__file__).resolve().parent.parent
 IMPORT = json.loads((ROOT / "monorepo/import.json").read_text())
@@ -393,57 +405,129 @@ def missing_tool(s: Step, argv: list[str] | None = None) -> str:
     return "" if shutil.which(program, path={**os.environ, **s.env}.get("PATH")) else program
 
 
+# The exit-code contract of `run` (and of monorepo/task-check.sh, which forwards it):
+#   0  every check passed;
+#   1  a check failed: a step ran and its program exited non-zero;
+#   2  setup, infrastructure or usage: a missing tool, a lockfile the run changed, no executed step, an
+#      empty or unreadable range, a planning error, a step that could not start, or an unwritable report.
+# When both classes occur, a check failure wins (exit 1): no setup fix makes a failed check pass, and the report
+# still lists every setup failure.
+EXIT_PASSED, EXIT_CHECK, EXIT_SETUP = 0, 1, 2
+STATUS = {EXIT_PASSED: "passed", EXIT_CHECK: "check_failure", EXIT_SETUP: "setup_failure"}
+
+
+def outcome(results: list[dict]) -> int:
+    failures = {r.get("failure") for r in results if r["result"] == "failed"}
+    if "check" in failures:
+        return EXIT_CHECK
+    return EXIT_SETUP if failures else EXIT_PASSED
+
+
+def setup_failure(group: str, step: str, **extra) -> dict:
+    return {"group": group, "step": step, "result": "failed", "failure": "setup", **extra}
+
+
+def report_head() -> str | None:
+    try:
+        return git("rev-parse", "--verify", "--quiet", "HEAD").strip() or None
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def write_report(report: str | None, results: list[dict]) -> int:
+    """The run's exit code; with `report`, also the JSON report: HEAD, the overall status and exit code, the
+    failure counts by class and every step's result. An unwritable report is a setup failure."""
+    code = outcome(results)
+    if not report:
+        return code
+    document = {
+        "head": report_head(),
+        "status": STATUS[code],
+        "exit_code": code,
+        "failures": {kind: sum(r["result"] == "failed" and r.get("failure") == kind for r in results)
+                     for kind in ("check", "setup")},
+        "steps": results,
+    }
+    try:
+        Path(report).write_text(json.dumps(document, indent=2) + "\n")
+    except OSError as error:
+        print(f"FAIL  cannot write the report {report}: {error.strerror or error}")
+        return code if code == EXIT_CHECK else EXIT_SETUP
+    return code
+
+
 def run_steps(steps: list[Step], report: str | None, strict: bool = False) -> int:
     """`strict` (task checks): a missing tool fails its step, a platform or live step is reported as
-    inapplicable (never as passed), and a run with no step or no executed step fails."""
+    inapplicable (never as passed), and a run with no step or no executed step fails. The exit code follows
+    the contract above; each result carries `failure` ("check", "setup" or None) and, when its program ran,
+    `exit_code`, the program's own status (negative: the signal that ended it)."""
     results = []
     if strict and not steps:
         print("FAIL  the selection has no check step")
-        return 1
+        results.append(setup_failure("task-check", "selection", message="the selection has no check step"))
+        return write_report(report, results)
     lock_before = {p: digest(p) for p in LOCKFILES}
     for s in steps:
         name = f"[{s.group}] {s.label}"
+        base = {"group": s.group, "step": s.label}
         if s.needs:
             if not strict:
                 print(f"SKIP  {name}: needs {s.needs}", flush=True)
-                results.append({"group": s.group, "step": s.label, "result": "skipped", "needs": s.needs})
+                results.append({**base, "result": "skipped", "failure": None, "needs": s.needs})
             elif s.kind in ("platform", "live"):
                 print(f"INAPPLICABLE ({s.kind})  {name}: needs {s.needs}", flush=True)
-                results.append({"group": s.group, "step": s.label, "result": "inapplicable", "kind": s.kind,
-                                "needs": s.needs})
+                results.append({**base, "result": "inapplicable", "failure": None, "kind": s.kind, "needs": s.needs})
             else:
                 print(f"FAIL  {name}: missing {s.needs}", flush=True)
-                results.append({"group": s.group, "step": s.label, "result": "failed", "missing": s.needs})
+                results.append(setup_failure(s.group, s.label, missing=s.needs))
             continue
         argv = s.strict_argv if strict and s.strict_argv else s.argv
         if strict and (program := missing_tool(s, argv)):
             print(f"FAIL  {name}: missing {program}", flush=True)
-            results.append({"group": s.group, "step": s.label, "result": "failed", "missing": program})
+            results.append(setup_failure(s.group, s.label, missing=program))
             continue
         print(f"RUN   {name}: (cd {s.cwd} && {' '.join(argv)})", flush=True)
         start = time.monotonic()
-        rc = subprocess.run(argv, cwd=ROOT / s.cwd, env={**os.environ, **s.env}).returncode
+        try:
+            rc = subprocess.run(argv, cwd=ROOT / s.cwd, env={**os.environ, **s.env}).returncode
+        except OSError as error:
+            # The program never started (not found, not executable, no such folder): nothing was checked.
+            secs = round(time.monotonic() - start, 1)
+            print(f"FAIL  {name}: cannot start {argv[0]}: {error.strerror or error}", flush=True)
+            results.append(setup_failure(s.group, s.label, seconds=secs, exit_code=None,
+                                         message=f"cannot start {argv[0]}: {error.strerror or error}"))
+            continue
         secs = round(time.monotonic() - start, 1)
-        print(f"{'PASS' if rc == 0 else 'FAIL'}  {name} in {secs}s", flush=True)
-        results.append({"group": s.group, "step": s.label, "result": "passed" if rc == 0 else "failed", "seconds": secs})
+        print(f"{'PASS' if rc == 0 else 'FAIL'}  {name} in {secs}s (exit {rc})", flush=True)
+        results.append({**base, "result": "passed" if rc == 0 else "failed", "failure": None if rc == 0 else "check",
+                        "seconds": secs, "exit_code": rc})
     changed = [p for p in LOCKFILES if digest(p) != lock_before[p]]
     if changed:
         print(f"FAIL  lockfiles changed during the run: {', '.join(changed)}")
-        results.append({"group": "lockfiles", "step": "unchanged", "result": "failed", "files": changed})
+        results.append(setup_failure("lockfiles", "unchanged", files=changed))
     failed = [r for r in results if r["result"] == "failed"]
     if strict:
         passed = sum(r["result"] == "passed" for r in results)
         inapplicable = sum(r["result"] == "inapplicable" for r in results)
         if not passed and not failed:
             print("FAIL  no check step ran: every selected step is inapplicable here")
-            results.append({"group": "task-check", "step": "executed", "result": "failed"})
+            results.append(setup_failure("task-check", "executed", message="no check step ran"))
             failed = [results[-1]]
-        print(f"\n{passed} passed, {inapplicable} inapplicable (platform or live), {len(failed)} failed")
+        checks = sum(r["failure"] == "check" for r in failed)
+        print(f"\n{passed} passed, {inapplicable} inapplicable (platform or live), {len(failed)} failed"
+              f" ({checks} check, {len(failed) - checks} setup)")
     else:
         print(f"\n{len(results) - len(failed)} of {len(results)} steps passed or skipped; {len(failed)} failed")
-    if report:
-        Path(report).write_text(json.dumps({"head": git("rev-parse", "HEAD").strip(), "steps": results}, indent=2) + "\n")
-    return 1 if failed else 0
+    code = write_report(report, results)
+    if code:
+        print(f"exit {code}: {STATUS[code].replace('_', ' ')}")
+    return code
+
+
+def early_failure(report: str | None, stage: str, message: str) -> int:
+    """A setup failure before any step: printed, and reported as the run's only result."""
+    print(f"FAIL  {message}")
+    return write_report(report, [setup_failure("task-check", stage, message=message)])
 
 
 def digest(rel: str) -> str:
@@ -699,7 +783,7 @@ def main() -> int:
         g.add_argument("--paths", nargs="+")
         g.add_argument("--worktree", action="store_true", help="uncommitted changes only")
         if name == "run":
-            p.add_argument("--report", help="write step results as JSON")
+            p.add_argument("--report", help="write the outcome and step results as JSON, also on a setup failure")
             p.add_argument("--group", action="append", help="run only these groups")
             p.add_argument("--strict", action="store_true",
                            help="task checks: fail a missing tool, an empty selection or no executed step")
@@ -738,29 +822,35 @@ def main() -> int:
             print(f"not a panel package: {', '.join(unknown)}")
             return 2
         return run_steps(panel_steps(args.folders, args.bundle), None)
+    report = getattr(args, "report", None)
+    try:
+        return plan_and_run(args, report)
+    except Exception as error:  # noqa: BLE001  An unexpected error is never a check verdict.
+        import traceback
+        traceback.print_exc()
+        return early_failure(report, "internal", f"check.py failed: {type(error).__name__}: {error}")
+
+
+def plan_and_run(args: argparse.Namespace, report: str | None) -> int:
     try:
         paths = changed_paths(args)
     except subprocess.CalledProcessError as error:
-        print(f"cannot read the changed paths: {(error.stderr or '').strip() or error}")
-        return 1
+        return early_failure(report, "range", f"cannot read the changed paths: {(error.stderr or '').strip() or error}")
     if getattr(args, "strict", False) and not paths:
-        print("FAIL  the range changes no path: nothing to check")
-        return 1
+        return early_failure(report, "range", "the range changes no path: nothing to check")
     try:
         steps, info = plan(paths)
     except FileNotFoundError as error:
-        print(f"FAIL  cannot plan the checks: missing {error.filename}")
-        return 1
+        return early_failure(report, "plan", f"cannot plan the checks: missing {error.filename}")
     except subprocess.CalledProcessError as error:
-        print(f"FAIL  cannot plan the checks: {' '.join(map(str, error.cmd))} exited {error.returncode}")
-        return 1
+        return early_failure(report, "plan",
+                             f"cannot plan the checks: {' '.join(map(str, error.cmd))} exited {error.returncode}")
     if args.cmd == "plan":
         print_plan(steps, info)
         return 0
     if args.group:
         steps = [s for s in steps if s.group in args.group]
-    return run_steps(steps, args.report, args.strict)
-
+    return run_steps(steps, report, args.strict)
 
 if __name__ == "__main__":
     sys.exit(main())

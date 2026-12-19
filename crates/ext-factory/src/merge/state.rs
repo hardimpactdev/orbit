@@ -9,7 +9,7 @@ use orbit_proto::instance_check::Commit;
 /// GitHub's dequeue reason for a pull request someone took out of the queue by hand.
 const MANUAL: &str = "MANUAL";
 /// The failure recorded when GitHub evicts a pull request for red CI without naming the check.
-const MERGE_QUEUE_CHECK: &str = "merge_queue";
+pub(super) const MERGE_QUEUE_CHECK: &str = "merge_queue";
 
 /// The recorded facts of one pull request.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -114,9 +114,17 @@ pub(super) async fn read(project: i64, pull: u64) -> HostResult<PullState> {
     })
 }
 
-/// Clears what was recorded for any head other than the live `head`, then reads what is left.
+/// Clears what was recorded for any head other than the live `head` of the open pull request, then reads what is left.
 pub(super) async fn observe(project: i64, pull: u64, head: &Commit) -> HostResult<PullState> {
     let db = default_connection().map_err(database_error)?;
+    execute(
+        db.query(
+            "UPDATE factory_pull_state SET open = 1 WHERE project_id = ?1 AND pull_request = ?2",
+        )
+        .bind(project)
+        .bind(number(pull)?),
+    )
+    .await?;
     execute(
         db.query(
             "UPDATE factory_pull_state SET failed_sha = NULL, failed_check = NULL, failed_check_id = NULL,
@@ -140,6 +148,19 @@ pub(super) async fn observe(project: i64, pull: u64, head: &Commit) -> HostResul
     )
     .await?;
     read(project, pull).await
+}
+
+/// Records that pull request `pull` is closed, merged or not. What was recorded for its head stays: a red check still
+/// vetoes the head if the pull request reopens on it.
+pub(super) async fn closed(project: i64, pull: u64) -> HostResult<()> {
+    execute(
+        default_connection()
+            .map_err(database_error)?
+            .query("UPDATE factory_pull_state SET open = 0 WHERE project_id = ?1 AND pull_request = ?2")
+            .bind(project)
+            .bind(number(pull)?),
+    )
+    .await
 }
 
 /// Records `check` as the red check on `head`. The first failure stays: a later one, or a rerun, changes nothing, and
@@ -169,6 +190,48 @@ pub(super) async fn record_failure(
             .bind(check.name.as_str())
             .bind(check.id.and_then(|id| i64::try_from(id).ok()))
             .bind(check.run.and_then(|id| i64::try_from(id).ok()))
+            .bind(now()),
+    )
+    .await
+}
+
+/// The first conclusive CI result on a task's pull request head.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum FirstCi<'a> {
+    /// Every check on the head settled green.
+    Passed,
+    /// A check on the head finished red.
+    Failed(&'a FailedCheck),
+}
+
+/// Keeps task `task`'s first conclusive CI result on pull request `pull` at `head` (`factory_first_ci`). Only the first
+/// is ever kept: a later push, rerun or result changes nothing, so the task's first pass stays known after its fix-ups
+/// and after recorded CI jobs expire.
+pub(super) async fn record_first_ci(
+    task: i64,
+    project: i64,
+    pull: u64,
+    head: &Commit,
+    result: FirstCi<'_>,
+) -> HostResult<()> {
+    let (outcome, check) = match result {
+        FirstCi::Passed => ("passed", None),
+        FirstCi::Failed(check) => ("failed", Some(check.name.as_str())),
+    };
+    execute(
+        default_connection()
+            .map_err(database_error)?
+            .query(
+                "INSERT OR IGNORE INTO factory_first_ci
+                    (task_id, project_id, pull_request, head_sha, outcome, first_check, recorded_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )
+            .bind(task)
+            .bind(project)
+            .bind(number(pull)?)
+            .bind(head.as_str())
+            .bind(outcome)
+            .bind(check)
             .bind(now()),
     )
     .await

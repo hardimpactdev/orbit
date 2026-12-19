@@ -4698,7 +4698,7 @@ mod tests {
             menu_targets(&ranges, &targets),
             vec![(
                 0..4,
-                LinkMenuTarget::Thread("conn://thread/env-1/thr-1".to_owned())
+                LinkMenuTarget::Thread("orbit://thread/env-1/thr-1".to_owned())
             )]
         );
     }

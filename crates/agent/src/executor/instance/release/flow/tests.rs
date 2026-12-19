@@ -647,6 +647,76 @@ fn a_rollback_serves_the_retained_release_again_and_retains_the_rolled_away_one(
     assert_eq!(m.upstream.as_deref(), Some("10.0.0.1:8080"));
 }
 
+/// The static panel recipe's build steps (the Gateway's `presets::static_build_steps`).
+fn panel_steps() -> Vec<Step> {
+    [
+        ("panel-install", "bun install --frozen-lockfile"),
+        ("panel-build", "bun run build"),
+    ]
+    .map(|(name, command)| Step {
+        name: name.into(),
+        command: command.into(),
+        timeout_seconds: 600,
+        inputs: vec![],
+        required: true,
+    })
+    .to_vec()
+}
+
+fn deploy_panel(m: &mut Fake, op: &str, sha: &str) -> Result<Value, ActionError> {
+    let mut p = plan(m, op, sha, Action::Deploy);
+    p.steps = panel_steps();
+    run(m, &p)
+}
+
+/// A panel redeploys on each merged revision: the new build replaces the served one and the previous stays retained.
+/// A failed build never reaches a candidate, so the working release keeps serving and can still be rolled back to.
+#[test]
+fn a_merged_panel_revision_replaces_the_served_build_and_a_failed_build_keeps_the_live() {
+    let mut m = node();
+    deploy_panel(&mut m, "op1", "c1").unwrap();
+    m.calls.clear();
+    deploy_panel(&mut m, "op2", "c2").unwrap();
+    assert!(m.did("step:panel-install") && m.did("step:panel-build"));
+    assert_eq!(m.link.as_deref(), Some("c2"));
+    assert_eq!(m.upstream.as_deref(), Some("10.0.0.2:8080"));
+    assert_eq!(
+        m.inventory,
+        Inventory {
+            live: Some("c2".into()),
+            old: Some("c1".into())
+        }
+    );
+
+    m.calls.clear();
+    m.fail_at = Some("step:panel-build".into());
+    let err = deploy_panel(&mut m, "op3", "c3").unwrap_err();
+    assert!(
+        err.message()
+            .starts_with("build: deployment.step_failed: build step 2 (panel-build)"),
+        "{err}"
+    );
+    assert!(!m.did("clone_candidate") && !m.did("route_switch:c3"));
+    assert!(!m.releases.contains_key("c3"));
+    assert_eq!(m.link.as_deref(), Some("c2"));
+    assert_eq!(m.upstream.as_deref(), Some("10.0.0.2:8080"));
+    let live = &m.releases["c2"];
+    assert!(live.web && live.web_enabled && live.autostart);
+    assert_eq!(
+        m.inventory,
+        Inventory {
+            live: Some("c2".into()),
+            old: Some("c1".into())
+        }
+    );
+
+    // The retained build serves again on rollback.
+    let p = plan(&mut m, "op4", "c1", Action::Rollback);
+    run(&mut m, &p).unwrap();
+    assert_eq!(m.link.as_deref(), Some("c1"));
+    assert_eq!(m.upstream.as_deref(), Some("10.0.0.1:8080"));
+}
+
 #[test]
 fn refusals_name_their_code() {
     let mut m = node();

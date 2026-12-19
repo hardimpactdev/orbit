@@ -379,6 +379,8 @@ mod tests {
                 time: None,
                 dns: None,
                 wireguard_peer: None,
+                wireguard: None,
+                broker: None,
                 instance_power: Default::default(),
                 node: name.into(),
                 observed_at: Utc::now(),
@@ -392,6 +394,7 @@ mod tests {
                 pki: crate::pki::reported(name).await,
                 runtimes: None,
                 station: None,
+                station_observation: None,
                 bridge_address: None,
                 apt_repositories: Default::default(),
                 firewall: Some(orbit_proto::firewall::FirewallState {

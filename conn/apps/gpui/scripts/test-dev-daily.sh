@@ -165,7 +165,8 @@ else
   done
   plist() { /usr/libexec/PlistBuddy -c "Print :$1" "$dest/Contents/Info.plist" 2>/dev/null; }
   [[ "$(plist CFBundleIdentifier)" == "com.nckrtl.conn.dev" ]] || fail "install: wrong bundle id"
-  [[ "$(plist CFBundleName)" == "Conn" ]] || fail "install: wrong bundle name"
+  [[ "$(plist CFBundleName)" == "Commander Dev" ]] || fail "install: wrong bundle name"
+  [[ "$(plist CFBundleDisplayName)" == "Commander Dev" ]] || fail "install: wrong display name"
   [[ "$(plist CFBundleIconFile)" == "icon.icns" ]] || fail "install: wrong icon file"
   # macOS hands `conn-dev://` links to the app that declares the scheme.
   [[ "$(plist CFBundleURLTypes:0:CFBundleURLSchemes:0)" == "conn-dev" ]] \

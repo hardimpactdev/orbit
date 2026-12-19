@@ -473,6 +473,7 @@
               "api/task/cancel",
               "api/task/complete",
               "api/task/archive",
+              "api/task/history",
               "api/task/request-changes",
               "api/task/resolve-conflicts",
               "api/task/wake",

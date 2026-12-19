@@ -16,6 +16,7 @@ use super::{
     Refusal, Repository, TASKS, TRUSTED_AUTHOR_ID, TaskReviews, auto_merge_enabled, ci_green,
     ci_not_green, conflicted, connected_repository, dependency, enqueue, github_error, green_ci,
     outside_task, queued, repository, resolve_services, reviewed_head, settings, state,
+    state::FirstCi,
 };
 use crate::{
     feedback::{Checked, Red, RedCi},
@@ -35,6 +36,15 @@ const RECORDED: [&str; 10] = [
     "tasks.pr_merge.ci_not_green",
     "tasks.pr_merge.dependency_waiting",
 ];
+
+/// Whether a red CI eviction recorded without its merge group starts the head's veto round on this read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Veto {
+    /// A tick, a publication or a destroyed group: any group GitHub names is recorded by now.
+    Now,
+    /// Another delivery, such as the dequeue itself: the destroyed group may still name the checks that failed.
+    Later,
+}
 
 /// Refusals that mean the Factory has nothing to do here.
 const IDLE: [&str; 2] = ["extension.disabled", "source.github_app_required"];
@@ -110,14 +120,18 @@ pub(super) async fn github_event(project: i64, event: MergeEvent) -> HostResult<
         } => Some((head, failed)),
         _ => None,
     };
+    let veto = if matches!(event, MergeEvent::MergeGroupDestroyed { .. }) {
+        Veto::Now
+    } else {
+        Veto::Later
+    };
 
     let mut acted = 0;
-    for &(task, number) in &published {
-        acted +=
-            usize::from(reconcile_pull(&host, &reviews, project, Some(task), number, named).await?);
-    }
-    for &number in &standalone {
-        acted += usize::from(reconcile_pull(&host, &reviews, project, None, number, named).await?);
+    let tasks = published.iter().map(|&(task, number)| (Some(task), number));
+    for (task, number) in tasks.chain(standalone.iter().map(|&number| (None, number))) {
+        acted += usize::from(
+            reconcile_delivery(&host, &reviews, project, task, number, named, veto).await?,
+        );
     }
     Ok(acted)
 }
@@ -301,6 +315,27 @@ pub(crate) async fn reconcile_tick() -> HostResult<()> {
     Ok(())
 }
 
+/// Reconciles every pull request of Project `project` in the background, as the tick would: a shared repair ended, so
+/// the task pull requests that waited for it need not wait for the next tick.
+pub(crate) fn reconcile_project_soon(project: i64) {
+    laravel::task::spawn(async move {
+        let reconciled = async {
+            let (host, reviews) = resolve_services().await?;
+            if !conflicts_enabled(&*host).await? {
+                return Ok(());
+            }
+            reconcile_project(&host, &reviews, project).await
+        };
+        if let Err(error) = reconciled.await {
+            tracing::warn!(
+                project,
+                code = error.code,
+                "Could not reconcile the Project's pull requests after a shared repair ended"
+            );
+        }
+    });
+}
+
 async fn reconcile_project(
     host: &Arc<dyn Host>,
     reviews: &Arc<dyn TaskReviews>,
@@ -362,8 +397,22 @@ pub(super) async fn reconcile_pull(
     number: u64,
     named: Option<(&Commit, &FailedCheck)>,
 ) -> HostResult<bool> {
+    reconcile_delivery(host, reviews, project, task, number, named, Veto::Now).await
+}
+
+/// [`reconcile_pull`] for a delivery, whose `veto` says whether a red CI eviction recorded without its merge group
+/// starts the head's veto round now.
+async fn reconcile_delivery(
+    host: &Arc<dyn Host>,
+    reviews: &Arc<dyn TaskReviews>,
+    project: i64,
+    task: Option<i64>,
+    number: u64,
+    named: Option<(&Commit, &FailedCheck)>,
+    veto: Veto,
+) -> HostResult<bool> {
     match task {
-        Some(task) => reconcile_task(host, reviews, project, task, number, named).await,
+        Some(task) => reconcile_task(host, reviews, project, task, number, named, veto).await,
         None => reconcile_standalone(host, reviews, project, number, named).await,
     }
 }
@@ -392,6 +441,7 @@ async fn reconcile_task(
     task: i64,
     number: u64,
     named: Option<(&Commit, &FailedCheck)>,
+    veto: Veto,
 ) -> HostResult<bool> {
     if !conflicts_enabled(&**host).await?
         || publication(&**reviews, project, task)
@@ -419,11 +469,22 @@ async fn reconcile_task(
     }
     // A pull request closed unmerged keeps its veto: reopened on the same head, it stays out.
     if pull.state != "open" {
+        state::closed(project, number).await?;
         return Ok(false);
     }
     let head = commit(&pull.head.sha)?;
-    let recorded = state::observe(project, number, &head).await?;
+    let mut recorded = state::observe(project, number, &head).await?;
     record_named(project, number, &head, named).await?;
+    // A failure the delivery named on the live head vetoes it from now on, though a rerun may already show it green.
+    // On a ready pull request it is also the task's first CI result unless one was kept before; a draft's CI is not.
+    if let Some((commit, failed)) = named
+        && *commit == head
+    {
+        recorded = state::read(project, number).await?;
+        if !pull.draft {
+            state::record_first_ci(task, project, number, &head, FirstCi::Failed(failed)).await?;
+        }
+    }
 
     // A confirmed conflict comes first, with or without `auto_merge`, and needs no CI read: a task under repair is
     // never admitted, and its repaired head clears what was recorded for this one.
@@ -448,6 +509,9 @@ async fn reconcile_task(
         let ci = Ci::read(&repository, head.clone()).await?;
         if let Some(failed) = ci.failure() {
             state::record_failure(project, number, &head, &failed).await?;
+            state::record_first_ci(task, project, number, &head, FirstCi::Failed(&failed)).await?;
+        } else if ci.green() {
+            state::record_first_ci(task, project, number, &head, FirstCi::Passed).await?;
         }
         Some(ci)
     };
@@ -457,12 +521,22 @@ async fn reconcile_task(
     let mut acted = false;
     if let Some(ci) = &ci {
         // A failed round leaves the head for a later event or tick; admission still goes on.
-        match red_ci(&repository, &pull, task, &recorded, ci).await {
+        let red = red_ci(&repository, &pull, task, &recorded, ci, veto).await;
+        match &red {
             // The task waits for shared repairs of its base branch, which its refusal says.
             Ok(Red::Held) => return Ok(false),
-            Ok(Red::Round(round)) => acted = round,
+            Ok(Red::Round(round)) => acted = *round,
             Ok(Red::Not) => {}
             Err(error) => tracing::warn!(task, code = error.code, "Red CI round did not start"),
+        }
+        // A task waiting for shared repairs keeps that refusal through a read that settles nothing.
+        if !acted
+            && (red.is_err()
+                || !ci.green()
+                || recorded.failed_sha.as_deref() == Some(head.as_str()))
+            && reviews.admission_refusal(task).await?.as_deref() == Some(crate::repairs::MAIN_RED)
+        {
+            return Ok(false);
         }
     }
 
@@ -474,23 +548,32 @@ async fn reconcile_task(
 }
 
 /// Red CI on the task's published head, or, when the head is settled green, on the merge group GitHub evicted it from for
-/// `CI_FAILURE` or `CI_TIMEOUT`.
+/// `CI_FAILURE` or `CI_TIMEOUT`, or the failure recorded on it before a rerun turned it green.
 async fn red_ci(
     repository: &Repository,
     pull: &PullRequest,
     task: i64,
     recorded: &state::PullState,
     ci: &Ci,
+    veto: Veto,
 ) -> HostResult<Red> {
     let group = match recorded.evicted_group(&ci.head) {
         // Only a settled green head: a rerun still running may yet fail on the head itself.
         Some(group) if ci.green() => Some(Ci::read(repository, commit(group)?).await?),
         _ => None,
     };
-    let (checked, read) = match &group {
-        Some(group) => (Checked::Group(&group.head), group),
-        None if ci.failure().is_some() => (Checked::Head, ci),
-        None => return Ok(Red::Not),
+    // An eviction's veto waits for the destroyed group, which names the checks that failed, until a tick reads it.
+    let deferred =
+        veto == Veto::Later && recorded.failed_check.as_deref() == Some(state::MERGE_QUEUE_CHECK);
+    let (checked, read) = match (&group, recorded.failed_sha.as_deref()) {
+        (Some(group), _) => (Checked::Group(&group.head), group),
+        (None, _) if ci.failure().is_some() => (Checked::Head, ci),
+        // A failure a rerun turned green still vetoes the head: one round asks for a new commit, never a rerun.
+        (None, Some(failed)) if failed == ci.head.as_str() && ci.green() && !deferred => (
+            Checked::Vetoed(recorded.failed_check.as_deref().unwrap_or("unknown")),
+            ci,
+        ),
+        (None, _) => return Ok(Red::Not),
     };
     crate::feedback::checks(RedCi {
         task,
@@ -708,6 +791,7 @@ async fn reconcile_standalone(
     }
     // A pull request closed unmerged keeps its veto: reopened on the same head, it stays out.
     if pull.merged || pull.state != "open" {
+        state::closed(project, number).await?;
         return Ok(false);
     }
     let Some(default) = default_branch(&**host, project).await? else {

@@ -1,8 +1,9 @@
-//! Thread links: the `conn://thread/<environmentId>/<threadId>` link "Copy thread link" writes, the
+//! Thread links: the `orbit://thread/<environmentId>/<threadId>` link "Copy thread link" writes, the
 //! titles thread link chips show, and what a click on a chip opens.
 //!
-//! The parser for both schemes (`conn://thread/…` and the older `t3-thread://v2/…`) is
-//! `conn_desktop::control::parse_thread_link`; the chip label rules are in `chat::thread_links`.
+//! The parser for every scheme (`orbit://thread/…` and the older `conn://thread/…` and
+//! `t3-thread://v2/…`) is `conn_desktop::control::parse_thread_link`; the chip label rules are in
+//! `chat::thread_links`.
 
 use gpui_kit::Context;
 
@@ -74,7 +75,8 @@ impl ConnApp {
         });
     }
 
-    /// The link "Copy thread link" writes for `thread_id`: `conn://thread/<environmentId>/<threadId>`,
+    /// The link "Copy thread link" writes for `thread_id`:
+    /// `orbit://thread/<environmentId>/<threadId>`,
     /// with the environment the thread lives on, so the link opens it on any machine.
     ///
     /// A linked thread names its environment by the id its own server reports, as the links that

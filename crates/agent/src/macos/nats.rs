@@ -107,10 +107,13 @@ impl MacContext {
             role_settings: None,
             runtimes: None,
             station: None,
+            station_observation: None,
             pki: None,
             bridge_address: None,
             firewall: None,
             wireguard_peer: None,
+            wireguard: None,
+            broker: None,
             instance_power: BTreeMap::new(),
         }
     }
