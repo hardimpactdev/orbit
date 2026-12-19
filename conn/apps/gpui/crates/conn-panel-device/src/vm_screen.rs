@@ -7,9 +7,12 @@
 //!
 //! Input follows `conn_client::screen`: pointer coordinates are normalized to the fitted
 //! frame; moves are sent on hover, not only while dragging (the client coalesces them).
-//! Printable characters go as text; named keys and shortcuts go as keys with the full
-//! modifier set. With Capture shortcuts off, Conn keeps its own `Cmd` shortcuts; with it on, a
-//! keystroke interceptor sends every shortcut to the VM until `Ctrl+Opt` or blur. The
+//! Printable characters go as text, composed by macOS: the viewport is a text input
+//! ([`EntityInputHandler`]), so dead keys (`Option+E`, then `E`), input methods and the
+//! emoji picker send the finished text, as `insertText` delivers it. Named keys and shortcuts
+//! go as keys with the full modifier set. With Capture shortcuts off, Conn keeps its own
+//! `Cmd` shortcuts; with it on, a keystroke interceptor sends every shortcut to the VM until
+//! `Ctrl+Opt` or blur. The
 //! clipboard moves only when asked: Paste (or `Cmd+V`) sends the host text and waits for
 //! `clipboard_ack` before the keystroke; Copy fetches the VM's text. Every way out of the
 //! viewport (blur, hide, VM switch, capture exit, disconnect) sends `release_all`.
@@ -33,11 +36,11 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Bounds, ClipboardItem, Context, FocusHandle, FontWeight, ImageSource,
-    InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke, ModifiersChangedEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels,
-    Point, RenderImage, ScrollDelta, ScrollEvent, SharedString, Styled, Subscription, Window,
-    canvas, div, img, px,
+    AnyElement, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler,
+    FocusHandle, FontWeight, ImageSource, InteractiveElement, IntoElement, KeyDownEvent,
+    KeyUpEvent, Keystroke, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, ParentElement, Pixels, Point, RenderImage, ScrollDelta, ScrollEvent,
+    SharedString, Styled, Subscription, UTF16Selection, Window, canvas, div, img, px, size,
 };
 
 use super::DevicePanel;
@@ -67,10 +70,10 @@ pub(super) struct VmState {
     stream_gen: u64,
     status: VmStatus,
     frame: Option<Arc<RenderImage>>,
-    config: Option<VmConfig>,
+    pub(super) config: Option<VmConfig>,
     hello: Option<VmHello>,
     capture: bool,
-    retina: bool,
+    pub(super) retina: bool,
     /// Whether this socket was asked for the chosen resolution yet (`2x` after a reconnect).
     configured: bool,
     note: Option<String>,
@@ -80,6 +83,9 @@ pub(super) struct VmState {
     held_buttons: Vec<ScreenButton>,
     paste_nonce: u64,
     paste_pending: Option<(u64, u32)>,
+    /// Text macOS is still composing (a dead key's accent, an input method's draft). It is
+    /// sent only once composed.
+    marked: String,
     intercept: Option<Subscription>,
     _blur: Option<Subscription>,
 }
@@ -125,6 +131,7 @@ impl VmState {
             held_buttons: Vec::new(),
             paste_nonce: 0,
             paste_pending: None,
+            marked: String::new(),
             intercept: None,
             _blur: Some(blur),
         }
@@ -379,10 +386,25 @@ impl DevicePanel {
         self.vm.config.map(|c| c.epoch)
     }
 
+    /// Sends text macOS finished composing, and drops what it was composing.
+    fn vm_insert_text(&mut self, text: &str, cx: &mut Context<'_, Self>) {
+        self.vm.marked.clear();
+        if let Some(epoch) = self.vm_epoch()
+            && !text.is_empty()
+        {
+            self.vm_send(ScreenClientMessage::Text {
+                epoch,
+                text: text.to_owned(),
+            });
+        }
+        cx.notify();
+    }
+
     /// Releases every key and button on the VM.
     pub(crate) fn vm_release_input(&mut self, _cx: &mut Context<'_, Self>) {
         self.vm.held_keys.clear();
         self.vm.held_buttons.clear();
+        self.vm.marked.clear();
         self.vm_send(ScreenClientMessage::ReleaseAll);
     }
 
@@ -491,16 +513,21 @@ impl DevicePanel {
     }
 
     /// Handles a key press on the focused viewport. True when it went to the VM.
-    fn vm_key_down(&mut self, keystroke: &Keystroke, cx: &mut Context<'_, Self>) -> bool {
+    ///
+    /// Printable text is left unhandled: macOS then composes it and hands the result to
+    /// [`EntityInputHandler::replace_text_in_range`]. A keystroke's own `key_char` is not
+    /// composed: for `Option+E` it is the accent and a no-break space, so `é` would arrive
+    /// as `´ e`.
+    pub(super) fn vm_key_down(
+        &mut self,
+        keystroke: &Keystroke,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
         let Some(epoch) = self.vm_epoch() else {
             return false;
         };
         match route_key_down(keystroke, self.vm.capture) {
-            KeyRoute::Host => false,
-            KeyRoute::Text(text) => {
-                self.vm_send(ScreenClientMessage::Text { epoch, text });
-                true
-            }
+            KeyRoute::Host | KeyRoute::Text(_) => false,
             KeyRoute::Key {
                 key,
                 mods: key_mods,
@@ -1002,8 +1029,11 @@ impl DevicePanel {
             .test_support()
         };
 
+        // Shrinks to the panel so its buttons wrap: at its full width (2x and Capturing make it
+        // wider) Refresh and Disconnect sat past the panel's edge.
         let mut toolbar_actions = h_flex()
-            .flex_shrink_0()
+            .min_w_0()
+            .max_w_full()
             .flex_wrap()
             .items_center()
             .gap(px(6.0));
@@ -1084,9 +1114,18 @@ impl DevicePanel {
         };
 
         let viewport_bounds = self.vm.viewport.clone();
+        let input_focus = self.vm.focus.clone();
+        let input_entity = entity.clone();
         let bounds_tracker = canvas(
             move |bounds, _window, _cx| viewport_bounds.set(Some(bounds)),
-            |_bounds, (), _window, _cx| {},
+            move |bounds, (), window, cx| {
+                // Typed text reaches the VM through macOS text input, composed.
+                window.handle_input(
+                    &input_focus,
+                    ElementInputHandler::new(bounds, input_entity),
+                    cx,
+                );
+            },
         )
         .absolute()
         .inset_0()
@@ -1220,6 +1259,99 @@ impl DevicePanel {
             .conn_tooltip("Look for running Mac VMs with screen sharing", &self.tokens)
             .into_any_element(),
         )
+    }
+}
+
+/// The viewport as a text input, so macOS composes what is typed into it: dead keys, input
+/// methods, the emoji picker and press-and-hold accents. Only finished text goes to the VM;
+/// composing text stays here. There is no document, so ranges index the composing text.
+impl EntityInputHandler for DevicePanel {
+    fn text_for_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        adjusted: &mut Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<'_, Self>,
+    ) -> Option<String> {
+        let utf16: Vec<u16> = self.vm.marked.encode_utf16().collect();
+        let clamped = range.start.min(utf16.len())..range.end.min(utf16.len());
+        *adjusted = Some(clamped.clone());
+        Some(String::from_utf16_lossy(&utf16[clamped]))
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<'_, Self>,
+    ) -> Option<UTF16Selection> {
+        let end = self.vm.marked.encode_utf16().count();
+        Some(UTF16Selection {
+            range: end..end,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<'_, Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        (!self.vm.marked.is_empty()).then(|| 0..self.vm.marked.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.vm.marked.clear();
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<std::ops::Range<usize>>,
+        text: &str,
+        _window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.vm_insert_text(text, cx);
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        _new_selected: Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        new_text.clone_into(&mut self.vm.marked);
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range: std::ops::Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<'_, Self>,
+    ) -> Option<Bounds<Pixels>> {
+        // The candidate window opens at the viewport's top left: the VM's caret is unknown.
+        Some(Bounds {
+            origin: element_bounds.origin,
+            size: size(px(1.0), px(18.0)),
+        })
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<'_, Self>,
+    ) -> Option<usize> {
+        None
+    }
+
+    fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<'_, Self>) -> bool {
+        self.vm.selected.is_some() && self.vm.config.is_some()
     }
 }
 

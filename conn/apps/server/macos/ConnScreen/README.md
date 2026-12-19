@@ -75,5 +75,10 @@ Tag 0x00 is JSON, 0x01 an `avcC` record, 0x02 an IDR and 0x03 a delta frame (AVC
 lengths). Each configuration bumps the epoch. The helper then sends `config`, `avcC` and an
 IDR, in that order. Input from another epoch is dropped and releases all held input.
 
+`mods` is stateless, but macOS keeps the modifier flags of every posted event in the
+system's flag state. After a key up, a button up or a scroll, the helper releases each flag
+that no held modifier key backs, with a `flagsChanged` event, as a real key-up does. So a
+`Cmd+V` from Paste leaves no Command held, also after the session ends.
+
 When the socket backs up (8 frames or 8 MiB of video), the helper drops delta frames until the
 next IDR and forces one. It never drops JSON. Forced keyframes come at most every 250 ms.

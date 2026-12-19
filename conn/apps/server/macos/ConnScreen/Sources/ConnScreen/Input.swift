@@ -19,6 +19,10 @@ final class InputInjector {
     private var heldKeys: Set<CGKeyCode> = []
     private var heldButtons: Set<Button> = []
     private var lastLocation: CGPoint?
+    /// Modifier flags this session's events put in the system's flag state. Posting a key or
+    /// button with modifier flags leaves them there until an event clears them, so a stateless
+    /// `Cmd+V` would otherwise leave Command down for every app, even after the session ends.
+    private var latchedFlags: CGEventFlags = []
 
     private enum Button: Hashable {
         case left, right, middle
@@ -79,7 +83,7 @@ final class InputInjector {
         }
     }
 
-    var holdsInput: Bool { !heldKeys.isEmpty || !heldButtons.isEmpty }
+    var holdsInput: Bool { !heldKeys.isEmpty || !heldButtons.isEmpty || !latchedFlags.isEmpty }
 
     // MARK: Flags
 
@@ -131,10 +135,12 @@ final class InputInjector {
             cgEvent.setIntegerValueField(.mouseEventButtonNumber, value: button.number)
             cgEvent.flags = flags
             cgEvent.post(tap: .cghidEventTap)
+            latch(flags)
             if isDown {
                 heldButtons.insert(button)
             } else {
                 heldButtons.remove(button)
+                settleFlags(source: source)
             }
         case .scroll:
             let dx = event.dx ?? 0
@@ -155,6 +161,8 @@ final class InputInjector {
             cgEvent.location = point
             cgEvent.flags = flags
             cgEvent.post(tap: .cghidEventTap)
+            latch(flags)
+            settleFlags(source: source)
         }
         lastLocation = point
     }
@@ -185,10 +193,20 @@ final class InputInjector {
         }
         cgEvent.flags = flags
         cgEvent.post(tap: .cghidEventTap)
+        let isModifier = KeyMap.modifierFlag(for: keyCode) != nil
+        if isModifier {
+            // A flagsChanged event states the whole set.
+            latchedFlags = flags.intersection(Self.heldModifierMasks)
+        } else {
+            latch(flags)
+        }
         if isDown {
             heldKeys.insert(keyCode)
         } else {
             heldKeys.remove(keyCode)
+            if !isModifier {
+                settleFlags(source: source)
+            }
         }
     }
 
@@ -238,6 +256,7 @@ final class InputInjector {
             cgEvent.flags = []
             cgEvent.post(tap: .cghidEventTap)
         }
+        latchedFlags.subtract(heldModifierFlags)
         heldKeys.removeAll()
         let location = lastLocation ?? CGEvent(source: nil)?.location ?? .zero
         for button in heldButtons {
@@ -254,9 +273,47 @@ final class InputInjector {
             cgEvent.post(tap: .cghidEventTap)
         }
         heldButtons.removeAll()
+        settleFlags(source: source)
     }
 
     // MARK: Helpers
+
+    /// The modifier flags of the modifier keys this session holds.
+    private var heldModifierFlags: CGEventFlags {
+        heldKeys.reduce(into: CGEventFlags()) { flags, code in
+            if let flag = KeyMap.modifierFlag(for: code) { flags.insert(flag) }
+        }
+    }
+
+    /// Remembers the modifier flags an event carried. Caps Lock is a toggle, not held.
+    private func latch(_ flags: CGEventFlags) {
+        latchedFlags.formUnion(flags.intersection(Self.heldModifierMasks))
+    }
+
+    /// Releases modifier flags no held modifier key backs, as a real keyboard's key-up does:
+    /// one `flagsChanged` per modifier, down to the held set.
+    private func settleFlags(source: CGEventSource) {
+        var flags = latchedFlags.union(heldModifierFlags)
+        for (mask, code) in Self.modifierKeys where latchedFlags.contains(mask) && !heldModifierFlags.contains(mask) {
+            flags.remove(mask)
+            guard let cgEvent = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false) else {
+                continue
+            }
+            cgEvent.type = .flagsChanged
+            cgEvent.flags = flags
+            cgEvent.post(tap: .cghidEventTap)
+        }
+        latchedFlags = heldModifierFlags
+    }
+
+    private static let heldModifierMasks: CGEventFlags = [
+        .maskShift, .maskControl, .maskAlternate, .maskCommand, .maskSecondaryFn,
+    ]
+    /// Each held modifier's flag and the left-hand key that releases it.
+    private static let modifierKeys: [(CGEventFlags, CGKeyCode)] = [
+        (.maskCommand, 0x37), (.maskShift, 0x38), (.maskAlternate, 0x3A), (.maskControl, 0x3B),
+        (.maskSecondaryFn, 0x3F),
+    ]
 
     private static let noSource = InputError(code: "input_unavailable", message: "no event source")
     private static let noEvent = InputError(code: "input_failed", message: "could not create the event")
