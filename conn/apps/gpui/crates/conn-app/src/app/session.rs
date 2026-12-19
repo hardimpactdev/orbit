@@ -61,10 +61,11 @@ fn drain_session_write_lock() {
         .unwrap_or_else(|e| e.into_inner());
 }
 
-/// The saved sidebar scroll and focus, waiting for the restored thread to show.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// The saved sidebar scroll, composer selection and focus, waiting for the restored thread.
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct PendingView {
     sidebar_scroll_y: Option<f32>,
+    selection: Option<SavedSelection>,
     focus: Option<FocusedSurface>,
 }
 
@@ -80,7 +81,7 @@ pub(super) struct SessionSaves {
     pub(super) latest_window: Option<SavedWindowBounds>,
     /// What had the keyboard when a window was last at hand ([`ConnApp::capture_live_focus`]).
     latest_focus: Option<FocusedSurface>,
-    /// The loaded session's sidebar scroll and focus until [`ConnApp::apply_restored_view`].
+    /// The loaded session's view until [`ConnApp::apply_restored_view`] settles it.
     pending_view: Option<PendingView>,
     /// The main window, to read the focus in the quit hook.
     window: Option<AnyWindowHandle>,
@@ -97,9 +98,12 @@ impl SessionSaves {
         let initial_window = loaded.window.clone();
         let pending_view = PendingView {
             sidebar_scroll_y: loaded.sidebar_scroll_y,
+            selection: loaded.composer_selection.clone(),
             focus: loaded.focused_surface,
         };
-        let has_view = pending_view.sidebar_scroll_y.is_some() || pending_view.focus.is_some();
+        let has_view = pending_view.sidebar_scroll_y.is_some()
+            || pending_view.selection.is_some()
+            || pending_view.focus.is_some();
         Self {
             path,
             last_written: Some(loaded.clone()),
@@ -189,10 +193,14 @@ impl ConnApp {
         sidebar_scroll_to_save(f32::from(self.sidebar_tree.scroll().offset().y))
     }
 
-    /// The shown thread draft's selection, or the restored one still waiting for its draft.
+    /// The restored selection until it settles, then the shown thread draft's.
     fn saved_composer_selection(&self, cx: &App) -> Option<SavedSelection> {
+        if let Some(pending) = &self.session_saves.pending_view {
+            return pending.selection.clone();
+        }
         let (thread_id, range) = self.chat.read(cx).saved_composer_selection(cx)?;
         Some(SavedSelection {
+            environment: self.thread_env(&thread_id).unwrap_or_default().to_owned(),
             thread_id,
             start: range.start,
             end: range.end,
@@ -219,9 +227,11 @@ impl ConnApp {
         }
     }
 
-    /// Restores the saved sidebar scroll and focus once the startup selection settled and a
-    /// thread shows. A thread the user opened first wins: the saved view is dropped. Runs as the
-    /// root renders, before the sidebar lays out, so the offset is clamped to its real content.
+    /// Restores the saved view once the startup selection settled and a thread shows. What the
+    /// user did first wins: a thread they opened drops it all, a sidebar they scrolled keeps its
+    /// scroll, a control they focused keeps the keyboard. The selection goes only to the saved
+    /// thread of the saved environment. Runs as the root renders, before the sidebar lays out, so
+    /// the offset is clamped to its real content.
     pub(super) fn apply_restored_view(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.session_saves.pending_view.is_none() {
             return;
@@ -240,8 +250,30 @@ impl ConnApp {
         if !settled || self.layout.selected_thread_id.is_none() {
             return;
         }
-        if let Some(view) = self.session_saves.pending_view.take() {
-            self.apply_view_state(view.sidebar_scroll_y, view.focus, window, cx);
+        let Some(view) = self.session_saves.pending_view.take() else {
+            return;
+        };
+        if let Some(selection) = view.selection.filter(|s| {
+            self.layout.selected_thread_id.as_deref() == Some(s.thread_id.as_str())
+                && self.thread_env(&s.thread_id).unwrap_or_default() == s.environment
+        }) {
+            self.chat.update(cx, |chat, cx| {
+                chat.restore_composer_selection(
+                    &selection.thread_id,
+                    selection.start..selection.end,
+                    cx,
+                );
+            });
+        }
+        let scrolled = self.sidebar_tree.scroll().offset().y != px(0.0);
+        let focused = window
+            .focused(cx)
+            .is_some_and(|handle| handle != self.focus_handle);
+        let scroll = view.sidebar_scroll_y.filter(|_| !scrolled);
+        let focus = view.focus.filter(|_| !focused);
+        self.apply_view_state(scroll, focus, window, cx);
+        if focused {
+            self.capture_live_focus(window, cx);
         }
     }
 

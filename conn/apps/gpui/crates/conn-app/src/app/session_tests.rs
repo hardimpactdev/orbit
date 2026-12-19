@@ -578,8 +578,12 @@ fn restart_returns_to_the_reading_position_and_bottom_clears_it(cx: &mut TestApp
 /// "é" and "😀" make byte offsets differ from character offsets.
 const DRAFT: &str = "héllo 😀 wörld";
 
+/// The newest thread's draft, which a misapplied selection would land on.
+const FALLBACK_DRAFT: &str = "fallback draft text";
+
 /// Writes a session whose active thread `thread-05` has [`DRAFT`] with `selection` selected,
-/// the composer focused and the sidebar scrolled. Returns the saved state and sidebar offset.
+/// the composer focused and the sidebar scrolled; `thread-00` holds [`FALLBACK_DRAFT`]. Returns
+/// the saved state and sidebar offset.
 fn save_composer_session(
     cx: &mut TestAppContext,
     path: &std::path::Path,
@@ -591,13 +595,21 @@ fn save_composer_session(
         app.update(cx, |app, cx| {
             app.set_drafts_path_for_test(drafts.to_owned());
             deliver_many_threads(app, cx);
-            app.select_thread("thread-05", cx);
-            app.set_thread_for_test("thread-05".to_owned(), long_thread("thread-05"), cx);
+            app.set_thread_for_test("thread-00".to_owned(), long_thread("thread-00"), cx);
         });
     });
     render(cx, window);
     let chat = cx.read(|cx| app.read(cx).chat.clone());
     cx.update_window(window, |_, window, cx| {
+        chat.update(cx, |chat, cx| {
+            chat.set_draft_text(FALLBACK_DRAFT.to_owned(), window, cx);
+        });
+        window.render_frame(cx);
+        app.update(cx, |app, cx| {
+            app.select_thread("thread-05", cx);
+            app.set_thread_for_test("thread-05".to_owned(), long_thread("thread-05"), cx);
+        });
+        window.render_frame(cx);
         chat.update(cx, |chat, cx| {
             chat.set_draft_text(DRAFT.to_owned(), window, cx);
             chat.restore_composer_selection("thread-05", selection.clone(), cx);
@@ -626,10 +638,9 @@ fn save_composer_session(
     (saved, offset)
 }
 
-/// Mounts as a live start does: the fixture shows while Orbit may still connect (and draws a
-/// frame), then the live shell syncs. The saved view waits for that sync instead of applying to
-/// the fixture.
-fn mount_live(
+/// Mounts as a live start does: the fixture shows (and draws) while Orbit may still connect,
+/// with the saved drafts back.
+fn mount_awaiting_orbit(
     cx: &mut TestAppContext,
     session: SessionState,
     path: PathBuf,
@@ -638,16 +649,58 @@ fn mount_live(
     crate::live::ORBIT_SYNC_AT_LAUNCH_FOR_TEST.set(true);
     let (window, app) = mount_with_session(cx, session, Some(path));
     crate::live::ORBIT_SYNC_AT_LAUNCH_FOR_TEST.set(false);
-    render(cx, window);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             assert!(!app.offline_demo, "the fixture waits for Orbit");
             app.set_drafts_path_for_test(drafts);
             app.restore_saved_drafts_for_test(cx);
-            deliver_many_threads(app, cx);
         });
     });
+    render(cx, window);
     (window, app)
+}
+
+/// [`mount_awaiting_orbit`], then `before_sync` (what the user does first), then the live shell
+/// syncs. The saved view waits for that sync instead of applying to the fixture.
+fn mount_live(
+    cx: &mut TestAppContext,
+    session: SessionState,
+    path: PathBuf,
+    drafts: PathBuf,
+    before_sync: impl FnOnce(&mut ConnApp, &mut gpui_kit::Window, &mut gpui_kit::Context<'_, ConnApp>),
+) -> (AnyWindowHandle, Entity<ConnApp>) {
+    let (window, app) = mount_awaiting_orbit(cx, session, path, drafts);
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            before_sync(app, window, cx);
+            deliver_many_threads(app, cx);
+        });
+    })
+    .expect("sync the live shell");
+    (window, app)
+}
+
+fn draft_text(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> String {
+    cx.read(|cx| {
+        let chat = app.read(cx).chat.read(cx);
+        chat.composer_for_test().read(cx).draft_text_for_test(cx)
+    })
+}
+
+/// Opens `thread` the way a click does.
+fn open_thread(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    app: &Entity<ConnApp>,
+    thread: &str,
+) {
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.select_thread(thread, cx);
+            app.set_thread_for_test(thread.to_owned(), long_thread(thread), cx);
+        });
+    });
+    render(cx, window);
 }
 
 fn composer_selection(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> std::ops::Range<usize> {
@@ -681,6 +734,7 @@ fn restart_restores_composer_selection_focus_and_sidebar_scroll(cx: &mut TestApp
     assert_eq!(
         saved.composer_selection,
         Some(SavedSelection {
+            environment: String::new(),
             thread_id: "thread-05".to_owned(),
             start: 7,
             end: 13,
@@ -693,7 +747,12 @@ fn restart_restores_composer_selection_focus_and_sidebar_scroll(cx: &mut TestApp
         "{saved_scroll} vs {offset}: scrolled down is negative"
     );
 
-    let (window, app) = mount_live(cx, saved, path.clone(), drafts);
+    let (window, app) = mount_live(cx, saved, path.clone(), drafts, |app, window, cx| {
+        assert!(
+            window.focused(cx).is_none_or(|f| f == app.focus_handle),
+            "nothing has the keyboard before sync, so the saved focus may apply"
+        );
+    });
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             assert_eq!(app.layout.selected_thread_id.as_deref(), Some("thread-05"));
@@ -701,14 +760,7 @@ fn restart_restores_composer_selection_focus_and_sidebar_scroll(cx: &mut TestApp
         });
     });
     render(cx, window);
-    assert_eq!(
-        cx.read(|cx| {
-            let chat = app.read(cx).chat.read(cx);
-            chat.composer_for_test().read(cx).draft_text_for_test(cx)
-        }),
-        DRAFT,
-        "the draft is back"
-    );
+    assert_eq!(draft_text(cx, &app), DRAFT, "the draft is back");
     assert_eq!(
         composer_selection(cx, &app),
         selection,
@@ -746,7 +798,7 @@ fn restored_selection_never_lands_on_another_thread(cx: &mut TestAppContext) {
         selection.thread_id = "thread-deleted".to_owned();
     }
 
-    let (window, app) = mount_live(cx, saved, path, drafts);
+    let (window, app) = mount_live(cx, saved, path, drafts, |_, _, _| {});
     render(cx, window);
     cx.read(|cx| {
         assert_eq!(
@@ -754,17 +806,101 @@ fn restored_selection_never_lands_on_another_thread(cx: &mut TestAppContext) {
             Some("thread-00")
         );
     });
-    cx.update_window(window, |_, window, cx| {
-        let chat = app.read(cx).chat.clone();
-        chat.update(cx, |chat, cx| {
-            chat.set_draft_text("other thread text".to_owned(), window, cx);
-        });
-        window.render_frame(cx);
-    })
-    .expect("type into the other thread");
+    assert_eq!(draft_text(cx, &app), FALLBACK_DRAFT);
     assert_ne!(
         composer_selection(cx, &app),
         1..6,
-        "the other thread keeps its own caret, not the saved selection"
+        "the fallback thread keeps its own caret, not the saved selection"
     );
+}
+
+#[gpui_kit::test]
+fn an_early_flush_before_sync_keeps_the_saved_view(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("session_state.json");
+    let drafts = dir.path().join("drafts.json");
+    let (saved, _) = save_composer_session(cx, &path, &drafts, 7..13);
+
+    // The fixture's empty draft is on screen while Orbit may still connect.
+    let (window, app) = mount_awaiting_orbit(cx, saved.clone(), path.clone(), drafts);
+    flush(cx, window, &app);
+    let again = SessionState::load_from(&path);
+    assert_eq!(again.composer_selection, saved.composer_selection);
+    assert_eq!(again.sidebar_scroll_y, saved.sidebar_scroll_y);
+    assert_eq!(again.focused_surface, saved.focused_surface);
+}
+
+#[gpui_kit::test]
+fn navigation_or_another_environment_cancels_the_saved_selection(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("session_state.json");
+    let drafts = dir.path().join("drafts.json");
+    let (saved, _) = save_composer_session(cx, &path, &drafts, 7..13);
+
+    // The user opens another thread before sync, then the saved one: no stale selection.
+    let (window, app) = mount_live(
+        cx,
+        saved.clone(),
+        path.clone(),
+        drafts.clone(),
+        |app, _, cx| {
+            app.select_thread("thread-07", cx);
+        },
+    );
+    render(cx, window);
+    open_thread(cx, window, &app, "thread-05");
+    assert_eq!(draft_text(cx, &app), DRAFT);
+    assert_ne!(composer_selection(cx, &app), 7..13, "not resurrected");
+
+    // The same thread id on another environment is another thread.
+    let mut elsewhere = saved;
+    if let Some(selection) = &mut elsewhere.composer_selection {
+        selection.environment = "https://elsewhere.example".to_owned();
+    }
+    let (window, app) = mount_live(cx, elsewhere, path, drafts, |_, _, _| {});
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_thread_for_test("thread-05".to_owned(), long_thread("thread-05"), cx);
+        });
+    });
+    render(cx, window);
+    assert_eq!(draft_text(cx, &app), DRAFT);
+    assert_ne!(composer_selection(cx, &app), 7..13, "environment mismatch");
+    assert!(
+        composer_focused(cx, window, &app),
+        "the focus still restores"
+    );
+}
+
+#[gpui_kit::test]
+fn scrolling_or_focusing_before_sync_wins_over_the_saved_view(cx: &mut TestAppContext) {
+    use gpui_kit::Focusable as _;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("session_state.json");
+    let drafts = dir.path().join("drafts.json");
+    let (saved, _) = save_composer_session(cx, &path, &drafts, 7..13);
+
+    let (window, app) = mount_live(cx, saved, path.clone(), drafts, |app, window, cx| {
+        let scroll = app.sidebar_tree.scroll();
+        scroll.set_offset(gpui_kit::point(px(0.0), px(-40.0)));
+        let search = app.sidebar_search_input.focus_handle(cx);
+        window.focus(&search, cx);
+    });
+    render(cx, window);
+    let (offset, search_focused, composer) = cx
+        .update_window(window, |_, window, cx| {
+            let app = app.read(cx);
+            (
+                f32::from(app.sidebar_tree.scroll().offset().y),
+                app.sidebar_search_input.focus_handle(cx).is_focused(window),
+                app.chat.read(cx).spike_input_focused(window, cx),
+            )
+        })
+        .expect("read view");
+    assert_eq!(offset, -40.0, "the user's scroll is kept");
+    assert!(search_focused && !composer, "the user's focus is kept");
+    flush(cx, window, &app);
+    let again = SessionState::load_from(&path);
+    assert_eq!(again.sidebar_scroll_y, Some(-40.0));
+    assert_eq!(again.focused_surface, None, "the search field is not saved");
 }

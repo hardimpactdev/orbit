@@ -17,6 +17,7 @@ use conn_state::{PanelSurface, RightPanelTab, ThreadPanel};
 use gpui_kit::{App, Bounds, DisplayId, Window, WindowBounds, point, px, size};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
 
 /// File name stored beside `sidebar.json`, `theme.json`, and `drafts.json`.
 pub(crate) const SESSION_STATE_FILE_NAME: &str = "session_state.json";
@@ -74,6 +75,9 @@ pub(crate) struct SavedReadingPosition {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SavedSelection {
+    /// The thread's environment key, as [`SavedReadingPosition::environment`].
+    #[serde(default)]
+    pub(crate) environment: String,
     pub(crate) thread_id: String,
     pub(crate) start: usize,
     pub(crate) end: usize,
@@ -270,28 +274,30 @@ where
     Ok(raw.and_then(|value| RightPanelTab::from_serialized_str(&value)))
 }
 
-/// Tolerates an unknown or malformed value (a newer build's focus surface, a selection of another
-/// shape) by dropping just that field.
+/// Tolerates any value, of any shape, by dropping just that field. The value is first taken as
+/// raw JSON, which only scans it (`1e500` included), so nothing in it can fail the whole file.
 fn deserialize_lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: DeserializeOwned,
 {
-    let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(raw.and_then(|value| serde_json::from_value(value).ok()))
+    let raw = Option::<Box<RawValue>>::deserialize(deserializer)?;
+    Ok(raw.and_then(|raw| serde_json::from_str(raw.get()).ok()))
 }
 
-/// Keeps the well-formed reading positions only, capped and one per thread.
+/// Keeps the well-formed reading positions only, capped and one per thread. A value that is not
+/// a list reads as none; each item is read on its own.
 fn deserialize_reading_positions<'de, D>(
     deserializer: D,
 ) -> Result<Vec<SavedReadingPosition>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let raw = Option::<Vec<serde_json::Value>>::deserialize(deserializer)?.unwrap_or_default();
+    let items: Vec<Box<RawValue>> = deserialize_lenient(deserializer)?.unwrap_or_default();
     Ok(sanitize_reading_positions(
-        raw.into_iter()
-            .filter_map(|value| serde_json::from_value(value).ok()),
+        items
+            .iter()
+            .filter_map(|item| serde_json::from_str(item.get()).ok()),
     ))
 }
 
@@ -299,12 +305,7 @@ fn deserialize_sidebar_scroll_y<'de, D>(deserializer: D) -> Result<Option<f32>, 
 where
     D: Deserializer<'de>,
 {
-    let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "an out-of-range offset becomes infinite and is dropped"
-    )]
-    let y = raw.and_then(|value| value.as_f64()).map(|y| y as f32);
+    let y: Option<f32> = deserialize_lenient(deserializer)?;
     Ok(y.and_then(sidebar_scroll_to_save))
 }
 
@@ -611,6 +612,7 @@ mod tests {
             }],
             sidebar_scroll_y: Some(-340.0),
             composer_selection: Some(SavedSelection {
+                environment: "https://conn.example".to_owned(),
                 thread_id: "thread-42".to_owned(),
                 start: 3,
                 end: 9,
@@ -966,6 +968,7 @@ mod tests {
             }],
             sidebar_scroll_y: Some(-12.0),
             composer_selection: Some(SavedSelection {
+                environment: String::new(),
                 thread_id: "t".to_owned(),
                 start: 0,
                 end: 2,
@@ -1020,6 +1023,47 @@ mod tests {
         let parsed = SessionState::from_json(null_scroll).expect("nulls load");
         assert_eq!(parsed.sidebar_scroll_y, None);
         assert!(parsed.reading_positions.is_empty());
+    }
+
+    #[test]
+    fn any_malformed_view_field_keeps_the_rest_of_the_file() {
+        let valid = r#"{ "environment": "", "threadId": "t1", "item": "i", "offsetPx": 2 }"#;
+        let cases = [
+            r#""readingPositions": {}"#.to_owned(),
+            r#""readingPositions": "bad""#.to_owned(),
+            r#""readingPositions": 1e500"#.to_owned(),
+            format!(
+                r#""readingPositions": [123, {valid}, {{ "threadId": "t2", "offsetPx": 1e500 }}]"#
+            ),
+            r#""sidebarScrollY": "bad""#.to_owned(),
+            r#""sidebarScrollY": 1e500"#.to_owned(),
+            r#""composerSelection": []"#.to_owned(),
+            r#""composerSelection": { "threadId": "t", "start": 1e500, "end": 2 }"#.to_owned(),
+            r#""focusedSurface": 42"#.to_owned(),
+            r#""focusedSurface": { "deep": [1e500] }"#.to_owned(),
+        ];
+        for case in cases {
+            let json = format!(r#"{{ "version": 1, "selectedThreadId": "keep", {case} }}"#);
+            let parsed = SessionState::from_json(&json)
+                .unwrap_or_else(|| panic!("{case} must not fail the whole file"));
+            assert_eq!(parsed.selected_thread_id.as_deref(), Some("keep"), "{case}");
+            assert_eq!(parsed.sidebar_scroll_y, None, "{case}");
+            assert_eq!(parsed.composer_selection, None, "{case}");
+            assert_eq!(parsed.focused_surface, None, "{case}");
+            let kept: Vec<_> = parsed
+                .reading_positions
+                .iter()
+                .map(|p| p.thread_id.as_str())
+                .collect();
+            let expected: &[&str] = if case.contains("123") { &["t1"] } else { &[] };
+            assert_eq!(kept, expected, "{case}: only valid items survive");
+        }
+        let legacy = r#"{ "composerSelection": { "threadId": "t", "start": 1, "end": 2 } }"#;
+        let parsed = SessionState::from_json(legacy).expect("selection without an environment");
+        assert_eq!(
+            parsed.composer_selection.map(|s| s.environment),
+            Some(String::new())
+        );
     }
 
     #[test]

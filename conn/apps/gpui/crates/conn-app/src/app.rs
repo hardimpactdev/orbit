@@ -1250,20 +1250,6 @@ impl ConnApp {
             app.start_engine(&env, connection, cx);
         }
         app.restore_saved_drafts(cx);
-        // The saved thread's cursor waits for its draft to show; another thread never takes it.
-        if let Some(selection) = session_state
-            .composer_selection
-            .as_ref()
-            .filter(|s| session_state.selected_thread_id.as_deref() == Some(s.thread_id.as_str()))
-        {
-            app.chat.update(cx, |chat, cx| {
-                chat.restore_composer_selection(
-                    &selection.thread_id,
-                    selection.start..selection.end,
-                    cx,
-                );
-            });
-        }
         app.restore_thread_panels(cx);
         let preview_handles = app.preview_host.handles();
         app.right_panel.update(cx, |panel, cx| {

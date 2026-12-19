@@ -283,7 +283,8 @@ pub(crate) struct Composer {
     stash: PromptStash,
     branch: branch_picker::BranchUi,
     textarea: Entity<TextareaState>,
-    /// A saved session's selection (draft key, UTF-8 byte range) waiting for that draft to show.
+    /// A saved session's selection (draft key, UTF-8 byte range) for the next draft to show. It
+    /// applies only if that draft is its own, and is dropped either way.
     pending_selection: Option<(String, std::ops::Range<usize>)>,
     model_search_input: Entity<InputState>,
     /// The live `subscribeServerConfig` projection, shared with the app.
@@ -965,20 +966,22 @@ impl Composer {
         self.textarea.read(cx).focus_handle(cx).is_focused(window)
     }
 
-    /// The selection a saved session keeps, as (draft key, UTF-8 byte range): the shown draft's
-    /// when it holds text, else one still waiting for its draft to show.
+    /// The selection a saved session keeps, as (draft key, UTF-8 byte range): one still waiting
+    /// for its draft, else the shown draft's when it holds text.
     pub(crate) fn saved_selection(
         &self,
         cx: &gpui_kit::App,
     ) -> Option<(String, std::ops::Range<usize>)> {
-        let Some(key) = self.drafts.active_key() else {
+        if self.pending_selection.is_some() {
             return self.pending_selection.clone();
-        };
+        }
+        let key = self.drafts.active_key()?;
         let input = self.textarea.read(cx);
         (!input.value().is_empty()).then(|| (key.to_owned(), input.selected_range()))
     }
 
-    /// Restores a saved selection onto the draft `key`: now when it shows, else once it does.
+    /// Restores a saved selection onto the draft `key`: now when it shows, else when it is the next
+    /// draft to show.
     pub(crate) fn restore_selection(
         &mut self,
         key: String,
@@ -1087,9 +1090,8 @@ impl Composer {
         });
         self.on_draft_changed(cx);
         self.sync_inline_tokens(window, cx);
-        if let Some((_, range)) = self
-            .pending_selection
-            .take_if(|(pending, _)| Some(pending.as_str()) == key)
+        if let Some((pending, range)) = self.pending_selection.take()
+            && Some(pending.as_str()) == key
         {
             self.select_clamped(range, cx);
         }
