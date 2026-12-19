@@ -423,6 +423,7 @@ async fn resolve_darwin_pin(
     origin: &AssetOrigin,
 ) -> ApiResult<VerifiedDarwinPin> {
     let retained = load_verified_darwin_technician(state, database_path, commit).await?;
+    check_promoted_darwin(&retained, commit).await?;
     let release = origin.pin_with_source(
         commit,
         Platform::DarwinArm64,
@@ -436,6 +437,35 @@ async fn resolve_darwin_pin(
         binary_sha256: retained.binary_sha256().as_str().to_owned(),
         binary_bytes: retained.binary_bytes(),
     })
+}
+
+/// Refuses the retained signed Darwin Technician of `commit` when the active promotion approves that
+/// commit as `technician-darwin-arm64` and the retained build's signing provenance names another
+/// unsigned signing input than the promoted entry's digest: a signed build of other bytes is never
+/// pinned or served as the promoted one. The entry digest is compared with the signing input, never
+/// with the signed archive. Without a promotion, or for another commit (a manual deploy or a rollback),
+/// nothing is compared; an unreadable promotion refuses.
+async fn check_promoted_darwin(retained: &RetainedDarwinTechnician, commit: &str) -> ApiResult<()> {
+    use super::automation::promoted;
+    let entry = promoted::approved(promoted::TECHNICIAN_DARWIN)
+        .await
+        .map_err(|message| ApiError::conflict(promoted::DIGEST_MISMATCH, message))?;
+    let Some(entry) = entry.filter(|entry| entry.built_at == commit) else {
+        return Ok(());
+    };
+    let input = retained_signing_input_sha256(retained).await?;
+    if constant_time_eq(input.as_bytes(), entry.sha256.as_bytes()) {
+        return Ok(());
+    }
+    Err(ApiError::conflict(
+        promoted::DIGEST_MISMATCH,
+        format!(
+            "{}: {} {commit} was signed from input {input}, not the promoted {}",
+            promoted::DIGEST_MISMATCH,
+            promoted::TECHNICIAN_DARWIN,
+            entry.sha256
+        ),
+    ))
 }
 
 /// Validates a macOS `agent` Tool pin strictly against a verified, durably retained signed Darwin
@@ -761,6 +791,7 @@ pub(crate) async fn download(
             let retained =
                 load_verified_darwin_technician(&state, service.settings.database_path(), &commit)
                     .await?;
+            check_promoted_darwin(&retained, &commit).await?;
             let expected_pin = origin.pin_with_source(
                 &commit,
                 Platform::DarwinArm64,
@@ -1394,6 +1425,87 @@ mod tests {
                 .unwrap_err();
             assert_eq!(refused.code, "tool.release_invalid", "{:?}", pin.manifest);
         }
+    }
+
+    /// Signs [`COMMIT_SIGNED`] retained and promotes a manifest whose `technician-darwin-arm64`
+    /// entry is built at `built_at` with `entry_sha` (`None`: the retained build's unsigned input).
+    /// Returns the signing state, a pin of the signed archive and the unsigned and signed digests.
+    async fn promoted_darwin_fixture(
+        app: &Application,
+        built_at: &str,
+        entry_sha: Option<&str>,
+    ) -> (AppState, crate::db::tools::Release, String, String) {
+        use crate::gateway_release::automation::promoted::{TECHNICIAN_DARWIN, tests};
+
+        let unsigned_darwin_tar = gzip_tar("orbit-agent", b"unsigned-darwin-binary");
+        let signed_bin = b"signed-darwin-developer-id-binary".to_vec();
+        let signed_tar = gzip_tar("orbit-agent", &signed_bin);
+        let signed_archive_sha = format!("{:x}", Sha256::digest(&signed_tar));
+        let unsigned_darwin_sha = format!("{:x}", Sha256::digest(&unsigned_darwin_tar));
+        let (signing_state, store) =
+            setup_signing_and_macos_nodes(app, signed_tar, signed_bin).await;
+        sign_retained_technician(
+            &signing_state,
+            COMMIT_SIGNED,
+            &unsigned_darwin_tar,
+            &store,
+            "retain-promoted-darwin",
+        )
+        .await;
+        let entry_sha = entry_sha.unwrap_or(&unsigned_darwin_sha);
+        tests::store(&tests::promoted_manifest_with(&[(
+            TECHNICIAN_DARWIN,
+            built_at,
+            entry_sha,
+        )]))
+        .await;
+        let pin = AssetOrigin::configured().unwrap().pin(
+            COMMIT_SIGNED,
+            Platform::DarwinArm64,
+            signed_archive_sha.clone(),
+        );
+        (signing_state, pin, unsigned_darwin_sha, signed_archive_sha)
+    }
+
+    #[laravel::test(app = testing_with_retained_store)]
+    async fn darwin_pin_of_the_promoted_build_verifies_the_signing_input_not_the_signed_archive(
+        app: Application,
+    ) {
+        let (signing_state, pin, unsigned_sha, signed_sha) =
+            promoted_darwin_fixture(&app, COMMIT_SIGNED, None).await;
+        // The entry names the unsigned signing input; the Hub pins and serves the signed archive.
+        assert_ne!(unsigned_sha, signed_sha);
+        let verified = verify_darwin_pin(&signing_state, COMMIT_SIGNED, &pin)
+            .await
+            .unwrap();
+        assert_eq!(verified.release.sha256, signed_sha);
+    }
+
+    #[laravel::test(app = testing_with_retained_store)]
+    async fn darwin_pin_refuses_the_signed_archive_digest_as_the_promoted_entry(app: Application) {
+        let signed_tar = gzip_tar("orbit-agent", b"signed-darwin-developer-id-binary");
+        let signed_sha = format!("{:x}", Sha256::digest(&signed_tar));
+        let (signing_state, pin, ..) =
+            promoted_darwin_fixture(&app, COMMIT_SIGNED, Some(&signed_sha)).await;
+        // An entry naming the signed archive (never the signing input) refuses the retained build.
+        let refused = verify_darwin_pin(&signing_state, COMMIT_SIGNED, &pin)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, "release_promotion.digest_mismatch");
+        assert!(refused.message.contains("technician-darwin-arm64"));
+    }
+
+    #[laravel::test(app = testing_with_retained_store)]
+    async fn darwin_pin_of_another_commit_than_a_carried_promoted_entry_is_not_compared(
+        app: Application,
+    ) {
+        // The promoted entry is carried at its own build commit; a manual deploy or rollback of
+        // another retained commit is not compared with it.
+        let (signing_state, pin, ..) =
+            promoted_darwin_fixture(&app, COMMIT_UNSIGNED, Some(&"e".repeat(64))).await;
+        verify_darwin_pin(&signing_state, COMMIT_SIGNED, &pin)
+            .await
+            .unwrap();
     }
 
     #[laravel::test(app = testing_with_retained_store)]

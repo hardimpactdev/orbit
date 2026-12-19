@@ -3104,6 +3104,97 @@ pub async fn lookup_retained_darwin_technician_with_timeout(
     }))
 }
 
+/// The signed output of a settled, durably retained Agent Station signing run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedStationSigning {
+    /// The signed `.zip` digest the designated signer returned (never the unsigned input digest).
+    pub signed_sha256: Sha256Hex,
+    /// The signed `.zip` size in bytes.
+    pub signed_bytes: u64,
+}
+
+/// Verifies `operation` as the succeeded, durably retained Agent Station ([`ReleaseTarget::AgentStation`])
+/// signing run of `source_commit` from the unsigned signing input `input_sha256`, on the designated
+/// signer node under the approved repository and team, and returns its signed output.
+///
+/// The unsigned signing input (what a promoted `station-darwin-arm64` entry names) and the signed
+/// output (what the Hub publishes and delivers) stay distinct: a receipt whose signed digest equals
+/// the input digest is refused.
+///
+/// # Errors
+/// Returns [`SignError`] on an unauthorized caller, a malformed commit or digest, an Operation that
+/// did not succeed, ran on another node, or names another policy, team, repository, commit or
+/// input, a receipt that does not verify, or an idempotency record that does not bind the run.
+pub async fn verify_retained_station_signing(
+    state: &AppState,
+    caller: &Caller,
+    operation: &Operation,
+    source_commit: &str,
+    input_sha256: &str,
+) -> Result<VerifiedStationSigning, SignError> {
+    authorize_caller(state, caller).await?;
+    let bad = |message: &str| SignError::TransferFailed {
+        code: error_code::BAD_RECEIPT,
+        message: message.to_owned(),
+    };
+    let input_sha256 = Sha256Hex::parse(input_sha256).ok_or_else(|| {
+        SignError::ValidationFailed("Station signing input must be a SHA-256 digest".into())
+    })?;
+    if operation.status != Status::Succeeded
+        || operation.error.is_some()
+        || operation.error_code.is_some()
+    {
+        return Err(bad("Agent Station signing operation did not succeed"));
+    }
+    let input_bytes = operation
+        .input
+        .get("input")
+        .and_then(|input| input.get("bytes"))
+        .and_then(Value::as_u64)
+        .filter(|&bytes| bytes > 0 && bytes <= MAX_ARCHIVE_BYTES)
+        .ok_or_else(|| bad("stored Operation input.input.bytes is missing or out of bounds"))?;
+    let release_version = operation
+        .input
+        .get("release_version")
+        .and_then(Value::as_str)
+        .ok_or_else(|| bad("stored Operation input.release_version is missing"))?;
+    let artifact = ApprovedArtifact::App(ApprovedRelease::new(
+        ReleaseTarget::AgentStation,
+        APPROVED_REPOSITORY,
+        release_version,
+        source_commit,
+        input_sha256.clone(),
+    )?);
+    let expected_bucket = object::out_bucket(&state.subject_prefix, artifact.signing_node());
+    let (receipt, _) = validate_retained_operation_and_result(
+        &artifact,
+        operation,
+        &expected_bucket,
+        input_sha256.as_str(),
+        input_bytes,
+        ExpectedResultState::Retained,
+    )?;
+    let SignReceipt::App(receipt) = receipt else {
+        return Err(bad(
+            "Agent Station signing operation did not carry an app signing receipt",
+        ));
+    };
+    if constant_time_eq(
+        receipt.sha256.as_str().as_bytes(),
+        input_sha256.as_str().as_bytes(),
+    ) {
+        return Err(bad(
+            "Agent Station signed archive sha256 must differ from unsigned input sha256",
+        ));
+    }
+    let fingerprint = artifact_fingerprint(&artifact, input_sha256.as_str(), input_bytes);
+    verify_operation_idempotency(operation.id, &caller.idempotency_scope, &fingerprint).await?;
+    Ok(VerifiedStationSigning {
+        signed_sha256: receipt.sha256,
+        signed_bytes: receipt.bytes,
+    })
+}
+
 async fn query_darwin_technician_operation_ids(
     binary_policy_id: &str,
     binary_wire: &str,
@@ -3306,12 +3397,12 @@ async fn verify_operation_idempotency(
         .map_err(|err| SignError::Internal(err.to_string()))?;
     if records.is_empty() {
         return Err(bad(format!(
-            "settled Darwin Technician signing operation {operation_id} has no durable idempotency record"
+            "settled macOS signing operation {operation_id} has no durable idempotency record"
         )));
     }
     if records.len() > 1 {
         return Err(SignError::IdempotencyConflict(format!(
-            "settled Darwin Technician signing operation {operation_id} has multiple idempotency records"
+            "settled macOS signing operation {operation_id} has multiple idempotency records"
         )));
     }
     let rec = records
@@ -3327,18 +3418,17 @@ async fn verify_operation_idempotency(
     }
     if !constant_time_eq(rec.caller.as_bytes(), caller_scope.as_bytes()) {
         return Err(bad(
-            "settled Darwin Technician signing operation belongs to a different caller scope"
-                .into(),
+            "settled macOS signing operation belongs to a different caller scope".into(),
         ));
     }
     if validate_idempotency_key(&rec.key).is_err() {
         return Err(bad(
-            "settled Darwin Technician idempotency key is invalid".into()
+            "settled macOS signing idempotency key is invalid".into()
         ));
     }
     if !constant_time_eq(rec.fingerprint.as_bytes(), expected_fingerprint.as_bytes()) {
         return Err(bad(
-            "settled Darwin Technician idempotency fingerprint does not match stored Operation input"
+            "settled macOS signing idempotency fingerprint does not match stored Operation input"
                 .into(),
         ));
     }
