@@ -6,17 +6,24 @@ Drives declarative proof cases on fan-out clones (`gateway`, `app-dev`, `app-pro
 Subcommands:
   plan     --file F                 Print ordered batches and cases (no fleet needed)
   validate [--openapi FILE]         Validate every cases file, batches, and OpenAPI operation coverage (no fleet needed)
-  case     ID --file F              Run one case on the running inner fleet
+  case     ID --file F              Run one case on the running inner fleet (--negative beside a matched control)
   setup    BATCH --file F           Run a batch's setup steps on the running inner fleet
   batch    BATCH --file F           Run all cases of one batch on the running inner fleet
   job      FAMILY:COMMAND [--file]  Reset inner fleet to `base` per batch, set up, run cases, write verdict JSON
   slice    --families ...           Run every matching cases file under swamp/proof and emit a combined report
+
+Before any case runs (after reset and setup), the runner attests the fleet: the SHA-256 of /proc/<MainPID>/exe of
+the Hub and each participating Technician against the staged builds, and the active role of every node. Receipts
+record that evidence with the case's fixture digest and the run's identity (positive, control or candidate). A stale
+binary, unobservable evidence (MainPID 0) or a negative candidate without a matched control (same fixture digest,
+participants, roles and running binaries) is an infrastructure failure (`unrun`), never a product result.
 
 Exit codes: 0 passed, 1 failed, 2 unrun, 3 invalid cases file.
 """
 import argparse
 import concurrent.futures
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -108,7 +115,110 @@ def run_steps(run, items, section, failures, deadline):
 steps.FUNCTIONS = {name: item.function for name, item in steps.registry.table().items()}
 
 
-def execute(case, fleet, spec, evidence, negative=False):
+RUNNER_ROOT = Path(__file__).resolve().parent
+DIGEST_VERSION = 1
+
+
+def sha256_text(text):
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
+
+
+def runner_inputs(root=RUNNER_ROOT):
+    """The SHA-256 of every runner input file (sources, step operations and their data), by relative path."""
+    found = {}
+    for path in sorted(root.rglob('*')):
+        relative = path.relative_to(root)
+        if not path.is_file() or relative.parts[0] == 'tests' or '__pycache__' in relative.parts or path.suffix == '.pyc':
+            continue
+        found[relative.as_posix()] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return found
+
+
+def fixture_digests(cases_file, batches_file, inputs=None):
+    """A deterministic digest per case: its expanded definition (fixtures, variants, stages, negative), the file's
+    settings, its batch's expanded setup and the runner inputs. Paths, clocks and fleet state stay out of it."""
+    definitions, _ = selection.definitions(Path(cases_file).read_text(), Path(batches_file).read_text())
+    inputs = runner_inputs() if inputs is None else inputs
+    return {case_id: sha256_text(json.dumps({'version': DIGEST_VERSION, 'definition': definition, 'runner': inputs},
+                                            sort_keys=True, separators=(',', ':'), default=str))
+            for case_id, definition in sorted(definitions.items())}
+
+
+def selection_digest(digests):
+    """The digest of a selection of cases: their ids and per-case digests."""
+    return sha256_text(json.dumps(dict(sorted(digests.items())), separators=(',', ':')))
+
+
+def proof_record(case_id, digest, placement, role, commit=None):
+    """What a receipt records about the run's inputs and fleet: fixture digest, running binaries, roles, identity."""
+    return {
+        'fixture_digest': digest,
+        'placement': placement,
+        'identity': {'role': role, 'case': case_id, 'commit': commit},
+    }
+
+
+def attest(fleet):
+    """The fleet's running-binary and role-placement evidence; any error is unobservable evidence."""
+    try:
+        placement = fleet.attest_placement()
+    except Exception as error:
+        return {'ok': False, 'failure': 'running-binary or role-placement evidence unobservable',
+                'problems': [f'{type(error).__name__}: {error}'], 'processes': [], 'participating': [], 'roles': {}}
+    if not isinstance(placement, dict) or 'ok' not in placement:
+        return {'ok': False, 'failure': 'running-binary or role-placement evidence unobservable',
+                'problems': ['attestation returned no evidence'], 'processes': [], 'participating': [], 'roles': {}}
+    return placement
+
+
+def placement_refusal(placement):
+    """The infrastructure failure lines of a refused attestation."""
+    return ['infrastructure: ' + str(placement.get('failure') or 'attestation failed')] + [str(p) for p in placement.get('problems') or []]
+
+
+def running_digests(placement):
+    return {f"{p.get('node')} {p.get('unit')}": p.get('running_sha256') for p in placement.get('processes') or []}
+
+
+def match_control(control, candidate):
+    """Why a control cannot stand beside a negative candidate, or [] when it matches.
+
+    A matched control passed the same case with the same fixture digest, the same participating nodes, the same
+    active role placement and the same running binaries, all observed. Anything else, including missing evidence,
+    is an infrastructure failure: never a product regression and never a passing negative proof.
+    """
+    if not isinstance(control, dict) or not isinstance(control.get('proof'), dict):
+        return ['control evidence missing']
+    proof = control['proof']
+    identity = proof.get('identity') or {}
+    problems = []
+    if identity.get('role') not in ('control', 'positive'):
+        problems.append(f'control identity is {identity.get("role")!r}, not a control run')
+    if identity.get('case') != candidate['identity']['case']:
+        problems.append(f'control ran case {identity.get("case")!r}, candidate is {candidate["identity"]["case"]!r}')
+    if control.get('verdict') != 'passed':
+        problems.append(f'control did not pass (verdict {control.get("verdict")!r})')
+    for side, record in (('control', proof), ('candidate', candidate)):
+        placement = record.get('placement')
+        if not isinstance(placement, dict):
+            problems.append(f'{side} running-binary and role evidence missing')
+        elif not placement.get('ok'):
+            problems.append(f'{side} ' + '; '.join(placement_refusal(placement)))
+    if problems:
+        return problems
+    if not proof.get('fixture_digest') or proof.get('fixture_digest') != candidate.get('fixture_digest'):
+        problems.append(f'fixture digest mismatch: control {proof.get("fixture_digest")}, candidate {candidate.get("fixture_digest")}')
+    ours, theirs = proof['placement'], candidate['placement']
+    if ours.get('participating') != theirs.get('participating'):
+        problems.append(f'participating nodes differ: control {ours.get("participating")}, candidate {theirs.get("participating")}')
+    if ours.get('roles') != theirs.get('roles'):
+        problems.append(f'role drift: control {ours.get("roles")}, candidate {theirs.get("roles")}')
+    if running_digests(ours) != running_digests(theirs):
+        problems.append(f'running binaries differ: control {running_digests(ours)}, candidate {running_digests(theirs)}')
+    return problems
+
+
+def execute(case, fleet, spec, evidence, negative=False, proof=None):
     started = time.time()
     deadline = started + case.timeout
     run = Run(fleet, spec, evidence, case.node, case)
@@ -160,6 +270,8 @@ def execute(case, fleet, spec, evidence, negative=False):
         'names': steps.redacted_names(run.names),
         'failed': failures,
     }
+    if proof is not None:
+        receipt['proof'] = proof
     return result, receipt
 
 
@@ -209,12 +321,64 @@ def case_evidence(root, case):
     return Path(root) / case.id / stamp
 
 
-def run_case(case, fleet, spec, root, negative=False):
-    evidence = case_evidence(root, case)
-    result, receipt = execute(case, fleet, spec, evidence, negative)
+def write_receipt(evidence, receipt):
+    evidence.mkdir(parents=True, exist_ok=True)
     (evidence / 'receipt.json').write_text(json.dumps(receipt, indent=2, default=str))
     print('evidence ' + str(evidence), file=sys.stderr)
+
+
+def run_case(case, fleet, spec, root, negative=False, proof=None, receipt_out=None):
+    evidence = case_evidence(root, case)
+    if negative:
+        evidence = evidence.with_name(evidence.name + '-negative')
+    result, receipt = execute(case, fleet, spec, evidence, negative, proof)
+    write_receipt(evidence, receipt)
+    if receipt_out is not None:
+        receipt_out.update(receipt)
     return result
+
+
+def refused(case, failures, proof, root, negative=False):
+    """An infrastructure refusal of a case that never ran: recorded in a receipt, never a product result."""
+    result = {'id': case.id, 'verdict': 'unrun', 'cause': 'infrastructure', 'secs': 0, 'failed': failures}
+    if negative:
+        result['negative'] = True
+    evidence = case_evidence(root, case)
+    write_receipt(evidence.with_name(evidence.name + ('-negative' if negative else '-refused')),
+                  {**result, 'summary': case.summary, 'steps': [], 'proof': proof})
+    return result
+
+
+def attested_run(case, fleet, spec, root, digest, role, commit):
+    """Attest the fleet immediately before the case runs; refuse a failed attestation as infrastructure."""
+    placement = attest(fleet)
+    proof = proof_record(case.id, digest, placement, role, commit)
+    if not placement.get('ok'):
+        return refused(case, placement_refusal(placement), proof, root, negative=role == 'candidate'), proof, None
+    receipt = {}
+    result = run_case(case, fleet, spec, root, role == 'candidate', proof, receipt)
+    return result, proof, receipt
+
+
+def run_negative(case, fleet, spec, root, digest, commit, control=None):
+    """A negative proof beside a role-preserving matched control.
+
+    Without a recorded control receipt the control (the positive case) runs first on the same fleet. The candidate
+    runs only after a fresh attestation matches the control's fixture digest, participating nodes, active roles and
+    running binaries. A mismatched or unobservable control is an infrastructure failure, never a passing negative.
+    """
+    if control is None:
+        control_result, _, control = attested_run(case, fleet, spec, root, digest, 'control', commit)
+        if control is None:
+            return {**control_result, 'negative': True, 'failed': ['control: ' + m for m in control_result['failed']]}
+    placement = attest(fleet)
+    candidate = proof_record(case.id, digest, placement, 'candidate', commit)
+    candidate['control'] = {'fixture_digest': (control.get('proof') or {}).get('fixture_digest') if isinstance(control, dict) else None,
+                            'identity': (control.get('proof') or {}).get('identity') if isinstance(control, dict) else None}
+    problems = match_control(control, candidate)
+    if problems:
+        return refused(case, ['infrastructure: unmatched control: ' + m for m in problems], candidate, root, negative=True)
+    return run_case(case, fleet, spec, root, True, candidate)
 
 
 def command_case(args):
@@ -226,7 +390,13 @@ def command_case(args):
     except fleet_module.FleetError as error:
         print(verdict_line({'id': case.id, 'verdict': 'failed', 'cause': 'infrastructure', 'secs': 0, 'failed': [str(error)]}))
         return 1
-    result = run_case(case, fleet, spec, root, args.negative)
+    digest = fixture_digests(args.file, args.batches)[case.id]
+    commit = checkout_identity()['commit']
+    if args.negative:
+        control = json.loads(Path(args.control).read_text()) if args.control else None
+        result = run_negative(case, fleet, spec, root, digest, commit, control)
+    else:
+        result, _, _ = attested_run(case, fleet, spec, root, digest, 'positive', commit)
     print(verdict_line(result))
     return {'passed': 0, 'failed': 1, 'unrun': 2}[result['verdict']]
 
@@ -267,10 +437,10 @@ def batch_cases(spec, batch, only=None):
     return cases
 
 
-def run_batch(cases, fleet, spec, root, limit):
+def run_batch(cases, fleet, spec, root, limit, proofs=None):
     def work(case):
         try:
-            return run_case(case, fleet, spec, root, False)
+            return run_case(case, fleet, spec, root, False, (proofs or {}).get(case.id))
         except Exception as error:
             return {'id': case.id, 'verdict': 'failed', 'cause': 'infrastructure', 'secs': 0, 'failed': [f'{type(error).__name__}: {error}']}
 
@@ -319,7 +489,14 @@ def command_batch(args):
         for case in cases:
             print(verdict_line({'id': case.id, 'verdict': 'failed', 'cause': 'infrastructure', 'secs': 0, 'failed': [str(error)]}))
         return 1
-    results = run_batch(cases, fleet, spec, root, limit)
+    digests = fixture_digests(args.file, args.batches)
+    placement = attest(fleet)
+    commit = checkout_identity()['commit']
+    proofs = {case.id: proof_record(case.id, digests[case.id], placement, 'positive', commit) for case in cases}
+    if placement.get('ok'):
+        results = run_batch(cases, fleet, spec, root, limit, proofs)
+    else:
+        results = [refused(case, placement_refusal(placement), proofs[case.id], root) for case in cases]
     for result in sorted(results, key=lambda r: r['verdict'] == 'passed'):
         print(verdict_line(result), flush=True)
     verdicts = {r['verdict'] for r in results}
@@ -426,10 +603,15 @@ def run_job(operation, cases_file, batches_file, *, batch_filter=None, case_filt
         # The spec check keeps writes out of read_only cases; the transport refuses any that still reach it.
         fleet.read_only = bool(read_only)
 
+    digests = fixture_digests(cases_file, batches_file)
+    selected = {cid: digests[cid] for b in planned for cid in b['cases']}
+    identity = checkout_identity()
     verdict = {
         'job': operation,
         'file': str(cases_file.relative_to(fleet_module.CHECKOUT) if cases_file.is_relative_to(fleet_module.CHECKOUT) else cases_file),
-        'orbit': checkout_identity(),
+        'orbit': identity,
+        'fixture_digest': selection_digest(selected),
+        'fixture_digests': selected,
         'snapshot': None if no_reset else snapshot,
         'read_only': bool(read_only),
         'evidence': str(root),
@@ -496,9 +678,18 @@ def run_job(operation, cases_file, batches_file, *, batch_filter=None, case_filt
             except Exception as error:
                 entry['fingerprint'] = {'error': str(error)}
 
+        # After reset and setup, immediately before the cases: what runs and where the roles are.
+        placement = attest(fleet)
+        entry['placement'] = placement
+        proofs = {c.id: proof_record(c.id, digests[c.id], placement, 'positive', identity['commit']) for c in cases}
+        if not placement.get('ok'):
+            print(f'batch {name}: attestation refused: {placement.get("failure")}', file=sys.stderr, flush=True)
+            results += [{**refused(c, placement_refusal(placement), proofs[c.id], root), 'batch': name} for c in cases]
+            continue
+
         print(f'batch {name}: running {len(cases)} cases', file=sys.stderr, flush=True)
         at = time.monotonic()
-        ran = run_batch(cases, fleet, spec, root, parallel or spec.parallel)
+        ran = run_batch(cases, fleet, spec, root, parallel or spec.parallel, proofs)
         entry['secs']['cases'] = round(time.monotonic() - at, 1)
         results += [{**r, 'batch': name, 'evidence': str(root / r['id'])} for r in ran]
 
@@ -825,6 +1016,7 @@ def main(argv=None):
     p_case.add_argument('--file', required=True)
     p_case.add_argument('--batches', default=str(BATCHES))
     p_case.add_argument('--negative', action='store_true')
+    p_case.add_argument('--control', help='receipt.json of a matched control run; without it the control runs first')
     p_case.add_argument('--evidence')
 
     p_setup = commands.add_parser('setup', help='run batch setup steps on the inner fleet')

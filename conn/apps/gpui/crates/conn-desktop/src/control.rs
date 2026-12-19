@@ -216,11 +216,12 @@ pub fn is_thread_link_terminator(ch: char) -> bool {
     ch.is_whitespace() || matches!(ch, '<' | '>' | ')' | '"' | '\'')
 }
 
-/// The `conn://thread/<environmentId>/<threadId>` link for a thread: what "Copy thread link"
-/// writes. The ids go in as written, as the Conn Server writes them in its own links.
+/// The `orbit://thread/<environmentId>/<threadId>` link for a thread: what "Copy thread link"
+/// writes. The ids go in as written, as the Conn Server writes them in its own links. The
+/// older `conn://thread/…` and `t3-thread://v2/…` forms still parse.
 #[must_use]
 pub fn format_thread_link(environment_id: &str, thread_id: &str) -> String {
-    format!("conn://thread/{environment_id}/{thread_id}")
+    format!("orbit://thread/{environment_id}/{thread_id}")
 }
 
 /// The query keys a `conn://thread/…` deep link names its environment by.
@@ -1018,9 +1019,9 @@ mod tests {
     }
 
     #[test]
-    fn formats_the_conn_thread_link_and_reads_it_back() {
+    fn formats_the_orbit_thread_link_and_reads_it_back() {
         let text = format_thread_link("env-1", "thr-9");
-        assert_eq!(text, "conn://thread/env-1/thr-9");
+        assert_eq!(text, "orbit://thread/env-1/thr-9");
         assert_eq!(parse_thread_link(&text), link(Some("env-1"), "thr-9"));
     }
 

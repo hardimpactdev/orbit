@@ -15,7 +15,7 @@
 #   arm64 unwinder can address, so `catch_unwind` fails. `dev-daily` stays under it; the build
 #   stops here if it ever does not.
 #
-# The bundle matches the one `dev-hot.sh` installs: name `Conn`, id `com.nckrtl.conn.dev`,
+# The bundle matches the one `dev-hot.sh` installs: name `Commander Dev`, id `com.nckrtl.conn.dev`,
 # `icon.icns`, the web panels in `Contents/Resources/panels`, signed with the Developer ID of
 # team `9SVJ4SYB9B` without hardened runtime (CEF loads on demand). It also carries
 # `conn-browser-panel` and `conn-database-helper` beside the app binary, so the app needs no
@@ -273,12 +273,12 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleDisplayName</key><string>Conn</string>
+  <key>CFBundleDisplayName</key><string>Commander Dev</string>
   <key>CFBundleExecutable</key><string>conn-app</string>
   <key>CFBundleIconFile</key><string>icon.icns</string>
   <key>CFBundleIdentifier</key><string>${BUNDLE_ID}</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>CFBundleName</key><string>Conn</string>
+  <key>CFBundleName</key><string>Commander Dev</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
   <key>CFBundleVersion</key><string>0.1.0</string>

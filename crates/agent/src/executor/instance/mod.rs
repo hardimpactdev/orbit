@@ -31,6 +31,7 @@ mod environment;
 mod fleet;
 pub(crate) mod github;
 pub(super) mod incus;
+pub(crate) use incus::running_since;
 mod machine;
 pub(super) mod mail;
 mod nested;
@@ -310,22 +311,18 @@ pub(super) fn reconcile_project_after_runtime(
                     name,
                     id,
                     unit_migrated && !model_restarted,
-                )?;
-                let station_restarted = match station_outcome {
-                    conn::StationReconcileOutcome::Restarted => {
-                        ctx.deferred_stations.remove(project, name);
-                        true
-                    }
-                    conn::StationReconcileOutcome::Deferred => {
-                        ctx.deferred_stations.insert(project, name);
-                        false
-                    }
-                    conn::StationReconcileOutcome::UpToDate
-                    | conn::StationReconcileOutcome::NotRunning => {
-                        ctx.deferred_stations.remove(project, name);
-                        false
-                    }
-                };
+                );
+                conn::record_station_outcome(
+                    &ctx.deferred_stations,
+                    project,
+                    name,
+                    station_outcome.as_ref().map_err(String::as_str),
+                    conn::container_run(project, name),
+                );
+                let station_restarted = matches!(
+                    station_outcome?,
+                    conn::StationReconcileOutcome::Restarted { .. }
+                );
                 any_station_restarted |= station_restarted;
                 let restarted = model_restarted || station_restarted;
                 if !restarted && !available.is_empty() {
@@ -341,7 +338,7 @@ pub(super) fn reconcile_project_after_runtime(
                 Ok(())
             }
             "Stopped" => {
-                ctx.deferred_stations.remove(project, name);
+                ctx.deferred_stations.forget(project, name);
                 rebind::sync_model_env(ctx, project, name)?;
                 let _ = conn::migrate_stopped_unit(s, project, name)?;
                 Ok(())
@@ -1601,6 +1598,8 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     power_forget(ctx, p.instance_id)?;
     mail::forget(&s.state, p.instance_id).map_err(|e| format!("remove mail state: {e}"))?;
     transfer::forget_import_state(&s.state, p.instance_id);
+    // The Instance no longer runs a Conn Server to report or sweep.
+    ctx.deferred_stations.forget(&project, &name);
     Ok(json!({
         "container": name,
         "removed": existed,

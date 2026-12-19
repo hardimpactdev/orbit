@@ -90,11 +90,9 @@ impl Handler for Calls {
     }
 
     fn node_doctor(&self, _: NodeDoctor) -> Result<orbit_proto::state::NodeState, String> {
-        let ctx = &self.0;
-        Ok(crate::observer::state::observe(
-            &ctx.roles,
-            &ctx.node,
-            &ctx.session_key,
+        Ok(doctor_report(
+            &self.0,
+            crate::executor::instance::running_since,
         ))
     }
 
@@ -117,6 +115,19 @@ impl Handler for Calls {
     fn database_query(&self, call: DatabaseQuery) -> Result<QueryRows, String> {
         redacted(database::read::query(&call))
     }
+}
+
+/// The `node_doctor` report: the node state the observer publishes, with each running Instance's Station outcome,
+/// so a Gateway that records it as the node's newest report never loses a deferred or failed Conn Server.
+fn doctor_report(
+    ctx: &Context,
+    running_since: impl FnMut(&str, &str) -> Result<Option<String>, String>,
+) -> orbit_proto::state::NodeState {
+    crate::observer::state::with_instance_stations_using(
+        crate::observer::state::observe(&ctx.roles, &ctx.node, &ctx.session_key),
+        &ctx.deferred_stations,
+        running_since,
+    )
 }
 
 #[cfg(test)]
@@ -190,5 +201,24 @@ mod tests {
         let scan = calls.tool_scan(ToolScan {}).unwrap();
         let managers: Vec<_> = scan.managers.iter().map(|m| m.manager.as_str()).collect();
         assert_eq!(managers, ["apt", "composer", "vp", "brew"]);
+    }
+
+    #[test]
+    fn node_doctor_reports_the_recorded_instance_station_outcomes() {
+        use orbit_proto::station::{InstanceStation, InstanceStationState};
+
+        let ctx = crate::executor::tests::ctx();
+        ctx.deferred_stations.observe(
+            "p",
+            "instance-4",
+            Some(InstanceStation {
+                state: InstanceStationState::DeferredBusy,
+                target: Some("0.7.7".into()),
+            }),
+            Some("run-1".into()),
+        );
+        let report = doctor_report(&ctx, |_, _| Ok(Some("run-1".into())));
+        let instances = report.station_observation.unwrap().instances;
+        assert_eq!(instances[&4].state, InstanceStationState::DeferredBusy);
     }
 }

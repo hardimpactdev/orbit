@@ -15,6 +15,10 @@
 //! budget, the end of a park or wake that held the Instance, `task:complete` and `task:cancel` run it again. A repeated
 //! merged delivery, the merge queue's tick or Gateway start leave it alone.
 //!
+//! A merged head that is no commit Orbit published, an agent delivered or a conflict round published records
+//! `external_commit`: someone pushed to the task branch outside Orbit, so the task was neither touchless nor a first
+//! pass (`GET /api/v1/task-insights`). A delivery without its head records nothing.
+//!
 //! A merge into the default branch also records `merge_commit_sha`, the commit GitHub's merge created there, when the
 //! delivery names a full one; [`deploy`] then follows that commit into the Project's live release.
 
@@ -140,13 +144,23 @@ async fn merged(
         commit_recorded |= tasks::transaction(async {
             let recorded = store::sql(
                 "UPDATE tasks SET merged_at = COALESCE(merged_at, ?2),
-                     merge_commit_sha = COALESCE(merge_commit_sha, ?4), updated_at = ?3
+                     merge_commit_sha = COALESCE(merge_commit_sha, ?4), updated_at = ?3,
+                     external_commit = CASE
+                         WHEN ?5 IS NULL OR EXISTS (
+                             SELECT 1 FROM task_publications p
+                             WHERE p.task_id = ?1 AND lower(json_extract(p.pull_request, '$.commit')) = lower(?5)
+                             UNION ALL SELECT 1 FROM task_handoffs h
+                             WHERE h.task_id = ?1 AND lower(h.commit_sha) = lower(?5)
+                             UNION ALL SELECT 1 FROM task_conflict_rounds r
+                             WHERE r.task_id = ?1 AND lower(r.published) = lower(?5))
+                         THEN external_commit ELSE 1 END
                  WHERE id = ?1 AND (merged_at IS NULL OR (merge_commit_sha IS NULL AND ?4 IS NOT NULL))",
             )?
             .bind(task)
             .bind(store::ts(merged_at))
             .bind(store::ts(Utc::now()))
             .bind(merge_commit.as_deref())
+            .bind(head.as_ref().map(Commit::as_str))
             .update()
             .await
             .map_err(crate::database_error)?;

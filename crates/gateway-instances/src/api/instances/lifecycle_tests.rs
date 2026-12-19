@@ -629,7 +629,7 @@ async fn transfer_rerenders_env_and_network_access_for_the_destination(app: Appl
     // The destination writes its own gateway into FrankenPHP's configuration: the import names the web folders.
     assert_eq!(
         runs[import_at].params["web"],
-        json!({"root": "/srv/workspace/public", "application": "/srv/workspace"}),
+        json!({"root": "/srv/workspace/public", "application": "/srv/workspace", "serve": "php"}),
         "{}",
         runs[import_at].params
     );
@@ -2744,6 +2744,57 @@ async fn production_transfer_admission_refuses_split_conflicts_and_busy_instance
     super::tests::settle(&s, &res["data"]).await;
 }
 
+/// A static panel's production transfer imports its release with the same `web` its deploys send: rooted at `dist/`,
+/// served statically, the application folder outside the root.
+#[laravel::test(app = production_transfer_app)]
+async fn a_static_panel_transfer_imports_its_dist_root_served_statically(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    prod_node("p1", "10.9.0.11", true, &agent).await;
+    prod_node("p2", "10.9.0.12", true, &agent).await;
+    let id = production_on("p1", "panel").await;
+    let i = idb::get(id).await.unwrap().unwrap();
+    let p = db::projects::get_project_by_id(i.project_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut f = db::projects::ProjectFields::from(&p);
+    f.root = Some("panels/tasks/dist".into());
+    db::projects::update_project(p.id, &f, Utc::now())
+        .await
+        .unwrap();
+
+    let (status, res) = post(
+        &s,
+        &format!("/api/v1/instances/{id}/transfer"),
+        Some(json!({"node": "p2"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    super::tests::settle(&s, &res["data"]).await;
+    let op_id = res["data"]["id"].as_str().unwrap().to_owned();
+    let op = db::get_operation(op_id.parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(op.status, db::Status::Succeeded, "{:?}", op.error);
+    let import = agent
+        .runs()
+        .into_iter()
+        .find(|r| r.order.starts_with(&op_id) && r.kind == action::INSTANCE_TRANSFER_IMPORT)
+        .expect("the import")
+        .params;
+    assert_eq!(import["application"], "/srv/workspace/panels/tasks");
+    assert_eq!(
+        import["web"],
+        json!({
+            "root": "/srv/workspace/panels/tasks/dist",
+            "application": "/srv/workspace/panels/tasks",
+            "serve": "static",
+        })
+    );
+}
+
 /// A single-node production transfer drains and exports the live release on the source, imports it with the
 /// destination's `.env`, Routes, Processes and Schedules, cuts the records over with no `old`, publishes the Routes on
 /// the destination before withdrawing them on the source, then removes the source's release state.
@@ -2864,7 +2915,7 @@ async fn a_production_transfer_moves_the_live_release_routes_and_work(app: Appli
     assert_eq!(import["application"], "/srv/workspace");
     assert_eq!(
         import["web"],
-        json!({"root": "/srv/workspace/public", "application": "/srv/workspace"})
+        json!({"root": "/srv/workspace/public", "application": "/srv/workspace", "serve": "php"})
     );
     assert_eq!(
         import["routes"],
