@@ -460,6 +460,7 @@ fn the_live_host_reads_an_environment_id_and_runs_the_cli_as_its_own_account() {
         },
         state_dir: dir.path().join("state"),
         environment_id: ENV.into(),
+        port: 3773,
     };
     let out = station.cli(&["auth", "session", "list", "--json"]).unwrap();
     assert_eq!(
@@ -484,4 +485,71 @@ fn the_live_host_reads_an_environment_id_and_runs_the_cli_as_its_own_account() {
             "{error}"
         );
     }
+}
+
+#[test]
+fn the_listening_port_follows_the_servers_own_precedence() {
+    let port = |program: &[&str], env: &[(&str, &str)]| {
+        let d = launch_agent(program, env);
+        let (_, args, _) = unwrap_env(&d.program);
+        let env = |k: &str| {
+            d.environment
+                .iter()
+                .rev()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v.clone())
+        };
+        listen_port(args, &env)
+    };
+    let bin = "/opt/conn-server";
+    assert_eq!(port(&[bin, "serve"], &[]), Some(3773));
+    assert_eq!(
+        port(&[bin, "serve"], &[("T3CODE_PORT", "4100")]),
+        Some(4100)
+    );
+    assert_eq!(
+        port(&[bin, "--port", "4200"], &[("T3CODE_PORT", "4100")]),
+        Some(4200)
+    );
+    assert_eq!(
+        port(&[bin, "--listen=0.0.0.0:4300", "--port", "4200"], &[]),
+        Some(4300)
+    );
+    assert_eq!(port(&[bin, "--port", "0"], &[]), None);
+    assert_eq!(port(&[bin, "--port", "high"], &[]), None);
+}
+
+#[test]
+fn discovery_finds_the_one_host_station_whatever_it_serves() {
+    let station = discover(&mac_host()).unwrap().unwrap();
+    assert_eq!(station.environment_id, ENV);
+    assert_eq!(station.port, 3773);
+    assert_eq!(station.state_dir, Path::new("/Users/nick/.t3/userdata"));
+}
+
+#[test]
+fn discovery_answers_none_when_no_host_station_is_installed() {
+    assert_eq!(discover(&FakeHost::default()), Ok(None));
+}
+
+#[test]
+fn discovery_refuses_unusable_or_ambiguous_stations() {
+    let mut broken = mac_host();
+    broken.environments.clear();
+    let error = discover(&broken).unwrap_err();
+    assert!(error.starts_with("conn.host_station_missing"), "{error}");
+
+    let mut two = mac_host();
+    two.descriptors.push(Ok(launch_agent(
+        &[
+            "/Applications/Conn Server.app/Contents/MacOS/conn-server",
+            "--state-dir",
+            "/Users/nick/other",
+        ],
+        &[],
+    )));
+    two.environments
+        .insert("/Users/nick/other".into(), OTHER_ENV.to_owned());
+    let error = discover(&two).unwrap_err();
+    assert!(error.starts_with("conn.host_station_ambiguous"), "{error}");
 }

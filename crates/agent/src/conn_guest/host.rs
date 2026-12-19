@@ -7,7 +7,7 @@
 //! is never touched.
 //!
 //! [`locate`] answers a [`HostStation`]; [`HostStation::cli`] runs its CLI as the Station's account against its state
-//! folder. Host session issuance ([`session_issue`]) uses them, and so can host self-registration. No token enters a
+//! folder. Host session issuance ([`session_issue`]) and host self-registration ([`super::register`]) use them. No token enters a
 //! command line, a log or an error.
 
 use std::ffi::{CStr, CString};
@@ -103,6 +103,9 @@ pub struct HostStation {
     pub state_dir: PathBuf,
     /// The environment its state folder names.
     pub environment_id: String,
+    /// The port the Station listens on, as its service names it (`--listen`, `--port`, `T3CODE_PORT`), else the
+    /// server's default [`super::PORT`].
+    pub port: u16,
 }
 
 /// What [`locate`] reads from the host. [`LiveHost`] reads the real one.
@@ -211,13 +214,82 @@ pub fn resolve(host: &dyn HostSystem, d: &Descriptor) -> Result<HostStation, Str
                 state_dir.join(ENVIRONMENT_ID_FILE).display()
             )
         })?;
+    let port =
+        listen_port(args, &env).ok_or_else(|| format!("{source} names no valid listening port"))?;
     Ok(HostStation {
         source: d.source.clone(),
         binary,
         account,
         state_dir,
         environment_id,
+        port,
     })
+}
+
+/// The one host Station installed on this Node, whatever environment it serves, for self-registration. `None` when no
+/// host Station is installed. Only host service descriptors are read, so an Instance's Station is never found.
+///
+/// # Errors
+/// - `conn.host_station_missing` when Stations are installed but none can be resolved;
+/// - `conn.host_station_ambiguous` when more than one resolves.
+pub fn discover(host: &dyn HostSystem) -> Result<Option<HostStation>, String> {
+    let descriptors = host.descriptors();
+    if descriptors.is_empty() {
+        return Ok(None);
+    }
+    let mut found = Vec::new();
+    let mut unresolved = Vec::new();
+    for descriptor in descriptors {
+        match descriptor.and_then(|d| resolve(host, &d)) {
+            Ok(station) => found.push(station),
+            Err(error) => unresolved.push(error),
+        }
+    }
+    match found.len() {
+        1 => Ok(found.pop()),
+        0 => Err(format!(
+            "conn.host_station_missing: no host Conn Server on this node can be used: {}",
+            unresolved.join("; ")
+        )),
+        _ => Err(format!(
+            "conn.host_station_ambiguous: {} host Conn Servers are installed on this node: {}",
+            found.len(),
+            found
+                .iter()
+                .map(|s| s.source.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
+/// The value of the last of `names` in `args`, as `--name value` or `--name=value`.
+fn flag_value(args: &[String], names: &[&str]) -> Option<String> {
+    let mut value = None;
+    let mut words = args.iter();
+    while let Some(word) = words.next() {
+        for name in names {
+            if word == name {
+                value = words.next().cloned();
+            } else if let Some(v) = word.strip_prefix(name).and_then(|r| r.strip_prefix('=')) {
+                value = Some(v.to_owned());
+            }
+        }
+    }
+    value.filter(|v| !v.trim().is_empty() && !v.starts_with('-'))
+}
+
+/// The port as `conn-server`'s CLI reads it: `--listen host:port`, else `--port`, else `$T3CODE_PORT`, else the
+/// default. `None` for a value that is not a port.
+fn listen_port(args: &[String], env: &dyn Fn(&str) -> Option<String>) -> Option<u16> {
+    let raw = match flag_value(args, &["--listen"]) {
+        Some(listen) => listen.rsplit_once(':')?.1.to_owned(),
+        None => match flag_value(args, &["--port"]).or_else(|| env("T3CODE_PORT")) {
+            Some(port) => port,
+            None => return Some(super::PORT),
+        },
+    };
+    raw.trim().parse::<u16>().ok().filter(|p| *p > 0)
 }
 
 /// The program, its arguments and the environment an `env [NAME=value…]` wrapper sets.
@@ -259,20 +331,7 @@ fn state_dir(
     env: &dyn Fn(&str) -> Option<String>,
     account_home: &Path,
 ) -> Option<PathBuf> {
-    let flag = |names: &[&str]| {
-        let mut value = None;
-        let mut words = args.iter();
-        while let Some(word) = words.next() {
-            for name in names {
-                if word == name {
-                    value = words.next().cloned();
-                } else if let Some(v) = word.strip_prefix(name).and_then(|r| r.strip_prefix('=')) {
-                    value = Some(v.to_owned());
-                }
-            }
-        }
-        value.filter(|v| !v.trim().is_empty() && !v.starts_with('-'))
-    };
+    let flag = |names: &[&str]| flag_value(args, names);
     let home = env("HOME").map_or_else(|| account_home.to_owned(), PathBuf::from);
     let expand = |raw: String| match raw.strip_prefix('~') {
         Some("") => home.clone(),
