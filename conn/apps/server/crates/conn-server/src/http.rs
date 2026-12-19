@@ -2770,7 +2770,7 @@ mod tests {
             assert!(!page.has_more_history);
         }
 
-        // `project add` on a running server: an operate-scoped bearer adds the project now.
+        // `POST /api/projects/mutate` on a running server: an operate-scoped bearer adds it now.
         let root = dir.to_string_lossy().into_owned();
         let add = json!({"type": "project.create", "commandId": "add-1",
             "projectId": conn_engine::SqliteEngine::project_id_for(&root),

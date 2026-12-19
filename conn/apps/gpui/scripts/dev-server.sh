@@ -70,10 +70,23 @@ case "$cmd" in
       --state-dir "$DEV/state" \
       --label conn-gpui-dev \
       --sdk-host "$DEV/sdk-host/index.mjs" \
-      --project "$DEV/projects/conn-gpui" \
-      --project "$DEV/projects/hello-rust" \
       > "$DEV/server.log" 2>&1 &
     echo $! > "$DEV/server.pid"
+    # Register the demo projects as a client does, over `POST /api/projects/mutate`.
+    for _ in $(seq 1 100); do
+      curl -sf "http://127.0.0.1:$PORT/.well-known/t3/environment" >/dev/null && break
+      if ! running; then
+        echo "server exited:"; cat "$DEV/server.log"; exit 1
+      fi
+      sleep 0.1
+    done
+    token=$("$BIN" auth session issue --state-dir "$DEV/state" --label conn-gpui-dev --token-only)
+    for name in conn-gpui hello-rust; do
+      curl -sf -o /dev/null -X POST "http://127.0.0.1:$PORT/api/projects/mutate" \
+        -H "authorization: Bearer $token" -H 'content-type: application/json' \
+        --data "{\"type\":\"project.create\",\"commandId\":\"dev-$name\",\"projectId\":\"dev-$name\",\"title\":\"$name\",\"workspaceRoot\":\"$DEV/projects/$name\"}" \
+        || echo "could not add $name (already there?)"
+    done
     for _ in $(seq 1 100); do
       if url=$(grep -o 'pairingUrl: [^ ]*' "$DEV/server.log" | head -1 | cut -d' ' -f2) && [[ -n "$url" ]]; then
         echo "$url" > "$DEV/pairing-url"

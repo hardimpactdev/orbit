@@ -601,8 +601,9 @@ mod tests {
             .unwrap()
     }
 
-    /// Review reads a project added at run time, outside the server's folder. All three
-    /// `review.*` methods go through the same guard, and refuse a folder outside every project.
+    /// Review reads a project created at run time over `projects.mutate`, outside the
+    /// server's folder. All three `review.*` methods go through the same guard, and refuse a
+    /// folder outside every project.
     #[tokio::test(flavor = "current_thread")]
     async fn review_follows_projects_added_at_run_time() {
         let root =

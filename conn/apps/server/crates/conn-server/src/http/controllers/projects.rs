@@ -19,8 +19,8 @@ use crate::{
 
 use super::app_state;
 
-/// `POST /api/projects/mutate`: `projects.mutate` over HTTP, so `conn-server project add`
-/// reaches a running server without a WebSocket (Orbit adds its project this way). The body
+/// `POST /api/projects/mutate`: `projects.mutate` over HTTP, for a caller without a
+/// WebSocket. The body
 /// is the method's payload. It needs the same scopes as over `/ws`
 /// (`requiredScopesForProjectMutation`): changing scripts, which run on the host, takes
 /// `settings:write` too. Errors answer as `project/http.ts` does.
@@ -65,11 +65,6 @@ pub async fn mutate(
 fn is_invalid_project_command(error: &Value) -> bool {
     matches!(
         error["cause"]["_tag"].as_str(),
-        Some(
-            "ProjectNotFoundError"
-                | "ProjectConflictError"
-                | "ProjectNotEmptyError"
-                | "ProjectInvalidError"
-        )
+        Some("ProjectConflictError" | "ProjectNotEmptyError" | "ProjectInvalidError")
     )
 }

@@ -130,7 +130,7 @@ async function started(binary, pattern, use) {
   NodeFS.mkdirSync(project);
   const child = NodeChildProcess.spawn(
     program,
-    ["--listen", "127.0.0.1:0", "--state-dir", NodePath.join(tmp, "state"), "--project", project],
+    ["--listen", "127.0.0.1:0", "--state-dir", NodePath.join(tmp, "state"), project],
     { cwd: tmp, stdio: ["ignore", "pipe", "pipe"], env: sealedEnv(tmp) },
   );
   try {

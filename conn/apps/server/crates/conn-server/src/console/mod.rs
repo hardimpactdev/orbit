@@ -206,28 +206,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn project_add_command_writes_projects_json_and_stdout() {
-        let state = TempDir::new("project-state");
-        let workspace = TempDir::new("project-ws");
-        let app = build_cli_application(&state.0).expect("build cli app");
-
-        let res = app
-            .command(&format!(
-                "project add {} --title DemoProj --state-dir {}",
-                workspace.0.display(),
-                state.0.display()
-            ))
-            .await;
-        res.assert_successful()
-            .assert_output_contains("Added project ")
-            .assert_output_contains("(DemoProj)");
-        assert!(
-            state.0.join("projects.json").exists(),
-            "projects.json should be created"
-        );
-    }
-
-    #[tokio::test]
     async fn thread_command_returns_expected_exit_code() {
         let state = TempDir::new("thread-env");
         let app = build_cli_application(&state.0).expect("build cli app");

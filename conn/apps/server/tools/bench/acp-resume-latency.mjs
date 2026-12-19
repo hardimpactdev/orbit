@@ -430,18 +430,21 @@ try {
   debug("booting server 1");
   activeServer = await startServer();
   debug("server 1 ready");
-  NodeChildProcess.execFileSync(
-    binary,
-    ["project", "add", workspace, "--title", "ACP Bench", "--state-dir", state],
-    { env, encoding: "utf8" },
-  );
-  debug("project added; issuing a session");
+  debug("issuing a session");
   const token = sessionToken(binary, state, env, "ACP Bench");
   debug("session issued; opening shell ws");
 
   const shellSock = await openWs(activeServer.origin, activeServer.port, token);
   openSockets.push(shellSock);
   const realWorkspace = NodeFS.realpathSync(workspace);
+  // Register the workspace as the web client does, then find it in the initial snapshot.
+  await shellSock.rpc("projects.mutate", {
+    type: "project.create",
+    commandId: randomUUID(),
+    projectId: randomUUID(),
+    title: "ACP Bench",
+    workspaceRoot: realWorkspace,
+  });
   let resolveProject;
   const projectPromise = new Promise((r) => (resolveProject = r));
   shellSock.subscribe("orchestration.subscribeShell", {}, (values) => {

@@ -448,6 +448,26 @@ because a silent dead socket would otherwise hold its session forever. Proof: se
 `a_suspended_client_stays_connected` (failed with 1001 before), `disconnect_stops_every_stream`,
 `a_dead_peer_is_cleaned_up_on_a_failed_write`, `accepted_sockets_get_keepalive`.
 
+## Station project registration removed (Phase 7D-8d part 2, 2026-12-19)
+
+Technician launches task threads on the bound folder with no project row (7D-8d part 1), so
+Station drops its own registration paths:
+
+- `conn-server project add`, `serve --project` and `projects.json` are gone. The command and
+  the flag answer as unknown (exit 2). An old `projects.json` stays on disk unread. The
+  short form (`conn-server <dir>`) and `--auto-bootstrap-project-from-cwd` still offer the
+  served folder.
+- `projects.mutate` no longer uses a generic `ProjectNotFoundError`: a missing project on
+  update or delete is a `ProjectInvalidError` ("Project <id> does not exist."). It stays a
+  caller error: HTTP answers 400, and `/mcp` answers `invalid_request` with that message.
+- Kept: `POST /api/projects/mutate` and its tests, `thread list --project`, typed annotation
+  and import errors, the project tables, and the contract types.
+- Callers moved: the Orbit, instances and memory flows, `claude-proof.mjs` and the Rust
+  live-server tests launch on the bound folder (`existing_folder` with the folder's derived
+  project id, `tools/project-id.mjs`, as Technician sends) or use the short form. The benches and Desktop
+  scripts register projects over `projects.mutate` or `--auto-bootstrap-project-from-cwd`.
+  `orbit-flow.mjs` checks that the workspace has no row before its launch.
+
 ## Station Files, VCS and the checkout guard without a project row (Phase 7D-8b part 1, 2026-12-19)
 
 Since 7D-8a a thread bound to its own folder runs with no Station project row. Station's
