@@ -51,7 +51,10 @@ pub enum FfiFeedDetail {
 impl FfiFeedDetail {
     pub(crate) fn from_detail(detail: &FeedDetail) -> Option<Self> {
         Some(match detail {
-            FeedDetail::Delegated(_) | FeedDetail::DelegatedNotice { .. } => return None,
+            // The proposal card lands with the Mac and iPhone previews (5A-2, 5A-3).
+            FeedDetail::Delegated(_)
+            | FeedDetail::DelegatedNotice { .. }
+            | FeedDetail::BriefProposal(_) => return None,
             FeedDetail::Message {
                 sender,
                 thread,

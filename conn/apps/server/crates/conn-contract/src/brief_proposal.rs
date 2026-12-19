@@ -28,6 +28,10 @@ use serde_json::Value;
 /// The tool-output key a proposal travels under. Distinct from `orbitTask`, which only a created Hub task uses.
 pub const ORBIT_TASK_BRIEF_PROPOSAL_KEY: &str = "orbitTaskBriefProposal";
 
+/// The Conn Station tool that checks a proposal and returns it under [`ORBIT_TASK_BRIEF_PROPOSAL_KEY`]. It writes
+/// nothing: no Hub request, no task id, no task link, no board change, and no proposed command runs.
+pub const BRIEF_PROPOSAL_TOOL: &str = "propose_orbit_task_brief";
+
 /// The proposal contract version this crate reads and writes.
 pub const BRIEF_PROPOSAL_CONTRACT_VERSION: u32 = 1;
 
