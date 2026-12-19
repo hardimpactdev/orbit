@@ -136,9 +136,19 @@ Desktop loads hosted add-ons from the bound profile’s `panels` section. Its `p
 
 Each thread keeps its own add-on pages, including the web API panel. Background tool calls and preview operations use the requesting thread’s page. Switching threads restores parked pages. A page whose panel has a tab open in its thread is never released while hidden. Desktop keeps up to eight other parked pages (those mounted only for agents) and protects pending calls until they finish. Closing an add-on tab releases its page and bridge. On close, the API page flushes pending edits and Desktop waits up to two seconds for its acknowledgement. Saved API requests belong to the environment and project. The primary environment can read requests saved under the old project key.
 
-## Orbit Panel development relay on panel-dev
+## Desktop Nodes relay for bridged registered panels
 
-The mounted Orbit Panel can select project 89 / instance 4197 through its authenticated desktop bridge. The selection binds one browser to a fixed Nodes read and expires after 120 seconds if no browser pairs. Explicitly closing the Orbit tab releases its bridge and revokes its Nodes session. Native input, the panel origin and its existing device grant authorize the operation. On nick, an HTTPS probe in the mounted panel selected and paired in one gesture. The 4197 browser rendered 16 rows with a matching receipt, then refused a new read after detach. Suspending the native process with a read pending expired the lease and cleared the screen. The [standalone Nodes Relay add-on](../panels/nodes-relay/) is a test fixture. The embedded target picker belongs to the Orbit Panel project.
+Any panel can use the desktop Nodes relay, whatever its id. Its Conn profile registration must meet all of these:
+
+- It holds the bridge switch (`api.send`) at its registered origin.
+- Conn mounts it at that origin. A bundled panel served from the bridge's own loopback origin gets no relay.
+- Its profile row carries both `orbitProjectId` and `orbitInstanceId`, each a positive integer. Conn reads both only from a synced profile row, never from a local `conn-panel.json` or from the page.
+
+The relay connects to the registered mounted origin plus the fixed path `/__conn/nodes-v1`: `wss://` for an `https://` origin, `ws://` for a loopback dev origin. Its only selectable target is the row's `orbitProjectId` / `orbitInstanceId`. A page cannot supply the WebSocket URL, the project or the instance. A selection with any other ids, or with extra fields such as `url`, is refused. The selection still needs fresh native input. It binds one browser to the fixed read-only Hub Nodes read and expires after 120 seconds if no browser pairs. Explicitly closing the panel's tab releases its bridge and revokes its Nodes session. Relay control requests must carry the mounted origin as `Origin`.
+
+**Action needed for the existing Orbit Panel relay.** Earlier builds hard-coded panel id `orbit`, project 89 / instance 4197 and `wss://panel-dev.orbit-panel.test:5173/__conn/nodes-v1`. From this change on, the Orbit Panel gets no relay until its profile row adds `"orbitInstanceId": 4197` beside `"orbitProjectId": 89`. Its registered `url` or `dev.url` must also be the `https://panel-dev.orbit-panel.test:5173` origin it is mounted at. Orbit's `ext-conn` profile validator does not know `orbitInstanceId` yet: it keeps the field as a Conn-added property but neither emits nor checks it.
+
+Earlier verification of the fixed target, on nick: an HTTPS probe in the mounted Orbit Panel selected and paired in one gesture. The 4197 browser rendered 16 rows with a matching receipt, then refused a new read after detach. Suspending the native process with a read pending expired the lease and cleared the screen. The [standalone Nodes Relay add-on](../panels/nodes-relay/) is a test fixture. It connects to the broker at the origin it is served from. The embedded target picker belongs to the Orbit Panel project.
 
 ## Approved desktop panel reference, 25 November 2026
 
