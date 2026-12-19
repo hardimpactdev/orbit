@@ -248,12 +248,33 @@ def tested_merge(run, repo):
     return found.pop() if len(found) == 1 else None
 
 
+def tested_merge_group(branch, head, tree, base_tree):
+    """Whether a merge group run on `branch` at commit `head` tested `tree` against `base_tree`.
+
+    GitHub names a merge group's branch gh-readonly-queue/<base>/... and builds its commit on the
+    queue's base: the commit is the tree it tested and its first parent is the base it tested
+    against. A branch, commit or parent GitHub does not answer in that shape proves nothing."""
+    if not (branch.startswith(f"gh-readonly-queue/{BRANCH}/") and COMMIT.fullmatch(head)):
+        return False
+    commit = api(f"git/commits/{head}")
+    if field(commit, "sha") != head or field(commit, "tree", "sha") != tree:
+        return False
+    parents = field(commit, "parents")
+    if not (isinstance(parents, list) and parents):
+        return False
+    first = field(parents[0], "sha")
+    if not (isinstance(first, str) and COMMIT.fullmatch(first)
+            and all(isinstance(sha := field(parent, "sha"), str) and COMMIT.fullmatch(sha) for parent in parents)):
+        return False
+    parent = api(f"git/commits/{first}")
+    return field(parent, "sha") == first and field(parent, "tree", "sha") == base_tree
+
+
 def tested_for_main(run, tree, base_tree, repo, trusted):
     """Whether the run tested `tree` against `base_tree`, with main's CI, on a pull request that only ever targeted main."""
     event, branch, head = text(run, "event"), text(run, "head_branch"), text(run, "head_sha")
     if event == "merge_group":
-        # GitHub names a merge group's branch gh-readonly-queue/<base>/...; its commit is the tree it tested.
-        return branch.startswith(f"gh-readonly-queue/{BRANCH}/") and commit_tree(head) == tree
+        return tested_merge_group(branch, head, tree, base_tree)
     if (event != "pull_request" or field(run, "head_repository", "full_name") != repo or not branch
             or not COMMIT.fullmatch(head)):
         return False
@@ -293,47 +314,50 @@ def proof_runs(tree, base_tree, plan_digest, *, merge_group_only=False):
     repo = os.environ["GITHUB_REPOSITORY"]
     name = proof_name(tree, base_tree, plan_digest)
     trusted = None
-    for page in listed(pages(f"actions/artifacts?name={name}&per_page=100")):
-        for artifact in listed(field(page, "artifacts")):
-            if field(artifact, "expired") is not False or field(artifact, "name") != name:
-                continue
-            run_id = field(artifact, "workflow_run", "id")
-            if type(run_id) is not int:
-                continue
-            run = api(f"actions/runs/{run_id}")
-            attempt = field(run, "run_attempt")
-            if field(run, "path") != WORKFLOW or field(run, "id") != run_id or type(attempt) is not int or attempt < 1:
-                continue
-            if merge_group_only and text(run, "event") != "merge_group":
-                continue
-            # A run whose commit changes the CI definition could name and pass any proof it likes.
-            if trusted is None:
-                entries = {}
-                trusted = {path: trusted_value(base_tree, path, entries) for path in TRUSTED}
-            if None in trusted.values():
-                missing = [path for path, val in trusted.items() if val is None]
-                print(f"proved: refused run {run_id} (missing trusted input at base_tree: {missing})", file=sys.stderr)
-                continue
-            if not tested_for_main(run, tree, base_tree, repo, trusted):
-                print(
-                    f"proved: refused run {run_id} (event={text(run, 'event')} head_branch={text(run, 'head_branch')} "
-                    f"failed tested_for_main)",
-                    file=sys.stderr,
-                )
-                continue
-            if not runs_mains_ci(run, trusted):
-                head_tree = commit_tree(text(run, "head_sha"))
-                diff_entries = {}
-                drifted = [
-                    path for path, expected in trusted.items()
-                    if trusted_value(head_tree, path, diff_entries) != expected
-                ]
-                print(
-                    f"proved: refused run {run_id} (trusted CI inputs drifted from base_tree: {drifted})",
-                    file=sys.stderr,
-                )
-                continue
-            yield run_id, attempt
+    # Read every page before judging any run: a later page GitHub answers malformed ends the
+    # lookup unproved instead of going unread behind an earlier proof.
+    artifacts = [artifact for page in listed(pages(f"actions/artifacts?name={name}&per_page=100"))
+                 for artifact in listed(field(page, "artifacts"))]
+    for artifact in artifacts:
+        if field(artifact, "expired") is not False or field(artifact, "name") != name:
+            continue
+        run_id = field(artifact, "workflow_run", "id")
+        if type(run_id) is not int:
+            continue
+        run = api(f"actions/runs/{run_id}")
+        attempt = field(run, "run_attempt")
+        if field(run, "path") != WORKFLOW or field(run, "id") != run_id or type(attempt) is not int or attempt < 1:
+            continue
+        if merge_group_only and text(run, "event") != "merge_group":
+            continue
+        # A run whose commit changes the CI definition could name and pass any proof it likes.
+        if trusted is None:
+            entries = {}
+            trusted = {path: trusted_value(base_tree, path, entries) for path in TRUSTED}
+        if None in trusted.values():
+            missing = [path for path, val in trusted.items() if val is None]
+            print(f"proved: refused run {run_id} (missing trusted input at base_tree: {missing})", file=sys.stderr)
+            continue
+        if not tested_for_main(run, tree, base_tree, repo, trusted):
+            print(
+                f"proved: refused run {run_id} (event={text(run, 'event')} head_branch={text(run, 'head_branch')} "
+                f"failed tested_for_main)",
+                file=sys.stderr,
+            )
+            continue
+        if not runs_mains_ci(run, trusted):
+            head_tree = commit_tree(text(run, "head_sha"))
+            diff_entries = {}
+            drifted = [
+                path for path, expected in trusted.items()
+                if trusted_value(head_tree, path, diff_entries) != expected
+            ]
+            print(
+                f"proved: refused run {run_id} (trusted CI inputs drifted from base_tree: {drifted})",
+                file=sys.stderr,
+            )
+            continue
+        yield run_id, attempt
 
 
 def attempt_jobs(run_id, attempt):

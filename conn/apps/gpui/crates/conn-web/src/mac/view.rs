@@ -154,6 +154,8 @@ struct Shared {
     intercept_file_dialogs: AtomicBool,
     pending_file_chooser: Mutex<Option<PendingFileChooser>>,
     on_dialog_change: Mutex<Option<DialogChangeListener>>,
+    /// A hidden view that keeps running drops its paints here instead of storing them.
+    paint_suppressed: AtomicBool,
 }
 
 impl Shared {
@@ -207,6 +209,10 @@ pub(crate) struct MacBrowserView {
     size: Cell<(i32, i32)>,
     scale: Cell<f32>,
     hidden: Cell<bool>,
+    /// How this view hides: suspended (an ordinary hidden tab) or kept running (a web panel).
+    hidden_mode: Cell<crate::HiddenMode>,
+    /// The paint rate the host asked for, restored when a kept-running view shows again.
+    frame_rate: Cell<i32>,
     closed: Cell<bool>,
     shared: Arc<Shared>,
     cdp_core: Arc<Mutex<CdpCore>>,
@@ -347,6 +353,7 @@ impl MacBrowserView {
             scale: Mutex::new(scale),
             frame: Mutex::new(FrameStore::default()),
             frame_generation: AtomicU64::new(0),
+            paint_suppressed: AtomicBool::new(false),
             page_state_generation: AtomicU64::new(0),
             cursor: AtomicU8::new(cursor_to_u8(CursorKind::Default)),
             url: Mutex::new(url.to_owned()),
@@ -435,6 +442,8 @@ impl MacBrowserView {
             size: Cell::new((width, height)),
             scale: Cell::new(scale),
             hidden: Cell::new(false),
+            hidden_mode: Cell::new(crate::HiddenMode::Suspend),
+            frame_rate: Cell::new(crate::DEFAULT_FRAME_RATE),
             closed: Cell::new(false),
             shared,
             cdp_core,
@@ -577,12 +586,19 @@ impl MacBrowserView {
     }
 
     pub(crate) fn set_frame_rate(&self, frames_per_second: i32) {
-        if self.closed.get() {
+        let frames_per_second = frames_per_second.max(1);
+        self.frame_rate.set(frames_per_second);
+        if self.closed.get() || self.keeps_running_hidden() {
             return;
         }
         if let Some(host) = self.browser.host() {
-            host.set_windowless_frame_rate(frames_per_second.max(1));
+            host.set_windowless_frame_rate(frames_per_second);
         }
+    }
+
+    /// Whether the view is hidden but its page keeps running.
+    fn keeps_running_hidden(&self) -> bool {
+        self.hidden.get() && self.hidden_mode.get() == crate::HiddenMode::KeepRunning
     }
 
     pub(crate) fn cursor(&self) -> CursorKind {
@@ -697,22 +713,67 @@ impl MacBrowserView {
     }
 
     pub(crate) fn set_hidden(&self, hidden: bool) {
-        trace(&format!("set_hidden {hidden}"));
+        let mode = self.hidden_mode.get();
+        trace(&format!("set_hidden {hidden} ({mode:?})"));
         if self.closed.get() || self.hidden.get() == hidden {
             return;
         }
         self.hidden.set(hidden);
-        if let Some(host) = self.browser.host() {
-            host.was_hidden(i32::from(hidden));
-            host.set_audio_muted(i32::from(hidden));
-            if !hidden {
-                host.invalidate(PaintElementType::VIEW);
+        let Some(host) = self.browser.host() else {
+            return;
+        };
+        host.set_audio_muted(i32::from(hidden));
+        match mode {
+            // `WasHidden` makes the page hidden to Blink: its timers are throttled to once a
+            // second and its renderer may be backgrounded.
+            crate::HiddenMode::Suspend => host.was_hidden(i32::from(hidden)),
+            // The page stays visible to Chromium, so its timers, streams and script calls run
+            // as when shown. Only painting stops: the fewest frames Chromium makes, none kept.
+            crate::HiddenMode::KeepRunning => {
+                self.shared
+                    .paint_suppressed
+                    .store(hidden, Ordering::Release);
+                let rate = if hidden { 1 } else { self.frame_rate.get() };
+                host.set_windowless_frame_rate(rate);
+                if hidden {
+                    host.set_focus(0);
+                }
             }
+        }
+        if !hidden {
+            host.invalidate(PaintElementType::VIEW);
         }
     }
 
     pub(crate) fn is_hidden(&self) -> bool {
         self.hidden.get()
+    }
+
+    pub(crate) fn set_hidden_mode(&self, mode: crate::HiddenMode) {
+        if self.hidden_mode.get() == mode {
+            return;
+        }
+        // A hidden view shows under its old mode first, so nothing of that mode stays applied.
+        let hidden = self.hidden.get();
+        if hidden {
+            self.set_hidden(false);
+        }
+        self.hidden_mode.set(mode);
+        if hidden {
+            self.set_hidden(true);
+        }
+    }
+
+    pub(crate) fn hidden_mode(&self) -> crate::HiddenMode {
+        self.hidden_mode.get()
+    }
+
+    pub(crate) fn is_audio_muted(&self) -> bool {
+        !self.closed.get()
+            && self
+                .browser
+                .host()
+                .is_some_and(|host| host.is_audio_muted() == 1)
     }
 
     pub(crate) fn set_focus(&self, focused: bool) {
@@ -1845,6 +1906,9 @@ wrap_render_handler! {
             // readable bytes of 32-bit BGRA pixel data for the duration of `on_paint`.
             let src = unsafe { std::slice::from_raw_parts(buffer, byte_len) };
 
+            if self.shared.paint_suppressed.load(Ordering::Acquire) {
+                return;
+            }
             let painted = self.shared.paints_since_load.fetch_add(1, Ordering::AcqRel);
             if painted < 3 {
                 trace(&format!(

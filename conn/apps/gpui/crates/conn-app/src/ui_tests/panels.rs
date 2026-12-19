@@ -2093,6 +2093,164 @@ async fn parked_web_pages_protect_loading_and_running_calls(cx: &mut TestAppCont
     }
 }
 
+/// An open web panel that is hidden (its thread left the screen) keeps its page however many
+/// pages agents mount for other threads, and runs hidden instead of suspending. Closing its tab
+/// still releases it.
+#[cfg(feature = "panel-api")]
+#[gpui_kit::test]
+fn open_hidden_web_panels_are_never_evicted(cx: &mut TestAppContext) {
+    use crate::panels::addons::{
+        API_CLIENT_ADDON_ID, set_test_bundled_panels_dir, stage_bundled_api_client,
+    };
+    use crate::panels::web_panel::{TestPanelPages, WebPanelContext};
+    use conn_preview_driver::{Cdp, CdpFuture, EventListener, Subscription};
+    use conn_state::{PanelOwner, PanelSurface, RightPanelTab};
+
+    struct IdlePage;
+    impl Cdp for IdlePage {
+        fn send(&self, _: &str, _: serde_json::Value) -> CdpFuture {
+            Box::pin(async { Ok(json!({"result":{"value":true}})) })
+        }
+        fn on_event(&self, _: EventListener) -> Subscription {
+            Subscription::new(|| {})
+        }
+    }
+
+    cx.executor().allow_parking();
+    let temp = tempfile::tempdir().unwrap();
+    let _bundle = set_test_bundled_panels_dir(Some(stage_bundled_api_client(temp.path())));
+    let (window, app) = mount_two_thread_app(cx);
+    cx.update(|cx| {
+        cx.set_global(TestPanelPages {
+            make_page: |_| std::sync::Arc::new(IdlePage),
+            loaded: true,
+        });
+    });
+    let api = RightPanelTab::Addon(API_CLIENT_ADDON_ID.into());
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.select_thread("thread-selected", cx);
+            app.select_right_panel_tab(api.clone(), cx);
+        });
+    });
+    render_frames(cx, window);
+    let right_panel = cx.read(|cx| app.read(cx).right_panel_for_test().clone());
+    let (owner, open) = cx.read(|cx| {
+        let panel = right_panel.read(cx);
+        let owner = panel
+            .owner_for_test()
+            .cloned()
+            .expect("shown thread owns the panel");
+        let host = panel
+            .addon_host_for_test(API_CLIENT_ADDON_ID)
+            .expect("the open tab mounted its page");
+        (owner, host)
+    });
+    cx.read(|cx| {
+        let surface = open.read(cx).surface_weak().upgrade().expect("surface");
+        assert_eq!(
+            surface.read(cx).hidden_mode(),
+            conn_web::HiddenMode::KeepRunning,
+            "a web panel's page keeps running while hidden"
+        );
+    });
+
+    // Another thread takes the screen: the open panel parks hidden, as open.
+    cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-other", cx)));
+    render_frames(cx, window);
+    cx.read(|cx| {
+        let page = open.read(cx);
+        assert!(!page.is_visible(cx), "the parked panel is hidden");
+        assert!(page.tab_open(), "the parked panel keeps its open tab");
+        assert_eq!(
+            right_panel
+                .read(cx)
+                .parked_addon_host_for_test(&owner, API_CLIENT_ADDON_ID)
+                .map(|host| host.entity_id()),
+            Some(open.entity_id())
+        );
+    });
+
+    // Agents mount more idle pages for other threads than the limit keeps. The open panel is
+    // the least recently used page, and still stays.
+    let mut cold = Vec::new();
+    for index in 0..12 {
+        let page = cx
+            .update_window(window, |_, window, cx| {
+                right_panel.update(cx, |panel, cx| {
+                    let owner = PanelOwner::new("primary", format!("agent-thread-{index}"));
+                    panel
+                        .ensure_owner_web_panel(
+                            &owner,
+                            &api,
+                            WebPanelContext::default(),
+                            window,
+                            cx,
+                        )
+                        .unwrap()
+                        .downgrade()
+                })
+            })
+            .unwrap();
+        cold.push(page);
+    }
+    cx.run_until_parked();
+    assert_eq!(
+        cold.iter().filter(|page| page.upgrade().is_some()).count(),
+        8,
+        "idle pages mounted only for agents are still capped"
+    );
+    cx.read(|cx| {
+        let panel = right_panel.read(cx);
+        let parked = panel
+            .parked_addon_host_for_test(&owner, API_CLIENT_ADDON_ID)
+            .expect("the open hidden panel is never evicted");
+        assert_eq!(parked.entity_id(), open.entity_id());
+        assert!(!open.read(cx).is_visible(cx));
+    });
+
+    // Back on its thread the same page shows again, with its tab.
+    cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-selected", cx)));
+    render_frames(cx, window);
+    cx.read(|cx| {
+        let panel = right_panel.read(cx);
+        let shown = panel
+            .addon_host_for_test(API_CLIENT_ADDON_ID)
+            .expect("the panel is mounted again");
+        assert_eq!(
+            shown.entity_id(),
+            open.entity_id(),
+            "same page, not a new one"
+        );
+    });
+
+    // Closing its tab still releases it.
+    let surface = cx.read(|cx| {
+        app.read(cx)
+            .right_panel_tabs()
+            .tabs()
+            .iter()
+            .find(|surface| {
+                matches!(surface, PanelSurface::Kind(tab)
+                    if crate::panels::surface_addon_id(tab) == Some(API_CLIENT_ADDON_ID))
+            })
+            .cloned()
+            .expect("the panel's tab")
+    });
+    cx.update(|cx| app.update(cx, |app, cx| app.close_right_panel_tab(&surface, cx)));
+    cx.run_until_parked();
+    cx.read(|cx| {
+        assert!(
+            right_panel
+                .read(cx)
+                .addon_host_for_test(API_CLIENT_ADDON_ID)
+                .is_none(),
+            "closing the tab unmounts the panel"
+        );
+        assert!(!open.read(cx).tab_open());
+    });
+}
+
 #[gpui_kit::test]
 fn agent_panels_call_tool_validates_and_routes_to_target_panel(cx: &mut TestAppContext) {
     cx.executor().allow_parking(); // CDP evaluations return on the Conn client runtime.

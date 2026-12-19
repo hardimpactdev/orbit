@@ -6,6 +6,8 @@
 //! - Archive: `POST /tasks/{task}/archive` (`task:archive`) deletes an ended task's temporary conversation history and
 //!   keeps its results; see [`archive`].
 //! - Agents: `GET /tasks/{task}/agents` (`task:agent:list`).
+//! - History: `GET /tasks/{task}/history` (`task:history`) pages a task's attempts with their temporary conversation
+//!   history and its availability; see [`evidence::history`].
 //! - Role models: `PUT /tasks/{task}/models/{role}` (`task:model-set`); see [`roles`].
 //! - Lifecycle: `POST /tasks/{task}/start`, `/cancel`, `/complete`, `/request-changes` (`task:request-changes`),
 //!   `/resolve-conflicts` (`task:resolve-conflicts`) and `/wake` (`task:wake`).
@@ -93,6 +95,7 @@ impl Extension for Tasks {
         route.post("task:create", "/tasks", create_route);
         route.get("task:show", "/tasks/{task}", show_route);
         route.get("task:agent:list", "/tasks/{task}/agents", agents_route);
+        route.get("task:history", "/tasks/{task}/history", history_route);
         route.patch("task:update", "/tasks/{task}", update_route);
         route.delete("task:destroy", "/tasks/{task}", destroy_route);
         route.post("task:archive", "/tasks/{task}/archive", archive_route);
@@ -542,6 +545,20 @@ async fn agents_route(Path(task): Path<String>) -> HostResult<Json<Value>> {
     Ok(data(workflow::list(tasks::task_id(&json!(task))?).await?))
 }
 
+/// `task:history` reads stored records only, after the caller's Gateway access is checked.
+async fn history_route(
+    RequestExtension(caller): RequestExtension<Caller>,
+    host: Inject<dyn Host>,
+    Path(task): Path<String>,
+    query: Result<Query<Map<String, Value>>, QueryRejection>,
+) -> HostResult<Json<Value>> {
+    let id = tasks::task_id(&json!(task))?;
+    let Query(query) = query.map_err(|e| validation(e.body_text()))?;
+    let args = evidence::history::Args::parse(&query)?;
+    let authorized = evidence::history::authorize(&*host, &caller).await?;
+    Ok(Json(evidence::history::read(authorized, id, &args).await?))
+}
+
 async fn update_route(
     host: Inject<dyn Host>,
     Path(task): Path<String>,
@@ -705,7 +722,14 @@ mod tests {
         let mut migrations = test_migrations();
         migrations.add(Tasks.migrations());
         Application::configure()
-            .replace_env(Env::from_iter([("APP_ENV", "testing".to_owned())]))
+            .replace_env(Env::from_iter([
+                ("APP_ENV", "testing".to_owned()),
+                // Seals the AI Router credentials a test records.
+                (
+                    "APP_KEY",
+                    laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc),
+                ),
+            ]))
             .with_config(|config, _| {
                 config
                     .database
