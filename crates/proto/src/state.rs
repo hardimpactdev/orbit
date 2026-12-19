@@ -10,10 +10,11 @@ use std::net::IpAddr;
 
 use chrono::{DateTime, Utc};
 pub use orbit_gateway_operations::{
-    BrokerConnectionState, BrokerHealth, BrokerObservation, DnsObservation, HealthReason,
-    HealthStatus, KernelObservation, MAX_HEALTHY_OFFSET_MICROS, ObservedUdpEndpoint,
-    TimeObservation, TimeSourceKind, WireGuardHealth, WireGuardInterfaceState,
-    WireGuardObservation, WireGuardPeerHealth, WireGuardPeerObservation,
+    BrokerConnectionState, BrokerHealth, BrokerObservation, DnsObservation, DnsProbeObservation,
+    DnsProbeOutcome, DnsResolutionObservation, DnsResolverSource, HealthReason, HealthStatus,
+    KernelObservation, MAX_HEALTHY_OFFSET_MICROS, ObservedUdpEndpoint, TimeObservation,
+    TimeSourceKind, WireGuardHealth, WireGuardInterfaceState, WireGuardObservation,
+    WireGuardPeerHealth, WireGuardPeerObservation,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -127,6 +128,11 @@ pub struct NodeState {
     /// The agent's NATS broker connection and its credential-free target, from an agent that reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub broker: Option<BrokerObservation>,
+    /// The agent's latest private and public DNS resolution probes, from an agent that reports them. An observation
+    /// only, never converge evidence; its sampling times never trigger a publish. Distinct from [`Self::dns`], the
+    /// static public upstream configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_resolution: Option<DnsResolutionObservation>,
     /// Power of the routed development Instances and any other Instances the node keeps asleep.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub instance_power: BTreeMap<u64, crate::PowerState>,
@@ -298,6 +304,7 @@ mod tests {
             wireguard_peer: None,
             wireguard: None,
             broker: None,
+            dns_resolution: None,
             node: "n1".into(),
             observed_at: Utc::now(),
             roles: BTreeMap::new(),
@@ -549,9 +556,11 @@ mod tests {
         let older = serde_json::to_value(&s).unwrap();
         assert!(older.get("wireguard").is_none());
         assert!(older.get("broker").is_none());
+        assert!(older.get("dns_resolution").is_none());
         let decoded = serde_json::from_value::<NodeState>(older).unwrap();
         assert_eq!(decoded.wireguard, None);
         assert_eq!(decoded.broker, None);
+        assert_eq!(decoded.dns_resolution, None);
         assert_eq!(decoded, s);
     }
 
@@ -601,5 +610,49 @@ mod tests {
         assert_eq!(wireguard.interface_state, None);
         assert_eq!(wireguard.peers, None);
         assert_eq!(decoded.broker.unwrap(), BrokerObservation::default());
+    }
+
+    #[test]
+    fn dns_resolution_round_trips_and_partial_probes_decode_as_unknown() {
+        let mut s = state();
+        s.dns_resolution = Some(DnsResolutionObservation {
+            private: Some(DnsProbeObservation {
+                source: Some(DnsResolverSource::PeerLink),
+                resolver: Some("10.6.0.1:53".into()),
+                name: Some("gateway.orbit".into()),
+                outcome: Some(DnsProbeOutcome::Resolved),
+                addresses: Some(vec!["10.6.0.2".into()]),
+                observed_at: Some("2026-12-18T00:00:01Z".into()),
+            }),
+            public: Some(DnsProbeObservation {
+                source: Some(DnsResolverSource::HostResolver),
+                resolver: Some("127.0.0.53:53".into()),
+                name: Some("example.com".into()),
+                outcome: Some(DnsProbeOutcome::NxDomain),
+                addresses: None,
+                observed_at: Some("2026-12-18T00:00:01Z".into()),
+            }),
+        });
+        let report = serde_json::to_value(&s).unwrap();
+        assert_eq!(report["dns_resolution"]["private"]["source"], "peer_link");
+        assert_eq!(
+            report["dns_resolution"]["private"]["addresses"][0],
+            "10.6.0.2"
+        );
+        assert_eq!(report["dns_resolution"]["public"]["outcome"], "nx_domain");
+        assert_eq!(serde_json::from_value::<NodeState>(report).unwrap(), s);
+
+        let mut report = serde_json::to_value(state()).unwrap();
+        report["dns_resolution"] = serde_json::json!({"public": {"name": "example.com"}});
+        let decoded = serde_json::from_value::<NodeState>(report)
+            .unwrap()
+            .dns_resolution
+            .unwrap();
+        assert_eq!(decoded.private, None);
+        let public = decoded.public.unwrap();
+        assert_eq!(
+            (public.source, public.outcome, public.addresses),
+            (None, None, None)
+        );
     }
 }

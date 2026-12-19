@@ -24,9 +24,9 @@ use orbit_agent_vpn::health::Tunnel;
 use orbit_proto::{
     HEARTBEAT_INTERVAL_SECS,
     state::{
-        BrokerConnectionState, BrokerObservation, DnsObservation, KernelObservation, NodeState,
-        RoleState, STATE_INTERVAL_SECS, TimeObservation, WireGuardInterfaceState,
-        WireGuardObservation, WireGuardPeerObservation,
+        BrokerConnectionState, BrokerObservation, DnsObservation, DnsResolutionObservation,
+        KernelObservation, NodeState, RoleState, STATE_INTERVAL_SECS, TimeObservation,
+        WireGuardInterfaceState, WireGuardObservation, WireGuardPeerObservation,
     },
 };
 use sha2::{Digest, Sha256};
@@ -131,6 +131,9 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         )),
         // The observer's loop adds the live client state ([`Broker::observe`]).
         broker: None,
+        // The observer's loop adds its latest resolution probes ([`super::dns::Probes`]), which run on their own
+        // cadence.
+        dns_resolution: None,
         apt_repositories: super::packages::apt_repositories(&s.prefix),
         instance_power: match instance_power(s) {
             Ok(power) => power,
@@ -396,6 +399,10 @@ fn content(state: &NodeState) -> String {
         (
             state.wireguard.as_ref().map(WireGuardObservation::facts),
             state.broker.as_ref().map(BrokerObservation::facts),
+            state
+                .dns_resolution
+                .as_ref()
+                .map(DnsResolutionObservation::facts),
         ),
         &state.instance_power,
     ))
@@ -494,7 +501,8 @@ impl DriftBackoff {
 }
 
 /// Puts the node's state on its key subject `subject` on change and every [`STATE_INTERVAL`]. `changed`
-/// wakes it after an action; `broker` adds the agent's live NATS connection to each read.
+/// wakes it after an action; `broker` adds the agent's live NATS connection to each read. The DNS resolution probes
+/// run every [`super::dns::PROBE_INTERVAL`] on a heartbeat tick, and a probe whose facts changed wakes a read.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     js: async_nats::jetstream::Context,
@@ -512,6 +520,10 @@ pub async fn run(
     let mut last_stamp = None;
     let mut drift_backoff = DriftBackoff::default();
     let mut drift_next: Option<Instant> = None;
+    let mut probes = super::dns::Probes::new(super::dns::ProbeTargets::system(
+        &settings.state,
+        settings.wireguard_interface(),
+    ));
     loop {
         let (by_action, by_recheck) = tokio::select! {
             _ = tick.tick() => (false, false),
@@ -526,7 +538,16 @@ pub async fn run(
         if by_recheck {
             drift_next = None;
         }
-        let woken = by_action || by_recheck;
+        let probed_at = Instant::now();
+        let mut by_probe = false;
+        if probes.due(probed_at) {
+            let targets = probes.targets().clone();
+            match tokio::task::spawn_blocking(move || super::dns::probe(&targets)).await {
+                Ok(observed) => by_probe = probes.record(probed_at, observed),
+                Err(err) => tracing::warn!(%err, "probe DNS resolution"),
+            }
+        }
+        let woken = by_action || by_recheck || by_probe;
         let read_at = Instant::now();
         let s = settings.clone();
         let now_stamp = match tokio::task::spawn_blocking(move || stamp(&s)).await {
@@ -540,9 +561,11 @@ pub async fn run(
             continue;
         }
         let (s, n, k, b) = (settings.clone(), node.clone(), key.clone(), broker.clone());
+        let resolution = probes.latest();
         let state = match tokio::task::spawn_blocking(move || {
             let mut state = observe(&s, &n, &k);
             state.broker = Some(b.observe(chrono::Utc::now()));
+            state.dns_resolution = resolution;
             state
         })
         .await
@@ -1022,6 +1045,79 @@ mod tests {
         assert!(sender.due(&changed, now));
         let mut changed = state;
         changed.wireguard = None;
+        assert!(sender.due(&changed, now));
+    }
+
+    fn resolution(
+        private: orbit_proto::state::DnsProbeOutcome,
+        public: orbit_proto::state::DnsProbeOutcome,
+        at: &str,
+    ) -> DnsResolutionObservation {
+        use orbit_proto::state::{DnsProbeObservation, DnsProbeOutcome, DnsResolverSource};
+        let probe =
+            |source, resolver: &str, name: &str, outcome, address: &str| DnsProbeObservation {
+                source: Some(source),
+                resolver: Some(resolver.into()),
+                name: Some(name.into()),
+                outcome: Some(outcome),
+                addresses: (outcome == DnsProbeOutcome::Resolved).then(|| vec![address.into()]),
+                observed_at: Some(at.into()),
+            };
+        DnsResolutionObservation {
+            private: Some(probe(
+                DnsResolverSource::PeerLink,
+                "10.6.0.1:53",
+                "gateway.orbit",
+                private,
+                "10.6.0.2",
+            )),
+            public: Some(probe(
+                DnsResolverSource::HostResolver,
+                "127.0.0.53:53",
+                "example.com",
+                public,
+                "93.184.215.14",
+            )),
+        }
+    }
+
+    /// Advancing probe times alone never publishes; a changed outcome, resolver or private destination does, and so
+    /// does losing the observation.
+    #[test]
+    fn dns_resolution_timestamps_alone_do_not_publish() {
+        use orbit_proto::state::DnsProbeOutcome::{Resolved, Timeout};
+        let mut sender = Sender::default();
+        let now = Instant::now();
+        let mut state: NodeState = serde_json::from_value(serde_json::json!({
+            "node": "n1", "observed_at": "2026-12-18T00:00:00Z",
+            "roles": {}, "tools": {}, "settings": "",
+        }))
+        .unwrap();
+        state.dns_resolution = Some(resolution(Resolved, Resolved, "2026-12-18T00:00:00Z"));
+        sender.sent(&state, now);
+
+        state.observed_at += chrono::TimeDelta::seconds(30);
+        state.dns_resolution = Some(resolution(Resolved, Resolved, "2026-12-18T00:00:30Z"));
+        assert!(!sender.due(&state, now));
+
+        let mut changed = state.clone();
+        changed.dns_resolution = Some(resolution(Timeout, Resolved, "2026-12-18T00:00:30Z"));
+        assert!(sender.due(&changed, now));
+        let mut changed = state.clone();
+        changed.dns_resolution = Some(resolution(Resolved, Timeout, "2026-12-18T00:00:30Z"));
+        assert!(sender.due(&changed, now));
+        let mut changed = state.clone();
+        changed
+            .dns_resolution
+            .as_mut()
+            .unwrap()
+            .private
+            .as_mut()
+            .unwrap()
+            .addresses = Some(vec!["10.6.0.4".into()]);
+        assert!(sender.due(&changed, now));
+        let mut changed = state;
+        changed.dns_resolution = None;
         assert!(sender.due(&changed, now));
     }
 

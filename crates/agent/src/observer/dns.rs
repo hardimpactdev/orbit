@@ -1,15 +1,26 @@
 //! Read-only Linux public DNS upstream observation for Node state, Doctor, and UpCloud
 //! UDP-return validation. Excludes loopback stubs, LAN/private addresses, and tunnel or
 //! split-DNS-only links.
+//!
+//! Also the Node's continuous DNS resolution probes ([`Probes`]): every [`PROBE_INTERVAL`] one A query for
+//! [`PRIVATE_NAME`] to the private resolver and one for a fixed public name to the host resolver, each bounded by
+//! [`PROBE_TIMEOUT`]. The probes only read files and send queries; they never change `/etc/resolv.conf`,
+//! systemd-resolved or the peer's split DNS.
 
 use std::{
     collections::BTreeSet,
     fs,
-    net::{IpAddr, SocketAddr},
+    io::ErrorKind,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use chrono::{SecondsFormat, Utc};
-use orbit_proto::state::{DnsObservation, ObservedUdpEndpoint, is_public_ip};
+use orbit_proto::state::{
+    DnsObservation, DnsProbeObservation, DnsProbeOutcome, DnsResolutionObservation,
+    DnsResolverSource, ObservedUdpEndpoint, is_public_ip,
+};
 
 use crate::executor::node_setup::{CommandOutput, Files, Host, Invocation, SystemHost};
 
@@ -500,6 +511,307 @@ fn parse_dns_server_token(token: &str) -> Option<(IpAddr, u16)> {
     None
 }
 
+/// How often the resolution probes run.
+pub(super) const PROBE_INTERVAL: Duration = Duration::from_secs(30);
+/// How long one probe query waits for its answer.
+pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// The private name every Node must resolve through its private resolver.
+pub(super) const PRIVATE_NAME: &str = "gateway.orbit";
+/// The fixed public name the host resolver must resolve.
+pub(super) const PUBLIC_NAME: &str = "example.com";
+const WIREGUARD_DIR: &str = "/etc/wireguard";
+const MAX_SMALL_FILE_BYTES: u64 = 64 * 1024;
+
+/// Where the probes look for their resolvers and what they ask. Tests inject other files, names and timeouts.
+#[derive(Debug, Clone)]
+pub(super) struct ProbeTargets {
+    /// The filesystem the resolvers are read from (`/etc/wireguard`, `/etc/resolv.conf`).
+    pub files: Files,
+    /// The agent's state folder, holding the hub's saved private DNS zone (`vpn/dns.json`).
+    pub state: PathBuf,
+    /// The WireGuard interface whose split DNS link names the private resolver.
+    pub interface: String,
+    pub private_name: String,
+    pub public_name: String,
+    pub timeout: Duration,
+}
+
+impl ProbeTargets {
+    /// The live host's targets for the agent with state folder `state` and WireGuard interface `interface`.
+    pub(super) fn system(state: &str, interface: &str) -> Self {
+        Self {
+            files: Files::system(),
+            state: PathBuf::from(state),
+            interface: interface.to_owned(),
+            private_name: PRIVATE_NAME.to_owned(),
+            public_name: PUBLIC_NAME.to_owned(),
+            timeout: PROBE_TIMEOUT,
+        }
+    }
+}
+
+/// Runs both probes on [`PROBE_INTERVAL`] and keeps the latest observation.
+pub(super) struct Probes {
+    targets: ProbeTargets,
+    interval: Duration,
+    last: Option<(Instant, DnsResolutionObservation)>,
+}
+
+impl Probes {
+    pub(super) fn new(targets: ProbeTargets) -> Self {
+        Self {
+            targets,
+            interval: PROBE_INTERVAL,
+            last: None,
+        }
+    }
+
+    /// Whether a probe is due at `now`: none ran yet, or [`PROBE_INTERVAL`] passed since the last.
+    pub(super) fn due(&self, now: Instant) -> bool {
+        self.last
+            .as_ref()
+            .is_none_or(|(at, _)| now.duration_since(*at) >= self.interval)
+    }
+
+    /// The targets a due probe asks.
+    pub(super) fn targets(&self) -> &ProbeTargets {
+        &self.targets
+    }
+
+    /// Records the probe started at `at`; whether its facts differ from the previous probe's.
+    pub(super) fn record(&mut self, at: Instant, observed: DnsResolutionObservation) -> bool {
+        let changed = self.last.as_ref().is_none_or(|(_, previous)| {
+            serde_json::to_value(previous.facts()).ok()
+                != serde_json::to_value(observed.facts()).ok()
+        });
+        self.last = Some((at, observed));
+        changed
+    }
+
+    /// The latest observation, or `None` before the first probe.
+    pub(super) fn latest(&self) -> Option<DnsResolutionObservation> {
+        self.last.as_ref().map(|(_, observed)| observed.clone())
+    }
+}
+
+/// Asks the private name of the private resolver and the public name of the host resolver, each once.
+pub(super) fn probe(targets: &ProbeTargets) -> DnsResolutionObservation {
+    DnsResolutionObservation {
+        private: Some(probe_one(
+            private_resolver(targets),
+            &targets.private_name,
+            targets.timeout,
+        )),
+        public: Some(probe_one(
+            public_resolver(&targets.files),
+            &targets.public_name,
+            targets.timeout,
+        )),
+    }
+}
+
+fn probe_one(
+    resolver: Option<(DnsResolverSource, SocketAddr)>,
+    name: &str,
+    timeout: Duration,
+) -> DnsProbeObservation {
+    let observed_at = Some(Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true));
+    let Some((source, address)) = resolver else {
+        return DnsProbeObservation {
+            name: Some(name.to_owned()),
+            observed_at,
+            ..DnsProbeObservation::default()
+        };
+    };
+    let (outcome, addresses) = match query_a(address, name, timeout) {
+        Ok(addresses) if addresses.is_empty() => (DnsProbeOutcome::NoAnswer, None),
+        Ok(addresses) => (DnsProbeOutcome::Resolved, Some(addresses)),
+        Err(outcome) => (outcome, None),
+    };
+    DnsProbeObservation {
+        source: Some(source),
+        resolver: Some(address.to_string()),
+        name: Some(name.to_owned()),
+        outcome: Some(outcome),
+        addresses,
+        observed_at,
+    }
+}
+
+fn read_small(path: &Path) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_SMALL_FILE_BYTES {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
+/// The private resolver: the server of the peer's split DNS link marker, else the listen address of the private DNS
+/// server this Node runs itself. `None` when the Node has neither.
+fn private_resolver(targets: &ProbeTargets) -> Option<(DnsResolverSource, SocketAddr)> {
+    let marker = targets
+        .files
+        .path(&format!("{WIREGUARD_DIR}/{}.dns-link", targets.interface));
+    if let Some(text) = read_small(&marker) {
+        let mut lines = text.lines();
+        if lines.next() == Some(targets.interface.as_str())
+            && let Some(server) = lines.next().and_then(|l| l.trim().parse::<IpAddr>().ok())
+        {
+            return Some((
+                DnsResolverSource::PeerLink,
+                SocketAddr::new(server, DEFAULT_DNS_PORT),
+            ));
+        }
+    }
+    let saved = read_small(&targets.state.join("vpn").join("dns.json"))?;
+    let published: orbit_vpn_zone::Published = serde_json::from_str(&saved).ok()?;
+    Some((
+        DnsResolverSource::HubListener,
+        SocketAddr::new(published.listen, DEFAULT_DNS_PORT),
+    ))
+}
+
+/// The host resolver applications use: the first usable nameserver in `/etc/resolv.conf`, stubs included.
+fn public_resolver(files: &Files) -> Option<(DnsResolverSource, SocketAddr)> {
+    let text = read_resolv_conf(files)?;
+    text.lines()
+        .filter_map(|raw| {
+            let line = raw.split(['#', ';']).next().unwrap_or_default().trim();
+            let mut tokens = line.split_whitespace();
+            (tokens.next() == Some("nameserver"))
+                .then(|| tokens.next())
+                .flatten()
+        })
+        .filter_map(parse_dns_server_token)
+        .find(|(ip, _)| !ip.is_unspecified())
+        .map(|(ip, port)| (DnsResolverSource::HostResolver, SocketAddr::new(ip, port)))
+}
+
+/// A query id that differs between queries without a random source.
+fn query_id() -> u16 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    #[allow(clippy::cast_possible_truncation)]
+    let id = (nanos ^ (nanos >> 16) ^ std::process::id()) as u16;
+    id
+}
+
+/// The wire form of a recursive A query for `name`, or `None` when `name` is not a valid DNS name.
+fn encode_query(id: u16, name: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(17 + name.len());
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
+    let name = name.trim_end_matches('.');
+    if name.is_empty() || name.len() > 253 {
+        return None;
+    }
+    for label in name.split('.') {
+        let len = u8::try_from(label.len())
+            .ok()
+            .filter(|l| (1..=63).contains(l))?;
+        out.push(len);
+        out.extend_from_slice(label.as_bytes());
+    }
+    out.extend_from_slice(&[0, 0, 1, 0, 1]);
+    Some(out)
+}
+
+/// Skips one (possibly compressed) name at `pos`; the position after it.
+fn skip_name(msg: &[u8], mut pos: usize) -> Option<usize> {
+    loop {
+        let len = *msg.get(pos)?;
+        match len {
+            0 => return Some(pos + 1),
+            l if l & 0xC0 == 0xC0 => {
+                msg.get(pos + 1)?;
+                return Some(pos + 2);
+            }
+            l if l & 0xC0 == 0 => pos += 1 + usize::from(l),
+            _ => return None,
+        }
+    }
+}
+
+fn be16(msg: &[u8], pos: usize) -> Option<u16> {
+    Some(u16::from_be_bytes([*msg.get(pos)?, *msg.get(pos + 1)?]))
+}
+
+/// The sorted A addresses a reply to query `id` carries, or the outcome that is not an answer.
+fn decode_reply(id: u16, msg: &[u8]) -> Result<Vec<String>, DnsProbeOutcome> {
+    use DnsProbeOutcome::{Malformed, NxDomain, Refused, ServFail};
+    if msg.len() < 12 || be16(msg, 0) != Some(id) || msg[2] & 0x80 == 0 {
+        return Err(Malformed);
+    }
+    match msg[3] & 0x0F {
+        0 => {}
+        2 => return Err(ServFail),
+        3 => return Err(NxDomain),
+        5 => return Err(Refused),
+        _ => return Err(Malformed),
+    }
+    let questions = be16(msg, 4).ok_or(Malformed)?;
+    let answers = be16(msg, 6).ok_or(Malformed)?;
+    let mut pos = 12;
+    for _ in 0..questions {
+        pos = skip_name(msg, pos).ok_or(Malformed)? + 4;
+    }
+    let mut out = BTreeSet::new();
+    for _ in 0..answers {
+        pos = skip_name(msg, pos).ok_or(Malformed)?;
+        let kind = be16(msg, pos).ok_or(Malformed)?;
+        let class = be16(msg, pos + 2).ok_or(Malformed)?;
+        let len = usize::from(be16(msg, pos + 8).ok_or(Malformed)?);
+        let data = msg.get(pos + 10..pos + 10 + len).ok_or(Malformed)?;
+        if kind == 1 && class == 1 && len == 4 {
+            out.insert(Ipv4Addr::new(data[0], data[1], data[2], data[3]));
+        }
+        pos += 10 + len;
+    }
+    Ok(out.into_iter().map(|ip| ip.to_string()).collect())
+}
+
+/// Sends one A query for `name` to `server` over UDP and waits at most `timeout` for its reply. Replies to other
+/// queries are ignored.
+fn query_a(
+    server: SocketAddr,
+    name: &str,
+    timeout: Duration,
+) -> Result<Vec<String>, DnsProbeOutcome> {
+    let id = query_id();
+    let query = encode_query(id, name).ok_or(DnsProbeOutcome::Malformed)?;
+    let local: SocketAddr = if server.is_ipv4() {
+        (Ipv4Addr::UNSPECIFIED, 0).into()
+    } else {
+        (Ipv6Addr::UNSPECIFIED, 0).into()
+    };
+    let unreachable = |_| DnsProbeOutcome::Unreachable;
+    let socket = UdpSocket::bind(local).map_err(unreachable)?;
+    socket.connect(server).map_err(unreachable)?;
+    socket.send(&query).map_err(unreachable)?;
+    let deadline = Instant::now() + timeout;
+    let mut buf = [0u8; 1500];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(DnsProbeOutcome::Timeout);
+        }
+        socket.set_read_timeout(Some(left)).map_err(unreachable)?;
+        match socket.recv(&mut buf) {
+            Ok(n) => {
+                if be16(&buf[..n], 0) == Some(id) {
+                    return decode_reply(id, &buf[..n]);
+                }
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return Err(DnsProbeOutcome::Timeout);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return Err(DnsProbeOutcome::Unreachable),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -923,5 +1235,268 @@ Link 1 (lo)
                 },
             ])
         );
+    }
+
+    /// A UDP DNS server on loopback that answers each query with `reply(id, query)`, or nothing when it gives `None`.
+    fn fake_server(
+        reply: impl Fn(u16, &[u8]) -> Option<Vec<u8>> + Send + 'static,
+    ) -> (SocketAddr, std::thread::JoinHandle<()>) {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let address = socket.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            while let Ok((n, from)) = socket.recv_from(&mut buf) {
+                let query = &buf[..n];
+                if let Some(out) = reply(be16(query, 0).unwrap(), query) {
+                    socket.send_to(&out, from).unwrap();
+                }
+            }
+        });
+        (address, handle)
+    }
+
+    /// A reply echoing the question with `rcode` and one A answer per address (compressed name pointer).
+    fn answer(query: &[u8], rcode: u8, addresses: &[[u8; 4]]) -> Vec<u8> {
+        let mut out = query.to_vec();
+        out[2] = 0x81;
+        out[3] = 0x80 | rcode;
+        out[6..8].copy_from_slice(&u16::try_from(addresses.len()).unwrap().to_be_bytes());
+        for a in addresses {
+            out.extend_from_slice(&[0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4]);
+            out.extend_from_slice(a);
+        }
+        out
+    }
+
+    fn targets(dir: &Path, interface: &str) -> ProbeTargets {
+        ProbeTargets {
+            files: Files {
+                root: dir.join("root"),
+                uid: 0,
+                gid: 0,
+            },
+            state: dir.join("state"),
+            interface: interface.into(),
+            private_name: PRIVATE_NAME.into(),
+            public_name: "public.example.test".into(),
+            timeout: Duration::from_millis(300),
+        }
+    }
+
+    fn write(path: &Path, text: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn query_reads_addresses_and_rcodes() {
+        let (addr, _h) = fake_server(|_, q| {
+            let asked = String::from_utf8_lossy(q);
+            Some(if asked.contains("gateway") {
+                answer(q, 0, &[[10, 6, 0, 9], [10, 6, 0, 2]])
+            } else if asked.contains("missing") {
+                answer(q, 3, &[])
+            } else if asked.contains("broken") {
+                answer(q, 2, &[])
+            } else if asked.contains("refused") {
+                answer(q, 5, &[])
+            } else {
+                answer(q, 0, &[])
+            })
+        });
+        let t = Duration::from_secs(2);
+        assert_eq!(
+            query_a(addr, "gateway.orbit", t),
+            Ok(vec!["10.6.0.2".into(), "10.6.0.9".into()])
+        );
+        assert_eq!(
+            query_a(addr, "missing.orbit", t),
+            Err(DnsProbeOutcome::NxDomain)
+        );
+        assert_eq!(
+            query_a(addr, "broken.orbit", t),
+            Err(DnsProbeOutcome::ServFail)
+        );
+        assert_eq!(
+            query_a(addr, "refused.orbit", t),
+            Err(DnsProbeOutcome::Refused)
+        );
+        assert_eq!(query_a(addr, "empty.orbit", t), Ok(vec![]));
+        assert_eq!(encode_query(1, "bad..name"), None);
+    }
+
+    #[test]
+    fn query_is_bounded_by_its_timeout_and_ignores_foreign_replies() {
+        // A server that answers only with the wrong id never satisfies the query.
+        let (addr, _h) = fake_server(|id, q| {
+            let mut out = answer(q, 0, &[[1, 2, 3, 4]]);
+            out[..2].copy_from_slice(&id.wrapping_add(1).to_be_bytes());
+            Some(out)
+        });
+        let started = Instant::now();
+        assert_eq!(
+            query_a(addr, "example.com", Duration::from_millis(200)),
+            Err(DnsProbeOutcome::Timeout)
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let (silent, _h) = fake_server(|_, _| None);
+        assert_eq!(
+            query_a(silent, "example.com", Duration::from_millis(200)),
+            Err(DnsProbeOutcome::Timeout)
+        );
+        // Nothing listens: loopback refuses the port.
+        let closed = UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        assert!(matches!(
+            query_a(closed, "example.com", Duration::from_millis(500)),
+            Err(DnsProbeOutcome::Unreachable | DnsProbeOutcome::Timeout)
+        ));
+        assert_eq!(decode_reply(7, &[0; 5]), Err(DnsProbeOutcome::Malformed));
+    }
+
+    #[test]
+    fn private_resolver_prefers_the_peer_link_then_the_hub_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = targets(dir.path(), "orbit");
+        assert_eq!(private_resolver(&t), None);
+
+        write(
+            &t.state.join("vpn/dns.json"),
+            r#"{"listen":"10.6.0.1","zone":{"records":{"gateway.orbit":"10.6.0.2"},"suffixes":{},"requesters":{},"overrides":{}}}"#,
+        );
+        assert_eq!(
+            private_resolver(&t),
+            Some((
+                DnsResolverSource::HubListener,
+                "10.6.0.1:53".parse().unwrap()
+            ))
+        );
+
+        let marker = t.files.path("/etc/wireguard/orbit.dns-link");
+        write(&marker, "orbit\n10.6.0.7\norbit\ntest\n");
+        assert_eq!(
+            private_resolver(&t),
+            Some((DnsResolverSource::PeerLink, "10.6.0.7:53".parse().unwrap()))
+        );
+        // A marker for another interface is not this link's.
+        write(&marker, "wg9\n10.6.0.7\norbit\n");
+        assert_eq!(
+            private_resolver(&t).unwrap().0,
+            DnsResolverSource::HubListener
+        );
+    }
+
+    #[test]
+    fn public_resolver_is_the_first_host_nameserver_including_stubs() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = targets(dir.path(), "orbit");
+        assert_eq!(public_resolver(&t.files), None);
+        write(
+            &t.files.path(RESOLV_CONF_PATH),
+            "# stub\nsearch lan\nnameserver 0.0.0.0\nnameserver 127.0.0.53\nnameserver 1.1.1.1\n",
+        );
+        assert_eq!(
+            public_resolver(&t.files),
+            Some((
+                DnsResolverSource::HostResolver,
+                "127.0.0.53:53".parse().unwrap()
+            ))
+        );
+    }
+
+    /// The private and public probes read apart: a private DNS outage leaves the public probe resolved, and neither
+    /// probe changes a resolver file.
+    #[test]
+    fn probes_report_private_and_public_independently_without_touching_resolvers() {
+        let (private, _hp) = fake_server(|_, q| Some(answer(q, 3, &[])));
+        let (public, _hq) = fake_server(|_, q| Some(answer(q, 0, &[[93, 184, 215, 14]])));
+        let dir = tempfile::tempdir().unwrap();
+        let t = targets(dir.path(), "orbit");
+        let resolv = format!("nameserver {}:{}\n", public.ip(), public.port());
+        write(&t.files.path(RESOLV_CONF_PATH), &resolv);
+        // A private resolver is asked on port 53, which a test cannot bind: ask the fake as `probe` would.
+        let obs = DnsResolutionObservation {
+            private: Some(probe_one(
+                Some((DnsResolverSource::PeerLink, private)),
+                &t.private_name,
+                t.timeout,
+            )),
+            public: Some(probe_one(
+                public_resolver(&t.files),
+                &t.public_name,
+                t.timeout,
+            )),
+        };
+        let p = obs.private.as_ref().unwrap();
+        assert_eq!(p.outcome, Some(DnsProbeOutcome::NxDomain));
+        assert_eq!(p.addresses, None);
+        assert_eq!(p.name.as_deref(), Some("gateway.orbit"));
+        let q = obs.public.as_ref().unwrap();
+        assert_eq!(q.source, Some(DnsResolverSource::HostResolver));
+        assert_eq!(q.resolver.as_deref(), Some(public.to_string().as_str()));
+        assert_eq!(q.outcome, Some(DnsProbeOutcome::Resolved));
+        assert_eq!(q.addresses, Some(vec!["93.184.215.14".into()]));
+        assert!(q.observed_at.is_some());
+
+        // The composed probe with no private resolver reports it unknown (no query sent), never failed.
+        let full = probe(&t);
+        let p = full.private.unwrap();
+        assert_eq!((p.source, p.resolver, p.outcome), (None, None, None));
+        assert_eq!(
+            full.public.unwrap().outcome,
+            Some(DnsProbeOutcome::Resolved)
+        );
+        assert_eq!(
+            fs::read_to_string(t.files.path(RESOLV_CONF_PATH)).unwrap(),
+            resolv
+        );
+        assert!(!t.files.path("/etc/wireguard").exists());
+        assert!(!t.state.exists());
+    }
+
+    #[test]
+    fn probes_run_on_their_cadence_and_report_only_fact_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut probes = Probes::new(targets(dir.path(), "orbit"));
+        let start = Instant::now();
+        assert!(probes.due(start));
+        assert_eq!(probes.latest(), None);
+        let read = |outcome, at: &str| DnsResolutionObservation {
+            private: Some(DnsProbeObservation {
+                outcome: Some(outcome),
+                observed_at: Some(at.into()),
+                ..DnsProbeObservation::default()
+            }),
+            public: None,
+        };
+        assert!(probes.record(
+            start,
+            read(DnsProbeOutcome::Resolved, "2026-12-18T00:00:00Z")
+        ));
+        assert!(!probes.due(start + PROBE_INTERVAL - Duration::from_millis(1)));
+        assert!(probes.due(start + PROBE_INTERVAL));
+        // A later sample with the same facts is no change; a timeout is.
+        let next = start + PROBE_INTERVAL;
+        assert!(!probes.record(
+            next,
+            read(DnsProbeOutcome::Resolved, "2026-12-18T00:00:30Z")
+        ));
+        assert_eq!(
+            probes
+                .latest()
+                .unwrap()
+                .private
+                .unwrap()
+                .observed_at
+                .as_deref(),
+            Some("2026-12-18T00:00:30Z")
+        );
+        assert!(probes.record(next, read(DnsProbeOutcome::Timeout, "2026-12-18T00:01:00Z")));
+        assert!(PROBE_TIMEOUT <= Duration::from_secs(2));
     }
 }
