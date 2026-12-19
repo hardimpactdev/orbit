@@ -1074,3 +1074,173 @@ async fn a_live_release_of_the_merge_commit_shows_the_ended_task_deployed(app: A
     assert!(shown["deployed_at"].is_string(), "{shown}");
     assert_eq!(shown["instance_id"], Value::Null, "{shown}");
 }
+
+/// The Conn environment of the teardown capture tests' task instance, and their agent's thread.
+const CAPTURE_ENV: &str = "env-capture";
+const CAPTURE_THREAD: &str = "thread-capture";
+
+/// A test Gateway whose node answers `task.history` with one complete page of the agent's thread, or refuses it when
+/// `history_fails`.
+fn app_capture(history_fails: bool) -> Application {
+    crate::app::testing_mcp_with(move |state| {
+        let agent = Agent::new(move |kind, params| match kind {
+            rpc::kind::TASK_HISTORY if history_fails => Err(ActionError::from_parts(
+                "conn.unavailable: Conn did not answer the task history request".into(),
+                None,
+                None,
+            )),
+            rpc::kind::TASK_HISTORY => {
+                assert_eq!(params["thread_id"], CAPTURE_THREAD, "{params}");
+                let item: orbit_proto::conn::HistoryItem = serde_json::from_value(json!({
+                    "itemId": "m1", "runId": null, "type": "user_message", "role": "user",
+                    "text": "Fix checkout", "attachmentCount": 0,
+                }))
+                .unwrap();
+                Ok(serde_json::to_value(rpc::TaskHistoryReply {
+                    version: orbit_proto::conn::TASK_HISTORY_VERSION,
+                    thread_id: CAPTURE_THREAD.into(),
+                    delegated_from: None,
+                    status: rpc::TaskHistoryStatus::Complete,
+                    reason: None,
+                    items: vec![item],
+                    omitted_items: 2,
+                    oversized_items: Vec::new(),
+                    export_next_cursor: None,
+                    export_has_more: false,
+                    children: Vec::new(),
+                    children_next_cursor: None,
+                    children_has_more: false,
+                })
+                .unwrap())
+            }
+            _ => order(&AtomicBool::new(false), kind),
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
+}
+
+/// Gives the task instance its Conn environment and the task an implementer with one recorded conversation; answers
+/// the conversation's ID.
+async fn capture_fixture(task: i64, instance: i64) -> i64 {
+    let now = Utc::now();
+    db::conn::reserve(instance, NODE, "127.0.0.1", (11100, 11101), now)
+        .await
+        .unwrap()
+        .unwrap();
+    db::conn::set_environment_id(instance, CAPTURE_ENV, now)
+        .await
+        .unwrap();
+    let agent: i64 = db::sql(
+        "INSERT INTO task_agents (task_id, scope_id, role, scope, provider, model, effort, state,
+                                  environment_id, conversation_id, created_at)
+         VALUES (?1, ?1, 'implementer', 'per_task_group', 'codex', 'm', 'high', 'done', ?2, ?3, 't0') RETURNING id",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(CAPTURE_ENV)
+    .bind(CAPTURE_THREAD)
+    .scalar()
+    .await
+    .unwrap()
+    .unwrap();
+    db::sql(
+        "INSERT INTO task_agent_conversations (agent_id, environment_id, conversation_id, provider, model)
+         VALUES (?1, ?2, ?3, 'codex', 'm') RETURNING id",
+    )
+    .unwrap()
+    .bind(agent)
+    .bind(CAPTURE_ENV)
+    .bind(CAPTURE_THREAD)
+    .scalar()
+    .await
+    .unwrap()
+    .unwrap()
+}
+
+/// The stored capture of a conversation: status, reason and messages.
+async fn captured(conversation: i64) -> (String, Option<String>, Value) {
+    let rows = db::sql(
+        "SELECT status, reason, messages FROM task_conversation_exports WHERE conversation_id = ?1",
+    )
+    .unwrap()
+    .bind(conversation)
+    .select()
+    .await
+    .unwrap();
+    let row = rows.first().expect("the capture was stored");
+    (
+        row.try_get(0).unwrap(),
+        row.try_get(1).unwrap(),
+        serde_json::from_str(&row.try_get::<String>(2).unwrap()).unwrap(),
+    )
+}
+
+/// The end of a merged task captures its agent's history over the node's sealed `task.history` call before the
+/// destroy, and `task:history` shows it once the task instance is gone.
+#[tokio::test]
+async fn task_history_capture_of_a_merged_task_is_stored_before_the_destroy() {
+    let app = app_capture(false);
+    app.scope(async || {
+        let (s, project) = gateway(&app, false).await;
+        let (task, instance) = published(project, "waiting_for_review", RECORDED).await;
+        let conversation = capture_fixture(task, instance).await;
+        merged(&s, MERGED).await;
+        completed(&s, task).await;
+        assert!(instances::get(instance).await.unwrap().is_none());
+
+        let runs = s.bus.agent().unwrap().runs();
+        let read = runs
+            .iter()
+            .position(|run| run.kind == rpc::kind::TASK_HISTORY)
+            .expect("the history was read");
+        let destroyed = runs
+            .iter()
+            .position(|run| run.kind == action::INSTANCE_DESTROY)
+            .unwrap();
+        assert!(read < destroyed);
+        assert_eq!(node_runs(&s, action::INSTANCE_WAKE), 0);
+        let (status, reason, messages) = captured(conversation).await;
+        assert_eq!((status.as_str(), reason), ("complete", None));
+        assert_eq!(messages[0]["itemId"], "m1");
+        assert_eq!(messages[0]["text"], "Fix checkout");
+
+        let (status, body) = call(&s, Method::GET, &format!("{T}/{task}/history"), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let history = &body["data"]["attempts"][0]["history"];
+        assert_eq!(history["status"], "complete", "{body}");
+        assert_eq!(history["messages"][0]["itemId"], "m1", "{body}");
+        assert_eq!(history["tool_activity"]["omitted_items"], 2, "{body}");
+    })
+    .await;
+}
+
+/// `task:cancel` takes the last usage reading too, and a capture that fails is stored as unavailable without holding
+/// the end.
+#[tokio::test]
+async fn task_history_capture_that_fails_never_holds_task_cancel() {
+    let app = app_capture(true);
+    app.scope(async || {
+        let (s, project) = gateway(&app, false).await;
+        let (task, instance) = published(project, "waiting_for_review", RECORDED).await;
+        let conversation = capture_fixture(task, instance).await;
+        let (status, body) = call(&s, Method::POST, &format!("{T}/{task}/cancel"), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let done = lifecycle_done(&app, &body["data"], "tasks.cancel").await;
+        assert_eq!(
+            done.status,
+            orbit_extension::OperationStatus::Succeeded,
+            "{done:?}"
+        );
+        assert!(instances::get(instance).await.unwrap().is_none());
+        assert!(
+            node_runs(&s, rpc::kind::TASK_METRICS) >= 1,
+            "Cancel reads the usage"
+        );
+        assert!(node_runs(&s, rpc::kind::TASK_HISTORY) >= 1);
+        let (status, reason, messages) = captured(conversation).await;
+        assert_eq!(status, "incomplete");
+        assert!(reason.unwrap().starts_with("capture_unavailable"));
+        assert_eq!(messages, json!([]));
+    })
+    .await;
+}

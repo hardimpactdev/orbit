@@ -1575,25 +1575,54 @@ pub(crate) async fn close(
     Ok(())
 }
 
-/// Takes the last usage reading and destroys the task's Instance, once [`teardown::guard`] found its work safe or the end
-/// was forced. A sleeping task instance is woken only by the one safety wake of the unsaved-work check, never for the
-/// reading: its reading was taken when it parked, and no agent ran since.
+/// Takes the last usage reading, captures the agents' histories and destroys the task's Instance, once
+/// [`teardown::guard`] found its work safe or the end was forced. Both the reading and the capture
+/// ([`crate::capture`]) run only on a task instance that is awake now: a sleeping one is woken only by the one safety
+/// wake of the unsaved-work check, never for them; its reading was taken when it parked, and no agent ran since.
+/// Neither ever fails or holds up the destroy, on `task:complete`, `task:cancel` or a retry of either.
 async fn remove(host: &dyn Host, task: &Row, instance: i64, end: End) -> HostResult<()> {
-    if matches!(end, End::Complete)
-        && tasks::status_of(task)? != TaskStatus::Completed
-        && let Ok(id) = u64::try_from(instance)
-        && host
-            .instance(instance)
-            .await?
-            .is_some_and(|facts| facts.power == "awake")
-    {
-        workflow::complete(host, task.id, id).await?;
+    if let Some(id) = awake(host, instance).await {
+        if tasks::status_of(task).is_ok_and(|status| !status.ended())
+            && let Err(error) = workflow::complete(host, task.id, id).await
+        {
+            tracing::warn!(
+                task = task.id,
+                ?end,
+                code = error.code,
+                "Could not take the last usage reading before the task Instance was removed"
+            );
+        }
+        crate::capture::teardown(
+            host,
+            task,
+            id,
+            tokio::time::Instant::now() + crate::capture::DEADLINE,
+        )
+        .await;
     }
     if let Some(operation) = host.instance_destroy(instance).await? {
         // Core destroy runs extension teardown (including the AI Router key) before deleting the Instance row.
         wait(host, operation).await?;
     }
     Ok(())
+}
+
+/// The task instance's ID when it is awake now; `None` when it sleeps, is gone or cannot be read.
+async fn awake(host: &dyn Host, instance: i64) -> Option<u64> {
+    let id = u64::try_from(instance).ok()?;
+    match host.instance(instance).await {
+        Ok(facts) => facts
+            .is_some_and(|facts| facts.power == "awake")
+            .then_some(id),
+        Err(error) => {
+            tracing::warn!(
+                instance,
+                code = error.code,
+                "Could not read the task Instance before its removal"
+            );
+            None
+        }
+    }
 }
 
 /// Flags a merged task whose Instance could not be removed; `task:complete`, the end of a park or wake that held the
