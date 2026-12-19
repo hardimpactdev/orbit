@@ -409,7 +409,8 @@ class ScenarioTests(unittest.TestCase):
 
     def test_desktop_change_selects_only_the_mac_client(self):
         self.assertSelects(select("conn/apps/gpui/crates/conn-app/src/main.rs"), {COMMANDER_MACOS})
-        self.assertSelects(select("conn/apps/gpui/panels/api/src/App.tsx"), {COMMANDER_MACOS})
+        # Orbit hosts the web panels; Commander.app ships none, so panel source selects no artifact.
+        self.assertSelects(select("conn/apps/gpui/panels/api/src/App.tsx"), set())
 
     def test_the_mac_icon_selects_the_mac_bundles_though_ci_selects_no_check(self):
         result = select("conn/apps/gpui/icons/Conn.icns")

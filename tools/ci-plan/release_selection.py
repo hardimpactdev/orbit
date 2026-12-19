@@ -1154,13 +1154,15 @@ def _conn(root, paths, result, graph, older, generated_unchanged, unknown):
         if LEGAL_NAME.match(PurePosixPath(path).name) and "/" not in path.removeprefix("conn/"):
             result.excluded[path] = "Conn's licence text: no package folder holds it and no packaging script copies it"
             continue
+        none = next((why for patterns, why in CONN_NONE if any(match(path, p) for p in patterns)), None)
+        if none is not None and LEGAL_NAME.match(PurePosixPath(path).name):
+            # Licence and provenance texts say why they ship nowhere, Markdown ones included.
+            result.excluded[path] = none
+            continue
         if plan.test_path(path) or surfaces.is_prose(path) or path.endswith(".md") \
                 or any(match(path, p) for p in surfaces.CONN_INERT):
             continue
-        none = next((why for patterns, why in CONN_NONE if any(match(path, p) for p in patterns)), None)
         if none is not None:
-            if LEGAL_NAME.match(PurePosixPath(path).name):
-                result.excluded[path] = none
             continue
         result.uncertain(path, "no rule places it in or out of a shipped artifact")
 
