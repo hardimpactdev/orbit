@@ -2049,6 +2049,26 @@ pub struct FfiOrbitProjectSync {
     pub persisted: bool,
 }
 
+/// The result of [`OrbitCore::write_project_icon`] that the Hub decided, or that the caller must
+/// drop. Refusals before sending, authorization and transport failures are [`FfiError`]s.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiOrbitProjectIconWriteOutcome {
+    /// The Hub accepted the write: the Project's icon now (`None` after a clear) and the
+    /// `icon_revision` the next write names.
+    Written {
+        icon: Option<FfiOrbitProjectIcon>,
+        icon_revision: i64,
+    },
+    /// `409 project.icon_revision_conflict`: the icon changed in Orbit since the revision the
+    /// write named. Nothing was written and nothing is resent. Refresh the Project identity and
+    /// let the user save again. `current_revision` is the revision Orbit named, if any; it is
+    /// never defaulted.
+    Conflict { current_revision: Option<i64> },
+    /// The Hub or account changed (sign-out included) while the write ran. Its answer belongs to
+    /// the scope before and must not be shown; refresh the Project identity.
+    Superseded,
+}
+
 // ---------------------------------------------------------------------------
 // Top-level pure FFI helpers
 // ---------------------------------------------------------------------------
@@ -2767,6 +2787,40 @@ impl OrbitCore {
             .map(|snapshot| snapshot.as_ref().into())
     }
 
+    /// Sets (`Some`) or clears (`None`, sent as an explicit `"icon": null`) the shared icon of
+    /// Hub Project `slug` with `PATCH /api/v1/projects/{slug}`, compare-and-set on
+    /// `expected_icon_revision`: the `icon_revision` of the Project in the last
+    /// [`Self::sync_projects`] snapshot. It is required and never defaulted.
+    ///
+    /// The write runs in turn with this core's Project syncs, so a sync read before the write
+    /// can never land after it. Nothing is applied locally: refresh the Project identity to show
+    /// the Hub's answer.
+    ///
+    /// # Errors
+    ///
+    /// [`FfiError::InvalidInput`] before sending when `expected_icon_revision` is missing or
+    /// negative, or `slug` is not a Gateway path segment. [`FfiError::Orbit`] with the mapped
+    /// [`FfiOrbitErrorReason`] when the Hub refused the write (`401`/`403`, reason by its code:
+    /// `AccessRequired` for `node_access.required`, `NotANode`, else `Gateway`), was unreachable
+    /// or answered invalidly. A revision conflict is
+    /// [`FfiOrbitProjectIconWriteOutcome::Conflict`], never an error.
+    pub async fn write_project_icon(
+        &self,
+        slug: String,
+        icon: Option<FfiOrbitProjectIcon>,
+        expected_icon_revision: Option<i64>,
+    ) -> Result<FfiOrbitProjectIconWriteOutcome, FfiError> {
+        let sync = self.project_sync.clone();
+        self.spawn_on_rt(async move {
+            let icon = icon.map(conn_orbit::OrbitProjectIcon::from);
+            let written = sync
+                .write_project_icon(&slug, icon.as_ref(), expected_icon_revision)
+                .await;
+            crate::project_sync::icon_write_outcome(written)
+        })
+        .await
+    }
+
     /// Lists startable Orbit Projects (`GET /api/v1/conn/projects`), matching `OrbitThreadStartScreen`.
     ///
     /// # Errors
@@ -3410,6 +3464,437 @@ pub(crate) mod tests {
             let res = (self.handler.lock().unwrap_or_else(|e| e.into_inner()))(request);
             Box::pin(async move { res })
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Hub Project icon write and clear
+    // -----------------------------------------------------------------------
+
+    /// Answers `/me` with a fixed Node and every other request with the next scripted reply;
+    /// [`IconGateway::hold`] keeps the next non-`/me` reply until released.
+    struct IconGateway {
+        replies: Mutex<std::collections::VecDeque<(u16, String)>>,
+        gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        sent: Mutex<Vec<GatewayRequest>>,
+    }
+
+    impl IconGateway {
+        fn new(replies: Vec<(u16, Value)>) -> Arc<Self> {
+            Arc::new(Self {
+                replies: Mutex::new(
+                    replies
+                        .into_iter()
+                        .map(|(status, body)| (status, body.to_string()))
+                        .collect(),
+                ),
+                gate: Mutex::new(None),
+                sent: Mutex::default(),
+            })
+        }
+
+        fn hold(&self) -> tokio::sync::oneshot::Sender<()> {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            *self.gate.lock().expect("gate") = Some(rx);
+            tx
+        }
+
+        /// The non-`/me` requests sent so far.
+        fn sent(&self) -> Vec<GatewayRequest> {
+            self.sent.lock().expect("sent").clone()
+        }
+
+        /// Waits until `count` non-`/me` requests were sent.
+        fn wait_sent(&self, count: usize) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while self.sent().len() < count {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "request {count} never sent"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
+    impl GatewayTransport for IconGateway {
+        fn send(
+            &self,
+            request: GatewayRequest,
+        ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+            if request.path == "/me" {
+                let body =
+                    json!({"data": {"id": 3, "name": "iphone", "wireguard_ip": "10.44.0.9"}});
+                return Box::pin(async move {
+                    Ok(GatewayResponse {
+                        status: 200,
+                        body: body.to_string(),
+                    })
+                });
+            }
+            self.sent.lock().expect("sent").push(request);
+            let (status, body) = self
+                .replies
+                .lock()
+                .expect("replies")
+                .pop_front()
+                .expect("a scripted reply");
+            let gate = self.gate.lock().expect("gate").take();
+            Box::pin(async move {
+                if let Some(gate) = gate {
+                    let _ = gate.await;
+                }
+                Ok(GatewayResponse { status, body })
+            })
+        }
+
+        fn hub_identity(&self) -> Option<String> {
+            Some("https://gateway.orbit#fleet-ca=ab".to_owned())
+        }
+    }
+
+    fn icon_written(icon: Value, revision: i64) -> (u16, Value) {
+        (
+            200,
+            json!({"data": {"id": 1, "slug": "acme", "name": "Acme", "icon": icon,
+                            "icon_revision": revision}}),
+        )
+    }
+
+    fn icon_sync(icon: Value, revision: i64) -> (u16, Value) {
+        (
+            200,
+            json!({"data": {
+                "environments": ["env-a"],
+                "projects": [{"id": 1, "slug": "acme", "name": "Acme", "icon": icon,
+                              "icon_revision": revision}],
+                "filings": [],
+                "limits": {"projects": 100, "filings": 100}
+            }}),
+        )
+    }
+
+    fn icon_error(status: u16, code: &str, details: Option<Value>) -> (u16, Value) {
+        let mut error = json!({"code": code, "message": "no"});
+        if let Some(details) = details {
+            error["details"] = details;
+        }
+        (status, json!({ "error": error }))
+    }
+
+    fn sent_body(request: &GatewayRequest) -> Value {
+        serde_json::from_str(request.body.as_deref().expect("a body")).expect("json body")
+    }
+
+    fn write_icon(
+        orbit: &OrbitCore,
+        icon: Option<FfiOrbitProjectIcon>,
+        revision: Option<i64>,
+    ) -> Result<FfiOrbitProjectIconWriteOutcome, FfiError> {
+        futures::executor::block_on(orbit.write_project_icon("acme".to_owned(), icon, revision))
+    }
+
+    #[test]
+    fn orbit_project_icon_write_sets_each_kind_and_clears_with_an_explicit_null() {
+        let gateway = IconGateway::new(vec![
+            icon_written(
+                json!({"kind": "lucide", "name": "rocket", "color": "sky"}),
+                4,
+            ),
+            icon_written(json!({"kind": "emoji", "emoji": "🚀"}), 5),
+            icon_written(
+                json!({"kind": "monogram", "text": "AC", "color": "rose"}),
+                6,
+            ),
+            icon_written(Value::Null, 7),
+        ]);
+        let orbit = OrbitCore::with_transport(Arc::clone(&gateway) as _).expect("OrbitCore");
+        let lucide = FfiOrbitProjectIcon::Lucide {
+            name: "rocket".to_owned(),
+            color: FfiOrbitProjectIconColor::Sky,
+        };
+        let emoji = FfiOrbitProjectIcon::Emoji {
+            emoji: "🚀".to_owned(),
+        };
+        let monogram = FfiOrbitProjectIcon::Monogram {
+            text: "AC".to_owned(),
+            color: FfiOrbitProjectIconColor::Rose,
+        };
+        for (icon, revision) in [
+            (Some(lucide), 3),
+            (Some(emoji), 4),
+            (Some(monogram), 5),
+            (None, 6),
+        ] {
+            assert_eq!(
+                write_icon(&orbit, icon.clone(), Some(revision)),
+                Ok(FfiOrbitProjectIconWriteOutcome::Written {
+                    icon,
+                    icon_revision: revision + 1
+                })
+            );
+        }
+
+        let sent = gateway.sent();
+        assert!(sent.iter().all(|r| (r.method, r.path.as_str(), r.root)
+            == (GatewayMethod::Patch, "/projects/acme", true)));
+        let bodies: Vec<Value> = sent.iter().map(sent_body).collect();
+        assert_eq!(
+            bodies,
+            [
+                json!({"icon": {"kind": "lucide", "name": "rocket", "color": "sky"},
+                       "expected_icon_revision": 3}),
+                json!({"icon": {"kind": "emoji", "emoji": "🚀"}, "expected_icon_revision": 4}),
+                json!({"icon": {"kind": "monogram", "text": "AC", "color": "rose"},
+                       "expected_icon_revision": 5}),
+                json!({"icon": null, "expected_icon_revision": 6}),
+            ]
+        );
+        assert!(
+            bodies[3].as_object().expect("object").contains_key("icon"),
+            "a clear names the icon as null, not absent"
+        );
+    }
+
+    #[test]
+    fn orbit_project_icon_write_maps_a_409_revision_conflict_to_conflict_without_retry() {
+        let gateway = IconGateway::new(vec![
+            icon_error(
+                409,
+                "project.icon_revision_conflict",
+                Some(json!({"icon_revision": 9})),
+            ),
+            icon_error(409, "project.icon_revision_conflict", None),
+            icon_error(409, "extension.disabled", None),
+        ]);
+        let orbit = OrbitCore::with_transport(Arc::clone(&gateway) as _).expect("OrbitCore");
+
+        let conflict = write_icon(&orbit, None, Some(3));
+        assert_eq!(
+            conflict,
+            Ok(FfiOrbitProjectIconWriteOutcome::Conflict {
+                current_revision: Some(9)
+            })
+        );
+        assert!(!matches!(
+            conflict,
+            Err(FfiError::Rpc { .. } | FfiError::Orbit { .. })
+        ));
+        assert_eq!(gateway.sent().len(), 1, "a conflict is never resent");
+
+        // A conflict that names no revision stays unnamed: never 0.
+        assert_eq!(
+            write_icon(&orbit, None, Some(3)),
+            Ok(FfiOrbitProjectIconWriteOutcome::Conflict {
+                current_revision: None
+            })
+        );
+        // Another 409 is not a revision conflict.
+        assert!(matches!(
+            write_icon(&orbit, None, Some(3)),
+            Err(FfiError::Orbit {
+                reason: FfiOrbitErrorReason::ExtensionDisabled,
+                ..
+            })
+        ));
+        assert_eq!(gateway.sent().len(), 3);
+    }
+
+    #[test]
+    fn orbit_project_icon_write_refuses_bad_revisions_and_reports_denied_writes() {
+        let gateway = IconGateway::new(vec![
+            icon_error(403, "node_access.required", None),
+            icon_error(403, "project.forbidden", None),
+            icon_error(401, "auth.unauthenticated", None),
+            (200, json!({"data": {"icon": null}})),
+        ]);
+        let orbit = OrbitCore::with_transport(Arc::clone(&gateway) as _).expect("OrbitCore");
+
+        for revision in [None, Some(-1)] {
+            assert!(matches!(
+                write_icon(&orbit, None, revision),
+                Err(FfiError::InvalidInput { .. })
+            ));
+        }
+        assert!(matches!(
+            futures::executor::block_on(orbit.write_project_icon(
+                "../acme".to_owned(),
+                None,
+                Some(1)
+            )),
+            Err(FfiError::InvalidInput { .. })
+        ));
+        assert!(gateway.sent().is_empty(), "nothing is sent unrevisioned");
+
+        assert!(matches!(
+            write_icon(&orbit, None, Some(1)),
+            Err(FfiError::Orbit {
+                reason: FfiOrbitErrorReason::AccessRequired,
+                ..
+            })
+        ));
+        for _ in 0..2 {
+            assert!(matches!(
+                write_icon(&orbit, None, Some(1)),
+                Err(FfiError::Orbit {
+                    reason: FfiOrbitErrorReason::Gateway,
+                    ..
+                })
+            ));
+        }
+        // An accepted answer without a revision is invalid, never revision 0.
+        assert!(matches!(
+            write_icon(&orbit, None, Some(1)),
+            Err(FfiError::Orbit {
+                reason: FfiOrbitErrorReason::InvalidResponse,
+                ..
+            })
+        ));
+        assert_eq!(gateway.sent().len(), 4);
+    }
+
+    #[test]
+    fn orbit_project_icon_write_runs_after_a_sync_in_flight_so_a_clear_is_never_undone() {
+        let gateway = IconGateway::new(vec![
+            icon_sync(json!({"kind": "emoji", "emoji": "🚀"}), 3),
+            icon_written(Value::Null, 4),
+            icon_sync(Value::Null, 4),
+        ]);
+        let orbit = OrbitCore::with_transport(Arc::clone(&gateway) as _).expect("OrbitCore");
+        let release = gateway.hold();
+        let delayed = std::thread::spawn({
+            let orbit = Arc::clone(&orbit);
+            move || futures::executor::block_on(orbit.sync_projects())
+        });
+        gateway.wait_sent(1);
+        let clear = std::thread::spawn({
+            let orbit = Arc::clone(&orbit);
+            move || write_icon(&orbit, None, Some(3))
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            gateway.sent().len(),
+            1,
+            "the clear waits for the sync before it"
+        );
+
+        release.send(()).expect("release");
+        let before = delayed.join().expect("join").expect("sync");
+        assert_eq!(before.snapshot.projects[0].icon_revision, 3);
+        assert_eq!(
+            clear.join().expect("join"),
+            Ok(FfiOrbitProjectIconWriteOutcome::Written {
+                icon: None,
+                icon_revision: 4
+            })
+        );
+        let after = futures::executor::block_on(orbit.sync_projects()).expect("sync");
+        assert_eq!(
+            (
+                after.snapshot.projects[0].icon.clone(),
+                after.snapshot.projects[0].icon_revision
+            ),
+            (None, 4)
+        );
+        assert_eq!(orbit.last_project_sync(), Some(after.snapshot));
+    }
+
+    #[test]
+    fn orbit_project_icon_write_answer_after_sign_out_or_account_switch_is_superseded() {
+        let gateway = IconGateway::new(vec![
+            icon_written(Value::Null, 4),
+            icon_written(json!({"kind": "emoji", "emoji": "🚀"}), 5),
+        ]);
+        let orbit = OrbitCore::with_transport(Arc::clone(&gateway) as _).expect("OrbitCore");
+        orbit
+            .confirm_project_cache_identity("hub".to_owned(), "user-1".to_owned())
+            .expect("confirm");
+
+        let release = gateway.hold();
+        let write = std::thread::spawn({
+            let orbit = Arc::clone(&orbit);
+            move || write_icon(&orbit, None, Some(3))
+        });
+        gateway.wait_sent(1);
+        orbit.sign_out_project_cache();
+        release.send(()).expect("release");
+        assert_eq!(
+            write.join().expect("join"),
+            Ok(FfiOrbitProjectIconWriteOutcome::Superseded)
+        );
+
+        orbit
+            .confirm_project_cache_identity("hub".to_owned(), "user-1".to_owned())
+            .expect("confirm");
+        let release = gateway.hold();
+        let write = std::thread::spawn({
+            let orbit = Arc::clone(&orbit);
+            move || {
+                write_icon(
+                    &orbit,
+                    Some(FfiOrbitProjectIcon::Emoji {
+                        emoji: "🚀".to_owned(),
+                    }),
+                    Some(4),
+                )
+            }
+        });
+        gateway.wait_sent(2);
+        orbit
+            .confirm_project_cache_identity("hub".to_owned(), "user-2".to_owned())
+            .expect("switch");
+        release.send(()).expect("release");
+        assert_eq!(
+            write.join().expect("join"),
+            Ok(FfiOrbitProjectIconWriteOutcome::Superseded)
+        );
+        assert_eq!(orbit.cached_project_identity(), None);
+    }
+
+    struct QuietSession;
+
+    impl crate::session::SessionListener for QuietSession {
+        fn on_state(&self, _: crate::session::FfiSessionState) {}
+        fn on_save(&self, _: Option<crate::types::FfiSavedSession>) {}
+        fn on_shell_changed(&self, _: u64) {}
+        fn on_thread(&self, _: u64, _: crate::types::FfiThreadSnapshot) {}
+        fn on_error(&self, _: String) {}
+        fn on_providers_changed(&self) {}
+        fn on_thread_deleted(&self, _: u64, _: String) {}
+    }
+
+    #[test]
+    fn orbit_project_icon_write_through_the_session_is_dropped_after_its_sign_out() {
+        let gateway = IconGateway::new(vec![
+            icon_sync(json!({"kind": "emoji", "emoji": "🚀"}), 3),
+            icon_written(Value::Null, 4),
+        ]);
+        let session = crate::session::ConnSession::with_orbit(
+            OrbitCore::with_transport(Arc::clone(&gateway) as _).expect("OrbitCore"),
+            None,
+            Arc::new(QuietSession),
+        );
+        futures::executor::block_on(session.refresh_project_identity()).expect("refresh");
+        assert_eq!(session.confirmed_account().as_deref(), Some("iphone"));
+
+        let release = gateway.hold();
+        let write = std::thread::spawn({
+            let session = Arc::clone(&session);
+            move || {
+                futures::executor::block_on(session.write_project_icon(
+                    "acme".to_owned(),
+                    None,
+                    Some(3),
+                ))
+            }
+        });
+        gateway.wait_sent(2);
+        session.sign_out();
+        release.send(()).expect("release");
+        assert_eq!(
+            write.join().expect("join"),
+            Ok(FfiOrbitProjectIconWriteOutcome::Superseded)
+        );
+        assert_eq!(session.project_identity_status().shown, None);
     }
 
     #[test]

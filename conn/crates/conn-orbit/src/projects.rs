@@ -796,6 +796,28 @@ impl OrbitProjectSync {
         *last = Some(Arc::clone(&snapshot));
         Ok(ProjectSyncOutcome { snapshot, changes })
     }
+
+    /// [`OrbitProjectsClient::write_project_icon`] in turn with this reader's syncs.
+    ///
+    /// The write holds the same one-at-a-time turn as [`Self::sync`] from sending the `PATCH`
+    /// until its answer: a sync started before the write has applied its snapshot before the
+    /// write is sent, and one started after it reads what the write left. So a delayed sync can
+    /// never deliver an icon older than an accepted write, and writes answer in the order they
+    /// were sent. Nothing is applied to the last snapshot; the next sync reports the change.
+    ///
+    /// # Errors
+    /// As [`OrbitProjectsClient::write_project_icon`].
+    pub async fn write_project_icon(
+        &self,
+        slug: &str,
+        icon: Option<&OrbitProjectIcon>,
+        expected_icon_revision: Option<i64>,
+    ) -> Result<ProjectIconWritten, ProjectIconWriteError> {
+        let _in_flight = self.in_flight.lock().await;
+        OrbitProjectsClient::new(Arc::clone(&self.transport))
+            .write_project_icon(slug, icon, expected_icon_revision)
+            .await
+    }
 }
 
 /// The Gateway error code of an icon write that named a stale `expected_icon_revision`.

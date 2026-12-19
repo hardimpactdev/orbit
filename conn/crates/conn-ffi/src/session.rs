@@ -1658,6 +1658,27 @@ impl ConnSession {
         Ok(status)
     }
 
+    /// Sets (`Some`) or clears (`None`) the shared icon of Hub Project `slug`, compare-and-set on
+    /// `expected_icon_revision` ([`OrbitCore::write_project_icon`]), through the Hub and account
+    /// this session confirmed. An answer that arrives after [`Self::sign_out`], a reset or an
+    /// account switch is [`crate::orbit::FfiOrbitProjectIconWriteOutcome::Superseded`]. Nothing
+    /// is shown until [`Self::refresh_project_identity`] reads the Hub's answer; call it after
+    /// every outcome, a conflict included.
+    ///
+    /// # Errors
+    ///
+    /// As [`OrbitCore::write_project_icon`].
+    pub async fn write_project_icon(
+        &self,
+        slug: String,
+        icon: Option<crate::orbit::FfiOrbitProjectIcon>,
+        expected_icon_revision: Option<i64>,
+    ) -> Result<crate::orbit::FfiOrbitProjectIconWriteOutcome, FfiError> {
+        self.orbit
+            .write_project_icon(slug, icon, expected_icon_revision)
+            .await
+    }
+
     /// The host left the Hub (disconnected from it or replaced it): the Hub Project identity is
     /// withdrawn and the cache forgets the Hub and the account.
     pub fn reset_project_identity(&self) {

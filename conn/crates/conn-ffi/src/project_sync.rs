@@ -12,13 +12,15 @@ use std::sync::Arc;
 
 use conn_orbit::monogram::{self, ProjectIconFace};
 use conn_orbit::{
-    CachedOrigin, CachedProjectIdentity, CachedProjectSync, CachedSyncError, CachedSyncOutcome,
-    OrbitProjectIcon, ProfileError, ProjectIconColor, ProjectIdentityCache, ProjectSyncSnapshot,
+    CachedIconWriteError, CachedOrigin, CachedProjectIdentity, CachedProjectSync, CachedSyncError,
+    CachedSyncOutcome, OrbitProjectIcon, ProfileError, ProjectIconColor, ProjectIconWriteError,
+    ProjectIconWritten, ProjectIdentityCache, ProjectSyncSnapshot,
 };
 use conn_state::{HubFilings, HubFilingsOrigin, HubProject, HubProjectIcon, OrbitFiling};
 
 use crate::orbit::{
-    FfiOrbitProjectIcon, FfiOrbitProjectIconColor, FfiOrbitProjectSyncSnapshot, OrbitCore,
+    FfiOrbitProjectIcon, FfiOrbitProjectIconColor, FfiOrbitProjectIconWriteOutcome,
+    FfiOrbitProjectSyncSnapshot, OrbitCore,
 };
 use crate::types::{FfiError, FfiOrbitErrorReason};
 
@@ -30,6 +32,32 @@ pub(crate) fn sync_error(error: CachedSyncError) -> FfiError {
         superseded @ CachedSyncError::Superseded => FfiError::Orbit {
             message: superseded.to_string(),
             reason: FfiOrbitErrorReason::Unreachable,
+        },
+    }
+}
+
+/// Maps a [`CachedProjectSync::write_project_icon`] answer across the FFI. A conflict and an
+/// answer dropped for an identity switch are outcomes, so a conflict is never an
+/// [`FfiError::Rpc`] or [`FfiError::Orbit`]; a refusal before sending is invalid input.
+pub(crate) fn icon_write_outcome(
+    written: Result<ProjectIconWritten, CachedIconWriteError>,
+) -> Result<FfiOrbitProjectIconWriteOutcome, FfiError> {
+    match written {
+        Ok(written) => Ok(FfiOrbitProjectIconWriteOutcome::Written {
+            icon: written.icon.map(Into::into),
+            icon_revision: written.icon_revision,
+        }),
+        Err(CachedIconWriteError::Superseded) => Ok(FfiOrbitProjectIconWriteOutcome::Superseded),
+        Err(CachedIconWriteError::Write(error)) => match error {
+            ProjectIconWriteError::Conflict { current_revision } => {
+                Ok(FfiOrbitProjectIconWriteOutcome::Conflict { current_revision })
+            }
+            ProjectIconWriteError::Gateway(error) => Err(error.into()),
+            refused @ (ProjectIconWriteError::MissingRevision
+            | ProjectIconWriteError::InvalidRevision(_)
+            | ProjectIconWriteError::InvalidProject) => Err(FfiError::InvalidInput {
+                message: refused.to_string(),
+            }),
         },
     }
 }

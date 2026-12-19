@@ -2309,6 +2309,20 @@ public protocol ConnSessionProtocol: AnyObject, Sendable {
     
     func suspend() 
     
+    /**
+     * Sets (`Some`) or clears (`None`) the shared icon of Hub Project `slug`, compare-and-set on
+     * `expected_icon_revision` ([`OrbitCore::write_project_icon`]), through the Hub and account
+     * this session confirmed. An answer that arrives after [`Self::sign_out`], a reset or an
+     * account switch is [`crate::orbit::FfiOrbitProjectIconWriteOutcome::Superseded`]. Nothing
+     * is shown until [`Self::refresh_project_identity`] reads the Hub's answer; call it after
+     * every outcome, a conflict included.
+     *
+     * # Errors
+     *
+     * As [`OrbitCore::write_project_icon`].
+     */
+    func writeProjectIcon(slug: String, icon: FfiOrbitProjectIcon?, expectedIconRevision: Int64?) async throws  -> FfiOrbitProjectIconWriteOutcome
+    
 }
 /**
  * UniFFI handle to the app's connection: one state machine plus the Orbit client it uses.
@@ -2739,6 +2753,34 @@ open func suspend()  {try! rustCall() {
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 }
+}
+    
+    /**
+     * Sets (`Some`) or clears (`None`) the shared icon of Hub Project `slug`, compare-and-set on
+     * `expected_icon_revision` ([`OrbitCore::write_project_icon`]), through the Hub and account
+     * this session confirmed. An answer that arrives after [`Self::sign_out`], a reset or an
+     * account switch is [`crate::orbit::FfiOrbitProjectIconWriteOutcome::Superseded`]. Nothing
+     * is shown until [`Self::refresh_project_identity`] reads the Hub's answer; call it after
+     * every outcome, a conflict included.
+     *
+     * # Errors
+     *
+     * As [`OrbitCore::write_project_icon`].
+     */
+open func writeProjectIcon(slug: String, icon: FfiOrbitProjectIcon?, expectedIconRevision: Int64?)async throws  -> FfiOrbitProjectIconWriteOutcome  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_connsession_write_project_icon(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(slug),FfiConverterOptionTypeFfiOrbitProjectIcon.lower(icon),FfiConverterOptionInt64.lower(expectedIconRevision)
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeFfiOrbitProjectIconWriteOutcome_lift,
+            errorHandler: FfiConverterTypeFfiError_lift
+        )
 }
     
 
@@ -4406,6 +4448,27 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     func wakeInstance(instanceId: Int64) async throws  -> Int64?
     
     /**
+     * Sets (`Some`) or clears (`None`, sent as an explicit `"icon": null`) the shared icon of
+     * Hub Project `slug` with `PATCH /api/v1/projects/{slug}`, compare-and-set on
+     * `expected_icon_revision`: the `icon_revision` of the Project in the last
+     * [`Self::sync_projects`] snapshot. It is required and never defaulted.
+     *
+     * The write runs in turn with this core's Project syncs, so a sync read before the write
+     * can never land after it. Nothing is applied locally: refresh the Project identity to show
+     * the Hub's answer.
+     *
+     * # Errors
+     *
+     * [`FfiError::InvalidInput`] before sending when `expected_icon_revision` is missing or
+     * negative, or `slug` is not a Gateway path segment. [`FfiError::Orbit`] with the mapped
+     * [`FfiOrbitErrorReason`] when the Hub refused the write (`401`/`403`, reason by its code:
+     * `AccessRequired` for `node_access.required`, `NotANode`, else `Gateway`), was unreachable
+     * or answered invalidly. A revision conflict is
+     * [`FfiOrbitProjectIconWriteOutcome::Conflict`], never an error.
+     */
+    func writeProjectIcon(slug: String, icon: FfiOrbitProjectIcon?, expectedIconRevision: Int64?) async throws  -> FfiOrbitProjectIconWriteOutcome
+    
+    /**
      * Every task this device may read, plus each running task's timer (`useOrbitTaskList`).
      *
      * # Errors
@@ -5267,6 +5330,41 @@ open func wakeInstance(instanceId: Int64)async throws  -> Int64?  {
             completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
             freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
             liftFunc: FfiConverterOptionInt64.lift,
+            errorHandler: FfiConverterTypeFfiError_lift
+        )
+}
+    
+    /**
+     * Sets (`Some`) or clears (`None`, sent as an explicit `"icon": null`) the shared icon of
+     * Hub Project `slug` with `PATCH /api/v1/projects/{slug}`, compare-and-set on
+     * `expected_icon_revision`: the `icon_revision` of the Project in the last
+     * [`Self::sync_projects`] snapshot. It is required and never defaulted.
+     *
+     * The write runs in turn with this core's Project syncs, so a sync read before the write
+     * can never land after it. Nothing is applied locally: refresh the Project identity to show
+     * the Hub's answer.
+     *
+     * # Errors
+     *
+     * [`FfiError::InvalidInput`] before sending when `expected_icon_revision` is missing or
+     * negative, or `slug` is not a Gateway path segment. [`FfiError::Orbit`] with the mapped
+     * [`FfiOrbitErrorReason`] when the Hub refused the write (`401`/`403`, reason by its code:
+     * `AccessRequired` for `node_access.required`, `NotANode`, else `Gateway`), was unreachable
+     * or answered invalidly. A revision conflict is
+     * [`FfiOrbitProjectIconWriteOutcome::Conflict`], never an error.
+     */
+open func writeProjectIcon(slug: String, icon: FfiOrbitProjectIcon?, expectedIconRevision: Int64?)async throws  -> FfiOrbitProjectIconWriteOutcome  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_orbitcore_write_project_icon(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(slug),FfiConverterOptionTypeFfiOrbitProjectIcon.lower(icon),FfiConverterOptionInt64.lower(expectedIconRevision)
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeFfiOrbitProjectIconWriteOutcome_lift,
             errorHandler: FfiConverterTypeFfiError_lift
         )
 }
@@ -20619,6 +20717,104 @@ public func FfiConverterTypeFfiOrbitProjectIconFace_lower(_ value: FfiOrbitProje
 
 
 /**
+ * The result of [`OrbitCore::write_project_icon`] that the Hub decided, or that the caller must
+ * drop. Refusals before sending, authorization and transport failures are [`FfiError`]s.
+ */
+
+public enum FfiOrbitProjectIconWriteOutcome: Equatable, Hashable {
+    
+    /**
+     * The Hub accepted the write: the Project's icon now (`None` after a clear) and the
+     * `icon_revision` the next write names.
+     */
+    case written(icon: FfiOrbitProjectIcon?, iconRevision: Int64
+    )
+    /**
+     * `409 project.icon_revision_conflict`: the icon changed in Orbit since the revision the
+     * write named. Nothing was written and nothing is resent. Refresh the Project identity and
+     * let the user save again. `current_revision` is the revision Orbit named, if any; it is
+     * never defaulted.
+     */
+    case conflict(currentRevision: Int64?
+    )
+    /**
+     * The Hub or account changed (sign-out included) while the write ran. Its answer belongs to
+     * the scope before and must not be shown; refresh the Project identity.
+     */
+    case superseded
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiOrbitProjectIconWriteOutcome: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiOrbitProjectIconWriteOutcome: FfiConverterRustBuffer {
+    typealias SwiftType = FfiOrbitProjectIconWriteOutcome
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiOrbitProjectIconWriteOutcome {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .written(icon: try FfiConverterOptionTypeFfiOrbitProjectIcon.read(from: &buf), iconRevision: try FfiConverterInt64.read(from: &buf)
+        )
+        
+        case 2: return .conflict(currentRevision: try FfiConverterOptionInt64.read(from: &buf)
+        )
+        
+        case 3: return .superseded
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiOrbitProjectIconWriteOutcome, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .written(icon,iconRevision):
+            writeInt(&buf, Int32(1))
+            FfiConverterOptionTypeFfiOrbitProjectIcon.write(icon, into: &buf)
+            FfiConverterInt64.write(iconRevision, into: &buf)
+            
+        
+        case let .conflict(currentRevision):
+            writeInt(&buf, Int32(2))
+            FfiConverterOptionInt64.write(currentRevision, into: &buf)
+            
+        
+        case .superseded:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitProjectIconWriteOutcome_lift(_ buf: RustBuffer) throws -> FfiOrbitProjectIconWriteOutcome {
+    return try FfiConverterTypeFfiOrbitProjectIconWriteOutcome.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitProjectIconWriteOutcome_lower(_ value: FfiOrbitProjectIconWriteOutcome) -> RustBuffer {
+    return FfiConverterTypeFfiOrbitProjectIconWriteOutcome.lower(value)
+}
+
+
+
+/**
  * Target for [`OrbitCore::start_project_thread`]: either a new clone Instance (optionally
  * finalizing a pre-warmed reservation) or an existing Orbit Instance environment.
  */
@@ -28458,6 +28654,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_orbitcore_wake_instance() != 2957) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_conn_ffi_checksum_method_orbitcore_write_project_icon() != 21687) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_conn_ffi_checksum_method_orbitcore_phone_tasks() != 13244) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -28570,6 +28769,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_connsession_suspend() != 44540) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_connsession_write_project_icon() != 27628) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_sessionlistener_on_state() != 42113) {

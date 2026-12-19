@@ -1095,6 +1095,11 @@ uint64_t uniffi_conn_ffi_fn_method_orbitcore_tasks_board(uint64_t ptr, RustBuffe
 uint64_t uniffi_conn_ffi_fn_method_orbitcore_wake_instance(uint64_t ptr, int64_t instance_id
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_WRITE_PROJECT_ICON
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_WRITE_PROJECT_ICON
+uint64_t uniffi_conn_ffi_fn_method_orbitcore_write_project_icon(uint64_t ptr, RustBuffer slug, RustBuffer icon, RustBuffer expected_icon_revision
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_PHONE_TASKS
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_PHONE_TASKS
 uint64_t uniffi_conn_ffi_fn_method_orbitcore_phone_tasks(uint64_t ptr
@@ -1328,6 +1333,11 @@ RustBuffer uniffi_conn_ffi_fn_method_connsession_state(uint64_t ptr, RustCallSta
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_SUSPEND
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_SUSPEND
 void uniffi_conn_ffi_fn_method_connsession_suspend(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_WRITE_PROJECT_ICON
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_WRITE_PROJECT_ICON
+uint64_t uniffi_conn_ffi_fn_method_connsession_write_project_icon(uint64_t ptr, RustBuffer slug, RustBuffer icon, RustBuffer expected_icon_revision
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_CLONE_SESSIONLISTENER
@@ -2578,6 +2588,12 @@ uint16_t uniffi_conn_ffi_checksum_method_orbitcore_wake_instance(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_WRITE_PROJECT_ICON
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_WRITE_PROJECT_ICON
+uint16_t uniffi_conn_ffi_checksum_method_orbitcore_write_project_icon(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_PHONE_TASKS
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_PHONE_TASKS
 uint16_t uniffi_conn_ffi_checksum_method_orbitcore_phone_tasks(void
@@ -2803,6 +2819,12 @@ uint16_t uniffi_conn_ffi_checksum_method_connsession_state(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_SUSPEND
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_SUSPEND
 uint16_t uniffi_conn_ffi_checksum_method_connsession_suspend(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_WRITE_PROJECT_ICON
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_WRITE_PROJECT_ICON
+uint16_t uniffi_conn_ffi_checksum_method_connsession_write_project_icon(void
     
 );
 #endif
