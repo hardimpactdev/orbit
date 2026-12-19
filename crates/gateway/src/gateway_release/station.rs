@@ -248,9 +248,9 @@ async fn station_meets_floor(
     .map_err(|err| err.to_string())
 }
 
-/// Refuses a downloaded Linux Station archive of the promoted commit whose digest is not the promoted
-/// entry's: a tampered or replaced asset is never mirrored. Other commits (before the first promotion)
-/// pass unchanged.
+/// Refuses a downloaded Linux Station archive unless it is the promoted `station-linux-x86_64` build
+/// with the promoted digest: a tampered or replaced asset, another commit, or any archive while the
+/// Hub holds no promotion is never mirrored.
 async fn check_promoted_station(
     commit: &str,
     download: Option<Download>,
@@ -258,19 +258,33 @@ async fn check_promoted_station(
     let Some(download) = download else {
         return Ok(None);
     };
-    match promoted::approved(promoted::STATION_LINUX).await? {
-        Some(approved) if approved.built_at == commit && approved.sha256 != download.sha256 => {
-            Err(format!(
-                "station.promoted_digest_mismatch: Linux Station {commit} downloaded with SHA-256 {}, not the promoted {}",
-                download.sha256, approved.sha256
-            ))
-        }
-        Some(approved) if approved.built_at != commit => Err(format!(
+    let approved = promoted::linux_station().await?;
+    if approved.built_at != commit {
+        return Err(format!(
             "station.not_promoted: Linux Station {commit} is not the promoted build {}",
             approved.built_at
-        )),
-        _ => Ok(Some(download)),
+        ));
     }
+    if !orbit_gateway_core::api::constant_time_eq(
+        approved.sha256.as_bytes(),
+        download.sha256.as_bytes(),
+    ) {
+        return Err(format!(
+            "station.promoted_digest_mismatch: Linux Station {commit} downloaded with SHA-256 {}, not the promoted {}",
+            download.sha256, approved.sha256
+        ));
+    }
+    Ok(Some(download))
+}
+
+/// The unpruned publication of the Linux Station built at `commit`, if it is retained.
+async fn approved_publication(
+    artifact_key: &str,
+    commit: &str,
+) -> Result<Option<PublicationRecord>, config::LedgerError> {
+    Ok(config::find_publication(artifact_key, commit)
+        .await?
+        .filter(|record| record.pruned_at.is_none()))
 }
 
 fn below_floor_message(commit: &str) -> String {
@@ -393,8 +407,13 @@ impl RolloutBackoff {
 pub(crate) enum StationPinError {
     /// UpCloud S3 release artifact storage is not configured on this Gateway.
     StorageUnconfigured,
-    /// S3 storage is configured, but no Linux Station release has been published yet.
+    /// The Hub holds no promoted release, or it lists no Linux Station: there is no approved
+    /// `station-linux-x86_64` entry to pin, and no other version source is consulted.
+    Unpromoted(String),
+    /// S3 storage is configured, but the approved Linux Station entry is not published there yet.
     NotPublished,
+    /// The published archive of the approved commit is not the promoted entry's digest.
+    DigestMismatch(String),
     /// The active Linux Station publication row does not form a valid Station identity.
     InvalidPublication(String),
     /// The active Linux Station commit is older than [`STATION_FLOOR_COMMIT`]: Hub never pins it.
@@ -411,7 +430,9 @@ impl StationPinError {
     pub(crate) fn code(&self) -> &'static str {
         match self {
             Self::StorageUnconfigured => "station.storage_unconfigured",
+            Self::Unpromoted(_) => "station.unpromoted",
             Self::NotPublished => "station.not_published",
+            Self::DigestMismatch(_) => "station.promoted_digest_mismatch",
             Self::InvalidPublication(_) => "station.invalid_publication",
             Self::BelowFloor(_) => "station.below_floor",
             Self::FloorUnverified(_) => "station.floor_unverified",
@@ -427,6 +448,7 @@ impl StationPinError {
         matches!(
             self,
             Self::StorageUnconfigured
+                | Self::Unpromoted(_)
                 | Self::NotPublished
                 | Self::BelowFloor(_)
                 | Self::FloorUnverified(_)
@@ -440,9 +462,16 @@ impl std::fmt::Display for StationPinError {
             Self::StorageUnconfigured => f.write_str(
                 "station.storage_unconfigured: UpCloud S3 release artifact storage is not configured, so Gateway has no verified Linux Station release",
             ),
-            Self::NotPublished => f.write_str(
-                "station.not_published: no Linux Station release has been published to S3 yet",
+            Self::Unpromoted(message) => write!(
+                f,
+                "station.unpromoted: Gateway has no approved Linux Station release: {message}"
             ),
+            Self::NotPublished => f.write_str(
+                "station.not_published: the promoted Linux Station release has not been published to S3 yet",
+            ),
+            Self::DigestMismatch(message) => {
+                write!(f, "station.promoted_digest_mismatch: {message}")
+            }
             Self::InvalidPublication(revision) => write!(
                 f,
                 "station.invalid_publication: active Linux Station publication {revision} is invalid"
@@ -460,12 +489,14 @@ impl std::fmt::Display for StationPinError {
 
 impl std::error::Error for StationPinError {}
 
-/// Mints a fresh ephemeral 35-minute SigV4 presigned GET [`StationPin`] for the currently active
-/// S3-published Linux Station release.
+/// Mints a fresh ephemeral 35-minute SigV4 presigned GET [`StationPin`] for the S3-published Linux
+/// Station release of the promoted `station-linux-x86_64` entry, the only Station version authority.
 ///
-/// Returns [`StationPinError::StorageUnconfigured`] when UpCloud S3 storage is not configured and
-/// [`StationPinError::NotPublished`] when no Linux Station has been published yet: never a silent
-/// empty result. The active commit must be at or above [`STATION_FLOOR_COMMIT`] by commit ancestry:
+/// Returns [`StationPinError::StorageUnconfigured`] when UpCloud S3 storage is not configured,
+/// [`StationPinError::Unpromoted`] when the Hub holds no promotion listing a Linux Station,
+/// [`StationPinError::NotPublished`] when the approved entry is not retained in S3 yet, and
+/// [`StationPinError::DigestMismatch`] when its publication is not the promoted digest: never a silent
+/// empty result and never another publication. The active commit must be at or above [`STATION_FLOOR_COMMIT`] by commit ancestry:
 /// [`StationPinError::BelowFloor`] when it predates the floor, [`StationPinError::FloorUnverified`]
 /// when its ancestry cannot be verified right now.
 ///
@@ -495,16 +526,32 @@ where
         .await
         .map_err(|err| StationPinError::Failed(format!("load release artifact storage: {err}")))?
         .ok_or(StationPinError::StorageUnconfigured)?;
+    let approved = promoted::linux_station().await.map_err(|message| {
+        if message.starts_with(promoted::RELEASE_MISSING) {
+            StationPinError::Unpromoted(message)
+        } else {
+            StationPinError::Failed(message)
+        }
+    })?;
     let key = ArtifactKey::LinuxStation.as_str();
-    let record = config::latest_active_publication(&key)
+    let record = approved_publication(&key, &approved.built_at)
         .await
         .map_err(|err| {
-            StationPinError::Failed(format!("load active Linux Station publication: {err}"))
+            StationPinError::Failed(format!("load promoted Linux Station publication: {err}"))
         })?
         .ok_or(StationPinError::NotPublished)?;
     let identity = record
         .station_identity()
         .ok_or_else(|| StationPinError::InvalidPublication(record.revision.clone()))?;
+    if !orbit_gateway_core::api::constant_time_eq(
+        identity.sha256.as_bytes(),
+        approved.sha256.as_bytes(),
+    ) {
+        return Err(StationPinError::DigestMismatch(format!(
+            "Linux Station {} is published with SHA-256 {}, not the promoted {}",
+            identity.commit, identity.sha256, approved.sha256
+        )));
+    }
     match check_floor(&identity.commit, &mut meets_floor).await {
         Ok(true) => {}
         Ok(false) => return Err(StationPinError::BelowFloor(identity.commit)),
@@ -871,22 +918,12 @@ async fn reconcile_once(
         backoff,
         None,
         async |previous| {
-            // The promoted Linux Station once the Hub holds a promotion, never an independent
-            // newer green build; latest green only before the first. The reader floor still applies.
+            // The promoted Linux Station only, never an independent newer green build, and nothing
+            // without a promotion. The reader floor still applies.
             promoted::select(
                 promoted::STATION_LINUX,
                 previous.as_deref(),
                 |_| false,
-                async || {
-                    time::timeout(
-                        CHECK_TIMEOUT,
-                        release
-                            .source
-                            .newer_green_station(&gateway.github_api, previous.as_deref()),
-                    )
-                    .await
-                    .unwrap_or(Err(crate::github::GitHubError::Unavailable))
-                },
                 async |head, base| {
                     time::timeout(
                         CHECK_TIMEOUT,
@@ -1156,8 +1193,42 @@ where
         }
     }
 
-    let Some(active) = active else {
-        return report;
+    // The rollout target is strictly the publication of the promoted `station-linux-x86_64` entry
+    // (a carried entry keeps its own build commit), never the newest publication: a Hub without a
+    // readable promotion, or whose approved build is not retained with its promoted digest, rolls
+    // out nothing, and every Instance keeps the Station it runs.
+    let approved = match promoted::linux_station().await {
+        Ok(approved) => approved,
+        Err(err) => {
+            report.errors.push(format!(
+                "station.unpromoted: refusing to roll out Linux Station: {err}"
+            ));
+            report.promotion_refused = true;
+            merge_retry(&mut report.retry_after, SOURCE_ERROR_RETRY_DELAY);
+            return report;
+        }
+    };
+    let active = match active {
+        Some(record) if record.revision == approved.built_at => record,
+        _ => match approved_publication(&artifact_key, &approved.built_at).await {
+            Ok(Some(record)) => record,
+            Ok(None) => {
+                report.errors.push(format!(
+                    "station.not_published: the promoted Linux Station {} is not retained in S3; rolling out nothing",
+                    approved.built_at
+                ));
+                report.promotion_refused = true;
+                return report;
+            }
+            Err(err) => {
+                report.errors.push(format!(
+                    "load promoted linux/station publication {}: {err}",
+                    approved.built_at
+                ));
+                merge_retry(&mut report.retry_after, SOURCE_ERROR_RETRY_DELAY);
+                return report;
+            }
+        },
     };
     let Some(identity) = active.station_identity() else {
         report.errors.push(format!(
@@ -1166,6 +1237,26 @@ where
         ));
         return report;
     };
+    if !orbit_gateway_core::api::constant_time_eq(
+        identity.sha256.as_bytes(),
+        approved.sha256.as_bytes(),
+    ) {
+        let message = format!(
+            "station.promoted_digest_mismatch: refusing to roll out Linux Station {}: it is published with SHA-256 {}, not the promoted {}",
+            identity.commit, identity.sha256, approved.sha256
+        );
+        record_sync_audit(
+            &identity.commit,
+            "failed",
+            Some("station.promoted_digest_mismatch"),
+            Some(&message),
+            json!({"stage": "promote"}),
+        )
+        .await;
+        report.errors.push(message);
+        report.promotion_refused = true;
+        return report;
+    }
     report.active_commit = Some(identity.commit.clone());
     let target_digest = identity.digest();
 
@@ -1991,6 +2082,7 @@ mod tests {
             bytes: expected_bytes,
         };
         let expected_digest = expected_identity.digest();
+        promote_station(&commit, &expected_sha256).await;
 
         record_node_state(&state, "dev-drifted", None, now);
         record_node_state(&state, "dev-converged", Some(expected_digest.clone()), now);
@@ -2159,7 +2251,8 @@ mod tests {
             .unwrap();
         record_node_state(&state, "dev-fail", None, now);
 
-        // Seed active publication for commit_a.
+        // Seed active publication for commit_a, the promoted Linux Station.
+        promote_station(&commit_a, &"1".repeat(64)).await;
         let filename_a = Binary::Station(Platform::LinuxX86_64).asset(&commit_a);
         let paths_a = ArtifactKey::LinuxStation
             .object_paths(&commit_a, &filename_a)
@@ -2226,7 +2319,8 @@ mod tests {
         assert!(r3.admitted_operations.is_empty());
         assert_eq!(r3.skipped_backoff, vec!["dev-fail"]);
 
-        // Pass 4 when a brand new commit_b arrives: backoff resets immediately and admits!
+        // Pass 4 when a brand new promoted commit_b arrives: backoff resets immediately and admits!
+        promote_station(&commit_b, &"2".repeat(64)).await;
         let filename_b = Binary::Station(Platform::LinuxX86_64).asset(&commit_b);
         let paths_b = ArtifactKey::LinuxStation
             .object_paths(&commit_b, &filename_b)
@@ -2589,6 +2683,20 @@ mod tests {
         assert!(!r2.complete());
     }
 
+    /// Promotes a release whose approved `station-linux-x86_64` entry is `commit` with `sha256`
+    /// (carried when `commit` is not the release's source commit).
+    async fn promote_station(commit: &str, sha256: &str) {
+        use super::promoted::tests::{promoted_manifest_with, store};
+        store(&promoted_manifest_with(&[(
+            promoted::STATION_LINUX,
+            commit,
+            sha256,
+        )]))
+        .await;
+    }
+
+    /// Records a retained publication of `commit` and promotes it as the approved Linux Station, so
+    /// the last seeded publication is the one the Hub pins and rolls out.
     fn seed_station_publication(
         commit: &str,
         sha_char: char,
@@ -2597,6 +2705,7 @@ mod tests {
     ) -> impl Future<Output = PublicationRecord> {
         let commit = commit.to_owned();
         async move {
+            promote_station(&commit, &sha_char.to_string().repeat(64)).await;
             let filename = Binary::Station(Platform::LinuxX86_64).asset(&commit);
             let paths = ArtifactKey::LinuxStation
                 .object_paths(&commit, &filename)
@@ -2637,12 +2746,179 @@ mod tests {
     #[laravel::test(app = crate::app::testing)]
     async fn mint_active_station_pin_errors_visibly_when_nothing_is_published(_app: Application) {
         seed_s3_storage_config("https://s3.nl-ams1.upcloudobjects.com").await;
+        promote_station(&commit_sha(0x22), &"3".repeat(64)).await;
         let err = mint_active_station_pin_at(Utc::now(), async |_| Ok(true))
             .await
             .expect_err("no publication must not mint a pin");
         assert_eq!(err, StationPinError::NotPublished);
         assert_eq!(err.code(), "station.not_published");
         assert!(err.is_unavailable());
+    }
+
+    /// Records a retained Linux Station publication without promoting it (an independent build).
+    async fn record_unpromoted_publication(
+        commit: &str,
+        sha_char: char,
+        bytes: u64,
+        at: DateTime<Utc>,
+    ) -> PublicationRecord {
+        let filename = Binary::Station(Platform::LinuxX86_64).asset(commit);
+        let paths = ArtifactKey::LinuxStation
+            .object_paths(commit, &filename)
+            .unwrap();
+        config::record_publication(&NewPublication {
+            artifact_key: &ArtifactKey::LinuxStation.as_str(),
+            revision: commit,
+            s3_prefix: &paths.prefix,
+            archive_filename: &filename,
+            archive_sha256: &sha_char.to_string().repeat(64),
+            archive_bytes: bytes,
+            signing_operation_id: None,
+            published_at: at,
+        })
+        .await
+        .unwrap()
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn mint_fails_closed_without_a_promotion_even_when_a_station_is_published(
+        _app: Application,
+    ) {
+        let now = Utc::now();
+        seed_s3_storage_config("https://s3.nl-ams1.upcloudobjects.com").await;
+        record_unpromoted_publication(&commit_sha(0x23), '3', 1024, now).await;
+        let err = mint_active_station_pin_at(now, async |_| panic!("no floor check"))
+            .await
+            .expect_err("no promotion must never pin the newest publication");
+        assert!(matches!(err, StationPinError::Unpromoted(_)), "{err}");
+        assert_eq!(err.code(), "station.unpromoted");
+        assert!(err.is_unavailable());
+        assert!(err.to_string().contains(promoted::RELEASE_MISSING), "{err}");
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn mint_pins_the_approved_carried_station_never_a_newer_publication(_app: Application) {
+        use super::promoted::tests::SOURCE;
+
+        let now = Utc::now();
+        let carried = commit_sha(0x24);
+        let newer = commit_sha(0x25);
+        seed_s3_storage_config("https://s3.nl-ams1.upcloudobjects.com").await;
+        // The promotion carries an older Station build; a newer unpromoted build is published later.
+        seed_station_publication(&carried, '4', 1024, now - TimeDelta::hours(1)).await;
+        record_unpromoted_publication(&newer, '5', 2048, now).await;
+        let approved = promoted::linux_station().await.unwrap();
+        assert_eq!(approved.built_at, carried);
+        assert_ne!(
+            approved.built_at, SOURCE,
+            "the entry keeps its own build commit"
+        );
+
+        let checked = StdMutex::new(Vec::new());
+        let pin = mint_active_station_pin_at(now, |commit| {
+            checked.lock().unwrap().push(commit);
+            async { Ok(true) }
+        })
+        .await
+        .unwrap();
+        let checked = checked.into_inner().unwrap();
+        assert_eq!(pin.identity.commit, carried);
+        assert_eq!(pin.identity.sha256, "4".repeat(64));
+        assert_eq!(pin.identity.bytes, 1024);
+        assert_eq!(
+            checked,
+            std::slice::from_ref(&carried),
+            "the floor applies to the approved build"
+        );
+
+        // The approved build pruned from retention: nothing is pinned, never the newer build.
+        config::mark_publication_pruned(&ArtifactKey::LinuxStation.as_str(), &carried, now)
+            .await
+            .unwrap();
+        let err = mint_active_station_pin_at(now, async |_| Ok(true))
+            .await
+            .unwrap_err();
+        assert_eq!(err, StationPinError::NotPublished);
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn mint_refuses_a_publication_that_is_not_the_promoted_digest(_app: Application) {
+        let now = Utc::now();
+        let commit = commit_sha(0x26);
+        seed_s3_storage_config("https://s3.nl-ams1.upcloudobjects.com").await;
+        record_unpromoted_publication(&commit, '6', 1024, now).await;
+        promote_station(&commit, &"7".repeat(64)).await;
+        let err = mint_active_station_pin_at(now, async |_| Ok(true))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StationPinError::DigestMismatch(_)), "{err}");
+        assert_eq!(err.code(), "station.promoted_digest_mismatch");
+        assert!(!err.is_unavailable(), "a tampered publication is a fault");
+    }
+
+    #[laravel::test(app = with_station_agent)]
+    async fn reconcile_rolls_out_only_the_approved_station_and_nothing_without_a_promotion(
+        app: Application,
+    ) {
+        let state = test_state(&app).await;
+        let agent = state.bus.agent().expect("fake agent");
+        let now = Utc::now();
+        let approved = commit_sha(0x27);
+        let newer = commit_sha(0x28);
+        seed_s3_storage_config("https://s3.nl-ams1.upcloudobjects.com").await;
+        insert_node_with_roles("dev-drifted", "linux", &[("app-dev", "active")]).await;
+        db::record_seal_key("dev-drifted", &agent.seal_key("dev-drifted"))
+            .await
+            .unwrap();
+        crate::presence::test_seen("dev-drifted", "0.1.0", now)
+            .await
+            .unwrap();
+        record_node_state(&state, "dev-drifted", None, now);
+        record_unpromoted_publication(&approved, '8', 1024, now - TimeDelta::hours(1)).await;
+        record_unpromoted_publication(&newer, '9', 2048, now).await;
+
+        let backoff = Mutex::new(RolloutBackoff::default());
+        // No promotion: nothing is mirrored or rolled out, and the refusal is explicit.
+        let report = reconcile_with(
+            &state,
+            &backoff,
+            Some(now),
+            async |_| Ok(None),
+            async |_, _| unreachable!(),
+            |_| async { unreachable!() },
+            async |_| Ok(()),
+            async |_| Ok(true),
+        )
+        .await;
+        assert!(report.admitted_operations.is_empty());
+        assert!(report.promotion_refused);
+        assert_eq!(report.active_commit, None);
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.contains("station.unpromoted") && e.contains(promoted::RELEASE_MISSING)),
+            "{:?}",
+            report.errors
+        );
+
+        // The promoted build is rolled out, never the newer unpromoted publication.
+        promote_station(&approved, &"8".repeat(64)).await;
+        let report = reconcile_with(
+            &state,
+            &backoff,
+            Some(now),
+            async |_| Ok(None),
+            async |_, _| unreachable!(),
+            |_| async { unreachable!() },
+            async |_| Ok(()),
+            async |_| Ok(true),
+        )
+        .await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.active_commit.as_deref(), Some(approved.as_str()));
+        assert_eq!(report.admitted_operations.len(), 1);
+        let _ = finished(&state, &report.admitted_operations[0].1.to_string()).await;
     }
 
     #[laravel::test(app = with_station_agent)]
@@ -3031,15 +3307,13 @@ mod tests {
             file: tempfile::NamedTempFile::new().unwrap(),
             sha256: sha256.to_owned(),
         };
-        // Before the first promotion the download passes as before.
+        // Without a promotion nothing is mirrored: there is no latest-green fallback.
         let before = check_promoted_station(OLDER, Some(download(&"0".repeat(64)))).await;
-        assert!(before.unwrap().is_some());
+        let missing = before.unwrap_err();
+        assert!(missing.starts_with(promoted::RELEASE_MISSING), "{missing}");
 
         store(&promoted_manifest()).await;
-        let approved = promoted::approved(promoted::STATION_LINUX)
-            .await
-            .unwrap()
-            .unwrap();
+        let approved = promoted::approved(promoted::STATION_LINUX).await.unwrap();
         assert_eq!(approved.built_at, SOURCE);
         // The promoted commit with the promoted digest is mirrored.
         let ok = check_promoted_station(SOURCE, Some(download(&approved.sha256))).await;
