@@ -48,6 +48,7 @@ mod messages;
 mod navigation;
 mod offline;
 mod orbit;
+pub(crate) mod panel_route;
 mod popovers;
 mod preview;
 mod project_icon;
@@ -429,6 +430,8 @@ pub(crate) struct ConnApp {
     orbit_tasks: std::sync::Arc<crate::orbit_tasks::OrbitTasksRuntime>,
     /// Orbit task previews being opened in a Browser tab.
     task_previews: preview::TaskPreviews,
+    /// Task previews offered to hosted web panels, and the panel routes tasks claimed.
+    panel_routes: panel_route::HostedPanelRoutes,
     right_panel_add_menu_open: bool,
     right_panel_maximized: bool,
     /// The terminal drawer under the chat is open, and its height.
@@ -1202,6 +1205,7 @@ impl ConnApp {
             offline_demo,
             orbit_tasks,
             task_previews: preview::TaskPreviews::default(),
+            panel_routes: panel_route::HostedPanelRoutes::default(),
             right_panel_add_menu_open: false,
             right_panel_maximized: false,
             terminal_drawer_open: false,
@@ -1289,6 +1293,9 @@ impl ConnApp {
             app.sync_orbit_profile(crate::orbit_sync::allow_startup_theme_adopt(), cx);
             if let Some(rx) = app.orbit_tasks.subscribe_orbit_events() {
                 Self::pump_orbit_realtime(rx, cx);
+            }
+            if let Some(rx) = app.orbit_tasks.subscribe_task_invalidations() {
+                Self::pump_panel_route_invalidations(rx, cx);
             }
             Self::start_orbit_profile_channel_renewal(cx);
             Self::start_project_sync_refresh(cx);
