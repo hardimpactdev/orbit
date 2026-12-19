@@ -149,13 +149,16 @@ impl TaskReviews for Reviews {
     ) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async move {
             crate::tasks::transaction(async {
+                // A changed refusal is a change of the task, so it starts the clock `task-insights` reads to call a
+                // refusal stuck; recording the same refusal again keeps it.
                 let changed = store::sql(
-                    "UPDATE tasks SET admission_refusal = ?2
+                    "UPDATE tasks SET admission_refusal = ?2, updated_at = ?3
                      WHERE id = ?1 AND parent_id IS NULL AND ended_at IS NULL
                        AND admission_refusal IS NOT ?2",
                 )?
                 .bind(task)
                 .bind(reason.as_deref())
+                .bind(store::ts(chrono::Utc::now()))
                 .update()
                 .await
                 .map_err(database_error)?;

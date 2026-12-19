@@ -119,8 +119,7 @@ Every call Orbit makes to the server in a container [code, `O/`]:
 | Gateway registration | `GET /.well-known/t3/environment`, `/api/auth/session` | `POST /conn/environments` | `extensions/conn/src/Infrastructure/HttpT3ServerClient.php:34,50` |
 | Thread index (each minute, **off by default**) | `GET /api/orchestration/shell` with `x-t3-orchestration-protocol: 2`, all servers at once | `GET /conn/threads` | `HttpT3ServerClient.php:79-101`; `docs/reference/conn.md:349` |
 | Idle sleep | `GET /api/orchestration/shell` | is the agent active? | `Domain/ConnAgentActivity.php:37` |
-| Pairing | `POST /api/auth/pairing-token` | device link | `workflow-operation-conn-pairing-create.yaml:87` |
-| Held session | `POST /api/auth/pairing-token`, then `POST /oauth/token` | the Gateway pairs itself | `workflow-operation-conn-session-hold.yaml:92,135` |
+| Held session | the Technician runs `auth session issue` on the host (PR #592, 7D-6a); no HTTP call | the Gateway's held session for a host Node | Technician local session issue |
 | Revocation | `/ws` `subscribeAuthAccess`, `POST /api/auth/clients/revoke`, `POST /api/auth/pairing-links/revoke` | ends sessions and links | `swamp/extensions/behaviors/operations/conn-revocation/read_sessions.ts:26-47` |
 | Task turn | `cat settings.json`, `cat model-manifest.json` | checks the model | `swamp/ansible/task-copy-turn.yml:68-100` |
 | Task turn | `t3 thread start --provider P --model M --wait --json`, `t3 thread send --wait --json`, `t3 thread list --json`, `t3 thread show --messages 200 --json` | runs and reads a turn | `task-copy-turn.yml:147,251,379-381,466,480` |
@@ -454,7 +453,7 @@ fork makes them possible: the contract outside the provider protocols becomes ou
 
 ### 4b. Trust in a credential that the Gateway signs
 
-- **Replaces:** pairing (`pairing-token`, then `/oauth/token`), the hourly renewal, the
+- **Replaces:** CLI-issued sessions and pairing codes (then `/oauth/token`), the hourly renewal, the
   vault's stored sessions, held sessions, and the revocation cleanup.
 - **Proposal:**
   - The Gateway signs a short token: Ed25519, as a JWS or PASETO `v4.public`. Its claims are
@@ -1307,7 +1306,7 @@ counted as a separate profile row.
 | `POST /api/auth/connect-devices/approve` | no | X | X | L | T3 Connect relay (Clerk, DPoP) |
 | `POST /api/auth/connect-devices/revoke` | no | X | X | L | T3 Connect relay (Clerk, DPoP) |
 | `POST /api/auth/pairing-links/revoke` | yes | U | N |  | pairing; Orbit uses it today, a signed trust root would replace it |
-| `POST /api/auth/pairing-token` | yes | U | N |  | pairing; Orbit uses it today, a signed trust root would replace it |
+| `POST /api/auth/pairing-token` | no | X | X |  | removed (7D-6b): Hub held sessions are CLI-issued (`auth session issue`), and Station offers no peer-link pairing; the path answers 404 |
 | `GET /api/auth/session` | yes | N | N |  | connect and sign in; Orbit reads session and revokes clients |
 | `POST /api/auth/websocket-ticket` | yes | N | N |  | connect and sign in; Orbit reads session and revokes clients |
 | `POST /api/auth/websocket-ticket/:use` | yes | N | N |  | connect and sign in; Orbit reads session and revokes clients |

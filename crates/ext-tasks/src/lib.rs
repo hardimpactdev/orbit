@@ -27,6 +27,7 @@ mod archive;
 #[path = "../database/migrations/2026_12_18_950700_create_task_attention_events_and_touchless.rs"]
 mod attention_migration;
 mod brief;
+mod capture;
 mod check;
 mod conflict;
 mod conversations;

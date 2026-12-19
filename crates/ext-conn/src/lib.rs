@@ -71,6 +71,27 @@ impl Extension for Conn {
     fn realtime_profile<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<Option<i64>>> {
         Box::pin(store::binding(node))
     }
+
+    fn registered_panel<'a>(
+        &'a self,
+        node: &'a str,
+        panel_id: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<orbit_extension::RegisteredPanel>>> {
+        Box::pin(registered_panel(node, panel_id))
+    }
+}
+
+/// The Orbit panel `panel_id` in the profile `node` is bound to now. An unbound node registers no panel.
+async fn registered_panel(
+    node: &str,
+    panel_id: &str,
+) -> HostResult<Option<orbit_extension::RegisteredPanel>> {
+    let Some(profile) = store::binding(node).await? else {
+        return Ok(None);
+    };
+    Ok(store::by_id(profile)
+        .await?
+        .and_then(|profile| sections::registered_orbit_panel(&profile.settings, panel_id)))
 }
 
 /// Adds the conn extension to the Gateway's registry.

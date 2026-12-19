@@ -170,36 +170,26 @@ impl Server {
         (thread, token)
     }
 
-    /// A session the Orbit Gateway would hold here, made as Orbit makes it: its admin session
-    /// (CLI-issued, labeled "Orbit Gateway") mints a pairing code over HTTP, and the code is
-    /// spent. `body` is the mint's request body (`{"orbitHeld":true}` or `{}`).
-    async fn orbit_session(&self, body: &str) -> auth::IssuedSession {
-        let admin = self
-            .auth()
+    /// A session the Orbit Gateway would hold here, made as Orbit makes it now: the
+    /// Technician (or the Node agent) issues it with this server's CLI under the held subject.
+    fn held_session(&self, scopes: &[&str]) -> auth::IssuedSession {
+        self.auth()
             .issue_session(auth::SessionRequest {
-                scopes: auth::STANDARD_SCOPES
-                    .iter()
-                    .map(|s| (*s).to_owned())
-                    .collect(),
-                label: Some(crate::auth::ORBIT_GATEWAY_REGISTRATION_LABEL.into()),
-                subject: None,
+                scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+                label: Some("nick via Orbit".into()),
+                subject: Some(auth::SUBJECT_ORBIT_HELD.into()),
                 ttl_ms: auth::SESSION_TTL_MS,
             })
             .unwrap()
-            .token;
-        let response = send_peer(
-            HttpRequest::new(Method::POST, format!("{}/api/auth/pairing-token", self.url))
-                .header("content-type", "application/json")
-                .secret_header("authorization", "Bearer ", Secret::new(admin))
-                .body(body.as_bytes().to_vec()),
-        )
-        .await
-        .unwrap();
-        assert_eq!(response.status, 200, "{}", response.text());
-        let code = serde_json::from_str::<Value>(&response.text()).unwrap()["credential"]
-            .as_str()
+    }
+
+    /// A session from an ordinary pairing code (subject `one-time-token`), spent here.
+    fn one_time_session(&self) -> auth::IssuedSession {
+        let code = self
+            .auth()
+            .issue_pairing_code(None, auth::PAIRING_CODE_TTL_MS)
             .unwrap()
-            .to_owned();
+            .code;
         self.auth()
             .exchange(&code, None, ClientInfo::default())
             .unwrap()
@@ -507,9 +497,7 @@ async fn assert_refused_there(here: &Server, token: &str, parent: &str, there: &
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_read_only_session_is_refused_for_access_not_version() {
     let there = Server::start("ro-there", "There", None).await;
-    let held = there
-        .orbit_session(r#"{"orbitHeld":true,"scopes":["orchestration:read"]}"#)
-        .await;
+    let held = there.held_session(&["orchestration:read"]);
     let orbit = gateway(there.id(), there.url.clone(), held.token.clone());
     let here = Server::start("ro-here", "Here", Some(orbit)).await;
     let (_, token) = here.running_thread().await;
@@ -524,14 +512,15 @@ async fn a_read_only_session_is_refused_for_access_not_version() {
     );
 }
 
-/// (b) Orbit's held session (`orbitHeld`), read from the Gateway by the real resolver: for an
-/// Orbit instance and for a task copy, both of which Orbit registers with an admin session
-/// labeled "Orbit Gateway" (`t3-orbit-register`, a copy's `clone-register`).
+/// (b) Orbit's held session (CLI-issued under `orbit-held-session`), read from the Gateway by
+/// the real resolver: for an Orbit instance and for a task copy, both of which Orbit registers
+/// with an admin session labeled "Orbit Gateway" (`t3-orbit-register`, a copy's
+/// `clone-register`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_orbit_held_delegate_is_a_subagent_there() {
     for kind in ["instance", "task-copy"] {
         let there = Server::start(&format!("held-{kind}"), kind, None).await;
-        let held = there.orbit_session(r#"{"orbitHeld":true}"#).await;
+        let held = there.held_session(auth::STANDARD_SCOPES);
         assert_eq!(held.principal.subject, auth::SUBJECT_ORBIT_HELD, "{kind}");
         let orbit = gateway(there.id(), there.url.clone(), held.token.clone());
         let here = Server::start(&format!("held-{kind}-here"), "Here", Some(orbit)).await;
@@ -546,7 +535,7 @@ async fn an_orbit_held_delegate_is_a_subagent_there() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_one_time_token_session_from_orbit_is_refused_there() {
     let there = Server::start("ott-there", "Beast", None).await;
-    let session = there.orbit_session("{}").await;
+    let session = there.one_time_session();
     assert_eq!(session.principal.subject, auth::SUBJECT_ONE_TIME_TOKEN);
     let orbit = gateway(there.id(), there.url.clone(), session.token.clone());
     let here = Server::start("ott-here", "Agent", Some(orbit)).await;
@@ -837,8 +826,8 @@ async fn thread_ids(server: &Server) -> Value {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pending_held_session_is_followed_over_http_and_delegates() {
     let there = Server::start("hold-http-there", "There", None).await;
-    let first = there.orbit_session(r#"{"orbitHeld":true}"#).await.token;
-    let second = there.orbit_session(r#"{"orbitHeld":true}"#).await.token;
+    let first = there.held_session(auth::STANDARD_SCOPES).token;
+    let second = there.held_session(auth::STANDARD_SCOPES).token;
     let gateway = ScriptedGateway::start().await;
     let (id, url) = (there.id(), there.url.clone());
     let (session, hold) = (session_path(&id), hold_path(HOLD_ID));
@@ -925,7 +914,7 @@ async fn a_pending_held_session_is_followed_over_http_and_delegates() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn held_session_refusals_end_the_delegate_over_http() {
     let there = Server::start("hold-refuse-there", "There", None).await;
-    let held = there.orbit_session(r#"{"orbitHeld":true}"#).await.token;
+    let held = there.held_session(auth::STANDARD_SCOPES).token;
     let gateway = ScriptedGateway::start().await;
     let here = Server::start("hold-refuse-here", "Here", Some(gateway.orbit())).await;
     let (_, token) = here.running_thread().await;
@@ -1150,7 +1139,7 @@ async fn held_session_refusals_end_the_delegate_over_http() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn held_session_deadlines_and_sharing_over_http() {
     let there = Server::start("hold-time-there", "There", None).await;
-    let held = there.orbit_session(r#"{"orbitHeld":true}"#).await.token;
+    let held = there.held_session(auth::STANDARD_SCOPES).token;
     let gateway = ScriptedGateway::start().await;
     let here = Server::start("hold-time-here", "Here", Some(gateway.orbit())).await;
     let peers = here.peers.clone();
@@ -1365,7 +1354,7 @@ async fn a_saved_link_cannot_bypass_hub_denial() {
         .unwrap()
         .token;
     let warm = Server::start("bypass-warm", "Warm", None).await;
-    let held = warm.orbit_session(r#"{"orbitHeld":true}"#).await.token;
+    let held = warm.held_session(auth::STANDARD_SCOPES).token;
     let gateway = ScriptedGateway::start().await;
     let withdrawn = Arc::new(AtomicBool::new(false));
     {
@@ -1513,7 +1502,7 @@ async fn a_saved_link_cannot_bypass_hub_denial() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_remote_task_rechecks_orbit_after_a_restart() {
     let there = Server::start("restart-there", "There", None).await;
-    let held = there.orbit_session(r#"{"orbitHeld":true}"#).await.token;
+    let held = there.held_session(auth::STANDARD_SCOPES).token;
     let gateway = ScriptedGateway::start().await;
     {
         let (id, url, held) = (there.id(), there.url.clone(), held.clone());

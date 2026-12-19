@@ -399,6 +399,21 @@ dst.write_bytes(b"".join(locals_buf) + cd + eocd)
 """)
 
 
+# The scripts refuse group- or world-writable fixture folders, so the fixtures must be private whatever umask the
+# caller runs with (a task check's launcher may run with 0002).
+_saved_umask = None
+
+
+def setUpModule() -> None:
+    global _saved_umask
+    _saved_umask = os.umask(0o022)
+
+
+def tearDownModule() -> None:
+    if _saved_umask is not None:
+        os.umask(_saved_umask)
+
+
 class TestIosGuestBuild(unittest.TestCase):
     def make_harness(self) -> GuestHarness:
         td = tempfile.TemporaryDirectory(prefix="conn-ios-guest-test-")

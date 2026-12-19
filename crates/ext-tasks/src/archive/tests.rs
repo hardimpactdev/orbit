@@ -105,34 +105,37 @@ async fn archive(id: i64) -> orbit_extension::HostResult<Archived> {
     tasks::transaction(archive_in_transaction(id, Utc::now())).await
 }
 
-/// One export per conversation, replaced in place; child threads apart; a deleted conversation takes its exports
-/// with it; content never sits in `task_agent_conversations`.
+/// One export per conversation, never replaced once complete; an incomplete one gives way to a complete one in place;
+/// child threads apart; a deleted conversation takes its exports with it; content never sits in
+/// `task_agent_conversations`.
 #[laravel::test(app = app)]
 async fn task_history_storage_keeps_one_export_per_conversation_apart_from_metadata(
     _app: Application,
 ) {
     fixture().await;
     assert_eq!(exports(10).await, 5);
-    store_export(
-        100,
-        Export {
-            messages: "[newer]",
-            tool_activity: "[]",
-            capture: Capture::COMPLETE,
-        },
-    )
-    .await
-    .unwrap();
+    let newer = Export {
+        messages: "[newer]",
+        tool_activity: "[]",
+        capture: Capture::COMPLETE,
+    };
+    assert!(
+        !store_export(100, newer).await.unwrap(),
+        "a complete export is kept"
+    );
     assert_eq!(exports(10).await, 5);
-    assert_eq!(
+    let messages = async || {
         text(
             "SELECT messages FROM task_conversation_exports WHERE conversation_id = ?1",
-            100
+            100,
         )
         .await
-        .as_deref(),
-        Some("[newer]")
-    );
+    };
+    assert_eq!(messages().await.as_deref(), Some("[redacted messages]"));
+    run("UPDATE task_conversation_exports SET status = 'incomplete', reason = 'r' WHERE conversation_id = 100").await;
+    assert!(store_export(100, newer).await.unwrap());
+    assert_eq!(exports(10).await, 5);
+    assert_eq!(messages().await.as_deref(), Some("[newer]"));
     run("DELETE FROM task_agent_conversations WHERE id = 101").await;
     assert_eq!(exports(10).await, 2);
 }
@@ -288,6 +291,9 @@ async fn task_history_storage_keeps_the_capture_metadata(_app: Application) {
         )
     };
     assert_eq!(metadata("parent").await, (1, "complete".into(), None, None));
+    // A complete capture is never replaced by a partial one; start over from no export.
+    run("DELETE FROM task_conversation_exports WHERE conversation_id = 101").await;
+    run("DELETE FROM task_conversation_child_exports WHERE conversation_id = 101").await;
     let omitted = serde_json::json!({"items": 2});
     let partial = Export {
         messages: "[]",

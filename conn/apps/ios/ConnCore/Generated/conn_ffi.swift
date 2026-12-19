@@ -4257,6 +4257,22 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     func me() async throws  -> FfiOrbitMe
     
     /**
+     * Authorizes one host action (such as `openTaskAgent`) for an Orbit panel page.
+     *
+     * The action's IDs are checked first, then the page is bound exactly as
+     * [`Self::panel_bridge_send`] binds a request: the profile bound to this device now must be
+     * `profile_id`, and that profile must register `registration_id` for mobile with the bridge
+     * grant, the selected `route` and the committed origin. Nothing is sent and nothing wakes
+     * or connects an environment; the iPhone host acts on the action only after `Ok`.
+     *
+     * # Errors
+     *
+     * Returns the [`FfiPanelBridgeError`] for an invalid action, a changed profile, a panel that
+     * is not registered for mobile, or a binding the guard refuses.
+     */
+    func panelBridgeAuthorizeHostAction(request: FfiPanelHostActionRequest) async throws 
+    
+    /**
      * Sends one request for an Orbit panel page through the panel bridge.
      *
      * The request is bound to the panel's registration ID, the profile bound to this device now,
@@ -4861,6 +4877,36 @@ open func me()async throws  -> FfiOrbitMe  {
             freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypeFfiOrbitMe_lift,
             errorHandler: FfiConverterTypeFfiError_lift
+        )
+}
+    
+    /**
+     * Authorizes one host action (such as `openTaskAgent`) for an Orbit panel page.
+     *
+     * The action's IDs are checked first, then the page is bound exactly as
+     * [`Self::panel_bridge_send`] binds a request: the profile bound to this device now must be
+     * `profile_id`, and that profile must register `registration_id` for mobile with the bridge
+     * grant, the selected `route` and the committed origin. Nothing is sent and nothing wakes
+     * or connects an environment; the iPhone host acts on the action only after `Ok`.
+     *
+     * # Errors
+     *
+     * Returns the [`FfiPanelBridgeError`] for an invalid action, a changed profile, a panel that
+     * is not registered for mobile, or a binding the guard refuses.
+     */
+open func panelBridgeAuthorizeHostAction(request: FfiPanelHostActionRequest)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_orbitcore_panel_bridge_authorize_host_action(
+                        self.uniffiCloneHandle(),FfiConverterTypeFfiPanelHostActionRequest_lower(request)
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_void,
+            completeFunc: ffi_conn_ffi_rust_future_complete_void,
+            freeFunc: ffi_conn_ffi_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeFfiPanelBridgeError_lift
         )
 }
     
@@ -11654,6 +11700,99 @@ public func FfiConverterTypeFfiPanelBridgeResponse_lift(_ buf: RustBuffer) throw
 #endif
 public func FfiConverterTypeFfiPanelBridgeResponse_lower(_ value: FfiPanelBridgeResponse) -> RustBuffer {
     return FfiConverterTypeFfiPanelBridgeResponse.lower(value)
+}
+
+
+/**
+ * A host action and the binding of the page that sent it, as for [`FfiPanelBridgeRequest`].
+ */
+public struct FfiPanelHostActionRequest: Equatable, Hashable {
+    /**
+     * The panel's registration ID (`FfiOrbitPanel::id`).
+     */
+    public var registrationId: String
+    /**
+     * The profile the panel list came from; refused once another profile is bound.
+     */
+    public var profileId: Int64
+    /**
+     * The route the page was loaded at (`FfiOrbitPanel::url`).
+     */
+    public var route: String
+    /**
+     * The origin the web view committed for the page (`scheme://host[:port]`).
+     */
+    public var committedOrigin: String
+    public var action: FfiPanelHostAction
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The panel's registration ID (`FfiOrbitPanel::id`).
+         */registrationId: String, 
+        /**
+         * The profile the panel list came from; refused once another profile is bound.
+         */profileId: Int64, 
+        /**
+         * The route the page was loaded at (`FfiOrbitPanel::url`).
+         */route: String, 
+        /**
+         * The origin the web view committed for the page (`scheme://host[:port]`).
+         */committedOrigin: String, action: FfiPanelHostAction) {
+        self.registrationId = registrationId
+        self.profileId = profileId
+        self.route = route
+        self.committedOrigin = committedOrigin
+        self.action = action
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiPanelHostActionRequest: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPanelHostActionRequest: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPanelHostActionRequest {
+        return
+            try FfiPanelHostActionRequest(
+                registrationId: FfiConverterString.read(from: &buf), 
+                profileId: FfiConverterInt64.read(from: &buf), 
+                route: FfiConverterString.read(from: &buf), 
+                committedOrigin: FfiConverterString.read(from: &buf), 
+                action: FfiConverterTypeFfiPanelHostAction.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiPanelHostActionRequest, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.registrationId, into: &buf)
+        FfiConverterInt64.write(value.profileId, into: &buf)
+        FfiConverterString.write(value.route, into: &buf)
+        FfiConverterString.write(value.committedOrigin, into: &buf)
+        FfiConverterTypeFfiPanelHostAction.write(value.action, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPanelHostActionRequest_lift(_ buf: RustBuffer) throws -> FfiPanelHostActionRequest {
+    return try FfiConverterTypeFfiPanelHostActionRequest.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPanelHostActionRequest_lower(_ value: FfiPanelHostActionRequest) -> RustBuffer {
+    return FfiConverterTypeFfiPanelHostActionRequest.lower(value)
 }
 
 
@@ -21466,6 +21605,79 @@ public func FfiConverterTypeFfiPanelBridgeError_lower(_ value: FfiPanelBridgeErr
 
 
 /**
+ * A native action a granted panel page asks the iPhone host for. The names and fields match
+ * Desktop's `HostPanelAction`, so one hosted panel speaks to both hosts.
+ */
+
+public enum FfiPanelHostAction: Equatable, Hashable {
+    
+    /**
+     * Open the native thread `thread_id` of the Orbit environment `environment_id`
+     * (`openTaskAgent`). `task_id` and `agent_label` are display context only.
+     */
+    case openTaskAgent(environmentId: String, threadId: String, taskId: Int64?, agentLabel: String?
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiPanelHostAction: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPanelHostAction: FfiConverterRustBuffer {
+    typealias SwiftType = FfiPanelHostAction
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPanelHostAction {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .openTaskAgent(environmentId: try FfiConverterString.read(from: &buf), threadId: try FfiConverterString.read(from: &buf), taskId: try FfiConverterOptionInt64.read(from: &buf), agentLabel: try FfiConverterOptionString.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiPanelHostAction, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .openTaskAgent(environmentId,threadId,taskId,agentLabel):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(environmentId, into: &buf)
+            FfiConverterString.write(threadId, into: &buf)
+            FfiConverterOptionInt64.write(taskId, into: &buf)
+            FfiConverterOptionString.write(agentLabel, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPanelHostAction_lift(_ buf: RustBuffer) throws -> FfiPanelHostAction {
+    return try FfiConverterTypeFfiPanelHostAction.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPanelHostAction_lower(_ value: FfiPanelHostAction) -> RustBuffer {
+    return FfiConverterTypeFfiPanelHostAction.lower(value)
+}
+
+
+
+/**
  * Where the Hub identity a session shows came from.
  */
 
@@ -28614,6 +28826,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_me() != 57472) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_orbitcore_panel_bridge_authorize_host_action() != 58066) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_panel_bridge_send() != 54904) {

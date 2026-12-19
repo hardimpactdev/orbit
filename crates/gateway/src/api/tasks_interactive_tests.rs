@@ -101,11 +101,14 @@ async fn conn_mcp_handler(
     }
     let params = &input["params"];
     let result = match params["name"].as_str().unwrap() {
-        "conn_project_list" => {
-            json!({"projects": [{"id": "proj-ws", "workspaceRoot": "/srv/workspace"}], "nextCursor": null})
-        }
         "conn_thread_launch" => {
-            assert_eq!(params["arguments"]["projectId"], "proj-ws");
+            // The relay launches on the task checkout itself, under Conn Server's id for its root and with no
+            // Station project row; an MCP client outside a Conn thread must name a project.
+            assert_eq!(params["arguments"]["projectId"], "project:697001a97dde0d09");
+            assert_eq!(
+                params["arguments"]["workspaceStrategy"],
+                json!({"type": "existing_folder", "folderPath": "/srv/workspace"})
+            );
             if let Some(refused) = state.refuse_launches.lock().unwrap().pop_front() {
                 return Json(json!({"jsonrpc": "2.0", "id": 1, "result": refused})).into_response();
             }
@@ -2168,6 +2171,11 @@ async fn interactive_web_task_edits_a_private_linux_preview_until_finish() {
         assert_eq!(shown["status"], "running");
         assert_eq!(shown["instance_id"], instance_id);
         assert_eq!(shown["interactive"]["preview"], json!({"url": url, "node": DEV}));
+        assert_eq!(
+            shown["interactive"]["agent"]["link"],
+            format!("orbit://thread/env-{instance_id}/thread-1"),
+            "{shown}"
+        );
 
         // An early Finish while turn 1 (marker A) works is refused.
         let (refused, is_err) = tool(&s, "task-finish", json!({"task": task_id})).await;

@@ -1,4 +1,5 @@
-//! The screen view: a Mac's desktop, relayed from `ConnScreen.app` to Conn clients.
+//! The screen view: a Mac's desktop, relayed from `ConnScreen.app` (Agent Station Screen) to
+//! Commander.
 //!
 //! - `GET /api/screen/status`: whether this server can serve it, whether `screen.json` turns
 //!   it on, and whether the helper's socket is there. Needs `terminal:read`.

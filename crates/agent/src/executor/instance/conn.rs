@@ -84,7 +84,7 @@ const ROOT_FILE: FileOwner = FileOwner {
     mode: 0o644,
 };
 
-/// The folder that holds each Instance's state folder and project mark.
+/// The folder that holds each Instance's state folder and started mark.
 pub(super) const STATE_PARENT: &str = "/home/agent/.conn";
 
 /// The Instance's own state folder: a copy starts with an empty one, so it gets its own environment id.
@@ -92,11 +92,13 @@ fn state_dir(id: u64) -> String {
     format!("{STATE_PARENT}/instance-{id}")
 }
 
-fn project_mark(id: u64) -> String {
+/// The mark that the Instance's server once started and became ready. It keeps the `.project` name it had while it
+/// recorded a Station project registration, so the marks existing Instances hold stay valid.
+fn started_mark(id: u64) -> String {
     format!("{STATE_PARENT}/instance-{id}.project")
 }
 
-/// Whether `name` in [`STATE_PARENT`] is the state folder or project mark of an Instance other than `id`. Another
+/// Whether `name` in [`STATE_PARENT`] is the state folder or started mark of an Instance other than `id`. Another
 /// Instance's state holds the sessions its server issued.
 pub(super) fn foreign_state(name: &str, id: u64) -> bool {
     name.strip_prefix("instance-")
@@ -499,11 +501,11 @@ fn start_service(
     Ok(())
 }
 
-/// Whether the `conn` phase starts a new Instance's server or one that already ran. Only the Instance's own project
-/// mark, written once its server registered the workspace, makes it existing: a copy holds its source's mark, so it
-/// starts as new and needs the verified Station release.
-pub(crate) fn station_use(registered: bool) -> roles::runtime::StationUse {
-    if registered {
+/// Whether the `conn` phase starts a new Instance's server or one that already ran. Only the Instance's own started
+/// mark, written once its server first became ready, makes it existing: a copy holds its source's mark, so it starts
+/// as new and needs the verified Station release.
+pub(crate) fn station_use(started: bool) -> roles::runtime::StationUse {
+    if started {
         roles::runtime::StationUse::ExistingInstance
     } else {
         roles::runtime::StationUse::NewInstance
@@ -514,7 +516,7 @@ pub(crate) fn station_use(registered: bool) -> roles::runtime::StationUse {
 /// `<runtime_root>/conn-server/current/conn-server` (plus `conn-server.socket` when supported),
 /// starts/restarts the service against the resolved pinned binary, cleans up legacy
 /// `/opt/conn-server` once confirmed running from the host runtime, publishes the proxy, and
-/// registers the workspace project.
+/// marks the first ready start. Station needs no project row: task threads launch on the workspace folder.
 /// Answers `{environment_id, version}`.
 pub fn start(
     ctx: &Context,
@@ -529,14 +531,13 @@ pub fn start(
     // nothing about it until the next reconciliation.
     ctx.deferred_stations.forget(project, name);
     let client = Local::default();
-    let mark_path = project_mark(id);
+    let mark_path = started_mark(id);
     let mark = FilePath::new(project, name, &mark_path).map_err(incus_error)?;
-    let registered = client
+    let started = client
         .stat_file(mark, Instant::now() + Duration::from_secs(30))
         .map_err(incus_error)?
         .is_some();
-    let (active_id, pinned_binary) =
-        roles::runtime::ensure_host_station(&s, station_use(registered))?;
+    let (active_id, pinned_binary) = roles::runtime::ensure_host_station(&s, station_use(started))?;
     let socket_activation = binary_supports_socket_activation(Path::new(&pinned_binary));
     let environment_changed = sync_model_env(ctx, project, name)?;
     let socket_changed = if socket_activation {
@@ -570,7 +571,7 @@ pub fn start(
     let environment = conn_guest::environment(conn.address())?.id;
     if let Some(src) = source.filter(|s| *s != id) {
         let src_dir = state_dir(src);
-        let src_mark = project_mark(src);
+        let src_mark = started_mark(src);
         let deadline = Instant::now() + Duration::from_secs(15);
         let has_dir = client
             .stat_file(
@@ -590,26 +591,8 @@ pub fn start(
             exec(project, name, 60, &["rm", "-rf", "--", &src_dir, &src_mark])?;
         }
     }
-    if !registered {
-        let state = state_dir(id);
-        let binary = runtime_binary(&s);
-        agent_command(
-            &client,
-            project,
-            name,
-            60,
-            &[
-                &binary,
-                "project",
-                "add",
-                WORKSPACE,
-                "--title",
-                &conn.title,
-                "--base-dir",
-                &state,
-            ],
-        )
-        .map_err(|e| format!("conn.project_failed: {e}"))?;
+    // The server answered with its environment id: its first start succeeded.
+    if !started {
         let owner = FileOwner {
             uid: AGENT_UID,
             gid: AGENT_UID,
@@ -1830,7 +1813,7 @@ mod tests {
         use roles::runtime::StationUse;
         use roles::runtime::station::resolve_host_station;
 
-        // Without its own project mark the server never ran: the create starts a new Instance.
+        // Without its own started mark the server never ran: the create starts a new Instance.
         assert_eq!(station_use(false), StationUse::NewInstance);
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("opt/orbit-runtime");
@@ -1891,7 +1874,7 @@ mod tests {
         use roles::runtime::StationUse;
         use roles::runtime::station::resolve_host_station;
 
-        // The Instance's own project mark means its server already ran: a restart, not a new Instance.
+        // The Instance's own started mark means its server already ran: a restart, not a new Instance.
         assert_eq!(station_use(true), StationUse::ExistingInstance);
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("opt/orbit-runtime");

@@ -12,7 +12,10 @@ use orbit_extension::{AcceptedTaskTurn, Extension, HostResult, Refusal};
 use orbit_proto::{
     conn,
     jetstream::{self, Acknowledge, ConsumerPullStream, PullFailure, Verdict, with_progress_ack},
-    rpc::{self, TaskMetrics, TaskMetricsReply, TaskReceipt, TaskTurn, TaskWork},
+    rpc::{
+        self, TaskHistory, TaskHistoryReply, TaskMetrics, TaskMetricsReply, TaskReceipt, TaskTurn,
+        TaskWork,
+    },
     stream,
 };
 
@@ -24,6 +27,8 @@ const METRICS_TIMEOUT: Duration = Duration::from_secs(10);
 const RECEIPT_TIMEOUT: Duration = Duration::from_secs(10);
 /// A `task.work` call: the Technician's own 20 s deadline for the session and Station's read, and a little more.
 const WORK_TIMEOUT: Duration = Duration::from_secs(25);
+/// A `task.history` call: the Technician's own 25 s deadline for the session and Conn's pages, and a little more.
+const HISTORY_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often JetStream delivers an observation that an extension keeps refusing, before the
 /// relay drops it. A refused observation must not hold the consumer's pending window.
 const HOOK_DELIVERIES: i64 = 5;
@@ -153,6 +158,25 @@ pub async fn metrics(
         )
         .await
         .map_err(|message| Refusal::new(502, "conn.metrics_failed", message))
+}
+
+/// Reads one bounded page of a task thread's history on the node of an awake restricted Instance, in the environment
+/// the caller recorded. The node checks and bounds the page; a node or Conn that does not answer is a refusal, never an
+/// empty history.
+pub async fn history(
+    state: &AppState,
+    environment_id: &str,
+    call: &TaskHistory,
+) -> HostResult<TaskHistoryReply> {
+    let target = target(call.instance_id).await?;
+    if target.environment_id != environment_id {
+        return Err(unavailable());
+    }
+    state
+        .bus
+        .call(&target.node, &target.seal, call, HISTORY_TIMEOUT)
+        .await
+        .map_err(|message| Refusal::new(502, "conn.history_failed", message))
 }
 
 /// Reads one receipt on the node of an active restricted Instance. A node that does not answer is a refusal, never a

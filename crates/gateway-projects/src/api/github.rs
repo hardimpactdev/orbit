@@ -410,11 +410,7 @@ fn manifest(r: &Registration) -> Value {
         manifest["hook_attributes"] = json!({"url": url, "active": true});
         manifest["default_permissions"]["issues"] = json!("read");
         manifest["default_permissions"]["merge_queues"] = json!("read");
-        let events: Vec<_> = merge_events::EVENTS
-            .into_iter()
-            .chain(["push", "release"])
-            .collect();
-        manifest["default_events"] = json!(events);
+        manifest["default_events"] = json!(gdb::APP_EVENTS);
     }
     manifest
 }

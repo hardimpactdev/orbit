@@ -1,4 +1,5 @@
-//! The Project's shared icon and its `icon_revision` through the public Project routes.
+//! The Project's shared metadata through the public Project routes: its icon and `icon_revision`, and the
+//! `external_domains` and `app_bundle_ids` annotation target resolution matches captures against.
 
 use laravel::Application;
 
@@ -420,4 +421,173 @@ async fn icon_changes_separately_from_a_generic_conversion(app: Application) {
     .await;
     assert_eq!(status, StatusCode::OK, "{updated}");
     assert_eq!(updated["data"]["icon_revision"], 1);
+}
+
+/// Asserts show and list both answer the Project's target lists.
+async fn assert_targets(s: &TestState, slug: &str, domains: Value, bundle_ids: Value) {
+    for p in [show(s, slug).await, listed(s, slug).await] {
+        assert_eq!(p["external_domains"], domains, "{p}");
+        assert_eq!(p["app_bundle_ids"], bundle_ids, "{p}");
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn target_lists_default_empty_are_canonical_and_patch_keeps_or_clears_them(app: Application) {
+    let s = state(&app).await;
+    let (status, created) = create(&s, laravel("plain")).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["data"]["external_domains"], json!([]));
+    assert_eq!(created["data"]["app_bundle_ids"], json!([]));
+
+    // Create stores the canonical forms, sorted, each once.
+    let mut body = laravel("shop");
+    body["external_domains"] = json!(["Shop.Example.com", "admin.example.com", "shop.example.com"]);
+    body["app_bundle_ids"] = json!(["com.Acme.Shop"]);
+    let (status, created) = create(&s, body.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_targets(
+        &s,
+        "shop",
+        json!(["admin.example.com", "shop.example.com"]),
+        json!(["com.acme.shop"]),
+    )
+    .await;
+    // A retry with the same values in another spelling is the same Project; other values are not.
+    body["external_domains"] = json!(["shop.example.com", "ADMIN.example.com"]);
+    assert_eq!(create(&s, body.clone()).await.0, StatusCode::OK);
+    body["app_bundle_ids"] = json!([]);
+    let (status, reply) = create(&s, body).await;
+    assert_eq!(
+        (status, code(&reply)),
+        (StatusCode::CONFLICT, "project.identity_conflict")
+    );
+
+    // Omitting a list keeps it; sending one replaces it; `[]` clears it.
+    let (status, updated) = patch(&s, "shop", json!({"name": "Shop"})).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_targets(
+        &s,
+        "shop",
+        json!(["admin.example.com", "shop.example.com"]),
+        json!(["com.acme.shop"]),
+    )
+    .await;
+    let (status, updated) = patch(
+        &s,
+        "shop",
+        json!({"external_domains": ["shop.example.net"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(
+        updated["data"]["external_domains"],
+        json!(["shop.example.net"])
+    );
+    assert_eq!(updated["data"]["app_bundle_ids"], json!(["com.acme.shop"]));
+    let (status, _) = patch(&s, "shop", json!({"app_bundle_ids": []})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_targets(&s, "shop", json!(["shop.example.net"]), json!([])).await;
+
+    // Another Project may declare the same values, so resolution can see the ambiguity.
+    let (status, updated) = patch(
+        &s,
+        "plain",
+        json!({"external_domains": ["shop.example.net"], "app_bundle_ids": ["com.acme.shop"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_targets(
+        &s,
+        "plain",
+        json!(["shop.example.net"]),
+        json!(["com.acme.shop"]),
+    )
+    .await;
+
+    // Destroying the Project drops its values.
+    let (status, _) = call(&s, Method::DELETE, &format!("{P}/plain"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut again = laravel("plain");
+    again["repository_url"] = json!("https://github.com/acme/plain-again.git");
+    let (status, recreated) = create(&s, again).await;
+    assert_eq!(status, StatusCode::CREATED, "{recreated}");
+    assert_eq!(recreated["data"]["external_domains"], json!([]));
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn target_lists_refuse_patterns_locators_and_malformed_values(app: Application) {
+    let s = state(&app).await;
+    let (status, _) = create(&s, laravel("shop")).await;
+    assert_eq!(status, StatusCode::CREATED);
+    for domain in [
+        "*.example.com",
+        ".example.com",
+        "https://example.com",
+        "user:secret@example.com",
+        "example.com:8443",
+        "example.com/path",
+        "example.com?q=1",
+        "localhost",
+        "10.0.0.1",
+        "exa mple.com",
+    ] {
+        let reply = refused(
+            &s,
+            "shop",
+            json!({"external_domains": ["ok.example.com", domain]}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+        )
+        .await;
+        assert!(
+            reply["error"]["details"]["external_domains.1"].is_array(),
+            "{domain}: {reply}"
+        );
+        // The secret in a refused value never comes back.
+        assert!(!reply.to_string().contains("secret"), "{reply}");
+    }
+    for bundle_id in [
+        "com.acme.*",
+        "acme",
+        "com..acme",
+        "com.acme/app",
+        "com.acme_app.x",
+    ] {
+        let reply = refused(
+            &s,
+            "shop",
+            json!({"app_bundle_ids": [bundle_id]}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+        )
+        .await;
+        assert!(
+            reply["error"]["details"]["app_bundle_ids.0"].is_array(),
+            "{bundle_id}: {reply}"
+        );
+    }
+    for body in [
+        json!({"external_domains": null}),
+        json!({"external_domains": "example.com"}),
+        json!({"app_bundle_ids": [7]}),
+    ] {
+        refused(
+            &s,
+            "shop",
+            body,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+        )
+        .await;
+    }
+    let mut create_body = laravel("bad");
+    create_body["external_domains"] = json!(["*.example.com"]);
+    let (status, reply) = create(&s, create_body).await;
+    assert_eq!(
+        (status, code(&reply)),
+        (StatusCode::UNPROCESSABLE_ENTITY, "validation.failed"),
+        "{reply}"
+    );
+    // Nothing refused was stored.
+    assert_targets(&s, "shop", json!([]), json!([])).await;
 }

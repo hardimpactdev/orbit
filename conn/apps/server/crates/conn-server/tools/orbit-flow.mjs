@@ -11,6 +11,7 @@ import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
+import { projectIdFor } from "../../../tools/project-id.mjs";
 import { gitEnv, sealedEnv } from "../../../tools/sealed-env.mjs";
 
 const here = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
@@ -169,10 +170,6 @@ try {
   if (/pairingUrl|pair#token|#token=/.test(output)) fail(`the server printed a pairing URL:\n${output}`);
   ok("start-up output has no pairing URL");
 
-  step("project add on the running server");
-  const added = cli("project", "add", workspace, "--title", "Workspace");
-  console.log(added);
-
   step('auth session issue --label "Orbit Swamp" --token-only');
   const token = cli("auth", "session", "issue", "--label", "Orbit Swamp", "--token-only");
   if (token.includes("\n") || token.length < 20) fail(`unexpected token output: ${token}`);
@@ -185,7 +182,7 @@ try {
     `GET /api/auth/session: authenticated, scopes ${session.scopes?.join(" ")}, expires ${session.expiresAt}`,
   );
 
-  step("MCP as Swamp: conn_project_list, conn_thread_launch, conn_thread_wait, conn_thread_read");
+  step("MCP as Orbit: conn_thread_launch on the bound folder, conn_thread_wait, conn_thread_read");
   const mcp = new McpSession(origin, `Bearer ${token}`);
   const init = await mcp.initialize();
   ok(`initialize: protocol ${init.result?.protocolVersion}`);
@@ -194,18 +191,21 @@ try {
     if (reply.result?.isError !== false) fail(`${name}: ${JSON.stringify(reply)}`);
     return reply.result.structuredContent;
   };
-  const projects = await tool("conn_project_list", {});
-  const project = projects.projects.find((p) => p.workspaceRoot === NodeFS.realpathSync(workspace));
-  if (project === undefined) fail(`project not listed: ${JSON.stringify(projects)}`);
-  ok(`conn_project_list: ${project.title} ${project.id}`);
+  // Technician launches a task thread on the workspace folder, with no project row (7D-8d).
+  const folderPath = NodeFS.realpathSync(workspace);
+  const before = await tool("conn_project_list", {});
+  if (before.projects.some((p) => p.workspaceRoot === folderPath)) {
+    fail(`the server registered the workspace on its own: ${JSON.stringify(before)}`);
+  }
+  ok("conn_project_list: no project row for the workspace");
   const launchArgs = {
-    projectId: project.id,
+    projectId: projectIdFor(folderPath),
     title: "Orbit flow",
     message: "Reply with exactly: orbit ok",
     modelSelection: { instanceId: "claudeAgent", model: "claude-haiku-5-5" },
     runtimeMode: "full-access",
     interactionMode: "default",
-    workspaceStrategy: { type: "root" },
+    workspaceStrategy: { type: "existing_folder", folderPath },
     clientRequestId: "operation-1",
   };
   const launched = await tool("conn_thread_launch", launchArgs);
@@ -257,6 +257,11 @@ try {
     }
     ok(`model-manifest.json lists ${listed.length} ${driver} models; ${model.model} is offered`);
   }
+
+  // The `thread` commands name a project, so a client registers one first, as Conn does.
+  step("task turn: conn_project_create for the workspace");
+  const created = await tool("conn_project_create", { title: "Workspace", workspaceRoot: folderPath });
+  ok(`conn_project_create: ${created.title} ${created.id}`);
 
   step("task turn: thread list --project <workspace> --json (settle)");
   const listThreads = () => {

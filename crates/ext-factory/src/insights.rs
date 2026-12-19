@@ -6,14 +6,16 @@
 //! summary counts merges, and otherwise when it ended. A number with no sample is null, never 0.
 //!
 //! - Touchless: a merged row whose verified deploy settled (or whose Project deploys nothing it verifies), whose merged
-//!   head Orbit produced, and that no operator verb touched after it was ready ([`OPERATOR_VERBS`], from the
-//!   Activities of `task` targets). Only tasks created since `track_touchless` was recorded count; a merged row still
-//!   waiting for its deploy is not yet judged.
+//!   head Orbit produced, that no operator verb touched after it was ready ([`OPERATOR_VERBS`], from the Activities of
+//!   `task` targets), and whose pull request no person changed by hand on GitHub (`external_touch`). Only tasks created
+//!   since `track_touchless` was recorded count; a merged row still waiting for its deploy is not yet judged.
 //! - First pass: a merged row whose first conclusive CI result (`task_first_ci`) passed, with no feedback fix-up,
 //!   conflict round, failed Project check or outside commit. A row with no CI result recorded is not judged.
 //! - Waste: every known token of a failed or cancelled row that did not merge, and of a merged row the tokens of the
 //!   agents of its feedback fix-up subtasks. A completed row that did not merge wasted nothing.
-//! - Open: the tasks that have not ended, now, apart from the window.
+//! - Open: the tasks that have not ended, now, apart from the window. One is stuck ([`stuck`]) while it needs
+//!   attention, while it waits for review on a draft pull request, or while its pull request's last merge queue
+//!   refusal has stood for [`STALE_REFUSAL`] with nothing else changing on the task.
 
 use std::{collections::BTreeMap, ops::Range};
 
@@ -46,6 +48,12 @@ const OPERATOR_VERBS: [&str; 8] = [
     "task:model-set",
     "task:cancel",
 ];
+
+/// The merge queue refusal of a pull request that is not open and ready for review, such as a draft.
+const NOT_READY: &str = "tasks.pr_merge.not_ready";
+
+/// How long an open task's merge queue refusal stands, with nothing else changing on the task, before it is stuck.
+const STALE_REFUSAL: TimeDelta = TimeDelta::minutes(60);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 enum Period {
@@ -129,7 +137,8 @@ struct Report {
 struct OpenSummary {
     total: u64,
     by_status: BTreeMap<String, u64>,
-    /// Open tasks that need attention.
+    /// Open tasks that are stuck ([`stuck`]): they need attention, wait for review on a draft, or hold a merge queue
+    /// refusal that stood for [`STALE_REFUSAL`].
     stuck_count: u64,
     stuck_by_reason: BTreeMap<String, u64>,
     /// The nearest-rank median time since each open task was ready (or created, if it never was), by status.
@@ -487,6 +496,8 @@ struct Facts {
     agents: Vec<Agent>,
     operator: Operator,
     external_commit: bool,
+    /// A person changed the task's pull request by hand on GitHub.
+    external_touch: bool,
 }
 
 impl Facts {
@@ -532,9 +543,11 @@ impl Facts {
             match self.deploy.unwrap_or(Deploy::Untracked) {
                 Deploy::Pending => None,
                 Deploy::Failed => Some(false),
-                Deploy::Verified | Deploy::Untracked => {
-                    Some(self.operator == Operator::Untouched && !self.external_commit)
-                }
+                Deploy::Verified | Deploy::Untracked => Some(
+                    self.operator == Operator::Untouched
+                        && !self.external_commit
+                        && !self.external_touch,
+                ),
             }
         };
         Row {
@@ -569,7 +582,7 @@ async fn rows(
     let rows = db
         .query(
             "WITH groups AS (
-                SELECT t.id, t.status, t.track_touchless, t.external_commit, t.ready_at,
+                SELECT t.id, t.status, t.track_touchless, t.external_commit, t.external_touch, t.ready_at,
                        CAST(round(unixepoch(t.ready_at, 'subsec') * 1000) AS INTEGER) AS ready,
                        CAST(round(unixepoch(t.merged_at, 'subsec') * 1000) AS INTEGER) AS merged,
                        CAST(round(unixepoch(t.deployed_at, 'subsec') * 1000) AS INTEGER) AS deployed,
@@ -623,7 +636,8 @@ async fn rows(
                           AND v.command IN (SELECT value FROM json_each(?5))
                           AND v.method <> 'SYSTEM' AND v.http_status BETWEEN 200 AND 299
                           AND unixepoch(v.created_at, 'subsec') >= unixepoch(groups.ready_at, 'subsec')),
-                    external_commit = 1
+                    external_commit = 1,
+                    external_touch = 1
              FROM groups
              WHERE at >= ?2 AND at < ?3
              ORDER BY id",
@@ -666,6 +680,7 @@ async fn rows(
                     (true, true) => Operator::Touched,
                 },
                 external_commit: row.try_get(15)?,
+                external_touch: row.try_get(16)?,
             }
             .row())
         })
@@ -882,7 +897,9 @@ async fn open(
     let tasks = db
         .query(
             "SELECT status, attention_reason,
-                    CAST(round(unixepoch(coalesce(ready_at, created_at), 'subsec') * 1000) AS INTEGER)
+                    CAST(round(unixepoch(coalesce(ready_at, created_at), 'subsec') * 1000) AS INTEGER),
+                    admission_refusal,
+                    CAST(round(unixepoch(updated_at, 'subsec') * 1000) AS INTEGER)
              FROM tasks
              WHERE parent_id IS NULL AND ended_at IS NULL AND status <> 'backlog'
                AND (?1 IS NULL OR project_id = ?1)",
@@ -896,7 +913,13 @@ async fn open(
         let status: String = row.try_get(0)?;
         open.total += 1;
         *open.by_status.entry(status.clone()).or_default() += 1;
-        if let Some(reason) = row.try_get::<Option<String>>(1)? {
+        if let Some(reason) = stuck(
+            &status,
+            row.try_get(1)?,
+            row.try_get(3)?,
+            row.try_get(4)?,
+            now_ms,
+        ) {
             open.stuck_count += 1;
             *open.stuck_by_reason.entry(reason).or_default() += 1;
         }
@@ -940,6 +963,28 @@ async fn open(
         })
         .transpose()?;
     Ok(open)
+}
+
+/// Why an open task is stuck, if it is: its `attention` reason first; then waiting for review on a pull request that is
+/// not ready, such as a draft (`pr_not_ready`); then a merge queue `refusal` that has stood since the task's last
+/// change (`updated`, ms) for [`STALE_REFUSAL`], under its code. A fresh refusal is the queue still at work.
+fn stuck(
+    status: &str,
+    attention: Option<String>,
+    refusal: Option<String>,
+    updated: Option<i64>,
+    now_ms: i64,
+) -> Option<String> {
+    if attention.is_some() {
+        return attention;
+    }
+    let refusal = refusal?;
+    if status == "waiting_for_review" && refusal == NOT_READY {
+        return Some("pr_not_ready".to_owned());
+    }
+    updated
+        .is_some_and(|updated| now_ms.saturating_sub(updated) >= STALE_REFUSAL.num_milliseconds())
+        .then_some(refusal)
 }
 
 /// The `needs_attention` flags of top-level tasks raised in the window, by reason: still open, and cleared since.
@@ -1327,6 +1372,13 @@ mod tests {
         );
         assert_eq!(
             touchless(Facts {
+                external_touch: true,
+                ..merged()
+            }),
+            Some(false)
+        );
+        assert_eq!(
+            touchless(Facts {
                 merged: None,
                 end: End::Abandoned,
                 ..merged()
@@ -1366,6 +1418,83 @@ mod tests {
         assert_eq!(
             summary(&rows.iter().collect::<Vec<_>>()).touchless_share,
             Some(0.5)
+        );
+    }
+
+    #[test]
+    fn a_touch_on_github_is_not_touchless_but_still_a_first_pass() {
+        let touched = Facts {
+            external_touch: true,
+            first_ci: Some("passed".into()),
+            ..merged()
+        }
+        .row();
+        assert_eq!(
+            (touched.touchless, touched.first_pass),
+            (Some(false), Some(true))
+        );
+        let untouched = Facts {
+            first_ci: Some("passed".into()),
+            ..merged()
+        }
+        .row();
+        let rows = [&touched, &untouched];
+        let numbers = summary(&rows);
+        assert_eq!(
+            (numbers.touchless_share, numbers.pr_first_pass),
+            (Some(0.5), Some(1.0))
+        );
+    }
+
+    #[test]
+    fn an_open_task_is_stuck_on_attention_a_draft_or_a_refusal_that_stood_an_hour() {
+        let now = 10 * 3_600_000;
+        let hour = 3_600_000;
+        let stuck = |status: &str, attention: Option<&str>, refusal: Option<&str>, age: i64| {
+            stuck(
+                status,
+                attention.map(Into::into),
+                refusal.map(Into::into),
+                Some(now - age),
+                now,
+            )
+        };
+        // Attention comes first, whatever the refusal.
+        assert_eq!(
+            stuck(
+                "waiting_for_review",
+                Some("check_failed"),
+                Some(NOT_READY),
+                0
+            )
+            .as_deref(),
+            Some("check_failed")
+        );
+        // Waiting for review on a draft: stuck at once.
+        assert_eq!(
+            stuck("waiting_for_review", None, Some(NOT_READY), 0).as_deref(),
+            Some("pr_not_ready")
+        );
+        // A refusal still fresh is the queue at work; one that stood an hour is stuck under its code.
+        let waiting = "tasks.pr_merge.ci_not_green";
+        assert_eq!(
+            stuck("waiting_for_review", None, Some(waiting), hour - 1),
+            None
+        );
+        assert_eq!(
+            stuck("waiting_for_review", None, Some(waiting), hour).as_deref(),
+            Some(waiting)
+        );
+        assert_eq!(stuck("running", None, Some(NOT_READY), 0), None);
+        assert_eq!(
+            stuck("running", None, Some(NOT_READY), 2 * hour).as_deref(),
+            Some(NOT_READY)
+        );
+        // No refusal, however old.
+        assert_eq!(stuck("waiting_for_review", None, None, 5 * hour), None);
+        assert_eq!(
+            super::stuck("waiting_for_review", None, Some(waiting.into()), None, now),
+            None
         );
     }
 

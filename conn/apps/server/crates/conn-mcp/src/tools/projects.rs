@@ -316,7 +316,6 @@ fn project_failure(error: conn_engine::EngineError<Value>) -> super::ToolError {
             "invalid_request",
             cause["message"].as_str().unwrap_or_default().to_owned(),
         ),
-        Some("ProjectNotFoundError") => fail("invalid_request", "The project was not found."),
         Some("ProjectConflictError") => fail(
             "invalid_request",
             "The workspace is already registered to a project.",

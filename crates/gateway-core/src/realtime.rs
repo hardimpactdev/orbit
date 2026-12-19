@@ -699,6 +699,17 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
             );
             let health = converge::health(liveness, &items);
             let reported = state.node_states.reported(&n.name, now);
+            // `ORBIT_SERVING_ADDRESS` comes with every serving host, so the zone's `gateway.orbit` answer needs no
+            // read here; only a serving host without one falls back to its own VPN address.
+            let intended = crate::vpn_zone::gateway_answer(
+                crate::vpn_zone::serving(state.serving_node.as_deref(), state.node_http_address)
+                    .as_ref(),
+                |serving| {
+                    (serving == n.name)
+                        .then(|| n.wireguard_ip.as_deref()?.parse().ok())
+                        .flatten()
+                },
+            );
             Some(json!({
                 "name": n.name,
                 "host": n.host,
@@ -711,6 +722,8 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 "dns": fresh.and_then(|(report, _)| converge::dns_observation(&db_node, report)),
                 "wireguard": converge::wireguard_health(&db_node, liveness, reported.as_ref()),
                 "broker": converge::broker_health(&db_node, liveness, reported.as_ref(), state.broker.agent_url()),
+                "dns_resolution": converge::dns_resolution_health(&db_node, liveness, reported.as_ref()),
+                "private_route": converge::private_route_health(&db_node, liveness, reported.as_ref(), intended),
                 "agent": liveness.agent_json(),
                 "wireguard_ip": n.wireguard_ip,
                 "lan_ip": n.lan_ip,

@@ -89,6 +89,96 @@ cases:
     expect:
       - unchanged: {since: act, what: [operations]}
 
+  - id: project-target-metadata-canonical-keep-and-clear
+    batch: fresh-fleet
+    covers: [target-metadata, validation]
+    summary: A Project declares no external_domains or app_bundle_ids by default, stores them canonical, sorted and once, refuses wildcards, suffix rules, credentials, ports, paths and queries with 422 validation.failed, keeps them when PATCH omits them, clears them with [], and shares a value with another Project, with no Operation.
+    act:
+      - api:
+          method: POST
+          path: projects
+          body:
+            slug: proof-target-proj
+            type: laravel-package
+            repository_url: https://github.com/laravel/prompts.git
+            root: "."
+            external_domains: [Shop.Example.com, admin.example.com, shop.example.com]
+            app_bundle_ids: [com.Acme.Shop]
+          expect:
+            status: 201
+            request: none
+            json:
+              - {path: data.external_domains, equals: [admin.example.com, shop.example.com]}
+              - {path: data.app_bundle_ids, equals: [com.acme.shop]}
+      - api:
+          method: POST
+          path: projects
+          body: {slug: proof-target-other, type: generic, external_domains: [shop.example.com]}
+          expect:
+            status: 201
+            request: none
+            json:
+              - {path: data.external_domains, equals: [shop.example.com]}
+              - {path: data.app_bundle_ids, equals: []}
+      - api:
+          method: PATCH
+          path: projects/proof-target-proj
+          body: {external_domains: ["*.example.com"]}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: projects/proof-target-proj
+          body: {external_domains: [.example.com]}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: projects/proof-target-proj
+          body: {external_domains: ["https://user:pw@example.com:8443/path?q=1"]}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: projects/proof-target-proj
+          body: {app_bundle_ids: ["com.acme.*"]}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: projects/proof-target-proj
+          body: {name: Proof Target}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.external_domains, equals: [admin.example.com, shop.example.com]}
+              - {path: data.app_bundle_ids, equals: [com.acme.shop]}
+      - api:
+          method: PATCH
+          path: projects/proof-target-proj
+          body: {app_bundle_ids: []}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.external_domains, equals: [admin.example.com, shop.example.com]}
+              - {path: data.app_bundle_ids, equals: []}
+      - api:
+          method: GET
+          path: projects/proof-target-proj
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.app_bundle_ids, equals: []}
+      - api:
+          method: DELETE
+          path: projects/proof-target-proj
+          expect: {status: 200, request: none}
+      - api:
+          method: DELETE
+          path: projects/proof-target-other
+          expect: {status: 200, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
   - id: project-nested-fleet-validate-set-and-clear
     batch: fresh-fleet
     covers: [nested-fleet, validation]

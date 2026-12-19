@@ -4,7 +4,7 @@
 
 use std::{
     io::{self, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
+    net::{SocketAddr, TcpListener, ToSocketAddrs},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -29,7 +29,7 @@ use crate::{
 pub const USAGE: &str = "\
 usage:
   conn-server [serve] [--host <host>] [--port <port>] [--listen <host:port>]
-              [--base-dir <dir>] [--state-dir <dir>] [--project <dir>]... [--label <name>]
+              [--base-dir <dir>] [--state-dir <dir>] [--label <name>]
               [--mode web|desktop] [--bootstrap-fd <fd>] [--no-browser]
               [--session-idle-timeout <minutes>] [--sdk-host <path>]
               [--scratch-dir <dir>] [<cwd>]
@@ -40,7 +40,6 @@ usage:
   conn-server auth session issue [--scope <scope>]... [--scopes <list>] [--ttl <ttl>] [--label <label>] [--subject <s>] [--token-only] [--json]
   conn-server auth session list [--json]
   conn-server auth session revoke <session-id>
-  conn-server project add <path> [--title <title>]
   conn-server thread list [--project <id or path>] [--json]
   conn-server thread start <project> <message or -> [--title <t>] [--provider <id> --model <slug>]
               [--worktree <base-ref> [--branch <name>]] [--wait] [--json]
@@ -73,9 +72,9 @@ pub const DEFAULT_PORT: u16 = 3773;
 pub struct ServeArgs {
     pub listen: SocketAddr,
     pub state_dir: PathBuf,
-    /// Canonical folders from `--project` (and the current folder in the bare form).
-    /// `serve` adds `projects.json` once it knows the final state directory.
-    pub projects: Vec<(PathBuf, Option<String>)>,
+    /// The served folder, offered as a project in the bare form (no subcommand, not desktop)
+    /// and with `--auto-bootstrap-project-from-cwd`. A thread binds any other folder.
+    pub projects: Vec<PathBuf>,
     pub label: Option<String>,
     pub cwd: PathBuf,
     pub desktop: bool,
@@ -128,11 +127,6 @@ pub enum Command {
     SessionRevoke {
         state_dir: PathBuf,
         id: String,
-    },
-    ProjectAdd {
-        state_dir: PathBuf,
-        path: PathBuf,
-        title: Option<String>,
     },
     Thread {
         state_dir: PathBuf,
@@ -365,17 +359,9 @@ pub fn parse(raw: Vec<String>) -> Result<Command, String> {
                 id: (*id).to_owned(),
             })
         }
-        ["project", "add", path] => {
-            args.only(&["--title"])?;
-            Ok(Command::ProjectAdd {
-                state_dir,
-                path: PathBuf::from(path),
-                title: args.value("--title"),
-            })
-        }
         ["thread", ..] => thread_args(&args, &words, state_dir),
         [] | ["serve" | "start"] | ["serve" | "start", _] => serve_args(&args, state_dir),
-        // `environment` stays here: it is a retired command word, not a folder to serve.
+        // `project` and `environment` stay here: retired command words, not folders to serve.
         [cwd]
             if !matches!(*cwd, "pair" | "auth" | "project" | "thread" | "environment")
                 && Path::new(cwd).is_dir() =>
@@ -454,7 +440,6 @@ fn serve_args(args: &Args, state_dir: PathBuf) -> Result<Command, String> {
         "--listen",
         "--host",
         "--port",
-        "--project",
         "--label",
         "--mode",
         "--bootstrap-fd",
@@ -512,15 +497,11 @@ fn serve_args(args: &Args, state_dir: PathBuf) -> Result<Command, String> {
             resolve(&host, port)?
         }
     };
-    let mut projects: Vec<(PathBuf, Option<String>)> = Vec::new();
-    for dir in args.values("--project") {
-        let root = std::fs::canonicalize(&dir).map_err(|e| format!("--project {dir}: {e}"))?;
-        projects.push((root, None));
-    }
-    // The spike's default, kept for the bare form: no subcommand and no project named.
+    let mut projects = Vec::new();
+    // The spike's default, kept for the bare form: no subcommand.
     let bare = subcommand.is_none_or(|s| s != "serve" && s != "start");
-    if args.has("--auto-bootstrap-project-from-cwd") || (bare && projects.is_empty() && !desktop) {
-        projects.push((cwd.clone(), None));
+    if args.has("--auto-bootstrap-project-from-cwd") || (bare && !desktop) {
+        projects.push(cwd.clone());
     }
     let session_idle = match args
         .value("--session-idle-timeout")
@@ -1090,117 +1071,8 @@ fn run_inner(command: Command) -> Result<(), String> {
                 format!("No active session found for {id}.\n")
             });
         }
-        Command::ProjectAdd {
-            state_dir,
-            path,
-            title,
-        } => project_add(&state_dir, &path, title)?,
     }
     Ok(())
-}
-
-/// `project add`: records the folder in `projects.json` (read at every start), then asks a
-/// running server to add it now (`POST /api/projects/mutate`, as the TypeScript CLI does).
-fn project_add(state_dir: &Path, path: &Path, title: Option<String>) -> Result<(), String> {
-    let root = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if !root.is_dir() {
-        return Err(format!("{} is not a folder", root.display()));
-    }
-    let title = title
-        .map(|t| t.trim().to_owned())
-        .filter(|t| !t.is_empty())
-        .or_else(|| root.file_name().map(|n| n.to_string_lossy().into_owned()))
-        .unwrap_or_else(|| "project".into());
-    home::add_project(state_dir, &root, &title).map_err(|e| e.to_string())?;
-    let root_text = root.to_string_lossy().into_owned();
-    let project_id = conn_engine::SqliteEngine::project_id_for(&root_text);
-    if let Some(runtime) = home::read_runtime_state(state_dir) {
-        let added =
-            add_to_running_server(state_dir, &runtime.origin, &project_id, &title, &root_text);
-        if let Err(reason) = added {
-            eprintln!(
-                "The running server did not add it now ({reason}); it loads the project at its next start."
-            );
-        }
-    }
-    print(format!(
-        "Added project {project_id} ({title}) at {root_text}.\n"
-    ));
-    Ok(())
-}
-
-fn add_to_running_server(
-    state_dir: &Path,
-    origin: &str,
-    project_id: &str,
-    title: &str,
-    root: &str,
-) -> Result<(), String> {
-    let auth = open_auth(state_dir)?;
-    let session = auth
-        .issue_session(SessionRequest {
-            scopes: vec!["orchestration:read".into(), "orchestration:operate".into()],
-            label: Some("t3 project cli".into()),
-            subject: None,
-            ttl_ms: 5 * 60_000,
-        })
-        .map_err(|e| e.to_string())?;
-    let body = json!({
-        "type": "project.create",
-        "commandId": conn_support::uuid_v4(),
-        "projectId": project_id,
-        "title": title,
-        "workspaceRoot": root,
-    });
-    let result = http_post(origin, "/api/projects/mutate", &session.token, &body);
-    let _ = auth.revoke_session(None, &session.principal.session_id);
-    match result? {
-        (200..=299, _) => Ok(()),
-        (status, body) => Err(format!("HTTP {status} {}", body.trim())),
-    }
-}
-
-/// One HTTP/1.1 POST with a JSON body to a local server.
-fn http_post(
-    origin: &str,
-    path: &str,
-    bearer: &str,
-    body: &Value,
-) -> Result<(u16, String), String> {
-    let authority = origin
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("unsupported origin {origin}"))?;
-    let addr = authority
-        .to_socket_addrs()
-        .map_err(|e| e.to_string())?
-        .next()
-        .ok_or("no address")?;
-    let mut stream =
-        TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|e| e.to_string())?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .map_err(|e| e.to_string())?;
-    let body = body.to_string();
-    let request = format!(
-        "POST {path} HTTP/1.1\r\nhost: {authority}\r\nauthorization: Bearer {bearer}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|e| e.to_string())?;
-    let mut response = String::new();
-    stream
-        .read_to_string(&mut response)
-        .map_err(|e| e.to_string())?;
-    let status = response
-        .get(9..12)
-        .and_then(|s| s.parse().ok())
-        .ok_or("malformed response")?;
-    let body = response
-        .split_once("\r\n\r\n")
-        .map(|(_, b)| b.to_owned())
-        .unwrap_or_default();
-    Ok((status, body))
 }
 
 #[cfg(test)]
@@ -1236,7 +1108,7 @@ mod tests {
         };
         assert_eq!(serve.listen, "0.0.0.0:3773".parse().unwrap());
         assert_eq!(serve.state_dir, PathBuf::from("/tmp/x"));
-        // `serve` offers no project of its own; `project add` names them.
+        // `serve` offers no project of its own; a thread binds its folder.
         assert!(serve.projects.is_empty());
         assert!(!serve.desktop);
         assert_eq!(serve.scratch_dir, None);
@@ -1275,20 +1147,20 @@ mod tests {
                 json: true
             }
         );
-        assert_eq!(
-            parse(args(
-                "project add /srv/workspace --title Web --state-dir /s"
-            ))
-            .unwrap(),
-            Command::ProjectAdd {
-                state_dir: "/s".into(),
-                path: "/srv/workspace".into(),
-                title: Some("Web".into())
-            }
-        );
         assert!(parse(args("auth session issue --bogus 1")).is_err());
         assert!(parse(args("auth session issue --scopes root")).is_err());
         assert!(parse(args("frobnicate")).is_err());
+    }
+
+    /// `project add` and `serve --project` are gone (7D-8d): a thread binds its folder
+    /// without a project row, so both are refused instead of read.
+    #[test]
+    fn retired_project_registration_is_refused() {
+        assert!(parse(args("project add /tmp --title Web --state-dir /s")).is_err());
+        assert!(parse(args("serve --project /tmp --state-dir /s")).is_err());
+        assert!(parse(args("--project /tmp --state-dir /s")).is_err());
+        assert!(!USAGE.contains("project add"));
+        assert!(!USAGE.contains("[--project <dir>]"));
     }
 
     /// Managed mode is gone (plan 227, 2D-3): `--managed-provision` is an unknown flag, in

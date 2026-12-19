@@ -6,6 +6,109 @@ import WebKit
 /// call, under the shared `2P-2` guard, and returns only the status, allowlisted headers and body.
 typealias PanelBridgeSend = @Sendable (FfiPanelBridgeRequest) async throws -> FfiPanelBridgeResponse
 
+/// Authorizes one host action through `conn-ffi` (`OrbitCore.panelBridgeAuthorizeHostAction`).
+/// Rust checks the action's IDs and binds it to the registration, the bound profile, the bridge
+/// grant, the selected route and the committed origin exactly as it binds a request. It sends
+/// nothing and never connects or wakes an environment.
+typealias PanelHostActionAuthorize = @Sendable (FfiPanelHostActionRequest) async throws -> Void
+
+/// A hosted Tasks panel's request to open one task agent's native thread:
+/// `connPanel.postMessage({hostAction: {action: "openTaskAgent", environmentId, threadId,
+/// taskId?, agentLabel?}})`.
+///
+/// The action and its fields match Desktop's `HostPanelAction::OpenTaskAgent`, so one hosted panel
+/// works on Mac and iPhone. The payload is narrow and typed: an unknown key, a wrong type or an ID
+/// that is not a plain Conn ID is refused, never approximated. The page learns only `{ok: true}`;
+/// no session, environment address or credential is in the reply.
+struct TaskAgentHandoff: Hashable, Sendable {
+    static let action = "openTaskAgent"
+    static let envelope = "hostAction"
+    /// Longest environment or thread ID (`conn-ffi`'s `MAX_HOST_ACTION_ID_BYTES`).
+    static let maxIdBytes = 256
+    /// Longest agent label (`conn-ffi`'s `MAX_HOST_ACTION_LABEL_CHARS`).
+    static let maxLabelCharacters = 200
+
+    /// What is wrong with a host action, worded for the page, with its reason code.
+    struct Invalid: Error, Equatable {
+        let code: String
+        let detail: String
+        init(_ detail: String, code: String = "invalid_request") {
+            self.code = code
+            self.detail = detail
+        }
+    }
+
+    let environmentId: String
+    let threadId: String
+    let taskId: Int64?
+    let agentLabel: String?
+
+    private static let keys: Set<String> = ["action", "environmentId", "threadId", "taskId", "agentLabel"]
+
+    /// Whether a bridge message is a host action: it holds the `hostAction` envelope.
+    static func isHostAction(_ body: Any) -> Bool {
+        (body as? [String: Any])?[envelope] != nil
+    }
+
+    /// Whether `id` is a plain Conn ID: 1 to `maxIdBytes` ASCII letters, digits, `-`, `_`, `.` or
+    /// `:`. Rust checks the same rule again.
+    static func isId(_ id: String) -> Bool {
+        (1...maxIdBytes).contains(id.utf8.count) && id.utf8.allSatisfy { byte in
+            (byte >= 0x30 && byte <= 0x39) || (byte >= 0x41 && byte <= 0x5A) || (byte >= 0x61 && byte <= 0x7A)
+                || byte == 0x2D || byte == 0x5F || byte == 0x2E || byte == 0x3A
+        }
+    }
+
+    /// Reads a host action message, or says what is wrong with it.
+    static func parse(_ body: Any) throws -> TaskAgentHandoff {
+        guard let object = body as? [String: Any] else { throw Invalid("send an object") }
+        if let extra = object.keys.filter({ $0 != envelope }).sorted().first {
+            throw Invalid("\(extra) is not part of a host action")
+        }
+        guard let action = object[envelope] as? [String: Any] else { throw Invalid("hostAction must be an object") }
+        guard let name = action["action"] as? String else { throw Invalid("hostAction.action must be a string") }
+        guard name == Self.action else {
+            throw Invalid("Conn on iPhone does not offer \(name.prefix(64))", code: "unsupported_action")
+        }
+        if let extra = action.keys.filter({ !keys.contains($0) }).sorted().first {
+            throw Invalid("\(extra) is not part of \(Self.action)")
+        }
+        guard let environmentId = action["environmentId"] as? String, isId(environmentId),
+              let threadId = action["threadId"] as? String, isId(threadId) else {
+            throw Invalid("environmentId and threadId must be Conn IDs")
+        }
+        var taskId: Int64?
+        if let raw = action["taskId"], !(raw is NSNull) {
+            guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                  number.doubleValue.isFinite, number.doubleValue >= 1,
+                  number.doubleValue <= 9_007_199_254_740_991, number.doubleValue.rounded() == number.doubleValue else {
+                throw Invalid("taskId must be a positive integer")
+            }
+            taskId = number.int64Value
+        }
+        var agentLabel: String?
+        if let raw = action["agentLabel"], !(raw is NSNull) {
+            guard let text = raw as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  text.count <= maxLabelCharacters else {
+                throw Invalid("agentLabel must be 1 to \(maxLabelCharacters) characters")
+            }
+            agentLabel = text
+        }
+        return TaskAgentHandoff(environmentId: environmentId, threadId: threadId, taskId: taskId, agentLabel: agentLabel)
+    }
+
+    /// The action as Rust authorizes it, bound to `registration`.
+    func request(registration: PanelBridge.Registration) -> FfiPanelHostActionRequest {
+        FfiPanelHostActionRequest(
+            registrationId: registration.panel.id,
+            profileId: registration.profileId,
+            route: registration.panel.url,
+            committedOrigin: registration.origin,
+            action: .openTaskAgent(environmentId: environmentId, threadId: threadId, taskId: taskId, agentLabel: agentLabel)
+        )
+    }
+}
+
 /// Origins as `conn-orbit`'s `panel_url_origin` writes them: `https://host[:port]`, lower-case,
 /// the default port left out. Only HTTPS has an origin here; anything else is `nil`.
 enum PanelOrigin {
@@ -67,6 +170,20 @@ final class PanelBridge: NSObject, WKScriptMessageHandlerWithReply {
     enum Refusal: Error, Equatable {
         case notAttached, subframe, foreignOrigin, notCommitted, busy, malformed(String), revoked, unsupported
 
+        /// The reason code a host action's `{ok: false, error: {code, message}}` carries.
+        var code: String {
+            switch self {
+            case .notAttached: "not_attached"
+            case .subframe: "subframe"
+            case .foreignOrigin: "foreign_origin"
+            case .notCommitted: "not_committed"
+            case .busy: "busy"
+            case .malformed: "invalid_request"
+            case .revoked: "revoked"
+            case .unsupported: "unsupported"
+            }
+        }
+
         var message: String {
             switch self {
             case .notAttached: "This page is not a Conn panel."
@@ -82,6 +199,8 @@ final class PanelBridge: NSObject, WKScriptMessageHandlerWithReply {
     }
 
     private let send: PanelBridgeSend
+    /// `nil` refuses every host action.
+    private let authorizeHostAction: PanelHostActionAuthorize?
     private(set) var registration: Registration?
     /// The registration's origin once a main-frame document committed at its route; `nil` while
     /// no document holds the grant.
@@ -97,9 +216,14 @@ final class PanelBridge: NSObject, WKScriptMessageHandlerWithReply {
     /// The granted document asked to show a pull request's code natively (`openPullRequestCode`).
     /// Called only while that document holds the grant; `nil` refuses every handoff.
     var onPullRequestCode: (@MainActor (PullRequestCodeHandoff) -> Void)?
+    /// The granted document asked to open a task agent's native thread (`openTaskAgent`), and
+    /// Rust authorized it. Called only while that document still holds the same grant; `nil`
+    /// refuses every task agent host action.
+    var onTaskAgent: (@MainActor (TaskAgentHandoff) -> Void)?
 
-    init(send: @escaping PanelBridgeSend) {
+    init(send: @escaping PanelBridgeSend, authorizeHostAction: PanelHostActionAuthorize? = nil) {
         self.send = send
+        self.authorizeHostAction = authorizeHostAction
     }
 
     /// Arms the bridge for `panel` of `profileId`. No document holds the grant until one commits
@@ -144,8 +268,10 @@ final class PanelBridge: NSObject, WKScriptMessageHandlerWithReply {
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
                                replyHandler: @escaping @MainActor @Sendable (Any?, String?) -> Void) {
+        // A host action is answered `{ok, error?}`, never by rejecting the page's promise.
+        let isHostAction = TaskAgentHandoff.isHostAction(message.body)
         guard message.name == Self.handlerName, let view = message.webView, view === webView else {
-            replyHandler(nil, Refusal.notAttached.message)
+            if isHostAction { replyHandler(Self.refusal(.notAttached), nil) } else { replyHandler(nil, Refusal.notAttached.message) }
             return
         }
         let verdict = authorize(
@@ -155,8 +281,18 @@ final class PanelBridge: NSObject, WKScriptMessageHandlerWithReply {
         )
         let registration: Registration
         switch verdict {
-        case let .failure(refusal): replyHandler(nil, refusal.message); return
+        case let .failure(refusal):
+            if isHostAction { replyHandler(Self.refusal(refusal), nil) } else { replyHandler(nil, refusal.message) }
+            return
         case let .success(granted): registration = granted
+        }
+        if isHostAction {
+            let body = message.body
+            Task { @MainActor [weak self] in
+                guard let self else { replyHandler(Self.refusal(.revoked), nil); return }
+                replyHandler(await self.hostAction(body, registration: registration), nil)
+            }
+            return
         }
         if PullRequestCodeHandoff.isHandoff(message.body) {
             switch handoff(message.body, registration: registration) {
@@ -230,6 +366,74 @@ final class PanelBridge: NSObject, WKScriptMessageHandlerWithReply {
         }
         onPullRequestCode(handoff)
         return .success(["opened": true])
+    }
+
+    /// A host action from a document `authorize` granted. It is typed and checked here
+    /// (`TaskAgentHandoff.parse`), counts toward `maxPending`, and Rust authorizes it under the
+    /// same registration, profile, bridge grant, route and origin as a request. Only if the grant
+    /// it started under is still current afterwards does it reach `onTaskAgent`. The reply is
+    /// `{ok: true}` or `{ok: false, error: {code, message}}`; nothing else reaches the page.
+    func hostAction(_ body: Any, registration: Registration) async -> [String: Any] {
+        guard onTaskAgent != nil, let authorizeHostAction else { return Self.refusal(.unsupported) }
+        let handoff: TaskAgentHandoff
+        do {
+            handoff = try TaskAgentHandoff.parse(body)
+        } catch let invalid as TaskAgentHandoff.Invalid {
+            return Self.refusal(code: invalid.code, message: Refusal.malformed(invalid.detail).message)
+        } catch {
+            return Self.refusal(.malformed("unreadable"))
+        }
+        guard pending < Self.maxPending else { return Self.refusal(.busy) }
+        let started = generation
+        guard committedOrigin == registration.origin, self.registration == registration else {
+            return Self.refusal(.revoked)
+        }
+        pending += 1
+        var failure: Error?
+        do { try await authorizeHostAction(handoff.request(registration: registration)) } catch { failure = error }
+        pending -= 1
+        // The grant this action ran under is gone: no native navigation happens.
+        guard started == generation, committedOrigin == registration.origin, self.registration == registration else {
+            droppedReplies += 1
+            return Self.refusal(.revoked)
+        }
+        if let failure {
+            guard let error = failure as? FfiPanelBridgeError else {
+                return Self.refusal(code: "unavailable", message: "The Conn bridge request failed.")
+            }
+            switch error {
+            case .ProfileChanged, .NotRegistered:
+                revoke()
+                onRegistrationInvalid?()
+            default: break
+            }
+            return Self.refusal(code: Self.code(for: error), message: Self.message(for: error))
+        }
+        // Teardown clears the handler; read it again after the await.
+        guard let onTaskAgent else { return Self.refusal(.unsupported) }
+        onTaskAgent(handoff)
+        return ["ok": true]
+    }
+
+    static func refusal(_ refusal: Refusal) -> [String: Any] {
+        Self.refusal(code: refusal.code, message: refusal.message)
+    }
+
+    static func refusal(code: String, message: String) -> [String: Any] {
+        ["ok": false, "error": ["code": code, "message": message]]
+    }
+
+    /// The reason code for a Rust refusal of a host action.
+    static func code(for error: FfiPanelBridgeError) -> String {
+        switch error {
+        case .InvalidRequest: "invalid_request"
+        case .NotRegistered: "not_registered"
+        case .ProfileChanged: "profile_changed"
+        case .BindingRefused: "binding_refused"
+        case .HubAliasRefused, .HubCredentialRefused: "refused"
+        case .Timeout: "timeout"
+        case .Unreachable, .Unavailable, .Closed: "unavailable"
+        }
     }
 
     /// The page's text for a Rust refusal, as `conn-ffi` words it.

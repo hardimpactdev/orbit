@@ -104,9 +104,6 @@ const env = {
 delete env.T3CODE_PORT;
 delete env.T3CODE_HOST;
 
-const cli = (...args) =>
-  NodeChildProcess.execFileSync(binary, [...args, "--state-dir", state], { env, encoding: "utf8" }).trim();
-
 const server = NodeChildProcess.spawn(
   binary,
   ["serve", "--state-dir", state, "--host", "127.0.0.1", "--port", String(port), "--no-browser"],
@@ -205,14 +202,20 @@ try {
   await sleep(500);
 
   const rssIdleBefore = rssMiB(server.pid);
-  cli("project", "add", workspace, "--title", "Bench");
   const token = sessionToken(binary, state, env, "Bench");
 
   legacySock = await openWs(token);
   fastSock = await openWs(token);
 
-  // Subscribe to shell stream first and discover projectId from initial snapshot
+  // Register the workspace as the web client does, then find it in the initial snapshot.
   const realWorkspace = NodeFS.realpathSync(workspace);
+  await fastSock.rpc("projects.mutate", {
+    type: "project.create",
+    commandId: randomUUID(),
+    projectId: randomUUID(),
+    title: "Bench",
+    workspaceRoot: realWorkspace,
+  });
   const threadId = `bench-thread-${randomUUID().slice(0, 8)}`;
   let visitWait = null;
   let shellVisitSeq = new Set();

@@ -801,6 +801,15 @@ pub trait Host: Transactions {
         environment_id: &'a str,
         call: orbit_proto::rpc::TaskMetrics,
     ) -> BoxFuture<'a, HostResult<orbit_proto::rpc::TaskMetricsReply>>;
+    /// Reads one bounded page of a task thread's history (`task.history`) on an awake restricted Instance in the
+    /// recorded environment, from its node: the redacted export of the thread and the threads it delegated to. Never
+    /// wakes the Instance. Fails when the node or Conn does not answer, so the caller never mistakes that for an empty
+    /// history.
+    fn task_history<'a>(
+        &'a self,
+        environment_id: &'a str,
+        call: orbit_proto::rpc::TaskHistory,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::rpc::TaskHistoryReply>>;
     /// Reads the receipt the agent wrote under one handoff ID in a restricted Instance's checkout, from its node.
     /// Fails when the node does not answer, so the caller never mistakes that for a missing receipt.
     fn task_receipt(

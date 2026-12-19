@@ -1,6 +1,8 @@
 # Swamp proof cases for `annotation:resolve-target`.
-# POST /api/v1/annotations/resolve-target resolves a captured canonical HTTPS origin to the Project and Instance a
-# caller may annotate, from the Route records alone. A read: no Operation, no wake. Only `resolved` names a target.
+# POST /api/v1/annotations/resolve-target resolves a captured canonical HTTPS origin, a native app's bundle ID or a
+# registered Conn panel to the Project, and the Instance when there is one, that a caller may annotate. Routes decide an
+# origin first; a Project's declared external domains and bundle IDs answer with the Project alone. A read: no
+# Operation, no wake. Only `resolved` names a target.
 command: annotation:resolve-target
 chart: annotations/resolve-target
 target: app-dev
@@ -50,6 +52,133 @@ cases:
           path: annotations/resolve-target
           body: {origin: "https://unserved-annotation-proof.${gateway.domain_suffix}", surface: chrome, expected_target: {project_id: 0}}
           expect: {status: 422, code: validation.failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: project-only-external-domain-bundle-and-panel
+    batch: fresh-fleet
+    covers: [project-only, external-domain, native-app, panel, ambiguous, stale, validation, no-operation]
+    summary: >-
+      A Project with no Instance that declares an external domain and a bundle ID resolves from both browser surfaces
+      and from a native app to itself alone, with instance_id null; a remembered Instance answers stale; a value two
+      Projects declare answers ambiguous with nothing else; a suffix of a declared domain and an unregistered panel
+      answer unresolved; another surface's lookup field and a wildcard bundle ID answer 422 validation.failed. Nothing
+      starts.
+    act:
+      - api:
+          method: POST
+          path: projects
+          body:
+            slug: proof-annotate-only
+            type: generic
+            external_domains: [proof-annotate-only.example.com, proof-annotate-shared.example.com]
+            app_bundle_ids: [com.proof.annotate-only, com.proof.annotate-shared]
+          save:
+            data.id: only_id
+          expect: {status: 201, request: none}
+      - api:
+          method: POST
+          path: projects
+          body:
+            slug: proof-annotate-twin
+            type: generic
+            external_domains: [proof-annotate-shared.example.com]
+            app_bundle_ids: [com.proof.annotate-shared]
+          expect: {status: 201, request: none}
+      - api:
+          method: POST
+          path: annotations/resolve-target
+          body: {origin: "https://proof-annotate-only.example.com", surface: chrome}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.outcome, equals: resolved}
+              - {path: data.target.project_id, equals: "${only_id}"}
+              - {path: data.target.instance_id, equals: null}
+              - {path: data.target.route, equals: external_domain}
+      - api:
+          method: POST
+          path: annotations/resolve-target
+          body: {app_bundle_id: com.Proof.Annotate-Only, surface: native_app, expected_target: {project_id: "${only_id}"}}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.target.project_id, equals: "${only_id}"}
+              - {path: data.target.instance_id, equals: null}
+              - {path: data.target.route, equals: app_bundle_id}
+      - api:
+          method: POST
+          path: annotations/resolve-target
+          body:
+            origin: "https://proof-annotate-only.example.com"
+            surface: commander_browser
+            expected_target: {project_id: "${only_id}", instance_id: 999999}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, equals: {outcome: stale}}
+      - api:
+          method: POST
+          path: annotations/resolve-target
+          body: {origin: "https://proof-annotate-shared.example.com", surface: chrome}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, equals: {outcome: ambiguous}}
+      - api:
+          method: POST
+          path: annotations/resolve-target
+          body: {app_bundle_id: com.proof.annotate-shared, surface: native_app}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, equals: {outcome: ambiguous}}
+      - api:
+          method: POST
+          path: annotations/resolve-target
+          body: {origin: "https://www.proof-annotate-only.example.com", surface: chrome}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, equals: {outcome: unresolved}}
+      - api:
+          method: POST
+          path: annotations/resolve-target
+          body: {panel_id: proof-annotate-unregistered, surface: conn_panel}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, equals: {outcome: unresolved}}
+      - api:
+          method: POST
+          path: annotations/resolve-target
+          body: {origin: "https://proof-annotate-only.example.com", surface: native_app}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: annotations/resolve-target
+          body: {app_bundle_id: "com.proof.*", surface: native_app}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: annotations/resolve-target
+          body: {panel_id: tasks, surface: chrome, origin: "https://proof-annotate-only.example.com"}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: DELETE
+          path: projects/proof-annotate-only
+          expect: {status: 200, request: none}
+      - api:
+          method: DELETE
+          path: projects/proof-annotate-twin
+          expect: {status: 200, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
 

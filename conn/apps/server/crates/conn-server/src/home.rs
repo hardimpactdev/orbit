@@ -9,7 +9,6 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
 use conn_support::{
     fs::write_atomic,
@@ -229,40 +228,6 @@ fn process_alive(_pid: u32) -> bool {
     true
 }
 
-/// `projects.json`: folders added with `project add`, offered as projects at every start.
-pub fn read_projects(state_dir: &Path) -> Vec<(PathBuf, String)> {
-    let Ok(text) = fs::read_to_string(state_dir.join("projects.json")) else {
-        return Vec::new();
-    };
-    let Ok(Value::Array(entries)) = serde_json::from_str::<Value>(&text) else {
-        eprintln!("conn-server: ignoring malformed projects.json");
-        return Vec::new();
-    };
-    entries
-        .iter()
-        .filter_map(|e| {
-            Some((
-                PathBuf::from(e["workspaceRoot"].as_str()?),
-                e["title"].as_str()?.to_owned(),
-            ))
-        })
-        .collect()
-}
-
-/// Adds or retitles a project in `projects.json`.
-pub fn add_project(state_dir: &Path, root: &Path, title: &str) -> io::Result<()> {
-    let mut projects = read_projects(state_dir);
-    projects.retain(|(r, _)| r != root);
-    projects.push((root.to_owned(), title.to_owned()));
-    let entries: Vec<Value> = projects
-        .iter()
-        .map(|(root, title)| json!({ "workspaceRoot": root, "title": title }))
-        .collect();
-    let mut text = serde_json::to_string_pretty(&entries).expect("projects serialize");
-    text.push('\n');
-    write_atomic(&state_dir.join("projects.json"), text.as_bytes(), 0o644)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -390,22 +355,6 @@ mod tests {
         state.publish(&dir).unwrap();
         state.clear(&dir);
         assert!(!runtime_path(&dir).exists());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn projects_are_added_once_per_folder() {
-        let dir = temp_dir();
-        add_project(&dir, Path::new("/srv/workspace"), "One").unwrap();
-        add_project(&dir, Path::new("/srv/other"), "Two").unwrap();
-        add_project(&dir, Path::new("/srv/workspace"), "Renamed").unwrap();
-        assert_eq!(
-            read_projects(&dir),
-            vec![
-                (PathBuf::from("/srv/other"), "Two".to_owned()),
-                (PathBuf::from("/srv/workspace"), "Renamed".to_owned()),
-            ]
-        );
         fs::remove_dir_all(dir).unwrap();
     }
 

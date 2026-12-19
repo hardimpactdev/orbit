@@ -145,6 +145,65 @@ async fn tasks_insights_records_a_signed_merge_with_project_auto_merge_off() {
     .await;
 }
 
+async fn external_touch(task: i64) -> bool {
+    db::sql("SELECT external_touch = 1 FROM tasks WHERE id = ?1")
+        .unwrap()
+        .bind(task)
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// A person who changes a task pull request by hand on GitHub records `external_touch` on its open task; the App's
+/// own change, a bot's, or a delivery with no sender records nothing, and the merge queue reads them as before.
+#[tokio::test]
+async fn tasks_insights_records_a_person_touching_a_task_pull_request() {
+    let app = app();
+    app.scope(async || {
+        let s = state(&app).await;
+        let project = create_project(&s).await;
+        record_serving().await;
+        enable_factory(&s).await;
+        store_app_with_secret(TEST_KEY, Some(SECRET)).await;
+        let (task, _) = task(project, BRANCH, SERVING_NODE).await;
+        publication(task, 61, HEAD).await;
+        let event = |action: &str, sender: Option<&str>| {
+            let mut event = pull_event(action, 61, HEAD, false);
+            if let Some(kind) = sender {
+                event["sender"] = json!({"login": "someone", "type": kind});
+            }
+            event
+        };
+
+        accepted(
+            &s,
+            "pull_request",
+            &event("enqueued", Some("Bot")),
+            "ignored",
+        )
+        .await;
+        accepted(
+            &s,
+            "pull_request",
+            &event("converted_to_draft", None),
+            "ignored",
+        )
+        .await;
+        // Another pull request is not this task's.
+        let mut other = event("converted_to_draft", Some("User"));
+        other["pull_request"]["number"] = json!(62);
+        accepted(&s, "pull_request", &other, "ignored").await;
+        assert!(!external_touch(task).await);
+        // A person's draft touches it, and a later touch keeps it touched.
+        for action in ["converted_to_draft", "enqueued"] {
+            accepted(&s, "pull_request", &event(action, Some("User")), "ignored").await;
+            assert!(external_touch(task).await, "{action}");
+        }
+    })
+    .await;
+}
+
 /// Why the task's pull request is not queued, as `task:show` shows it.
 pub(super) async fn admission_refusal(s: &TestState, task: i64) -> Value {
     let (status, body) = call(s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
@@ -209,7 +268,7 @@ async fn tasks_webhook_requires_authorship_opt_in_and_green_ci_on_the_approved_h
         );
         github.lock().unwrap().pulls.insert(61, pull.clone());
 
-        // Red CI on the head vetoes it for good: the check turning green on the same head changes nothing.
+        // Red CI on the head keeps it out of the queue while its live checks are red.
         github.lock().unwrap().failing_ci = true;
         accepted(
             &s,
@@ -220,19 +279,12 @@ async fn tasks_webhook_requires_authorship_opt_in_and_green_ci_on_the_approved_h
         .await;
         assert_eq!(
             admission_refusal(&s, task).await,
-            "tasks.pr_merge.failed_check"
+            "tasks.pr_merge.ci_not_green"
         );
         github.lock().unwrap().failing_ci = false;
-        let status = json!({"state": "success", "sha": HEAD, "branches": [{"name": BRANCH}]});
-        accepted(&s, "status", &status, "ignored").await;
-        accepted(&s, "check_suite", &ready, "ignored").await;
-        assert_eq!(
-            admission_refusal(&s, task).await,
-            "tasks.pr_merge.failed_check"
-        );
         assert!(operations("tasks.pr_merge").await.is_empty());
 
-        // A new reviewed head clears the veto, and is admitted once its own CI is green.
+        // A new reviewed head is admitted once its own CI is green.
         approve(task, MOVED).await;
         publication(task, 61, MOVED).await;
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(MOVED);

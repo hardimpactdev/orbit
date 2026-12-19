@@ -36,6 +36,11 @@ pub(super) const INSTANCE: i64 = 41;
 const REPOSITORY_ID: i64 = 1_486_801_149;
 
 pub(super) type InstanceOverride = Box<dyn Fn(&mut InstanceFacts) + Send + Sync>;
+pub(super) type HistoryAnswer = Arc<
+    dyn Fn(&orbit_proto::rpc::TaskHistory) -> HostResult<orbit_proto::rpc::TaskHistoryReply>
+        + Send
+        + Sync,
+>;
 
 /// One `Host::instance_check` invocation recorded by [`Fake`].
 #[derive(Debug, Clone)]
@@ -67,7 +72,12 @@ pub(crate) struct Fake {
     locked_during_sleep: Mutex<bool>,
     /// While set, a usage reading waits for it, as one a slow Conn Server answers; and how many readings started.
     metrics_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
-    metrics_reads: std::sync::atomic::AtomicUsize,
+    pub(super) metrics_reads: std::sync::atomic::AtomicUsize,
+    /// How the task instance's Conn answers each `task.history` page while set; otherwise it refuses. Each call, in
+    /// order, and how long a page takes to answer.
+    pub(super) history: Mutex<Option<HistoryAnswer>>,
+    pub(super) history_calls: Mutex<Vec<orbit_proto::rpc::TaskHistory>>,
+    pub(super) history_delay: Mutex<Option<Duration>>,
     /// What a usage reading answers, while set; otherwise Conn has no metrics.
     metrics_reply: Mutex<Option<orbit_proto::rpc::TaskMetricsReply>>,
     /// Lock keys another request holds now: `try_lock` refuses them, as the Gateway does.
@@ -651,6 +661,29 @@ impl Host for Fake {
                 "conn.instance_unavailable",
                 "No metrics.",
             ))
+        })
+    }
+
+    fn task_history<'a>(
+        &'a self,
+        _environment_id: &'a str,
+        call: orbit_proto::rpc::TaskHistory,
+    ) -> BoxFuture<'a, HostResult<orbit_proto::rpc::TaskHistoryReply>> {
+        Box::pin(async move {
+            assert_eq!(call.instance_id, u64::try_from(INSTANCE).unwrap());
+            self.called("task_history");
+            self.history_calls.lock().unwrap().push(call.clone());
+            // As the Gateway's: only an awake task instance has a Conn session to read.
+            self.awake("conn.instance_unavailable")?;
+            let delay = *self.history_delay.lock().unwrap();
+            if let Some(delay) = delay {
+                tokio::time::sleep(delay).await;
+            }
+            let answer = self.history.lock().unwrap().clone();
+            match answer {
+                Some(answer) => answer(&call),
+                None => Err(Refusal::new(502, "conn.history_failed", "No history.")),
+            }
         })
     }
 
@@ -3596,6 +3629,9 @@ mod park_tests;
 
 #[path = "task_teardown_safety.rs"]
 mod task_teardown_safety;
+
+#[path = "task_history_capture.rs"]
+mod task_history_capture;
 
 #[path = "publication_tests.rs"]
 mod publication_tests;

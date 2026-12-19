@@ -1,7 +1,8 @@
-//! `annotation:resolve-target` over HTTP against the Instance routes and an in-memory database: both surfaces, every
-//! typed outcome, direct and single-hop public-proxy targets, the access rules read now, and no leak of an inaccessible
-//! ID, an upstream or a candidate in any answer other than `resolved`. Activity is proven through the Gateway's full
-//! router in `orbit-gateway` (`resolve_tests.rs`).
+//! `annotation:resolve-target` over HTTP against the Instance routes and an in-memory database: both browser surfaces
+//! and native apps, every typed outcome, direct and single-hop public-proxy targets, Project-only external-domain and
+//! bundle-ID targets, the access rules read now, and no leak of an inaccessible ID, an upstream or a candidate in any
+//! answer other than `resolved`. Registered Conn panels and Activity are proven through the Gateway's full router, with
+//! the conn extension, in `orbit-gateway` (`resolve_tests.rs`).
 
 use axum::http::StatusCode;
 use chrono::Utc;
@@ -12,6 +13,7 @@ use crate::api::tests::{GatewayRequests, instance_on, operation_count};
 use crate::db::{
     self,
     instances::{self as idb, power, status},
+    projects::{self as pdb, ProjectTarget},
     routes::{self as rdb, NewRoute},
 };
 
@@ -547,4 +549,374 @@ async fn malformed_requests_are_refused_without_echoing_them(app: Application) {
         .await;
     assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
     assert!(!response.text().contains("secret"));
+}
+
+fn project_only(project_id: i64, route: &str) -> Value {
+    json!({"outcome": "resolved",
+        "target": {"project_id": project_id, "instance_id": null, "route": route}})
+}
+
+/// A Project with no Instance, whose access is its own `node`.
+async fn bare_project(slug: &str, node: &str) -> i64 {
+    let fields = pdb::ProjectFields {
+        name: slug.into(),
+        slug: slug.into(),
+        code: slug.to_uppercase()[..3].into(),
+        kind: "laravel-app".into(),
+        repository_url: None,
+        repository_identity: None,
+        source_access: "github_app".into(),
+        default_branch: Some("main".into()),
+        root: None,
+        node: Some(node.into()),
+        instructions: None,
+        mail: orbit_proto::DevelopmentMail::default(),
+        php_version: None,
+        bun_version: None,
+    };
+    pdb::insert_project(&fields, Utc::now()).await.unwrap().id
+}
+
+async fn declare(project: i64, target: ProjectTarget, values: &[&str]) {
+    let values: Vec<String> = values.iter().map(|value| (*value).to_owned()).collect();
+    pdb::set_project_targets(project, target, &values)
+        .await
+        .unwrap();
+}
+
+/// Resolves a native app's bundle ID, expecting a 200, and answers `data`.
+async fn resolve_app(
+    app: &Application,
+    bundle: &str,
+    expected: Option<Value>,
+    ip: Option<[u8; 4]>,
+) -> Value {
+    let mut body = json!({"surface": "native_app", "app_bundle_id": bundle});
+    if let Some(expected) = expected {
+        body["expected_target"] = expected;
+    }
+    let (code, reply) = post(app, body, ip).await;
+    assert_eq!(code, StatusCode::OK, "{bundle}: {reply}");
+    reply["data"].clone()
+}
+
+/// A host no Route serves resolves to the one Project that declares it exactly in `external_domains`, naming the
+/// Project alone, even when the Project has no Instance. Never a parent, child or suffix of a declared domain.
+#[laravel::test(app = crate::app::testing)]
+async fn an_external_domain_resolves_to_its_project_alone(app: Application) {
+    fleet().await;
+    let (project, instance) = served_instance("shop", "shop.test").await;
+    declare(
+        project,
+        ProjectTarget::ExternalDomain,
+        &["shop.example.com", "www.shop.example.com"],
+    )
+    .await;
+    let lone = bare_project("marketing", "other").await;
+    declare(lone, ProjectTarget::ExternalDomain, &["acme.example"]).await;
+    for surface in SURFACES {
+        for host in ["shop.example.com", "www.shop.example.com"] {
+            assert_eq!(
+                resolve(&app, host, surface, None, None).await,
+                project_only(project, "external_domain"),
+                "{surface} {host}"
+            );
+        }
+        assert_eq!(
+            resolve(&app, "acme.example", surface, None, None).await,
+            project_only(lone, "external_domain"),
+            "a resolved answer naming only a Project"
+        );
+        assert_eq!(
+            resolve(
+                &app,
+                "acme.example",
+                surface,
+                Some(json!({"project_id": lone})),
+                None
+            )
+            .await,
+            project_only(lone, "external_domain")
+        );
+        for miss in [
+            "example.com",
+            "api.shop.example.com",
+            "shop.example.com.evil",
+            "hop.example.com",
+            "www.acme.example",
+        ] {
+            leaks_nothing(
+                &resolve(&app, miss, surface, None, None).await,
+                "unresolved",
+                &[project.to_string(), lone.to_string(), instance.to_string()],
+            );
+        }
+    }
+    // A remembered Instance or another Project differs from the Project-only target.
+    for expected in [
+        json!({"project_id": project, "instance_id": instance}),
+        json!({"project_id": lone}),
+    ] {
+        leaks_nothing(
+            &resolve(&app, "shop.example.com", "chrome", Some(expected), None).await,
+            "stale",
+            &[project.to_string(), instance.to_string()],
+        );
+    }
+    // `[]` clears the declaration: the host no longer resolves.
+    declare(lone, ProjectTarget::ExternalDomain, &[]).await;
+    assert_eq!(
+        resolve(&app, "acme.example", "chrome", None, None).await,
+        bare("unresolved")
+    );
+    assert_eq!(operation_count().await, 0);
+}
+
+/// A managed Route or public proxy stays authoritative over a Project's declared external domain, including when the
+/// Route answer is `ambiguous`: the declaration never breaks a tie or replaces a Route match.
+#[laravel::test(app = crate::app::testing)]
+async fn routes_take_precedence_over_external_domains(app: Application) {
+    fleet().await;
+    let (routed, instance) = served_instance("routed", "routed.test").await;
+    route_to(
+        "routed.example",
+        "edge",
+        None,
+        "public",
+        Some("https://routed.test"),
+    )
+    .await;
+    let claimant = bare_project("claimant", "other").await;
+    declare(
+        claimant,
+        ProjectTarget::ExternalDomain,
+        &["routed.test", "routed.example", "moving.example"],
+    )
+    .await;
+    assert_eq!(
+        resolve(&app, "routed.test", "chrome", None, None).await,
+        resolved(routed, instance, "direct")
+    );
+    assert_eq!(
+        resolve(&app, "routed.example", "commander_browser", None, None).await,
+        resolved(routed, instance, "public_proxy")
+    );
+    // A Route change touching a proxy: `ambiguous`, never the declaring Project.
+    let (_, moving) = served_instance("moving", "moving.test").await;
+    let proxy = route_to(
+        "moving.example",
+        "edge",
+        None,
+        "public",
+        Some("https://moving.test"),
+    )
+    .await;
+    db::insert_operation(&db::Operation {
+        id: uuid::Uuid::new_v4(),
+        node: "edge".into(),
+        kind: "route.update".into(),
+        input: json!({"route_id": proxy, "domain": "moving.example"}),
+        status: db::Status::Running,
+        result: None,
+        error: None,
+        error_code: None,
+        created_at: Utc::now(),
+        finished_at: None,
+    })
+    .await
+    .unwrap();
+    leaks_nothing(
+        &resolve(&app, "moving.example", "chrome", None, None).await,
+        "ambiguous",
+        &[claimant.to_string(), moving.to_string()],
+    );
+}
+
+/// Two Projects declaring one external domain or bundle ID are `ambiguous` for every caller, naming neither: the
+/// Gateway never picks the first.
+#[laravel::test(app = crate::app::testing)]
+async fn a_value_two_projects_declare_is_ambiguous(app: Application) {
+    fleet().await;
+    let first = bare_project("first", "dev").await;
+    let second = bare_project("second", "other").await;
+    for project in [first, second] {
+        declare(project, ProjectTarget::ExternalDomain, &["shared.example"]).await;
+        declare(project, ProjectTarget::AppBundleId, &["com.shared.app"]).await;
+    }
+    peer(&["dev"]).await;
+    let secrets = [first.to_string(), second.to_string()];
+    for ip in [None, Some(PEER_IP)] {
+        for surface in SURFACES {
+            leaks_nothing(
+                &resolve(&app, "shared.example", surface, None, ip).await,
+                "ambiguous",
+                &secrets,
+            );
+        }
+        for expected in [None, Some(json!({"project_id": first}))] {
+            leaks_nothing(
+                &resolve_app(&app, "com.shared.app", expected, ip).await,
+                "ambiguous",
+                &secrets,
+            );
+        }
+    }
+    // Once one Project withdraws, the other resolves.
+    declare(second, ProjectTarget::AppBundleId, &[]).await;
+    assert_eq!(
+        resolve_app(&app, "com.shared.app", None, None).await,
+        project_only(first, "app_bundle_id")
+    );
+}
+
+/// A native app's bundle ID resolves to the one Project declaring it, case-insensitively and exactly: never a prefix,
+/// suffix or sibling bundle ID.
+#[laravel::test(app = crate::app::testing)]
+async fn a_native_app_bundle_id_resolves_to_its_project(app: Application) {
+    fleet().await;
+    let (project, instance) = served_instance("desk", "desk.test").await;
+    declare(project, ProjectTarget::AppBundleId, &["com.acme.desk"]).await;
+    for bundle in ["com.acme.desk", "com.Acme.Desk", "COM.ACME.DESK"] {
+        assert_eq!(
+            resolve_app(&app, bundle, None, None).await,
+            project_only(project, "app_bundle_id"),
+            "{bundle}"
+        );
+    }
+    for miss in [
+        "com.acme",
+        "com.acme.desk.helper",
+        "acme.desk",
+        "com.acme.desk2",
+    ] {
+        leaks_nothing(
+            &resolve_app(&app, miss, None, None).await,
+            "unresolved",
+            &[project.to_string(), instance.to_string()],
+        );
+    }
+    leaks_nothing(
+        &resolve_app(
+            &app,
+            "com.acme.desk",
+            Some(json!({"project_id": project, "instance_id": instance})),
+            None,
+        )
+        .await,
+        "stale",
+        &[project.to_string()],
+    );
+    // A bundle ID never matches the origin lookup, nor a host the bundle lookup.
+    declare(project, ProjectTarget::ExternalDomain, &["desk.example"]).await;
+    assert_eq!(
+        resolve_app(&app, "desk.example", None, None).await,
+        bare("unresolved")
+    );
+    assert_eq!(
+        resolve(&app, "com.acme.desk", "chrome", None, None).await,
+        bare("unresolved")
+    );
+    assert_eq!(operation_count().await, 0);
+}
+
+/// A Project-only target needs the caller's access to the Project now. A declared value or a forged expected target
+/// never grants it, an unauthorized caller learns nothing, and a revoked grant ends `resolved` at the next read.
+#[laravel::test(app = crate::app::testing)]
+async fn project_only_targets_follow_the_callers_grants_now(app: Application) {
+    fleet().await;
+    let hidden = bare_project("hidden", "work").await;
+    declare(hidden, ProjectTarget::ExternalDomain, &["hidden.example"]).await;
+    declare(hidden, ProjectTarget::AppBundleId, &["com.hidden.app"]).await;
+    let (open, _) = served_instance("open", "open.test").await;
+    declare(open, ProjectTarget::ExternalDomain, &["open.example"]).await;
+    declare(open, ProjectTarget::AppBundleId, &["com.open.app"]).await;
+    peer(&["dev", "edge"]).await;
+    let ip = Some(PEER_IP);
+
+    assert_eq!(
+        resolve(&app, "open.example", "chrome", None, ip).await,
+        project_only(open, "external_domain")
+    );
+    assert_eq!(
+        resolve_app(&app, "com.open.app", None, ip).await,
+        project_only(open, "app_bundle_id")
+    );
+    let secrets = [hidden.to_string(), "work".into(), "hidden".into()];
+    for expected in [
+        None,
+        Some(json!({"project_id": hidden})),
+        Some(json!({"project_id": open})),
+    ] {
+        for surface in SURFACES {
+            leaks_nothing(
+                &resolve(&app, "hidden.example", surface, expected.clone(), ip).await,
+                "unauthorized",
+                &secrets,
+            );
+        }
+        leaks_nothing(
+            &resolve_app(&app, "com.hidden.app", expected, ip).await,
+            "unauthorized",
+            &secrets,
+        );
+    }
+    db::access::add_grant(PEER, "work", Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(
+        resolve_app(&app, "com.hidden.app", None, ip).await,
+        project_only(hidden, "app_bundle_id")
+    );
+    assert!(db::access::remove_grant(PEER, "work").await.unwrap());
+    assert!(db::access::remove_grant(PEER, "dev").await.unwrap());
+    for (data, id) in [
+        (
+            resolve(&app, "hidden.example", "chrome", None, ip).await,
+            hidden,
+        ),
+        (resolve_app(&app, "com.open.app", None, ip).await, open),
+    ] {
+        leaks_nothing(&data, "unauthorized", &[id.to_string()]);
+    }
+}
+
+/// A Project-only target whose only Instance sleeps resolves without touching it: no Operation, no Instance write.
+#[laravel::test(app = crate::app::testing)]
+async fn a_project_only_target_never_wakes_its_sleeping_instance(app: Application) {
+    fleet().await;
+    let (project, instance) = served_instance("doze", "doze.test").await;
+    declare(project, ProjectTarget::ExternalDomain, &["doze.example"]).await;
+    declare(project, ProjectTarget::AppBundleId, &["com.doze.app"]).await;
+    idb::set_power(instance, power::ASLEEP, Utc::now())
+        .await
+        .unwrap();
+    let before = idb::get(instance).await.unwrap().unwrap();
+    for surface in SURFACES {
+        assert_eq!(
+            resolve(&app, "doze.example", surface, None, None).await,
+            project_only(project, "external_domain")
+        );
+    }
+    assert_eq!(
+        resolve_app(&app, "com.doze.app", None, None).await,
+        project_only(project, "app_bundle_id")
+    );
+    assert_eq!(idb::get(instance).await.unwrap().unwrap(), before);
+    assert_eq!(operation_count().await, 0, "no Operation started");
+}
+
+/// Without the conn extension no panel is registered: a panel capture is `unresolved`, whatever it claims.
+#[laravel::test(app = crate::app::testing)]
+async fn an_unregistered_panel_is_unresolved(app: Application) {
+    fleet().await;
+    let (project, _) = served_instance("tasks", "tasks.test").await;
+    let (code, reply) = post(
+        &app,
+        json!({"surface": "conn_panel", "panel_id": "tasks",
+            "expected_target": {"project_id": project}}),
+        None,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{reply}");
+    leaks_nothing(&reply["data"], "unresolved", &[project.to_string()]);
 }

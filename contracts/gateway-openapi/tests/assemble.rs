@@ -364,7 +364,12 @@ fn derived_schemas_agree_with_the_wire_types() {
             "WireGuardInterfaceState",
             "WireGuardPeerHealth",
             "BrokerHealth",
-            "BrokerConnectionState"
+            "BrokerConnectionState",
+            "DnsResolutionHealth",
+            "DnsProbeHealth",
+            "DnsResolverSource",
+            "DnsProbeOutcome",
+            "PrivateRouteHealth"
         ]
     );
     // A required field the Gateway writes as null keeps null in its type.
@@ -425,7 +430,12 @@ fn node_network_health_is_optional_and_shares_one_unknown_convention() {
     let doc = document();
     let schemas = &doc["components"]["schemas"];
     let node = &schemas["Node"];
-    for (field, schema_name) in [("wireguard", "WireGuardHealth"), ("broker", "BrokerHealth")] {
+    for (field, schema_name) in [
+        ("wireguard", "WireGuardHealth"),
+        ("broker", "BrokerHealth"),
+        ("dns_resolution", "DnsResolutionHealth"),
+        ("private_route", "PrivateRouteHealth"),
+    ] {
         assert!(
             !node["required"]
                 .as_array()
@@ -438,6 +448,16 @@ fn node_network_health_is_optional_and_shares_one_unknown_convention() {
             json!({"$ref": format!("#/components/schemas/{schema_name}")}),
             "Node.{field}"
         );
+        // DNS resolution holds one health reading per probe.
+        if schema_name == "DnsResolutionHealth" {
+            for side in ["private", "public"] {
+                assert_eq!(
+                    schemas[schema_name]["properties"][side]["$ref"],
+                    "#/components/schemas/DnsProbeHealth"
+                );
+            }
+            continue;
+        }
         let health = &schemas[schema_name];
         assert_eq!(
             health["properties"]["status"]["$ref"],
@@ -458,6 +478,38 @@ fn node_network_health_is_optional_and_shares_one_unknown_convention() {
         schemas["HealthStatus"]["enum"],
         json!(["ok", "failing", "unknown"])
     );
+    let probe = &schemas["DnsProbeHealth"];
+    assert_eq!(
+        probe["properties"]["status"]["$ref"],
+        "#/components/schemas/HealthStatus"
+    );
+    // The private route says whether it is verified on its own, never implied by DNS health.
+    let route = &schemas["PrivateRouteHealth"];
+    assert_eq!(route["properties"]["verified"]["type"], "boolean");
+    for key in ["name", "resolver", "observed", "intended", "verified"] {
+        assert!(
+            route["required"].as_array().unwrap().contains(&json!(key)),
+            "PrivateRouteHealth.{key}"
+        );
+    }
+    for reason in [
+        "no_resolver",
+        "resolution_failed",
+        "route_unobserved",
+        "no_intended_route",
+        "route_mismatch",
+    ] {
+        assert!(
+            schemas["HealthReason"]["oneOf"]
+                .as_array()
+                .map(|v| v.iter().any(|r| r["const"] == reason))
+                .or_else(|| schemas["HealthReason"]["enum"]
+                    .as_array()
+                    .map(|v| v.contains(&json!(reason))))
+                .unwrap_or(false),
+            "HealthReason {reason}"
+        );
+    }
     // No credential-bearing field: the broker exposes sanitized targets only.
     let broker = schemas["BrokerHealth"]["properties"].as_object().unwrap();
     assert!(

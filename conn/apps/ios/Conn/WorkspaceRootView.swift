@@ -206,7 +206,7 @@ struct WorkspaceRootView: View {
                 case let .thread(threadId, scope):
                     threadDestination(threadId: threadId, scope: scope)
                 case let .panel(id):
-                    PanelHostView(panelId: id, model: panels, store: store)
+                    PanelHostView(panelId: id, model: panels, store: store, onTaskAgent: { openTaskAgent($0) })
                 case let .newThreadDraft(projectId, title, scope, prompt):
                     if let owner = scope.isEmpty ? store : store.linked[scope] {
                     NewThreadDraftView(
@@ -401,12 +401,51 @@ struct WorkspaceRootView: View {
         navigationPath.append(.scopedPullRequest(row, scope: scope))
     }
 
+    /// Opens the native thread an authorized Tasks panel `openTaskAgent` names, pushed above the
+    /// panel so Back returns to it with its document intact. An environment this app already
+    /// holds opens at once on its own store (`scope`), never on another environment's. One it
+    /// does not hold yet takes the same path as a tapped thread link: the user's tap connects it.
+    /// Nothing here runs on a read or refresh, so a passive live-or-history check never wakes a
+    /// sleeping Instance; the panel opens retained history itself and sends no action for it.
+    private func openTaskAgent(_ handoff: TaskAgentHandoff) {
+        let held = WorkspaceRootView.linkScope(
+            for: handoff.environmentId,
+            primary: (store.environmentId, store.fleetID),
+            linked: store.linked.mapValues { (environmentId: $0.environmentId, fleetID: $0.fleetID) }
+        )
+        if let scope = held {
+            navigationPath = Self.pushing(.thread(handoff.threadId, scope: scope), onto: navigationPath)
+            return
+        }
+        pushNextLink = true
+        store.open(ThreadLink(environmentId: handoff.environmentId, threadId: handoff.threadId))
+    }
+
+    /// The scope of the store that already holds `environmentId`: `""` for the primary store, a
+    /// linked store's key, or `nil` when no store holds it.
+    static func linkScope(
+        for environmentId: String, primary: (environmentId: String?, fleetID: String?),
+        linked: [String: (environmentId: String?, fleetID: String?)]
+    ) -> String? {
+        if primary.environmentId == environmentId || primary.fleetID == environmentId { return "" }
+        if linked[environmentId] != nil { return environmentId }
+        return linked.filter { $0.value.environmentId == environmentId || $0.value.fleetID == environmentId }
+            .keys.sorted().first
+    }
+
+    /// `path` with `route` pushed on top: what is beneath, such as the panel, stays for Back.
+    static func pushing(_ route: WorkspaceRoute, onto path: [WorkspaceRoute]) -> [WorkspaceRoute] {
+        path.last == route ? path : path + [route]
+    }
+
     private func showPendingLink() {
         guard let link = store.consumePendingLink() else { return }
         showingSettings = false
         isSearching = false
         searchQuery = ""
-        selectedTab = .threads
+        // A link pushed above an open screen keeps the root tab beneath it, so Back all the way
+        // returns where the user came from (a panel's tab, for a task agent).
+        if !(pushNextLink && !navigationPath.isEmpty) { selectedTab = .threads }
         // An environment opened from a link is keyed by its id before it knows it.
         let scope = store.linked[link.environmentId] != nil
             ? link.environmentId

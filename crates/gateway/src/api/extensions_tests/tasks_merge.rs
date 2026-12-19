@@ -62,6 +62,8 @@ type ActionsRun = (&'static str, &'static str, Option<&'static str>);
 struct GitHub {
     pulls: HashMap<u64, Value>,
     queued: Vec<u64>,
+    /// Every pull request GitHub was asked to queue, in order, also one Orbit took out again.
+    enqueues: Vec<u64>,
     moved_green: bool,
     failing_ci: bool,
     /// GitHub refuses each dequeue while set.
@@ -459,6 +461,7 @@ async fn graphql(
     assert!(query.contains("enqueuePullRequest"));
     let input = &body["variables"]["input"];
     let number = pr_number(&input["pullRequestId"]);
+    github.enqueues.push(number);
     match number {
         42 => assert_eq!(input["expectedHeadOid"], HEAD),
         49 => return Json(json!({"errors":[{"message":"head changed before enqueue"}]})),

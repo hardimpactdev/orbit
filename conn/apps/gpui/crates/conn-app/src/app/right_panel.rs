@@ -3,6 +3,8 @@
 
 use std::collections::HashSet;
 
+use conn_desktop::orbit::TaskDetail;
+use conn_desktop::orbit::tasks::{PreviewRequest, TaskPreview, authorize_preview};
 use conn_state::{PanelOwner, PanelSurface, RightPanelTab, ShellState, ThreadPanel};
 use gpui_kit::{App, Context, Focusable, Window};
 
@@ -154,6 +156,86 @@ impl ConnApp {
             .update(cx, |panel, _| panel.queue_browser_url(id, url));
         self.save_thread_panels(cx);
         self.sync_preview_host(cx);
+    }
+
+    /// Opens Orbit task `task_id`'s live preview in `owner`'s Browser panel. It reads the task
+    /// from Hub again first and opens only the preview that read names, when the read still
+    /// shows `owner`'s thread as the task's and `shown` (the preview the user chose, if any) is
+    /// unchanged. A refused read, a missing or changed preview, another thread or a newer
+    /// request opens nothing: `shown` is only compared, never opened.
+    pub(crate) fn open_task_preview(
+        &mut self,
+        owner: PanelOwner,
+        task_id: i64,
+        shown: Option<TaskPreview>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let generation = self.task_previews.begin();
+        let request = match self.task_preview_request(&owner, task_id, shown) {
+            Ok(request) => request,
+            Err(error) => {
+                self.refuse_task_preview(Some(&owner), error, cx);
+                return;
+            }
+        };
+        let read = self.read_task_for_preview(task_id);
+        cx.spawn(async move |this, cx| {
+            let fresh = read.await;
+            let _ = this.update(cx, |app, cx| {
+                app.finish_task_preview(owner, &request, generation, fresh, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn finish_task_preview(
+        &mut self,
+        owner: PanelOwner,
+        request: &PreviewRequest,
+        generation: u64,
+        fresh: Result<TaskDetail, String>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !self.task_previews.is_current(generation) {
+            return;
+        }
+        // The thread may have gone, or another environment's thread taken its id, meanwhile.
+        if let Err(error) = self.task_preview_request(&owner, request.task_id, None) {
+            self.refuse_task_preview(Some(&owner), error, cx);
+            return;
+        }
+        let fresh = match fresh {
+            Ok(fresh) => fresh,
+            Err(error) => {
+                let error = format!("Could not open the task preview: {error}");
+                self.refuse_task_preview(Some(&owner), &error, cx);
+                return;
+            }
+        };
+        let authorized = authorize_preview(request, &fresh, |id| {
+            self.names_owner_environment(id, &owner)
+        });
+        match authorized {
+            Ok(preview) => {
+                self.task_previews.record(Ok(&preview.url));
+                self.open_browser_tab_for_owner(Some(&owner), preview.url, false, cx);
+            }
+            Err(refusal) => {
+                let error = format!("Could not open the task preview: {refusal}");
+                self.refuse_task_preview(Some(&owner), &error, cx);
+            }
+        }
+    }
+
+    /// Says why a task preview did not open, in the chat of `owner` when it is on screen.
+    pub(super) fn refuse_task_preview(
+        &mut self,
+        owner: Option<&PanelOwner>,
+        error: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.task_previews.record(Err(error));
+        self.show_annotation_error(owner, error.to_owned(), cx);
     }
 
     /// An agent's new Browser tab in the thread of Browser tab `from`, behind the active one, so
