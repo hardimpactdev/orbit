@@ -7,6 +7,7 @@ import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { type ActionOutcome, type ActionPrompt, TASK_ACTIONS, type TaskActionName } from "@/lib/actions";
 import { type TasksError, tasksErrorNotice } from "@/lib/board";
+import { taskFleetLink } from "@/lib/fleet";
 import {
   type AgentRow,
   type FindingRow,
@@ -108,6 +109,11 @@ export interface TaskDetailViewProps {
   onToggleSubtask: (subtaskId: number) => void;
   onOpenPullRequest: (url: string) => void;
   onOpenAgent: (open: AgentOpen) => void;
+  /**
+   * Shows Hub Instance `instanceId` in Mission Control's Fleet. Without it the Fleet row is text
+   * only; the view never offers Fleet for an Instance `taskFleetLink` does not name.
+   */
+  onOpenFleetInstance?: (instanceId: number) => void;
   actions?: TaskActionsProps;
   /**
    * The availability of the task's attempt history, read independently of the task: a slow,
@@ -281,7 +287,7 @@ function DetailBody(props: TaskDetailViewProps & { detail: TaskDetail; subtask: 
       <div className="min-h-0 w-full flex-1 overflow-x-hidden overflow-y-auto">
         {subtask ? null : (
           <div className="w-full py-[16px]" style={{ paddingInline: DETAIL_PAD_X_PX }}>
-            <KeyValues task={task} onOpenPullRequest={props.onOpenPullRequest} />
+            <KeyValues task={task} onOpenPullRequest={props.onOpenPullRequest} onOpenFleetInstance={props.onOpenFleetInstance} />
           </div>
         )}
         <TaskTabs
@@ -444,7 +450,48 @@ const REVISION_ICON: Record<"reviewed" | "merged" | "deployed" | "archived", Ico
   archived: "clock",
 };
 
-function KeyValues({ task, onOpenPullRequest }: { task: TaskDetail; onOpenPullRequest: (url: string) => void }) {
+function FleetRow({ task, onOpen }: { task: TaskDetail; onOpen?: (instanceId: number) => void }) {
+  const fleet = taskFleetLink(task);
+  const instanceId = onOpen ? fleet.instanceId : null;
+  return (
+    <MetaRow icon="server" label="Fleet">
+      <span
+        data-fleet-state={fleet.state}
+        data-record-task={fleet.recordTaskId}
+        className={`shrink-0 ${fleet.alarming ? "text-destructive-foreground" : ""}`}
+      >
+        {fleet.label}
+      </span>
+      {instanceId !== null && onOpen ? (
+        <button
+          type="button"
+          data-fleet-instance={instanceId}
+          aria-label={`Show instance #${instanceId} in Fleet`}
+          title={fleet.note}
+          onClick={() => onOpen(instanceId)}
+          className="-ml-1 flex min-w-0 cursor-pointer items-center gap-1.5 rounded px-1 text-muted-foreground hover:bg-shell-highlight"
+        >
+          <span className="min-w-0 truncate">Show in Fleet</span>
+          <span className="shrink-0">#{instanceId}</span>
+        </button>
+      ) : (
+        <span className="min-w-0 text-muted-foreground [overflow-wrap:anywhere]" aria-label="Fleet record">
+          {fleet.note}
+        </span>
+      )}
+    </MetaRow>
+  );
+}
+
+function KeyValues({
+  task,
+  onOpenPullRequest,
+  onOpenFleetInstance,
+}: {
+  task: TaskDetail;
+  onOpenPullRequest: (url: string) => void;
+  onOpenFleetInstance?: (instanceId: number) => void;
+}) {
   const usage = taskUsage(task.metrics);
   const status = taskDisplayStatus(task);
   const workspace = task.workspace;
@@ -470,6 +517,7 @@ function KeyValues({ task, onOpenPullRequest }: { task: TaskDetail; onOpenPullRe
           {workspaceRow.state}
         </span>
       </MetaRow>
+      <FleetRow task={task} onOpen={onOpenFleetInstance} />
       {evidence ? (
         <MetaRow icon="adjust" label="Instance">
           <span className="min-w-0 truncate text-muted-foreground" aria-label="Hub instance evidence">

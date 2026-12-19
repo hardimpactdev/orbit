@@ -787,10 +787,15 @@ pub(crate) async fn request(host: Arc<dyn Host>, id: i64) -> HostResult<Response
 
 /// A signed GitHub event or the merge queue's periodic reconciliation that names, or may concern, the task's pull request
 /// `number`. Refusals change nothing. An unknown mergeability starts nothing: the next event or reconciliation tick
-/// reads the pull request again.
-pub(crate) async fn event(host: Arc<dyn Host>, id: i64, number: u64) -> HostResult<ConflictCheck> {
+/// reads the pull request again. `mergeable` is what the caller just read: only a conflict there costs another read.
+pub(crate) async fn event(
+    host: Arc<dyn Host>,
+    id: i64,
+    number: u64,
+    mergeable: Option<bool>,
+) -> HostResult<ConflictCheck> {
     // `check` lets go of the task lock before it answers.
-    Ok(match check(host, id, number).await? {
+    Ok(match check(host, id, number, mergeable).await? {
         Ok(check) => check,
         Err(live) => {
             tracing::debug!(
@@ -811,6 +816,7 @@ async fn check(
     host: Arc<dyn Host>,
     id: i64,
     number: u64,
+    mergeable: Option<bool>,
 ) -> HostResult<Result<ConflictCheck, LivePullRequest>> {
     let lock = host.lock(SLUG, &id.to_string()).await?;
     if !host.extension_enabled(SLUG).await? {
@@ -830,6 +836,10 @@ async fn check(
         } else {
             ConflictCheck::None
         }));
+    }
+    // A clean or unknown mergeability starts no round: the live read would answer the same.
+    if mergeable != Some(false) {
+        return Ok(Ok(ConflictCheck::None));
     }
     let plan = match admissible(&*host, &task, Some(number)).await {
         Ok(Ok(plan)) => plan,

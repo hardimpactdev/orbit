@@ -447,11 +447,13 @@ class Regressions(Mutations):
         self.add(BRIDGE, (self.tmp / BRIDGE).read_text() +
                  "export async function orbitGatewayPost(bridge: ConnPanelBridgeConfig, url: string) {\n"
                  "  return fetch(`${bridge.url}/api/send`, { method: \"POST\", body: JSON.stringify({ method: \"POST\", url }) });\n}\n")
+        # Derived, so edits above the insights read in App.tsx do not move a hard-coded line.
+        site = line_of(APP, "await orbitGatewaySend(activeBridge, \"GET\", `${ORBIT_BASE}/task-insights")
         self.edit(APP, "await orbitGatewaySend(activeBridge, \"GET\", `${ORBIT_BASE}/task-insights",
                   "await orbitGatewayPost(activeBridge, `${ORBIT_BASE}/task-insights")
         self.assertEqual(problems(self.tmp), [
             f"stale caller row: GET /api/v1/task-insights (tasks panel (Hub registry)) not found in {APP}",
-            f"undocumented Gateway call: ? /api/v1/task-insights via orbitGatewayPost at {APP}:192",
+            f"undocumented Gateway call: ? /api/v1/task-insights via orbitGatewayPost at {APP}:{site}",
             f"boundary changed: the tasks panel has one Gateway send ({BRIDGE}) "
             "matches 2 times, not 1; review the calls it lets through and update callers.json"])
 
@@ -486,6 +488,11 @@ class Regressions(Mutations):
                             for f in found), found)
 
     def test_a_wrapped_post_with_a_raised_count(self):
+        # Lines derived from the checked-in App.tsx: the join, the planted wrapper's send (after
+        # the 4 planted lines' first), and the planted cancel below the 4 planted lines.
+        join = line_of(APP, "return orbitGatewaySend(bridge, method, `${ORBIT_BASE}${path}`, body);")
+        wrapper = line_of(APP, "/** A Gateway read below `/api/v1` as JSON") + 1
+        cancel = line_of(APP, "    // Reads only: opening a task wakes nothing.") + 4 + 1
         self.edit(APP, "/** A Gateway read below `/api/v1` as JSON",
                   "function gatewayPost(bridge: ConnPanelBridgeConfig, path: string) {\n"
                   "  return orbitGatewayPost(bridge, `${ORBIT_BASE}${path}`);\n}\n\n"
@@ -496,9 +503,9 @@ class Regressions(Mutations):
         self.json_row(APP, "/api/v1/{}", count=2)
         # The join's row names its function, so a second `?` join elsewhere is not covered by it.
         self.assertEqual(problems(self.tmp), [
-            f"{APP} has 1 relative sites ? /api/v1/{{}} (lines 74), its row names 2: document the new one",
-            f"undocumented Gateway call: ? /api/v1/{{}} via orbitGatewayPost at {APP}:83",
-            f"undocumented Gateway call: ? /api/v1/tasks/{{}}/cancel via gatewayPost at {APP}:237"])
+            f"{APP} has 1 relative sites ? /api/v1/{{}} (lines {join}), its row names 2: document the new one",
+            f"undocumented Gateway call: ? /api/v1/{{}} via orbitGatewayPost at {APP}:{wrapper}",
+            f"undocumented Gateway call: ? /api/v1/tasks/{{}}/cancel via gatewayPost at {APP}:{cancel}"])
 
     def test_curl_methods_in_the_registration_shell(self):
         self.edit(REGISTER, '--data-binary @- "$gateway/api/v1/conn/environments")',
