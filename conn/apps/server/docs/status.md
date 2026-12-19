@@ -478,6 +478,35 @@ package, nested repository and independent worktree threads on a real engine, an
 unverifiable folder matched by its path. The existing `checkout_guard::`, Files and VCS tests
 stay green. PR link sync and read filters are part 2.
 
+## Pull request links and reads without a project row (Phase 7D-8b part 2, 2026-12-19)
+
+The pull request link sweep now tells bound folders apart and never borrows a repository. A
+local folder or its Git remotes never grant GitHub credentials or repository access. Only the
+thread's registered project does.
+
+- A bound thread's branch group (`BranchGroup`) is keyed by its folder too. Two folders with
+  the same project, branch and files are two lookups. Unbound keys are unchanged.
+- A bound thread's branch lookup reads its own folder after `directory::bound_folder`. It
+  never falls back to the project's checkout. The folder's Git remotes must name the
+  project's repository on the project's host. A moved folder, a symlink swapped in, a plain
+  folder or a checkout of another repository is not looked up, and its saved pull request stays.
+- The branch write (`thread.pull-request.sync`) names the folder it read in
+  `expected.folderPath`, an optional contract field. The engine refuses the write when the
+  thread's binding differs, as a change of the thread.
+- A thread whose project has no row is not looked up, and its links are not read. Before, a
+  link read fell back to another project on the same host (`Panel::resolve`). Now the link
+  waits on the slow cadence, as for a host this server cannot read. Legacy projects keep their
+  host fallback.
+- Linked threads, older settled pages, counts, search and the archived shell read the thread
+  records and their stored `projectId`, not project rows. Explicit `projectIds` filters keep
+  working for a project with no row.
+
+Proof: `cargo test -p conn-pull-requests rowless_pr_links_` (two folders with one branch, no
+borrowed repository, unauthorized and retargeted folders, linked threads live and archived)
+and `cargo test -p conn-engine rowless_pr_links_` (a write for another folder refused; paging,
+cursor, counts, search and archived reads without a project row). The existing
+`link_sync::`, `directory_binding::`, `older_settled` and link sweep tests stay green.
+
 ## Launch in an existing folder on by default (Phase 2G-8, 2026-12-18)
 
 Station now launches threads in an existing folder. `EngineConfig::new` sets `folder_launch` to
