@@ -223,6 +223,9 @@ pub struct OrbitFleetNode {
     pub online: bool,
     #[serde(default)]
     pub version: Option<String>,
+    /// Operating system reported by the Gateway (`"macos"`, `"linux"`, `"ipados"`).
+    #[serde(default)]
+    pub platform: Option<String>,
     #[serde(default)]
     roles: Vec<NodeRole>,
 }
@@ -439,6 +442,61 @@ impl OrbitFleet {
             .iter()
             .chain(self.instances.iter())
             .find(|t| t.url.trim_end_matches('/') == needle)
+    }
+
+    /// Platform reported by the Gateway registry for `node_name` (`"macos"`, `"linux"`, ...).
+    #[must_use]
+    pub fn node_platform(&self, node_name: &str) -> Option<&str> {
+        self.registry_nodes
+            .iter()
+            .find(|node| node.name.eq_ignore_ascii_case(node_name))
+            .and_then(|node| node.platform.as_deref())
+    }
+
+    /// True when `node_name` is a granted host Node in [`Self::nodes`]. The Gateway's
+    /// `GET /api/v1/nodes` populates `conn` only for nodes this device has an Orbit grant to
+    /// (or itself), so [`Self::nodes`] is the set of granted host nodes in Commander's fleet.
+    #[must_use]
+    pub fn has_granted_node(&self, node_name: &str) -> bool {
+        self.nodes.iter().any(|node| {
+            node.node_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case(node_name))
+        })
+    }
+
+    /// Awake registered Instances that may serve a Mac VM screen: hosted on a granted node in
+    /// [`Self::nodes`], narrowed to `platform == "macos"` whenever [`Self::registry_nodes`]
+    /// exposes node platform data. Never includes sleeping Instances.
+    #[must_use]
+    pub fn screen_discovery_instances(&self) -> Vec<&OrbitServerTarget> {
+        let has_platform_info = self
+            .registry_nodes
+            .iter()
+            .any(|node| node.platform.is_some());
+        self.instances
+            .iter()
+            .filter(|target| {
+                if !target.is_instance()
+                    || target.cleanup_pending
+                    || target.status != OrbitTargetStatus::Registered
+                    || !target.is_awake()
+                {
+                    return false;
+                }
+                let Some(node_name) = target.node_name() else {
+                    return false;
+                };
+                if !self.has_granted_node(node_name) {
+                    return false;
+                }
+                if has_platform_info {
+                    self.node_platform(node_name)
+                        .is_some_and(|platform| platform.eq_ignore_ascii_case("macos"))
+                } else {
+                    true
+                }
+            })
+            .collect()
     }
 
     /// Number of running Instances.
@@ -1565,6 +1623,97 @@ mod tests {
             fleet
                 .find_by_server_id("env-inst-42")
                 .is_some_and(|t| t.is_instance())
+        );
+    }
+
+    #[tokio::test]
+    async fn screen_discovery_instances_picks_awake_instances_on_granted_macos_nodes() {
+        let transport = MockGateway::new(|request| {
+            let data = match request.path.as_str() {
+                "/nodes" => serde_json::json!([
+                    {
+                        "name": "studio",
+                        "host": "10.44.0.18",
+                        "wireguard_ip": "10.44.0.18",
+                        "online": true,
+                        "platform": "macos",
+                        "roles": [],
+                        "conn": {
+                            "environment_id": "env-studio",
+                            "label": "studio",
+                            "url": "http://10.44.0.18:3773",
+                            "is_primary_agent": false
+                        }
+                    },
+                    {
+                        "name": "ungranted-mac",
+                        "host": "10.44.0.19",
+                        "wireguard_ip": "10.44.0.19",
+                        "online": true,
+                        "platform": "macos",
+                        "roles": [],
+                        "conn": null
+                    },
+                    {
+                        "name": "beast",
+                        "host": "10.44.0.7",
+                        "wireguard_ip": "10.44.0.7",
+                        "online": true,
+                        "platform": "linux",
+                        "roles": [],
+                        "conn": {
+                            "environment_id": "env-beast",
+                            "label": "beast",
+                            "url": "http://10.44.0.7:3773",
+                            "is_primary_agent": false
+                        }
+                    }
+                ]),
+                "/instances" => serde_json::json!([
+                    {
+                        "id": 538, "project_id": 7, "project": "orbit", "node": "studio",
+                        "name": "task-538", "status": "active", "power": "awake",
+                        "conn": {"environment_id": "env-mac-awake", "url": "http://10.44.0.18:3801"}
+                    },
+                    {
+                        "id": 539, "project_id": 7, "project": "orbit", "node": "studio",
+                        "name": "task-539", "status": "active", "power": "asleep",
+                        "conn": {"environment_id": "env-mac-asleep", "url": "http://10.44.0.18:3802"}
+                    },
+                    {
+                        "id": 540, "project_id": 7, "project": "orbit", "node": "ungranted-mac",
+                        "name": "task-540", "status": "active", "power": "awake",
+                        "conn": {"environment_id": "env-ungranted", "url": "http://10.44.0.19:3801"}
+                    },
+                    {
+                        "id": 541, "project_id": 7, "project": "orbit", "node": "beast",
+                        "name": "task-541", "status": "active", "power": "awake",
+                        "conn": {"environment_id": "env-linux-awake", "url": "http://10.44.0.7:3801"}
+                    }
+                ]),
+                "/projects" => serde_json::json!([{"id": 7, "name": "Orbit"}]),
+                other => panic!("unexpected path: {other}"),
+            };
+            Ok(GatewayResponse {
+                status: 200,
+                body: serde_json::json!({"data": data}).to_string(),
+            })
+        });
+        let fleet = OrbitFleetClient::new(transport)
+            .list_fleet(None)
+            .await
+            .expect("fleet");
+        assert_eq!(fleet.node_platform("studio"), Some("macos"));
+        assert_eq!(fleet.node_platform("beast"), Some("linux"));
+        let discovered: Vec<&str> = fleet
+            .screen_discovery_instances()
+            .into_iter()
+            .map(|t| t.server_id.as_str())
+            .collect();
+        assert_eq!(
+            discovered,
+            vec!["env-mac-awake"],
+            "only awake instances on granted macOS nodes"
         );
     }
 

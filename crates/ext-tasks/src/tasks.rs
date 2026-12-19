@@ -16,6 +16,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::brief::{self, SubtaskBrief};
+use crate::brief_review;
 use crate::deliverable::{Deliverable, Errors};
 use crate::lifecycle::{self, End};
 use crate::model::{SubtaskStatus, TaskMode, TaskStatus};
@@ -147,12 +148,22 @@ async fn task_view(r: &Row, reader: Option<Reader<'_>>) -> Result<Value, Refusal
             "position": queued,
         })
     });
+    let review = brief_review::state(r.id).await?;
     let readiness = if status == TaskStatus::Backlog {
-        Some(brief::readiness(
+        let mut readiness = brief::readiness(
             &r.brief,
             r.deliverables.as_deref(),
             &contract_subtasks(&subtasks)?,
-        ))
+        );
+        // The move to `todo` checks the approval of the current brief version last, after the brief contract.
+        if !review.approved() {
+            readiness.issues.push(brief::Issue {
+                code: brief_review::REQUIRED,
+                message: brief_review::required(r.id, &review).message,
+            });
+            readiness.ready = false;
+        }
+        Some(readiness)
     } else {
         None
     };
@@ -189,6 +200,7 @@ async fn task_view(r: &Row, reader: Option<Reader<'_>>) -> Result<Value, Refusal
         "deliverables": r.deliverables,
         "subtasks": subtasks.iter().map(subtask_view).collect::<Vec<_>>(),
         "todo_readiness": readiness,
+        "brief_review": brief_review::view(&review),
         "ready_at": time(r.ready_at),
         "started_at": time(r.started_at),
         "ended_at": time(r.ended_at),
@@ -685,6 +697,7 @@ pub(crate) async fn create(body: &Value) -> Result<Value, Refusal> {
             runner,
             deliverables: own,
             subtasks: subtasks.unwrap_or_default(),
+            approved_by: None,
         })
         .await?;
         show(id).await
@@ -703,6 +716,8 @@ struct NewTaskGroup {
     runner: Option<Runner>,
     deliverables: Option<Vec<Deliverable>>,
     subtasks: Vec<NewSubtask>,
+    /// The system reviewer whose approval of version 1 of the brief is recorded with the group.
+    approved_by: Option<&'static str>,
 }
 
 pub(crate) async fn create_ready(
@@ -733,6 +748,8 @@ pub(crate) async fn create_ready(
             description: draft.review.into(),
         }]),
         subtasks: Vec::new(),
+        // The Gateway authored this brief, so its own version is approved with it; any later edit needs a review.
+        approved_by: Some(brief_review::CREATE_READY),
     })
     .await
 }
@@ -750,6 +767,7 @@ async fn create_group(group: NewTaskGroup) -> Result<i64, Refusal> {
         runner,
         deliverables,
         subtasks,
+        approved_by,
     } = group;
     let project = store::project(project_id)
         .await?
@@ -811,6 +829,10 @@ async fn create_group(group: NewTaskGroup) -> Result<i64, Refusal> {
             now,
         )
         .await?;
+    }
+    let version = brief_review::record(id, now).await?;
+    if let Some(reviewer) = approved_by {
+        brief_review::approve(id, version, reviewer, now).await?;
     }
     if status == TaskStatus::Todo {
         lifecycle::enter_todo(&find(id).await?).await?;
@@ -964,6 +986,7 @@ async fn create_subtask(map: &Map<String, Value>) -> Result<Value, Refusal> {
             now,
         )
         .await?;
+        brief_review::record(parent.id, now).await?;
         publish(UPDATED, parent.id).await?;
         show(id).await
     })
@@ -1107,12 +1130,13 @@ pub(crate) async fn update(id: i64, body: &Value) -> Result<Value, Refusal> {
             Some(parent) => update_subtask(find(parent).await?, row, changes).await?,
         };
         publish(UPDATED, task).await?;
-        Ok(updated)
+        show(updated).await
     })
     .await
 }
 
-async fn update_task(mut task: Row, c: Changes) -> Result<Value, Refusal> {
+/// Applies `c` to a task and answers its id.
+async fn update_task(mut task: Row, c: Changes) -> Result<i64, Refusal> {
     let current = status_of(&task)?;
     if current == TaskStatus::Todo && store::task_instance(task.id).await?.is_some() {
         return Err(Refusal::conflict(
@@ -1202,13 +1226,16 @@ async fn update_task(mut task: Row, c: Changes) -> Result<Value, Refusal> {
         }
     }
     store::save(&task, now).await?;
+    // A material change makes a new brief version, which no earlier verdict covers, before the task can queue.
+    brief_review::record(task.id, now).await?;
     if current == TaskStatus::Backlog && status_of(&task)? == TaskStatus::Todo {
         lifecycle::enter_todo(&task).await?;
     }
-    show(task.id).await
+    Ok(task.id)
 }
 
-async fn update_subtask(task: Row, mut subtask: Row, c: Changes) -> Result<Value, Refusal> {
+/// Applies `c` to a subtask of `task` and answers the subtask's id.
+async fn update_subtask(task: Row, mut subtask: Row, c: Changes) -> Result<i64, Refusal> {
     let task_status = status_of(&task)?;
     let status = subtask_status_of(&subtask)?;
     let backlog = task_status == TaskStatus::Backlog;
@@ -1276,7 +1303,9 @@ async fn update_subtask(task: Row, mut subtask: Row, c: Changes) -> Result<Value
         ids.insert(at, subtask.id);
         store::assign_positions(task.id, &ids, now).await?;
     }
-    show(subtask.id).await
+    // A subtask is part of its task's brief: changing it makes a new version of the task's brief.
+    brief_review::record(task.id, now).await?;
+    Ok(subtask.id)
 }
 
 // ---- destroy ----
@@ -1303,7 +1332,9 @@ pub(crate) async fn destroy(id: i64) -> Result<Value, Refusal> {
             .iter()
             .map(|s| s.id)
             .collect();
-        store::assign_positions(task.id, &ids, Utc::now()).await?;
+        let now = Utc::now();
+        store::assign_positions(task.id, &ids, now).await?;
+        brief_review::record(task.id, now).await?;
         publish(UPDATED, task.id).await?;
         Ok(gone)
     })

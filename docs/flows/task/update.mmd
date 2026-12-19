@@ -39,8 +39,9 @@ sequenceDiagram
       %%> - proof: a `command` deliverable on the task, or on every open subtask, unless the task brief has a `Proof` section with a list item (`422 tasks.command_deliverable_required`)
       %%> - `todo_readiness` on a `backlog` task runs the same checks, so `ready: true` means this move passes
       %%> - the task can start: an interactive task needs a macOS runner or a web-serving Project (`422 tasks.macos_runner_required`); a runner on an unknown or non-macOS node, or in a Project without a `default_branch`, is refused (`422 validation.failed`). An offline runner node is no refusal here
-      alt contract not met, or the task cannot start
-        G--xC: Error reply<br/>422 · issues · required_template
+      %%> - brief review, checked last: the latest verdict on the task's current brief version is `approved` (`409 tasks.brief_review_required`, `details.version` and `details.state`; see `task/brief-review`). An edit in the same request records a new version first, so an edit and a move together are always refused and the edit rolls back; a task created in `todo` is refused the same way. `todo_readiness` lists this issue last
+      alt contract not met, the task cannot start, or its brief version is not approved
+        G--xC: Error reply<br/>409 · 422 · issues · required_template
       else contract met
         G->>D: Save the task in todo and queue its start<br/>ready_at on the first move · start_requested_at · task.updated
         %%> What it does:
@@ -49,9 +50,10 @@ sequenceDiagram
         G-->>C: 200 OK<br/>task · status todo
       end
     else todo to backlog, or an edit
-      G->>D: Save the task<br/>ready_at kept · task.updated
+      G->>D: Save the task<br/>ready_at kept · next brief version · task.updated
       %%> What it does:
       %%> - moving back to `backlog` keeps the first `ready_at`; `todo_readiness` shows again
+      %%> - a change to the task's `title`, `brief` or own `deliverables` records the next immutable brief version in the same transaction; no earlier verdict covers it, so `brief_review.state` is `pending` until a reviewer approves it. A change that leaves them as they were records none
       G-->>C: 200 OK<br/>task
     end
   else a subtask
@@ -64,7 +66,9 @@ sequenceDiagram
     alt refused
       G--xC: Error reply<br/>409 · 422
     else accepted
-      G->>D: Save the subtask and renumber its siblings<br/>task.updated on the task
+      G->>D: Save the subtask and renumber its siblings<br/>next brief version of the task · task.updated on the task
+      %%> What it does:
+      %%> - a subtask is part of its task's brief: a change to its `title`, `brief`, `deliverables` or `position` records the task's next brief version in the same transaction, as adding (`task:create` with `parent_id`) and deleting (`task:destroy`) a subtask do. A `todo` task whose start is queued then fails that start at its dispatch boundary (`409 tasks.brief_review_required`, see `task/start`); a running task's recovery goes on
       G-->>C: 200 OK<br/>subtask
     end
   end

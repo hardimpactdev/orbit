@@ -1067,53 +1067,6 @@ textarea::placeholder {
     ui-monospace,
     monospace;
 }
-.pr-detail-patch-inner {
-  min-width: 100%;
-  width: max-content;
-}
-.pr-detail-line {
-  display: grid;
-  grid-template-columns: var(--pr-ln, 3ch) var(--pr-ln, 3ch) 2ch minmax(0, 1fr);
-}
-.pr-detail-line > span {
-  text-align: center;
-  color: var(--pr-muted);
-  user-select: none;
-}
-.pr-detail-line code {
-  font: inherit;
-  white-space: pre;
-  padding-right: var(--pr-detail-pad-x);
-}
-.pr-detail-line[data-change="+"] {
-  background: color-mix(in srgb, var(--pr-added) 11%, transparent);
-}
-.pr-detail-line[data-change="-"] {
-  background: color-mix(in srgb, var(--pr-removed) 13%, transparent);
-}
-.pr-detail-hunk {
-  padding: 2px var(--pr-detail-pad-x);
-  color: var(--pr-muted);
-  background: color-mix(in srgb, var(--info) 8%, transparent);
-  white-space: pre;
-}
-.pr-detail-patch[data-wrap="true"] .pr-detail-patch-inner {
-  width: 100%;
-}
-.pr-detail-patch[data-wrap="true"] code,
-.pr-detail-patch[data-wrap="true"] .pr-detail-hunk {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-.pr-detail-patch .hljs-keyword {
-  color: light-dark(#844e96, #cda4d6);
-}
-.pr-detail-patch .hljs-string {
-  color: var(--pr-added);
-}
-.pr-detail-patch .hljs-title {
-  color: light-dark(#306a99, #8dbbd6);
-}
 .pr-detail-patch-note {
   display: grid;
   justify-items: center;
@@ -1589,30 +1542,6 @@ input.pr-field {
   color: var(--pr-muted);
   font-size: 12px;
 }
-.pr-review-panel {
-  display: grid;
-  gap: 8px;
-  padding: 12px var(--pr-detail-pad-x);
-  border-bottom: 1px solid var(--pr-line);
-}
-.pr-segmented {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.pr-segmented button {
-  height: 28px;
-  padding: 0 12px;
-  border: 1px solid var(--pr-line);
-  border-radius: 999px;
-  color: var(--pr-muted);
-  font-size: 12px;
-  text-transform: capitalize;
-}
-.pr-segmented button[aria-pressed="true"] {
-  color: var(--pr-ink);
-  background: var(--pr-selected);
-}
 .pr-thread-head {
   display: flex;
   align-items: center;
@@ -1660,19 +1589,6 @@ input.pr-field {
 }
 .pr-thread-comment > strong {
   font-weight: 600;
-}
-.pr-thread-reply {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 10px;
-}
-.pr-thread-reply .tool {
-  width: 32px;
-  height: 32px;
-  border: 1px solid var(--pr-line);
-  border-radius: 50%;
-  background: var(--pr-raised);
 }
 .pr-inline-threads {
   display: grid;
@@ -2013,15 +1929,5 @@ input.pr-field {
     overflow-x: auto;
     overscroll-behavior-x: contain;
     touch-action: pan-x pan-y;
-  }
-  .pr-detail-line code {
-    padding-right: 12px;
-  }
-  /* Review threads inside a wide diff stay on screen while the code scrolls sideways. */
-  .pr-inline-threads {
-    position: sticky;
-    left: 0;
-    box-sizing: border-box;
-    width: calc(100vw - env(safe-area-inset-left) - env(safe-area-inset-right));
   }
 }

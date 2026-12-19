@@ -16,7 +16,7 @@ use orbit_proto::instance::{INSTANCE_ROLLBACK_DESTROY_FAILED, INSTANCE_VM_LIMIT_
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    SLUG, check,
+    SLUG, brief_review, check,
     model::{AttentionReason, TaskStatus},
     publish, queue, runner,
     store::{self, Admission, Row},
@@ -222,10 +222,15 @@ async fn group(id: i64) -> HostResult<Row> {
     Ok(task)
 }
 
+/// Admits a start, or a retry of one, of `task`. A `todo` task's first turn runs only under an approval of its current
+/// brief version ([`brief_review::require`]), checked inside every attempt's transaction; a task already `running` or
+/// `reviewing` on its Instance keeps its recovery whatever its brief review says.
 pub(crate) async fn check_start(task: &Row, instance: Option<i64>) -> HostResult<()> {
     let status = tasks::status_of(task)?;
-    if status == TaskStatus::Todo
-        || (matches!(status, TaskStatus::Running | TaskStatus::Reviewing) && instance.is_some())
+    if status == TaskStatus::Todo {
+        return brief_review::require(task.id).await;
+    }
+    if (matches!(status, TaskStatus::Running | TaskStatus::Reviewing) && instance.is_some())
         // A step whose task instance could not be woken: the start wakes it again and resumes the step.
         || (status == TaskStatus::WaitingForReview && instance.is_some() && wake::flagged(task))
     {
@@ -346,6 +351,8 @@ pub(crate) async fn enter_todo(task: &Row) -> HostResult<()> {
         .map_err(crate::database_error)?
         .into();
     check_startable(&*host, task).await?;
+    // Only an approved brief version enters the start queue; a later edit makes a version the start does not run.
+    brief_review::require(task.id).await?;
     queue_start(task.id).await?;
     let id = task.id;
     laravel::db::after_commit(move || async move {
@@ -404,6 +411,10 @@ pub(crate) async fn queue_unqueued(host: &dyn Host) -> HostResult<()> {
             let Some(row) = store::get(task).await? else {
                 continue;
             };
+            // A `todo` task whose current brief version is not approved waits for its review, unqueued and unflagged.
+            if !brief_review::state(task).await?.approved() {
+                continue;
+            }
             match check_startable(host, &row).await {
                 Ok(()) => queue_start(task).await?,
                 Err(refusal) if refusal.status < 500 => {
@@ -1199,8 +1210,13 @@ async fn provision(
 
 /// Binds the ready copy to the task and saves the implementer's first turn, pending, in one transaction: a restart
 /// after it commits resends that turn, and one before it leaves the start requested, so it runs again.
+///
+/// This is the durable dispatch boundary: inside the same transaction it checks again that the task is still `todo`
+/// with an approval of its current brief version ([`check_start`]). An edit that committed while the copy was being
+/// made leaves the task unbound with no first turn saved, and the attempt fails with `tasks.brief_review_required`.
 pub(crate) async fn bind(id: i64, instance: i64, applied: &str) -> HostResult<()> {
     tasks::transaction(async {
+        check_start(&tasks::find(id).await?, None).await?;
         store::provisioned(id, instance, Utc::now()).await?;
         store::set_applied_policy(id, Some(applied)).await?;
         clear_start_failed(id).await?;

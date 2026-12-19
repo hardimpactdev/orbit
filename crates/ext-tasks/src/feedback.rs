@@ -119,5 +119,14 @@ pub(crate) async fn append(group: &Row, source: &str, title: &str, brief: &str) 
     .statement()
     .await
     .map_err(database_error)?;
+    // The fix-up is part of the task's brief, so it makes a new version. The Gateway wrote it, so the version keeps the
+    // approval of the one before; an unreviewed edit before it stays unreviewed.
+    let reviewed = crate::brief_review::state(group.id).await?.approved();
+    let now = Utc::now();
+    let version = crate::brief_review::record(group.id, now).await?;
+    if reviewed {
+        crate::brief_review::approve(group.id, version, crate::brief_review::GITHUB_FEEDBACK, now)
+            .await?;
+    }
     crate::tasks::find(id).await
 }

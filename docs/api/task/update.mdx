@@ -19,6 +19,7 @@ curl -s -X PATCH "$GATEWAY/api/v1/tasks/1" \
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **Fields**: A task takes `title`, `brief`, `status`, `mode`, its own `deliverables` and `runner`. A subtask takes `title`, `brief`, `deliverables` and `position`. The whole update is one transaction, so a refusal changes nothing.
 - **Backlog and todo**: `title`, `brief` and `mode` change only in `backlog`. `status` moves only between `backlog` and `todo`; [`task:start`](/api/task/start), [`task:cancel`](/api/task/cancel) and the task's pull request move it from there. Moving to `todo` checks the todo brief contract, the same checks `todo_readiness` shows on a `backlog` task, and records `ready_at` the first time. It also starts the task: the move is refused when the task cannot start (see [entering `todo`](/api/task/start#behavior)), and once it commits, the Gateway runs `tasks.provision` for it.
+- **Brief review**: Every change to a task's `title`, `brief` or own `deliverables`, or to a subtask, records a new brief version, and moving to `todo` needs an approval of the current version from [`task:brief-review`](/api/task/brief-review) (`409 tasks.brief_review_required`). It is checked after the todo brief contract and listed last in `todo_readiness`. An edit and the move in one request are always refused, so edit, have the new version approved, then move.
 - **Todo brief contract**: The task has deliverables of its own, or at least two subtasks that each have deliverables. Its brief has `Problem`, `Expected outcome` and `Guardrails` sections, each subtask brief has a `Slice` section, and a `command` deliverable proves the work unless the task brief has a `Proof` section. A refusal names each issue and returns the required brief template.
 - **Started tasks**: A `todo` task has reserved its Instance as it entered `todo`, so it takes no change (`409 tasks.provisioning`) and does not move back to `backlog`. Cancel it instead. The task's own `deliverables` and `runner` change only in `backlog` or `todo`.
 - **Subtasks**: While the task is in `backlog`, a subtask changes freely. After that, only a subtask still in `todo` changes, under the todo brief contract, and it moves only within the tail of subtasks that have not started.
@@ -39,6 +40,7 @@ curl -s -X PATCH "$GATEWAY/api/v1/tasks/1" \
 | `409` | `tasks.not_in_backlog` | The change is allowed only while the task is in `backlog`. |
 | `409` | `tasks.deliverables_locked` | The task has subtasks, has started, or the subtask has started. |
 | `409` | `tasks.runner_locked` | The runner changes only in `backlog` or `todo`. |
+| `409` | `tasks.brief_review_required` | Moving to `todo` found no approval of the current brief version. |
 | `422` | `validation_failed`, `validation.failed` | Unknown or invalid field, or an invalid runner. |
 | `422` | `tasks.update_required` | The body holds no change. |
 | `422` | `tasks.status_move_refused` | `task:update` moves a task only between `backlog` and `todo`. |
