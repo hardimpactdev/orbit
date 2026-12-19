@@ -436,7 +436,7 @@ class Regressions(Mutations):
                   "await orbitGatewayPost(activeBridge, `${ORBIT_BASE}/task-insights")
         self.assertEqual(problems(self.tmp), [
             f"stale caller row: GET /api/v1/task-insights (tasks panel (bundled)) not found in {APP}",
-            f"undocumented Gateway call: ? /api/v1/task-insights via orbitGatewayPost at {APP}:154",
+            f"undocumented Gateway call: ? /api/v1/task-insights via orbitGatewayPost at {APP}:153",
             f"boundary changed: the tasks panel has one Gateway send, and it is a GET ({BRIDGE}) "
             "matches 2 times, not 1; review the calls it lets through and update callers.json"])
 
@@ -445,13 +445,14 @@ class Regressions(Mutations):
                   "function gatewayPost(bridge: ConnPanelBridgeConfig, path: string) {\n"
                   "  return orbitGatewayPost(bridge, `${ORBIT_BASE}${path}`);\n}\n\n"
                   "/** A Gateway read below `/api/v1` as JSON")
-        self.edit(APP, "    let res: GatewayAnswer;\n",
-                  "    let res: GatewayAnswer;\n    await gatewayPost(activeBridge, `/tasks/${taskId}/cancel`);\n")
+        self.edit(APP, "    // Reads only: opening a task wakes nothing.\n",
+                  "    // Reads only: opening a task wakes nothing.\n"
+                  "    await gatewayPost(activeBridge, `/tasks/${taskId}/cancel`);\n")
         self.json_row(APP, "/api/v1/{}", count=2)
         self.assertEqual(problems(self.tmp), [
-            f"{APP} has 1 relative sites GET /api/v1/{{}} (lines 53), its row names 2: document the new one",
-            f"undocumented Gateway call: ? /api/v1/{{}} via orbitGatewayPost at {APP}:57",
-            f"undocumented Gateway call: ? /api/v1/tasks/{{}}/cancel via gatewayPost at {APP}:195"])
+            f"{APP} has 1 relative sites GET /api/v1/{{}} (lines 52), its row names 2: document the new one",
+            f"undocumented Gateway call: ? /api/v1/{{}} via orbitGatewayPost at {APP}:56",
+            f"undocumented Gateway call: ? /api/v1/tasks/{{}}/cancel via gatewayPost at {APP}:194"])
 
     def test_curl_methods_in_the_registration_shell(self):
         self.edit(REGISTER, '--data-binary @- "$gateway/api/v1/conn/environments")',
