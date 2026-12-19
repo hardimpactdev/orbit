@@ -77,15 +77,16 @@ pub use panels::{
     OrbitPanelDescriptor, OrbitPanelPlatform, OrbitPanelTool, decode_panels, panel_to_wire,
 };
 pub use profile::{
-    APPEARANCE_SECTION, DESKTOP_DEVICE_SECTION, MAX_PROFILE_PANELS, OrbitNode, OrbitProfile,
-    OrbitProfileClient, OrbitProfileSettings, OrbitSyncPrefs, OrbitWorkspace, PANELS_SECTION,
-    PROFILE_SCHEMA_VERSION, PanelDriver, PanelItem, ProfileAppearance, ProfileAppearanceMode,
-    ProfileCustomTheme, ProfileDeviceSection, ProfileError, ProfilePanelEdit, ProfilePanelRow,
-    ProfilePanelsSection, ProfileResult, ProfileThemeAppearance, ProfileThemeSlot,
-    ProfileThemeSlots, SectionMeta, SectionPatch, ThemeSlotSource, extract_section,
-    merge_appearance, merge_device_section, merge_workspaces, parse_profile_appearance,
-    parse_profile_device_section, parse_profile_panels, profile_panels_to_wire, same_workspaces,
-    to_gateway_form, workspace_matches_project,
+    APPEARANCE_SECTION, DESKTOP_DEVICE_SECTION, HostedPanelRoute, MAX_PROFILE_PANELS, OrbitNode,
+    OrbitProfile, OrbitProfileClient, OrbitProfileSettings, OrbitSyncPrefs, OrbitWorkspace,
+    PANELS_SECTION, PROFILE_SCHEMA_VERSION, PanelDriver, PanelItem, PanelRouteClaim,
+    PanelRouteClaimRequest, PanelRouteOwner, PanelRouteRefusal, PanelRouteRestore,
+    ProfileAppearance, ProfileAppearanceMode, ProfileCustomTheme, ProfileDeviceSection,
+    ProfileError, ProfilePanelEdit, ProfilePanelRow, ProfilePanelsSection, ProfileResult,
+    ProfileThemeAppearance, ProfileThemeSlot, ProfileThemeSlots, SectionMeta, SectionPatch,
+    ThemeSlotSource, extract_section, merge_appearance, merge_device_section, merge_workspaces,
+    parse_profile_appearance, parse_profile_device_section, parse_profile_panels,
+    profile_panels_to_wire, same_workspaces, to_gateway_form, workspace_matches_project,
 };
 pub use projects::cache::{
     CacheScope, CacheTicket, CachedIconWriteError, CachedOrigin, CachedProjectIdentity,
@@ -113,8 +114,9 @@ pub use realtime::{
 pub use submission::{TaskDraftSubmission, TaskRunner, TaskSubmitError};
 pub use tasks::{
     HubTaskState, InsightsPeriod, OrbitEnvironment, TaskAction, TaskDetail, TaskInsights,
-    TaskInsightsQuery, TaskLane, TaskPower, TaskReadinessIssue, TaskSetup, TaskStartWaiting,
-    TaskStation, TaskSummary, TaskTodoReadiness, TasksListQuery, TasksPage,
+    TaskInsightsQuery, TaskInteractive, TaskInteractivePhase, TaskLane, TaskPower,
+    TaskReadinessIssue, TaskSetup, TaskStartWaiting, TaskStation, TaskSummary, TaskTodoReadiness,
+    TasksListQuery, TasksPage,
 };
 pub use thread_start::{
     ORBIT_CLONE_WORKSPACE, OrbitBranch, OrbitBranchInstance, OrbitBranchPullRequest,
