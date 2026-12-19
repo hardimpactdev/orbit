@@ -557,6 +557,85 @@ fn read_promoted(bytes: &[u8]) -> Verdict<Map<String, Value>> {
     Ok(manifest)
 }
 
+/// A promoted manifest the Hub stored, read for its consumers: the approved entry of every artifact.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromotedRelease {
+    /// The promotion digest: the SHA-256 of the stored bytes.
+    pub sha256: String,
+    pub version: String,
+    pub source_commit: String,
+    pub artifacts: BTreeMap<String, Artifact>,
+    /// Artifact -> (reason, since_commit) for the entries deferred under `PENDING_POLICY`.
+    pub pending: BTreeMap<String, (String, String)>,
+}
+
+impl PromotedRelease {
+    /// Reads promoted bytes. Their structure is re-checked; a manifest that is not a complete
+    /// production candidate is refused, never partly used.
+    pub fn read(bytes: &[u8]) -> Verdict<Self> {
+        let manifest = read_promoted(bytes)?;
+        let source = manifest["source_commit"]
+            .as_str()
+            .filter(|s| valid_sha(s))
+            .map(str::to_owned);
+        let Some(source) = source else {
+            return refuse(
+                Refusal::Predecessor,
+                "promoted manifest: the source commit is not a full commit id",
+            );
+        };
+        let pending = verify_pending(&manifest["pending"], "promoted manifest")?;
+        let entries = verify_artifacts(&manifest["artifacts"], "promoted manifest")?;
+        let artifacts = entries
+            .iter()
+            .map(|(name, entry)| {
+                let text = |key: &str| entry[key].as_str().unwrap_or_default().to_owned();
+                let built_at = entry["build"]["source_commit"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned();
+                let origin = if pending.contains_key(name) {
+                    Origin::Pending
+                } else if built_at == source {
+                    Origin::Built
+                } else {
+                    Origin::Carried
+                };
+                let artifact = Artifact {
+                    component: text("component"),
+                    platform: text("platform"),
+                    version: text("version"),
+                    reference: text("ref"),
+                    sha256: text("sha256"),
+                    built_at,
+                    origin,
+                };
+                (name.clone(), artifact)
+            })
+            .collect();
+        Ok(Self {
+            sha256: sha256_hex(bytes),
+            version: manifest["version"].as_str().unwrap_or_default().to_owned(),
+            source_commit: source,
+            artifacts,
+            pending,
+        })
+    }
+
+    /// The approved entry of `artifact` (an ID of [`COMPONENTS`]).
+    #[must_use]
+    pub fn artifact(&self, artifact: &str) -> Option<&Artifact> {
+        self.artifacts.get(artifact)
+    }
+
+    /// The commit the approved build of `artifact` was built at: the candidate's source only when this
+    /// release built it, otherwise the carried (or pending) promoted entry's own build commit.
+    #[must_use]
+    pub fn approved_commit(&self, artifact: &str) -> Option<&str> {
+        self.artifact(artifact).map(|a| a.built_at.as_str())
+    }
+}
+
 /// The inputs of [`verify`].
 #[derive(Clone, Copy, Debug)]
 pub struct Inputs<'a> {

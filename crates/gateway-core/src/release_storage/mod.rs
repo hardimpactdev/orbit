@@ -31,7 +31,8 @@ pub use config::{
     ReleaseStorageUpdate,
 };
 pub use promotion::{
-    ActivePromotion, NewPromotion, PromotionError, PromotionOutcome, StoredManifest,
+    ActivePromotion, NewPromotion, PromotionError, PromotionOutcome, Publication, PublicationStep,
+    StoredManifest,
 };
 pub use prune::{
     ArtifactPruneSummary, DEFAULT_PRUNE_GRACE_WINDOW, PruneOptions, PruneReport, run_prune,

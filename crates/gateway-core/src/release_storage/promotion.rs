@@ -17,7 +17,7 @@ use chrono::{DateTime, Utc};
 use data_encoding::HEXLOWER;
 use sha2::{Digest as _, Sha256};
 
-use crate::db::{self, time, ts};
+use crate::db::{self, opt_time, time, ts};
 
 /// A verified candidate to promote.
 #[derive(Clone, Copy, Debug)]
@@ -251,6 +251,28 @@ async fn promote_within(
             active: now_active,
         });
     }
+    // The new promotion awaits its baseline publication; an older one still unpublished is
+    // superseded, so a late retry can never move the CI baseline back to it.
+    db::sql(
+        "UPDATE release_promotion_publications SET superseded_at = ?1, updated_at = ?1
+         WHERE superseded_at IS NULL AND variable_published_at IS NULL AND sha256 <> ?2",
+    )
+    .map_err(database)?
+    .bind(stamp.as_str())
+    .bind(new.sha256)
+    .update()
+    .await
+    .map_err(database)?;
+    db::sql(
+        "INSERT INTO release_promotion_publications (sha256, updated_at) VALUES (?1, ?2)
+         ON CONFLICT (sha256) DO NOTHING",
+    )
+    .map_err(database)?
+    .bind(new.sha256)
+    .bind(stamp.as_str())
+    .update()
+    .await
+    .map_err(database)?;
     let promoted = active()
         .await?
         .ok_or_else(|| database("the promotion pointer is missing after it moved"))?;
@@ -363,6 +385,162 @@ pub async fn rollback_manifest() -> Result<Option<StoredManifest>, PromotionErro
         Some(sha256) => stored(&sha256).await,
         None => Ok(None),
     }
+}
+
+/// Where publishing a promotion as the trusted CI baseline stands (`tools/ci-plan/github.py`
+/// `release_base`): the content-addressed manifest asset on `releases-promoted` first, then the
+/// `ORBIT_PROMOTED_RELEASE_SHA256` repository variable. The variable never names a promotion whose
+/// asset was not uploaded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Publication {
+    pub sha256: String,
+    pub asset_published_at: Option<DateTime<Utc>>,
+    pub variable_published_at: Option<DateTime<Utc>>,
+    /// Why the last attempt stopped and what it needs, such as a GitHub App permission.
+    pub attention_code: Option<String>,
+    pub attention_message: Option<String>,
+    /// A newer promotion replaced this one before its variable was written; it is never published.
+    pub superseded_at: Option<DateTime<Utc>>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl Publication {
+    /// The baseline names this promotion.
+    #[must_use]
+    pub const fn published(&self) -> bool {
+        self.variable_published_at.is_some()
+    }
+
+    /// Publication still owes a step: the promotion is in flight.
+    #[must_use]
+    pub const fn in_flight(&self) -> bool {
+        !self.published() && self.superseded_at.is_none()
+    }
+}
+
+fn publication_row(row: &laravel::db::Row) -> Result<Publication, PromotionError> {
+    Ok(Publication {
+        sha256: row.try_get(0).map_err(database)?,
+        asset_published_at: opt_time(row, 1).map_err(database)?,
+        variable_published_at: opt_time(row, 2).map_err(database)?,
+        attention_code: row.try_get(3).map_err(database)?,
+        attention_message: row.try_get(4).map_err(database)?,
+        superseded_at: opt_time(row, 5).map_err(database)?,
+        updated_at: time(row, 6).map_err(database)?,
+    })
+}
+
+/// The baseline publication of the promotion `sha256`.
+pub async fn publication(sha256: &str) -> Result<Option<Publication>, PromotionError> {
+    db::sql(
+        "SELECT sha256, asset_published_at, variable_published_at, attention_code,
+                attention_message, superseded_at, updated_at
+         FROM release_promotion_publications WHERE sha256 = ?1",
+    )
+    .map_err(database)?
+    .bind(sha256)
+    .select_one()
+    .await
+    .map_err(database)?
+    .map(|row| publication_row(&row))
+    .transpose()
+}
+
+/// The promoted manifests still in flight: those whose baseline publication is unfinished, and the
+/// one the published baseline names, which CI runs may still be building candidates from.
+pub async fn in_flight_manifests() -> Result<Vec<StoredManifest>, PromotionError> {
+    let rows = db::sql(
+        "SELECT sha256 FROM release_promotion_publications
+         WHERE variable_published_at IS NULL AND superseded_at IS NULL
+         UNION
+         SELECT sha256 FROM (
+             SELECT sha256 FROM release_promotion_publications
+             WHERE variable_published_at IS NOT NULL
+             ORDER BY variable_published_at DESC LIMIT 1
+         )
+         ORDER BY sha256",
+    )
+    .map_err(database)?
+    .select()
+    .await
+    .map_err(database)?;
+    let mut manifests = Vec::new();
+    for row in rows {
+        let sha256: String = row.try_get(0).map_err(database)?;
+        if let Some(manifest) = stored(&sha256).await? {
+            manifests.push(manifest);
+        }
+    }
+    Ok(manifests)
+}
+
+/// Records the step that finished, clearing any attention; or the attention a step needs.
+#[derive(Clone, Copy, Debug)]
+pub enum PublicationStep<'a> {
+    /// The manifest asset is on `releases-promoted` with the promotion digest.
+    AssetPublished,
+    /// The repository variable names the promotion.
+    VariablePublished,
+    /// The last attempt stopped; the earlier finished steps stay recorded.
+    Attention { code: &'a str, message: &'a str },
+}
+
+/// Records a publication step of the promotion `sha256`. The variable is only recorded after the
+/// asset, and only for a promotion that is still the active one.
+pub async fn record_publication(
+    sha256: &str,
+    step: PublicationStep<'_>,
+    now: DateTime<Utc>,
+) -> Result<Publication, PromotionError> {
+    let stamp = ts(now);
+    let changed = match step {
+        PublicationStep::AssetPublished => db::sql(
+            "UPDATE release_promotion_publications
+             SET asset_published_at = coalesce(asset_published_at, ?2),
+                 attention_code = NULL, attention_message = NULL, updated_at = ?2
+             WHERE sha256 = ?1",
+        )
+        .map_err(database)?
+        .bind(sha256)
+        .bind(stamp.as_str())
+        .update()
+        .await
+        .map_err(database)?,
+        PublicationStep::VariablePublished => db::sql(
+            "UPDATE release_promotion_publications
+             SET variable_published_at = coalesce(variable_published_at, ?2),
+                 attention_code = NULL, attention_message = NULL, updated_at = ?2
+             WHERE sha256 = ?1 AND asset_published_at IS NOT NULL AND superseded_at IS NULL
+               AND sha256 = (SELECT active_sha256 FROM release_promotion WHERE id = 1)",
+        )
+        .map_err(database)?
+        .bind(sha256)
+        .bind(stamp.as_str())
+        .update()
+        .await
+        .map_err(database)?,
+        PublicationStep::Attention { code, message } => db::sql(
+            "UPDATE release_promotion_publications
+             SET attention_code = ?2, attention_message = ?3, updated_at = ?4
+             WHERE sha256 = ?1",
+        )
+        .map_err(database)?
+        .bind(sha256)
+        .bind(code)
+        .bind(message)
+        .bind(stamp.as_str())
+        .update()
+        .await
+        .map_err(database)?,
+    };
+    if changed != 1 {
+        return Err(PromotionError::Invalid(format!(
+            "release manifest {sha256} has no publication this step can record"
+        )));
+    }
+    publication(sha256)
+        .await?
+        .ok_or_else(|| database("the publication vanished after it was recorded"))
 }
 
 #[cfg(test)]
@@ -587,6 +765,103 @@ mod tests {
                     1,
                     "{a:?} {b:?}"
                 );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn release_storage_publication_writes_the_variable_only_after_the_asset() {
+        crate::testing::testing()
+            .scope(async || {
+                let first = Candidate::new("1.0.0", S0, None);
+                promote(&first.promotion(), at(0)).await.unwrap();
+                let fresh = publication(&first.sha256).await.unwrap().unwrap();
+                assert!(fresh.in_flight());
+                assert_eq!(fresh.asset_published_at, None);
+
+                // The variable cannot be recorded before the asset.
+                assert!(matches!(
+                    record_publication(&first.sha256, PublicationStep::VariablePublished, at(1))
+                        .await,
+                    Err(PromotionError::Invalid(_))
+                ));
+                record_publication(&first.sha256, PublicationStep::AssetPublished, at(1))
+                    .await
+                    .unwrap();
+                let waiting = record_publication(
+                    &first.sha256,
+                    PublicationStep::Attention {
+                        code: "release_promotion.github_permission_required",
+                        message: "GitHub App needs the repository Variables (write) permission",
+                    },
+                    at(2),
+                )
+                .await
+                .unwrap();
+                // The attention keeps the uploaded asset and the promotion stays in flight.
+                assert_eq!(waiting.asset_published_at, Some(at(1)));
+                assert_eq!(
+                    waiting.attention_code.as_deref(),
+                    Some("release_promotion.github_permission_required")
+                );
+                assert!(waiting.in_flight());
+                assert_eq!(active().await.unwrap().unwrap().active_sha256, first.sha256);
+
+                let published =
+                    record_publication(&first.sha256, PublicationStep::VariablePublished, at(3))
+                        .await
+                        .unwrap();
+                assert!(published.published());
+                assert_eq!(published.attention_code, None);
+                assert_eq!(published.asset_published_at, Some(at(1)));
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn release_storage_newer_promotion_supersedes_an_unpublished_one() {
+        crate::testing::testing()
+            .scope(async || {
+                let first = Candidate::new("1.0.0", S0, None);
+                promote(&first.promotion(), at(0)).await.unwrap();
+                record_publication(&first.sha256, PublicationStep::AssetPublished, at(1))
+                    .await
+                    .unwrap();
+                record_publication(&first.sha256, PublicationStep::VariablePublished, at(1))
+                    .await
+                    .unwrap();
+                let second = Candidate::new("1.0.1", S1, Some(&first));
+                promote(&second.promotion(), at(2)).await.unwrap();
+                record_publication(&second.sha256, PublicationStep::AssetPublished, at(3))
+                    .await
+                    .unwrap();
+                let third = Candidate::new("1.0.2", S2, Some(&second));
+                promote(&third.promotion(), at(4)).await.unwrap();
+
+                // The second never reached the variable: superseded, so a late retry cannot move the
+                // baseline back to it.
+                let second_now = publication(&second.sha256).await.unwrap().unwrap();
+                assert_eq!(second_now.superseded_at, Some(at(4)));
+                assert!(!second_now.in_flight());
+                assert!(matches!(
+                    record_publication(&second.sha256, PublicationStep::VariablePublished, at(5))
+                        .await,
+                    Err(PromotionError::Invalid(_))
+                ));
+                // The published first one is not superseded: it is what CI still reads.
+                let first_now = publication(&first.sha256).await.unwrap().unwrap();
+                assert_eq!(first_now.superseded_at, None);
+
+                // In flight: the third (unpublished) and the first (the published baseline).
+                let in_flight: Vec<String> = in_flight_manifests()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|m| m.sha256)
+                    .collect();
+                let mut expected = vec![first.sha256.clone(), third.sha256.clone()];
+                expected.sort();
+                assert_eq!(in_flight, expected);
             })
             .await;
     }

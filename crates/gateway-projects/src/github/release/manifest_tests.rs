@@ -645,3 +645,47 @@ fn canonical_bytes_match_release_manifest_py() {
         "{\n  \"a\": {},\n  \"b\": [\n    1,\n    {\n      \"c\": \"é\",\n      \"d\": null\n    }\n  ],\n  \"e\": []\n}\n"
     );
 }
+
+#[test]
+fn a_promoted_release_reads_approved_entries_and_keeps_pending_as_the_carried_build() {
+    let first = bootstrap();
+    let next = successor(&first, S1, "1.0.1", 101);
+    let release = PromotedRelease::read(&next.bytes()).unwrap();
+    assert_eq!(release.sha256, sha256_hex(&next.bytes()));
+    assert_eq!(
+        (release.version.as_str(), release.source_commit.as_str()),
+        ("1.0.1", S1)
+    );
+    // The rebuilt Hub is the candidate's build; the carried DNS keeps its own commit.
+    assert_eq!(release.approved_commit("hub-linux-x86_64"), Some(S1));
+    assert_eq!(
+        release.artifact("hub-linux-x86_64").unwrap().origin,
+        Origin::Built
+    );
+    assert_eq!(release.approved_commit("dns-linux-x86_64"), Some(S0));
+    assert_eq!(
+        release.artifact("dns-linux-x86_64").unwrap().origin,
+        Origin::Carried
+    );
+    // A pending entry is consumed as the promoted build it carries, never as a build of S1.
+    let ios = release.artifact("commander-ios-arm64").unwrap();
+    assert_eq!((ios.origin, ios.built_at.as_str()), (Origin::Pending, S0));
+    assert_eq!(release.approved_commit("unknown-artifact"), None);
+
+    // Bytes that are not a complete canonical production manifest are refused whole.
+    let mut tampered = next.bytes();
+    tampered.insert(1, b' ');
+    assert!(PromotedRelease::read(&tampered).is_err());
+    let incomplete = successor(&first, S1, "1.0.1", 101).with(|m| {
+        m["artifacts"]
+            .as_object_mut()
+            .unwrap()
+            .remove("dns-linux-x86_64");
+    });
+    assert_eq!(
+        PromotedRelease::read(&incomplete.bytes())
+            .unwrap_err()
+            .refusal,
+        Refusal::Artifacts
+    );
+}

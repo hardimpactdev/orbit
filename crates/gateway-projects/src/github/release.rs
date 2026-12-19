@@ -1,4 +1,5 @@
 mod assets;
+pub mod baseline;
 pub mod chromium;
 pub mod manifest;
 pub mod polar;
