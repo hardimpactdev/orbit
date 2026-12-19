@@ -3,6 +3,7 @@
 pub(crate) mod drafts;
 pub(crate) mod hover_card;
 pub(crate) mod hover_card_state;
+pub(crate) mod project_icon_editor;
 pub(crate) mod row_status;
 pub(crate) mod submenu_placement;
 #[cfg(test)]
@@ -76,11 +77,10 @@ fn orbit_color(color: ProjectIconColor) -> OrbitIconColor {
     }
 }
 
-/// The face an Orbit Project from the Hub shows: [`project_icon_face`] of its name, slug and
-/// icon, so a cleared icon falls back to its label's monogram exactly as on iPhone.
+/// A Hub Project's icon in the shared rules' (and the Gateway write's) type.
 #[must_use]
-pub(crate) fn hub_project_face(project: &HubProject) -> ProjectIconFace {
-    let icon = project.icon.as_ref().map(|icon| match icon {
+pub(crate) fn hub_icon_to_orbit(icon: &HubProjectIcon) -> OrbitProjectIcon {
+    match icon {
         HubProjectIcon::Lucide { name, color } => OrbitProjectIcon::Lucide {
             name: name.clone(),
             color: orbit_color(*color),
@@ -92,7 +92,14 @@ pub(crate) fn hub_project_face(project: &HubProject) -> ProjectIconFace {
             text: text.clone(),
             color: orbit_color(*color),
         },
-    });
+    }
+}
+
+/// The face an Orbit Project from the Hub shows: [`project_icon_face`] of its name, slug and
+/// icon, so a cleared icon falls back to its label's monogram exactly as on iPhone.
+#[must_use]
+pub(crate) fn hub_project_face(project: &HubProject) -> ProjectIconFace {
+    let icon = project.icon.as_ref().map(hub_icon_to_orbit);
     project_icon_face(&project.name, &project.slug, icon.as_ref())
 }
 
@@ -266,6 +273,7 @@ mod tests {
             slug: slug.to_owned(),
             name: name.to_owned(),
             icon,
+            icon_revision: Some(1),
         }
     }
 

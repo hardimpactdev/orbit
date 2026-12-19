@@ -47,6 +47,7 @@ mod offline;
 mod orbit;
 mod popovers;
 mod preview;
+mod project_icon;
 mod question_recovery;
 #[cfg(test)]
 mod question_recovery_tests;
@@ -452,6 +453,8 @@ pub(crate) struct ConnApp {
     thread_details: ThreadDetailsState,
     /// Sidebar thread hover flyout (`ThreadHoverCard`).
     pub(crate) thread_hover: ThreadHoverState,
+    /// Retries pressed on a panel place awaiting its Hub panel registration.
+    panel_registration_retries: usize,
     /// Ticks relative times and live elapsed labels (`useNowSecond` / `useNowMinute`).
     _sidebar_clock: Option<gpui_kit::Task<()>>,
     /// The sidebar and the header as cached views (`app/regions.rs`).
@@ -460,6 +463,10 @@ pub(crate) struct ConnApp {
     sidebar_jump_hints_shown: bool,
     /// Whether the sidebar project-scope filter popover is open.
     sidebar_filter_menu_open: bool,
+    /// The open Hub Project icon editor (`app/project_icon.rs`).
+    project_icon_editor: Option<crate::sidebar::project_icon_editor::ProjectIconEditor>,
+    /// Icon writes started, across editors: each answer names the write it belongs to.
+    project_icon_writes: u64,
     /// When true, replaces translucent shell fills with opaque `sidebar`/`shell_card`.
     reduce_transparency: bool,
     /// The theme choice saved for the next launch's first frame (`theme_boot.rs`).
@@ -979,6 +986,9 @@ impl ConnApp {
                 crate::panels::RightPanelEvent::OpenTab(tab) => {
                     app.select_right_panel_tab(tab.clone(), cx);
                 }
+                crate::panels::RightPanelEvent::RetryPanelRegistration => {
+                    app.retry_panel_registration(cx);
+                }
                 crate::panels::RightPanelEvent::InsertMention(mention) => {
                     app.chat
                         .update(cx, |chat, cx| chat.insert_mention(mention, window, cx));
@@ -1197,6 +1207,8 @@ impl ConnApp {
             regions,
             sidebar_jump_hints_shown: false,
             sidebar_filter_menu_open: false,
+            project_icon_editor: None,
+            project_icon_writes: 0,
             reduce_transparency: boot_theme.reduce_transparency,
             boot_theme,
             theme_changes: 0,
@@ -1214,6 +1226,7 @@ impl ConnApp {
             _control_server: None,
             _activation_task: None,
             thread_hover: ThreadHoverState::default(),
+            panel_registration_retries: 0,
             perf_open: None,
             perf_open_pending_chat: false,
             perf_shell_pending: true,

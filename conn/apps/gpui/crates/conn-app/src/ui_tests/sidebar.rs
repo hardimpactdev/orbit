@@ -324,6 +324,274 @@ fn orbit_filing_hub_icons_names_and_removed_projects_reach_the_filter_menu(
     assert!(!labelled(cx, window, "Filter by Archive"));
 }
 
+/// One Hub Project `mini` ("Mac mini", id 85) holding `thread-failed`, with `icon` confirmed at
+/// `revision`.
+fn icon_sync_json(env: &str, icon: serde_json::Value, revision: i64) -> serde_json::Value {
+    let mut body = project_sync_json(
+        env,
+        &[(85, "mini", "Mac mini", icon)],
+        &[("thread-failed", 85)],
+    );
+    body["data"]["projects"][0]["icon_revision"] = json!(revision);
+    body
+}
+
+/// The Hub's answer to an icon write.
+fn icon_written(icon: serde_json::Value, revision: i64) -> serde_json::Value {
+    json!({"data": {"id": 85, "slug": "mini", "name": "Mac mini", "icon": icon, "icon_revision": revision}})
+}
+
+/// Mounts the app with the Hub's `icon` at `revision` applied live, and opens the icon editor
+/// from the Mac mini row of the project filter menu.
+fn open_icon_editor(
+    cx: &mut TestAppContext,
+    icon: serde_json::Value,
+    revision: i64,
+) -> (
+    AnyWindowHandle,
+    Entity<ConnApp>,
+    std::sync::Arc<crate::app::project_sync_tests::ScriptedHub>,
+    String,
+) {
+    let (window, app) = mount_app(cx);
+    cx.update(|cx| app.update(cx, |app, cx| app.set_shell(two_project_shell(), cx)));
+    let env = cx.read(|cx| app.read(cx).primary_environment_id_for_test());
+    let hub = std::sync::Arc::new(crate::app::project_sync_tests::ScriptedHub::default());
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.install_project_sync_for_test(std::sync::Arc::clone(&hub));
+        });
+    });
+    hub.push_json(&icon_sync_json(&env, icon, revision));
+    sync_hub(cx, window, &app);
+    click_row(cx, window, "Filter by project", MouseButton::Left);
+    click_row(cx, window, "Edit icon for Mac mini", MouseButton::Left);
+    assert!(
+        labelled(cx, window, "Edit icon for Mac mini"),
+        "the editor opened"
+    );
+    assert!(
+        !labelled(cx, window, "Filter by Mac mini"),
+        "the filter menu made way for it"
+    );
+    let (popover, viewport) = cx
+        .update_window(window, |_, window, cx| {
+            use gpui_kit::test::TestQueryExt as _;
+            window.render_frame(cx);
+            let popover = window.find_by_label("Edit icon for Mac mini").bounds();
+            (popover, window.viewport_size())
+        })
+        .expect("the window is open");
+    assert!(
+        popover.origin.x >= px(0.0)
+            && popover.origin.x + popover.size.width <= viewport.width
+            && popover.origin.y + popover.size.height <= viewport.height,
+        "the editor stays inside the window: {popover:?}"
+    );
+    (window, app, hub, env)
+}
+
+fn editor(
+    cx: &mut TestAppContext,
+    app: &Entity<ConnApp>,
+) -> Option<crate::sidebar::project_icon_editor::ProjectIconEditor> {
+    cx.read(|cx| app.read(cx).project_icon_editor().cloned())
+}
+
+fn hub_icon(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> Option<conn_state::HubProjectIcon> {
+    cx.read(|cx| {
+        app.read(cx)
+            .shell()
+            .hub_filings()
+            .and_then(|hub| hub.project(85))
+            .and_then(|p| p.icon.clone())
+    })
+}
+
+#[gpui_kit::test]
+fn orbit_filing_icon_editor_saves_a_lucide_pick_against_the_live_revision_and_refreshes(
+    cx: &mut TestAppContext,
+) {
+    let (window, app, hub, env) = open_icon_editor(cx, serde_json::Value::Null, 4);
+    let opened = editor(cx, &app).expect("open");
+    assert_eq!(
+        opened.expected_revision,
+        Some(4),
+        "the live revision, never 0"
+    );
+
+    click_row(cx, window, "Icon rocket", MouseButton::Left);
+    click_row(cx, window, "Color teal", MouseButton::Left);
+    assert_eq!(
+        editor(cx, &app).expect("open").preview(),
+        conn_desktop::orbit::ProjectIconFace::Lucide {
+            name: "rocket".to_owned(),
+            color: conn_desktop::orbit::projects::ProjectIconColor::Teal,
+        },
+        "the preview draws the pick through the shared rules"
+    );
+    assert!(hub.writes().is_empty(), "picking never writes");
+
+    let rocket = json!({"kind": "lucide", "name": "rocket", "color": "teal"});
+    hub.push_write(200, &icon_written(rocket.clone(), 5));
+    hub.push_json(&icon_sync_json(&env, rocket.clone(), 5));
+    click_row(cx, window, "Save icon", MouseButton::Left);
+    assert_eq!(
+        hub.writes(),
+        [(
+            "/projects/mini".to_owned(),
+            json!({"icon": rocket, "expected_icon_revision": 4})
+        )]
+    );
+    assert_eq!(
+        editor(cx, &app),
+        None,
+        "a confirmed write closes the editor"
+    );
+    assert!(!labelled(cx, window, "Edit icon for Mac mini"));
+    assert_eq!(
+        hub_icon(cx, &app),
+        Some(conn_state::HubProjectIcon::Lucide {
+            name: "rocket".to_owned(),
+            color: conn_contract::ProjectIconColor::Teal,
+        }),
+        "the refreshed snapshot reaches every surface"
+    );
+    let revision = cx.read(|cx| {
+        app.read(cx)
+            .shell()
+            .hub_filings()
+            .and_then(|hub| hub.project(85))
+            .and_then(|p| p.icon_revision)
+    });
+    assert_eq!(revision, Some(5));
+}
+
+#[gpui_kit::test]
+fn orbit_filing_icon_editor_cancel_writes_nothing(cx: &mut TestAppContext) {
+    let emoji = json!({"kind": "emoji", "emoji": "🖥"});
+    let (window, app, hub, _) = open_icon_editor(cx, emoji, 2);
+    click_row(cx, window, "Emoji tab", MouseButton::Left);
+    click_row(cx, window, "Emoji 🚀", MouseButton::Left);
+    click_row(cx, window, "Monogram tab", MouseButton::Left);
+    click_row(cx, window, "Cancel icon edit", MouseButton::Left);
+    assert_eq!(editor(cx, &app), None);
+    assert!(hub.writes().is_empty(), "cancel never writes");
+    assert_eq!(
+        hub_icon(cx, &app),
+        Some(conn_state::HubProjectIcon::Emoji("🖥".to_owned()))
+    );
+
+    // Save with nothing changed does nothing either.
+    click_row(cx, window, "Filter by project", MouseButton::Left);
+    click_row(cx, window, "Edit icon for Mac mini", MouseButton::Left);
+    click_row(cx, window, "Save icon", MouseButton::Left);
+    assert!(hub.writes().is_empty());
+    assert!(editor(cx, &app).is_some());
+}
+
+#[gpui_kit::test]
+fn orbit_filing_icon_editor_clear_sends_an_explicit_null_and_falls_back_to_the_monogram(
+    cx: &mut TestAppContext,
+) {
+    let emoji = json!({"kind": "emoji", "emoji": "🖥"});
+    let (window, app, hub, env) = open_icon_editor(cx, emoji, 2);
+    click_row(cx, window, "Clear icon", MouseButton::Left);
+    assert_eq!(
+        editor(cx, &app).expect("open").preview(),
+        conn_desktop::orbit::project_icon_face("Mac mini", "mini", None),
+        "a cleared draft previews the label's monogram"
+    );
+    hub.push_write(200, &icon_written(serde_json::Value::Null, 3));
+    hub.push_json(&icon_sync_json(&env, serde_json::Value::Null, 3));
+    click_row(cx, window, "Save icon", MouseButton::Left);
+    let writes = hub.writes();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(
+        writes[0].1,
+        json!({"icon": null, "expected_icon_revision": 2})
+    );
+    assert!(
+        writes[0]
+            .1
+            .as_object()
+            .is_some_and(|body| body.contains_key("icon")),
+        "a clear names the icon as null"
+    );
+    assert_eq!(editor(cx, &app), None);
+    assert_eq!(hub_icon(cx, &app), None);
+}
+
+#[gpui_kit::test]
+fn orbit_filing_icon_editor_conflict_refreshes_from_the_hub_and_waits_for_a_deliberate_retry(
+    cx: &mut TestAppContext,
+) {
+    use crate::sidebar::project_icon_editor::IconEditorStatus;
+
+    let (window, app, hub, env) = open_icon_editor(cx, serde_json::Value::Null, 1);
+    click_row(cx, window, "Emoji tab", MouseButton::Left);
+    click_row(cx, window, "Emoji 🚀", MouseButton::Left);
+
+    // Another client set 🔥 meanwhile: the Hub refuses revision 1.
+    let theirs = json!({"kind": "emoji", "emoji": "🔥"});
+    hub.push_write(
+        409,
+        &json!({"error": {
+            "code": "project.icon_revision_conflict",
+            "message": "the Project icon changed since revision 1",
+            "details": {"icon_revision": 3},
+        }}),
+    );
+    hub.push_json(&icon_sync_json(&env, theirs, 3));
+    click_row(cx, window, "Save icon", MouseButton::Left);
+    assert_eq!(
+        hub.writes().len(),
+        1,
+        "a conflict is never resent on its own"
+    );
+    let refreshed = editor(cx, &app).expect("the editor stays open");
+    assert_eq!(refreshed.status, IconEditorStatus::Refreshed);
+    assert_eq!(
+        refreshed.expected_revision,
+        Some(3),
+        "the Hub's refreshed revision"
+    );
+    assert_eq!(
+        refreshed.draft,
+        Some(conn_desktop::orbit::projects::OrbitProjectIcon::Emoji {
+            emoji: "🚀".to_owned()
+        }),
+        "the user's pick stays"
+    );
+    assert!(labelled(
+        cx,
+        window,
+        "The icon changed in Orbit. Review it, then save again."
+    ));
+    assert_eq!(
+        hub_icon(cx, &app),
+        Some(conn_state::HubProjectIcon::Emoji("🔥".to_owned())),
+        "the sidebar shows the Hub's current icon"
+    );
+
+    // The deliberate retry names the refreshed revision.
+    let ours = json!({"kind": "emoji", "emoji": "🚀"});
+    hub.push_write(200, &icon_written(ours.clone(), 4));
+    hub.push_json(&icon_sync_json(&env, ours.clone(), 4));
+    click_row(cx, window, "Save icon", MouseButton::Left);
+    let writes = hub.writes();
+    assert_eq!(writes.len(), 2);
+    assert_eq!(
+        writes[1].1,
+        json!({"icon": ours, "expected_icon_revision": 3})
+    );
+    assert_eq!(editor(cx, &app), None);
+    assert_eq!(
+        hub_icon(cx, &app),
+        Some(conn_state::HubProjectIcon::Emoji("🚀".to_owned()))
+    );
+}
+
 #[gpui_kit::test]
 fn files_dropped_on_a_thread_row_open_that_thread(cx: &mut TestAppContext) {
     let (window, app) = mount_kitchen_sink(cx);

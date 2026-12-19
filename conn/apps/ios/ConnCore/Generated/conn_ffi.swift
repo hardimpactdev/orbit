@@ -2238,9 +2238,39 @@ public protocol ConnSessionProtocol: AnyObject, Sendable {
     func orbitNodeName() async  -> String?
     
     /**
+     * The Hub Project identity this session projects now.
+     */
+    func projectIdentityStatus()  -> FfiProjectIdentityStatus
+    
+    /**
      * Read at presentation time: a callback queued before a socket retry carries no stale rows.
      */
     func publishedShell(connectionId: UInt64)  -> FfiShellSnapshot?
+    
+    /**
+     * Confirms the Hub and account through a live `GET /conn/me` answer, shows that scope's
+     * cached Project identity until a live read replaces it, then reads `project-sync` and
+     * projects it into the connection's thread list (labels, icons and groups). Call it at
+     * launch and on foreground.
+     *
+     * The scope is only ever the Hub that answered (its verified Fleet Root) and the Node it
+     * named: never a Project id, a display name or a saved session. Another account or Hub than
+     * before withdraws what was shown at once. A `401`/`403` on either read withdraws it and the
+     * cached entry. A transient failure keeps what is shown. An answer that a sign-out, an
+     * identity switch or a newer read superseded changes nothing.
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`]: `Unreachable` for a
+     * superseded answer.
+     */
+    func refreshProjectIdentity() async throws  -> FfiProjectIdentityStatus
+    
+    /**
+     * The host left the Hub (disconnected from it or replaced it): the Hub Project identity is
+     * withdrawn and the cache forgets the Hub and the account.
+     */
+    func resetProjectIdentity() 
     
     /**
      * A linked environment's session at launch: its saved Orbit environment, if any.
@@ -2249,6 +2279,22 @@ public protocol ConnSessionProtocol: AnyObject, Sendable {
     
     func retry() 
     
+    /**
+     * Persists the confirmed Project identity cache in `directory`, an absolute path in the
+     * host's application-support folder ([`OrbitCore::set_project_cache_directory`]). Call it
+     * before the first [`Self::refresh_project_identity`].
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::InvalidInput`] when `directory` is empty or not absolute.
+     */
+    func setProjectCacheDirectory(directory: String) throws 
+    
+    /**
+     * Signs out: the connection ends and the Hub Project identity it showed is withdrawn; the
+     * Project identity cache reads and writes nothing until a Hub answer confirms an account
+     * again.
+     */
     func signOut() 
     
     func state()  -> FfiSessionState
@@ -2535,6 +2581,18 @@ open func orbitNodeName()async  -> String?  {
 }
     
     /**
+     * The Hub Project identity this session projects now.
+     */
+open func projectIdentityStatus() -> FfiProjectIdentityStatus  {
+    return try!  FfiConverterTypeFfiProjectIdentityStatus_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_method_connsession_project_identity_status(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * Read at presentation time: a callback queued before a socket retry carries no stale rows.
      */
 open func publishedShell(connectionId: UInt64) -> FfiShellSnapshot?  {
@@ -2545,6 +2603,51 @@ open func publishedShell(connectionId: UInt64) -> FfiShellSnapshot?  {
         FfiConverterUInt64.lower(connectionId),uniffiCallStatus
     )
 })
+}
+    
+    /**
+     * Confirms the Hub and account through a live `GET /conn/me` answer, shows that scope's
+     * cached Project identity until a live read replaces it, then reads `project-sync` and
+     * projects it into the connection's thread list (labels, icons and groups). Call it at
+     * launch and on foreground.
+     *
+     * The scope is only ever the Hub that answered (its verified Fleet Root) and the Node it
+     * named: never a Project id, a display name or a saved session. Another account or Hub than
+     * before withdraws what was shown at once. A `401`/`403` on either read withdraws it and the
+     * cached entry. A transient failure keeps what is shown. An answer that a sign-out, an
+     * identity switch or a newer read superseded changes nothing.
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`]: `Unreachable` for a
+     * superseded answer.
+     */
+open func refreshProjectIdentity()async throws  -> FfiProjectIdentityStatus  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_connsession_refresh_project_identity(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeFfiProjectIdentityStatus_lift,
+            errorHandler: FfiConverterTypeFfiError_lift
+        )
+}
+    
+    /**
+     * The host left the Hub (disconnected from it or replaced it): the Hub Project identity is
+     * withdrawn and the cache forgets the Hub and the account.
+     */
+open func resetProjectIdentity()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_method_connsession_reset_project_identity(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
 }
     
     /**
@@ -2567,6 +2670,29 @@ open func retry()  {try! rustCall() {
 }
 }
     
+    /**
+     * Persists the confirmed Project identity cache in `directory`, an absolute path in the
+     * host's application-support folder ([`OrbitCore::set_project_cache_directory`]). Call it
+     * before the first [`Self::refresh_project_identity`].
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::InvalidInput`] when `directory` is empty or not absolute.
+     */
+open func setProjectCacheDirectory(directory: String)throws   {try rustCallWithError(FfiConverterTypeFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_method_connsession_set_project_cache_directory(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(directory),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Signs out: the connection ends and the Hub Project identity it showed is withdrawn; the
+     * Project identity cache reads and writes nothing until a Hub answer confirms an account
+     * again.
+     */
 open func signOut()  {try! rustCall() {
         uniffiCallStatus in
     uniffi_conn_ffi_fn_method_connsession_sign_out(
@@ -11562,6 +11688,77 @@ public func FfiConverterTypeFfiProject_lower(_ value: FfiProject) -> RustBuffer 
 }
 
 
+/**
+ * The Hub Project identity a session projects into its thread list.
+ */
+public struct FfiProjectIdentityStatus: Equatable, Hashable {
+    /**
+     * A live Hub answer confirmed the Hub and account the cache serves.
+     */
+    public var confirmed: Bool
+    /**
+     * Where the shown identity came from; `None` when none is shown (threads then fall back to
+     * Station's filings).
+     */
+    public var shown: FfiProjectIdentityOrigin?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * A live Hub answer confirmed the Hub and account the cache serves.
+         */confirmed: Bool, 
+        /**
+         * Where the shown identity came from; `None` when none is shown (threads then fall back to
+         * Station's filings).
+         */shown: FfiProjectIdentityOrigin?) {
+        self.confirmed = confirmed
+        self.shown = shown
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiProjectIdentityStatus: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiProjectIdentityStatus: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiProjectIdentityStatus {
+        return
+            try FfiProjectIdentityStatus(
+                confirmed: FfiConverterBool.read(from: &buf), 
+                shown: FfiConverterOptionTypeFfiProjectIdentityOrigin.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiProjectIdentityStatus, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.confirmed, into: &buf)
+        FfiConverterOptionTypeFfiProjectIdentityOrigin.write(value.shown, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiProjectIdentityStatus_lift(_ buf: RustBuffer) throws -> FfiProjectIdentityStatus {
+    return try FfiConverterTypeFfiProjectIdentityStatus.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiProjectIdentityStatus_lower(_ value: FfiProjectIdentityStatus) -> RustBuffer {
+    return FfiConverterTypeFfiProjectIdentityStatus.lower(value)
+}
+
+
 public struct FfiPromptMarker: Equatable, Hashable {
     public var id: String
     public var preview: String
@@ -15063,6 +15260,17 @@ public struct FfiThreadSummary: Equatable, Hashable {
      * under the row (desktop `SidebarAgents`). Idle and finished ones are left out.
      */
     public var agents: [FfiActiveAgent]
+    /**
+     * The name the thread's Orbit Project shows: the Hub's display name (else its slug) where
+     * the session's Hub identity covers the thread's environment, else Station's slug. `None`
+     * when the thread is not filed.
+     */
+    public var orbitProjectLabel: String?
+    /**
+     * The thread's Orbit Project icon by the shared rules: the Hub Project's own Lucide, emoji
+     * or monogram icon, else its label's monogram. `None` when the thread is not filed.
+     */
+    public var orbitProjectIcon: FfiOrbitProjectIconFace?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -15090,7 +15298,16 @@ public struct FfiThreadSummary: Equatable, Hashable {
         /**
          * Direct subagents that work or wait on a subagent of their own, in shell order, listed
          * under the row (desktop `SidebarAgents`). Idle and finished ones are left out.
-         */agents: [FfiActiveAgent]) {
+         */agents: [FfiActiveAgent], 
+        /**
+         * The name the thread's Orbit Project shows: the Hub's display name (else its slug) where
+         * the session's Hub identity covers the thread's environment, else Station's slug. `None`
+         * when the thread is not filed.
+         */orbitProjectLabel: String? = nil, 
+        /**
+         * The thread's Orbit Project icon by the shared rules: the Hub Project's own Lucide, emoji
+         * or monogram icon, else its label's monogram. `None` when the thread is not filed.
+         */orbitProjectIcon: FfiOrbitProjectIconFace? = nil) {
         self.orderGroup = orderGroup
         self.orderKey = orderKey
         self.orderTimeMs = orderTimeMs
@@ -15112,6 +15329,8 @@ public struct FfiThreadSummary: Equatable, Hashable {
         self.effort = effort
         self.rowStatus = rowStatus
         self.agents = agents
+        self.orbitProjectLabel = orbitProjectLabel
+        self.orbitProjectIcon = orbitProjectIcon
     }
 
     
@@ -15150,7 +15369,9 @@ public struct FfiConverterTypeFfiThreadSummary: FfiConverterRustBuffer {
                 model: FfiConverterOptionString.read(from: &buf), 
                 effort: FfiConverterOptionString.read(from: &buf), 
                 rowStatus: FfiConverterOptionTypeFfiRowStatus.read(from: &buf), 
-                agents: FfiConverterSequenceTypeFfiActiveAgent.read(from: &buf)
+                agents: FfiConverterSequenceTypeFfiActiveAgent.read(from: &buf), 
+                orbitProjectLabel: FfiConverterOptionString.read(from: &buf), 
+                orbitProjectIcon: FfiConverterOptionTypeFfiOrbitProjectIconFace.read(from: &buf)
         )
     }
 
@@ -15176,6 +15397,8 @@ public struct FfiConverterTypeFfiThreadSummary: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.effort, into: &buf)
         FfiConverterOptionTypeFfiRowStatus.write(value.rowStatus, into: &buf)
         FfiConverterSequenceTypeFfiActiveAgent.write(value.agents, into: &buf)
+        FfiConverterOptionString.write(value.orbitProjectLabel, into: &buf)
+        FfiConverterOptionTypeFfiOrbitProjectIconFace.write(value.orbitProjectIcon, into: &buf)
     }
 }
 
@@ -19610,6 +19833,81 @@ public func FfiConverterTypeFfiPanelBridgeError_lower(_ value: FfiPanelBridgeErr
 }
 
 
+/**
+ * Where the Hub identity a session shows came from.
+ */
+
+public enum FfiProjectIdentityOrigin: Equatable, Hashable {
+    
+    /**
+     * A live `project-sync` read in this session.
+     */
+    case live
+    /**
+     * The confirmed scope's Project identity cache, until a live read replaces it.
+     */
+    case cached
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiProjectIdentityOrigin: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiProjectIdentityOrigin: FfiConverterRustBuffer {
+    typealias SwiftType = FfiProjectIdentityOrigin
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiProjectIdentityOrigin {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .live
+        
+        case 2: return .cached
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiProjectIdentityOrigin, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .live:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .cached:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiProjectIdentityOrigin_lift(_ buf: RustBuffer) throws -> FfiProjectIdentityOrigin {
+    return try FfiConverterTypeFfiProjectIdentityOrigin.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiProjectIdentityOrigin_lower(_ value: FfiProjectIdentityOrigin) -> RustBuffer {
+    return FfiConverterTypeFfiProjectIdentityOrigin.lower(value)
+}
+
+
+
 
 public enum FfiPullRequestOperation: Equatable, Hashable {
     
@@ -23327,6 +23625,54 @@ fileprivate struct FfiConverterOptionTypeFfiOrbitProjectIcon: FfiConverterRustBu
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiOrbitProjectIconFace: FfiConverterRustBuffer {
+    typealias SwiftType = FfiOrbitProjectIconFace?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiOrbitProjectIconFace.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiOrbitProjectIconFace.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeFfiProjectIdentityOrigin: FfiConverterRustBuffer {
+    typealias SwiftType = FfiProjectIdentityOrigin?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiProjectIdentityOrigin.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiProjectIdentityOrigin.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiPullRequestState: FfiConverterRustBuffer {
     typealias SwiftType = FfiPullRequestState?
 
@@ -26067,7 +26413,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_connsession_orbit_node_name() != 53982) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_conn_ffi_checksum_method_connsession_project_identity_status() != 26643) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_conn_ffi_checksum_method_connsession_published_shell() != 24802) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_connsession_refresh_project_identity() != 18850) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_connsession_reset_project_identity() != 30835) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_connsession_restore() != 63665) {
@@ -26076,7 +26431,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_connsession_retry() != 5291) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_connsession_sign_out() != 51503) {
+    if (uniffi_conn_ffi_checksum_method_connsession_set_project_cache_directory() != 53214) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_connsession_sign_out() != 33592) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_connsession_state() != 16395) {

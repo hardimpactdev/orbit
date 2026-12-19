@@ -103,6 +103,92 @@ class EligibilityTests(unittest.TestCase):
                 )
 
 
+class ReleaseBaseTests(unittest.TestCase):
+    """Signing selection diffs from the last promoted release, never the previous push's `before`."""
+
+    STATION_PATH = "conn/apps/server/crates/conn-server/src/main.rs"
+    TECHNICIAN_PATH = "crates/agent/src/main.rs"
+
+    def _git(self, root, *args):
+        return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True,
+                              text=True).stdout.strip()
+
+    def _history(self):
+        """promoted (P) -> failed push touching Station (F) -> failed push touching the Technician (G)
+        -> current push touching only docs (C)."""
+        import tempfile
+
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        root = Path(folder.name)
+        self._git(root, "init", "-q", "-b", "main")
+        self._git(root, "config", "user.email", "ci@example.invalid")
+        self._git(root, "config", "user.name", "CI")
+        commits = {}
+        for name, path in (("P", "README.md"), ("F", self.STATION_PATH), ("G", self.TECHNICIAN_PATH),
+                           ("C", "docs/index.mdx")):
+            target = root / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(f"{name}\n")
+            self._git(root, "add", "-A")
+            self._git(root, "commit", "-q", "-m", name)
+            commits[name] = self._git(root, "rev-parse", "HEAD")
+        return root, commits
+
+    def _select(self, root, paths, *, base=None):
+        artifacts = []
+        if self.STATION_PATH in paths:
+            artifacts += [rs.STATION_LINUX, rs.STATION_DARWIN]
+        if self.TECHNICIAN_PATH in paths:
+            artifacts += [rs.TECHNICIAN_LINUX, rs.TECHNICIAN_DARWIN]
+        return {"artifacts": {a: ["reason"] for a in artifacts},
+                "current_releases": [a for a in artifacts if a.startswith("technician")],
+                "uncertainties": []}
+
+    def _plan(self, root, base):
+        with mock.patch.object(rs, "select", side_effect=self._select), \
+                mock.patch.object(asp, "chromium_pin_changed", return_value=False):
+            return asp.select_targets(root, sorted(plan.changed_paths(root, base)), base=base)[0]
+
+    def test_intervening_failed_pushes_stay_in_the_promoted_diff(self):
+        root, c = self._history()
+        from_promoted = self._plan(root, c["P"])
+        self.assertTrue(from_promoted["apple_sign_station"])
+        self.assertTrue(from_promoted["apple_sign_technician"])
+        # The previous push's `before` (G) would have dropped both failed pushes' signing inputs.
+        from_before = self._plan(root, c["G"])
+        self.assertEqual(from_before, asp.empty_outputs())
+
+    def test_missed_promotion_keeps_every_unpromoted_change(self):
+        root, c = self._history()
+        # F's CI passed but the Hub never promoted it: the baseline is still P.
+        self.assertTrue(self._plan(root, c["P"])["apple_sign_station"])
+        # Only once F is promoted does the Station drop out of the signing selection.
+        promoted_f = self._plan(root, c["F"])
+        self.assertFalse(promoted_f["apple_sign_station"])
+        self.assertTrue(promoted_f["apple_sign_technician"])
+
+    def test_release_base_kind_gates_signing(self):
+        sha = "a" * 40
+        for kind in ("promoted", "push"):
+            with self.subTest(kind=kind):
+                self.assertTrue(asp.is_eligible_main_push(
+                    event="push", ref="refs/heads/main", repository="hardimpactdev/orbit", base=sha, kind=kind))
+        for kind, base in (("all", sha), (None, sha), ("", sha), ("promoted", "all"), ("promoted", "abc")):
+            with self.subTest(kind=kind, base=base):
+                self.assertFalse(asp.is_eligible_main_push(
+                    event="push", ref="refs/heads/main", repository="hardimpactdev/orbit", base=base, kind=kind))
+
+    def test_cli_plans_nothing_without_a_release_base(self):
+        proc = subprocess.run(
+            [sys.executable, str(HERE / "apple_signing_plan.py"), "--event", "push", "--ref", "refs/heads/main",
+             "--repository", "hardimpactdev/orbit", "--release-base-kind", "all", "all"],
+            cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertNotIn("true", proc.stdout)
+        self.assertEqual(len(proc.stdout.strip().splitlines()), len(asp.empty_outputs()))
+
+
 class SelectionTests(unittest.TestCase):
     def _mock_select(self, artifacts, current_releases=(), uncertainties=()):
         return {

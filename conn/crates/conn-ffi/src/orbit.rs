@@ -2316,6 +2316,31 @@ impl OrbitCore {
         drop(previous);
     }
 
+    /// Reads `GET /conn/me` and the Hub identity of the connection that answered it, read right
+    /// after the answer: the scope a live, verified Hub answer confirms. `None` scope when the
+    /// connection named no Hub (no verified TLS chain with a Fleet CA key id) or the answer named
+    /// no Node.
+    pub(crate) async fn confirmed_scope(
+        &self,
+    ) -> Result<Option<crate::project_sync::ConfirmedScope>, conn_orbit::profile::ProfileError>
+    {
+        let client = self.profile_client();
+        let feed = Arc::clone(&self.profile_channels);
+        self.runtime_handle
+            .spawn(async move {
+                let node = feed.read_me(&client).await?;
+                Ok(client.hub_identity().and_then(|hub| {
+                    crate::project_sync::ConfirmedScope::of(&hub, node.id, &node.name)
+                }))
+            })
+            .await
+            .unwrap_or_else(|error| {
+                Err(conn_orbit::profile::ProfileError::Unreachable(
+                    error.to_string(),
+                ))
+            })
+    }
+
     /// The runtime Orbit work runs on.
     pub(crate) fn handle(&self) -> tokio::runtime::Handle {
         self.runtime_handle.clone()

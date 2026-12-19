@@ -883,16 +883,19 @@ impl WireThread {
                 error_class,
                 error_code,
             },
+            // A wait names the run it belongs to. Conn announces it once the run is known, so
+            // a wait without a valid run is dropped; its request is announced again later.
             WireKind::WaitingForInput {
-                kind: WaitKind::Input,
+                kind,
                 run_id,
                 request_id,
-            } => Event::Input { run_id, request_id },
-            WireKind::WaitingForInput {
-                kind: WaitKind::Approval,
-                run_id,
-                request_id,
-            } => Event::Approval { run_id, request_id },
+            } => {
+                let run_id = Some(run_id.filter(|run| file_id(run))?);
+                match kind {
+                    WaitKind::Input => Event::Input { run_id, request_id },
+                    WaitKind::Approval => Event::Approval { run_id, request_id },
+                }
+            }
             WireKind::InputResolved { request_id } => Event::Cleared { request_id },
             // Noted by the stream, never relayed.
             WireKind::TurnInterrupted { .. } => return None,
@@ -1501,6 +1504,84 @@ mod tests {
         waits(&stream, "t1", "approval", "a1");
         waits(&stream, "t1", "input", "q2");
         synchronized(&stream);
+        frame(
+            &stream,
+            "t1:input_resolved:a1",
+            "input_resolved",
+            "t1",
+            json!({"requestId": "a1"}),
+        );
+        assert_eq!(next(&mut seen).await.event_id, "t1:input_resolved:a1");
+        assert!(seen.try_recv().is_err());
+        task.abort();
+    }
+
+    /// A wait that names no run, a blank one or an invalid one is not relayed; the same
+    /// request is relayed once Conn announces it with its run. Two requests open at once
+    /// resolve on their own, and a reconnect that replays them relays neither again.
+    #[tokio::test]
+    async fn a_wait_without_a_valid_run_is_dropped_until_its_run_is_known() {
+        let mut conn = fake_conn::start().await;
+        let (task, mut seen, _relay) = relay(&conn, MAX_WAITS);
+        let stream = next(&mut conn.streams).await;
+        synchronized(&stream);
+        for run in [
+            json!(null),
+            json!(""),
+            json!("   "),
+            json!("run 1"),
+            json!("../r"),
+        ] {
+            frame(
+                &stream,
+                "t1:waiting_for_input:q1",
+                "waiting_for_input",
+                "t1",
+                json!({"kind": "input", "runId": run, "requestId": "q1"}),
+            );
+        }
+        frame(
+            &stream,
+            "t1:waiting_for_input:a1",
+            "waiting_for_input",
+            "t1",
+            json!({"kind": "approval", "requestId": "a1"}),
+        );
+        waits(&stream, "t1", "input", "q1");
+        waits(&stream, "t1", "approval", "a1");
+        let question = next(&mut seen).await;
+        assert_eq!(question.event_id, "t1:waiting_for_input:q1");
+        assert_eq!(
+            question.event,
+            Event::Input {
+                request_id: "q1".into(),
+                run_id: Some("run:t1:1".into())
+            }
+        );
+        let approval = next(&mut seen).await;
+        assert_eq!(approval.event_id, "t1:waiting_for_input:a1");
+        assert_eq!(
+            approval.event,
+            Event::Approval {
+                request_id: "a1".into(),
+                run_id: Some("run:t1:1".into())
+            }
+        );
+        drop(stream);
+
+        // The reconnect replays both: neither is relayed again, and each resolves alone.
+        let stream = next(&mut conn.streams).await;
+        waits(&stream, "t1", "input", "q1");
+        waits(&stream, "t1", "approval", "a1");
+        synchronized(&stream);
+        frame(
+            &stream,
+            "t1:input_resolved:q1",
+            "input_resolved",
+            "t1",
+            json!({"requestId": "q1"}),
+        );
+        assert_eq!(next(&mut seen).await.event_id, "t1:input_resolved:q1");
         frame(
             &stream,
             "t1:input_resolved:a1",
