@@ -3,7 +3,10 @@
 // `decode_tasks_page`, `decode_omega_insights`) and `client.rs` (`hydrate_workspaces`).
 
 import type {
+  AttentionKind,
   Deliverable,
+  HubTaskState,
+  HubUnrecognized,
   InsightsPeriod,
   ProjectTaskInsights,
   Subtask,
@@ -17,6 +20,7 @@ import type {
   TaskStatus,
   TaskSummary,
   TaskWorkspace,
+  TodoReadiness,
 } from "@/types";
 
 const TASK_STATUSES: ReadonlySet<string> = new Set<TaskStatus>([
@@ -31,13 +35,53 @@ const TASK_STATUSES: ReadonlySet<string> = new Set<TaskStatus>([
   "failed",
   "cancelled",
 ]);
-const ATTENTION_KINDS: ReadonlySet<string> = new Set<TaskAttention["kind"]>([
+const ATTENTION_KINDS: ReadonlySet<string> = new Set<AttentionKind>([
   "question",
-  "failure",
   "direction",
-  "observation",
+  "failure",
   "removal_failure",
+  "blocked",
+  "waiting",
+  "observation",
+  "unknown",
 ]);
+
+/**
+ * The kind of each attention reason Hub sets (`ext-tasks` `AttentionReason`). Only real
+ * breakage is a failure: a reason that holds the task for a person's decision is `blocked`, and
+ * one that waits on a machine is `waiting`. A reason missing here reads as `unknown`.
+ */
+export const ATTENTION_REASON_KIND: Readonly<Record<string, AttentionKind>> = {
+  agent_question: "question",
+  approval: "direction",
+  missing_receipt: "failure",
+  turn_failed: "failure",
+  check_failed: "failure",
+  publish_failed: "failure",
+  start_failed: "failure",
+  cleanup_failed: "removal_failure",
+  wake_failed: "blocked",
+  review_limit: "blocked",
+  review_blocked: "blocked",
+  pull_request_merged: "blocked",
+  node_offline: "waiting",
+};
+
+const HUB_POWER: ReadonlySet<string> = new Set(["unknown", "awake", "asleep"]);
+const HUB_SETUP: ReadonlySet<string> = new Set(["unknown", "ready", "not_ready"]);
+const HUB_STATION: ReadonlySet<string> = new Set(["unknown", "unavailable", "usable"]);
+const HUB_INSTANCE_STATES: ReadonlySet<string> = new Set([
+  "unassigned",
+  "creating",
+  "asleep",
+  "waking",
+  "awake",
+  "failed",
+  "removing",
+  "missing",
+  "unknown",
+]);
+const HUB_ACTIONS: ReadonlySet<string> = new Set(["move_to_todo", "start", "complete", "cancel", "request_changes", "wake"]);
 const PR_STATES: ReadonlySet<string> = new Set(["open", "merged", "closed"]);
 const POWER_STATES: ReadonlySet<string> = new Set(["running", "stopped"]);
 
@@ -55,15 +99,17 @@ function isInteger(value: unknown): value is number {
 export function normaliseOmegaTask(row: unknown): unknown {
   if (!isObject(row)) return row;
   const value: Json = { ...row };
-  // Omega's attention is `{ reason, message }`: name its kind, and its question when it asks one.
-  if (isObject(value.attention) && typeof value.attention.reason === "string" && !("kind" in value.attention)) {
-    const attention: Json = { ...value.attention };
-    const reason = attention.reason as string;
-    const kind = reason === "agent_question" ? "question" : reason === "approval" ? "direction" : "failure";
-    attention.kind = kind;
-    if (kind === "question") attention.question = attention.message ?? null;
-    value.attention = attention;
+  if (isObject(value.attention)) value.attention = decodeAttention(value.attention);
+  // A status this version does not name stays on the board as `unknown`, its word kept.
+  if (typeof value.status === "string" && !TASK_STATUSES.has(value.status)) {
+    value.raw_status = value.status;
+    value.status = "unknown";
   }
+  if ("todo_readiness" in value) value.todo_readiness = decodeTodoReadiness(value.todo_readiness);
+  if ("last_admission_refusal" in value) {
+    value.last_admission_refusal = typeof value.last_admission_refusal === "string" ? value.last_admission_refusal : null;
+  }
+  if ("hub" in value) value.hub = decodeHubState(value.hub);
   // Omega embeds subtasks instead of counting them.
   if (!("subtask_counts" in value) && Array.isArray(value.subtasks)) {
     const counts: SubtaskCounts = { total: 0, todo: 0, running: 0, completed: 0, failed: 0, cancelled: 0 };
@@ -86,6 +132,90 @@ export function normaliseOmegaTask(row: unknown): unknown {
   return value;
 }
 
+/**
+ * Hub's attention `{ reason, message, since }` with its kind named from the reason, and its
+ * question when it asks one. A legacy `{ kind }` keeps a kind this version names; anything else
+ * reads as `unknown`, never as a failure.
+ */
+export function decodeAttention(raw: Json): TaskAttention {
+  const reason = typeof raw.reason === "string" ? raw.reason : null;
+  const message = typeof raw.message === "string" ? raw.message : null;
+  const since = typeof raw.since === "string" ? raw.since : null;
+  let kind: AttentionKind;
+  if (reason !== null) kind = ATTENTION_REASON_KIND[reason] ?? "unknown";
+  else if (typeof raw.kind === "string" && ATTENTION_KINDS.has(raw.kind)) kind = raw.kind as AttentionKind;
+  else kind = "unknown";
+  const question =
+    kind === "question" ? (typeof raw.question === "string" ? raw.question : message) : typeof raw.question === "string" ? raw.question : undefined;
+  return {
+    kind,
+    reason,
+    message,
+    since,
+    ...(question !== undefined ? { question } : {}),
+  };
+}
+
+/** Hub's `todo_readiness`, or `null` when absent or off the contract. */
+export function decodeTodoReadiness(raw: unknown): TodoReadiness | null {
+  if (!isObject(raw) || typeof raw.ready !== "boolean") return null;
+  const issues = Array.isArray(raw.issues)
+    ? raw.issues.flatMap((issue) =>
+        isObject(issue) && typeof issue.code === "string" && typeof issue.message === "string"
+          ? [{ code: issue.code, message: issue.message }]
+          : [],
+      )
+    : [];
+  return { ready: raw.ready, issues };
+}
+
+/**
+ * Hub's `hub` evidence (`HubTaskState`). Absent or missing fields read as `unknown`; a value
+ * this version does not name reads as `unknown` too and is kept in `unrecognized`, so the view
+ * can say what Hub sent. `null` when Hub sent no evidence at all.
+ */
+export function decodeHubState(raw: unknown): HubTaskState | null {
+  if (!isObject(raw)) return null;
+  const fields: Json = raw;
+  // Decoding twice (a detail is normalised, then read as a row) keeps what the first pass found.
+  const unrecognized: HubUnrecognized[] = Array.isArray(raw.unrecognized)
+    ? raw.unrecognized.filter(
+        (u): u is HubUnrecognized => isObject(u) && typeof u.field === "string" && typeof u.value === "string",
+      )
+    : [];
+  const note = (field: HubUnrecognized["field"], value: string) => {
+    if (!unrecognized.some((u) => u.field === field && u.value === value)) unrecognized.push({ field, value });
+  };
+  function literal<T extends string>(field: HubUnrecognized["field"], known: ReadonlySet<string>): T {
+    const value = fields[field];
+    if (typeof value === "string" && known.has(value)) return value as T;
+    if (value != null) note(field, typeof value === "string" ? value : JSON.stringify(value));
+    return "unknown" as T;
+  }
+  const power = literal<HubTaskState["power"]>("power", HUB_POWER);
+  const setup = literal<HubTaskState["setup"]>("setup", HUB_SETUP);
+  const station = literal<HubTaskState["station"]>("station", HUB_STATION);
+  const instance_state = literal<HubTaskState["instance_state"]>("instance_state", HUB_INSTANCE_STATES);
+  const available_actions: string[] = [];
+  if (Array.isArray(raw.available_actions)) {
+    for (const action of raw.available_actions) {
+      if (typeof action !== "string") continue;
+      available_actions.push(action);
+      if (!HUB_ACTIONS.has(action)) note("available_actions", action);
+    }
+  }
+  return {
+    power,
+    setup,
+    station,
+    instance_state,
+    instance_id: isInteger(raw.instance_id) ? raw.instance_id : null,
+    available_actions,
+    review_approval_id: typeof raw.review_approval_id === "string" ? raw.review_approval_id : null,
+    unrecognized,
+  };
+}
+
 /** Whether a field holds a value this version does not name (absent and null are fine). */
 function unknownLiteral(field: unknown, known: ReadonlySet<string>): boolean {
   return field != null && !(typeof field === "string" && known.has(field));
@@ -98,15 +228,17 @@ function unknownAttention(attention: unknown): boolean {
 }
 
 /**
- * A list row the board can show, or `null` when it is off the contract (an unknown status,
- * attention, pull request state or power state, or a missing id, title or project). A row off
- * the contract is left out, not the page.
+ * A list row the board can show, or `null` when it is off the contract (an attention that is
+ * not an object, an unknown pull request state or power state, or a missing id, title or
+ * project). A row off the contract is left out, not the page. An unknown status stays as
+ * `unknown`, an unknown attention reason as an `unknown` attention, and unknown Hub evidence as
+ * `unknown` with its word kept.
  */
 export function decodeTaskRow(row: unknown): TaskSummary | null {
   const value = normaliseOmegaTask(row);
   if (!isObject(value)) return null;
   if (!isInteger(value.id) || typeof value.title !== "string") return null;
-  if (typeof value.status !== "string" || !TASK_STATUSES.has(value.status)) return null;
+  if (typeof value.status !== "string") return null;
   const project = value.project;
   if (!isObject(project) || !isInteger(project.id) || typeof project.slug !== "string" || typeof project.name !== "string") {
     return null;
@@ -161,8 +293,8 @@ function decodeDeliverables(raw: unknown): Deliverable[] | null {
 
 /**
  * One subtask, as `RawSubtask` reads it: `id`, `position` and `title` are required; the brief,
- * deliverables and metrics default when absent or null; an unknown status or attention reads as
- * an unknown state. Orbit records no per-subtask line delta, so line counts are dropped. `null`
+ * deliverables and metrics default when absent or null; an unknown status reads as an unknown
+ * state and an unknown attention reason as an `unknown` attention. Orbit records no per-subtask line delta, so line counts are dropped. `null`
  * when it is off the contract.
  */
 export function decodeSubtask(raw: unknown): Subtask | null {
@@ -170,11 +302,10 @@ export function decodeSubtask(raw: unknown): Subtask | null {
   if (!isInteger(raw.id) || !isInteger(raw.position) || typeof raw.title !== "string") return null;
   const deliverables = decodeDeliverables(raw.deliverables);
   if (!deliverables) return null;
-  const attentionKnown = !unknownAttention(raw.attention);
+  // Hub's `{ reason }` attention is named the same way as a task's.
+  const attention = isObject(raw.attention) ? decodeAttention(raw.attention) : null;
   const status =
-    attentionKnown && typeof raw.status === "string" && SUBTASK_STATUSES.has(raw.status)
-      ? (raw.status as SubtaskStatus)
-      : "unknown";
+    typeof raw.status === "string" && SUBTASK_STATUSES.has(raw.status) ? (raw.status as SubtaskStatus) : "unknown";
   const metrics = isObject(raw.metrics) ? (raw.metrics as TaskMetrics) : {};
   return {
     id: raw.id,
@@ -183,7 +314,7 @@ export function decodeSubtask(raw: unknown): Subtask | null {
     brief: textOrEmpty(raw.brief),
     deliverables,
     status,
-    attention: attentionKnown ? ((raw.attention ?? null) as TaskAttention | null) : null,
+    attention,
     current_implementer_agent_id: isInteger(raw.current_implementer_agent_id) ? raw.current_implementer_agent_id : null,
     metrics: { ...metrics, lines_added: null, lines_deleted: null },
   };
@@ -320,8 +451,8 @@ export function mergeTaskDetailAgents(detail: TaskDetail, agents: TaskAgent[]): 
 }
 
 /**
- * The task of a detail read, with the literals this version does not name set aside: an unknown
- * attention, pull request state or power state reads as absent.
+ * The task of a detail read, with the literals this version does not name set aside: an
+ * attention that is not an object, an unknown pull request state or power state reads as absent.
  */
 export function normaliseOmegaDetail(row: unknown): unknown {
   const value = normaliseOmegaTask(row);
@@ -352,9 +483,14 @@ export function decodeTasksPage(body: unknown): { rows: TaskSummary[]; skipped: 
   return { rows, skipped: body.data.length - rows.length, nextCursor };
 }
 
+/** The Instance a task links: Hub's verified one first, else the task's binding. */
+function linkedInstance(task: TaskSummary): number | null {
+  return task.hub?.instance_id ?? task.instance_id ?? null;
+}
+
 /** Tasks the board should read an Instance for: no workspace yet, but an Instance linked. */
 function needsInstance(task: TaskSummary): boolean {
-  return task.workspace == null && task.instance_id != null;
+  return task.workspace == null && linkedInstance(task) != null;
 }
 
 /**
@@ -369,16 +505,18 @@ export function instancesQueryFor(tasks: readonly TaskSummary[]): URLSearchParam
   return qs;
 }
 
-/** One Omega core Instance row as a task workspace. */
+/**
+ * One core Instance row as a task workspace: its name, machine, branch and Conn environment only.
+ * The inventory's status and power are not lifecycle evidence (Hub's `hub` evidence is), so they
+ * are left out.
+ */
 export function workspaceFromInstance(id: number, row: Json): TaskWorkspace {
-  const status = typeof row.status === "string" ? (row.status === "destroying" ? "removing" : row.status) : "";
-  const power = row.power === "awake" ? "running" : row.power === "asleep" ? "stopped" : null;
   const conn = isObject(row.conn) ? row.conn : null;
   return {
     instance_id: id,
     name: typeof row.name === "string" ? row.name : "",
-    status,
-    power_state: power,
+    status: "",
+    power_state: null,
     node: typeof row.node === "string" ? { id: 0, name: row.node } : null,
     branch: typeof row.branch === "string" ? row.branch : null,
     conn_environment_id: conn && typeof conn.environment_id === "string" ? conn.environment_id : null,
@@ -386,8 +524,8 @@ export function workspaceFromInstance(id: number, row: Json): TaskWorkspace {
 }
 
 /**
- * The tasks view links an Instance by ID; its machine and Conn endpoint live in the core
- * inventory. Gives each task without a workspace the workspace of its listed Instance.
+ * The tasks view links an Instance by ID; its name, machine and branch live in the core
+ * inventory. Gives each task without a workspace the descriptive workspace of its listed Instance.
  */
 export function hydrateWorkspaces<T extends TaskSummary>(tasks: readonly T[], instanceRows: readonly unknown[]): T[] {
   const instances = new Map<number, Json>();
@@ -396,8 +534,9 @@ export function hydrateWorkspaces<T extends TaskSummary>(tasks: readonly T[], in
   }
   return tasks.map((task) => {
     if (!needsInstance(task)) return task;
-    const row = instances.get(task.instance_id as number);
-    return row ? { ...task, workspace: workspaceFromInstance(task.instance_id as number, row) } : task;
+    const id = linkedInstance(task) as number;
+    const row = instances.get(id);
+    return row ? { ...task, workspace: workspaceFromInstance(id, row) } : task;
   });
 }
 

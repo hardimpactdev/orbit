@@ -207,6 +207,30 @@ mod tests {
     }
 ";
 
+    /// Vite's HMR client opens `wss://<domain>/__orbit/vite/` (the preset's `--base`). `reverse_proxy` forwards a
+    /// websocket upgrade as is, so the dev server block must match that path and keep `Connection`, `Upgrade` and the
+    /// `Sec-WebSocket-*` headers, and nothing may answer the path before it.
+    fn assert_hmr_upgrade_passes(c: &str) {
+        // The presets' `--base=/__orbit/vite/` (`vite_runs_the_projects_own_vite`).
+        assert_eq!(DEV_SERVER_PATH, "/__orbit/vite");
+        let block = c
+            .find("handle /__orbit/vite*")
+            .expect("the dev server block");
+        assert!(
+            c[..block]
+                .lines()
+                .all(|l| !l.trim_start().starts_with("handle")),
+            "nothing answers /__orbit/vite/ before the dev server: {c}"
+        );
+        for removed in [
+            "header_up -Connection",
+            "header_up -Upgrade",
+            "header_up -Sec-WebSocket",
+        ] {
+            assert!(!c.contains(removed), "{removed}: {c}");
+        }
+    }
+
     #[test]
     fn a_development_container_proxies_the_dev_server_path() {
         let c = web_config(&php(), "10.253.0.1", Mode::Development).unwrap();
@@ -217,6 +241,7 @@ mod tests {
         assert!(c.contains(VITE_BLOCK), "{c}");
         // The dev server path comes before PHP, so Laravel never sees it.
         assert!(c.find("/__orbit/vite*").unwrap() < c.find("php_server").unwrap());
+        assert_hmr_upgrade_passes(&c);
         assert!(!c.contains("__ORBIT_"));
         assert!(
             !c.contains("immutable"),
@@ -240,6 +265,7 @@ mod tests {
 "
         ));
         assert!(!c.contains("php_server") && !c.contains("root *"), "{c}");
+        assert_hmr_upgrade_passes(&c);
 
         let prod = web_config(&php(), "10.253.0.1", Mode::Production).unwrap();
         assert!(

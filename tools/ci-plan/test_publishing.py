@@ -172,7 +172,9 @@ class WorkflowPublicationTests(unittest.TestCase):
         self.assertEqual(job["permissions"], {"contents": "read"})
         checkout = job["steps"][0]
         self.assertNotIn("ref", checkout["with"])  # the run's own commit, never an input ref
-        self.assertEqual(checkout["with"]["sparse-checkout"], "tools/ci-plan")
+        # A whole-tree checkout: a sparse one implies --filter=blob:none, whose promisor fetch has no retry.
+        self.assertNotIn("sparse-checkout", checkout["with"])
+        self.assertNotIn("filter", checkout["with"])
         self.assertIn(f"publishing.py {name} ", job["steps"][1]["run"] + " ")
 
     def test_static_php_publishes_only_after_opt_in(self):

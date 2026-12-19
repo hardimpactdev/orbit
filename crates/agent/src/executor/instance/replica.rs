@@ -409,18 +409,25 @@ impl Store {
         result
     }
 
-    fn finish(&self, ctx: &Context, p: &Plan, operation: &str) -> Result<(), ActionError> {
-        self.finish_within(ctx, p, operation, Duration::from_secs(60))
+    fn finish(
+        &self,
+        ctx: &Context,
+        p: &Plan,
+        part: Part,
+        operation: &str,
+    ) -> Result<(), ActionError> {
+        self.finish_within(ctx, p, part, operation, Duration::from_secs(60))
     }
 
     fn finish_within(
         &self,
         ctx: &Context,
         p: &Plan,
+        part: Part,
         operation: &str,
         wait: Duration,
     ) -> Result<(), ActionError> {
-        let (result, receipt) = match relay::settled(p.generation, operation, wait)? {
+        let (result, receipt) = match relay::settled((p.generation, part), operation, wait)? {
             // Never read a 404 here as success: the outcome is unknown.
             relay::Source::Unwatched => (
                 self.local
@@ -436,7 +443,7 @@ impl Store {
             ),
             relay::Source::Finished(result, receipt) => (result, Some(receipt)),
         };
-        let relay_was_active = relay::close(&ctx.roles, p.generation, Some(operation))?;
+        let relay_was_active = relay::close(&ctx.roles, p.generation, Some((part, operation)))?;
         if let Some(receipt) = receipt {
             receipt.consume();
         }
@@ -975,7 +982,7 @@ fn offer(
     let (certificate, port) = relay::open(
         listener,
         peer,
-        p.generation,
+        (p.generation, part),
         &operation,
         &secrets,
         Some(&ctx.roles),
@@ -986,7 +993,7 @@ fn offer(
         operation.clone(),
         Instant::now() + relay::TRANSFER,
     );
-    relay::watch(p.generation, &operation, move || {
+    relay::watch((p.generation, part), &operation, move || {
         local.finish_migration(&watched, until)
     });
     let ticket = Ticket {
@@ -1005,7 +1012,8 @@ fn offer(
     Ok(json!(Offer {
         operation,
         sealed,
-        inner_transfer
+        inner_transfer,
+        concurrent_parts: part == Part::Container,
     }))
 }
 
@@ -1113,7 +1121,7 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
         }
         Step::Pull { ref offer, .. } if offer.inner_transfer.is_some() => return Err(invalid()),
         Step::Pull { part, offer } => store.pull(ctx, &p, part, offer)?,
-        Step::Finish { operation, .. } => store.finish(ctx, &p, &operation)?,
+        Step::Finish { part, operation } => store.finish(ctx, &p, part, &operation)?,
         Step::Verify => {
             let bridge = super::bridge_gateway(&ctx.roles)?
                 .parse()
@@ -1214,7 +1222,15 @@ pub(in crate::executor) fn test_relay(
     secrets: &BTreeMap<String, String>,
 ) -> Result<(String, u16), ActionError> {
     relay::TEST_INCUS.with(|p| *p.borrow_mut() = Some(incus));
-    let opened = relay::open(listener, peer, id, operation, secrets, None, running);
+    let opened = relay::open(
+        listener,
+        peer,
+        (id, Part::Container),
+        operation,
+        secrets,
+        None,
+        running,
+    );
     relay::TEST_INCUS.with(|p| *p.borrow_mut() = None);
     opened
 }
@@ -1226,7 +1242,7 @@ pub(in crate::executor) fn test_close(
     id: uuid::Uuid,
     operation: Option<&str>,
 ) -> Result<(), ActionError> {
-    relay::close(&ctx.roles, id, operation).map(drop)
+    relay::close(&ctx.roles, id, operation.map(|op| (Part::Container, op))).map(drop)
 }
 
 #[cfg(test)]

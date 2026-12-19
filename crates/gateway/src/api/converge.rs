@@ -379,6 +379,8 @@ mod tests {
                 time: None,
                 dns: None,
                 wireguard_peer: None,
+                wireguard: None,
+                broker: None,
                 instance_power: Default::default(),
                 node: name.into(),
                 observed_at: Utc::now(),
@@ -521,7 +523,7 @@ mod tests {
                 roles.iter().map(|r| (*r).to_owned()).collect::<Vec<_>>(),
             );
             async move {
-                crate::operations::converge::role_params(&n1, &roles, false, "orbit", None)
+                crate::operations::converge::role_params(&n1, &roles, false, "orbit", None, "")
                     .await
                     .unwrap()
             }
@@ -566,6 +568,7 @@ mod tests {
             false,
             "orbit",
             None,
+            "",
         )
         .await
         .unwrap();

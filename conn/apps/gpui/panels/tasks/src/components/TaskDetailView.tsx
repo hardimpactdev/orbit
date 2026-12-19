@@ -16,13 +16,14 @@ import {
   subtaskMetaText,
   subtaskRowMeta,
   subtaskStatusText,
-  taskEnvironment,
   taskUsage,
+  taskWorkspaceRow,
 } from "@/lib/detail";
-import { DASH, formatDiffCount } from "@/lib/format";
+import { DASH, formatDiffCount, formatRelativeTimeLabel } from "@/lib/format";
+import { hubEvidenceText, taskBlockers } from "@/lib/hub";
 import type { Subtask, TaskAgent, TaskDetail, TaskMetrics, TasksDetailTab, TasksLiveStatus } from "@/types";
 import { liveStatusLabel, pullRequestPresentation } from "@/lib/presentation";
-import { type DisplayStatus, agentDisplayStatus, taskDisplayStatus } from "@/lib/status";
+import { type DisplayStatus, agentDisplayStatus, attentionReasonText, taskDisplayStatus } from "@/lib/status";
 import { LoadingState, StatusIndicator, Tooltip } from "./chrome";
 import { Icon, type IconName, ProviderMark } from "./Icon";
 
@@ -257,19 +258,12 @@ function DiffStat({ added, deleted }: { added: number; deleted: number }) {
 }
 
 function KeyValues({ task, onOpenPullRequest }: { task: TaskDetail; onOpenPullRequest: (url: string) => void }) {
-  const environment = taskEnvironment(task);
   const usage = taskUsage(task.metrics);
   const status = taskDisplayStatus(task);
-  const envState: [string, boolean] | null =
-    environment === "disposed"
-      ? ["removed", true]
-      : environment === "stopped"
-        ? ["asleep", false]
-        : environment === "unreachable"
-          ? ["offline", true]
-          : null;
   const workspace = task.workspace;
-  const suffix = [workspace?.node?.name ? `on ${workspace.node.name}` : null, envState?.[0] ?? null].filter(Boolean).join(" · ");
+  const workspaceRow = taskWorkspaceRow(task);
+  const evidence = hubEvidenceText(task.hub);
+  const blockers = taskBlockers(task);
   const pr = task.pull_request ?? null;
   const prLook = pr ? pullRequestPresentation(pr.state) : null;
   const prLabel = pr?.state === "open" ? "Open" : pr?.state === "merged" ? "Merged" : pr?.state === "closed" ? "Closed" : "Pull request";
@@ -280,17 +274,36 @@ function KeyValues({ task, onOpenPullRequest }: { task: TaskDetail; onOpenPullRe
         <span className="truncate">{status.label}</span>
       </MetaRow>
       <MetaRow icon="server" label="Workspace">
-        {workspace ? (
-          <>
-            <span className="min-w-0 truncate">{workspace.name}</span>
-            {suffix ? (
-              <span className={`shrink-0 ${envState?.[1] ? "text-destructive-foreground" : "text-muted-foreground"}`}>{suffix}</span>
-            ) : null}
-          </>
-        ) : (
-          <span className="text-muted-foreground">{environment === "not_started" ? "No workspace yet" : "Removed"}</span>
-        )}
+        {workspaceRow.name ? <span className="min-w-0 truncate">{workspaceRow.name}</span> : null}
+        <span
+          className={`shrink-0 ${workspaceRow.alarming ? "text-destructive-foreground" : workspaceRow.name ? "text-muted-foreground" : ""}`}
+        >
+          {workspaceRow.state}
+        </span>
       </MetaRow>
+      {evidence ? (
+        <MetaRow icon="adjust" label="Instance">
+          <span className="min-w-0 truncate text-muted-foreground" aria-label="Hub instance evidence">
+            {evidence.facts}
+          </span>
+          {evidence.unrecognized ? (
+            <Tooltip text={`Hub sent values this panel does not know: ${evidence.unrecognized}`}>
+              <span className="shrink-0 text-warning-foreground">Unrecognized: {evidence.unrecognized}</span>
+            </Tooltip>
+          ) : null}
+        </MetaRow>
+      ) : null}
+      {blockers.length > 0 ? (
+        <MetaRow icon="lock" label="Blocked by">
+          <ul className="m-0 flex min-w-0 list-none flex-col p-0" aria-label="Blockers">
+            {blockers.map((blocker, index) => (
+              <li key={`${blocker.kind}-${index}`} data-blocker={blocker.kind} className="[overflow-wrap:anywhere]">
+                {blocker.text}
+              </li>
+            ))}
+          </ul>
+        </MetaRow>
+      ) : null}
       {workspace?.branch ? (
         <MetaRow icon="branch" label="Branch">
           <span className="min-w-0 truncate text-muted-foreground">{workspace.branch}</span>
@@ -394,20 +407,31 @@ function Deliverables({ subtask }: { subtask: Subtask }) {
 
 function Brief({ task, subtask, onOpenLink }: { task: TaskDetail; subtask: Subtask | null; onOpenLink: (url: string) => void }) {
   const attention = subtask?.attention ?? task.attention ?? null;
+  const reasonText = attention ? attentionReasonText(attention.reason) : null;
   const attentionText =
-    attention && attention.kind !== "observation" ? attention.question || attention.reason || null : null;
+    attention && attention.kind !== "observation"
+      ? attention.question || [reasonText ? reasonText[0]!.toUpperCase() + reasonText.slice(1) : null, attention.message].filter(Boolean).join(": ") || null
+      : null;
+  const since = attention?.since ? formatRelativeTimeLabel(attention.since, Date.now()) : "";
   const warn = attention?.kind === "question" || attention?.kind === "direction";
+  const quiet = attention?.kind === "waiting";
   const brief = briefText(subtask ? subtask.brief : task.brief);
   return (
     <div className="flex w-full flex-col gap-5">
       {subtask ? <SubtaskSummary task={task} subtask={subtask} /> : null}
       {attentionText ? (
         <p
+          data-attention={attention?.kind}
           className={`m-0 rounded-lg px-3 py-2 text-ui ${
-            warn ? "bg-warning/10 text-warning-foreground" : "bg-destructive/10 text-destructive-foreground"
+            warn
+              ? "bg-warning/10 text-warning-foreground"
+              : quiet
+                ? "bg-shell-control text-muted-foreground"
+                : "bg-destructive/10 text-destructive-foreground"
           }`}
         >
           {attentionText}
+          {since ? <span className="text-muted-foreground"> · {since}</span> : null}
         </p>
       ) : null}
       {brief.trim() ? (

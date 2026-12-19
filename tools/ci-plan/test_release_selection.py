@@ -550,6 +550,10 @@ class ScenarioTests(unittest.TestCase):
                            {TECHNICIAN_LINUX, TECHNICIAN_DARWIN})
         self.assertSelects(select("crates/dns/tests/standalone.rs"), set())
 
+    def test_broker_handoff_selects_the_hub_and_technicians(self):
+        # The Hub runs the handoff in-process for a local agentless broker; the Technician runs it on managed nodes.
+        self.assertSelects(select("crates/broker-handoff/src/lib.rs"), HUB_AND_TECHNICIANS, HUB_AND_TECHNICIANS)
+
     def test_shared_runtime_selects_its_real_dependents(self):
         self.assertSelects(select("crates/proto/src/lib.rs"), HUB_AND_TECHNICIANS, HUB_AND_TECHNICIANS)
         # The wire types both products build: the Hub, the agent (through orbit-proto), Station and both

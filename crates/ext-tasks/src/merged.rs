@@ -11,7 +11,18 @@
 //!
 //! The end is looked at again whenever something that may have stopped it is over: at Gateway start for every open
 //! task with `merged_at`, and when a park or a wake that held the task instance ends. An end whose Instance could not
-//! be removed flags `cleanup_failed` and is retried the same way.
+//! be removed flags `cleanup_failed`; from then on only the automatic retry ([`crate::retries`]), with its backoff and
+//! budget, the end of a park or wake that held the Instance, `task:complete` and `task:cancel` run it again. A repeated
+//! merged delivery, the merge queue's tick or Gateway start leave it alone.
+//!
+//! A merge into the default branch also records `merge_commit_sha`, the commit GitHub's merge created there, when the
+//! delivery names a full one; [`deploy`] then follows that commit into the Project's live release.
+
+mod deploy;
+
+#[cfg(test)]
+pub(crate) use deploy::settled_paged;
+pub(crate) use deploy::{reconcile_deployments, settled as deployment_settled};
 
 use std::sync::Arc;
 
@@ -44,9 +55,17 @@ impl TaskPullRequests for PullRequests {
         number: u64,
         base: Option<String>,
         head: Option<Commit>,
+        merge_commit_sha: Option<String>,
         merged_at: DateTime<Utc>,
     ) -> BoxFuture<'_, HostResult<usize>> {
-        Box::pin(merged(project, number, base, head, merged_at))
+        Box::pin(merged(
+            project,
+            number,
+            base,
+            head,
+            merge_commit_sha,
+            merged_at,
+        ))
     }
 }
 
@@ -61,12 +80,14 @@ async fn host() -> HostResult<Arc<dyn Host>> {
 /// starts its end. A pull request merged into another branch (its base was retargeted) changes nothing: the work is not
 /// on the default branch. A Project with no recorded default branch, or a delivery without its base, is not checked.
 /// A merge known to be into the default branch at a task's recorded publication `head` ends that task even while it is
-/// still at work.
+/// still at work, and records `merge_commit_sha` when it is a full commit. A delivery repeated with the commit after
+/// one without it fills it in on a task not yet ended.
 async fn merged(
     project: i64,
     number: u64,
     base: Option<String>,
     head: Option<Commit>,
+    merge_commit_sha: Option<String>,
     merged_at: DateTime<Utc>,
 ) -> HostResult<usize> {
     let host = host().await?;
@@ -83,6 +104,11 @@ async fn merged(
         return Ok(0);
     }
     let into_default = base.is_some() && base == default;
+    // Only a merge known to be on the default branch names the commit a live release must contain; never the head.
+    let merge_commit = merge_commit_sha
+        .as_deref()
+        .and_then(full_commit)
+        .filter(|_| into_default);
     let Ok(number) = i64::try_from(number) else {
         return Ok(0);
     };
@@ -109,21 +135,25 @@ async fn merged(
         })
         .collect::<laravel::Result<Vec<_>>>()
         .map_err(crate::database_error)?;
+    let mut commit_recorded = false;
     for &(task, published) in &open {
-        tasks::transaction(async {
+        commit_recorded |= tasks::transaction(async {
             let recorded = store::sql(
-                "UPDATE tasks SET merged_at = ?2, updated_at = ?3 WHERE id = ?1 AND merged_at IS NULL",
+                "UPDATE tasks SET merged_at = COALESCE(merged_at, ?2),
+                     merge_commit_sha = COALESCE(merge_commit_sha, ?4), updated_at = ?3
+                 WHERE id = ?1 AND (merged_at IS NULL OR (merge_commit_sha IS NULL AND ?4 IS NOT NULL))",
             )?
             .bind(task)
             .bind(store::ts(merged_at))
             .bind(store::ts(Utc::now()))
+            .bind(merge_commit.as_deref())
             .update()
             .await
             .map_err(crate::database_error)?;
             if recorded > 0 {
                 workflow::changed(task).await?;
             }
-            Ok(())
+            Ok(recorded > 0 && merge_commit.is_some())
         })
         .await?;
         spawn(
@@ -135,7 +165,26 @@ async fn merged(
             },
         );
     }
+    if commit_recorded {
+        // A release that settled before this delivery arrived may already contain the merge.
+        let host = Arc::clone(&host);
+        laravel::task::spawn(async move {
+            if let Err(error) = deploy::after_merge(&*host, project).await {
+                tracing::warn!(
+                    project,
+                    code = error.code,
+                    "Could not check the merged commit against settled releases"
+                );
+            }
+        });
+    }
     Ok(open.len())
+}
+
+/// `text` as a full lowercase commit, or `None` when it is not one.
+fn full_commit(text: &str) -> Option<String> {
+    let text = text.trim().to_ascii_lowercase();
+    (text.len() == 40 && text.bytes().all(|b| b.is_ascii_hexdigit())).then_some(text)
 }
 
 /// At Gateway start: every open task with a recorded merge ends, or keeps its hold, as when its webhook arrived. This
@@ -158,7 +207,7 @@ pub(crate) async fn after_hold(task: i64) -> HostResult<()> {
         .await?
         .is_some_and(|row| row.ended_at.is_none() && row.merged_at.is_some())
     {
-        schedule(task);
+        spawn(task, MergedHead::Hold);
     }
     Ok(())
 }
@@ -172,6 +221,8 @@ enum MergedHead {
     Unknown,
     /// The end a failed Instance removal cut off: it was authorized, so a task still flagged `cleanup_failed` ends.
     Cleanup,
+    /// As [`Self::Unknown`], once a park or a wake that held the Instance ended: a cleanup the hold refused runs again.
+    Hold,
 }
 
 /// Looks at ending merged task `task` in the background, once the task lock is free.
@@ -211,15 +262,20 @@ async fn run(task: i64, merged: MergedHead) -> HostResult<()> {
     else {
         return Ok(());
     };
+    let cleanup_failed = row
+        .attention
+        .as_ref()
+        .is_some_and(|attention| attention.reason == AttentionReason::CleanupFailed);
+    // A failed cleanup has one automatic retry owner, `crate::retries`: a repeated delivery or tick never bypasses its
+    // backoff or budget, also once the budget is spent and only the flag is left.
+    if cleanup_failed && matches!(merged, MergedHead::Published | MergedHead::Unknown) {
+        return Ok(());
+    }
     let status = tasks::status_of(&row)?;
     let held = held(task).await?;
     // A task that only waits ends, also one whose merge was held while its agents finished their round. A task still at
     // work ends too when its reviewed publication is what merged into the default branch.
-    let cleanup = merged == MergedHead::Cleanup
-        && row
-            .attention
-            .as_ref()
-            .is_some_and(|attention| attention.reason == AttentionReason::CleanupFailed);
+    let cleanup = cleanup_failed && matches!(merged, MergedHead::Cleanup | MergedHead::Hold);
     if status == TaskStatus::WaitingForReview
         || (status.active() && (merged == MergedHead::Published || cleanup))
     {

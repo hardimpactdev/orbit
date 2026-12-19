@@ -134,14 +134,17 @@ def settle(name):
     """Waits until no Operation runs on the node (its own, or a converge of several nodes): one a stopped join left
     behind holds the node, and the Gateway refuses node:add and node:role:add while it runs (operation.target_busy). Its
     outcome does not matter; join checks the node's state afterwards."""
+    waited = False
     for scope in (name, "*"):
         status, res = api("GET", f"/operations?status=running&node={scope}&limit=50")
         if status != 200 or not isinstance(res, dict) or not isinstance(res.get("data"), list):
             _, summary = api_error_summary(res)
             sys.exit(f"{name}: GET /operations answered {status}: {summary}")
         for op in res["data"]:
+            waited = True
             say(f"{name}: waiting for the running {op['kind']} {op['id']}")
             follow(op["id"], ROLE_WAIT, f"{name} earlier {op['kind']}", must_succeed=False)
+    return waited
 
 
 def has_user(name, user):
@@ -217,10 +220,10 @@ def agent_of(name):
     return version, digest
 
 
-def agent_current(name):
+def agent_current(name, gateway):
     """Puts the Gateway's agent on the node: a new version next to the old one, `current` flipped, the unit restarted
     when already installed (a fresh unjoined guest gets the unit during node:add)."""
-    version, digest = agent_of(GATEWAY)
+    version, digest = gateway
     if not version:
         sys.exit(f"the inner gateway has no {AGENT}/current/bin/orbit-agent (orbit-runtime-refresh makes it)")
     have, have_digest = agent_of(name)
@@ -242,15 +245,16 @@ def agent_current(name):
 
 def agents():
     """The Gateway's agent on every node, and every node online with it."""
+    gateway = agent_of(GATEWAY)
     for name in NODES:
         if node(name) is None:
             sys.exit(f"{name}: unknown to the inner Gateway; join the fleet first (fanout-fleet.py join)")
-        if agent_current(name):
+        if agent_current(name, gateway):
             time.sleep(3)
         n = wait_online(name, ONLINE_WAIT)
         if not n or not n.get("online"):
             sys.exit(f"{name}: not online with the new agent after {ONLINE_WAIT}s")
-    return check()
+    return check(gateway)
 
 
 def converge():
@@ -263,14 +267,29 @@ def converge():
     return check()
 
 
+def role_states(n):
+    return {r["role"]: r["status"] for r in (n or {}).get("roles", [])}
+
+
 def join():
+    gateway = agent_of(GATEWAY)
+    healthy = {}
     for name, spec in NODES.items():
         # The Gateway's agent first: node:add and the online wait need its heartbeat, and the Gateway's NATS permissions
         # refuse the subjects an older agent publishes on, so an older agent never comes online.
-        if agent_current(name):
+        switched = agent_current(name, gateway)
+        if switched:
             time.sleep(3)
-        settle(name)
+        # Even an online node can be held by an interrupted join or fleet converge.
+        if settle(name):
+            healthy.clear()
         n = node(name)
+        if not switched and n and n.get("online"):
+            states = role_states(n)
+            if all(states.get(role) == "active" for role in spec["roles"]):
+                healthy[name] = n
+                continue
+        healthy.clear()  # Repairs can outlast earlier nodes' heartbeats.
         if n is None:
             add(name)
         else:
@@ -284,7 +303,7 @@ def join():
         n = wait_online(name, ONLINE_WAIT)
         if not n or not n.get("online"):
             sys.exit(f"{name}: not online after the join")
-        states = {r["role"]: r["status"] for r in n.get("roles", [])}
+        states = role_states(n)
         for role in spec["roles"]:
             if states.get(role) == "active":
                 continue
@@ -293,16 +312,16 @@ def join():
                 sys.exit(f"{name}: node:role:add {role} answered {status}: {res}")
             say(f"{name}: node:role:add {role} (was {states.get(role, 'absent')})")
             follow(res["data"]["id"], ROLE_WAIT, f"{name} role {role}")
-    return check()
+    return check(gateway, healthy)
 
 
-def check():
+def check(gateway=None, healthy=None):
     failed = False
-    gw_version, gw_digest = agent_of(GATEWAY)
+    gw_version, gw_digest = gateway or agent_of(GATEWAY)
     for name, spec in NODES.items():
-        n = wait_online(name, ONLINE_WAIT)
+        n = (healthy or {}).get(name) or wait_online(name, ONLINE_WAIT)
         version, digest = agent_of(name)
-        states = {r["role"]: r["status"] for r in (n or {}).get("roles", [])}
+        states = role_states(n)
         wanted = {role: states.get(role, "absent") for role in spec["roles"]}
         ok = bool(n and n.get("online")) and all(s == "active" for s in wanted.values())
         failed |= not ok

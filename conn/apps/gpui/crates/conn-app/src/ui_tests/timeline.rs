@@ -612,3 +612,86 @@ fn upward_scroll_during_live_preview_streaming_never_snaps_back_to_bottom(cx: &m
         "streaming live preview updates must never snap reader back to bottom"
     );
 }
+
+/// A user message holding a bare `orbit://thread/…` link (any case, `orbit-dev://` too) shows
+/// it as a thread chip, and a click on the chip opens that thread inside the app.
+#[gpui_kit::test]
+fn a_bare_orbit_thread_link_in_a_user_message_is_a_chip_that_opens_its_thread(
+    cx: &mut TestAppContext,
+) {
+    let (window, app) = mount_app(cx);
+    let user = |id: &str, text: &str| TimelineEntry::User {
+        id: id.to_owned(),
+        text: text.to_owned(),
+        created_by_agent: false,
+        sender: None,
+        created_at: Some("2026-12-18T10:00:00.000Z".to_owned()),
+        attachments: Vec::new(),
+        is_steer: false,
+        review_comments: Vec::new(),
+        run_id: Some(format!("run-{id}")),
+    };
+    let mut thread = ThreadState::new("thread-selected");
+    thread.synchronized = true;
+    thread
+        .entries
+        .push(user("u-orbit", "orbit://thread/env-main/thread-pinned"));
+    thread.entries.push(user(
+        "u-orbit-dev",
+        "ORBIT-DEV://thread/env-main/thread-pinned",
+    ));
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.learn_primary_environment_for_test("env-main", cx);
+            app.set_thread_for_test("thread-selected".to_owned(), thread, cx);
+        });
+    });
+    for _ in 0..4 {
+        cx.update_window(window, |_, w, cx| w.render_frame(cx))
+            .expect("a frame");
+        cx.run_until_parked();
+    }
+    let selected = |cx: &mut TestAppContext| {
+        cx.update(|cx| app.read(cx).selected_thread_for_test().map(str::to_owned))
+    };
+    assert_eq!(selected(cx).as_deref(), Some("thread-selected"));
+
+    let bubble = |cx: &mut TestAppContext, entry: &str| {
+        let leaf = format!(
+            "{:?}",
+            gpui_kit::ElementId::from(format!("chat-user-{entry}"))
+        );
+        cx.update_window(window, |_, window, _| {
+            window
+                .elements()
+                .into_iter()
+                .find(|element| {
+                    element
+                        .path()
+                        .last()
+                        .is_some_and(|id| format!("{id:?}") == leaf)
+                })
+                .map(|element| element.bounds())
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| panic!("the {entry} bubble is on screen"))
+    };
+    let orbit = bubble(cx, "u-orbit");
+    let _ = bubble(cx, "u-orbit-dev");
+
+    // The chip starts the bubble's text (16px in, 10px down): a click on it opens the thread it
+    // names. Plain text, as the bubble drew it before, opens nothing.
+    let chip = gpui_kit::point(
+        orbit.origin.x + gpui_kit::px(26.0),
+        orbit.origin.y + gpui_kit::px(20.0),
+    );
+    cx.update_window(window, |_, w, cx| {
+        w.pointer_down(chip, MouseButton::Left, cx);
+        w.pointer_up(chip, MouseButton::Left, cx);
+    })
+    .expect("a click");
+    cx.run_until_parked();
+    assert_eq!(selected(cx).as_deref(), Some("thread-pinned"));
+}
