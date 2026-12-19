@@ -12,7 +12,7 @@ Conn prioritizes small binaries, low idle memory, shared typed contracts, and na
 | **Agent Station runtime** | Rust (Edition 2024, `rustc 1.99+`), `axum 0.8`, `tokio` (`rt` single-thread by default), `rusqlite`, `laravel-rust` | Built for both macOS hosts and Linux Orbit containers (one or two clients per container). |
 | **Wire protocol** | Effect 4 RPC over WebSocket (`/ws?orchestrationProtocol=2`) | Hand-written codec in `conn-ws` + typed contract in `conn-contract`. |
 | **MCP server** | Hand-written Streamable HTTP `/mcp` (`conn-mcp`, ~300 LOC transport) | Deliberately rejected `rmcp` (+0.94 MB binary, +0.12 MB RSS/session, SSE-only). |
-| **Commander on Mac UI** | Rust + GPUI (`gpui-kit = "=0.9.0"`), Metal 120fps, AppKit vibrancy | Native macOS windowing; bundled Bun web panels staged in `Contents/Resources/panels`. |
+| **Commander on Mac UI** | Rust + GPUI (`gpui-kit = "=0.9.0"`), Metal 120fps, AppKit vibrancy | Native macOS windowing; Bun web panels hosted by Orbit, none shipped in the app bundle. |
 | **Commander on Mac browser** | `cef-rs` (`conn-web`) loaded via `dlopen` + CDP (`conn-preview-driver`) | Shared Chromium runtime for collaborative browser tabs and web-panel add-ons. |
 | **Commander on Mac terminal** | `alacritty_terminal` (`conn-panel-terminal`) + server `pty-process` (`conn-terminal`) | Native GPU-rendered terminal attached to server-owned PTYs with scrollback. |
 | **Commander on iPhone UI** | SwiftUI + `DesignKit` + `ConnCore.xcframework` (UniFFI from `crates/conn-ffi`) | Reuses `conn-client`, `conn-state`, and `conn-orbit` verbatim from Rust. |

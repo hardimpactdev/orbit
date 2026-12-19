@@ -66,12 +66,9 @@ if [[ "$HAS_EXPECTED_SIGN" == "1" && -n "$EXPECTED_NORM" && "$TARGET_NORM" == "$
     fi
   fi
 
-  # Bundled web panels that dev-hot.sh staged; sealed into the signature with the rest. A set but
-  # missing cache fails the signing rather than ship a bundle without its panels.
-  if [[ -n "${CONN_DX_PANELS:-}" ]]; then
-    "$(dirname "${BASH_SOURCE[0]}")/../stage-panels.sh" --publish "$CONN_DX_PANELS" \
-      "$TARGET_REAL/Contents/Resources/panels"
-  fi
+  # Web panels load from Orbit, not the bundle: drop a panel tree an earlier dev-hot.sh run
+  # published into this installed bundle, so it is not sealed into the new signature.
+  rm -rf "$TARGET_REAL/Contents/Resources/panels"
 
   ENTITLEMENT_ARGS=()
   if [[ -n "${CONN_DEV_ENTITLEMENTS:-}" && -f "${CONN_DEV_ENTITLEMENTS}" ]]; then
