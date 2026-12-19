@@ -50,12 +50,47 @@ async fn ready(app: &Application) -> (TestState, i64) {
     (s, body["data"]["id"].as_i64().unwrap())
 }
 
-async fn create(s: &TestState, body: Value) -> (StatusCode, Value) {
-    call(s, Method::POST, T, Some(body)).await
+/// `task:create`. A top-level task asked for in `todo` is created the way a caller now has to: in `backlog`, its brief
+/// version approved with `task:brief-review`, then moved to `todo`, so it starts as one created in `todo` did before
+/// brief review. A refusal of either step is the answer; the created reply is the moved task.
+async fn create(s: &TestState, mut body: Value) -> (StatusCode, Value) {
+    if body["status"] != "todo" || !body["parent_id"].is_null() {
+        return call(s, Method::POST, T, Some(body)).await;
+    }
+    body["status"] = json!("backlog");
+    let (status, created) = call(s, Method::POST, T, Some(body)).await;
+    if status != StatusCode::CREATED {
+        return (status, created);
+    }
+    let id = created["data"]["id"].clone();
+    approve(s, &id).await;
+    let (status, moved) = update(s, &id, json!({"status": "todo"})).await;
+    if status != StatusCode::OK {
+        return (status, moved);
+    }
+    (StatusCode::CREATED, moved)
 }
 
+/// `task:update`. A bare move to `todo` first approves the task's current brief version, as its reviewer would.
 async fn update(s: &TestState, id: &Value, body: Value) -> (StatusCode, Value) {
+    if body == json!({"status": "todo"}) {
+        approve(s, id).await;
+    }
     call(s, Method::PATCH, &format!("{T}/{id}"), Some(body)).await
+}
+
+/// Approves the current brief version of top-level task `id` with `task:brief-review`, and answers the task.
+async fn approve(s: &TestState, id: &Value) -> Value {
+    let version = show(s, id).await["brief_review"]["version"].clone();
+    let (status, body) = call(
+        s,
+        Method::POST,
+        &format!("{T}/{id}/brief-reviews"),
+        Some(json!({"version": version, "verdict": "approved", "reviewer": "test-reviewer"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["data"].clone()
 }
 
 async fn show(s: &TestState, id: &Value) -> Value {
@@ -114,8 +149,13 @@ async fn a_backlog_task_shows_its_full_record_and_readiness(app: Application) {
             "tasks.brief_invalid",
             "tasks.brief_invalid",
             "tasks.brief_invalid",
-            "tasks.command_deliverable_required"
+            "tasks.command_deliverable_required",
+            "tasks.brief_review_required"
         ]
+    );
+    assert_eq!(
+        task["brief_review"],
+        json!({"version": 1, "state": "pending", "verdict": null})
     );
     let mut shown = show(&s, &task["id"]).await;
     assert_eq!(
@@ -136,8 +176,25 @@ async fn a_backlog_task_shows_its_full_record_and_readiness(app: Application) {
         json!({"brief": READY, "deliverables": command()}),
     )
     .await;
-    let ready = show(&s, &task["id"]).await;
-    assert_eq!(ready["todo_readiness"]["ready"], true);
+    // The brief contract holds, but the edited brief is version 2 and no one approved it.
+    let pending = show(&s, &task["id"]).await;
+    assert_eq!(pending["brief_review"]["version"], 2);
+    assert_eq!(
+        pending["todo_readiness"]["issues"][0]["code"],
+        "tasks.brief_review_required"
+    );
+    assert_eq!(pending["todo_readiness"]["ready"], false);
+    assert_eq!(pending["hub"]["available_actions"], json!(["cancel"]));
+    let ready = approve(&s, &task["id"]).await;
+    assert_eq!(ready["brief_review"]["state"], "approved");
+    assert_eq!(
+        ready["brief_review"]["verdict"]["reviewer"],
+        "test-reviewer"
+    );
+    assert_eq!(
+        ready["todo_readiness"],
+        json!({"ready": true, "issues": []})
+    );
     assert_eq!(
         ready["hub"]["available_actions"],
         json!(["move_to_todo", "cancel"])
@@ -165,12 +222,79 @@ async fn moving_to_todo_follows_the_todo_brief_contract(app: Application) {
     // The refused move changed nothing.
     assert_eq!(show(&s, &id).await["brief"], "Draft.");
 
+    // An edit and a move in one request: the edit makes a new brief version no one approved, so the move is refused
+    // and the edit rolls back with it.
     let (status, body) = update(
         &s,
         &id,
         json!({"brief": READY, "deliverables": command(), "status": "todo"}),
     )
     .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "tasks.brief_review_required"),
+        "{body}"
+    );
+    assert_eq!(body["error"]["details"]["version"], 2);
+    let shown = show(&s, &id).await;
+    assert_eq!(
+        (
+            shown["brief"].as_str(),
+            shown["brief_review"]["version"].as_i64()
+        ),
+        (Some("Draft."), Some(1))
+    );
+    let (status, body) = update(&s, &id, json!({"brief": READY, "deliverables": command()})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // A verdict on a version that is no longer current is refused and stores nothing.
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        &format!("{T}/{id}/brief-reviews"),
+        Some(json!({"version": 1, "verdict": "approved", "reviewer": "test-reviewer"})),
+    )
+    .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "tasks.brief_review_stale"),
+        "{body}"
+    );
+    // A reviewer cannot speak for the Gateway.
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        &format!("{T}/{id}/brief-reviews"),
+        Some(json!({"version": 2, "verdict": "approved", "reviewer": "system:create_ready"})),
+    )
+    .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::UNPROCESSABLE_ENTITY, "validation_failed"),
+        "{body}"
+    );
+    // Changes requested on the current version keep the task out of todo.
+    let (status, body) = call(
+        &s,
+        Method::POST,
+        &format!("{T}/{id}/brief-reviews"),
+        Some(json!({"version": 2, "verdict": "changes_requested", "reviewer": "test-reviewer", "findings": "Name the file."})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["brief_review"]["state"], "changes_requested");
+    let (status, body) = call(
+        &s,
+        Method::PATCH,
+        &format!("{T}/{id}"),
+        Some(json!({"status": "todo"})),
+    )
+    .await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "tasks.brief_review_required"),
+        "{body}"
+    );
+    let (status, body) = update(&s, &id, json!({"status": "todo"})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let task = &body["data"];
     assert_eq!(task["status"], "todo");
@@ -1387,12 +1511,14 @@ async fn create_unqueued(s: &TestState, mut body: Value) -> Value {
     let (status, created) = create(s, body).await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     let id = created["data"]["id"].clone();
-    move_to_todo_unqueued(&id).await;
+    move_to_todo_unqueued(s, &id).await;
     show(s, &id).await
 }
 
-/// Moves a ready `backlog` task to `todo` in the database, without queuing its start (see [`todo_task`]).
-async fn move_to_todo_unqueued(id: &Value) {
+/// Approves a ready `backlog` task's brief and moves it to `todo` in the database, without queuing its start (see
+/// [`todo_task`]).
+async fn move_to_todo_unqueued(s: &TestState, id: &Value) {
+    approve(s, id).await;
     db::sql("UPDATE tasks SET status = 'todo', ready_at = ?2 WHERE id = ?1")
         .unwrap()
         .bind(id.as_i64().unwrap())

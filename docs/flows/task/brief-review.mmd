@@ -1,0 +1,49 @@
+sequenceDiagram
+  %% command: task:brief-review
+  %% scope: a reviewer's verdict on one exact brief version of a top-level task. The verdict gates the task's move to `todo`, its queued and requested starts and its first turn (see `task/update` and `task/start`); it starts nothing itself
+  %% internal: brief versions are recorded by the writes that change a brief (`task:create`, `task:update`, subtask create and delete, a GitHub feedback fix-up), never by this command; Gateway-written briefs carry the Gateway's own approval (`system:create_ready` for task groups created ready, `system:github_feedback` for a fix-up of an approved brief, `migrated_legacy_todo` for tasks already in `todo` when brief review was introduced)
+  %% not built yet: the automatic read-only brief-review agent that calls this command (5B-1b)
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
+  participant C as HTTP / MCP<br/>API · MCP tools · reviewer
+  participant G as Gateway<br/>tasks extension
+  participant D as Database<br/>brief versions · verdicts
+  opt read the brief first
+    C->>G: task:show<br/>GET /api/v1/tasks/{task}
+    G-->>C: 200 OK<br/>task · brief_review version · state · verdict
+    %%> Result:
+    %%> - `brief_review.version` is the task's current brief version: an immutable snapshot of its title, brief, own deliverables and its subtasks' titles, briefs and deliverables in position order, numbered from 1
+    %%> - `brief_review.state` is the latest verdict on that version (`approved` or `changes_requested`), or `pending`; a verdict on an older version never counts
+  end
+  C->>G: task:brief-review<br/>POST /api/v1/tasks/{task}/brief-reviews
+  %%> Request:
+  %%> - `POST /api/v1/tasks/{task}/brief-reviews` with `{ "version": n, "verdict": "approved" | "changes_requested", "reviewer": "...", "findings": "..." }`
+  %%> - MCP: `tools/call` `task-brief-review` with `{ "task": <id>, "version": n, ... }`
+  Note over G: Authenticate and check the verdict<br/>switch · body · top-level task
+  %%> Checks:
+  %%> - WireGuard peer identity and Gateway access (`403`), the `tasks` switch (`409 extension.disabled`), a valid task ID (`422 validation_failed`)
+  %%> - the body: `version` a whole number from 1, `verdict` `approved` or `changes_requested`, `reviewer` 1 to 200 characters and never a name the Gateway keeps for itself (`system:*`, `migrated_legacy_todo`), `findings` at most 8000 characters and required with `changes_requested`, and no other field (`422 validation_failed`)
+  %%> - the task exists (`404 not_found`) and is a top-level task (`409 tasks.not_a_task`): its subtasks are part of its brief
+  alt refused
+    G--xC: Error reply<br/>403 · 404 · 409 · 422
+  else admitted
+    G->>D: Insert the verdict only while version is current<br/>one statement · task.updated
+    %%> What it does:
+    %%> - one guarded insert stores the verdict only while `version` is still the task's highest brief version, so an edit that commits between the reviewer's read and the verdict can never leave a verdict on it
+    alt version is not the current one
+      D--xG: Nothing stored
+      G--xC: Error reply<br/>409 tasks.brief_review_stale · details.current_version
+      %%> Errors:
+      %%> - nothing is stored and no event is sent; read the task again and review `details.current_version`
+    else stored
+      D-->>G: Verdict on the current version
+      G-)C: task.updated live event<br/>task ID only
+      G-->>C: 200 OK<br/>task · brief_review
+      %%> Result:
+      %%> - the task as `task:show` returns it, with its new `brief_review`; a `backlog` task's `todo_readiness` drops `tasks.brief_review_required` once approved
+      %%> - an approval lets the task move to `todo` with `task:update`, which queues its start; a `todo` task whose start failed `tasks.brief_review_required` starts again with `task:start`. `changes_requested` keeps both refused
+      %%> - any later edit of the task or a subtask records the next version, which this verdict does not cover
+    end
+  end

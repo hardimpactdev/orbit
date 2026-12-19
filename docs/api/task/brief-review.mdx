@@ -1,0 +1,47 @@
+---
+title: "task:brief-review"
+sidebarTitle: "task:brief-review"
+description: "Record a reviewer's verdict on one exact brief version of a task. A task enters todo and runs its first turn only under an approval of its current version."
+---
+
+Record a verdict on the brief version a reviewer read. Every top-level task keeps immutable, numbered versions of its brief: its title, brief, own deliverables and its subtasks' titles, briefs and deliverables in order. A task moves to `todo`, queues its start and runs its first turn only while the latest verdict on its current version is `approved`.
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/tasks/1/brief-reviews" \
+  -H 'Content-Type: application/json' \
+  -d '{"version": 2, "verdict": "approved", "reviewer": "brief-reviewer"}'
+```
+
+The reply is the task, as [`task:show`](/api/task/show) returns it, with its new `brief_review`:
+
+```json
+{"version": 2, "state": "approved", "verdict": {"version": 2, "verdict": "approved", "reviewer": "brief-reviewer", "findings": null, "created_at": "2026-12-19T15:00:00.000+00:00"}}
+```
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
+- **Body**: `version` is the brief version the reviewer read, `brief_review.version` on the task. `verdict` is `approved` or `changes_requested`. `reviewer` names who reviewed it (1 to 200 characters). `findings` (at most 8000 characters) is required with `changes_requested`.
+- **One exact version**: The verdict is stored only while `version` is still the task's current brief version, in one statement. A verdict on a brief edited after it was read is refused with `409 tasks.brief_review_stale`, and `details.current_version` names the version to review. Nothing is stored.
+- **Versions**: [`task:create`](/api/task/create) records version 1. Every change to the task's `title`, `brief` or own `deliverables` with [`task:update`](/api/task/update), and every subtask added, changed, moved or deleted, records the next version in the same transaction. No earlier verdict covers it, so `brief_review.state` returns to `pending`. A change that leaves the brief as it was records no version.
+- **What an approval allows**: A `backlog` task's `todo_readiness` drops `tasks.brief_review_required`, and the task can move to `todo`, which queues its start. A `todo` task whose start failed `tasks.brief_review_required` starts again with [`task:start`](/api/task/start). The verdict itself starts nothing. `changes_requested` keeps the move and the start refused.
+- **The Gateway's own approvals**: The Gateway approves briefs it writes itself: `system:create_ready` for a task group it creates ready, `system:github_feedback` for a fix-up subtask from trusted pull request feedback on an approved brief, and `migrated_legacy_todo` for tasks already in `todo` when brief review was introduced. A caller cannot use these names (`422 validation_failed`).
+- **Subtasks**: A subtask is part of its task's brief and has no review of its own (`409 tasks.not_a_task`).
+- **Live update**: One `task.updated` event follows the commit.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-brief-review` when `tasks` is enabled.
+
+## Flow
+
+<div className="flow-at" data-chart="task/brief-review"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `404` | `not_found` | Task not found. |
+| `409` | `extension.disabled` | The `tasks` extension switch is off. |
+| `409` | `tasks.not_a_task` | The record is a subtask. |
+| `409` | `tasks.brief_review_stale` | `version` is not the task's current brief version. |
+| `422` | `validation_failed` | Invalid task identifier or body, or a reviewer name the Gateway keeps for itself. |

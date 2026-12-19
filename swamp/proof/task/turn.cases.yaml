@@ -47,7 +47,7 @@ cases:
               body:
                 project_id: "${proj.id}"
                 title: Proof interactive macOS task
-                status: todo
+                status: backlog
                 mode: interactive
                 brief: |
                   **Problem:**
@@ -66,9 +66,27 @@ cases:
                 request: none
                 json:
                   - {path: data.mode, equals: interactive}
-                  - {path: data.status, equals: todo}
+                  - {path: data.status, equals: backlog}
                   - {path: data.interactive.phase, equals: pending}
                   - {path: data.interactive.ready_to_finish, equals: false}
+          - api:
+              method: POST
+              path: "tasks/${interactive_id}/brief-reviews"
+              body: {version: 1, verdict: approved, reviewer: proof-brief-reviewer}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.brief_review.state, equals: approved}
+          - api:
+              method: PATCH
+              path: "tasks/${interactive_id}"
+              body: {status: todo}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: todo}
         expect:
           - api:
               method: GET
