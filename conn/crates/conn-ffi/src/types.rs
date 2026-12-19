@@ -199,6 +199,15 @@ pub struct FfiThreadSummary {
     /// Direct subagents that work or wait on a subagent of their own, in shell order, listed
     /// under the row (desktop `SidebarAgents`). Idle and finished ones are left out.
     pub agents: Vec<FfiActiveAgent>,
+    /// The name the thread's Orbit Project shows: the Hub's display name (else its slug) where
+    /// the session's Hub identity covers the thread's environment, else Station's slug. `None`
+    /// when the thread is not filed.
+    #[uniffi(default)]
+    pub orbit_project_label: Option<String>,
+    /// The thread's Orbit Project icon by the shared rules: the Hub Project's own Lucide, emoji
+    /// or monogram icon, else its label's monogram. `None` when the thread is not filed.
+    #[uniffi(default)]
+    pub orbit_project_icon: Option<crate::project_sync::FfiOrbitProjectIconFace>,
 }
 
 /// A thread row's status badge, highest priority first (Nick, 2026-12-06): Approval, Question,
@@ -937,6 +946,7 @@ fn map_thread_summary(
     };
 
     let order = conn_state::SidebarOrder::for_thread(thread, settled);
+    let filing = shell.orbit_filing(thread);
     // The shell has no catalog: the label falls back to the prettified slug and raw effort.
     let model_label = conn_state::SubagentModel::from_selection(
         &thread.provider_instance_id,
@@ -948,7 +958,9 @@ fn map_thread_summary(
         order_key: order.key.to_owned(),
         order_time_ms: order.newest_first.0,
         sidebar_project_key: conn_state::sidebar_project_key(shell, thread).into_owned(),
-        orbit_project_slug: shell.orbit_filing(thread).slug().map(str::to_owned),
+        orbit_project_slug: filing.slug().map(str::to_owned),
+        orbit_project_label: filing.label().map(str::to_owned),
+        orbit_project_icon: crate::project_sync::filing_face(&filing),
         id: thread.id.clone(),
         project_id: thread.project_id.clone(),
         title: thread.title.clone(),

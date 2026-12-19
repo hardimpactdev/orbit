@@ -16,6 +16,7 @@ use crate::orbit::{
     FfiOrbitConnectFailure, FfiOrbitConnectOutcome, FfiOrbitSession, OrbitCore,
     orbit_connect_failure,
 };
+use crate::project_sync::FfiProjectIdentityStatus;
 use crate::types::{
     FfiConnectionStatus, FfiError, FfiOrbitErrorReason, FfiSavedSession, FfiShellSnapshot,
     FfiThreadSnapshot,
@@ -911,6 +912,14 @@ fn hub_session(saved: Option<FfiSavedSession>) -> Option<FfiSavedSession> {
     saved.filter(|s| s.orbit_server_id.is_some())
 }
 
+/// A Hub answer a sign-out or an identity switch superseded: the caller keeps what it shows.
+fn superseded() -> FfiError {
+    FfiError::Orbit {
+        message: "the Hub or account changed while Projects were read".to_owned(),
+        reason: FfiOrbitErrorReason::Unreachable,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Recover {
     Allowed,
@@ -944,6 +953,8 @@ pub struct ConnSession {
     cache_dir: Option<PathBuf>,
     /// The current attempt's offline reader.
     offline: Mutex<Option<(u64, Arc<OfflineReader>)>>,
+    /// The Hub Project identity this session's connections resolve threads with.
+    hub: Mutex<crate::project_sync::HubProjection>,
     this: Weak<ConnSession>,
 }
 
@@ -965,6 +976,7 @@ impl ConnSession {
             machine: Mutex::new(Machine::new()),
             cache_dir,
             offline: Mutex::new(None),
+            hub: Mutex::default(),
             this: this.clone(),
         })
     }
@@ -978,7 +990,24 @@ impl ConnSession {
         environment_id: Option<String>,
     ) {
         conn_client::perf::mark("session.attached");
+        core.set_hub_filings(self.hub().filings());
         self.step(|m| m.attached(id, core, server_url, environment_id));
+    }
+
+    fn hub(&self) -> std::sync::MutexGuard<'_, crate::project_sync::HubProjection> {
+        self.hub.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Hands what a projection step did to the live connection's shell.
+    fn project(&self, projected: crate::project_sync::Projected) {
+        let hub = match projected {
+            crate::project_sync::Projected::Kept => return,
+            crate::project_sync::Projected::Shown(filings) => Some(filings),
+            crate::project_sync::Projected::Cleared => None,
+        };
+        if let Some(core) = self.core() {
+            core.set_hub_filings(hub);
+        }
     }
 
     /// Runs one machine step, carries out its effects, then publishes the new state.
@@ -1550,8 +1579,96 @@ impl ConnSession {
         self.step(Machine::connect_primary_agent);
     }
 
+    /// Signs out: the connection ends and the Hub Project identity it showed is withdrawn; the
+    /// Project identity cache reads and writes nothing until a Hub answer confirms an account
+    /// again.
     pub fn sign_out(&self) {
+        let projected = self.hub().sign_out(&self.orbit.project_sync);
+        self.project(projected);
         self.step(Machine::sign_out);
+    }
+
+    /// Persists the confirmed Project identity cache in `directory`, an absolute path in the
+    /// host's application-support folder ([`OrbitCore::set_project_cache_directory`]). Call it
+    /// before the first [`Self::refresh_project_identity`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FfiError::InvalidInput`] when `directory` is empty or not absolute.
+    pub fn set_project_cache_directory(&self, directory: String) -> Result<(), FfiError> {
+        self.orbit.set_project_cache_directory(directory)
+    }
+
+    /// Confirms the Hub and account through a live `GET /conn/me` answer, shows that scope's
+    /// cached Project identity until a live read replaces it, then reads `project-sync` and
+    /// projects it into the connection's thread list (labels, icons and groups). Call it at
+    /// launch and on foreground.
+    ///
+    /// The scope is only ever the Hub that answered (its verified Fleet Root) and the Node it
+    /// named: never a Project id, a display name or a saved session. Another account or Hub than
+    /// before withdraws what was shown at once. A `401`/`403` on either read withdraws it and the
+    /// cached entry. A transient failure keeps what is shown. An answer that a sign-out, an
+    /// identity switch or a newer read superseded changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`]: `Unreachable` for a
+    /// superseded answer.
+    pub async fn refresh_project_identity(&self) -> Result<FfiProjectIdentityStatus, FfiError> {
+        let started = self.hub().generation();
+        let scope = match self.orbit.confirmed_scope().await {
+            Ok(scope) => scope,
+            Err(error) => {
+                if crate::project_sync::access_withdrawn(&error) {
+                    let mut hub = self.hub();
+                    if hub.generation() == started {
+                        let projected = hub.sign_out(&self.orbit.project_sync);
+                        drop(hub);
+                        self.project(projected);
+                    }
+                }
+                return Err(error.into());
+            }
+        };
+        let generation = {
+            let mut hub = self.hub();
+            if hub.generation() != started {
+                return Err(superseded());
+            }
+            if let Some(scope) = &scope {
+                let projected = hub.confirm(&self.orbit.project_sync, scope);
+                self.project(projected);
+            }
+            hub.generation()
+        };
+        let sync = self.orbit.project_sync.clone();
+        let read = self
+            .orbit
+            .handle()
+            .spawn(async move { sync.sync().await })
+            .await
+            .map_err(|_| FfiError::Closed)?;
+        let status = {
+            let mut hub = self.hub();
+            let projected = hub.apply(generation, &self.orbit.project_sync, &read);
+            self.project(projected);
+            hub.status()
+        };
+        read.map_err(crate::project_sync::sync_error)?;
+        Ok(status)
+    }
+
+    /// The host left the Hub (disconnected from it or replaced it): the Hub Project identity is
+    /// withdrawn and the cache forgets the Hub and the account.
+    pub fn reset_project_identity(&self) {
+        let projected = self.hub().reset(&self.orbit.project_sync);
+        self.project(projected);
+    }
+
+    /// The Hub Project identity this session projects now.
+    #[must_use]
+    pub fn project_identity_status(&self) -> FfiProjectIdentityStatus {
+        self.hub().status()
     }
 
     pub fn retry(&self) {
