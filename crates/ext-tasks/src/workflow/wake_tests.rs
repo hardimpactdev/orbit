@@ -1970,7 +1970,7 @@ pub(super) async fn interactive_started() -> Row {
 }
 
 /// An interactive task idle on its task instance after its first turn, as `task:turn` finds it.
-async fn interactive_idle() -> Row {
+pub(super) async fn interactive_idle() -> Row {
     let id = interactive_started().await.id;
     let mut workflow = store::workflow(id).await.unwrap().unwrap();
     let Step::Agent(active) = &workflow.step else {
@@ -1984,7 +1984,7 @@ async fn interactive_idle() -> Row {
     tasks::find(id).await.unwrap()
 }
 
-fn edit(request_id: Uuid) -> InteractiveTurnInput {
+pub(super) fn edit(request_id: Uuid) -> InteractiveTurnInput {
     InteractiveTurnInput {
         prompt: "PROOF-EDIT-B: add marker B.".into(),
         request_id: Some(request_id),

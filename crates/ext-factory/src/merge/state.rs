@@ -9,7 +9,7 @@ use orbit_proto::instance_check::Commit;
 /// GitHub's dequeue reason for a pull request someone took out of the queue by hand.
 const MANUAL: &str = "MANUAL";
 /// The failure recorded when GitHub evicts a pull request for red CI without naming the check.
-const MERGE_QUEUE_CHECK: &str = "merge_queue";
+pub(super) const MERGE_QUEUE_CHECK: &str = "merge_queue";
 
 /// The recorded facts of one pull request.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

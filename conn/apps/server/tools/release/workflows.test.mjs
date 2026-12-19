@@ -46,7 +46,7 @@ test("workflows: every pull request job runs on a GitHub-hosted runner (except t
 });
 
 test("workflows: every tracked workflow is on disk, so the runner rules read the whole inventory", (t) => {
-  // A sparse checkout (conn-server-checks.yml) that dropped a workflow would let the rules above pass
+  // A sparse or partial checkout that dropped a workflow would let the rules above pass
   // without reading it. Git's index lists every tracked file, checked out or not.
   // Git runs without the user's configuration, as in the archive test below: no global or system
   // file and a throwaway HOME, so it reads no ~/.gitconfig (check.sh's canary watches the decoys).
@@ -429,8 +429,8 @@ test("the documented git archive installs the signer and its dependencies at the
   const env = { PATH: "/usr/bin:/bin", HOME: dir, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_NO_LAZY_FETCH: "1",
     GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" };
   const git = (...args) => execFileSync("git", args, { env }).toString().trim();
-  // The documented command runs on a full trusted clone. Hosted CI has a blob-less sparse checkout, where
-  // archiving HEAD reads blobs outside the path (the in-tree attributes) that it never fetched. So a scratch
+  // The documented command runs on a full trusted clone. A blob-less or sparse checkout, where archiving
+  // HEAD reads blobs outside the path (the in-tree attributes) it never fetched, must pass too. So a scratch
   // repository borrows this checkout's objects and commits HEAD's tree for the documented path at the same
   // place, then runs the documented archive on it: no fetch, no unrelated blob, and a missing object fails.
   const path = archive[1];
@@ -516,15 +516,14 @@ test("station: the shared build reuses the release Linux job's pins and locked s
   const archive = buildJobs.archive;
   const reproduce = buildJobs.reproduce;
   const linux = jobBlocks(release).linux;
-  for (const line of ["targets: x86_64-unknown-linux-musl", "sudo apt-get update -q && sudo apt-get install -y -q musl-tools",
-    "/contracts/gateway-operations/", "/contracts/github-pr/", "/conn/apps/server/"]) {
+  for (const line of ["targets: x86_64-unknown-linux-musl", "sudo apt-get update -q && sudo apt-get install -y -q musl-tools"]) {
     NodeAssert.ok(archive.includes(line), line);
     NodeAssert.ok(reproduce.includes(line), line);
     NodeAssert.ok(linux.includes(line), line);
   }
-  // conn-server no longer builds orbit-target-notices (managed mode removed in 2D-3).
+  // Each job checks out the whole tree: a sparse checkout is blob-less, and its promisor fetch has no retry.
   for (const block of [archive, reproduce, linux]) {
-    NodeAssert.ok(!block.includes("/contracts/target-notices/"));
+    NodeAssert.doesNotMatch(block, /sparse-checkout|blob:none/);
   }
   for (const action of ["actions/checkout@", "dtolnay/rust-toolchain@", "actions/setup-node@"]) {
     const pin = (text) => new RegExp(`uses: (${action.replace(/[/@]/g, "\\$&")}[0-9a-f]{40})`).exec(text)?.[1];

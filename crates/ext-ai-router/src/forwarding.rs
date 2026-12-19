@@ -192,7 +192,7 @@ impl GuardResponder {
     }
 }
 
-async fn configured(host: &dyn Host) -> HostResult<bool> {
+pub(crate) async fn configured(host: &dyn Host) -> HostResult<bool> {
     Ok(host
         .database()?
         .query("SELECT 1 FROM ai_router_setups WHERE id = 1 AND client_key IS NOT NULL")
@@ -338,7 +338,7 @@ async fn answer_credential(host: &dyn Host, request: NodeRequest) -> HostResult<
 }
 
 /// Linux app-dev nodes provision Hub-issued credentials into their development and task containers.
-fn receives_credentials(node: &orbit_extension::NodeFacts) -> bool {
+pub(crate) fn receives_credentials(node: &orbit_extension::NodeFacts) -> bool {
     node.platform == "linux" && node.roles.iter().any(|role| role == "app-dev")
 }
 

@@ -267,6 +267,8 @@ fn shape(kind: &str) -> Vec<&'static str> {
             "kernel",
             "time",
             "dns",
+            "wireguard",
+            "broker",
             "agent",
             "wireguard_ip",
             "lan_ip",
@@ -712,7 +714,12 @@ async fn node_updated_carries_the_presence_view(app: Application) {
 
     let report: orbit_proto::state::NodeState = serde_json::from_value(json!({
         "node": "n1", "observed_at": Utc::now(), "roles": {}, "tools": {}, "settings": "",
-        "kernel": {"running_release": "6.8.0-85-generic"}, "reboot_required": true
+        "kernel": {"running_release": "6.8.0-85-generic"}, "reboot_required": true,
+        "broker": {
+            "state": "connected",
+            "target": "nats://10.6.0.1:4222",
+            "observed_at": Utc::now().to_rfc3339()
+        }
     }))
     .unwrap();
     s.node_states.record(report.clone(), Utc::now());
@@ -726,6 +733,12 @@ async fn node_updated_carries_the_presence_view(app: Application) {
     assert_eq!(events[0].1["data"]["version"], "0.1.0");
     assert_eq!(events[0].1["data"]["kernel"], json!(report.kernel));
     assert_eq!(events[0].1["data"]["reboot_required"], true);
+    assert_eq!(events[0].1["data"]["broker"]["status"], "ok");
+    assert_eq!(
+        events[0].1["data"]["broker"]["target"],
+        "nats://10.6.0.1:4222"
+    );
+    assert_eq!(events[0].1["data"]["wireguard"]["reason"], "not_reported");
 
     let since = Utc::now() - chrono::TimeDelta::hours(1);
     s.node_states.record(report, since);
@@ -741,6 +754,10 @@ async fn node_updated_carries_the_presence_view(app: Application) {
     assert_eq!(events[0].1["data"]["agent"]["since"], json!(since));
     assert_eq!(events[0].1["data"].get("kernel"), Some(&Value::Null));
     assert!(events[0].1["data"]["reboot_required"].is_null());
+    // An expired heartbeat and stale report are unknown, never a broker failure.
+    assert_eq!(events[0].1["data"]["broker"]["status"], "unknown");
+    assert_eq!(events[0].1["data"]["broker"]["reason"], "offline");
+    assert_eq!(events[0].1["data"]["broker"]["state"], Value::Null);
 
     // A node that checked in before this Gateway started and has no presence now is offline, not unseen.
     s.presence.forget("n1");

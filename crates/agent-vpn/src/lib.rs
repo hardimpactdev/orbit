@@ -35,6 +35,7 @@ pub mod dns;
 #[cfg(any(test, feature = "test-util"))]
 pub mod fixture;
 pub mod handoff;
+pub mod health;
 mod host;
 mod hub;
 pub mod kernel;
@@ -160,6 +161,12 @@ pub fn converge_peer(host: &Host, input: &PeerInput, params: &Value) -> Result<V
 /// Reads the peer input currently applied on this node's `interface`, for the agent installed under `prefix`.
 pub fn observe(interface: &str, prefix: &str) -> Option<WireGuardPeerState> {
     peer::observe(&Host::system(interface, prefix))
+}
+
+/// Reads the live state of this node's `interface` (handshakes and traffic of every peer) without changing it. An
+/// error means the kernel could not be read.
+pub fn tunnel(interface: &str, prefix: &str) -> std::io::Result<health::Tunnel> {
+    health::tunnel(&Host::system(interface, prefix))
 }
 
 /// `orbit-agent wireguard-up`: applies the stored interface, key and split DNS to the kernel in place.
