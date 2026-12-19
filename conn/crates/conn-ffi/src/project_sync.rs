@@ -12,13 +12,15 @@ use std::sync::Arc;
 
 use conn_orbit::monogram::{self, ProjectIconFace};
 use conn_orbit::{
-    CachedOrigin, CachedProjectIdentity, CachedProjectSync, CachedSyncError, CachedSyncOutcome,
-    OrbitProjectIcon, ProfileError, ProjectIconColor, ProjectIdentityCache, ProjectSyncSnapshot,
+    CachedIconWriteError, CachedOrigin, CachedProjectIdentity, CachedProjectSync, CachedSyncError,
+    CachedSyncOutcome, OrbitProjectIcon, ProfileError, ProjectIconColor, ProjectIconWriteError,
+    ProjectIconWritten, ProjectIdentityCache, ProjectSyncSnapshot,
 };
 use conn_state::{HubFilings, HubFilingsOrigin, HubProject, HubProjectIcon, OrbitFiling};
 
 use crate::orbit::{
-    FfiOrbitProjectIcon, FfiOrbitProjectIconColor, FfiOrbitProjectSyncSnapshot, OrbitCore,
+    FfiOrbitProjectIcon, FfiOrbitProjectIconColor, FfiOrbitProjectIconWriteOutcome,
+    FfiOrbitProjectSyncSnapshot, OrbitCore,
 };
 use crate::types::{FfiError, FfiOrbitErrorReason};
 
@@ -30,6 +32,32 @@ pub(crate) fn sync_error(error: CachedSyncError) -> FfiError {
         superseded @ CachedSyncError::Superseded => FfiError::Orbit {
             message: superseded.to_string(),
             reason: FfiOrbitErrorReason::Unreachable,
+        },
+    }
+}
+
+/// Maps a [`CachedProjectSync::write_project_icon`] answer across the FFI. A conflict and an
+/// answer dropped for an identity switch are outcomes, so a conflict is never an
+/// [`FfiError::Rpc`] or [`FfiError::Orbit`]; a refusal before sending is invalid input.
+pub(crate) fn icon_write_outcome(
+    written: Result<ProjectIconWritten, CachedIconWriteError>,
+) -> Result<FfiOrbitProjectIconWriteOutcome, FfiError> {
+    match written {
+        Ok(written) => Ok(FfiOrbitProjectIconWriteOutcome::Written {
+            icon: written.icon.map(Into::into),
+            icon_revision: written.icon_revision,
+        }),
+        Err(CachedIconWriteError::Superseded) => Ok(FfiOrbitProjectIconWriteOutcome::Superseded),
+        Err(CachedIconWriteError::Write(error)) => match error {
+            ProjectIconWriteError::Conflict { current_revision } => {
+                Ok(FfiOrbitProjectIconWriteOutcome::Conflict { current_revision })
+            }
+            ProjectIconWriteError::Gateway(error) => Err(error.into()),
+            refused @ (ProjectIconWriteError::MissingRevision
+            | ProjectIconWriteError::InvalidRevision(_)
+            | ProjectIconWriteError::InvalidProject) => Err(FfiError::InvalidInput {
+                message: refused.to_string(),
+            }),
         },
     }
 }
@@ -256,6 +284,30 @@ impl HubProjection {
                 }
             }),
         }
+    }
+
+    /// The Projects whose icon may be edited: those of a live read shown for a confirmed Hub and
+    /// account, each with the `icon_revision` that read confirmed. Empty while nothing live is
+    /// shown or no account is confirmed, so an edit never names a cached or guessed revision.
+    pub(crate) fn editable_projects(&self) -> Vec<crate::orbit::FfiOrbitSyncProject> {
+        let Some(filings) = self.filings.as_ref().filter(|f| !f.is_cached()) else {
+            return Vec::new();
+        };
+        if self.confirmed.is_none() {
+            return Vec::new();
+        }
+        filings
+            .projects()
+            .filter_map(|project| {
+                Some(crate::orbit::FfiOrbitSyncProject {
+                    id: project.id,
+                    slug: project.slug.clone(),
+                    name: project.name.clone(),
+                    icon: project.icon.as_ref().map(|icon| orbit_icon_of(icon).into()),
+                    icon_revision: project.icon_revision?,
+                })
+            })
+            .collect()
     }
 
     fn withdraw(&mut self) -> Projected {
@@ -1050,6 +1102,10 @@ mod tests {
         let orbit = orbit_over(&gateway, dir.path());
         let mut projection = HubProjection::default();
         let cached = shown(projection.confirm(&orbit.project_sync, &scope("hub-1", "iphone")));
+        assert!(
+            projection.editable_projects().is_empty(),
+            "a cached identity names no revision an edit may send"
+        );
         assert_eq!(
             row(Some(cached), "t1").3,
             Some(FfiOrbitProjectIconFace::Lucide {
@@ -1061,6 +1117,22 @@ mod tests {
         let generation = projection.generation();
         let live = shown(projection.apply(generation, &orbit.project_sync, &read(&orbit)));
         assert!(!live.is_cached(), "a live read replaces the cached index");
+        let editable = projection.editable_projects();
+        assert_eq!(
+            editable
+                .iter()
+                .map(|p| (p.slug.as_str(), p.icon_revision))
+                .collect::<Vec<_>>(),
+            vec![("acme", 1), ("beta", 0)],
+            "a live read names each Project's confirmed revision"
+        );
+        assert_eq!(
+            editable[0].icon,
+            Some(crate::orbit::FfiOrbitProjectIcon::Lucide {
+                name: "rocket".to_owned(),
+                color: FfiOrbitProjectIconColor::Sky
+            })
+        );
         assert_eq!(
             row(Some(live), "t1"),
             (
@@ -1292,9 +1364,21 @@ mod tests {
         );
         assert_eq!(session.confirmed_account().as_deref(), Some("iphone"));
         assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 1);
+        assert_eq!(
+            session
+                .editable_project_icons()
+                .iter()
+                .map(|p| (p.slug.clone(), p.icon_revision))
+                .collect::<Vec<_>>(),
+            vec![("acme".to_owned(), 1), ("beta".to_owned(), 0)]
+        );
 
         session.sign_out();
         assert_eq!(session.confirmed_account(), None);
+        assert!(
+            session.editable_project_icons().is_empty(),
+            "a sign-out leaves nothing editable"
+        );
         assert_eq!(
             session.project_identity_status(),
             FfiProjectIdentityStatus {
@@ -1342,5 +1426,9 @@ mod tests {
             }
         );
         assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 0);
+        assert!(
+            session.editable_project_icons().is_empty(),
+            "an unconfirmed account edits nothing"
+        );
     }
 }

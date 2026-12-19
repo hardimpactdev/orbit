@@ -81,13 +81,14 @@ pub use profile::{
     to_gateway_form, workspace_matches_project,
 };
 pub use projects::cache::{
-    CacheScope, CacheTicket, CachedOrigin, CachedProjectIdentity, CachedProjectSync,
-    CachedSyncError, CachedSyncOutcome, PROJECT_CACHE_SCHEMA_VERSION, ProjectCacheError,
-    ProjectIdentityCache,
+    CacheScope, CacheTicket, CachedIconWriteError, CachedOrigin, CachedProjectIdentity,
+    CachedProjectSync, CachedSyncError, CachedSyncOutcome, PROJECT_CACHE_SCHEMA_VERSION,
+    ProjectCacheError, ProjectIdentityCache,
 };
 pub use projects::{
-    OrbitInstanceRoute, OrbitProject, OrbitProjectIcon, OrbitProjectSync, OrbitProjectsClient,
-    PROJECT_SYNC_PATH, ProjectIconChange, ProjectIconColor, ProjectSyncChanges, ProjectSyncFiling,
+    ICON_REVISION_CONFLICT, OrbitInstanceRoute, OrbitProject, OrbitProjectIcon, OrbitProjectSync,
+    OrbitProjectsClient, PROJECT_SYNC_PATH, ProjectIconChange, ProjectIconColor,
+    ProjectIconWriteError, ProjectIconWritten, ProjectSyncChanges, ProjectSyncFiling,
     ProjectSyncInvalid, ProjectSyncLimits, ProjectSyncOutcome, ProjectSyncProject,
     ProjectSyncSnapshot, SyncedThread, ThreadFiling, ThreadReassignment, decode_instance_routes,
     decode_project_sync, decode_projects, find_project, find_project_by_name, find_project_by_slug,

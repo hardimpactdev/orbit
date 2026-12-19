@@ -26,7 +26,8 @@ under `conn/apps/ios/`, to the shared core that `conn-ffi` builds from, and to t
   temporary folder and fails when `ConnCore/Generated/` differs;
 - on a GitHub-hosted macOS runner, without secrets: the project file references
   (`scripts/check_project.py`), a Swift parse of every app and test file, the Foundation-only
-  thread link parser and Project icon style (`scripts/test_project_identity.py`), `scripts/build-core.sh`
+  thread link parser, Project icon style and icon editor state (`scripts/test_project_identity.py`,
+  `scripts/test_project_icon_editor.py`), `scripts/build-core.sh`
   (the iOS device and simulator `conn-ffi` builds and `ConnCore.xcframework`), and an iOS SDK
   typecheck of the generated bindings with the files `scripts/designkit_free.py` selects.
 
@@ -45,6 +46,19 @@ calls `refreshProjectIdentity` at each new live connection and on foreground. A 
 `ProjectIdentity.swift` draws all three faces (Lucide, emoji, monogram). Monogram text and colors
 always come from Rust (`orbitProjectIconFace`), never from Swift. `ProjectIconStyle.swift` holds
 the palette and the Lucide-to-symbol map that mirrors Desktop's `project_lucide_concept`.
+
+A Hub-covered Inbox row's context menu offers Edit Project Icon (`ProjectIconEditorSheet.swift`):
+a Lucide symbol and color, an emoji or one or two letters and a color, with a live preview drawn
+by the same shared face rules, or Use Default Icon to clear it. It is offered only for a Project
+whose `icon_revision` a live `project-sync` read confirmed (`ConnSession.editableProjectIcons`),
+never for a cached-only or Station-only filing. `CoreStore.writeProjectIcon` writes through
+`ConnSession.writeProjectIcon` with that revision, then waits for `refreshProjectIdentity`, so
+every `ProjectFaviconView` shows the Hub's answer; nothing is stored locally. A
+`project.icon_revision_conflict` is never resent: the editor shows the Hub's latest icon and
+revision and waits for the user to save again. Sign-out and an account or server switch close the
+editor and drop any answer still in flight. The editor's state (`ProjectIconEditor.swift`) needs
+only Foundation, so CI builds and runs it; `ConnTests/ProjectIconEditorTests.swift` runs on the
+maintainer's Mac.
 
 ### Panels
 
