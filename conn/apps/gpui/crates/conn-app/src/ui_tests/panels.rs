@@ -3789,14 +3789,9 @@ fn external_panel_route_switching_and_orbit_project_metadata(cx: &mut TestAppCon
     });
 }
 
-#[gpui_kit::test]
-fn tasks_panel_open_task_and_close_surface_clean_up_overlay_and_host(cx: &mut TestAppContext) {
-    use std::cell::Cell;
-    use std::rc::Rc;
-
-    let (window, app) = mount_two_thread_app(cx);
-    // Tasks as the Hub panel registry serves it: no app bundle ships a packaged copy.
-    let tasks_addon = crate::panels::addons::PanelAddon {
+/// Tasks as the Hub panel registry serves it: no app bundle ships a packaged copy.
+fn registered_tasks_addon() -> crate::panels::addons::PanelAddon {
+    crate::panels::addons::PanelAddon {
         manifest: crate::panels::addons::PanelAddonManifest {
             id: crate::panels::addons::TASKS_ADDON_ID.to_owned(),
             name: "Tasks".to_owned(),
@@ -3820,7 +3815,16 @@ fn tasks_panel_open_task_and_close_surface_clean_up_overlay_and_host(cx: &mut Te
         synced: true,
         bundled: false,
         placeholder: None,
-    };
+    }
+}
+
+#[gpui_kit::test]
+fn tasks_panel_open_task_and_close_surface_clean_up_task_agent_and_host(cx: &mut TestAppContext) {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let (window, app) = mount_two_thread_app(cx);
+    let tasks_addon = registered_tasks_addon();
 
     let close_events = Rc::new(Cell::new(0usize));
     let right_panel = cx.read(|cx| app.read(cx).right_panel_for_test().clone());
@@ -3860,13 +3864,13 @@ fn tasks_panel_open_task_and_close_surface_clean_up_overlay_and_host(cx: &mut Te
         );
     });
 
-    // Opening a task agent sets the overlay; calling `open_task` clears it and emits CloseTaskAgent.
+    // Opening a task agent shows it in Work; `open_task` clears it and emits CloseTaskAgent.
     cx.update(|cx| {
         right_panel.update(cx, |panel, cx| {
-            panel.open_task_agent_overlay_for_test(42, cx);
+            panel.open_task_agent_for_test(42, cx);
         });
     });
-    cx.read(|cx| assert!(right_panel.read(cx).task_agent_overlay_open_for_test()));
+    cx.read(|cx| assert!(right_panel.read(cx).task_agent_open_for_test()));
     // The shell asks Hub about task 42's agent first, inside the GPUI task (no `conn-client`
     // Tokio thread). This test scripts no Gateway, so the lookup fails closed: the page ends
     // with an error, wakes nothing and holds no machine.
@@ -3900,18 +3904,18 @@ fn tasks_panel_open_task_and_close_surface_clean_up_overlay_and_host(cx: &mut Te
     cx.read(|cx| {
         let panel = right_panel.read(cx);
         assert_eq!(panel.selected_task_for_test(cx), Some(99));
-        assert!(!panel.task_agent_overlay_open_for_test());
+        assert!(!panel.task_agent_open_for_test());
     });
     assert_eq!(
         close_events.get(),
         1,
-        "open_task must emit CloseTaskAgent when clearing an active overlay"
+        "open_task must emit CloseTaskAgent when clearing an open task agent"
     );
 
-    // Closing the Tasks tab clears overlay/selection, emits CloseTaskAgent, and drops the host.
+    // Closing the Tasks tab clears the agent and selection, emits CloseTaskAgent, drops the host.
     cx.update(|cx| {
         right_panel.update(cx, |panel, cx| {
-            panel.open_task_agent_overlay_for_test(42, cx);
+            panel.open_task_agent_for_test(42, cx);
         });
         app.update(cx, |app, cx| {
             app.close_right_panel_tab(
@@ -3923,13 +3927,13 @@ fn tasks_panel_open_task_and_close_surface_clean_up_overlay_and_host(cx: &mut Te
     cx.read(|cx| {
         let panel = right_panel.read(cx);
         assert_eq!(panel.selected_task_for_test(cx), None);
-        assert!(!panel.task_agent_overlay_open_for_test());
+        assert!(!panel.task_agent_open_for_test());
         assert!(!panel.addon_mounted_for_test(crate::panels::addons::TASKS_ADDON_ID));
     });
     assert_eq!(
         close_events.get(),
         2,
-        "closing Tasks surface must emit CloseTaskAgent when an overlay was active"
+        "closing Tasks surface must emit CloseTaskAgent when a task agent was open"
     );
     cx.run_until_parked();
     cx.read(|cx| {
@@ -4653,4 +4657,168 @@ fn an_orbit_document_link_opens_in_the_files_panel_without_a_thread(cx: &mut Tes
     assert!(
         !cx.update(|cx| app.update(cx, |app, cx| app.handle_deep_link("conn://annotations", cx)))
     );
+}
+
+/// Mission Control with the registered Tasks page shown, task 42 selected and counting the
+/// panel's `CloseTaskAgent` events.
+fn mount_mission_control_work(
+    cx: &mut TestAppContext,
+) -> (
+    gpui_kit::AnyWindowHandle,
+    gpui_kit::Entity<ConnApp>,
+    gpui_kit::Entity<crate::panels::RightPanel>,
+    std::rc::Rc<std::cell::Cell<usize>>,
+    gpui_kit::Subscription,
+) {
+    let (window, app) = mount_two_thread_app(cx);
+    let right_panel = cx.read(|cx| app.read(cx).right_panel_for_test().clone());
+    let close_events = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let sub = cx.update(|cx| {
+        let close_events = std::rc::Rc::clone(&close_events);
+        cx.subscribe(&right_panel, move |_, event, _| {
+            if matches!(event, crate::panels::RightPanelEvent::CloseTaskAgent) {
+                close_events.set(close_events.get() + 1);
+            }
+        })
+    });
+    cx.update(|cx| {
+        right_panel.update(cx, |panel, _| {
+            panel.set_addons_for_test(std::sync::Arc::from([registered_tasks_addon()]));
+        });
+        app.update(cx, |app, cx| {
+            app.select_thread("thread-selected", cx);
+            app.select_right_panel_tab(conn_state::RightPanelTab::Tasks, cx);
+        });
+        right_panel.update(cx, |panel, cx| panel.open_task(42, cx));
+    });
+    render_frames(cx, window);
+    (window, app, right_panel, close_events, sub)
+}
+
+/// Opens task 42's agent as the Tasks page does and draws Work before Hub answers.
+fn open_work_task_agent(
+    cx: &mut TestAppContext,
+    window: gpui_kit::AnyWindowHandle,
+    right_panel: &gpui_kit::Entity<crate::panels::RightPanel>,
+) {
+    cx.update(|cx| right_panel.update(cx, |panel, cx| panel.open_task_agent_for_test(42, cx)));
+    super::render_twice(cx, window);
+}
+
+fn click_id(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, id: &'static str) {
+    let _ = cx.update_window(window, |_, window, cx| {
+        window.click(id, cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+    });
+}
+
+/// Work shows the agent inline, resolving, in place of the Tasks page, which stays mounted and
+/// hidden underneath; the `Tasks` crumb closes the agent and the selected task, once.
+#[gpui_kit::test]
+fn mission_control_task_agent_tasks_crumb_returns_to_the_board(cx: &mut TestAppContext) {
+    let (window, app, right_panel, close_events, _sub) = mount_mission_control_work(cx);
+    open_work_task_agent(cx, window, &right_panel);
+    cx.read(|cx| {
+        let panel = right_panel.read(cx);
+        assert!(panel.task_agent_open_for_test());
+        assert!(
+            panel.addon_mounted_for_test(crate::panels::addons::TASKS_ADDON_ID),
+            "the Tasks page stays mounted under the agent"
+        );
+    });
+    assert!(super::labelled(cx, window, "Agent breadcrumbs"));
+    assert!(
+        super::labelled(cx, window, "Opening agent"),
+        "Work resolves while Hub is asked"
+    );
+
+    click_id(cx, window, "tasks-agent-back");
+    cx.read(|cx| {
+        let panel = right_panel.read(cx);
+        assert!(!panel.task_agent_open_for_test());
+        assert_eq!(panel.selected_task_for_test(cx), None, "the board, not #42");
+        assert!(panel.addon_mounted_for_test(crate::panels::addons::TASKS_ADDON_ID));
+    });
+    assert_eq!(close_events.get(), 1, "one CloseTaskAgent");
+    cx.run_until_parked();
+    cx.read(|cx| assert_eq!(app.read(cx).task_agent_for_test(), None));
+    assert!(!super::labelled(cx, window, "Agent breadcrumbs"));
+}
+
+/// The `#id` crumb closes the agent and returns to the task's detail page, still selected.
+#[gpui_kit::test]
+fn mission_control_task_agent_task_crumb_returns_to_the_task(cx: &mut TestAppContext) {
+    let (window, app, right_panel, close_events, _sub) = mount_mission_control_work(cx);
+    open_work_task_agent(cx, window, &right_panel);
+
+    click_id(cx, window, "tasks-agent-crumb-task");
+    cx.read(|cx| {
+        let panel = right_panel.read(cx);
+        assert!(!panel.task_agent_open_for_test());
+        assert_eq!(panel.selected_task_for_test(cx), Some(42), "#42 stays open");
+    });
+    assert_eq!(close_events.get(), 1, "one CloseTaskAgent");
+    cx.run_until_parked();
+    cx.read(|cx| assert_eq!(app.read(cx).task_agent_for_test(), None));
+}
+
+/// Closing the agent and then receiving a late resolve never brings it back: a write for the
+/// closed request is dropped, and so is one for a request another agent replaced.
+#[gpui_kit::test]
+fn mission_control_task_agent_close_then_a_late_resolve_arrives(cx: &mut TestAppContext) {
+    use crate::panels::TaskAgentPresentationPhase;
+
+    let (window, app, right_panel, _close_events, _sub) = mount_mission_control_work(cx);
+    open_work_task_agent(cx, window, &right_panel);
+    click_id(cx, window, "tasks-agent-back");
+    cx.run_until_parked();
+
+    let applied = cx.update(|cx| {
+        right_panel.update(cx, |panel, cx| {
+            panel.set_task_agent_presentation(
+                Some(42),
+                "t-agent",
+                Some(TaskAgentPresentationPhase::Refused("late".to_owned())),
+                cx,
+            )
+        })
+    });
+    assert!(!applied, "the closed request's late reply is dropped");
+    super::render_twice(cx, window);
+    cx.read(|cx| {
+        assert!(!right_panel.read(cx).task_agent_open_for_test());
+        assert_eq!(app.read(cx).task_agent_for_test(), None);
+    });
+    assert!(!super::labelled(cx, window, "late"));
+    assert!(!super::labelled(cx, window, "Agent breadcrumbs"));
+
+    // Another agent replaced it: the old request's reply changes nothing of the new one.
+    cx.update(|cx| {
+        right_panel.update(cx, |panel, cx| {
+            let action = conn_panel_browser::web_host_bridge::HostPanelAction::OpenTaskAgent {
+                environment_id: "env-a".to_owned(),
+                thread_id: "t-other".to_owned(),
+                task_id: Some(43),
+                agent_label: None,
+                agent_role: None,
+            };
+            panel.dispatch_host_action_for_test(&action, cx);
+            let applied = panel.set_task_agent_presentation(
+                Some(42),
+                "t-agent",
+                Some(TaskAgentPresentationPhase::History("late".to_owned())),
+                cx,
+            );
+            assert!(!applied, "a replaced request's reply is dropped");
+            let shown = panel
+                .task_agent_presentation()
+                .unwrap_or_else(|| panic!("the new agent is open"));
+            assert_eq!(
+                (shown.task_id, shown.thread_id.as_str()),
+                (Some(43), "t-other")
+            );
+            assert!(matches!(shown.phase, TaskAgentPresentationPhase::Resolving));
+        });
+    });
 }
