@@ -1,0 +1,205 @@
+# Swamp proof cases for `annotation:resolve-target`.
+# POST /api/v1/annotations/resolve-target resolves a captured canonical HTTPS origin to the Project and Instance a
+# caller may annotate, from the Route records alone. A read: no Operation, no wake. Only `resolved` names a target.
+command: annotation:resolve-target
+chart: annotations/resolve-target
+target: app-dev
+sources: [gateway, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: refusals-and-unresolved
+    batch: standing-fixture
+    covers: [refused, validation, unresolved, no-operation]
+    summary: >-
+      An unserved origin answers unresolved with nothing else; a malformed origin, surface or expected target, or an
+      unknown field, answers 422 validation.failed. Nothing starts.
+    act:
+      - api:
+          method: POST
+          path: annotations/resolve-target
+          body: {origin: "https://unserved-annotation-proof.${gateway.domain_suffix}", surface: chrome}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, equals: {outcome: unresolved}}
+      - api:
+          method: POST
+          path: annotations/resolve-target
+          body: {origin: "https://unserved-annotation-proof.${gateway.domain_suffix}/page", surface: chrome}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: annotations/resolve-target
+          body: {origin: "http://unserved-annotation-proof.${gateway.domain_suffix}", surface: commander_browser}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: annotations/resolve-target
+          body: {origin: "https://unserved-annotation-proof.${gateway.domain_suffix}", surface: safari}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: annotations/resolve-target
+          body: {origin: "https://unserved-annotation-proof.${gateway.domain_suffix}", surface: chrome, selected_text: x}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: annotations/resolve-target
+          body: {origin: "https://unserved-annotation-proof.${gateway.domain_suffix}", surface: chrome, expected_target: {project_id: 0}}
+          expect: {status: 422, code: validation.failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: resolve-direct-proxy-stale-and-unauthorized
+    batch: service-fleet
+    exclusive: true
+    timeout: 1500
+    covers: [main, read, no-operation, current-grant, asleep, public-proxy, stale, unauthorized, activity]
+    summary: >-
+      A web Instance created with a domain resolves from both surfaces to its Project and Instance; a public custom
+      proxy in front of it resolves as public_proxy; a different expected target answers stale; app-prod without a grant
+      to app-dev answers unauthorized with no identifier, and resolves once granted; after the Instance sleeps it still
+      resolves and stays asleep. Activity keeps the literal path and never the origin.
+    setup:
+      - project_fixture: {as: proj, type: laravel-app, root: public}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: instances
+              body: {project: "${proj.slug}", node: app-dev, name: default, domain: "proof-annotate.${gateway.domain_suffix}"}
+              operation_seconds: 600
+              save:
+                data.input.instance_id: inst_id
+              expect:
+                status: 202
+                operation: [{path: status, equals: succeeded}]
+          - api:
+              method: GET
+              path: "instances/${inst_id}"
+              save:
+                data.project_id: project_id
+              expect: {status: 200, request: none}
+          - api:
+              method: POST
+              path: annotations/resolve-target
+              body: {origin: "https://proof-annotate.${gateway.domain_suffix}", surface: chrome}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.outcome, equals: resolved}
+                  - {path: data.target.instance_id, equals: "${inst_id}"}
+                  - {path: data.target.project_id, equals: "${project_id}"}
+                  - {path: data.target.route, equals: direct}
+          - api:
+              method: POST
+              path: annotations/resolve-target
+              body:
+                origin: "https://proof-annotate.${gateway.domain_suffix}"
+                surface: commander_browser
+                expected_target: {project_id: 999999}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, equals: {outcome: stale}}
+          - api:
+              method: GET
+              path: activities
+              query: {include_reads: "true", command: "annotation:resolve-target", status: succeeded}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, type: array, min_len: 1}
+                  - {path: data.0.properties.path, equals: /api/v1/annotations/resolve-target}
+        expect:
+          - unchanged: {since: act, what: [operations]}
+      - act:
+          - api:
+              method: POST
+              path: routes
+              body:
+                domain: "proof-annotate-public.${gateway.domain_suffix}"
+                publication: public
+                node: app-dev
+                upstream: "https://proof-annotate.${gateway.domain_suffix}"
+              operation_seconds: 180
+              expect:
+                status: 202
+                operation: [{path: status, equals: succeeded}]
+          - api:
+              method: POST
+              path: annotations/resolve-target
+              body: {origin: "https://proof-annotate-public.${gateway.domain_suffix}", surface: chrome}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.outcome, equals: resolved}
+                  - {path: data.target.instance_id, equals: "${inst_id}"}
+                  - {path: data.target.route, equals: public_proxy}
+        expect: []
+      - act:
+          # app-prod keeps only an unrelated grant (to itself): admission passes and the target's own access decides.
+          - api: {method: DELETE, path: nodes/gateway/access/app-prod, expect: {status: 200, request: none}}
+          - api: {method: DELETE, path: nodes/app-dev/access/app-prod, expect: {status: 200, request: none}}
+          - api: {method: PUT, path: nodes/app-prod/access/app-prod, expect: {status: 200, request: none}}
+          - api:
+              method: POST
+              path: annotations/resolve-target
+              body:
+                origin: "https://proof-annotate.${gateway.domain_suffix}"
+                surface: chrome
+                expected_target: {project_id: 999999}
+              as: app-prod
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, equals: {outcome: unauthorized}}
+          - api: {method: PUT, path: nodes/app-dev/access/app-prod, expect: {status: 200, request: none}}
+          - api:
+              method: POST
+              path: annotations/resolve-target
+              body: {origin: "https://proof-annotate.${gateway.domain_suffix}", surface: chrome}
+              as: app-prod
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.target.instance_id, equals: "${inst_id}"}
+          - api: {method: DELETE, path: nodes/app-dev/access/app-prod, expect: {status: 200, request: none}}
+          - api: {method: DELETE, path: nodes/app-prod/access/app-prod, expect: {status: 200, request: none}}
+        expect:
+          - unchanged: {since: act, what: [operations]}
+      - act:
+          - api:
+              method: POST
+              path: "instances/${inst_id}/sleep"
+              operation_seconds: 180
+              expect:
+                status: 202
+                operation: [{path: status, equals: succeeded}]
+          - api:
+              method: POST
+              path: annotations/resolve-target
+              body: {origin: "https://proof-annotate.${gateway.domain_suffix}", surface: commander_browser}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.target.instance_id, equals: "${inst_id}"}
+        expect:
+          - api:
+              method: GET
+              path: "instances/${inst_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.power, equals: asleep}
