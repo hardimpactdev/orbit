@@ -208,6 +208,26 @@ impl LinkedShells {
         self.shells.remove(environment_id).is_some()
     }
 
+    /// Puts the held environments `first` names in that order, ahead of the rest, which keep
+    /// theirs. An environment named twice takes its first place; one not held is skipped. Moves
+    /// no shell: only the merge order changes.
+    pub fn reorder(&mut self, first: &[String]) {
+        let mut order: Vec<String> = Vec::with_capacity(self.order.len());
+        for id in first {
+            if self.shells.contains_key(id) && !order.contains(id) {
+                order.push(id.clone());
+            }
+        }
+        let rest: Vec<String> = self
+            .order
+            .iter()
+            .filter(|id| !order.contains(id))
+            .cloned()
+            .collect();
+        order.extend(rest);
+        self.order = order;
+    }
+
     /// Applies one `subscribeShell` item of `environment_id`. `None` when no such environment is
     /// held: an item from a connection that was just dropped.
     pub fn apply(&mut self, environment_id: &str, item: ShellStreamItem) -> Option<ShellChange> {
@@ -661,6 +681,25 @@ impl Origins {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reorder_puts_the_named_environments_first_and_keeps_the_rest() {
+        let mut shells = super::LinkedShells::default();
+        for id in ["c", "a", "d", "b"] {
+            shells.ensure(id, id);
+        }
+        let names = |shells: &super::LinkedShells| {
+            shells
+                .environments()
+                .into_iter()
+                .map(|environment| environment.id)
+                .collect::<Vec<_>>()
+        };
+        let first = ["a", "b", "missing", "a", "c"].map(str::to_owned);
+        shells.reorder(&first);
+        assert_eq!(names(&shells), ["a", "b", "c", "d"]);
+        assert!(shells.contains("d") && !shells.contains("missing"));
+    }
+
     /// Measures what saving a shell costs. `cargo test -p conn-state --release -- --ignored
     /// --nocapture save_costs` prints the numbers.
     #[test]

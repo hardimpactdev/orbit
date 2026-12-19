@@ -38,5 +38,5 @@ pub use conn_orbit::{
     profile_panels_to_wire, project_icon_face, projects, pull_requests, realtime, same_workspaces,
     select_primary_agent_node, tasks, to_gateway_form, workspace_editor, workspace_matches_project,
 };
-pub use linked_store::{LinkedEnvironmentSettings, LinkedStore};
+pub use linked_store::{LinkedEnvironmentSettings, LinkedStore, ShellStamp};
 pub use storage::{CachedOrbitSession, OrbitSessionStore, OrbitSyncSnapshot};

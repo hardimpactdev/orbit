@@ -354,6 +354,54 @@ fn go_for_a_thread_not_listed_yet_waits_for_it(cx: &mut TestAppContext) {
     });
 }
 
+/// GO names its thread's environment: a thread of the same id that another environment owns
+/// here is not GO's, and waits; an older outgoing app that names none is taken at the id.
+#[gpui_kit::test]
+fn go_selects_its_thread_only_in_its_environment(cx: &mut TestAppContext) {
+    const THREAD: &str = "thread-selected";
+    let go = |environment: Option<&str>| Go {
+        selected_thread_id: Some(THREAD.to_owned()),
+        selected_environment: environment.map(str::to_owned),
+        ..Go::default()
+    };
+    let listed = |cx: &mut TestAppContext| {
+        let _state = TestHandover::incoming();
+        let (window, app) = mount(cx, None);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.set_shell(crate::ui_tests::kitchen_sink_shell(), cx);
+                app.layout.selected_thread_id = None;
+            });
+        });
+        (_state, window, app)
+    };
+
+    let (_state, window, app) = listed(cx);
+    take_over(cx, window, &app, Some(go(Some("env-elsewhere"))));
+    cx.read(|cx| {
+        let app = app.read(cx);
+        assert_ne!(app.layout.selected_thread_id.as_deref(), Some(THREAD));
+        assert_eq!(
+            app.pending_open_thread.as_deref(),
+            Some(THREAD),
+            "it waits for its environment"
+        );
+        assert!(
+            !app.can_open_pending_thread(THREAD),
+            "the listed copy is another environment's"
+        );
+    });
+    drop(_state);
+
+    let (_state, window, app) = listed(cx);
+    take_over(cx, window, &app, Some(go(None)));
+    cx.read(|cx| {
+        let app = app.read(cx);
+        assert_eq!(app.layout.selected_thread_id.as_deref(), Some(THREAD));
+        assert_eq!(app.pending_open_thread, None);
+    });
+}
+
 #[gpui_kit::test]
 fn a_send_waits_while_the_old_process_holds_the_outbox(cx: &mut TestAppContext) {
     let _state = TestHandover::incoming();
