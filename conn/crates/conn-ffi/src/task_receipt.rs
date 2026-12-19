@@ -1,49 +1,17 @@
-//! The phone Tasks tab, ported from Conn mobile (`apps/mobile/src/features/tasks`:
-//! `TasksScreen.tsx`, `TaskRows.tsx`, `taskPresentation.ts`, `orbitTasks.ts`, `taskList.ts`),
-//! so the SwiftUI view only draws.
-//!
-//! The desktop board ([`OrbitCore::tasks_board`]) shows every lane side by side. The phone shows
-//! one lane at a time, In progress first, and its rows say more: project, task number, subtasks,
-//! time and machine.
+//! The task receipt row a thread shows after it creates an Orbit task, ported from Conn mobile
+//! (`apps/mobile/src/features/tasks`: `TaskRows.tsx`, `taskPresentation.ts`), so the SwiftUI view
+//! only draws. The rows say more than a board card: project, task number, subtasks, time and
+//! machine.
 
-use std::collections::HashMap;
-
-use conn_orbit::OrbitTasksClient;
 use conn_orbit::insights::parse_date_ms;
-use conn_orbit::tasks::{TaskLane, TasksListQuery};
-use tokio::task::JoinSet;
 
 use crate::orbit::{
     FfiAttentionKind, FfiHubTaskState, FfiTaskAttention, FfiTaskEnvironmentState, FfiTaskLane,
     FfiTaskPullRequest, FfiTaskStartWaiting, FfiTaskStatus, FfiTaskSummary, FfiTaskTodoReadiness,
-    OrbitCore,
 };
-use crate::types::{FfiError, FfiOrbitErrorReason};
-
-/// The Gateway's largest page. The list follows the cursor up to `MAX_PAGES` pages (`taskList.ts`).
-const PAGE_SIZE: u32 = 100;
-const MAX_PAGES: usize = 10;
-
-/// The phone shows In progress first: it is what a phone checks (`MOBILE_TASK_LANES`).
-const PHONE_LANES: [FfiTaskLane; 4] = [
-    FfiTaskLane::InProgress,
-    FfiTaskLane::Todo,
-    FfiTaskLane::Backlog,
-    FfiTaskLane::Done,
-];
 
 /// Orbit projects carry no favicon, so a row shows a lettered tile in one of this many colours.
 const PROJECT_TILE_COLORS: u32 = 8;
-
-/// Every task this device may read, as [`OrbitCore::phone_tasks`] read it.
-#[derive(Clone, Debug, PartialEq, uniffi::Record)]
-pub struct FfiPhoneTasks {
-    /// Every task, in Orbit's order.
-    pub tasks: Vec<FfiTaskSummary>,
-    /// How long each running task has worked. The list carries no metrics, so this comes from
-    /// each running task's detail; a task whose detail did not answer has no entry.
-    pub running_durations_ms: HashMap<i64, f64>,
-}
 
 /// The status dot on a row's project tile (`taskDotState`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
@@ -58,16 +26,7 @@ pub enum FfiTaskDot {
     Done,
 }
 
-/// One lane in the lane menu, with how many tasks in it match the search.
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct FfiPhoneTaskLane {
-    pub id: FfiTaskLane,
-    pub label: String,
-    pub count: u32,
-    pub selected: bool,
-}
-
-/// One row of the Tasks tab (`TaskRow`).
+/// One task receipt row (`TaskRow`).
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct FfiPhoneTaskRow {
     pub id: i64,
@@ -91,188 +50,6 @@ pub struct FfiPhoneTaskRow {
     pub start_waiting: Option<FfiTaskStartWaiting>,
     pub hub: Option<FfiHubTaskState>,
     pub environment: FfiTaskEnvironmentState,
-}
-
-/// What the Tasks tab shows for one lane and search.
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct FfiPhoneTasksView {
-    /// The lane menu, in phone order.
-    pub lanes: Vec<FfiPhoneTaskLane>,
-    /// The rows of the selected lane that match the search.
-    pub rows: Vec<FfiPhoneTaskRow>,
-    /// The line under the title: `In progress · 3`.
-    pub subtitle: String,
-    /// What the list says when the lane has no rows; `None` when it has some.
-    pub empty_text: Option<String>,
-}
-
-/// A title and a line that explain why the tasks cannot be read (`tasksErrorText`).
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
-pub struct FfiPhoneNotice {
-    pub title: String,
-    pub detail: String,
-}
-
-#[uniffi::export]
-impl OrbitCore {
-    /// Every task this device may read, plus each running task's timer (`useOrbitTaskList`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FfiError::Orbit`] when the list cannot be read. A running task whose detail
-    /// cannot be read only loses its timer.
-    pub async fn phone_tasks(&self) -> Result<FfiPhoneTasks, FfiError> {
-        let client = self.tasks_client();
-        self.spawn_on_rt(async move {
-            let query = TasksListQuery {
-                limit: Some(PAGE_SIZE),
-                ..TasksListQuery::default()
-            };
-            let page = client
-                .list_all_tasks(&query, MAX_PAGES)
-                .await
-                .map_err(FfiError::from)?;
-            let running = page
-                .tasks
-                .iter()
-                .filter(|task| task.lane() == TaskLane::InProgress)
-                .map(|task| task.id);
-            let running_durations_ms = running_durations(&client, running).await;
-            Ok(FfiPhoneTasks {
-                tasks: page.tasks.iter().map(FfiTaskSummary::from).collect(),
-                running_durations_ms,
-            })
-        })
-        .await
-    }
-}
-
-/// Reads the running tasks' details side by side and keeps the durations Orbit reported.
-async fn running_durations(
-    client: &OrbitTasksClient,
-    task_ids: impl Iterator<Item = i64>,
-) -> HashMap<i64, f64> {
-    let mut reads = JoinSet::new();
-    for task_id in task_ids {
-        let client = client.clone();
-        reads.spawn(async move { client.get_task(task_id).await });
-    }
-    let mut durations = HashMap::new();
-    while let Some(joined) = reads.join_next().await {
-        if let Ok(Ok(detail)) = joined
-            && let Some(duration_ms) = detail.metrics.duration_ms
-        {
-            durations.insert(detail.summary.id, duration_ms);
-        }
-    }
-    durations
-}
-
-/// The Tasks tab for `lane` and `query` at `now_ms` (Unix milliseconds, for the row times).
-#[uniffi::export]
-pub fn phone_tasks_view(
-    list: FfiPhoneTasks,
-    lane: FfiTaskLane,
-    query: String,
-    now_ms: i64,
-) -> FfiPhoneTasksView {
-    let matching: Vec<&FfiTaskSummary> = list
-        .tasks
-        .iter()
-        .filter(|task| matches_query(task, &query))
-        .collect();
-    let lanes = PHONE_LANES
-        .iter()
-        .map(|&id| FfiPhoneTaskLane {
-            id,
-            label: lane_label(id).to_owned(),
-            count: count(matching.iter().filter(|task| task.lane == id).count()),
-            selected: id == lane,
-        })
-        .collect();
-    let rows: Vec<FfiPhoneTaskRow> = matching
-        .iter()
-        .filter(|task| task.lane == lane)
-        .map(|task| {
-            let duration_ms = list.running_durations_ms.get(&task.id).copied();
-            task_row(task, duration_ms, now_ms)
-        })
-        .collect();
-    let subtitle = format!("{} · {}", lane_label(lane), rows.len());
-    let empty_text = rows.is_empty().then(|| {
-        if query.is_empty() {
-            "Nothing here"
-        } else {
-            "No matching tasks"
-        }
-        .to_owned()
-    });
-    FfiPhoneTasksView {
-        lanes,
-        rows,
-        subtitle,
-        empty_text,
-    }
-}
-
-/// Why the tasks cannot be read, in mobile's words.
-#[uniffi::export]
-pub fn phone_tasks_error_text(reason: FfiOrbitErrorReason) -> FfiPhoneNotice {
-    let (title, detail) = match reason {
-        FfiOrbitErrorReason::NotANode => (
-            "This device is not an Orbit Node",
-            "Orbit reads tasks only for devices on its network.",
-        ),
-        FfiOrbitErrorReason::AccessRequired => (
-            "No access to Orbit",
-            "This device has no access to the Node that serves tasks.",
-        ),
-        FfiOrbitErrorReason::ExtensionDisabled => (
-            "Tasks are turned off in Orbit",
-            "Turn on the Tasks extension in Orbit to see tasks here.",
-        ),
-        FfiOrbitErrorReason::NotFound => ("Task not found", "Orbit has no task with this number."),
-        FfiOrbitErrorReason::Unreachable
-        | FfiOrbitErrorReason::InvalidResponse
-        | FfiOrbitErrorReason::VersionConflict
-        | FfiOrbitErrorReason::Unsupported
-        | FfiOrbitErrorReason::Gateway => (
-            "Tasks are unavailable",
-            "The Orbit Gateway did not answer. Pull to try again.",
-        ),
-    };
-    FfiPhoneNotice {
-        title: title.to_owned(),
-        detail: detail.to_owned(),
-    }
-}
-
-fn lane_label(lane: FfiTaskLane) -> &'static str {
-    TaskLane::from(lane).label()
-}
-
-fn count(n: usize) -> u32 {
-    u32::try_from(n).unwrap_or(u32::MAX)
-}
-
-/// Title, `#482` or `482`, project (name or slug), machine or workspace (`taskMatchesQuery`).
-fn matches_query(task: &FfiTaskSummary, query: &str) -> bool {
-    let lowered = query.trim().to_lowercase();
-    let needle = lowered.strip_prefix('#').unwrap_or(&lowered);
-    if needle.is_empty() {
-        return true;
-    }
-    let workspace = task.workspace.as_ref();
-    [
-        task.title.as_str(),
-        &task.id.to_string(),
-        task.project.name.as_str(),
-        task.project.slug.as_str(),
-        workspace.and_then(|w| w.node_name.as_deref()).unwrap_or(""),
-        workspace.map_or("", |w| w.name.as_str()),
-    ]
-    .iter()
-    .any(|value| value.to_lowercase().contains(needle))
 }
 
 fn attention_kind(task: &FfiTaskSummary) -> Option<FfiAttentionKind> {
@@ -321,21 +98,19 @@ fn status_label(task: &FfiTaskSummary) -> &str {
     &task.status_text
 }
 
+/// The receipt row for a task a thread created, at `now_ms` (Unix milliseconds, for the time).
 #[uniffi::export]
 pub fn task_receipt_row(task: FfiTaskSummary, now_ms: i64) -> FfiPhoneTaskRow {
-    task_row(&task, None, now_ms)
+    task_row(&task, now_ms)
 }
 
-fn task_row(task: &FfiTaskSummary, duration_ms: Option<f64>, now_ms: i64) -> FfiPhoneTaskRow {
+fn task_row(task: &FfiTaskSummary, now_ms: i64) -> FfiPhoneTaskRow {
     let dot = task_dot(task);
     let counts = task.subtask_counts;
-    let time = match duration_ms {
-        Some(ms) if task.lane == FfiTaskLane::InProgress => working_duration_label(ms),
-        _ => compact_elapsed(
-            task.last_activity_at.as_deref().unwrap_or(&task.updated_at),
-            now_ms,
-        ),
-    };
+    let time = compact_elapsed(
+        task.last_activity_at.as_deref().unwrap_or(&task.updated_at),
+        now_ms,
+    );
     let node = task
         .workspace
         .as_ref()
@@ -438,34 +213,19 @@ fn compact_elapsed(timestamp: &str, now_ms: i64) -> String {
     format!("{}d", hours / 24)
 }
 
-/// `42s`, `12m`, `1h 5m` (`formatWorkingDurationLabel` in `client-runtime`).
-fn working_duration_label(elapsed_ms: f64) -> String {
-    // `as` saturates, so a negative value or NaN becomes 0 like the JavaScript guard.
-    let seconds = if elapsed_ms.is_finite() {
-        (elapsed_ms / 1000.0).floor() as u64
-    } else {
-        0
-    };
-    if seconds < 60 {
-        return format!("{seconds}s");
-    }
-    let minutes = seconds / 60;
-    if minutes < 60 {
-        return format!("{minutes}m");
-    }
-    format!("{}h {}m", minutes / 60, minutes % 60)
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
 
-    use conn_orbit::fixtures::{FixtureScenario, FixtureTransport};
+    use conn_orbit::gateway::{GatewayMethod, GatewayResponse};
+    use conn_orbit::tasks::TasksListQuery;
+    use serde_json::json;
 
     use super::*;
     use crate::orbit::{
-        FfiSubtaskCounts, FfiTaskAttention, FfiTaskEnvironmentState, FfiTaskProject,
-        FfiTaskWorkspace,
+        FfiSubtaskCounts, FfiTaskAction, FfiTaskPower, FfiTaskProject, FfiTaskReadinessIssue,
+        FfiTaskSetup, FfiTaskStation, FfiTaskWorkspace, OrbitCore, tests::MockGateway,
     };
 
     /// 2026-11-23T12:00:00Z.
@@ -599,31 +359,22 @@ mod tests {
             state: None,
         });
 
-        let row = task_row(&running, Some(3_900_000.0), NOW_MS);
+        let row = task_receipt_row(running, NOW_MS);
         assert_eq!(
-            row.detail, "conn · #482 · 1/4 · 1h 5m · nick-mini",
-            "running row"
+            row.detail, "conn · #482 · 1/4 · 1h · nick-mini",
+            "running row shows when the task last changed"
         );
         assert!(row.recede, "a working row drops to regular weight");
         assert_eq!(
             row.accessibility_label,
-            "Task 482, In progress, #482, conn · #482 · 1/4 · 1h 5m · nick-mini, Pull request 1931",
+            "Task 482, In progress, #482, conn · #482 · 1/4 · 1h · nick-mini, Pull request 1931",
             "accessibility label"
-        );
-
-        let no_timer = task_row(&running, None, NOW_MS);
-        assert_eq!(
-            no_timer.detail, "conn · #482 · 1/4 · 1h · nick-mini",
-            "without a timer the row shows when the task last changed"
         );
 
         let mut idle = task(9, FfiTaskStatus::Todo, FfiTaskLane::Todo);
         idle.last_activity_at = Some("2026-11-23T11:59:30.000Z".to_owned());
-        let row = task_row(&idle, Some(60_000.0), NOW_MS);
-        assert_eq!(
-            row.detail, "conn · #9 · <1m",
-            "no subtasks, no machine, no timer"
-        );
+        let row = task_receipt_row(idle, NOW_MS);
+        assert_eq!(row.detail, "conn · #9 · <1m", "no subtasks, no machine");
         assert!(!row.recede, "an idle row keeps medium weight");
     }
 
@@ -650,11 +401,6 @@ mod tests {
             "3d",
             "days"
         );
-        assert_eq!(working_duration_label(42_999.0), "42s", "seconds");
-        assert_eq!(working_duration_label(720_000.0), "12m", "minutes");
-        assert_eq!(working_duration_label(3_900_000.0), "1h 5m", "hours");
-        assert_eq!(working_duration_label(f64::NAN), "0s", "not a number");
-        assert_eq!(working_duration_label(-5.0), "0s", "negative");
     }
 
     #[test]
@@ -667,121 +413,7 @@ mod tests {
     }
 
     #[test]
-    fn view_shows_one_lane_in_phone_order_with_search_counts() {
-        let mut list = FfiPhoneTasks {
-            tasks: vec![
-                task(1, FfiTaskStatus::Running, FfiTaskLane::InProgress),
-                task(2, FfiTaskStatus::Todo, FfiTaskLane::Todo),
-                task(3, FfiTaskStatus::Completed, FfiTaskLane::Done),
-                task(4, FfiTaskStatus::Running, FfiTaskLane::InProgress),
-            ],
-            running_durations_ms: HashMap::from([(1, 30_000.0)]),
-        };
-        list.tasks[3].project.slug = "orbit-core".to_owned();
-
-        let view = phone_tasks_view(list.clone(), FfiTaskLane::InProgress, String::new(), NOW_MS);
-        let lanes: Vec<_> = view
-            .lanes
-            .iter()
-            .map(|l| (l.id, l.label.as_str(), l.count, l.selected))
-            .collect();
-        assert_eq!(
-            lanes,
-            vec![
-                (FfiTaskLane::InProgress, "In progress", 2, true),
-                (FfiTaskLane::Todo, "To do", 1, false),
-                (FfiTaskLane::Backlog, "Backlog", 0, false),
-                (FfiTaskLane::Done, "Done", 1, false),
-            ],
-            "In progress first, then to do, backlog and done"
-        );
-        assert_eq!(view.subtitle, "In progress · 2", "subtitle");
-        assert_eq!(view.rows[0].detail, "conn · #1 · 30s", "the running timer");
-        assert_eq!(view.empty_text, None, "rows to show");
-
-        let searched = phone_tasks_view(
-            list.clone(),
-            FfiTaskLane::InProgress,
-            " #4 ".to_owned(),
-            NOW_MS,
-        );
-        assert_eq!(searched.rows.len(), 1, "number search");
-        let by_slug = phone_tasks_view(
-            list.clone(),
-            FfiTaskLane::InProgress,
-            "ORBIT-".to_owned(),
-            NOW_MS,
-        );
-        assert_eq!(by_slug.rows.first().map(|r| r.id), Some(4), "slug search");
-
-        let empty = phone_tasks_view(list.clone(), FfiTaskLane::Backlog, String::new(), NOW_MS);
-        assert_eq!(
-            empty.empty_text.as_deref(),
-            Some("Nothing here"),
-            "empty lane"
-        );
-        let no_match = phone_tasks_view(list, FfiTaskLane::Done, "zzz".to_owned(), NOW_MS);
-        assert_eq!(
-            no_match.empty_text.as_deref(),
-            Some("No matching tasks"),
-            "no match"
-        );
-        assert_eq!(
-            no_match.subtitle, "Done · 0",
-            "subtitle counts the rows shown"
-        );
-    }
-
-    #[test]
-    fn reads_every_task_and_running_timers_from_the_gateway() {
-        let orbit =
-            OrbitCore::with_transport(Arc::new(FixtureTransport::new(FixtureScenario::Default)))
-                .expect("OrbitCore");
-        let list = futures::executor::block_on(orbit.phone_tasks()).expect("phone_tasks");
-        assert!(!list.tasks.is_empty(), "fixture tasks read");
-        let running: Vec<i64> = list
-            .tasks
-            .iter()
-            .filter(|t| t.lane == FfiTaskLane::InProgress)
-            .map(|t| t.id)
-            .collect();
-        assert!(
-            list.running_durations_ms
-                .keys()
-                .all(|id| running.contains(id)),
-            "timers only for running tasks"
-        );
-        assert_eq!(
-            list.running_durations_ms.get(&482),
-            Some(&2_280_000.0),
-            "task 482's detail reports 38 minutes"
-        );
-
-        let error =
-            OrbitCore::with_transport(Arc::new(FixtureTransport::new(FixtureScenario::NotANode)))
-                .expect("OrbitCore");
-        let Err(FfiError::Orbit { reason, .. }) = futures::executor::block_on(error.phone_tasks())
-        else {
-            panic!("a device that is not a Node cannot read tasks");
-        };
-        assert_eq!(reason, FfiOrbitErrorReason::NotANode, "error reason");
-        assert_eq!(
-            phone_tasks_error_text(reason).title,
-            "This device is not an Orbit Node",
-            "error text"
-        );
-    }
-
-    #[test]
-    fn exposes_authoritative_hub_2e_facts_across_phone_list_rows_and_detail() {
-        use crate::orbit::{
-            FfiHubTaskState, FfiTaskAction, FfiTaskPower, FfiTaskReadinessIssue, FfiTaskSetup,
-            FfiTaskStartWaiting, FfiTaskStation, FfiTaskTodoReadiness, tests::MockGateway,
-        };
-        use conn_orbit::gateway::{GatewayMethod, GatewayResponse};
-        use serde_json::{Value, json};
-        use std::sync::Mutex;
-
+    fn receipt_rows_carry_authoritative_hub_facts_from_the_task_list() {
         let stamp = "2026-12-07T10:00:00Z";
         let list_tasks = json!([
             {
@@ -869,11 +501,6 @@ mod tests {
                 "created_at": stamp, "updated_at": stamp
             }
         ]);
-        // Detail for #104 shows readiness restored (time-skew between list and detail).
-        let mut detail_104 = list_tasks[3].clone();
-        detail_104["todo_readiness"] = json!({ "ready": true, "issues": [] });
-        detail_104["hub"]["available_actions"] = json!(["move_to_todo", "cancel"]);
-
         let instances = json!([
             { "id": 81, "name": "i-81", "node": "beast", "status": "active", "power": "awake", "conn": { "environment_id": "env-81" } },
             { "id": 82, "name": "i-82", "node": "beast", "status": "active", "power": "awake", "conn": { "environment_id": "env-82" } }
@@ -883,15 +510,6 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let calls = Arc::clone(&seen);
         let list_payload = json!({ "data": list_tasks, "meta": { "next_cursor": null } });
-        let detail_map: HashMap<String, Value> = [
-            ("/tasks/101".to_owned(), json!({ "data": list_tasks[0] })),
-            ("/tasks/102".to_owned(), json!({ "data": list_tasks[1] })),
-            ("/tasks/103".to_owned(), json!({ "data": list_tasks[2] })),
-            ("/tasks/104".to_owned(), json!({ "data": detail_104 })),
-            ("/tasks/105".to_owned(), json!({ "data": list_tasks[4] })),
-        ]
-        .into_iter()
-        .collect();
         let inv_payload = json!({ "data": instances, "meta": { "next_cursor": null } });
 
         let mock = MockGateway::new(move |req| {
@@ -899,20 +517,24 @@ mod tests {
             let body = match req.path.as_str() {
                 "/tasks" => list_payload.to_string(),
                 "/instances" => inv_payload.to_string(),
-                path => detail_map
-                    .get(path)
-                    .unwrap_or_else(|| panic!("unexpected path {path}"))
-                    .to_string(),
+                path => panic!("unexpected path {path}"),
             };
             Ok(GatewayResponse { status: 200, body })
         });
 
-        let orbit = OrbitCore::with_transport(mock).expect("OrbitCore");
-        let phone = futures::executor::block_on(orbit.phone_tasks()).expect("phone_tasks");
-        let detail_101 = futures::executor::block_on(orbit.task_detail(101)).expect("detail 101");
-        let detail_102 = futures::executor::block_on(orbit.task_detail(102)).expect("detail 102");
-        let detail_104 = futures::executor::block_on(orbit.task_detail(104)).expect("detail 104");
-        let detail_105 = futures::executor::block_on(orbit.task_detail(105)).expect("detail 105");
+        let client = OrbitCore::with_transport(mock)
+            .expect("OrbitCore")
+            .tasks_client();
+        let page = futures::executor::block_on(client.list_tasks(&TasksListQuery::default()))
+            .expect("list tasks");
+        let rows: HashMap<i64, FfiPhoneTaskRow> = page
+            .tasks
+            .iter()
+            .map(|task| {
+                let row = task_receipt_row(FfiTaskSummary::from(task), NOW_MS);
+                (row.id, row)
+            })
+            .collect();
 
         // All calls are read-only root GETs.
         assert!(
@@ -922,20 +544,13 @@ mod tests {
                 .all(|req| req.root && req.method == GatewayMethod::Get)
         );
 
-        // Same-input list/detail parity for 101, 102, 105.
-        assert_eq!(phone.tasks[0], detail_101.summary);
-        assert_eq!(phone.tasks[1], detail_102.summary);
-        assert_eq!(phone.tasks[4], detail_105.summary);
-
         // 101: Reviewing, unknown Station -> Unreachable (not Ready), keeps [Start, Cancel].
-        assert_eq!(detail_101.summary.status, FfiTaskStatus::Reviewing);
-        assert_eq!(detail_101.summary.status_text, "In review");
+        let reviewing = &rows[&101];
+        assert_eq!(reviewing.status, FfiTaskStatus::Reviewing);
+        assert_eq!(reviewing.status_text, "In review");
+        assert_eq!(reviewing.environment, FfiTaskEnvironmentState::Unreachable);
         assert_eq!(
-            detail_101.summary.environment,
-            FfiTaskEnvironmentState::Unreachable
-        );
-        assert_eq!(
-            detail_101.summary.hub,
+            reviewing.hub,
             Some(FfiHubTaskState {
                 power: FfiTaskPower::Awake,
                 setup: FfiTaskSetup::Ready,
@@ -947,14 +562,13 @@ mod tests {
 
         // 102: WaitingForReview stays distinct from Reviewing; stale awake inventory overridden by
         // asleep Hub; attention preserves reason code, message, and since independently.
-        assert_eq!(detail_102.summary.status, FfiTaskStatus::WaitingForReview);
-        assert_eq!(detail_102.summary.status_text, "Waiting for review");
+        let waiting = &rows[&102];
+        assert_eq!(waiting.status, FfiTaskStatus::WaitingForReview);
+        assert_eq!(waiting.status_text, "Waiting for review");
+        assert_ne!(waiting.status_text, reviewing.status_text);
+        assert_eq!(waiting.environment, FfiTaskEnvironmentState::Stopped);
         assert_eq!(
-            detail_102.summary.environment,
-            FfiTaskEnvironmentState::Stopped
-        );
-        assert_eq!(
-            detail_102.summary.hub,
+            waiting.hub,
             Some(FfiHubTaskState {
                 power: FfiTaskPower::Asleep,
                 setup: FfiTaskSetup::Ready,
@@ -963,47 +577,14 @@ mod tests {
                 review_approval_id: None,
             })
         );
-        let att = detail_102.summary.attention.as_ref().expect("attention");
+        let att = waiting.attention.as_ref().expect("attention");
         assert_eq!(att.reason.as_deref(), Some("turn_failed"));
         assert_eq!(att.message.as_deref(), Some("The turn failed."));
         assert_eq!(att.since.as_deref(), Some(stamp));
 
-        // 105: Missing inventory is Unreachable (not Disposed); flag-only attention preserved.
-        assert_eq!(detail_105.summary.instance_id, Some(85));
-        assert!(detail_105.summary.needs_attention);
-        assert_eq!(detail_105.summary.attention, None);
+        // 103: start_waiting exposed on a Todo row.
         assert_eq!(
-            detail_105.summary.environment,
-            FfiTaskEnvironmentState::Unreachable
-        );
-
-        // Phone list views carry all authoritative fields directly on FfiPhoneTaskRow.
-        let in_progress = phone_tasks_view(
-            phone.clone(),
-            FfiTaskLane::InProgress,
-            String::new(),
-            NOW_MS,
-        );
-        assert_eq!(in_progress.rows.len(), 3);
-        assert_eq!(in_progress.rows[0].status, FfiTaskStatus::Reviewing);
-        assert_eq!(in_progress.rows[1].status, FfiTaskStatus::WaitingForReview);
-        assert_ne!(
-            in_progress.rows[0].status_text,
-            in_progress.rows[1].status_text
-        );
-        assert_eq!(in_progress.rows[2].id, 105);
-        assert!(in_progress.rows[2].needs_attention);
-        assert_eq!(in_progress.rows[2].dot, FfiTaskDot::Failed);
-        assert_eq!(in_progress.rows[2].instance_id, Some(85));
-        assert_eq!(
-            in_progress.rows[2].environment,
-            FfiTaskEnvironmentState::Unreachable
-        );
-
-        // 103: start_waiting exposed on Todo row.
-        let todo_view = phone_tasks_view(phone.clone(), FfiTaskLane::Todo, String::new(), NOW_MS);
-        assert_eq!(
-            todo_view.rows[0].start_waiting,
+            rows[&103].start_waiting,
             Some(FfiTaskStartWaiting {
                 code: "instance.default_seed_in_flight".to_owned(),
                 message: "Refreshing.".to_owned(),
@@ -1012,10 +593,10 @@ mod tests {
             })
         );
 
-        // 104: List saw blocked backlog, yet Hub's move_to_todo stays; detail saw readiness restored.
-        let backlog_view = phone_tasks_view(phone, FfiTaskLane::Backlog, String::new(), NOW_MS);
+        // 104: a blocked backlog task keeps Hub's move_to_todo.
+        let backlog = &rows[&104];
         assert_eq!(
-            backlog_view.rows[0].todo_readiness,
+            backlog.todo_readiness,
             Some(FfiTaskTodoReadiness {
                 ready: false,
                 issues: vec![FfiTaskReadinessIssue {
@@ -1025,28 +606,16 @@ mod tests {
             })
         );
         assert_eq!(
-            backlog_view.rows[0]
-                .hub
-                .as_ref()
-                .expect("hub")
-                .available_actions,
+            backlog.hub.as_ref().expect("hub").available_actions,
             vec![FfiTaskAction::MoveToTodo, FfiTaskAction::Cancel]
         );
-        assert_eq!(
-            detail_104.summary.todo_readiness,
-            Some(FfiTaskTodoReadiness {
-                ready: true,
-                issues: Vec::new(),
-            })
-        );
-        assert_eq!(
-            detail_104
-                .summary
-                .hub
-                .as_ref()
-                .expect("hub")
-                .available_actions,
-            vec![FfiTaskAction::MoveToTodo, FfiTaskAction::Cancel]
-        );
+
+        // 105: Missing inventory is Unreachable (not Disposed); flag-only attention preserved.
+        let flagged = &rows[&105];
+        assert_eq!(flagged.instance_id, Some(85));
+        assert!(flagged.needs_attention);
+        assert_eq!(flagged.attention, None);
+        assert_eq!(flagged.dot, FfiTaskDot::Failed);
+        assert_eq!(flagged.environment, FfiTaskEnvironmentState::Unreachable);
     }
 }
