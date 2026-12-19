@@ -18,8 +18,12 @@ export default defineConfig({
     port: 5184,
     strictPort: false,
   },
+  // Orbit's static panel recipe (crates/gateway-core/src/presets.rs) builds this with `bun install --frozen-lockfile`
+  // and `bun run build`, then serves only `dist/`: `index.html` revalidates and the content-hashed files under
+  // `assets/` are immutable, so every file there must keep its hash in its name.
   build: {
     outDir: "dist",
+    assetsDir: "assets",
     sourcemap: false,
     rollupOptions: {
       output: {

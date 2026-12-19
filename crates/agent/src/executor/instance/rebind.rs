@@ -1351,6 +1351,7 @@ mod tests {
         let web = Web {
             root: Some("/srv/workspace/public".into()),
             application: "/srv/workspace".into(),
+            serve: crate::executor::instance::render::Serve::Php,
         };
         let sel = instances::Runtime::Legacy;
         let a = files(&s, &sel, "10.10.0.1", 1025, Some(&web), true).unwrap();

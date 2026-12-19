@@ -1665,6 +1665,16 @@ mod tests {
             application(&instance(Some("site")), &p),
             "/srv/workspace/site"
         );
+        // A static panel's `.env` and sources stay outside its served `dist/`.
+        let p = project(Some("conn/apps/gpui/panels/tasks/dist"), "monorepo");
+        assert_eq!(
+            application(&instance(None), &p),
+            "/srv/workspace/conn/apps/gpui/panels/tasks"
+        );
+        assert_eq!(
+            web_root(&instance(None), &p).as_deref(),
+            Some("/srv/workspace/conn/apps/gpui/panels/tasks/dist")
+        );
         let p = project(Some("."), "laravel-package");
         assert_eq!(application(&instance(None), &p), "/srv/workspace");
         assert_eq!(web_root(&instance(None), &p), None);
