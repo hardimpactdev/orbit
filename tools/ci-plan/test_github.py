@@ -5,6 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -37,7 +38,7 @@ class GitHubTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         switches = Path(directory.name) / "publishing.json"
-        switches.write_text('{"builds-main": true, "static-php": false, "core-yaml-nightly": false}')
+        switches.write_text('{"builds-main": true, "builds-rehearsal": false, "static-php": false, "core-yaml-nightly": false}')
         patcher = patch.object(github.publishing, "FILE", switches)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -46,7 +47,7 @@ class GitHubTests(unittest.TestCase):
         sha = "a" * 40
         with tempfile.TemporaryDirectory() as directory:
             off = Path(directory) / "publishing.json"
-            off.write_text('{"builds-main": false, "static-php": false, "core-yaml-nightly": false}')
+            off.write_text('{"builds-main": false, "builds-rehearsal": false, "static-php": false, "core-yaml-nightly": false}')
             with (patch.object(github.publishing, "FILE", off),
                   patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
                   patch.object(github.subprocess, "run") as run,
@@ -876,7 +877,7 @@ class GitHubTests(unittest.TestCase):
                   patch.object(github.subprocess, "run"),
                   patch.object(github, "upload") as upload):
                 github.publish(directory, sha, [package])
-                upload.assert_called_once_with("example/orbit", checksum, None)
+                upload.assert_called_once_with("example/orbit", checksum, None, channel=github.MAIN)
                 self.assertEqual(checksum.read_text(), f"{digest}  {name}\n")
 
     def test_asset_names_accept_agent_darwin_and_reject_gateway_and_dns_darwin(self):
@@ -1279,10 +1280,10 @@ class StationPublisherTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.tmp = Path(directory.name)
         switches = self.tmp / "publishing.json"
-        switches.write_text('{"builds-main": true, "static-php": false, "core-yaml-nightly": false}')
+        switches.write_text('{"builds-main": true, "builds-rehearsal": false, "static-php": false, "core-yaml-nightly": false}')
         for patcher in (patch.object(github.publishing, "FILE", switches),
                         patch.dict(os.environ, STATION_ENV),
-                        patch.object(github, "rolling_release", lambda repo, sha: 7),
+                        patch.object(github, "rolling_release", lambda repo, sha, channel=github.MAIN: 7),
                         patch.object(github, "upload_url", lambda release_id, name, label:
                                      f"https://uploads.github.com/repos/x/releases/7/assets?name={name}&label={label}")):
             patcher.start()
@@ -1440,7 +1441,7 @@ class StationPublisherTests(unittest.TestCase):
                     self.run_publish(release, folder)
                 self.assertEqual(release.writes, [])
         off = self.tmp / "off.json"
-        off.write_text('{"builds-main": false, "static-php": false, "core-yaml-nightly": false}')
+        off.write_text('{"builds-main": false, "builds-rehearsal": false, "static-php": false, "core-yaml-nightly": false}')
         with patch.object(github.publishing, "FILE", off):
             release = FakeRelease()
             folder, _ = self.stage()
@@ -2340,6 +2341,334 @@ class BatchProofChainingTests(unittest.TestCase):
             # A malformed later page of a step's artifacts ends the batch lookup unproved.
             with self.assertRaises(github.Malformed):
                 lookup(later_page={"artifacts": None})
+
+
+class TwoReleases:
+    """GitHub with both rolling releases, faked at the `gh` boundary so release-ID lookup, asset
+    listing, uploads, deletes, the Station lock and creation all run through github.py's own code.
+    Every write records the tag of the release it touched."""
+
+    def __init__(self, repo="hardimpactdev/orbit"):
+        self.repo = repo
+        self.releases = {}  # tag -> {"id", "rows"}
+        self.writes = []  # (tag, action, name)
+        self.next_id = 5000
+        self.created = []
+        self.wrong_tag = None  # serve this tag_name on every lookup
+
+    def release(self, tag):
+        if tag not in self.releases:
+            self.next_id += 1
+            self.releases[tag] = {"id": self.next_id, "rows": []}
+        return self.releases[tag]
+
+    def add(self, tag, name, data, state="uploaded", created_at="2026-12-16T00:00:00Z", label=""):
+        self.next_id += 1
+        self.release(tag)["rows"].append({
+            "id": self.next_id, "name": name, "state": state, "label": label, "created_at": created_at,
+            "digest": "sha256:" + github.hashlib.sha256(data).hexdigest(), "data": data})
+        return self.next_id
+
+    def by_id(self, release_id):
+        return next((tag, r) for tag, r in self.releases.items() if r["id"] == release_id)
+
+    def names(self, tag):
+        return sorted(row["name"] for row in self.releases.get(tag, {"rows": []})["rows"])
+
+    def snapshot(self, tag):
+        return [dict(row) for row in self.releases.get(tag, {"rows": []})["rows"]]
+
+    def gh(self, *args, input_text=None):
+        args = list(args)
+        prefix = f"repos/{self.repo}/"
+        if args[:2] == ["release", "create"]:
+            self.created.append((args[2], args[args.index("--title") + 1], args[args.index("--notes") + 1]))
+            self.release(args[2])
+            return ""
+        if args[:2] == ["release", "upload"]:
+            tag, path = args[2], Path(args[-1])
+            if tag not in self.releases:
+                raise subprocess.CalledProcessError(1, "gh", stderr="release not found (HTTP 404)")
+            if any(row["name"] == path.name for row in self.releases[tag]["rows"]):
+                raise subprocess.CalledProcessError(1, "gh", stderr="already_exists (HTTP 422)")
+            self.writes.append((tag, "upload", path.name))
+            self.add(tag, path.name, path.read_bytes())
+            return ""
+        if args[:3] == ["api", "--method", "DELETE"]:
+            asset_id = int(args[3].rsplit("/", 1)[1])
+            for tag, release in self.releases.items():
+                row = next((row for row in release["rows"] if row["id"] == asset_id), None)
+                if row is not None:
+                    release["rows"].remove(row)
+                    self.writes.append((tag, "delete", row["name"]))
+                    return ""
+            raise subprocess.CalledProcessError(1, "gh", stderr="Not Found (HTTP 404)")
+        if args[:3] == ["api", "--method", "POST"]:
+            url = args[5]
+            release_id = int(url.split("/releases/", 1)[1].split("/", 1)[0])
+            query = dict(part.split("=", 1) for part in url.split("?", 1)[1].split("&"))
+            tag, release = self.by_id(release_id)
+            if any(row["name"] == query["name"] for row in release["rows"]):
+                raise subprocess.CalledProcessError(1, "gh", stderr="already_exists (HTTP 422)")
+            self.writes.append((tag, "lock", query["label"]))
+            self.add(tag, query["name"], Path(args[7]).read_bytes(), label=query["label"],
+                     created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+            return "{}"
+        if args[0] == "api" and args[1].startswith(prefix):
+            path = args[1][len(prefix):]
+            if path.startswith("releases/tags/"):
+                tag = path.removeprefix("releases/tags/")
+                if tag not in self.releases:
+                    raise subprocess.CalledProcessError(1, "gh", stderr="Not Found (HTTP 404)")
+                return json.dumps({"id": self.releases[tag]["id"], "tag_name": self.wrong_tag or tag})
+            if path.endswith("/assets?per_page=100"):
+                _, release = self.by_id(int(path.split("/")[1]))
+                return json.dumps([[{k: v for k, v in row.items() if k != "data"} for row in release["rows"]]])
+            if path.startswith("releases/"):
+                release_id = int(path.split("/")[1])
+                return json.dumps({"upload_url": f"https://uploads.github.com/{prefix}releases/{release_id}"
+                                                 "/assets{?name,label}"})
+        raise AssertionError(f"unexpected gh call {args}")
+
+
+class RehearsalChannelTests(unittest.TestCase):
+    """builds-rehearsal: its own fixed tag and its own switch. Turning it on never enables or stands
+    in for builds-main, and a rehearsal never reads, writes or prunes a builds-main asset."""
+
+    SHA = "a" * 40
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.tmp = Path(directory.name)
+        self.switches(main=True, rehearsal=False)
+        for patcher in (patch.dict(os.environ, STATION_ENV | {"GITHUB_SHA": self.SHA}),
+                        patch.object(github.time, "sleep", lambda seconds: None)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def switches(self, *, main, rehearsal):
+        path = self.tmp / f"publishing-{main}-{rehearsal}.json"
+        path.write_text(json.dumps({"builds-main": main, "builds-rehearsal": rehearsal,
+                                    "static-php": False, "core-yaml-nightly": False}))
+        patcher = patch.object(github.publishing, "FILE", path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def fleet(self):
+        """Both releases exist; builds-main already holds this commit's Gateway pair and a full
+        retention window, so any cross-channel read, retry or prune would show."""
+        fake = TwoReleases()
+        gateway = f"orbit-gateway-{self.SHA}-linux-x86_64"
+        main_bytes = b"production gateway"
+        fake.add(github.TAG, gateway, main_bytes)
+        fake.add(github.TAG, f"{gateway}.sha256",
+                 f"{github.hashlib.sha256(main_bytes).hexdigest()}  {gateway}\n".encode())
+        for i in range(github.KEEP_BUILDS + 3):
+            name = f"orbit-gateway-{i:040x}-linux-x86_64"
+            fake.add(github.TAG, name, b"old", created_at=f"2026-11-{i + 1:02}T00:00:00Z")
+            fake.add(github.TAG, f"{name}.sha256", b"old", created_at=f"2026-11-{i + 1:02}T00:00:00Z")
+        archive, sidecar = github.station_names(self.SHA)
+        fake.add(github.TAG, archive, b"production station")
+        fake.add(github.TAG, sidecar, b"production sidecar")
+        fake.release(github.REHEARSAL_TAG)
+        return fake, gateway
+
+    def stage_gateway(self, data=b"rehearsal gateway"):
+        folder = Path(tempfile.mkdtemp(dir=self.tmp))
+        name = f"orbit-gateway-{self.SHA}-linux-x86_64"
+        (folder / name).write_bytes(data)
+        (folder / f"{name}.sha256").write_text(f"{github.hashlib.sha256(data).hexdigest()}  {name}\n")
+        return folder
+
+    def stage_station(self, data=b"rehearsal station"):
+        folder = Path(tempfile.mkdtemp(dir=self.tmp))
+        archive, sidecar = github.station_names(self.SHA)
+        (folder / archive).write_bytes(data)
+        (folder / sidecar).write_bytes(github.station_sidecar(github.hashlib.sha256(data).hexdigest(), archive))
+        return folder
+
+    def test_the_two_channels_are_fixed_and_distinct(self):
+        self.assertEqual((github.MAIN.tag, github.MAIN.switch), ("builds-main", "builds-main"))
+        self.assertEqual((github.REHEARSAL.tag, github.REHEARSAL.switch), ("builds-rehearsal", "builds-rehearsal"))
+        self.assertEqual(github.TAG, "builds-main")
+        self.assertEqual(github.REHEARSAL_TAG, "builds-rehearsal")
+        self.assertIn("builds-rehearsal", github.publishing.PUBLISHERS)
+        self.assertIs(github.channel_for(False), github.MAIN)
+        self.assertIs(github.channel_for(True), github.REHEARSAL)
+        # Production defaults: every publisher targets builds-main unless told otherwise.
+        for function in (github.publish, github.station_publish, github.station_prune, github.rolling_release,
+                         github.upload, github.station_actions, github.download_url):
+            self.assertIs(inspect.signature(function).parameters["channel"].default, github.MAIN, function)
+
+    def test_the_checked_in_rehearsal_switch_is_off(self):
+        checked_in = Path(github.publishing.__file__).resolve().parent / "publishing.json"
+        self.assertFalse(github.publishing.load(checked_in)["builds-rehearsal"])
+
+    def test_rehearsal_refuses_before_any_read_or_write_while_its_own_switch_is_off(self):
+        # builds-main on does not authorize a rehearsal.
+        fake, _ = self.fleet()
+        before = fake.snapshot(github.TAG)
+        with patch.object(github, "gh", fake.gh):
+            for label, call in (
+                    ("publish", lambda: github.publish(self.stage_gateway(), self.SHA, ["orbit-gateway"],
+                                                       channel=github.REHEARSAL)),
+                    ("station-publish", lambda: github.station_publish(self.stage_station(), self.SHA,
+                                                                       channel=github.REHEARSAL)),
+                    ("station-prune", lambda: github.station_prune(self.SHA, channel=github.REHEARSAL))):
+                with self.subTest(label):
+                    with self.assertRaisesRegex(github.publishing.PublishingError, "builds-rehearsal is off"):
+                        call()
+        self.assertEqual(fake.writes, [])
+        self.assertEqual(fake.created, [])
+        self.assertEqual(fake.snapshot(github.TAG), before)
+
+    def test_rehearsal_on_never_enables_builds_main(self):
+        self.switches(main=False, rehearsal=True)
+        fake, _ = self.fleet()
+        before = fake.snapshot(github.TAG)
+        with patch.object(github, "gh", fake.gh):
+            for label, call in (
+                    ("publish", lambda: github.publish(self.stage_gateway(), self.SHA, ["orbit-gateway"])),
+                    ("station-publish", lambda: github.station_publish(self.stage_station(), self.SHA)),
+                    ("station-prune", lambda: github.station_prune(self.SHA)),
+                    ("explicit main", lambda: github.publish(self.stage_gateway(), self.SHA, ["orbit-gateway"],
+                                                             channel=github.MAIN))):
+                with self.subTest(label):
+                    with self.assertRaisesRegex(github.publishing.PublishingError, "builds-main is off"):
+                        call()
+        self.assertEqual(fake.writes, [])
+        self.assertEqual(fake.snapshot(github.TAG), before)
+
+    def test_a_forged_channel_cannot_borrow_the_rehearsal_switch_for_builds_main(self):
+        self.switches(main=False, rehearsal=True)
+        forged = github.Channel(github.TAG, "builds-rehearsal", "Main builds", github.NOTES)
+        fake, _ = self.fleet()
+        with patch.object(github, "gh", fake.gh):
+            with self.assertRaisesRegex(github.publishing.PublishingError, "unknown release channel"):
+                github.publish(self.stage_gateway(), self.SHA, ["orbit-gateway"], channel=forged)
+            with self.assertRaisesRegex(github.publishing.PublishingError, "unknown release channel"):
+                github.station_publish(self.stage_station(), self.SHA, channel=forged)
+        self.assertEqual(fake.writes, [])
+
+    def test_rehearsal_publish_uploads_retries_and_prunes_only_builds_rehearsal(self):
+        self.switches(main=True, rehearsal=True)
+        fake, gateway = self.fleet()
+        before = fake.snapshot(github.TAG)
+        # A full rehearsal retention window plus three older pairs, all on builds-rehearsal.
+        for i in range(github.KEEP_BUILDS + 3):
+            name = f"orbit-gateway-{i + 100:040x}-linux-x86_64"
+            fake.add(github.REHEARSAL_TAG, name, b"r", created_at=f"2026-10-{i + 1:02}T00:00:00Z")
+            fake.add(github.REHEARSAL_TAG, f"{name}.sha256", b"r", created_at=f"2026-10-{i + 1:02}T00:00:00Z")
+        with patch.object(github, "gh", fake.gh):
+            github.publish(self.stage_gateway(), self.SHA, ["orbit-gateway"], channel=github.REHEARSAL)
+        self.assertEqual(fake.snapshot(github.TAG), before)
+        self.assertEqual({tag for tag, _, _ in fake.writes}, {github.REHEARSAL_TAG})
+        # Its own bytes, not production's: builds-main's published pair was neither read nor reused.
+        self.assertEqual(fake.writes[:2], [(github.REHEARSAL_TAG, "upload", gateway),
+                                           (github.REHEARSAL_TAG, "upload", f"{gateway}.sha256")])
+        rehearsal_rows = {row["name"]: row for row in fake.snapshot(github.REHEARSAL_TAG)}
+        self.assertEqual(rehearsal_rows[gateway]["data"], b"rehearsal gateway")
+        self.assertEqual(len([w for w in fake.writes if w[1] == "delete"]), 8)  # 24 complete pairs, keep 20
+        self.assertTrue(all(w[2].startswith("orbit-gateway-") and w[2] != gateway
+                            for w in fake.writes if w[1] == "delete"))
+
+        # A retry pairs the checksum with the rehearsal release's own published digest.
+        rehearsal_digest = rehearsal_rows[gateway]["digest"]
+        release = fake.releases[github.REHEARSAL_TAG]
+        release["rows"] = [row for row in release["rows"] if row["name"] != f"{gateway}.sha256"]
+        fake.writes.clear()
+        folder = self.stage_gateway(b"different rebuilt bytes")
+        with patch.object(github, "gh", fake.gh):
+            github.publish(folder, self.SHA, ["orbit-gateway"], channel=github.REHEARSAL)
+        self.assertEqual(fake.writes, [(github.REHEARSAL_TAG, "upload", f"{gateway}.sha256")])
+        self.assertEqual((folder / f"{gateway}.sha256").read_text(),
+                         f"{rehearsal_digest.removeprefix('sha256:')}  {gateway}\n")
+        self.assertEqual(fake.snapshot(github.TAG), before)
+
+    def test_production_publish_ignores_rehearsal_assets(self):
+        self.switches(main=True, rehearsal=True)
+        fake, gateway = self.fleet()
+        # Remove production's checksum: production must finish its pair from builds-main's own digest,
+        # never the rehearsal release's identically named asset.
+        main = fake.releases[github.TAG]
+        main["rows"] = [row for row in main["rows"] if row["name"] != f"{gateway}.sha256"]
+        fake.add(github.REHEARSAL_TAG, gateway, b"rehearsal gateway")
+        fake.add(github.REHEARSAL_TAG, f"{gateway}.sha256", b"rehearsal sidecar")
+        rehearsal_before = fake.snapshot(github.REHEARSAL_TAG)
+        folder = self.stage_gateway(b"rebuild")
+        with patch.object(github, "gh", fake.gh):
+            github.publish(folder, self.SHA, ["orbit-gateway"])
+        self.assertEqual(fake.snapshot(github.REHEARSAL_TAG), rehearsal_before)
+        self.assertEqual({tag for tag, _, _ in fake.writes}, {github.TAG})
+        production = github.hashlib.sha256(b"production gateway").hexdigest()
+        self.assertEqual((folder / f"{gateway}.sha256").read_text(), f"{production}  {gateway}\n")
+
+    def test_rehearsal_station_publish_and_prune_stay_on_builds_rehearsal(self):
+        self.switches(main=True, rehearsal=True)
+        fake, _ = self.fleet()
+        archive, sidecar = github.station_names(self.SHA)
+        history = [self.SHA] + [f"{i + 1:040x}" for i in range(github.KEEP_BUILDS + 2)]
+        for commit in history[1:]:
+            for name in github.station_names(commit):
+                fake.add(github.REHEARSAL_TAG, name, b"r")
+                fake.add(github.TAG, name, b"m")
+        before = fake.snapshot(github.TAG)
+        with patch.object(github, "gh", fake.gh), patch.object(github, "first_parent_history", lambda sha: history):
+            # builds-main already has this commit's pair with other bytes; a rehearsal ignores it.
+            digest = github.station_publish(self.stage_station(), self.SHA, channel=github.REHEARSAL)
+            removed = github.station_prune(self.SHA, channel=github.REHEARSAL)
+        self.assertEqual(digest, github.hashlib.sha256(b"rehearsal station").hexdigest())
+        self.assertEqual(fake.snapshot(github.TAG), before)
+        self.assertEqual({tag for tag, _, _ in fake.writes}, {github.REHEARSAL_TAG})
+        self.assertIn(archive, fake.names(github.REHEARSAL_TAG))
+        self.assertIn(sidecar, fake.names(github.REHEARSAL_TAG))
+        self.assertEqual(len(removed), 6)  # 23 complete pairs, keep 20
+        self.assertNotIn(github.STATION_LOCK, fake.names(github.REHEARSAL_TAG))
+        self.assertNotIn(github.STATION_LOCK, fake.names(github.TAG))
+
+        # The same pair on builds-main with other bytes still refuses production: immutability holds per channel.
+        with patch.object(github, "gh", fake.gh):
+            with self.assertRaisesRegex(github.StationError, "immutable"):
+                github.station_publish(self.stage_station(), self.SHA)
+        self.assertEqual(fake.snapshot(github.TAG), before)
+
+    def test_rolling_release_creates_and_resolves_only_its_own_tag(self):
+        self.switches(main=True, rehearsal=True)
+        fake = TwoReleases()
+        fake.release(github.TAG)
+        with patch.object(github, "gh", fake.gh):
+            rehearsal_id = github.rolling_release(fake.repo, self.SHA, channel=github.REHEARSAL)
+            main_id = github.rolling_release(fake.repo, self.SHA)
+        self.assertEqual(fake.created, [(github.REHEARSAL_TAG, "Rehearsal builds", github.REHEARSAL_NOTES)])
+        self.assertEqual(rehearsal_id, fake.releases[github.REHEARSAL_TAG]["id"])
+        self.assertEqual(main_id, fake.releases[github.TAG]["id"])
+        self.assertNotEqual(rehearsal_id, main_id)
+        fake.wrong_tag = github.TAG
+        with patch.object(github, "gh", fake.gh), self.assertRaisesRegex(ValueError, "for tag builds-rehearsal"):
+            github.rolling_release(fake.repo, self.SHA, channel=github.REHEARSAL)
+
+    def test_download_urls_name_their_own_release(self):
+        name = github.station_names(self.SHA)[0]
+        self.assertEqual(github.download_url(name),
+                         f"https://github.com/hardimpactdev/orbit/releases/download/builds-main/{name}")
+        self.assertEqual(github.download_url(name, github.REHEARSAL),
+                         f"https://github.com/hardimpactdev/orbit/releases/download/builds-rehearsal/{name}")
+
+    def test_the_command_line_defaults_to_builds_main_and_opts_in_with_rehearsal(self):
+        cases = [
+            (["publish", "assets", self.SHA, '["orbit-gateway"]'], "publish", github.MAIN),
+            (["publish", "assets", self.SHA, '["orbit-gateway"]', "--rehearsal"], "publish", github.REHEARSAL),
+            (["station-publish", "dir", self.SHA], "station_publish", github.MAIN),
+            (["station-publish", "dir", self.SHA, "--rehearsal"], "station_publish", github.REHEARSAL),
+            (["station-prune", self.SHA], "station_prune", github.MAIN),
+            (["station-prune", self.SHA, "--rehearsal"], "station_prune", github.REHEARSAL),
+        ]
+        for argv, target, channel in cases:
+            with self.subTest(argv), patch.object(sys, "argv", ["github.py", *argv]), \
+                    patch.object(github, target, return_value=[]) as called, patch("builtins.print"):
+                github.main()
+                self.assertIs(called.call_args.kwargs["channel"], channel)
 
 
 if __name__ == "__main__":
