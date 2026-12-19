@@ -41,7 +41,7 @@ use crate::{
     operations,
 };
 
-use super::{Gate, Work, decode, json_error};
+use super::{Gate, Work, decode, json_error, promoted};
 
 /// Canonical canary macOS host that must be healthy, confirmed, and migrated before `mini`.
 const CANARY_MAC_HOST: &str = POLAR_HOST;
@@ -103,11 +103,15 @@ pub(super) enum MigrationEligibility {
 /// Verified agent release pin resolved for one platform.
 ///
 /// For `Platform::DarwinArm64`, `binary_sha256` MUST carry the verified retained signed executable
-/// SHA-256 (distinct from `release.sha256`, which is the signed tarball SHA-256).
+/// SHA-256 (distinct from `release.sha256`, which is the signed tarball SHA-256), and
+/// `signing_input_sha256` the unsigned Apple signing-input digest its retained signing Operation
+/// bound (distinct from both).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ResolvedPin {
     pub release: Release,
     pub binary_sha256: Option<String>,
+    pub signing_input_sha256: Option<String>,
+    platform: Platform,
 }
 
 impl ResolvedPin {
@@ -115,6 +119,8 @@ impl ResolvedPin {
         Self {
             release,
             binary_sha256: None,
+            signing_input_sha256: None,
+            platform: Platform::LinuxX86_64,
         }
     }
 
@@ -122,7 +128,15 @@ impl ResolvedPin {
         Self {
             release,
             binary_sha256: Some(binary_sha256),
+            signing_input_sha256: None,
+            platform: Platform::DarwinArm64,
         }
+    }
+
+    /// The unsigned signing-input digest the retained signing provenance bound to this pin.
+    pub(super) fn with_signing_input(mut self, sha256: String) -> Self {
+        self.signing_input_sha256 = Some(sha256);
+        self
     }
 
     pub(super) fn is_app_bundle(&self) -> bool {
@@ -182,6 +196,9 @@ pub(super) enum MacosWait {
 pub(super) struct RolloutOutcome {
     pub work: Work,
     pub macos_wait: MacosWait,
+    /// The Technician commit macOS agents take: the promoted `technician-darwin-arm64` entry's
+    /// `built_at` under a promotion, otherwise the selected agent commit.
+    pub darwin_sha: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1447,7 +1464,13 @@ async fn active_replica_source_nodes() -> Result<HashSet<String>> {
 }
 
 impl Batch {
-    async fn select(gateway: &AppState, agent_sha: Option<&str>) -> Result<Self> {
+    /// Linux agents are compared with `linux_sha` and macOS agents with `darwin_sha`: under a
+    /// promotion each platform has its own promoted entry and commit.
+    async fn select(
+        gateway: &AppState,
+        linux_sha: Option<&str>,
+        darwin_sha: Option<&str>,
+    ) -> Result<Self> {
         let mut nodes = db::list_nodes(None, i64::MAX as usize).await?;
         nodes.retain(|node| eligible(gateway, node));
         let busy_replica_sources = active_replica_source_nodes().await?;
@@ -1469,7 +1492,8 @@ impl Batch {
         };
         for node in nodes {
             let linux = converges(&node);
-            if let Some(sha) = agent_sha
+            let target = if linux { linux_sha } else { darwin_sha };
+            if let Some(sha) = target
                 && let Some(tool) =
                     tools::find(&node.name, tools::AGENT_MANAGER, tools::AGENT_PACKAGE).await?
             {
@@ -1545,8 +1569,10 @@ fn outdated(tool: &Tool, sha: &str) -> bool {
 /// Starts a `tool.update` for eligible macOS agents using verified retained signed pins only.
 ///
 /// Enforces:
-/// - No version suffix and no unsigned fallback; `DARWIN_ASSET_NOT_READY` defers Darwin only
-///   without pausing Linux.
+/// - No version suffix and no unsigned fallback. Before the first promotion, a missing build skips
+///   macOS and `DARWIN_ASSET_NOT_READY` defers Darwin only without pausing Linux; under a promotion
+///   [`roll_out`] has already resolved and bound `pin` to the promoted entry, or blocked both
+///   platforms, before this runs.
 /// - First install on unmigrated Macs requires a proven migration-capable commit
 ///   (`migration_eligibility`).
 /// - Sequences `nick` healthy, confirmed, and migrated strictly before `mini`.
@@ -1914,7 +1940,220 @@ where
     }
 }
 
+/// What an automatic Technician rollout moves each platform to.
+#[derive(Debug, Default)]
+struct Targets {
+    linux: Option<String>,
+    darwin: Option<String>,
+    /// The promoted entries of the one snapshot both targets come from; None before the first
+    /// promotion, when both platforms take the selected (latest green) commit.
+    promoted: Option<promoted::Technicians>,
+}
+
+/// Why a promoted Technician rollout moved no pin.
+#[derive(Debug)]
+enum Refusal {
+    /// The promoted release changed after the agent target was selected; select again.
+    Stale,
+    /// A required platform's entry, artifact or signing provenance is missing or does not verify.
+    Blocked(Blocked),
+}
+
+#[derive(Debug)]
+struct Blocked {
+    platform: &'static str,
+    sha: Option<String>,
+    message: String,
+    /// The artifact may still appear (signing in progress, source unavailable); recheck once
+    /// signing settles.
+    retryable: bool,
+}
+
+impl Blocked {
+    fn new(platform: Platform, sha: Option<&str>, message: impl Into<String>) -> Self {
+        Self {
+            platform: platform.as_str(),
+            sha: sha.map(str::to_owned),
+            message: message.into(),
+            retryable: false,
+        }
+    }
+
+    fn from_pin_error(platform: Platform, sha: &str, error: &ApiError) -> Self {
+        let retryable = match platform {
+            Platform::DarwinArm64 => is_darwin_not_ready_retryable(error) == Some(true),
+            Platform::LinuxX86_64 => false,
+        } || error.code == "gateway.agent_asset_unavailable";
+        Self {
+            retryable,
+            ..Self::new(
+                platform,
+                Some(sha),
+                format!(
+                    "the promoted {} artifact at {sha} is unavailable: {}: {}",
+                    platform.as_str(),
+                    error.code,
+                    error.message
+                ),
+            )
+        }
+    }
+}
+
+impl Targets {
+    /// Both Technician targets from one read of the active promotion. With a promotion, Linux takes
+    /// `agent_sha` (the selected promoted entry, or the build it already runs) and macOS takes its
+    /// own entry's `built_at`; without one, both take `agent_sha`.
+    async fn read(fleet: &State, agent_sha: Option<&str>) -> std::result::Result<Self, Refusal> {
+        let Some(agent_sha) = agent_sha else {
+            return Ok(Self::default());
+        };
+        let technicians = promoted::Technicians::active().await.map_err(|message| {
+            Refusal::Blocked(Blocked::new(Platform::DarwinArm64, None, message))
+        })?;
+        let Some(technicians) = technicians else {
+            return Ok(Self {
+                linux: Some(agent_sha.to_owned()),
+                darwin: Some(agent_sha.to_owned()),
+                promoted: None,
+            });
+        };
+        if agent_sha != technicians.linux.built_at
+            && Some(agent_sha) != fleet.last_rolled_out_agent_sha.as_deref()
+        {
+            return Err(Refusal::Stale);
+        }
+        Ok(Self {
+            linux: Some(agent_sha.to_owned()),
+            darwin: Some(technicians.darwin.built_at.clone()),
+            promoted: Some(technicians),
+        })
+    }
+}
+
+/// Binds the resolved Linux pin to the promoted `technician-linux-x86_64` entry when it is that
+/// entry's build: the archive digest must be the entry's, and the pin carries the entry identity
+/// the agent checks before activation. A build the fleet already runs that the promotion does not
+/// list (a kept or manual build) is pinned as resolved.
+fn bind_linux(
+    mut pin: ResolvedPin,
+    sha: &str,
+    entry: &orbit_gateway_projects::github::release::manifest::Artifact,
+) -> std::result::Result<Release, Blocked> {
+    let blocked = |message: String| Blocked::new(Platform::LinuxX86_64, Some(sha), message);
+    if pin.platform != Platform::LinuxX86_64 {
+        return Err(blocked(format!(
+            "the resolved Linux Technician pin is for {}",
+            pin.platform.as_str()
+        )));
+    }
+    if sha != entry.built_at {
+        return Ok(pin.release);
+    }
+    if !constant_time_eq(pin.release.sha256.as_bytes(), entry.sha256.as_bytes()) {
+        return Err(blocked(format!(
+            "{}: {} {sha} has SHA-256 {}, not the promoted {}",
+            promoted::DIGEST_MISMATCH,
+            promoted::TECHNICIAN_LINUX,
+            pin.release.sha256,
+            entry.sha256
+        )));
+    }
+    pin.release.manifest = Some(Box::new(tools::ReleaseManifest {
+        component: entry.component.clone(),
+        platform: entry.platform.clone(),
+        binary_sha256: None,
+    }));
+    Ok(pin.release)
+}
+
+/// Binds the resolved Darwin pin to the promoted `technician-darwin-arm64` entry. The entry digest
+/// is the unsigned Apple signing input, so it is compared only with the signing input the retained
+/// signing provenance bound, never with the signed archive digest; the signed archive and signed
+/// executable digests stay separate, and the pin carries the entry identity and executable digest
+/// the agent checks before activation.
+fn bind_darwin(
+    mut pin: ResolvedPin,
+    entry: &orbit_gateway_projects::github::release::manifest::Artifact,
+) -> std::result::Result<ResolvedPin, Blocked> {
+    let sha = entry.built_at.as_str();
+    let blocked = |message: String| Blocked::new(Platform::DarwinArm64, Some(sha), message);
+    if pin.platform != Platform::DarwinArm64 {
+        return Err(blocked(format!(
+            "the resolved macOS Technician pin is for {}",
+            pin.platform.as_str()
+        )));
+    }
+    let Some(binary) = pin.binary_sha256.clone().filter(|digest| {
+        Sha256Hex::parse(&digest.to_ascii_lowercase()).is_some()
+            && !eq_hex_digest(digest, &pin.release.sha256)
+    }) else {
+        return Err(blocked(
+            "the retained signed macOS Technician has no executable SHA-256 distinct from its archive"
+                .into(),
+        ));
+    };
+    let bound = pin
+        .signing_input_sha256
+        .as_deref()
+        .is_some_and(|input| constant_time_eq(input.as_bytes(), entry.sha256.as_bytes()));
+    if !bound {
+        return Err(blocked(format!(
+            "the retained signed macOS Technician at {sha} was signed from input {}, not the promoted {} signing input {}",
+            pin.signing_input_sha256.as_deref().unwrap_or("(none)"),
+            promoted::TECHNICIAN_DARWIN,
+            entry.sha256
+        )));
+    }
+    pin.release.manifest = Some(Box::new(tools::ReleaseManifest {
+        component: entry.component.clone(),
+        platform: entry.platform.clone(),
+        binary_sha256: Some(binary),
+    }));
+    Ok(pin)
+}
+
+/// Records a promoted Technician rollout refused before any pin moved. Nothing is admitted and no
+/// rollout attempt is recorded, so retry budgets are untouched and nothing reports success.
+async fn block(
+    gate: &Gate<'_>,
+    blocked: Blocked,
+    darwin_sha: Option<String>,
+) -> Result<RolloutOutcome> {
+    tracing::error!(
+        platform = blocked.platform,
+        sha = ?blocked.sha,
+        retryable = blocked.retryable,
+        message = %blocked.message,
+        "blocking the promoted Technician rollout; no Linux or macOS pin moves"
+    );
+    db::transaction(async |_| {
+        if gate.open().await? {
+            let mut tick = super::Tick::new(super::TickResult::Failed);
+            tick.sha = blocked.sha.clone();
+            tick.error_code = Some(promoted::TECHNICIAN_BLOCKED.into());
+            tick.message = Some(format!("{}: {}", blocked.platform, blocked.message));
+            super::save_tick(&tick, None).await?;
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(RolloutOutcome {
+        work: Work::Idle,
+        macos_wait: if blocked.retryable {
+            MacosWait::DeferredRetryable
+        } else {
+            MacosWait::Idle
+        },
+        darwin_sha,
+    })
+}
+
 /// Resolve any asset before acquiring node locks. Recheck the batch under the admission transaction.
+///
+/// Under a promotion, both platforms' required artifacts are resolved and bound to their promoted
+/// entries before either platform's pin moves; a missing or unverified one blocks the whole
+/// rollout. Before the first promotion a commit without a macOS build still rolls out to Linux.
 #[expect(
     clippy::too_many_arguments,
     reason = "injectable pin, migration, and app-bundle ancestry hooks for deterministic tests"
@@ -1938,11 +2177,52 @@ where
 {
     let full = fleet.gateway_changed(gateway_sha);
     let agent_changed = fleet.last_rolled_out_agent_sha.as_deref() != agent_sha;
-    let batch = Batch::select(gateway, agent_sha).await?;
-    let macos_wait = if let Some(sha) = agent_sha
+    let targets = match Targets::read(fleet, agent_sha).await {
+        Ok(targets) => targets,
+        Err(Refusal::Stale) => {
+            return Ok(RolloutOutcome {
+                work: Work::Recheck,
+                macos_wait: MacosWait::Idle,
+                darwin_sha: None,
+            });
+        }
+        Err(Refusal::Blocked(blocked)) => return block(gate, blocked, None).await,
+    };
+    let linux_sha = targets.linux.as_deref();
+    let darwin_sha = targets.darwin.clone();
+    let batch = Batch::select(gateway, linux_sha, darwin_sha.as_deref()).await?;
+
+    // Preflight every required platform before any pin moves.
+    let mut darwin_pin = None;
+    let mut linux_pin = None;
+    if let Some(technicians) = &targets.promoted {
+        let preflight = async {
+            if let Some(sha) = darwin_sha.as_deref().filter(|_| !batch.macos.is_empty()) {
+                let pin = resolve_pin(sha.to_owned(), Platform::DarwinArm64)
+                    .await
+                    .map_err(|error| Blocked::from_pin_error(Platform::DarwinArm64, sha, &error))?;
+                darwin_pin = Some(bind_darwin(pin, &technicians.darwin)?);
+            }
+            if let Some(sha) = linux_sha.filter(|_| !batch.repin.is_empty()) {
+                let pin = resolve_pin(sha.to_owned(), Platform::LinuxX86_64)
+                    .await
+                    .map_err(|error| Blocked::from_pin_error(Platform::LinuxX86_64, sha, &error))?;
+                linux_pin = Some(bind_linux(pin, sha, &technicians.linux)?);
+            }
+            Ok::<_, Blocked>(())
+        };
+        if let Err(blocked) = preflight.await {
+            return block(gate, blocked, darwin_sha).await;
+        }
+    }
+
+    let macos_wait = if let Some(sha) = darwin_sha.as_deref()
         && !batch.macos.is_empty()
     {
-        let pin = resolve_pin(sha.to_owned(), Platform::DarwinArm64).await;
+        let pin = match darwin_pin.take() {
+            Some(pin) => Ok(pin),
+            None => resolve_pin(sha.to_owned(), Platform::DarwinArm64).await,
+        };
         update_macos(
             gateway,
             gate,
@@ -1957,22 +2237,28 @@ where
         MacosWait::Idle
     };
     if let Some(work) = retry(gateway, fleet, gateway_sha, agent_sha, gate).await? {
-        return Ok(RolloutOutcome { work, macos_wait });
+        return Ok(RolloutOutcome {
+            work,
+            macos_wait,
+            darwin_sha,
+        });
     }
     if !batch.needs_rollout(full, agent_changed) {
         return Ok(RolloutOutcome {
             work: Work::Idle,
             macos_wait,
+            darwin_sha,
         });
     }
     let mut rollout =
         Rollout::new(gateway_sha, agent_sha, batch.nodes).continuing(fleet.latest.as_ref());
-    let pin = if let Some(sha) = agent_sha.filter(|_| !batch.repin.is_empty()) {
-        Some(
-            resolve_pin(sha.to_owned(), Platform::LinuxX86_64)
+    let pin = if let Some(sha) = linux_sha.filter(|_| !batch.repin.is_empty()) {
+        Some(match linux_pin.take() {
+            Some(release) => Ok(release),
+            None => resolve_pin(sha.to_owned(), Platform::LinuxX86_64)
                 .await
                 .map(|resolved| resolved.release),
-        )
+        })
     } else {
         None
     };
@@ -1980,7 +2266,7 @@ where
         if !gate.open().await? {
             return Ok(Work::Idle);
         }
-        let batch = Batch::select(gateway, agent_sha).await?;
+        let batch = Batch::select(gateway, linux_sha, darwin_sha.as_deref()).await?;
         if !batch.needs_rollout(full, agent_changed) {
             return Ok(Work::Idle);
         }
@@ -2026,7 +2312,11 @@ where
     .await;
     let error = match result {
         Ok(work) => {
-            return Ok(RolloutOutcome { work, macos_wait });
+            return Ok(RolloutOutcome {
+                work,
+                macos_wait,
+                darwin_sha,
+            });
         }
         Err(error) => error,
     };
@@ -2049,7 +2339,11 @@ where
         })
     })
     .await?;
-    Ok(RolloutOutcome { work, macos_wait })
+    Ok(RolloutOutcome {
+        work,
+        macos_wait,
+        darwin_sha,
+    })
 }
 
 #[cfg(test)]

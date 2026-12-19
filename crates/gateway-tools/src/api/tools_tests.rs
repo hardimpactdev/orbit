@@ -427,6 +427,7 @@ async fn darwin_dispatch_rejects_missing_asset_origin_and_preserves_linux(app: A
         sha256: SHA.into(),
         source: "orbit-agent".into(),
         unit: None,
+        manifest: None,
     };
     tdb::set_intent(
         mac_tool.id,
@@ -574,6 +575,7 @@ async fn darwin_dispatch_blocks_legacy_pin_and_signs_node_bound_verified_pin(app
         sha256: SHA.into(),
         source: "orbit-agent".into(),
         unit: None,
+        manifest: None,
     };
     tdb::set_intent(
         tool_id,
@@ -748,6 +750,7 @@ async fn agent_pins_enforce_verified_darwin_pins_and_preserve_linux(app: Applica
         sha256: SHA.into(),
         source: "orbit-agent".into(),
         unit: None,
+        manifest: None,
     };
     tdb::set_intent(
         id,

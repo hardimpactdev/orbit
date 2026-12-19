@@ -2128,3 +2128,175 @@ fn hardened_app_bundle_zip_rejects_traversal_symlinks_outside_root_and_missing_i
     .unwrap_err();
     assert_eq!(err.code, "tool.release_layout_mismatch");
 }
+
+/// `tool(version, sha)` pinned from the promoted release manifest entry `component` on `platform`, whose executable has
+/// `binary_sha256`.
+fn manifest_tool(
+    version: &str,
+    sha: &str,
+    component: &str,
+    platform: &str,
+    binary_sha256: Option<&str>,
+) -> ToolInput {
+    let mut input = tool(version, sha);
+    let release = input.release.as_mut().unwrap();
+    release.manifest = Some(tarball::ManifestIdentity {
+        component: component.into(),
+        platform: platform.into(),
+        binary_sha256: binary_sha256.map(str::to_owned),
+    });
+    input
+}
+
+fn sha256_of(body: &str) -> String {
+    use sha2::Digest as _;
+    format!("{:x}", sha2::Sha256::digest(body.as_bytes()))
+}
+
+#[test]
+fn a_manifest_pin_of_this_hosts_technician_with_its_executable_digest_is_built_in() {
+    let b = Box_::new();
+    let fake = Fake::default();
+    let (bytes, sha) = tarball("v2 binary");
+    *fake.tarball.borrow_mut() = Some(bytes);
+    let input = manifest_tool(
+        "v2",
+        &sha,
+        COMPONENT,
+        &tarball::host_platform(),
+        Some(&sha256_of("v2 binary")),
+    );
+    let staged = prepare(&fake, &b.node, &b.exe(), &input, no_check).unwrap();
+    assert!(
+        matches!(staged, Staged::Ready { ref target_binary_sha256, .. }
+        if *target_binary_sha256 == sha256_of("v2 binary"))
+    );
+    assert_eq!(runtime::marker(b.root(), "v2", ".orbit-sha256"), Some(sha));
+}
+
+#[test]
+fn a_manifest_pin_of_another_platform_is_refused_before_it_is_downloaded() {
+    let fake = Fake::default();
+    let (bytes, sha) = tarball("v2 binary");
+    *fake.tarball.borrow_mut() = Some(bytes);
+    let host = tarball::host_platform();
+    let other_arch = if host.ends_with("x86_64") {
+        host.replace("x86_64", "arm64")
+    } else {
+        host.replace("arm64", "x86_64")
+    };
+    let other_os = if host.starts_with("linux") {
+        host.replace("linux", "darwin")
+    } else {
+        host.replace("darwin", "linux")
+    };
+    for platform in [other_os, other_arch] {
+        let b = Box_::new();
+        let input = manifest_tool("v2", &sha, COMPONENT, &platform, None);
+        let err = prepare(&fake, &b.node, &b.exe(), &input, no_check).unwrap_err();
+        assert_eq!(err.code, "tool.release_platform_mismatch", "{platform}");
+        assert_eq!(only_entries(b.root()), ["current", "v1"]);
+    }
+    assert_eq!(*fake.downloads.borrow(), 0);
+}
+
+#[test]
+fn a_manifest_pin_of_another_component_is_refused_before_it_is_downloaded() {
+    let b = Box_::new();
+    let fake = Fake::default();
+    let (bytes, sha) = tarball("v2 binary");
+    *fake.tarball.borrow_mut() = Some(bytes);
+    let input = manifest_tool("v2", &sha, "station", &tarball::host_platform(), None);
+    let err = prepare(&fake, &b.node, &b.exe(), &input, no_check).unwrap_err();
+    assert_eq!(err.code, "tool.release_component_mismatch");
+    assert_eq!(*fake.downloads.borrow(), 0);
+    assert_eq!(only_entries(b.root()), ["current", "v1"]);
+}
+
+#[test]
+fn an_executable_that_is_not_the_manifest_digest_is_never_built_in_or_verified() {
+    let b = Box_::new();
+    let fake = Fake::default();
+    // The archive is the pinned one, so only the executable digest can catch it.
+    let (bytes, sha) = tarball("v2 binary");
+    *fake.tarball.borrow_mut() = Some(bytes);
+    let input = manifest_tool(
+        "v2",
+        &sha,
+        COMPONENT,
+        &tarball::host_platform(),
+        Some(&sha256_of("another v2 binary")),
+    );
+    let err = prepare(&fake, &b.node, &b.exe(), &input, |_: &Path| {
+        panic!("the platform check runs only on the pinned executable")
+    })
+    .unwrap_err();
+    assert_eq!(err.code, "tool.release_binary_checksum_mismatch");
+    assert_eq!(only_entries(b.root()), ["current", "v1"]);
+    assert_eq!(runtime::marker(b.root(), "v2", ".orbit-sha256"), None);
+}
+
+#[test]
+fn a_manifest_digest_is_not_the_archive_digest() {
+    // A Hub that pins the archive digest as the executable digest is refused: the two are never the same bytes.
+    let b = Box_::new();
+    let fake = Fake::default();
+    let (bytes, sha) = tarball("v2 binary");
+    *fake.tarball.borrow_mut() = Some(bytes);
+    let input = manifest_tool("v2", &sha, COMPONENT, &tarball::host_platform(), Some(&sha));
+    let err = prepare(&fake, &b.node, &b.exe(), &input, no_check).unwrap_err();
+    assert_eq!(err.code, "tool.release_binary_checksum_mismatch");
+    assert_eq!(only_entries(b.root()), ["current", "v1"]);
+}
+
+#[test]
+fn a_manifest_pin_still_runs_the_platform_signature_check() {
+    let b = Box_::new();
+    let fake = Fake::default();
+    let (bytes, sha) = tarball("v2 binary");
+    *fake.tarball.borrow_mut() = Some(bytes);
+    let input = manifest_tool(
+        "v2",
+        &sha,
+        COMPONENT,
+        &tarball::host_platform(),
+        Some(&sha256_of("v2 binary")),
+    );
+    let err = prepare(&fake, &b.node, &b.exe(), &input, |_: &Path| {
+        Err(ToolError::new("tool.agent_signature_invalid", "unsigned"))
+    })
+    .unwrap_err();
+    assert_eq!(err.code, "tool.agent_signature_invalid");
+    assert_eq!(only_entries(b.root()), ["current", "v1"]);
+}
+
+#[test]
+fn a_pin_without_manifest_identity_keeps_working() {
+    // Older Hubs' pins carry no `manifest`; the archive digest stays the only check.
+    let input = tool("v2", &"a".repeat(64));
+    assert!(input.release.as_ref().unwrap().manifest.is_none());
+    let b = Box_::new();
+    let fake = Fake::default();
+    let (bytes, sha) = tarball("v2 binary");
+    *fake.tarball.borrow_mut() = Some(bytes);
+    let staged = prepare(&fake, &b.node, &b.exe(), &tool("v2", &sha), no_check).unwrap();
+    assert!(matches!(staged, Staged::Ready { .. }));
+}
+
+#[test]
+fn a_malformed_manifest_identity_is_an_invalid_release() {
+    for manifest in [
+        json!({"component": "", "platform": "linux-x86_64"}),
+        json!({"component": "technician", "platform": "Linux x86"}),
+        json!({"component": "technician", "platform": "linux-x86_64", "binary_sha256": "ABC"}),
+    ] {
+        let input: ToolInput = serde_json::from_value(json!({
+            "manager": "agent", "package": "orbit-agent", "desired_version": "v2", "package_owned": true,
+            "release": {"url": "https://github.com/hardimpactdev/orbit/releases/download/x/orbit-agent.tar.gz",
+                        "sha256": "a".repeat(64), "source": "orbit-agent", "manifest": manifest},
+        }))
+        .unwrap();
+        let err = pin(&input).err().unwrap();
+        assert_eq!(err.code, "tool.release_invalid", "{manifest}");
+    }
+}

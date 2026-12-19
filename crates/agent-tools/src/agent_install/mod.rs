@@ -67,6 +67,8 @@ use crate::{ToolError, ToolInput, tarball, write_file};
 pub const MANAGER: &str = "agent";
 /// The agent Tool's package.
 pub const PACKAGE: &str = "orbit-agent";
+/// The release manifest component the agent Tool installs (`technician-<platform>` entries).
+pub const COMPONENT: &str = "technician";
 /// The argument that starts the binary as the swap: `orbit-agent agent-install-swap <plan>`.
 pub const SWAP_ARG: &str = "agent-install-swap";
 const VERSION_MARKER: &str = ".orbit-version";
@@ -229,6 +231,8 @@ fn pin(input: &ToolInput) -> Result<Pin<'_>, ToolError> {
         )
     })?;
     release.validate()?;
+    // A pin from the promoted release manifest must be this host's Technician build.
+    release.check_manifest(Some(COMPONENT), &tarball::host_platform())?;
     if release.unit.is_some() {
         return Err(ToolError::new(
             "tool.release_invalid",
@@ -923,6 +927,7 @@ impl Stage {
                 ));
             }
             let (app_dir, binary) = unpack_app_bundle_zip(release, &file, &unpacked)?;
+            release.check_binary(&binary)?;
             return Ok(FetchedCandidate::AppBundle { app_dir, binary });
         }
 

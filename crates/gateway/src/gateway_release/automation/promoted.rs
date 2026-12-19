@@ -33,6 +33,9 @@ use crate::github;
 pub(crate) const HUB: &str = "hub-linux-x86_64";
 /// The Linux Technician (`orbit-agent`).
 pub(crate) const TECHNICIAN_LINUX: &str = "technician-linux-x86_64";
+/// The macOS Technician (`orbit-agent`). Its entry digest is the unsigned Apple signing input, never
+/// the signed archive the Hub delivers: the Hub binds the two through its retained signing provenance.
+pub(crate) const TECHNICIAN_DARWIN: &str = "technician-darwin-arm64";
 /// The `orbit-dns` binary.
 pub(crate) const DNS: &str = "dns-linux-x86_64";
 /// The Linux Station archive.
@@ -102,6 +105,73 @@ pub(crate) async fn check_digest(artifact: &str, commit: &str, sha256: &str) -> 
 
 /// The error code of a build whose digest is not the promoted entry's.
 pub(crate) const DIGEST_MISMATCH: &str = "release_promotion.digest_mismatch";
+
+/// The error code of an automatic Technician rollout refused before any pin moved: a required
+/// platform's promoted entry, artifact or signing provenance is missing or does not verify.
+pub(crate) const TECHNICIAN_BLOCKED: &str = "release_promotion.technician_blocked";
+
+/// The Technician component of both platform entries.
+const TECHNICIAN: &str = "technician";
+
+/// Both Technician entries of one promoted release snapshot. Each platform moves to its own entry's
+/// `built_at`, which is the release's source commit only when that release rebuilt it: a carried or
+/// pending entry keeps the commit it was built at, and a newer unpromoted green build is never used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Technicians {
+    /// The promotion digest of the snapshot both entries come from.
+    pub release: String,
+    pub linux: Artifact,
+    pub darwin: Artifact,
+}
+
+impl Technicians {
+    /// Both Technician entries of `release`, each refused unless it is exactly the Technician of its
+    /// platform, built at a full commit, with a SHA-256 digest.
+    pub(crate) fn of(release: &PromotedRelease) -> Result<Self, String> {
+        let entry = |id: &str, platform: &str| -> Result<Artifact, String> {
+            let artifact = release.artifact(id).ok_or_else(|| {
+                format!("the promoted release {} does not list {id}", release.sha256)
+            })?;
+            exact(artifact, id, platform)?;
+            Ok(artifact.clone())
+        };
+        Ok(Self {
+            release: release.sha256.clone(),
+            linux: entry(TECHNICIAN_LINUX, "linux-x86_64")?,
+            darwin: entry(TECHNICIAN_DARWIN, "darwin-arm64")?,
+        })
+    }
+
+    /// The Technician entries of the active promotion: None while the Hub holds no promotion, an
+    /// error when it cannot be read or an entry is not exact.
+    pub(crate) async fn active() -> Result<Option<Self>, String> {
+        active_release().await?.as_ref().map(Self::of).transpose()
+    }
+}
+
+/// Refuses `artifact` as the `id` entry unless it names the Technician on `platform`, was built at a
+/// full commit and carries a SHA-256 digest.
+fn exact(artifact: &Artifact, id: &str, platform: &str) -> Result<(), String> {
+    let hex = |value: &str, len: usize| {
+        value.len() == len
+            && value
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    if artifact.component != TECHNICIAN || artifact.platform != platform {
+        return Err(format!(
+            "the promoted {id} entry is {} {}, not {TECHNICIAN} {platform}",
+            artifact.component, artifact.platform
+        ));
+    }
+    if !hex(&artifact.built_at, 40) {
+        return Err(format!("the promoted {id} entry has no full build commit"));
+    }
+    if !hex(&artifact.sha256, 64) {
+        return Err(format!("the promoted {id} entry has no SHA-256 digest"));
+    }
+    Ok(())
+}
 
 /// The approved build to move to from `running`: the approved commit when it strictly advances
 /// `running` (or nothing runs yet), otherwise None, so a consumer never moves back or sideways.
