@@ -540,6 +540,39 @@ engine and `/mcp`; unknown, foreign, unbound, missing-folder and new-thread refu
 tombstone and screenshot path; unknown project, foreign thread, moved folder and archived
 thread refused). The remaining `conn-mcp` tools are part 2.
 
+## `/mcp` thread and worktree tools without a project row (Phase 7D-8c part 2, 2026-12-19)
+
+The remaining `/mcp` tools now serve a thread bound to its own folder when this server has no
+project row for it. As in part 1, a binding admits only while its thread is live (not deleted,
+not archived) and its folder passes its disk check (`directory::verify_folder`). A removed
+project's row still counts as a row, so its tombstone keeps its threads out. No project row or
+project script is made. The checks live in `conn-mcp/src/tools/rowless.rs`.
+
+- `conn_thread_list` with `projectId` accepts a project with no row while a thread of it passes
+  the check. `conn_thread_search` keeps such threads as candidates. An id that only a caller
+  names, or a project whose folders are gone or moved, stays "The project was not found."
+- `conn_thread_launch`: an `existing_folder` launch already needed no row (7D-8a). An
+  `existing_worktree` launch for a rowless project says it has no checkout and points to
+  `existing_folder`. A root launch is still refused by the engine.
+- `conn_worktree_status` and `conn_worktree_list` read a bound thread's verified folder
+  (`directory::bound_folder`), with or without a row. Status adds `folderPath`. With no row,
+  `projectWorkspaceRoot` is the folder. A gone or moved folder refuses with its own error.
+  `conn_worktree_handoff` now refuses a bound thread before any project lookup or git work.
+  Before, it made a worktree that the engine's refusal then rolled back.
+- `delegate_task` (local, shared) already worked for a rowless bound parent. Its project check,
+  the worktree-isolation refusal and the parent-`HEAD` base for isolated children are unchanged.
+- `start_launch_setup` skips a project with no live row (`Ok(None)`), as the settle lookup
+  does. It no longer fails the launch.
+- Unchanged: `conn_project_*` CRUD (`tools/projects.rs`, left for 7D-8d), the panel root lookup,
+  the remote project requirement for a bound parent (`remote_tasks.rs`), and the PR and issue
+  tools. Those tools already treat the project row as optional, and a `url` target needs none.
+
+Proof: `cargo test -p conn-mcp folder_launch::rowless` covers list, search, launch, worktree
+status, list and handoff, delegation and setup on a rowless bound thread. It also covers the
+refusals: unknown id, gone folder, folder replaced by a link, deleted and archived threads,
+reused worktree, root launch, isolation and another project. Four of the five tests fail on
+the code before this change. The archived-thread test only checks a refusal.
+
 ## Launch in an existing folder on by default (Phase 2G-8, 2026-12-18)
 
 Station now launches threads in an existing folder. `EngineConfig::new` sets `folder_launch` to
