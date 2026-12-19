@@ -254,8 +254,13 @@ impl Fake {
             .collect()
     }
 
+    /// The restricted clones core was asked for so far.
+    pub(crate) fn clone_calls(&self) -> usize {
+        self.clones.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Each Operation started so far, its ID, kind and the input it recorded, in order.
-    pub(super) fn operation_inputs(&self) -> Vec<(Uuid, String, Value)> {
+    pub(crate) fn operation_inputs(&self) -> Vec<(Uuid, String, Value)> {
         self.operations
             .lock()
             .unwrap()
@@ -1336,7 +1341,12 @@ impl TaskMergeQueue for MergeQueue {
 /// The test database with one [`Fake`] bound as the Gateway's Host, so live events and the steps both reach it, and a
 /// [`MergeQueue`] that starts no round until a test gives it one.
 pub(crate) fn app() -> Application {
-    crate::tests::app_with(|services| {
+    crate::tests::app_with(register)
+}
+
+/// The services of [`app`], for a test app that adds its own.
+pub(crate) fn register(services: &mut laravel::container::Registrar) {
+    {
         services.instance(crate::wake::WakeState::default());
         services.instance(crate::park::ParkState::default());
         services.singleton(|_| async { Ok(Fake::default()) });
@@ -1351,11 +1361,11 @@ pub(crate) fn app() -> Application {
             let queue: Arc<dyn TaskMergeQueue> = queue;
             Ok(queue)
         });
-    })
+    }
 }
 
 /// The test's Fake, its task instance `power`.
-pub(super) async fn fake(power: &'static str) -> Arc<Fake> {
+pub(crate) async fn fake(power: &'static str) -> Arc<Fake> {
     let fake = laravel::container::resolve::<Fake>().await.unwrap();
     *fake.power.lock().unwrap() = power;
     fake.into()
