@@ -10,8 +10,9 @@
 #    Apple's timestamp service.
 # 3. Signing the inner Mach-O binary and then the bundle with explicit `--identifier` and without
 #    hardened runtime matches `scripts/bundle-app.sh`, so a Debug Vault's Connected Apps XPC
-#    service trusts the dev app while CEF's on-demand framework `dlopen` and Subsecond hot-patch
-#    `dlopen` keep working.
+#    service trusts the dev app (and the unhardened app trusts that Debug Vault, by its own
+#    signature) while CEF's on-demand framework `dlopen` and Subsecond hot-patch `dlopen` keep
+#    working.
 set -euo pipefail
 
 REAL_CODESIGN="${CONN_DX_REAL_CODESIGN:-/usr/bin/codesign}"

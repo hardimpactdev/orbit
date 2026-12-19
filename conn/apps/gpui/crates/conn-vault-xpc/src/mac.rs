@@ -33,12 +33,17 @@ unsafe extern "C" {
         fixture: *const c_void,
         discovery_pin: i32,
         endpoint_pin: i32,
-        allow_development: bool,
         context: *mut c_void,
         callback: Callback,
     ) -> *mut c_void;
     fn conn_vault_xpc_cancel(handle: *mut c_void);
     fn conn_vault_xpc_release(handle: *mut c_void);
+    fn conn_vault_xpc_trusts_development_vault() -> bool;
+}
+
+pub(crate) fn trusts_development_vault() -> bool {
+    // SAFETY: takes nothing; reads this process's own code signature once.
+    unsafe { conn_vault_xpc_trusts_development_vault() }
 }
 
 const fn pin_code(pin: PeerPin) -> i32 {
@@ -81,7 +86,6 @@ pub(crate) fn start(payload: &[u8], target: &Target) -> Exchange {
             fixture,
             pin_code(discovery),
             pin_code(endpoint),
-            cfg!(debug_assertions),
             context,
             settle,
         )

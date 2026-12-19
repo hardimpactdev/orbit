@@ -4,8 +4,9 @@
 //! service [`SERVICE`] and brings back Vault's one reply. Each call discovers Vault's endpoint,
 //! opens a fresh session to it, answers Vault's audit challenge and closes the session. Both
 //! sessions pin Vault's signing identity (team `9SVJ4SYB9B`, signing identifier
-//! `com.nckrtl.vault.mac`) before they activate: Developer ID or App Store with Hardened Runtime,
-//! and in a debug build also development-signed (Debug) Vault.
+//! `com.nckrtl.vault.mac`) before they activate: Developer ID or App Store with Hardened Runtime.
+//! Unless Conn itself is such a release build (see [`trusts_development_vault`]), they also accept
+//! a development-signed (Debug) Vault.
 //!
 //! On macOS a small Swift shim (`swift/Shim.swift`, built by `build.rs`) talks to Apple's `XPC`
 //! framework; this crate's only `unsafe` code is the FFI in `mac.rs`. On every other platform
@@ -52,6 +53,18 @@ pub enum Error {
     /// request was empty or larger than [`MAX_FRAME`].
     #[error("Vault stopped answering")]
     Interrupted,
+}
+
+/// Whether this process also trusts a development-signed (Debug) Vault.
+///
+/// It reads this process's own code signature, never the Cargo profile: `false` only for a
+/// Hardened Runtime build with a valid Developer ID or App Store signature (the notarized
+/// `com.nckrtl.conn` release), which pins production Vault alone. Every other build (`dev`,
+/// `dev-daily`, `dx`, a locally signed `bundle-app.sh release`, tests) returns `true`, matching
+/// Vault, where only a Debug Vault answers such callers. Always `false` off macOS.
+#[must_use]
+pub fn trusts_development_vault() -> bool {
+    imp::trusts_development_vault()
 }
 
 /// Whose signature a session's peer must carry.

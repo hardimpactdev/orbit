@@ -6,7 +6,9 @@
 //! [`ConnectedApps`] that goes through the very same Swift client code as production, except
 //! that it pins this test executable instead of Vault.
 
-use std::ffi::c_void;
+use std::ffi::{CString, c_char, c_void};
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,6 +19,19 @@ unsafe extern "C" {
     fn conn_vault_xpc_fixture_start(mode: i32, delay_ms: i32) -> *mut c_void;
     fn conn_vault_xpc_fixture_stats(fixture: *const c_void, out: *mut i64, count: usize);
     fn conn_vault_xpc_fixture_stop(fixture: *mut c_void);
+    fn conn_vault_xpc_fixture_is_release_signed(path: *const c_char) -> bool;
+}
+
+/// Whether the code at `path` counts as a release build under the rule
+/// [`crate::trusts_development_vault`] applies to this process: Hardened Runtime plus a valid
+/// Developer ID or App Store signature.
+#[must_use]
+pub fn is_release_signed(path: &Path) -> bool {
+    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a NUL-terminated string that outlives the call.
+    unsafe { conn_vault_xpc_fixture_is_release_signed(path.as_ptr()) }
 }
 
 /// How the stand-in Vault answers.

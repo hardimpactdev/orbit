@@ -56,11 +56,62 @@ enum PeerPin: Int32 {
 
 public typealias CallCallback = @convention(c) (UnsafeMutableRawPointer?, Int32, UnsafePointer<UInt8>?, Int) -> Void
 
+/// How Conn itself is signed, which decides which Vault builds it trusts.
+///
+/// Vault accepts a caller by the same rule: a production Vault only answers Hardened Runtime code
+/// with Developer ID or App Store validation, and only a Debug Vault answers development-signed
+/// code. So the notarized release Conn (`com.nckrtl.conn`) pins production Vault strictly, and
+/// every other build (dev, `dev-daily`, `dx`, a locally signed `bundle-app.sh release`, tests)
+/// also trusts a development-signed Debug Vault. The check reads the running code's signature,
+/// not the Cargo profile, so it holds however the binary was built.
+enum CallerSigning {
+    /// Developer ID Application, and App Store (Mac App Store application) leaf certificates.
+    private static let production: [SecRequirement] = [
+        "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists",
+        "anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.9] exists",
+    ].compactMap { text in
+        var requirement: SecRequirement?
+        return SecRequirementCreateWithString(text as CFString, [], &requirement) == errSecSuccess ? requirement : nil
+    }
+
+    /// Whether `code`'s signature enables Hardened Runtime (read from its code directory).
+    private static func hardened(_ code: SecStaticCode) -> Bool {
+        var info: CFDictionary?
+        guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+              let flags = (info as? [String: Any])?[kSecCodeInfoFlags as String] as? UInt32
+        else { return false }
+        return flags & SecCodeSignatureFlags.runtime.rawValue != 0
+    }
+
+    /// Whether this running process is a release build: Hardened Runtime and a valid Developer ID
+    /// or App Store signature (checked dynamically, so no bundle rehashing).
+    static func currentIsRelease() -> Bool {
+        var code: SecCode?, binary: SecStaticCode?
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let code,
+              SecCodeCopyStaticCode(code, [], &binary) == errSecSuccess, let binary,
+              hardened(binary)
+        else { return false }
+        return production.contains { SecCodeCheckValidity(code, [], $0) == errSecSuccess }
+    }
+
+    /// The same test for the code at `url`, for tests.
+    static func isRelease(at url: URL) -> Bool {
+        var binary: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &binary) == errSecSuccess, let binary,
+              hardened(binary)
+        else { return false }
+        return production.contains { SecStaticCodeCheckValidity(binary, [], $0) == errSecSuccess }
+    }
+
+    /// Decided once per process.
+    static let trustsDevelopmentVault = !currentIsRelease()
+}
+
 enum PeerRequirements {
     static func vault(allowDevelopment: Bool) throws -> XPCPeerRequirement {
         if allowDevelopment {
-            // A debug Conn also trusts a development-signed (Debug) Vault, as Debug Vault
-            // trusts development-signed callers.
+            // A Conn that is not itself a release build also trusts a development-signed
+            // (Debug) Vault, as Debug Vault trusts development-signed callers.
             return .codeRequirement(try ProcessCodeRequirement.allOf {
                 TeamIdentifier("9SVJ4SYB9B")
                 SigningIdentifier("com.nckrtl.vault.mac")
@@ -124,7 +175,8 @@ final class VaultCall: @unchecked Sendable {
         source?.callStarted()
     }
 
-    func start(payload: Data, discoveryPin: Int32, endpointPin: Int32, allowDevelopment: Bool) {
+    func start(payload: Data, discoveryPin: Int32, endpointPin: Int32) {
+        let allowDevelopment = CallerSigning.trustsDevelopmentVault
         guard !payload.isEmpty, payload.count <= connectedAppsFrameLimit else {
             settle(.interrupted)
             return
@@ -295,14 +347,14 @@ final class VaultCall: @unchecked Sendable {
 @_cdecl("conn_vault_xpc_start")
 public func conn_vault_xpc_start(
     _ payload: UnsafePointer<UInt8>?, _ length: Int, _ fixture: UnsafeRawPointer?,
-    _ discoveryPin: Int32, _ endpointPin: Int32, _ allowDevelopment: Bool,
+    _ discoveryPin: Int32, _ endpointPin: Int32,
     _ context: UnsafeMutableRawPointer?, _ callback: CallCallback
 ) -> UnsafeMutableRawPointer {
     let source = fixture.map { Unmanaged<AnyObject>.fromOpaque($0).takeUnretainedValue() as? DiscoverySource } ?? nil
     let call = VaultCall(context: context, callback: callback, source: source)
     let handle = Unmanaged.passRetained(call).toOpaque()
     let data = payload.map { Data(bytes: $0, count: max(length, 0)) } ?? Data()
-    call.start(payload: data, discoveryPin: discoveryPin, endpointPin: endpointPin, allowDevelopment: allowDevelopment)
+    call.start(payload: data, discoveryPin: discoveryPin, endpointPin: endpointPin)
     return handle
 }
 
@@ -316,4 +368,11 @@ public func conn_vault_xpc_cancel(_ handle: UnsafeMutableRawPointer) {
 @_cdecl("conn_vault_xpc_release")
 public func conn_vault_xpc_release(_ handle: UnsafeMutableRawPointer) {
     Unmanaged<VaultCall>.fromOpaque(handle).release()
+}
+
+/// Whether this process trusts a development-signed (Debug) Vault: true unless Conn itself is a
+/// Hardened Runtime build with a Developer ID or App Store signature.
+@_cdecl("conn_vault_xpc_trusts_development_vault")
+public func conn_vault_xpc_trusts_development_vault() -> Bool {
+    CallerSigning.trustsDevelopmentVault
 }

@@ -184,3 +184,9 @@ public func conn_vault_xpc_fixture_stop(_ fixture: UnsafeMutableRawPointer) {
     (object.takeUnretainedValue() as? ConnVaultFixture)?.stop()
     object.release()
 }
+
+/// Whether the code at the NUL-terminated `path` counts as a release build (see `CallerSigning`).
+@_cdecl("conn_vault_xpc_fixture_is_release_signed")
+public func conn_vault_xpc_fixture_is_release_signed(_ path: UnsafePointer<CChar>) -> Bool {
+    CallerSigning.isRelease(at: URL(fileURLWithPath: String(cString: path)))
+}
