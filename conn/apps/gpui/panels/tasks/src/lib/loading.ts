@@ -302,3 +302,23 @@ export async function runTaskAction(
   const refreshed = await readTaskDetail((path) => send("GET", path), request.taskId);
   return { outcome, refreshed };
 }
+
+/** The Conn Project the panel shows (`context.projectId`), trimmed; `null` when none. */
+export function projectKeyOf(context: { projectId?: string | null } | null | undefined): string | null {
+  const raw = context?.projectId;
+  return typeof raw === "string" && raw.trim() ? raw.trim() : null;
+}
+
+/** What a read was started for: its sequence number and the Project shown then. */
+export interface ReadTicket {
+  seq: number;
+  project: string | null;
+}
+
+/**
+ * Whether a reply may still be shown: no newer read started, and the panel still shows the
+ * Project it was read for. A reply read before a Project switch never shows under the new one.
+ */
+export function isCurrentReply(ticket: ReadTicket, now: ReadTicket): boolean {
+  return ticket.seq === now.seq && ticket.project === now.project;
+}
