@@ -108,10 +108,13 @@ const STAGING_DIR_NAME: &str = "macos-signing-staging";
 /// Maximum Station unsigned manifest JSON size inside the verified artifact ZIP (2 MiB).
 const MAX_STATION_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Maximum `Conn GPUI.app/Contents/Info.plist` size inside a verified Commander ZIP (256 KiB).
+/// Maximum `Commander.app/Contents/Info.plist` size inside a verified Commander ZIP (256 KiB).
 const MAX_COMMANDER_INFO_PLIST_BYTES: u64 = 256 * 1024;
 
-/// Exact set of executable files required under `Conn GPUI.app/Contents/MacOS/`.
+/// Exact `CFBundleName` and `CFBundleDisplayName` required on the unsigned `Commander.app`.
+const COMMANDER_DISPLAY_NAME: &str = "Commander";
+
+/// Exact set of executable files required under `Commander.app/Contents/MacOS/`.
 const COMMANDER_MACOS_ENTRIES: &[&str] = &[
     "conn-app",
     "conn-browser-panel",
@@ -1594,6 +1597,8 @@ fn verify_commander_unsigned_zip(
     };
     require_str("CFBundleIdentifier", policy.bundle_id())?;
     require_str("CFBundleExecutable", policy.bundle.executable_name())?;
+    require_str("CFBundleName", COMMANDER_DISPLAY_NAME)?;
+    require_str("CFBundleDisplayName", COMMANDER_DISPLAY_NAME)?;
     require_str("CFBundlePackageType", "APPL")?;
     require_str("CFBundleShortVersionString", expected_version)?;
     require_str(policy.bundle.source_commit_plist_key(), expected_commit)?;

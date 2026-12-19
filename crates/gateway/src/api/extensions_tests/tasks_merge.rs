@@ -44,6 +44,8 @@ const PENDING: &str = "cccccccccccccccccccccccccccccccccccccccc";
 const WRONG_CHECK: &str = "dddddddddddddddddddddddddddddddddddddddd";
 const BRANCH: &str = "task-1-d3b88a7cb0954fe7adfe94c539c4aec2";
 const TOKEN: &str = "ghs_factory_merge";
+/// The merge-queue token GitHub mints once [`TOKEN`] is revoked.
+const REFRESHED: &str = "ghs_factory_merge_refreshed";
 const READ_TOKEN: &str = "ghs_factory_read";
 const BASE: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 /// A synthetic merge group commit.
@@ -77,6 +79,10 @@ struct GitHub {
     logs: BTreeMap<&'static str, Result<String, u16>>,
     /// GitHub fails each read of [`BASE`]'s check runs while set.
     base_fails: bool,
+    /// Every request GitHub answered, as `METHOD /path`.
+    requests: Vec<String>,
+    /// Tokens GitHub refuses with `401`.
+    revoked: Vec<&'static str>,
 }
 
 type MockGitHub = Arc<Mutex<GitHub>>;
@@ -128,6 +134,10 @@ fn merge_app_with(
             }),
         )
         .route("/repositories/1/actions/jobs/{job}/logs", get(job_log))
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&github),
+            record_request,
+        ))
         .with_state(github);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -146,6 +156,35 @@ fn merge_app_with(
     ))
 }
 
+async fn record_request(
+    State(github): State<MockGitHub>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let line = format!("{} {}", request.method(), request.uri().path());
+    let token = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    let revoked = {
+        let mut github = github.lock().unwrap();
+        github.requests.push(line);
+        token.is_some_and(|token| github.revoked.contains(&token))
+    };
+    if revoked {
+        let refused = Json(json!({"message": "Bad credentials"}));
+        return (axum::http::StatusCode::UNAUTHORIZED, refused).into_response();
+    }
+    next.run(request).await
+}
+
+/// The requests GitHub answered since the last call.
+fn requests(github: &MockGitHub) -> Vec<String> {
+    std::mem::take(&mut github.lock().unwrap().requests)
+}
+
 fn app_auth(headers: &HeaderMap) {
     assert!(
         headers[AUTHORIZATION]
@@ -156,10 +195,20 @@ fn app_auth(headers: &HeaderMap) {
 }
 
 fn token_auth(headers: &HeaderMap) {
-    assert_eq!(headers[AUTHORIZATION], format!("Bearer {TOKEN}"));
+    let token = headers[AUTHORIZATION].to_str().unwrap();
+    assert!(
+        [TOKEN, REFRESHED]
+            .map(|token| format!("Bearer {token}"))
+            .contains(&token.to_owned()),
+        "{token}"
+    );
 }
 
-async fn mint(headers: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
+async fn mint(
+    State(github): State<MockGitHub>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Json<Value> {
     app_auth(&headers);
     if let Some(ids) = body.get("repository_ids") {
         assert_eq!(ids, &json!([1]));
@@ -181,7 +230,11 @@ async fn mint(headers: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
                 "checks": "read", "contents": "write", "pull_requests": "write", "statuses": "read"
             })
         );
-        TOKEN
+        if github.lock().unwrap().revoked.contains(&TOKEN) {
+            REFRESHED
+        } else {
+            TOKEN
+        }
     };
     Json(json!({
         "token": token, "permissions": permissions,

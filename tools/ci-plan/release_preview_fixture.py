@@ -158,7 +158,7 @@ SCENARIOS = {
         "today": STATIONS,
     },
     "mac-icon-packaging": {
-        # Copied into Conn GPUI.app (bundle-app.sh) and Conn Server.app (macos-app.sh); CI selects no check
+        # Copied into Commander.app (bundle-app.sh) and Conn Server.app (macos-app.sh); CI selects no check
         # for it, and no Linux or iPhone artifact carries it.
         "commits": [("Mac app icon", {"conn/apps/gpui/icons/Conn.icns": appended("preview")})],
         "today": ["commander-darwin-arm64", "station-darwin-arm64"],

@@ -222,6 +222,11 @@ fn signal(kind: &str, delivery: Delivery) -> Option<MergeEvent> {
                 check.conclusion.as_deref(),
                 Some("success" | "neutral" | "skipped")
             );
+            // A CI run completes dozens of jobs per push. Their suite's `check_suite` delivery, once per suite, reads
+            // a green head; a green job alone would read every pull request at that head again for nothing.
+            if kind == "check_run" && green {
+                return None;
+            }
             // A red check run is named, so its first failure is kept even if a rerun turns it green before the read.
             let failed = (kind == "check_run"
                 && matches!(
@@ -519,14 +524,39 @@ mod tests {
             check("failure"),
             Some(MergeEvent::Checks { green: false, .. })
         ));
+        // A green job is left to its suite's single delivery; a red one is read at once.
+        for green in ["success", "neutral", "skipped"] {
+            assert!(check(green).is_none(), "{green}");
+        }
+        let suite = |conclusion: &str| {
+            parse(
+                "check_suite",
+                json!({"action": "completed", "check_suite": {"head_sha": SHA, "conclusion": conclusion}}),
+            )
+        };
         assert!(matches!(
-            check("skipped"),
+            suite("success"),
             Some(MergeEvent::Checks { green: true, .. })
+        ));
+        assert!(matches!(
+            suite("failure"),
+            Some(MergeEvent::Checks { green: false, .. })
+        ));
+        assert!(matches!(
+            parse(
+                "check_run",
+                json!({"action": "completed", "check_run": {"head_sha": SHA}})
+            ),
+            Some(MergeEvent::Checks { green: false, .. })
         ));
         let status = |state: &str| parse("status", json!({"state": state, "sha": SHA}));
         assert!(matches!(
             status("error"),
             Some(MergeEvent::Checks { green: false, .. })
+        ));
+        assert!(matches!(
+            status("success"),
+            Some(MergeEvent::Checks { green: true, .. })
         ));
         assert!(status("pending").is_none());
 

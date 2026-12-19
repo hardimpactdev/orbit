@@ -92,7 +92,7 @@ scripts/bundle-app.sh release --unsigned \
 - Requires the `release` profile (`conn-app` built first), an approved semantic version
   (`--version`), and an exact 40-character lowercase hex Git SHA (`--commit`); refuses `--install`,
   `CONN_INSTALL_APPLICATIONS=1`, and any non-release `CONN_BUNDLE_ID`.
-- Writes `CFBundleIdentifier=com.nckrtl.conn`, `CFBundleName=Conn GPUI`,
+- Writes `CFBundleIdentifier=com.nckrtl.conn`, `CFBundleName=Commander`, `CFBundleDisplayName=Commander`,
   `CFBundleExecutable=conn-app`, `CFBundleShortVersionString=<version>`,
   `OrbitSourceCommit=<commit>`, and URL scheme `conn` in canonical XML1 `Contents/Info.plist`.
 - Builds and requires both approved helpers (`conn-browser-panel`, `conn-database-helper`) with

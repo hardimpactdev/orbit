@@ -4803,6 +4803,52 @@
         }
       }
     },
+    "/api/v1/annotations/resolve-target": {
+      "post": {
+        "operationId": "annotation-resolve-target",
+        "summary": "Resolve a captured origin to its annotation target",
+        "tags": [
+          "Annotations"
+        ],
+        "description": "Resolves the canonical HTTPS origin a browser surface (Chrome through Annotator, or Commander Browser) captured to the Orbit Project and Instance it may annotate. The Route records alone decide: the origin's own active app Route on an active Instance (`direct`), or exactly one active standard public custom proxy whose upstream is `https://HOST` or `https://HOST:443` for such a Route (`public_proxy`). Restricted, GitHub webhook, Mailpit, private and plain-HTTP proxies, proxy chains and cycles never resolve, and neither does the Instance's own `domain` field, a suffix or a name guess. A running Route change that touches the match answers `ambiguous`. The lookup, the Project's access and the Instance's own scope (its node and its worker node) are read in one transaction. `stale` comes only after the caller may read the target. Only `resolved` carries identifiers; every other outcome carries nothing else. `surface` and `expected_target` never grant access. A sleeping Instance stays asleep; nothing contacts the website or a node, and no Operation starts. HTTP only, never an MCP tool. Activity keeps no origin, input or target.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AnnotationTargetRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The typed outcome. Only `resolved` names a target.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/AnnotationTargetResolution"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
     "/api/v1/instances/resolve": {
       "get": {
         "operationId": "instance-resolve",
@@ -37355,6 +37401,117 @@
             }
           }
         }
+      },
+      "AnnotationTargetRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "origin",
+          "surface"
+        ],
+        "description": "A captured origin and the surface that captured it. Never capture contents, a screenshot or selected text.",
+        "properties": {
+          "origin": {
+            "type": "string",
+            "maxLength": 261,
+            "description": "A canonical HTTPS origin: `https://` and a lowercase host name of at least two labels of letters, digits and `-`, with no port, credentials, path, query, fragment, IP address or wildcard.",
+            "example": "https://ludix.test"
+          },
+          "surface": {
+            "type": "string",
+            "enum": [
+              "chrome",
+              "commander_browser"
+            ],
+            "description": "The surface that captured the origin. It never grants access."
+          },
+          "expected_target": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": false,
+            "required": [
+              "project_id"
+            ],
+            "description": "The target a prior capture binding identified. When the caller may read the resolved target and it differs, the outcome is `stale`. It never grants access.",
+            "properties": {
+              "project_id": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "instance_id": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "minimum": 1
+              }
+            }
+          }
+        }
+      },
+      "AnnotationTargetResolution": {
+        "description": "The outcome of `annotation:resolve-target`. Only `resolved` carries `target`.",
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "outcome",
+              "target"
+            ],
+            "properties": {
+              "outcome": {
+                "const": "resolved"
+              },
+              "target": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "project_id",
+                  "instance_id",
+                  "route"
+                ],
+                "properties": {
+                  "project_id": {
+                    "type": "integer"
+                  },
+                  "instance_id": {
+                    "type": "integer"
+                  },
+                  "route": {
+                    "type": "string",
+                    "enum": [
+                      "direct",
+                      "public_proxy"
+                    ],
+                    "description": "`direct`: the origin's own app Route. `public_proxy`: one active public custom proxy in front of that Route."
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "outcome"
+            ],
+            "properties": {
+              "outcome": {
+                "type": "string",
+                "enum": [
+                  "unresolved",
+                  "ambiguous",
+                  "stale",
+                  "unauthorized"
+                ],
+                "description": "`unresolved`: no supported Route serves the origin. `ambiguous`: more than one Route could answer, or a Route change is running. `stale`: the target the caller may read differs from `expected_target`. `unauthorized`: the caller may not read the target."
+              }
+            }
+          }
+        ]
       }
     }
   }

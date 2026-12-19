@@ -2,7 +2,7 @@
 # Runs native GPUI against a disposable Conn Server for design-lab comparisons in nick-vm.
 #
 #   scripts/vm-parity.sh seed                      # create throwaway repos and a seeded database
-#   scripts/vm-parity.sh start-gpui [theme]        # launch Conn GPUI.app
+#   scripts/vm-parity.sh start-gpui [theme]        # launch Commander Dev.app (debug bundle)
 #   scripts/vm-parity.sh e2e                       # run native end-to-end checks
 #   scripts/vm-parity.sh capture <owner> <out.png> # capture a window
 #   scripts/vm-parity.sh stop                      # stop tracked GPUI and server processes
@@ -82,7 +82,7 @@ case "$cmd" in
     fi
     # The app has no direct-connect env var: connect the window through the automation hook.
     "$ROOT/scripts/connect-dev-server.sh" "$DEV/automation-port" "http://127.0.0.1:$PORT" "$DEV/bearer"
-    echo "Conn GPUI.app started (pid $(cat "$DEV/gpui.pid" 2>/dev/null || echo unknown), automation port $AUTO_PORT)"
+    echo "Commander Dev.app started (pid $(cat "$DEV/gpui.pid" 2>/dev/null || echo unknown), automation port $AUTO_PORT)"
     ;;
 
   e2e)
@@ -93,7 +93,7 @@ case "$cmd" in
     OWNER="${1:?window owner name}"
     OUT="${2:?output png path}"
     if [[ "$OWNER" == "conn-app" ]]; then
-      OWNER="Conn GPUI"
+      OWNER="Commander Dev"
     fi
     "$ROOT/scripts/shot.sh" "$OWNER" "$OUT"
     ;;

@@ -102,7 +102,9 @@ pub mod error_code {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovedMacApp {
-    /// Conn GPUI desktop Commander (`Conn GPUI.app`, `com.nckrtl.conn`, team `9SVJ4SYB9B`).
+    /// Commander desktop app (`Commander.app`, `com.nckrtl.conn`, team `9SVJ4SYB9B`). Receivers
+    /// also accept the legacy `Conn GPUI.app` name during the rename transition release; see
+    /// [`ApprovedMacApp::transition_legacy_app_names`].
     Commander,
     /// Conn Agent Station (`Conn Server.app`, `com.nckrtl.conn-server`, team `9SVJ4SYB9B`).
     Station,
@@ -147,6 +149,16 @@ impl ApprovedMacApp {
     #[must_use]
     pub const fn app_name(self) -> &'static str {
         self.bundle().bundle_name()
+    }
+
+    /// Legacy top-level `.app` names accepted for this app during the one-release
+    /// `Conn GPUI.app` → `Commander.app` rename transition (empty for every other app).
+    ///
+    /// Installers use this to recognize and upgrade a verified managed legacy bundle; Hubs use it
+    /// to accept install receipts from Technicians that still report the legacy path.
+    #[must_use]
+    pub const fn transition_legacy_app_names(self) -> &'static [&'static str] {
+        self.bundle().transition_legacy_bundle_names()
     }
 
     /// Exact Apple Developer TeamIdentifier required on every signed target in this app.
@@ -672,27 +684,26 @@ impl AppInstallReceipt {
         {
             return Err("receipt previous_commit must be a 40-char lowercase Git SHA".into());
         }
-        let expected_suffix = format!("/Applications/{}", order.app.app_name());
-        match order.install_scope {
-            MacAppInstallScope::Applications => {
-                if self.install_path != expected_suffix {
-                    return Err(format!(
-                        "receipt install_path {:?} does not match {expected_suffix:?}",
-                        self.install_path
-                    ));
+        let accepted_names = std::iter::once(order.app.app_name())
+            .chain(order.app.transition_legacy_app_names().iter().copied());
+        let path_ok = |name: &str| {
+            let expected_suffix = format!("/Applications/{name}");
+            match order.install_scope {
+                MacAppInstallScope::Applications => self.install_path == expected_suffix,
+                MacAppInstallScope::UserApplications => {
+                    self.install_path.starts_with('/')
+                        && self.install_path.ends_with(&expected_suffix)
+                        && !self.install_path.contains("..")
                 }
             }
-            MacAppInstallScope::UserApplications => {
-                if !self.install_path.starts_with('/')
-                    || !self.install_path.ends_with(&expected_suffix)
-                    || self.install_path.contains("..")
-                {
-                    return Err(format!(
-                        "receipt install_path {:?} is invalid for user_applications scope",
-                        self.install_path
-                    ));
-                }
-            }
+        };
+        if !accepted_names.into_iter().any(path_ok) {
+            return Err(format!(
+                "receipt install_path {:?} is invalid for {:?} scope (expected /Applications/{})",
+                self.install_path,
+                order.install_scope,
+                order.app.app_name()
+            ));
         }
         Ok(())
     }
@@ -903,11 +914,20 @@ mod tests {
             source_commit: SAMPLE_COMMIT.into(),
             release_version: "0.4.2-main.12".into(),
             archive_sha256: SAMPLE_SHA.into(),
-            install_path: "/Applications/Conn GPUI.app".into(),
+            install_path: "/Applications/Commander.app".into(),
             previous_commit: Some(PREV_COMMIT.into()),
             running_relaunch_needed: true,
         };
         receipt.validate_against(&order).expect("valid receipt");
+
+        // Transition: a Technician that still installs the legacy name reports a valid receipt.
+        let legacy_receipt = AppInstallReceipt {
+            install_path: "/Applications/Conn GPUI.app".into(),
+            ..receipt.clone()
+        };
+        legacy_receipt
+            .validate_against(&order)
+            .expect("legacy Conn GPUI.app receipt accepted during rename transition");
 
         let wire = serde_json::to_value(&receipt).expect("serialize");
         let keys: BTreeSet<&str> = wire
@@ -947,8 +967,17 @@ mod tests {
 
         // Mismatched receipt fields fail validation.
         let mut wrong_path = receipt;
-        wrong_path.install_path = "/tmp/Conn GPUI.app".into();
+        wrong_path.install_path = "/tmp/Commander.app".into();
         assert!(wrong_path.validate_against(&order).is_err());
+        for bad in [
+            "/tmp/Conn GPUI.app",
+            "/Applications/Commander Dev.app",
+            "/Applications/Conn.app",
+        ] {
+            let mut bad_receipt = wrong_path.clone();
+            bad_receipt.install_path = bad.into();
+            assert!(bad_receipt.validate_against(&order).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -958,7 +987,8 @@ mod tests {
         assert_eq!(app.id(), "commander");
         assert_eq!(app.bundle(), ApprovedBundle::ConnGpui);
         assert_eq!(app.bundle_id(), "com.nckrtl.conn");
-        assert_eq!(app.app_name(), "Conn GPUI.app");
+        assert_eq!(app.app_name(), "Commander.app");
+        assert_eq!(app.transition_legacy_app_names(), &["Conn GPUI.app"]);
         assert_eq!(app.team_id(), "9SVJ4SYB9B");
         assert_eq!(app.executable_name(), "conn-app");
         assert_eq!(app.main_executable_path(), "Contents/MacOS/conn-app");
@@ -982,6 +1012,7 @@ mod tests {
         assert_eq!(app.bundle(), ApprovedBundle::Station);
         assert_eq!(app.bundle_id(), "com.nckrtl.conn-server");
         assert_eq!(app.app_name(), "Conn Server.app");
+        assert!(app.transition_legacy_app_names().is_empty());
         assert_eq!(app.team_id(), "9SVJ4SYB9B");
         assert_eq!(app.executable_name(), "conn-server");
         assert_eq!(app.main_executable_path(), "Contents/MacOS/conn-server");
@@ -1117,9 +1148,11 @@ mod tests {
             .validate_against(&station_order)
             .expect("valid station receipt");
 
-        let mut wrong_path = receipt.clone();
-        wrong_path.install_path = "/Applications/Conn GPUI.app".into();
-        assert!(wrong_path.validate_against(&station_order).is_err());
+        for commander_path in ["/Applications/Commander.app", "/Applications/Conn GPUI.app"] {
+            let mut wrong_path = receipt.clone();
+            wrong_path.install_path = commander_path.into();
+            assert!(wrong_path.validate_against(&station_order).is_err());
+        }
 
         let user_receipt = AppInstallReceipt {
             install_path: "/Users/nick/Applications/Conn Server.app".into(),
