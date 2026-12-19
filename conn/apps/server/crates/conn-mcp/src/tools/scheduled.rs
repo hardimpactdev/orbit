@@ -6,6 +6,7 @@
 use std::path::Path;
 
 use conn_contract::{ScheduledTask, ScheduledTaskThreadMode, to_json};
+use conn_engine::directory;
 use serde_json::{Value, json};
 
 use crate::ports::{ScheduledTaskUpsertError, ScheduledTasksPort};
@@ -181,23 +182,41 @@ async fn parent(cx: &Cx<'_>) -> Result<Option<Value>, ToolError> {
     cx.caller_projection().await
 }
 
+/// A live project row from the shell, if this server has one.
+async fn project_row(cx: &Cx<'_>, project_id: &str) -> Result<Option<Value>, ToolError> {
+    let shell = cx.shell().await?;
+    Ok(shell["projects"].as_array().and_then(|projects| {
+        projects
+            .iter()
+            .find(|p| p["id"] == project_id && p["deletedAt"].is_null())
+            .cloned()
+    }))
+}
+
+fn project_not_found(project_id: &str) -> ToolError {
+    fail(
+        "invalid_request",
+        format!("Project {project_id} was not found."),
+    )
+}
+
 /// `requireProject`: a live project row from the shell.
 async fn require_project(cx: &Cx<'_>, project_id: &str) -> ToolResult {
-    let shell = cx.shell().await?;
-    shell["projects"]
-        .as_array()
-        .and_then(|projects| {
-            projects
-                .iter()
-                .find(|p| p["id"] == project_id && p["deletedAt"].is_null())
-        })
-        .cloned()
-        .ok_or_else(|| {
-            fail(
-                "invalid_request",
-                format!("Project {project_id} was not found."),
-            )
-        })
+    project_row(cx, project_id)
+        .await?
+        .ok_or_else(|| project_not_found(project_id))
+}
+
+/// The caller's own folder, checked on disk, when binding a task to a caller thread bound
+/// to a folder ([`conn_engine::directory::bound_folder`]); `None` for an unbound caller. A
+/// folder that is gone, moved or unreadable refuses the binding with its own error.
+async fn caller_folder(parent_thread: Option<&Value>) -> Result<Option<String>, ToolError> {
+    match parent_thread {
+        Some(thread) => conn_engine::directory::bound_folder(thread)
+            .await
+            .map_err(|error| fail("invalid_request", error)),
+        None => Ok(None),
+    }
 }
 
 /// `scheduledTaskWorkspaceStrategy`: a bound task runs in its thread's checkout; a task that
@@ -332,17 +351,26 @@ async fn create(cx: &Cx<'_>, args: &Args) -> ToolResult {
             ));
         }
     };
-    let project = require_project(cx, &project_id).await?;
+    let project = project_row(cx, &project_id).await?;
     let bind = bool_arg(args, "bindToCurrentThread")
         .unwrap_or(parent_project == Some(project_id.as_str()));
+    // With no project row, the only valid destination is the caller's own thread working in
+    // its own folder (7D-8c): no other id is accepted, and no project is made or guessed.
+    if project.is_none() && !(bind && parent_thread.is_some_and(directory::is_bound)) {
+        return Err(project_not_found(&project_id));
+    }
     if bind && parent_project != Some(project_id.as_str()) {
         return Err(bind_refusal(parent.as_ref()));
     }
+    if bind {
+        caller_folder(parent_thread).await?;
+    }
+    let default_model = project
+        .as_ref()
+        .map_or(Value::Null, |p| p["defaultModelSelection"].clone());
     let model_selection = match parent_thread.map(|t| t["modelSelection"].clone()) {
         Some(selection) if !selection.is_null() => selection,
-        _ if !project["defaultModelSelection"].is_null() => {
-            project["defaultModelSelection"].clone()
-        }
+        _ if !default_model.is_null() => default_model,
         _ => {
             return Err(fail(
                 "invalid_request",
@@ -446,6 +474,9 @@ async fn update(cx: &Cx<'_>, args: &Args, id: &str) -> ToolResult {
     let fresh = bool_arg(args, "freshSession");
     if bind == Some(true) && parent_project != Some(existing.project_id.as_str()) {
         return Err(bind_refusal(parent.as_ref()));
+    }
+    if bind == Some(true) {
+        caller_folder(parent_thread).await?;
     }
     // A save keeps a bound thread unless the task goes back to new threads, so this pair
     // would leave runs in the old thread.

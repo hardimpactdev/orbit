@@ -146,12 +146,17 @@ fn require_id(id: &str) -> Result<(), AnnotationError> {
     }
 }
 
-/// Whether a project exists here (`ProjectService.getById`).
+/// Whether a project exists here (`ProjectService.getById`), or this server works in it
+/// through a verified folder binding. It never accepts an id that only a caller names.
 pub trait ProjectLookup: Send + Sync + std::fmt::Debug {
     fn exists(&self, project_id: String) -> BoxFuture<'_, Result<bool, String>>;
 }
 
-/// [`ProjectLookup`] on the engine's shell: a project that is not deleted.
+/// [`ProjectLookup`] on the engine's shell: a project that is not deleted, or, with no
+/// project row (7D-8c), a project that a live (not archived, not deleted) thread is bound to
+/// through a folder that passes its disk check ([`conn_engine::directory::bound_folder`]).
+/// A project only unbound threads name, a bound thread whose folder is gone, moved or
+/// replaced, and an archived or deleted thread's binding all leave it unknown.
 #[derive(Clone)]
 pub struct EngineProjects(pub Arc<dyn conn_engine::Engine>);
 
@@ -168,13 +173,40 @@ impl ProjectLookup for EngineProjects {
                 conn_engine::EngineError::Internal(message) => message,
                 conn_engine::EngineError::Rejected(_) => "The shell snapshot was refused.".into(),
             })?;
-            Ok(shell["projects"].as_array().is_some_and(|projects| {
+            let has_row = shell["projects"].as_array().is_some_and(|projects| {
                 projects
                     .iter()
                     .any(|p| p["id"] == project_id.as_str() && p["deletedAt"].is_null())
-            }))
+            });
+            if has_row {
+                return Ok(true);
+            }
+            Ok(verified_binding(&shell, &project_id).await)
         })
     }
+}
+
+/// Whether a live thread of `project_id` is bound to a folder that passes its disk check.
+async fn verified_binding(shell: &Value, project_id: &str) -> bool {
+    let bound = shell["threads"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| {
+            t["projectId"] == project_id
+                && t["deletedAt"].is_null()
+                && t["archivedAt"].is_null()
+                && conn_engine::directory::is_bound(t)
+        });
+    for thread in bound {
+        if matches!(
+            conn_engine::directory::bound_folder(thread).await,
+            Ok(Some(_))
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 /// A decoded `data:image/...;base64,` screenshot.

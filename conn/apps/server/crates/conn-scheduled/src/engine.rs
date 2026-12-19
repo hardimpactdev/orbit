@@ -9,7 +9,8 @@ use conn_vcs::setup::MissingBase;
 use serde_json::{Value, json};
 
 use super::{
-    LaunchRequest, RUN_OUTCOME_WAIT, RunEnd, SendError, SendRequest, TaskRunner, ThreadShell,
+    LaunchRequest, ProjectCheckout, RUN_OUTCOME_WAIT, RunEnd, SendError, SendRequest, TaskRunner,
+    ThreadShell,
 };
 
 /// Run statuses after which a run never changes (`isTerminalRunStatus`).
@@ -179,6 +180,11 @@ impl TaskRunner for EngineRunner {
             if let Some(refusal) = conn_engine::send_refusal(thread) {
                 return Err(SendError::Other(refusal));
             }
+            // A bound thread works only in its own folder, with or without a project row: a
+            // folder that is gone, moved or unreadable fails the run before anything queues.
+            conn_engine::directory::bound_folder(thread)
+                .await
+                .map_err(SendError::Other)?;
             let command = json!({
                 "type": "message.dispatch",
                 "commandId": request.command_id,
@@ -213,13 +219,15 @@ impl TaskRunner for EngineRunner {
         thread_id: String,
     ) -> BoxFuture<'_, Result<Option<ThreadShell>, String>> {
         Box::pin(async move {
-            Ok(self.projection(&thread_id).await?.map(|projection| {
-                let thread = &projection["thread"];
-                ThreadShell {
-                    project_id: thread["projectId"].as_str().unwrap_or_default().to_owned(),
-                    deleted: !thread["deletedAt"].is_null(),
-                    archived: !thread["archivedAt"].is_null(),
-                }
+            let Some(projection) = self.projection(&thread_id).await? else {
+                return Ok(None);
+            };
+            let thread = &projection["thread"];
+            Ok(Some(ThreadShell {
+                project_id: thread["projectId"].as_str().unwrap_or_default().to_owned(),
+                deleted: !thread["deletedAt"].is_null(),
+                archived: !thread["archivedAt"].is_null(),
+                folder_refusal: conn_engine::directory::bound_folder(thread).await.err(),
             }))
         })
     }
@@ -256,28 +264,35 @@ impl TaskRunner for EngineRunner {
         })
     }
 
-    fn is_non_git_project(&self, project_id: String) -> BoxFuture<'_, bool> {
+    fn project_checkout(&self, project_id: String) -> BoxFuture<'_, ProjectCheckout> {
         Box::pin(async move {
+            // A failed read is no evidence of a missing row: the run keeps its saved
+            // strategy and the launch answers for itself, as before.
             let Ok(projects) = self.engine.projects_snapshot().await else {
-                return false;
+                return ProjectCheckout::Git;
             };
-            let Some(root) = projects
+            let Some(row) = projects
                 .iter()
                 .find(|p| p["id"] == project_id.as_str() && p["deletedAt"].is_null())
-                .and_then(|p| p["workspaceRoot"].as_str())
-                .map(str::to_owned)
             else {
-                return false;
+                return ProjectCheckout::Unknown;
+            };
+            let Some(root) = row["workspaceRoot"].as_str().map(str::to_owned) else {
+                return ProjectCheckout::Git;
             };
             let scratch = self
                 .engine
                 .call("projects.isScratchRoot", json!({"workspaceRoot": root}))
                 .await;
             if matches!(scratch, Ok(Value::Bool(true))) {
-                return true;
+                return ProjectCheckout::Plain;
             }
             // A repository Git cannot read keeps its worktree and its own error at launch.
-            conn_vcs::repo::is_plain_folder(std::path::Path::new(&root)).await
+            if conn_vcs::repo::is_plain_folder(std::path::Path::new(&root)).await {
+                ProjectCheckout::Plain
+            } else {
+                ProjectCheckout::Git
+            }
         })
     }
 }
