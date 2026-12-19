@@ -160,8 +160,9 @@ fn dead_connection(
     )
 }
 
-/// A runtime that is never driven: its connections queue every call and stream, and nothing
-/// wakes the panel's tasks from another thread, which the test scheduler rejects.
+/// A runtime no other thread drives: its connections queue every call and stream until a test
+/// runs it on its own thread, so nothing wakes the panel's tasks from another thread, which the
+/// test scheduler rejects.
 fn idle_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -215,6 +216,57 @@ fn a_new_connection_subscribes_again_and_leaves_finding_devices(cx: &mut TestApp
     assert!(!cx.update(|cx| panel.read(cx).loading_for_test()));
     let shown = labels(cx, window);
     assert!(!shown.iter().any(|l| l == "Finding devices…"), "{shown:?}");
+    rt.shutdown_background();
+}
+
+#[gpui_kit::test]
+fn replies_from_a_connection_the_panel_left_change_nothing(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (_window, panel) = mount(cx);
+    let (a, _a_events) = dead_connection(&rt);
+    let (b, _b_events) = dead_connection(&rt);
+
+    // On A: a host form is open mid-save, and `device.list` is in flight.
+    let a_epoch = cx.update(|cx| {
+        panel.update(cx, |p, cx| {
+            p.set_connection(Some(a.clone()), cx);
+            p.host_config = Some(super::HostConfigScreen::Overview);
+            p.host_saving = true;
+            p.host_error = Some("A's error".to_owned());
+            p.connection_epoch
+        })
+    });
+
+    // A -> B: A's host forms, which may hold its tokens, close and B's `device.list` starts.
+    cx.update(|cx| {
+        panel.update(cx, |p, cx| {
+            p.set_connection(Some(b.clone()), cx);
+            assert_ne!(p.connection_epoch, a_epoch);
+            assert!(p.host_config.is_none() && !p.host_saving && p.host_error.is_none());
+            assert!(p.list_pending, "device.list asks B");
+        });
+    });
+
+    // A fails its queued `device.list` now: B neither shows A's error nor stops waiting.
+    a.close();
+    rt.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(50)).await });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let p = panel.read(cx);
+        assert_eq!(p.state_error, None, "A's failure stays off B");
+        assert!(p.list_pending, "B's own device.list still decides");
+        assert!(p.loading_for_test());
+    });
+
+    // B -> A: the same connection again is a new epoch, so A's older replies stay dropped.
+    cx.update(|cx| {
+        panel.update(cx, |p, cx| {
+            let b_epoch = p.connection_epoch;
+            p.set_connection(Some(a.clone()), cx);
+            assert_ne!(p.connection_epoch, b_epoch);
+            assert_ne!(p.connection_epoch, a_epoch);
+        });
+    });
     rt.shutdown_background();
 }
 
