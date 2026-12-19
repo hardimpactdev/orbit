@@ -3,6 +3,7 @@
 import argparse
 import calendar
 from collections import defaultdict
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -19,6 +20,8 @@ import publishing
 import surfaces
 
 TAG = "builds-main"
+# The isolated rehearsal release: its own fixed tag and its own publishing.json switch.
+REHEARSAL_TAG = "builds-rehearsal"
 CHECK = "Required checks"
 WORKFLOW = ".github/workflows/ci.yml"
 BRANCH = "main"
@@ -522,37 +525,79 @@ def prunable_builds(rows, published_commit, *, now=None):
 
 NOTES = ("Commit-keyed Orbit Gateway, agent and DNS builds, and Linux Agent Station archives, from main. "
          "Not versioned releases.")
+REHEARSAL_NOTES = ("Rehearsal builds only, isolated from builds-main. Nothing in production discovers, "
+                   "pins or deploys these assets. Not versioned releases.")
 
 
-def rolling_release(repo, sha):
+@dataclass(frozen=True)
+class Channel:
+    """One rolling release and the publishing.json switch that alone authorizes writing to it.
+
+    Only the two fixed channels below exist. Each publisher resolves its release ID, lists assets,
+    verifies checksums, retries, prunes and builds download URLs through exactly one channel, so a
+    rehearsal never reads, writes or prunes a builds-main asset, and its switch never stands in for
+    builds-main's (or the reverse)."""
+
+    tag: str
+    switch: str
+    title: str
+    notes: str
+
+
+MAIN = Channel(TAG, "builds-main", "Main builds", NOTES)
+REHEARSAL = Channel(REHEARSAL_TAG, "builds-rehearsal", "Rehearsal builds", REHEARSAL_NOTES)
+CHANNELS = (MAIN, REHEARSAL)
+
+
+def channel_for(rehearsal):
+    return REHEARSAL if rehearsal else MAIN
+
+
+def require_channel(channel):
+    """Refuse before any write unless `channel` is one of the fixed channels and its own switch is on."""
+    if channel not in CHANNELS:
+        raise publishing.PublishingError(f"unknown release channel {channel!r}")
+    publishing.require(channel.switch)
+
+
+def _release_id(channel):
+    release = api(f"releases/tags/{quote(channel.tag)}")
+    # GitHub resolves exactly this tag; anything else (a redirect, a renamed tag) is not this channel's.
+    if release.get("tag_name", channel.tag) != channel.tag:
+        raise ValueError(f"GitHub returned release {release.get('tag_name')!r} for tag {channel.tag}")
+    return release["id"]
+
+
+def rolling_release(repo, sha, channel=MAIN):
     try:
-        return api(f"releases/tags/{TAG}")["id"]
+        return _release_id(channel)
     except subprocess.CalledProcessError as error:
         if "(HTTP 404)" not in error.stderr:
             raise
 
-    # A different main run may have created the release while this runner built.
+    # A different run may have created the release while this runner built.
     try:
-        gh("release", "create", TAG, "--repo", repo, "--target", sha, "--prerelease",
-           "--latest=false", "--title", "Main builds",
-           "--notes", NOTES)
+        gh("release", "create", channel.tag, "--repo", repo, "--target", sha, "--prerelease",
+           "--latest=false", "--title", channel.title,
+           "--notes", channel.notes)
     except subprocess.CalledProcessError as error:
         try:
-            return api(f"releases/tags/{TAG}")["id"]
+            return _release_id(channel)
         except subprocess.CalledProcessError:
             raise error from None
-    return api(f"releases/tags/{TAG}")["id"]
+    return _release_id(channel)
 
 
-def upload(repo, file, old):
+def upload(repo, file, old, channel=MAIN):
     if old is not None and old["state"] == "starter":
         gh("api", "--method", "DELETE", f"repos/{repo}/releases/assets/{old['id']}")
-    gh("release", "upload", TAG, "--repo", repo, str(file))
+    gh("release", "upload", channel.tag, "--repo", repo, str(file))
 
 
-def publish(directory, sha, packages):
-    # Reviewed opt-in before any write (publishing.py): refuses while builds-main is off.
-    publishing.require("builds-main")
+def publish(directory, sha, packages, *, channel=MAIN):
+    # Reviewed opt-in before any write (publishing.py): refuses while this channel's own switch is
+    # off (builds-main for production, builds-rehearsal for a rehearsal).
+    require_channel(channel)
     repo = os.environ["GITHUB_REPOSITORY"]
     files = sorted(directory.rglob("orbit-*"))
     names = {file.name for file in files}
@@ -584,7 +629,7 @@ def publish(directory, sha, packages):
     if not public_binaries:
         raise ValueError("the release needs at least one public Linux asset")
 
-    release_id = rolling_release(repo, sha)
+    release_id = rolling_release(repo, sha, channel=channel)
     existing = {asset["name"]: asset for asset in assets(release_id)}
     for binary in public_binaries:
         file = next(file for file in files if file.name == binary)
@@ -598,14 +643,14 @@ def publish(directory, sha, packages):
                 raise ValueError(f"GitHub has no SHA-256 for the published asset: {binary}")
             checksum.write_text(f"{digest.removeprefix('sha256:')}  {binary}\n")
         else:
-            upload(repo, file, old)
+            upload(repo, file, old, channel=channel)
         old_checksum = existing.get(checksum.name)
         if old_checksum is not None and old_checksum["state"] == "uploaded":
             expected = hashlib.sha256(checksum.read_bytes()).hexdigest()
             if old_checksum.get("digest") != f"sha256:{expected}":
                 raise ValueError(f"published checksum does not match the binary: {binary}")
         else:
-            upload(repo, checksum, old_checksum)
+            upload(repo, checksum, old_checksum, channel=channel)
 
     for group in prunable_builds(assets(release_id), sha):
         # Drop checksums first so an asset being pruned stops looking deployable.
@@ -640,6 +685,11 @@ LOCK_STALE_SECONDS = 60 * 60
 # An upload GitHub never finished (state `starter`) frees its name after this long.
 STARTER_STALE_SECONDS = 120
 HOLDER = re.compile(r"[0-9]+-[1-9][0-9]*-[a-z-]+")
+
+
+def download_url(name, channel=MAIN, repository=STATION_REPOSITORY):
+    """The public download URL of `name` on the channel's own release, never another channel's."""
+    return f"https://github.com/{repository}/releases/download/{quote(channel.tag)}/{quote(name)}"
 
 
 class StationError(ValueError):
@@ -947,7 +997,7 @@ def published_digest(asset):
     return digest.removeprefix("sha256:")
 
 
-def station_actions(rows, sha, digests):
+def station_actions(rows, sha, digests, channel=MAIN):
     """What to write for this commit's pair, given the release's assets: [("delete", asset) |
     ("upload", name)], archive before sidecar. `digests` maps each name to its verified SHA-256.
 
@@ -960,7 +1010,7 @@ def station_actions(rows, sha, digests):
     for asset in rows:
         if asset.get("name") in (archive, sidecar):
             if asset["name"] in existing:
-                raise StationError(f"{asset['name']} is listed twice on {TAG}")
+                raise StationError(f"{asset['name']} is listed twice on {channel.tag}")
             existing[asset["name"]] = asset
     actions = []
     for name in (archive, sidecar):
@@ -974,7 +1024,7 @@ def station_actions(rows, sha, digests):
         elif old.get("state") == "starter":
             actions += [("delete", old), ("upload", name)]
         else:
-            raise StationError(f"{name} is in state {old.get('state')!r} on {TAG}")
+            raise StationError(f"{name} is in state {old.get('state')!r} on {channel.tag}")
     return actions
 
 
@@ -1047,10 +1097,11 @@ def lock_holder(job, environ=None):
     return f"{environ.get('GITHUB_RUN_ID', '')}-{environ.get('GITHUB_RUN_ATTEMPT', '')}-{job}"
 
 
-def station_publish(directory, sha, *, expected=None, environ=None):
-    """Upload this commit's verified Station pair to builds-main; return the accepted SHA-256."""
-    # Reviewed opt-in before any write (publishing.py): refuses while builds-main is off.
-    publishing.require("builds-main")
+def station_publish(directory, sha, *, expected=None, environ=None, channel=MAIN):
+    """Upload this commit's verified Station pair to the channel's release (builds-main by
+    default); return the accepted SHA-256."""
+    # Reviewed opt-in before any write (publishing.py): refuses while the channel's switch is off.
+    require_channel(channel)
     station_trusted_run(sha, environ)
     archive, sidecar, digest = station_files(directory, sha)
     if expected is not None and expected != digest:
@@ -1059,18 +1110,18 @@ def station_publish(directory, sha, *, expected=None, environ=None):
     digests = {archive.name: digest, sidecar.name: file_sha256(sidecar)}
     files = {archive.name: archive, sidecar.name: sidecar}
     repo = os.environ["GITHUB_REPOSITORY"]
-    release_id = rolling_release(repo, sha)
+    release_id = rolling_release(repo, sha, channel=channel)
     holder = lock_holder("publish", environ)
     acquire_station_lock(repo, release_id, holder)
     try:
-        for action, target in station_actions(assets(release_id), sha, digests):
+        for action, target in station_actions(assets(release_id), sha, digests, channel):
             if action == "delete":
                 gh_delete_asset(repo, target)
             else:
-                gh("release", "upload", TAG, "--repo", repo, str(files[target]))
+                gh("release", "upload", channel.tag, "--repo", repo, str(files[target]))
         # Read back: both members uploaded with exactly the verified digests.
-        if station_actions(assets(release_id), sha, digests):
-            raise StationError(f"{archive.name}: the pair is still incomplete on {TAG} after the upload")
+        if station_actions(assets(release_id), sha, digests, channel):
+            raise StationError(f"{archive.name}: the pair is still incomplete on {channel.tag} after the upload")
     finally:
         release_station_lock(repo, release_id, holder)
     return digest
@@ -1112,13 +1163,14 @@ def first_parent_history(sha):
     return out
 
 
-def station_prune(sha, *, environ=None):
-    """Retention after the verified download: keep KEEP_BUILDS complete Station pairs."""
-    publishing.require("builds-main")
+def station_prune(sha, *, environ=None, channel=MAIN):
+    """Retention after the verified download: keep KEEP_BUILDS complete Station pairs on the
+    channel's own release."""
+    require_channel(channel)
     station_trusted_run(sha, environ)
     history = first_parent_history(sha)
     repo = os.environ["GITHUB_REPOSITORY"]
-    release_id = rolling_release(repo, sha)
+    release_id = rolling_release(repo, sha, channel=channel)
     holder = lock_holder("prune", environ)
     acquire_station_lock(repo, release_id, holder)
     removed = []
@@ -1152,6 +1204,10 @@ def main():
     station.add_argument("--sha256")
     retention = commands.add_parser("station-prune")
     retention.add_argument("sha")
+    for writer in (delivery, station, retention):
+        # Off by default: production keeps builds-main. A rehearsal writes only builds-rehearsal,
+        # behind its own builds-rehearsal switch.
+        writer.add_argument("--rehearsal", action="store_true")
     guard = commands.add_parser("station-checks")
     guard.add_argument("sha")
     args = parser.parse_args()
@@ -1165,10 +1221,11 @@ def main():
                 print(f"merge_group_attempt={found['merge_group']['run_attempt']}")
                 print(f"merge_group_sha={found['merge_group']['head_sha']}")
             elif args.command == "station-publish":
-                digest = station_publish(args.directory.resolve(), args.sha, expected=args.sha256)
+                digest = station_publish(args.directory.resolve(), args.sha, expected=args.sha256,
+                                         channel=channel_for(args.rehearsal))
                 print(f"sha256={digest}")
             else:
-                for name in station_prune(args.sha):
+                for name in station_prune(args.sha, channel=channel_for(args.rehearsal)):
                     print(f"pruned {name}", file=sys.stderr)
         except (publishing.PublishingError, StationError, Malformed, ValueError) as error:
             print(f"::error::{error}", file=sys.stderr)
@@ -1192,7 +1249,7 @@ def main():
         print(f"proved={json.dumps(result)}")
     else:
         try:
-            publish(args.directory.resolve(), args.sha, args.packages)
+            publish(args.directory.resolve(), args.sha, args.packages, channel=channel_for(args.rehearsal))
         except publishing.PublishingError as error:
             print(f"::error::{error}", file=sys.stderr)
             sys.exit(1)

@@ -1,7 +1,23 @@
 // Task detail: status text, the subtask lead, the Agents tab and usage text.
 // Port of the native `conn-orbit/src/detail.rs`.
 
-import type { Subtask, TaskAgent, TaskDetail, TaskMetrics } from "@/types";
+import type {
+  CostSource,
+  EvidenceCheck,
+  EvidenceConversation,
+  EvidenceFinding,
+  EvidenceReview,
+  HistoryAttempt,
+  HistoryAvailability,
+  HistoryStatus,
+  Subtask,
+  TaskAgent,
+  TaskDetail,
+  TaskEvidence,
+  TaskHistoryState,
+  TaskMetrics,
+  UsageTokens,
+} from "@/types";
 import { DASH, formatDuration, formatTokens, localeNumber } from "./format";
 import { hubEvidenceText } from "./hub";
 import { decodeTaskDetail } from "./omega";
@@ -299,6 +315,327 @@ export function taskWorkspaceRow(task: TaskDetail): TaskWorkspaceRow {
   const hub = hubEvidenceText(task.hub);
   const state = hub ? hub.instance : "Not reported";
   return { name, state: [node, state].filter(Boolean).join(" · "), alarming: hub?.alarming ?? false };
+}
+
+// ── Retained evidence ─────────────────────────────────────────────────────────────────────────
+
+/** The evidence a view shows: the whole task's, or only one subtask's own records. */
+export function evidenceFor(task: TaskDetail, subtaskId: number | null): TaskEvidence | null {
+  const evidence = task.evidence ?? null;
+  if (!evidence || subtaskId === null) return evidence;
+  const own = <T extends { subtask_id: number | null }>(rows: T[]) => rows.filter((row) => row.subtask_id === subtaskId);
+  return {
+    checks: own(evidence.checks),
+    deliveries: own(evidence.deliveries),
+    reviews: own(evidence.reviews),
+    findings: own(evidence.findings),
+    conversations: own(evidence.conversations),
+    // Hub's sum is the whole task's; a subtask's own total is summed from its conversations.
+    usage: null,
+  };
+}
+
+/** A commit as the panel shows it: its first 12 characters. */
+export function shortCommit(commit: string | null | undefined): string {
+  return typeof commit === "string" && commit.trim() ? commit.trim().slice(0, 12) : DASH;
+}
+
+export const CHECK_STATUS_TEXT: Record<EvidenceCheck["status"], string> = {
+  passed: "Passed",
+  failed: "Failed",
+  refused: "Refused",
+  unverified: "Unverified",
+  error: "Could not run",
+  unknown: "Unknown",
+};
+
+/** A check's status word, keeping Hub's own word when this version does not name it. */
+export function checkStatusText(check: EvidenceCheck): string {
+  return check.status === "unknown" && check.raw_status ? check.raw_status : CHECK_STATUS_TEXT[check.status];
+}
+
+export function checkKindText(check: EvidenceCheck): string {
+  if (check.kind === "command") return "Project check";
+  if (check.kind === "verification") return "Commit verification";
+  return check.raw_kind ?? "Check";
+}
+
+export function reviewVerdictText(review: EvidenceReview): string {
+  switch (review.verdict) {
+    case "approved":
+      return "Approved";
+    case "changes_requested":
+      return "Changes requested";
+    case "blocked":
+      return "Could not verify";
+    default:
+      return review.raw_verdict ?? "Unknown verdict";
+  }
+}
+
+/**
+ * Whether a finding still blocks. Findings belong to a `changes_requested` review of one scope
+ * (the task or one subtask). A later approval in the same scope resolves them; a later
+ * `changes_requested` review supersedes them with its own findings. A later `blocked` review
+ * verified nothing, so it neither resolves nor supersedes.
+ */
+export type FindingState = "active" | "resolved" | "superseded";
+
+export interface FindingRow {
+  finding: EvidenceFinding;
+  state: FindingState;
+}
+
+function reviewOrder(review: { handoff_id: number | null }, index: number): number {
+  return review.handoff_id ?? index;
+}
+
+export function findingRows(evidence: TaskEvidence): FindingRow[] {
+  const reviews = evidence.reviews.map((review, index) => ({ review, order: reviewOrder(review, index) }));
+  return evidence.findings.map((finding, index) => {
+    const order = reviewOrder(finding, index);
+    let state: FindingState = "active";
+    for (const { review, order: at } of reviews) {
+      if (review.subtask_id !== finding.subtask_id || at <= order) continue;
+      if (review.verdict === "approved") {
+        state = "resolved";
+        break;
+      }
+      if (review.verdict === "changes_requested") state = "superseded";
+    }
+    return { finding, state };
+  });
+}
+
+export const FINDING_STATE_TEXT: Record<FindingState, string> = {
+  active: "Open",
+  resolved: "Resolved by a later approval",
+  superseded: "Superseded by a later review",
+};
+
+/** One revision row: each field keeps its own meaning. */
+export interface RevisionRow {
+  key: "reviewed" | "merged" | "deployed" | "archived";
+  label: string;
+  value: string;
+  detail: string | null;
+}
+
+const DEPLOY_OUTCOME_TEXT: Record<string, string> = {
+  verified: "Verified",
+  failed: "Failed",
+  rolled_back: "Rolled back",
+};
+
+/**
+ * The revisions Hub recorded, in order: the reviewed commit it published on the pull request,
+ * the commit GitHub merged it as, the last release's commit and outcome, and when the history
+ * was archived. Only the ones Hub reported.
+ */
+export function revisionRows(task: TaskDetail): RevisionRow[] {
+  const rows: RevisionRow[] = [];
+  const reviewed = task.pull_request?.commit ?? null;
+  if (reviewed) rows.push({ key: "reviewed", label: "Reviewed commit", value: shortCommit(reviewed), detail: reviewed });
+  if (task.merge_commit_sha) {
+    rows.push({ key: "merged", label: "Merge commit", value: shortCommit(task.merge_commit_sha), detail: task.merge_commit_sha });
+  }
+  if (task.deploy_commit || task.deploy_release_id || task.deploy_outcome) {
+    const outcome = task.deploy_outcome ? DEPLOY_OUTCOME_TEXT[task.deploy_outcome] ?? task.deploy_outcome : null;
+    const parts = [
+      task.deploy_commit ? shortCommit(task.deploy_commit) : null,
+      task.deploy_release_id ? `release ${task.deploy_release_id}` : null,
+      outcome,
+    ].filter((part): part is string => part !== null);
+    rows.push({ key: "deployed", label: "Deployed", value: parts.join(" · "), detail: task.deploy_commit ?? null });
+  }
+  if (task.archived_at) {
+    rows.push({ key: "archived", label: "Archived", value: task.archived_at, detail: "Conversation history was deleted." });
+  }
+  return rows;
+}
+
+// ── Usage ─────────────────────────────────────────────────────────────────────────────────────
+
+/** A usage sum: tokens of the conversations that reported usage, and the cost when every one knows it. */
+export interface UsageSum {
+  conversations: number;
+  conversationsWithoutUsage: number;
+  /** Null when no conversation reported usage: unknown, not zero. */
+  totals: UsageTokens | null;
+  /** Null when any conversation with usage has no known cost: a partial sum is never shown. */
+  costUsd: number | null;
+  costSource: CostSource;
+}
+
+function addTokens(sum: UsageTokens, part: UsageTokens): UsageTokens {
+  return {
+    inputTokens: sum.inputTokens + part.inputTokens,
+    cachedInputTokens: sum.cachedInputTokens + part.cachedInputTokens,
+    cacheCreationTokens: sum.cacheCreationTokens + part.cacheCreationTokens,
+    outputTokens: sum.outputTokens + part.outputTokens,
+    reasoningTokens: sum.reasoningTokens + part.reasoningTokens,
+    otherInputTokens: sum.otherInputTokens + part.otherInputTokens,
+    otherOutputTokens: sum.otherOutputTokens + part.otherOutputTokens,
+    turns: sum.turns + part.turns,
+  };
+}
+
+function conversationKey(conversation: EvidenceConversation, index: number): string {
+  return conversation.conn ? `${conversation.conn.environment_id}\u0000${conversation.conn.thread_id}` : `#${index}`;
+}
+
+/** Sums conversations as Hub's `UsageTotal` does: each conversation (thread) once. */
+export function sumUsage(conversations: readonly EvidenceConversation[]): UsageSum {
+  const seen = new Set<string>();
+  let counted = 0;
+  let without = 0;
+  let totals: UsageTokens | null = null;
+  let cost: number | null = 0;
+  let estimated = false;
+  conversations.forEach((conversation, index) => {
+    const key = `${conversation.agent_id}\u0000${conversationKey(conversation, index)}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    counted += 1;
+    const usage = conversation.usage;
+    if (!usage) {
+      without += 1;
+      return;
+    }
+    totals = totals ? addTokens(totals, usage.totals) : { ...usage.totals };
+    if (usage.costUsd === null) cost = null;
+    else {
+      estimated ||= usage.costSource === "estimated";
+      if (cost !== null) cost += usage.costUsd;
+    }
+  });
+  const costUsd = totals === null ? null : cost;
+  return {
+    conversations: counted,
+    conversationsWithoutUsage: without,
+    totals,
+    costUsd,
+    costSource: costUsd === null ? "unreported" : estimated ? "estimated" : "provider_reported",
+  };
+}
+
+/**
+ * Each agent's usage, summed over its own retries: matched by `agent_id`, never by an attempt
+ * ordinal or a conversation row's ID. An agent with no kept conversation has no entry.
+ */
+export function agentUsageById(evidence: TaskEvidence | null | undefined): Map<number, UsageSum> {
+  const byAgent = new Map<number, EvidenceConversation[]>();
+  for (const conversation of evidence?.conversations ?? []) {
+    const list = byAgent.get(conversation.agent_id);
+    if (list) list.push(conversation);
+    else byAgent.set(conversation.agent_id, [conversation]);
+  }
+  const out = new Map<number, UsageSum>();
+  for (const [id, list] of byAgent) out.set(id, sumUsage(list));
+  return out;
+}
+
+export function formatCost(costUsd: number): string {
+  return `$${costUsd < 0.01 && costUsd > 0 ? costUsd.toFixed(4) : costUsd.toFixed(2)}`;
+}
+
+/** Usage as text: tokens in and out, then the cost or that it is unknown. */
+export function usageSumText(sum: Pick<UsageSum, "totals" | "costUsd" | "costSource" | "conversationsWithoutUsage">): string {
+  if (!sum.totals) return "Usage not reported";
+  const parts = [
+    `${formatTokens(sum.totals.inputTokens)} in · ${formatTokens(sum.totals.outputTokens)} out`,
+    sum.costUsd === null ? "cost unknown" : `${formatCost(sum.costUsd)}${sum.costSource === "estimated" ? " (estimated)" : ""}`,
+  ];
+  if (sum.conversationsWithoutUsage > 0) {
+    parts.push(`${sum.conversationsWithoutUsage} without usage`);
+  }
+  return parts.join(" · ");
+}
+
+/** The task's recorded usage: Hub's own `evidence.usage` sum, never re-added from agents. */
+export function taskRecordedUsage(task: TaskDetail): { text: string; description: string } | null {
+  const evidence = task.evidence;
+  if (!evidence) return null;
+  const usage = evidence.usage;
+  if (!usage) {
+    return evidence.conversations.length > 0
+      ? { text: "Usage not reported", description: "No kept conversation reported usage." }
+      : null;
+  }
+  const text = usageSumText(usage);
+  const description = [
+    `Summed by Orbit over ${localeNumber(usage.conversations)} kept conversation${usage.conversations === 1 ? "" : "s"}, each counted once.`,
+    usage.conversationsWithoutUsage > 0 ? `${localeNumber(usage.conversationsWithoutUsage)} reported no usage and add nothing.` : null,
+    usage.costUsd === null ? "The cost is unknown: at least one conversation did not report it." : null,
+  ]
+    .filter(Boolean)
+    .join(" ");
+  return { text, description };
+}
+
+// ── History availability ──────────────────────────────────────────────────────────────────────
+
+export const HISTORY_STATUS_TEXT: Record<HistoryStatus, string> = {
+  complete: "Complete",
+  incomplete: "Incomplete",
+  unavailable: "Unavailable",
+  archived: "Archived",
+  unknown: "Unknown",
+};
+
+export function historyStatusText(history: HistoryAvailability): string {
+  return history.status === "unknown" && history.raw_status ? history.raw_status : HISTORY_STATUS_TEXT[history.status];
+}
+
+/** The attempts of one agent, matched by `agent_id` and else by its Conn thread identity. */
+export function agentHistory(agent: TaskAgent, attempts: readonly HistoryAttempt[]): HistoryAttempt[] {
+  return attempts.filter((attempt) => {
+    if (attempt.agent_id !== null) return attempt.agent_id === agent.id;
+    const conn = agent.conn;
+    return (
+      conn != null &&
+      attempt.conn !== null &&
+      attempt.conn.environment_id === conn.environment_id &&
+      attempt.conn.thread_id === conn.thread_id
+    );
+  });
+}
+
+/** One agent's history availability as a short line, or null when the panel has nothing to say. */
+export function agentHistoryText(agent: TaskAgent, state: TaskHistoryState | null): string | null {
+  if (!state) return null;
+  if (state.status === "archived") return "History archived";
+  if (state.status !== "loaded") return null;
+  const own = agentHistory(agent, state.history.attempts);
+  if (own.length === 0) return null;
+  const counts = new Map<string, number>();
+  for (const attempt of own) {
+    const word = historyStatusText(attempt.history);
+    counts.set(word, (counts.get(word) ?? 0) + 1);
+  }
+  const parts = [...counts].map(([word, n]) => (own.length === 1 ? word : `${n} ${word.toLowerCase()}`));
+  return `History ${own.length === 1 ? parts[0]!.toLowerCase() : parts.join(", ")}`;
+}
+
+/** The history section's lead line for any state. */
+export function historyStateText(state: TaskHistoryState | null): string {
+  if (!state || state.status === "loading") return "Checking conversation history…";
+  if (state.status === "archived") return "Conversation history was archived. The retained records above stay.";
+  if (state.status === "failed") {
+    switch (state.failure) {
+      case "access":
+        return "Conversation history needs Gateway access. The retained records above stay.";
+      case "unavailable":
+        return "Conversation history could not be reached right now.";
+      case "not_found":
+        return "Orbit has no conversation history for this task.";
+      default:
+        return `Conversation history could not be read: ${state.message}`;
+    }
+  }
+  const n = state.history.attempts.length;
+  if (n === 0) return "No conversation was kept.";
+  return `${localeNumber(n)}${state.history.truncated ? "+" : ""} kept conversation${n === 1 ? "" : "s"}.`;
 }
 
 /** A raw Orbit task detail body (`{ data: task }`), decoded like the native client. */

@@ -778,6 +778,105 @@ pub async fn publish_dns_to(
     Ok(out)
 }
 
+/// Stages the canonical zone on a `dns` relocation's target, which does not hold the role yet: `dns.converge` as the
+/// job's step `step`, under the DNS claim, so no other publication interleaves. The reply's digest must be the digest
+/// of the whole zone sent (records, suffixes and every requester-specific answer). Records nothing as applied: the
+/// active holder's applied key stays, and the first publication after the cutover sends the zone again.
+///
+/// # Errors
+///
+/// `dns.agent_unsupported`, `vpn.hub_missing` without VPN settings, the order's error, `vpn.reply_invalid` or
+/// `dns.digest_mismatch`.
+pub async fn publish_dns_candidate(
+    state: &AppState,
+    destination: &DnsDestination,
+    step: &str,
+) -> JobResult {
+    if !supports_dns_converge(state, &destination.node) {
+        return Err(JobError::coded(
+            "dns.agent_unsupported",
+            format_args!(
+                "The agent on {} does not carry out dns.converge yet.",
+                destination.node
+            ),
+        ));
+    }
+    let _claim = claim_dns(state).await;
+    let zone = db::transaction(async |_| {
+        let Some(settings) = store::settings().await? else {
+            return Ok(None);
+        };
+        canonical_zone(&settings, serving(state)).await.map(Some)
+    })
+    .await
+    .map_err(db_err)?
+    .ok_or_else(|| JobError::coded("vpn.hub_missing", "Configure a VPN before moving its DNS."))?;
+    let published = destination.published(zone);
+    let expected = published.digest();
+    let mut out = operations::send_step(
+        state,
+        &destination.node,
+        action::DNS_CONVERGE,
+        step,
+        params(&published)?,
+    )
+    .await?;
+    let reply: DnsReply = serde_json::from_value(out.clone()).map_err(|_| {
+        JobError::coded(
+            "vpn.reply_invalid",
+            "The dns node reply is missing its DNS digest.",
+        )
+    })?;
+    check_dns_digest(&reply.digest, &expected, &destination.node)?;
+    out["node"] = json!(destination.node);
+    out["requesters"] = json!(published.zone.requesters.len());
+    Ok(out)
+}
+
+/// After a `dns` relocation's cutover: publishes the zone to the new holder and resends every managed Linux peer its
+/// full peer input, whose default resolver is now the new holder's WireGuard address; an explicit `dns_server_override`
+/// stays as it is ([`peer_input`]). Fails unless every managed Linux VPN peer took its input: an offline peer or a
+/// failed one would still resolve at the source the relocation retires next.
+///
+/// # Errors
+///
+/// The hub's or DNS publisher's error, or `dns.resolver_unconverged` naming the peers that did not converge.
+pub async fn converge_after_dns_move(state: &AppState) -> JobResult {
+    let mut out = publish(state, Push::Explicit).await?;
+    let hub = store::active_hub().await.map_err(db_err)?;
+    let mut missing = Vec::new();
+    for node in db::list_nodes(None, usize::MAX >> 1)
+        .await
+        .map_err(db_err)?
+    {
+        if !node.agent
+            || node.platform != "linux"
+            || node.wireguard_ip.is_none()
+            || hub.as_deref() == Some(node.name.as_str())
+            || db::node_removal::claimed(&node.name)
+                .await
+                .map_err(db_err)?
+        {
+            continue;
+        }
+        let converged = &out["peers_converged"][&node.name];
+        if converged.is_null() || converged.get("error").is_some() {
+            missing.push(node.name);
+        }
+    }
+    if !missing.is_empty() {
+        return Err(JobError::coded(
+            "dns.resolver_unconverged",
+            format_args!(
+                "Peers {} did not take the new private resolver; bring them online and send the request again.",
+                missing.join(", ")
+            ),
+        ));
+    }
+    out["resolver"] = json!(default_resolver().await.map_err(db_err)?);
+    Ok(out)
+}
+
 /// Publishes the private DNS to the active `dns` holder, the claim held: in `dns.converge` when its agent supports it,
 /// else inside `vpn.converge` when it is also the hub (an older agent). An automatic push (`Changed`) waits for the
 /// first explicit converge and skips while no single node holds `dns`.

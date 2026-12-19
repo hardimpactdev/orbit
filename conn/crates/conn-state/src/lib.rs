@@ -107,7 +107,10 @@ pub use crate::layout::{
 };
 pub use crate::mcp_sign_in::McpSignIns;
 pub use crate::orbit_document::{OrbitDocumentRef, orbit_document_header};
-pub use crate::orbit_task::{ThreadTaskLinks, is_orbit_task_create_tool, orbit_task_create_row};
+pub use crate::orbit_task::{
+    ThreadTaskLinks, is_brief_proposal_tool, is_orbit_task_create_tool, orbit_task_brief_proposal,
+    orbit_task_create_row,
+};
 pub use crate::order_keys::{
     OrderAssignment, SidebarOrder, order_key_between, plan_reorder, sort_active, sort_pinned,
     spread_order_keys, top_of_pinned_run_key,
