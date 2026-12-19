@@ -1,9 +1,14 @@
 //! Typed GitHub REST and GraphQL calls made with a repository-scoped App installation token.
 
-use std::{fmt, time::Duration};
+use std::{
+    fmt,
+    pin::Pin,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 
 use reqwest::{
-    Client, Method, RequestBuilder, StatusCode, Url,
+    Client, Method, RequestBuilder, Response, StatusCode, Url,
     header::{AUTHORIZATION, HeaderMap, HeaderValue, LINK},
 };
 use serde::{
@@ -55,14 +60,36 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// A client for one repository. The caller supplies the installation token minted by the Gateway's GitHub App.
+/// Fresh installation access once GitHub refused the client's token: the new token, or `None` when there is none.
+#[derive(Clone)]
+pub struct Refresh(Arc<dyn Fn() -> RefreshFuture + Send + Sync>);
+
+/// What a [`Refresh`] call answers, once it resolves.
+pub type RefreshFuture = Pin<Box<dyn Future<Output = Option<String>> + Send + 'static>>;
+
+impl Refresh {
+    /// Wraps the call that answers fresh access.
+    pub fn new(refresh: impl Fn() -> RefreshFuture + Send + Sync + 'static) -> Self {
+        Self(Arc::new(refresh))
+    }
+}
+
+impl fmt::Debug for Refresh {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Refresh")
+    }
+}
+
+/// A client for one repository. The caller supplies the installation token minted by the Gateway's GitHub App. Clones
+/// share the token, so a token replaced after GitHub refused it serves every later call.
 #[derive(Debug, Clone)]
 pub struct RepositoryClient {
     http: Client,
     api: Url,
     repository: Url,
     graphql: Url,
-    authorization: HeaderValue,
+    authorization: Arc<RwLock<HeaderValue>>,
+    refresh: Option<Refresh>,
 }
 
 impl RepositoryClient {
@@ -88,14 +115,7 @@ impl RepositoryClient {
             .split_once('/')
             .filter(|(owner, name)| valid_repository_part(owner) && valid_repository_part(name))
             .ok_or(Error::Invalid("repository"))?;
-        if installation_token.is_empty()
-            || installation_token.bytes().any(|b| b.is_ascii_whitespace())
-        {
-            return Err(Error::Invalid("installation token"));
-        }
-        let mut authorization = HeaderValue::from_str(&format!("Bearer {installation_token}"))
-            .map_err(|_| Error::Invalid("installation token"))?;
-        authorization.set_sensitive(true);
+        let authorization = bearer(installation_token)?;
 
         let repository = path(&api, &["repos", owner, name])?;
         let mut graphql = path(&api, &["graphql"])?;
@@ -112,8 +132,16 @@ impl RepositoryClient {
             api,
             repository,
             graphql,
-            authorization,
+            authorization: Arc::new(RwLock::new(authorization)),
+            refresh: None,
         })
+    }
+
+    /// Replaces a token GitHub refuses (`401`) once per call through `refresh`, then sends the call again.
+    #[must_use]
+    pub fn with_refresh(mut self, refresh: Refresh) -> Self {
+        self.refresh = Some(refresh);
+        self
     }
 
     /// Reads the repository's default branch. Requires Metadata read.
@@ -127,8 +155,9 @@ impl RepositoryClient {
             default_branch: String,
         }
 
-        let (_, repository): (_, Repository) =
-            read(self.request(Method::GET, self.repository.clone())).await?;
+        let (_, repository): (_, Repository) = self
+            .read(self.request(Method::GET, self.repository.clone()))
+            .await?;
         Ok(repository.default_branch)
     }
 
@@ -144,7 +173,7 @@ impl RepositoryClient {
         }
 
         let url = path(&self.repository, &["commits", branch])?;
-        let (_, commit): (_, Commit) = read(self.request(Method::GET, url)).await?;
+        let (_, commit): (_, Commit) = self.read(self.request(Method::GET, url)).await?;
         ensure_sha(&commit.sha)?;
         Ok(commit.sha)
     }
@@ -156,12 +185,10 @@ impl RepositoryClient {
     /// Returns an error if the read cannot be completed or the file exceeds the bounded read size.
     pub async fn lockfile(&self, commit: &str, file: Lockfile) -> Result<Option<Vec<u8>>> {
         let url = path(&self.repository, &["contents", file.name()])?;
-        let response = self
+        let request = self
             .request_accept(Method::GET, url, "application/vnd.github.raw+json")
-            .query(&[("ref", commit)])
-            .send()
-            .await
-            .map_err(|_| Error::Transport)?;
+            .query(&[("ref", commit)]);
+        let response = self.send(request).await?;
         match response.status() {
             StatusCode::NOT_FOUND => return Ok(None),
             StatusCode::OK => {}
@@ -182,7 +209,7 @@ impl RepositoryClient {
     pub async fn pull_request(&self, number: u64) -> Result<PullRequest> {
         let number_arg = pull_number(number)?;
         let url = path(&self.repository, &["pulls", &number_arg])?;
-        let (_, pull): (_, PullRequest) = read(self.request(Method::GET, url)).await?;
+        let (_, pull): (_, PullRequest) = self.read(self.request(Method::GET, url)).await?;
         if pull.number != number || pull.node_id.is_empty() || !valid_sha(&pull.head.sha) {
             return Err(Error::Response);
         }
@@ -236,7 +263,7 @@ impl RepositoryClient {
         }
         let login = format!("{slug}[bot]");
         let url = path(&self.api, &["users", &login])?;
-        let (_, bot): (_, Actor) = read(self.request(Method::GET, url)).await?;
+        let (_, bot): (_, Actor) = self.read(self.request(Method::GET, url)).await?;
         if bot.id == 0 || bot.kind != "Bot" || !bot.login.eq_ignore_ascii_case(&login) {
             return Err(Error::Response);
         }
@@ -304,7 +331,7 @@ impl RepositoryClient {
             },
         };
         let request = self.request(Method::POST, self.graphql.clone()).json(&body);
-        let (_, reply): (_, GraphQlReply<EnqueueData>) = read(request).await?;
+        let (_, reply): (_, GraphQlReply<EnqueueData>) = self.read(request).await?;
         if !reply.errors.is_empty() {
             return Err(Error::GraphQl);
         }
@@ -329,7 +356,7 @@ impl RepositoryClient {
             variables: QueueVariables { id },
         };
         let request = self.request(Method::POST, self.graphql.clone()).json(&body);
-        let (_, reply): (_, GraphQlReply<QueueData>) = read(request).await?;
+        let (_, reply): (_, GraphQlReply<QueueData>) = self.read(request).await?;
         if !reply.errors.is_empty() {
             return Err(Error::GraphQl);
         }
@@ -356,7 +383,7 @@ impl RepositoryClient {
             variables: QueueVariables { id },
         };
         let request = self.request(Method::POST, self.graphql.clone()).json(&body);
-        let (_, reply): (_, GraphQlReply<DequeueData>) = read(request).await?;
+        let (_, reply): (_, GraphQlReply<DequeueData>) = self.read(request).await?;
         if !reply.errors.is_empty() {
             return Err(Error::GraphQl);
         }
@@ -389,7 +416,7 @@ impl RepositoryClient {
         let request = self
             .request(Method::POST, self.comments_url(pull_request)?)
             .json(&NewComment { body });
-        read(request).await.map(|(_, comment)| comment)
+        self.read(request).await.map(|(_, comment)| comment)
     }
 
     fn comments_url(&self, pull_request: u64) -> Result<Url> {
@@ -406,9 +433,55 @@ impl RepositoryClient {
     fn request_accept(&self, method: Method, url: Url, accept: &'static str) -> RequestBuilder {
         self.http
             .request(method, url)
-            .header(AUTHORIZATION, self.authorization.clone())
             .header("Accept", accept)
             .header("X-GitHub-Api-Version", "2022-11-28")
+    }
+
+    fn authorization(&self) -> HeaderValue {
+        self.authorization
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Sends `request` with the current token. A `401` replaces the token once, unless another call already did, and
+    /// sends the request again; a second refusal is the answer, so a revoked App never loops.
+    async fn send(&self, request: RequestBuilder) -> Result<Response> {
+        let retry = self.refresh.as_ref().and_then(|_| request.try_clone());
+        let sent = self.authorization();
+        let response = request
+            .header(AUTHORIZATION, sent.clone())
+            .send()
+            .await
+            .map_err(|_| Error::Transport)?;
+        let (Some(retry), Some(refresh)) = (retry, &self.refresh) else {
+            return Ok(response);
+        };
+        if response.status() != StatusCode::UNAUTHORIZED {
+            return Ok(response);
+        }
+        let current = self.authorization();
+        let token = if current == sent {
+            let Some(token) = (refresh.0)().await.and_then(|token| bearer(&token).ok()) else {
+                return Ok(response);
+            };
+            *self
+                .authorization
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = token.clone();
+            token
+        } else {
+            current
+        };
+        retry
+            .header(AUTHORIZATION, token)
+            .send()
+            .await
+            .map_err(|_| Error::Transport)
+    }
+
+    async fn read<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<(HeaderMap, T)> {
+        decode(self.send(request).await?).await
     }
 
     async fn pages<Row, Page: DeserializeOwned>(
@@ -422,7 +495,7 @@ impl RepositoryClient {
             let request = self
                 .request(Method::GET, url.clone())
                 .query(&[("per_page", PAGE_SIZE), ("page", page)]);
-            let (headers, body) = read(request).await?;
+            let (headers, body) = self.read(request).await?;
             let (rows, count) = unpack(body)?;
             let empty = rows.is_empty();
             if rows.len() > PAGE_SIZE || total.is_some_and(|total| count != Some(total)) {
@@ -756,8 +829,17 @@ fn has_next(headers: &HeaderMap) -> bool {
     })
 }
 
-async fn read<T: DeserializeOwned>(request: RequestBuilder) -> Result<(HeaderMap, T)> {
-    let response = request.send().await.map_err(|_| Error::Transport)?;
+fn bearer(token: &str) -> Result<HeaderValue> {
+    if token.is_empty() || token.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err(Error::Invalid("installation token"));
+    }
+    let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
+        .map_err(|_| Error::Invalid("installation token"))?;
+    authorization.set_sensitive(true);
+    Ok(authorization)
+}
+
+async fn decode<T: DeserializeOwned>(response: Response) -> Result<(HeaderMap, T)> {
     if !response.status().is_success() {
         return Err(Error::Http(response.status()));
     }

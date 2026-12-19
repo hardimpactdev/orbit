@@ -181,8 +181,9 @@ impl TaskReviews for Reviews {
         host: Arc<dyn Host>,
         task: i64,
         number: u64,
+        mergeable: Option<bool>,
     ) -> BoxFuture<'_, HostResult<ConflictCheck>> {
-        Box::pin(conflict::event(host, task, number))
+        Box::pin(conflict::event(host, task, number, mergeable))
     }
 
     fn admits_feedback<'a>(

@@ -704,6 +704,13 @@ pub trait Host: Transactions {
     fn project_by_id(&self, id: i64) -> BoxFuture<'_, HostResult<Option<ProjectFacts>>>;
     /// Mints access to enqueue on a Project's GitHub App repository.
     fn github_queue_access(&self, project: i64) -> BoxFuture<'_, HostResult<GitHubQueueAccess>>;
+    /// [`Host::github_queue_access`] after GitHub refused its token: the cached access is dropped and minted again.
+    fn refresh_github_queue_access(
+        &self,
+        project: i64,
+    ) -> BoxFuture<'_, HostResult<GitHubQueueAccess>> {
+        self.github_queue_access(project)
+    }
     /// Mints read-only access to a Project's GitHub App repository contents.
     fn github_contents_access(
         &self,

@@ -15,9 +15,9 @@ use super::{
     Author, CheckRun, CommitStatus, Error, Host, HostLock, HostResult, PullRequest, Refusal,
     Repository, TASKS, TRUSTED_AUTHOR_ID, TaskReviews, auto_merge, auto_merge_enabled,
     auto_merge_projects, ci_green, ci_not_green, conflicted, connected_repository,
-    dependency_group, enqueue, github_error, green_ci, outside_task, queued,
+    dependency_group, enqueue, github_error, green_ci, outside_author, outside_task, queued,
     red_ci::{Checked, Red, RedCi, TrustedReviewers},
-    repository, resolve_services, reviewed_head, state,
+    resolve_services, reviewed_head, state,
     state::FirstCi,
 };
 use crate::github::{Review, workflow_run};
@@ -323,7 +323,12 @@ pub(crate) fn reconcile_project_soon(project: i64) {
             if !conflicts_enabled(&*host).await? {
                 return Ok(());
             }
-            reconcile_project(&host, &reviews, project).await
+            // One pass waiting behind a running one covers every repair that ends meanwhile.
+            let Ok(waiting) = host.try_lock(TASKS, &format!("pulls:reconcile-soon:{project}"))
+            else {
+                return Ok(());
+            };
+            reconcile_project_after(&host, &reviews, project, Some(waiting)).await
         };
         if let Err(error) = reconciled.await {
             tracing::warn!(
@@ -340,11 +345,36 @@ async fn reconcile_project(
     reviews: &Arc<dyn TaskReviews>,
     project: i64,
 ) -> HostResult<()> {
+    reconcile_project_after(host, reviews, project, None).await
+}
+
+/// [`reconcile_project`] once no other pass of the Project runs, letting go of `waiting` as it starts. Every pull request
+/// shares one connection, so the App's token and bot account are read once per pass.
+async fn reconcile_project_after(
+    host: &Arc<dyn Host>,
+    reviews: &Arc<dyn TaskReviews>,
+    project: i64,
+    waiting: Option<HostLock>,
+) -> HostResult<()> {
+    let _running = host
+        .lock(TASKS, &format!("pulls:reconcile:{project}"))
+        .await?;
+    drop(waiting);
     let published = reviews
         .published_tasks(project, TaskPublicationMatch::Any)
         .await?;
+    let auto_merge_on = auto_merge(&**host, project).await?;
+    if published.is_empty() && !auto_merge_on {
+        return Ok(());
+    }
+    let repository = match connected_repository(&**host, project).await {
+        Err(refusal) if IDLE.contains(&refusal.code) => return Ok(()),
+        repository => repository?,
+    };
     for &(task, number) in &published {
-        if let Err(error) = reconcile_pull(host, reviews, project, Some(task), number, None).await {
+        let reconciled =
+            reconcile_task(host, reviews, &repository, task, number, None, Veto::Now).await;
+        if let Err(error) = reconciled {
             tracing::warn!(
                 project,
                 task,
@@ -354,13 +384,9 @@ async fn reconcile_project(
             );
         }
     }
-    if !auto_merge(&**host, project).await? {
+    if !auto_merge_on {
         return Ok(());
     }
-    let repository = match connected_repository(&**host, project).await {
-        Err(refusal) if IDLE.contains(&refusal.code) => return Ok(()),
-        repository => repository?,
-    };
     let pulls = repository
         .github
         .list_open_pulls()
@@ -372,7 +398,9 @@ async fn reconcile_project(
             && ((pull.user.kind == "User" && pull.user.id == TRUSTED_AUTHOR_ID)
                 || repository.looks_like_app(pull))
     }) {
-        if let Err(error) = reconcile_pull(host, reviews, project, None, pull.number, None).await {
+        if let Err(error) =
+            reconcile_standalone(host, reviews, &repository, pull.number, None).await
+        {
             tracing::warn!(
                 project,
                 pr = pull.number,
@@ -410,9 +438,29 @@ async fn reconcile_delivery(
     named: Option<(&Commit, &FailedCheck)>,
     veto: Veto,
 ) -> HostResult<bool> {
+    // The local checks first: a pull request the reconciler has nothing to do with costs no GitHub access.
+    let concerned = match task {
+        Some(task) => {
+            conflicts_enabled(&**host).await?
+                && publication(&**reviews, project, task)
+                    .await?
+                    .map(|pr| pr.number)
+                    == Some(number)
+        }
+        None => {
+            enabled(&**host, project).await? && unpublished(&**reviews, project, number).await?
+        }
+    };
+    if !concerned {
+        return Ok(false);
+    }
+    let repository = match connected_repository(&**host, project).await {
+        Err(refusal) if IDLE.contains(&refusal.code) => return Ok(false),
+        repository => repository?,
+    };
     match task {
-        Some(task) => reconcile_task(host, reviews, project, task, number, named, veto).await,
-        None => reconcile_standalone(host, reviews, project, number, named).await,
+        Some(task) => reconcile_task(host, reviews, &repository, task, number, named, veto).await,
+        None => reconcile_standalone(host, reviews, &repository, number, named).await,
     }
 }
 
@@ -436,12 +484,13 @@ async fn record_named(
 async fn reconcile_task(
     host: &Arc<dyn Host>,
     reviews: &Arc<dyn TaskReviews>,
-    project: i64,
+    repository: &Repository,
     task: i64,
     number: u64,
     named: Option<(&Commit, &FailedCheck)>,
     veto: Veto,
 ) -> HostResult<bool> {
+    let project = repository.project;
     if !conflicts_enabled(&**host).await?
         || publication(&**reviews, project, task)
             .await?
@@ -450,10 +499,6 @@ async fn reconcile_task(
     {
         return Ok(false);
     }
-    let repository = match connected_repository(&**host, project).await {
-        Err(refusal) if IDLE.contains(&refusal.code) => return Ok(false),
-        repository => repository?,
-    };
     let pull = match repository.pull_any(number).await {
         Err(refusal) if RECORDED.contains(&refusal.code) => {
             refuse(&**reviews, task, refusal.code).await?;
@@ -464,7 +509,7 @@ async fn reconcile_task(
     if pull.merged {
         merged(&**host, project, &pull).await?;
         // A merge may let the next task of a dependency group into the queue.
-        return admit_task(host, reviews, project, task, pull, None).await;
+        return admit_task(host, reviews, repository, task, pull, None).await;
     }
     // A pull request closed unmerged keeps its veto: reopened on the same head, it stays out.
     if pull.state != "open" {
@@ -486,9 +531,10 @@ async fn reconcile_task(
     }
 
     // A confirmed conflict comes first, with or without `auto_merge`, and needs no CI read: a task under repair is
-    // never admitted, and its repaired head clears what was recorded for this one.
+    // never admitted, and its repaired head clears what was recorded for this one. Tasks reads GitHub again only for the
+    // conflict this read shows.
     match reviews
-        .conflict_event(Arc::clone(host), task, number)
+        .conflict_event(Arc::clone(host), task, number, pull.mergeable)
         .await?
     {
         ConflictCheck::Started => {
@@ -505,7 +551,7 @@ async fn reconcile_task(
     let ci = if pull.draft {
         None
     } else {
-        let ci = Ci::read(&repository, head.clone()).await?;
+        let ci = Ci::read(repository, head.clone()).await?;
         if let Some(failed) = ci.failure() {
             state::record_failure(project, number, &head, &failed).await?;
             state::record_first_ci(task, project, number, &head, FirstCi::Failed(&failed)).await?;
@@ -520,7 +566,7 @@ async fn reconcile_task(
     let mut acted = false;
     if let Some(ci) = &ci {
         // A failed round leaves the head for a later event or tick; admission still goes on.
-        let red = red_ci(&repository, &pull, task, &recorded, ci, veto).await;
+        let red = red_ci(repository, &pull, task, &recorded, ci, veto).await;
         match &red {
             // The task waits for shared repairs of its base branch, which its refusal says.
             Ok(Red::Held) => return Ok(false),
@@ -543,7 +589,7 @@ async fn reconcile_task(
         refuse(&**reviews, task, "tasks.pr_merge.auto_merge_off").await?;
         return Ok(acted);
     }
-    Ok(admit_task(host, reviews, project, task, pull, ci).await? || acted)
+    Ok(admit_task(host, reviews, repository, task, pull, ci).await? || acted)
 }
 
 /// Red CI on the task's published head, or, when the head is settled green, on the merge group GitHub evicted it from for
@@ -618,11 +664,12 @@ async fn merged(host: &dyn Host, project: i64, pull: &PullRequest) -> HostResult
 async fn admit_task(
     host: &Arc<dyn Host>,
     reviews: &Arc<dyn TaskReviews>,
-    project: i64,
+    repository: &Repository,
     task: i64,
     pull: PullRequest,
     ci: Option<Ci>,
 ) -> HostResult<bool> {
+    let project = repository.project;
     let merged = pull.merged;
     let (group, lock) = loop {
         let group = dependency_group(&**host, project, task).await?;
@@ -647,7 +694,7 @@ async fn admit_task(
     let admission = Admission {
         host,
         reviews,
-        project,
+        repository,
         group: &group,
         ci,
     };
@@ -664,7 +711,7 @@ async fn admit_task(
 struct Admission<'a> {
     host: &'a Arc<dyn Host>,
     reviews: &'a Arc<dyn TaskReviews>,
-    project: i64,
+    repository: &'a Repository,
     group: &'a [i64],
     ci: Option<Ci>,
 }
@@ -677,7 +724,7 @@ impl Admission<'_> {
         pull: PullRequest,
         lock: HostLock,
     ) -> HostResult<bool> {
-        let (host, reviews, project) = (self.host, self.reviews, self.project);
+        let (host, reviews, project) = (self.host, self.reviews, self.repository.project);
         auto_merge_enabled(&**host, project).await?;
         if publication(&**reviews, project, *target)
             .await?
@@ -686,7 +733,11 @@ impl Admission<'_> {
         {
             return Ok(false);
         }
-        let repository = repository(&**host, project).await?;
+        let repository = self.repository.clone();
+        // The read this pass made refuses most pull requests already: only an admissible one costs a second read.
+        if self.group.is_empty() {
+            self.admissible(&repository, *target, &pull).await?;
+        }
         // Read again under the lock, with the App's authorship confirmed.
         let pull = repository.pull(pull.number).await?;
         let (kind, pull) = if self.group.is_empty() {
@@ -709,26 +760,7 @@ impl Admission<'_> {
             }
         };
         let task = *target;
-        let branch = reviews.branch(&**host, task).await?;
-        if !branch.is_some_and(|branch| branch.project == project && branch.name == pull.head.name)
-        {
-            return Err(outside_task());
-        }
-        let head = reviewed_head(&**reviews, task, &pull).await?;
-        if let Some(hold) = state::read(project, pull.number).await?.hold(&head) {
-            return Err(hold);
-        }
-        // A conflicted head never joins the queue: its conflict round, not admission, deals with it.
-        if pull.mergeable == Some(false) {
-            return Err(conflicted(pull.number));
-        }
-        let green = match &self.ci {
-            Some(ci) if ci.head == head => ci.green(),
-            _ => ci_green(&repository, &head).await?,
-        };
-        if !green {
-            return Err(ci_not_green());
-        }
+        let head = self.admissible(&repository, task, &pull).await?;
         if queued(&repository, &pull, &head).await? {
             reviews.set_admission_refusal(task, None).await?;
             return Ok(false);
@@ -756,6 +788,40 @@ impl Admission<'_> {
         .await?;
         Ok(true)
     }
+
+    /// The checks on one read of task `task`'s pull request, in order, up to green CI: answers the head to admit.
+    async fn admissible(
+        &self,
+        repository: &Repository,
+        task: i64,
+        pull: &PullRequest,
+    ) -> HostResult<Commit> {
+        let (reviews, project) = (self.reviews, repository.project);
+        if repository.author(pull).await? != Author::App {
+            return Err(outside_author());
+        }
+        let branch = reviews.branch(&**self.host, task).await?;
+        if !branch.is_some_and(|branch| branch.project == project && branch.name == pull.head.name)
+        {
+            return Err(outside_task());
+        }
+        let head = reviewed_head(&**reviews, task, pull).await?;
+        if let Some(hold) = state::read(project, pull.number).await?.hold(&head) {
+            return Err(hold);
+        }
+        // A conflicted head never joins the queue: its conflict round, not admission, deals with it.
+        if pull.mergeable == Some(false) {
+            return Err(conflicted(pull.number));
+        }
+        let green = match &self.ci {
+            Some(ci) if ci.head == head => ci.green(),
+            _ => ci_green(repository, &head).await?,
+        };
+        if !green {
+            return Err(ci_not_green());
+        }
+        Ok(head)
+    }
 }
 
 /// A pull request no task published: with `auto_merge` on, the queue admits it only when its live author is
@@ -764,19 +830,16 @@ impl Admission<'_> {
 async fn reconcile_standalone(
     host: &Arc<dyn Host>,
     reviews: &Arc<dyn TaskReviews>,
-    project: i64,
+    repository: &Repository,
     number: u64,
     named: Option<(&Commit, &FailedCheck)>,
 ) -> HostResult<bool> {
+    let project = repository.project;
     if !enabled(&**host, project).await? || !unpublished(&**reviews, project, number).await? {
         return Ok(false);
     }
     // Duplicate deliveries and the tick act on one pull request one at a time.
     let _lock = host.lock(TASKS, &format!("pr:{project}:{number}")).await?;
-    let repository = match connected_repository(&**host, project).await {
-        Err(refusal) if IDLE.contains(&refusal.code) => return Ok(false),
-        repository => repository?,
-    };
     let pull = match repository.pull_any(number).await {
         Err(refusal) if refusal.code == outside_task().code => return Ok(false),
         pull => pull?,
@@ -802,7 +865,7 @@ async fn reconcile_standalone(
     let head = commit(&pull.head.sha)?;
     state::observe(project, number, &head).await?;
     record_named(project, number, &head, named).await?;
-    let ci = Ci::read(&repository, head.clone()).await?;
+    let ci = Ci::read(repository, head.clone()).await?;
     if let Some(failed) = ci.failure() {
         state::record_failure(project, number, &head, &failed).await?;
     }
@@ -810,7 +873,7 @@ async fn reconcile_standalone(
         Some(hold.code)
     } else if pull.mergeable == Some(false) {
         Some(conflicted(number).code)
-    } else if author == Author::App && !trusted_approval(&repository, number, &head).await? {
+    } else if author == Author::App && !trusted_approval(repository, number, &head).await? {
         Some("tasks.pr_merge.review_required")
     } else if !ci.green() {
         Some(ci_not_green().code)
@@ -826,7 +889,7 @@ async fn reconcile_standalone(
         );
         return Ok(false);
     }
-    if queued(&repository, &pull, &head).await? || !enabled(&**host, project).await? {
+    if queued(repository, &pull, &head).await? || !enabled(&**host, project).await? {
         return Ok(false);
     }
     // GitHub checks the expected head as part of the mutation, including pushes after the reads.
