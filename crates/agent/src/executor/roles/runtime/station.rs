@@ -103,27 +103,59 @@ pub(crate) fn station_installed(root: &Path, id: &str) -> bool {
     stage::plain_name(id) && is_station_id(id) && is_installed(&root.join(DIR_NAME).join(id))
 }
 
+/// What `<root>/conn-server/current` holds, read without installing or repairing anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ActiveStation {
+    /// `current` does not exist: no Station is installed.
+    Missing,
+    /// `current` exists but is not a relative link to a complete sibling release folder.
+    Corrupt,
+    /// `current` could not be read (a permission or other I/O error).
+    Unavailable,
+    /// `current` names the complete release `id`, whose binary resolves to `binary`.
+    Active { id: String, binary: PathBuf },
+}
+
+/// Reads `<root>/conn-server/current` and tells a missing install apart from a corrupt or unreadable one.
+pub(crate) fn inspect_active_station(root: &Path) -> ActiveStation {
+    let station_root = root.join(DIR_NAME);
+    let current = station_root.join("current");
+    let target = match fs::read_link(&current) {
+        Ok(target) => target,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return ActiveStation::Missing,
+        // `EINVAL`: `current` exists but is not a symlink.
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => return ActiveStation::Corrupt,
+        Err(_) => return ActiveStation::Unavailable,
+    };
+    let mut components = target.components();
+    let id = match (components.next(), components.next()) {
+        (Some(Component::Normal(name)), None) => match name.to_str() {
+            Some(id) => id.to_owned(),
+            None => return ActiveStation::Corrupt,
+        },
+        _ => return ActiveStation::Corrupt,
+    };
+    if !stage::plain_name(&id) || !is_station_id(&id) {
+        return ActiveStation::Corrupt;
+    }
+    let dir = station_root.join(&id);
+    if !is_installed(&dir) {
+        return ActiveStation::Corrupt;
+    }
+    match fs::canonicalize(dir.join(BINARY_NAME)) {
+        Ok(binary) => ActiveStation::Active { id, binary },
+        Err(_) => ActiveStation::Corrupt,
+    }
+}
+
 /// Resolves the currently active Station under `root`: reads `<root>/conn-server/current`,
 /// verifies it points to a sibling release ID whose directory is complete, and returns
 /// `(active_id, canonical_binary_path)`.
 pub(crate) fn active_station(root: &Path) -> Option<(String, PathBuf)> {
-    let station_root = root.join(DIR_NAME);
-    let current = station_root.join("current");
-    let target = fs::read_link(&current).ok()?;
-    let mut components = target.components();
-    let id = match (components.next(), components.next()) {
-        (Some(Component::Normal(name)), None) => name.to_str()?.to_owned(),
-        _ => return None,
-    };
-    if !stage::plain_name(&id) || !is_station_id(&id) {
-        return None;
+    match inspect_active_station(root) {
+        ActiveStation::Active { id, binary } => Some((id, binary)),
+        ActiveStation::Missing | ActiveStation::Corrupt | ActiveStation::Unavailable => None,
     }
-    let dir = station_root.join(&id);
-    if !is_installed(&dir) {
-        return None;
-    }
-    let binary = fs::canonicalize(dir.join(BINARY_NAME)).ok()?;
-    Some((id, binary))
 }
 
 /// Why the `conn` phase needs the host Station: it decides whether a missing verified release may fall back.

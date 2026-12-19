@@ -2682,6 +2682,7 @@ async fn linux_station_publish_and_max5_prune_protects_active_and_node_reported_
                 pki: None,
                 runtimes: None,
                 station: Some(digests[0].clone()),
+                station_observation: None,
                 bridge_address: None,
                 apt_repositories: Default::default(),
                 firewall: None,
