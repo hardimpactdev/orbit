@@ -1827,7 +1827,11 @@ mod task_agent_empty_cache {
 
     /// What one not-live answer must leave behind: the page shows history or an error, never a
     /// row of the thread, and nothing woke, held, paired or reached the task's machine.
-    fn assert_page_closed_to_the_station(cx: &mut TestAppContext, app: &Entity<ConnApp>) {
+    fn assert_page_closed_to_the_station(
+        cx: &mut TestAppContext,
+        app: &Entity<ConnApp>,
+        environment: &str,
+    ) {
         cx.read(|cx| {
             let app = app.read(cx);
             let page = app
@@ -1838,16 +1842,16 @@ mod task_agent_empty_cache {
             assert!(!page.shows_conversation, "{page:?}");
             assert!(page.read_only);
             assert_eq!(app.waking_instance_for_test(), None, "nothing is woken");
-            assert!(!app.linked_demand_for_test().contains(TASK_ENV_NOT_LIVE));
+            assert!(!app.linked_demand_for_test().contains(environment));
             assert!(
                 !app.planned_pairings_for_test()
                     .iter()
-                    .any(|id| id == TASK_ENV_NOT_LIVE),
+                    .any(|id| id == environment),
                 "the task's machine is never paired"
             );
-            assert!(!app.linked_connected_for_test(TASK_ENV_NOT_LIVE));
-            assert!(!app.has_engine_for_test(TASK_ENV_NOT_LIVE));
-            assert!(!app.thread_open_in_env_for_test(TASK_ENV_NOT_LIVE, SHARED_ID));
+            assert!(!app.linked_connected_for_test(environment));
+            assert!(!app.has_engine_for_test(environment));
+            assert!(!app.thread_open_in_env_for_test(environment, SHARED_ID));
             assert!(app.linked_instance_settings_for_test().is_empty());
             // The main chat keeps the primary's thread.
             assert_eq!(app.selected_thread_for_test(), Some(SHARED_ID));
@@ -1978,7 +1982,7 @@ mod task_agent_empty_cache {
                 }
             });
             hub.assert_passive();
-            assert_page_closed_to_the_station(cx, &app);
+            assert_page_closed_to_the_station(cx, &app, TASK_ENV_NOT_LIVE);
             let page = cx
                 .read(|cx| app.read(cx).task_agent_snapshot(cx))
                 .unwrap_or_else(|| panic!("the page is open"));
@@ -2033,16 +2037,19 @@ mod task_agent_empty_cache {
     #[gpui_kit::test]
     fn task_agent_bare_open_takes_its_task_from_hub_and_never_wakes(cx: &mut TestAppContext) {
         const PRIMARY_ENV: &str = "env-4d2-bare-primary";
+        // Its own task environment: the scripted Hub and Gateway are keyed by environment, and
+        // the not-live test runs in parallel on `TASK_ENV_NOT_LIVE`.
+        const TASK_ENV: &str = "env-4d2-bare-task";
         cx.executor().allow_parking();
         let (_config_dir, db) = isolated_empty_cache();
         let primary = server("proj-4d2-primary", DECOY_ITEM, DECOY_TEXT);
         let task = server("proj-4d2-task", AGENT_ITEM, AGENT_TEXT);
         let _primary_gw = GatewayGuard::install(PRIMARY_ENV, &primary.url);
-        let _task_gw = GatewayGuard::install(TASK_ENV_NOT_LIVE, &task.url);
-        let _hub_guard = AgentHubGuard(TASK_ENV_NOT_LIVE.to_owned());
+        let _task_gw = GatewayGuard::install(TASK_ENV, &task.url);
+        let _hub_guard = AgentHubGuard(TASK_ENV.to_owned());
         let mut seen = [Vec::new(), Vec::new()];
         let servers = [&primary, &task];
-        let mut asleep = task_instance(TASK_ENV_NOT_LIVE, &task.url);
+        let mut asleep = task_instance(TASK_ENV, &task.url);
         if let OrbitTargetKind::Instance { power_state, .. } = &mut asleep.kind {
             *power_state = Some(conn_desktop::orbit::tasks::PowerState::Stopped);
         }
@@ -2052,7 +2059,7 @@ mod task_agent_empty_cache {
         let bare = || {
             json!({
                 "action": "openTaskAgent",
-                "environmentId": TASK_ENV_NOT_LIVE,
+                "environmentId": TASK_ENV,
                 "threadId": SHARED_ID,
                 "agentLabel": "Fix task-agent routing",
             })
@@ -2060,7 +2067,7 @@ mod task_agent_empty_cache {
 
         let hub = AgentHub::install(
             425,
-            TASK_ENV_NOT_LIVE,
+            TASK_ENV,
             SHARED_ID,
             HubAnswer::Asleep { status: "complete" },
         );
@@ -2080,7 +2087,7 @@ mod task_agent_empty_cache {
         let paths: Vec<String> = hub.seen().into_iter().map(|(_, path)| path).collect();
         assert!(paths.iter().any(|p| p == "/instances"), "{paths:?}");
         assert!(paths.iter().any(|p| p == "/tasks"), "{paths:?}");
-        assert_page_closed_to_the_station(cx, &app);
+        assert_page_closed_to_the_station(cx, &app, TASK_ENV);
         let page = cx
             .read(|cx| app.read(cx).task_agent_snapshot(cx))
             .unwrap_or_else(|| panic!());
@@ -2096,7 +2103,7 @@ mod task_agent_empty_cache {
         post_host_action(cx, &app, json!({ "action": "closeTaskAgent" }));
 
         // Hub ties the machine to no task, and the fleet reports it asleep: no wake.
-        let hub = AgentHub::install(425, TASK_ENV_NOT_LIVE, SHARED_ID, HubAnswer::NoTask);
+        let hub = AgentHub::install(425, TASK_ENV, SHARED_ID, HubAnswer::NoTask);
         post_host_action(cx, &app, bare());
         pump(
             cx,
@@ -2115,7 +2122,7 @@ mod task_agent_empty_cache {
             !paths.iter().any(|p| p.starts_with("/tasks/")),
             "a thread id alone never names a task: {paths:?}"
         );
-        assert_page_closed_to_the_station(cx, &app);
+        assert_page_closed_to_the_station(cx, &app, TASK_ENV);
         let error = cx
             .read(|cx| app.read(cx).task_agent_snapshot(cx))
             .and_then(|page| page.error)
