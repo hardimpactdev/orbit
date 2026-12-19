@@ -326,6 +326,57 @@ fn a_locked_vault_keeps_its_unlock_row_in_the_list(cx: &mut TestAppContext) {
     assert!(shown(cx, window, "db-empty"));
 }
 
+/// Availability comes from the Vault call itself, not a file on disk: an unreachable Vault ends
+/// the load as `Unavailable` with nothing to show, and the project is empty again.
+#[gpui_kit::test]
+fn an_unreachable_vault_ends_its_load_with_nothing_to_show(cx: &mut TestAppContext) {
+    let (window, panel, _folder) = open_panel(cx, Scenario::default(), "dark-ocean");
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            let token = panel.begin_vault_load_for_test();
+            assert!(panel.vault_status_for_test().2, "loading");
+            panel.fail_vault_load_for_test(
+                token,
+                conn_desktop::vault::VaultErrorKind::Unavailable,
+                "Vault is unavailable on this Mac.",
+                cx,
+            );
+        })
+    });
+    frames(cx, window);
+    assert_eq!(
+        cx.update(|cx| panel.read(cx).vault_status_for_test()),
+        (
+            Some(conn_desktop::vault::VaultErrorKind::Unavailable),
+            None,
+            false
+        )
+    );
+    assert!(!shown(cx, window, "db-pick-vault"));
+    assert!(shown(cx, window, "db-empty"));
+
+    // A Vault error keeps its message for the picker.
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            let token = panel.begin_vault_load_for_test();
+            panel.fail_vault_load_for_test(
+                token,
+                conn_desktop::vault::VaultErrorKind::Error,
+                "Vault did not answer in time.",
+                cx,
+            );
+        })
+    });
+    assert_eq!(
+        cx.update(|cx| panel.read(cx).vault_status_for_test()),
+        (
+            Some(conn_desktop::vault::VaultErrorKind::Error),
+            Some("Vault did not answer in time.".to_owned()),
+            false
+        )
+    );
+}
+
 #[gpui_kit::test]
 fn clicking_a_row_connects(cx: &mut TestAppContext) {
     let scenario = Scenario {

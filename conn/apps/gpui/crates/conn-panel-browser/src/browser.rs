@@ -1148,26 +1148,18 @@ impl BrowserPanel {
         .flatten()
     }
 
-    /// Runs the ceremony in Vault off the UI thread. Aborting the task closes the pipe.
-    #[cfg(not(any(test, feature = "test-support")))]
+    /// Runs the ceremony in Vault off the UI thread. Aborting the task ends the exchange, which
+    /// cancels the ceremony in Vault.
     fn run_vault_passkey(
         request: passkeys::Admitted,
         anchor: Option<PasskeyAnchor>,
     ) -> tokio::task::JoinHandle<Result<String, PasskeyError>> {
+        let client = passkeys::vault_client();
         conn_ui::RT.spawn(async move {
-            VaultClient::new()
+            client
                 .passkey(request.mode, &request.url, &request.options, anchor)
                 .await
         })
-    }
-
-    /// Tests never reach the real Vault: the options say what the stand-in does.
-    #[cfg(any(test, feature = "test-support"))]
-    fn run_vault_passkey(
-        request: passkeys::Admitted,
-        _anchor: Option<PasskeyAnchor>,
-    ) -> tokio::task::JoinHandle<Result<String, PasskeyError>> {
-        conn_ui::RT.spawn(async move { passkeys::stub_vault(&request).await })
     }
 
     #[cfg(any(test, feature = "test-support"))]

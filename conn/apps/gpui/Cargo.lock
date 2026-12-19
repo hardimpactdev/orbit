@@ -1418,8 +1418,10 @@ name = "conn-desktop"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "conn-desktop",
  "conn-orbit",
  "conn-process",
+ "conn-vault-xpc",
  "nix",
  "reqwest",
  "security-framework",
@@ -1748,6 +1750,15 @@ dependencies = [
  "conn-theme",
  "gpui-kit",
  "image",
+ "tokio",
+]
+
+[[package]]
+name = "conn-vault-xpc"
+version = "0.1.0"
+dependencies = [
+ "conn-vault-xpc",
+ "thiserror 2.0.21",
  "tokio",
 ]
 

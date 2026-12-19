@@ -44,6 +44,7 @@ objc2 = "0.6"
 # plain `cargo test -p conn-panel-browser`.
 conn-panel-browser = { path = ".", features = ["panel-api"] }
 conn-assets.workspace = true
+conn-desktop = { workspace = true, features = ["test-support"] }
 conn-ws.workspace = true
 conn-mcp-client = { workspace = true, features = ["test-support"] }
 conn-ui = { workspace = true, features = ["test-support"] }
@@ -61,7 +62,7 @@ panel-api = ["dep:conn-api-client", "dep:sha2", "dep:tokio-tungstenite"]
 panel-mcp = ["dep:conn-mcp-client"]
 panel-web-toolbar = ["dep:conn-panel-web-toolbar"]
 automation = ["gpui-kit/test-support"]
-test-support = ["gpui-kit/test-support", "conn-ui/test-support"]
+test-support = ["gpui-kit/test-support", "conn-ui/test-support", "conn-desktop/test-support"]
 
 [lints]
 workspace = true

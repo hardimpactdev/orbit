@@ -76,8 +76,13 @@ start the supervisor again when you are done.
 ## Unsigned release assembly (`macos.app_sign`)
 
 Default `scripts/bundle-app.sh [debug|release] [--install]` keeps its local dev-signing behavior
-(signs with `--timestamp=none` and no hardened runtime so Vault's `--conn-bridge` and on-demand CEF
-work locally). Because Orbit's `macos.app_sign` signing contract rejects any input containing
+(signs with `--timestamp=none` and no hardened runtime so on-demand CEF works locally). Vault's
+Connected Apps XPC service answers such a development-signed bundle only from a Debug Vault build,
+and a production Vault requires Hardened Runtime with Developer ID, so a dev bundle shows Vault as
+unavailable there. Conn decides which Vault it trusts from its own signature, not from the Cargo
+profile: every bundle without Hardened Runtime (`debug`, `release`, `dev-daily`, `dx`) also trusts
+a development-signed Debug Vault, and only the notarized `com.nckrtl.conn` release pins production
+Vault alone. Commander never falls back to another transport. Because Orbit's `macos.app_sign` signing contract rejects any input containing
 `Contents/_CodeSignature`, use the explicit unsigned release mode to assemble a release input for
 remote signing:
 
