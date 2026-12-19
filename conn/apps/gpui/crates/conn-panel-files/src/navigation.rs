@@ -264,6 +264,7 @@ impl FilesPanel {
                 column: column + 1,
                 expected_line: Some(line.to_owned()),
             },
+            expected_head_sha: None,
         };
         let path = path.clone();
         let generation = self.preview_generation;

@@ -232,6 +232,56 @@ pub struct DefinitionRequest {
     pub thread_id: String,
     #[serde(flatten)]
     pub query: DefinitionQuery,
+    /// The full commit SHA the thread's checkout must have as `HEAD`. When set, Station
+    /// checks `HEAD` before any lookup and answers with [`VerifiedDefinitions`]; when it is
+    /// omitted, Station answers with the bare target list, as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_head_sha: Option<String>,
+}
+
+/// Station's answer to a [`DefinitionRequest`] that named `expectedHeadSha`.
+///
+/// `verified_head_sha` holds the checked `HEAD` only when it matched before and after the
+/// lookup. Otherwise `targets` is empty and `verified_head_sha` is `None`; a mismatch found
+/// before the lookup means no lookup ran.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifiedDefinitions {
+    #[serde(default)]
+    pub targets: Vec<DefinitionTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_head_sha: Option<String>,
+}
+
+/// Either answer shape of `POST /api/files/definition`. A Station that predates
+/// `expectedHeadSha` ignores it and sends [`DefinitionResponse::Targets`], which carries no
+/// verification.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum DefinitionResponse {
+    Targets(Vec<DefinitionTarget>),
+    Verified(VerifiedDefinitions),
+}
+
+impl DefinitionResponse {
+    /// The targets, kept only when Station attested exactly `expected_head_sha`. With no
+    /// expectation every target is kept. Hex case is ignored.
+    pub fn into_targets(self, expected_head_sha: Option<&str>) -> Vec<DefinitionTarget> {
+        let (targets, verified) = match self {
+            Self::Targets(targets) => (targets, None),
+            Self::Verified(answer) => (answer.targets, answer.verified_head_sha),
+        };
+        match expected_head_sha {
+            None => targets,
+            Some(expected) if verified.is_some_and(|v| v.eq_ignore_ascii_case(expected)) => targets,
+            Some(_) => Vec::new(),
+        }
+    }
+}
+
+/// A full 40- (SHA-1) or 64-character (SHA-256) hexadecimal commit hash.
+pub fn full_commit_sha(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -241,7 +291,7 @@ pub struct PreparePhpNavigation {
     pub path: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DefinitionTarget {
     pub path: String,

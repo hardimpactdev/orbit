@@ -242,6 +242,7 @@ impl DefinitionProvider for Definitions {
                 column: column + 1,
                 expected_line: Some(line),
             },
+            expected_head_sha: None,
         };
         let conn = self.conn.clone();
         let thread = self.thread.clone();
