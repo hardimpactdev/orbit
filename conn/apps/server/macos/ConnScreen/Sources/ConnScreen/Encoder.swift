@@ -83,6 +83,11 @@ final class H264Encoder: @unchecked Sendable {
         set(created, kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: 60))
         set(created, kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: bitRate))
         set(created, kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: fps))
+        // The stream's colour, as capture produces it: BT.601 coefficients over sRGB (BT.709)
+        // primaries and transfer. Full range follows the `420f` input.
+        set(created, kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_601_4)
+        set(created, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2)
+        set(created, kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2)
         let prepared = VTCompressionSessionPrepareToEncodeFrames(created)
         if prepared != noErr {
             invalidate()

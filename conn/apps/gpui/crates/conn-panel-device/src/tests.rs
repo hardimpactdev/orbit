@@ -206,7 +206,8 @@ fn lists_mac_vms_and_opens_one_without_device_chrome(cx: &mut TestAppContext) {
     let open = labels(cx, window);
     for expected in [
         "Capture shortcuts",
-        "1x 1440×900",
+        "Dynamic",
+        "Fit",
         "⌘Tab",
         "⌘Space",
         "Paste",
@@ -264,6 +265,7 @@ fn open_vm(
                 logical_height: 900,
                 encoded_width: 1440,
                 encoded_height: 900,
+                mode: None,
             });
         });
     })
@@ -280,15 +282,9 @@ fn the_vm_toolbar_wraps_inside_a_narrow_panel(cx: &mut TestAppContext) {
     let width = 420.0;
     let (window, panel) = mount_wide(cx, width);
     open_vm(cx, window, &panel, vm_candidate(&rt));
-    // 2x has the widest resolution label.
-    cx.update(|cx| {
-        panel.update(cx, |p, cx| {
-            p.vm.retina = true;
-            cx.notify();
-        });
-    });
     let toolbar = [
-        "2x Retina 2880×1800",
+        "Dynamic",
+        "Fit",
         "Capture shortcuts",
         "⌘Tab",
         "⌘Space",
@@ -399,6 +395,7 @@ fn select_vm(
                 logical_height: 900,
                 encoded_width: 1440,
                 encoded_height: 900,
+                mode: None,
             });
         })
     });

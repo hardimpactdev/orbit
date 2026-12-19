@@ -72,6 +72,14 @@ struct DisplayInfo: Encodable, Equatable {
     }
 }
 
+/// How the captured display is sized (`ScreenDisplayMode` in Rust).
+enum DisplayMode: String, Codable, Equatable {
+    /// The Mac's own main display.
+    case fixed
+    /// A virtual display sized to the client's view, at 2x.
+    case dynamic
+}
+
 struct StreamConfig: Equatable {
     var epoch: UInt64
     var displayID: UInt32
@@ -80,6 +88,7 @@ struct StreamConfig: Equatable {
     var encodedWidth: UInt32
     var encodedHeight: UInt32
     var scale: Float
+    var mode: DisplayMode
 }
 
 /// A JSON message the helper sends (`ScreenServerMessage` in Rust).
@@ -112,6 +121,7 @@ enum HelperMessage: Encodable {
         case encodedWidth = "encoded_width"
         case encodedHeight = "encoded_height"
         case scale
+        case mode
         case text
         case code
         case message
@@ -142,6 +152,7 @@ enum HelperMessage: Encodable {
             try c.encode(config.encodedWidth, forKey: .encodedWidth)
             try c.encode(config.encodedHeight, forKey: .encodedHeight)
             try c.encode(config.scale, forKey: .scale)
+            try c.encode(config.mode, forKey: .mode)
         case let .clipboard(text):
             try c.encode("clipboard", forKey: .type)
             try c.encode(text, forKey: .text)
@@ -196,9 +207,20 @@ struct KeyEvent {
     var mods: UInt32
 }
 
+/// A `configure`. Absent fields keep their current value.
+struct ConfigureRequest: Equatable {
+    var maxWidth: UInt32?
+    var maxHeight: UInt32?
+    var fps: UInt32?
+    var mode: DisplayMode?
+    /// The client's view in points, for `dynamic`.
+    var logicalWidth: UInt32?
+    var logicalHeight: UInt32?
+}
+
 /// A JSON message the helper receives (`ScreenClientMessage` in Rust).
 enum ClientMessage: Decodable {
-    case configure(maxWidth: UInt32?, maxHeight: UInt32?, fps: UInt32?)
+    case configure(ConfigureRequest)
     case requestKeyframe
     case pointer(PointerEvent)
     case key(KeyEvent)
@@ -214,6 +236,9 @@ enum ClientMessage: Decodable {
         case maxWidth = "max_width"
         case maxHeight = "max_height"
         case fps
+        case mode
+        case logicalWidth = "logical_width"
+        case logicalHeight = "logical_height"
         case epoch
         case kind
         case x
@@ -235,11 +260,15 @@ enum ClientMessage: Decodable {
         let type = try c.decode(String.self, forKey: .type)
         switch type {
         case "configure":
-            self = .configure(
+            self = .configure(ConfigureRequest(
                 maxWidth: try c.decodeIfPresent(UInt32.self, forKey: .maxWidth),
                 maxHeight: try c.decodeIfPresent(UInt32.self, forKey: .maxHeight),
-                fps: try c.decodeIfPresent(UInt32.self, forKey: .fps)
-            )
+                fps: try c.decodeIfPresent(UInt32.self, forKey: .fps),
+                // A mode this helper does not know keeps the current one.
+                mode: try c.decodeIfPresent(String.self, forKey: .mode).flatMap(DisplayMode.init(rawValue:)),
+                logicalWidth: try c.decodeIfPresent(UInt32.self, forKey: .logicalWidth),
+                logicalHeight: try c.decodeIfPresent(UInt32.self, forKey: .logicalHeight)
+            ))
         case "request_keyframe":
             self = .requestKeyframe
         case "pointer":

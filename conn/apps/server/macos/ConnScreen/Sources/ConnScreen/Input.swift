@@ -16,6 +16,9 @@ final class InputInjector {
     static let textChunk = 20
 
     private let source: CGEventSource?
+    /// The display that pointer coordinates are normalized to: the one being captured. The
+    /// session sets it with each stream configuration; until then, the main display.
+    var displayID: CGDirectDisplayID = CGMainDisplayID()
     private var heldKeys: Set<CGKeyCode> = []
     private var heldButtons: Set<Button> = []
     private var lastLocation: CGPoint?
@@ -105,7 +108,7 @@ final class InputInjector {
         guard event.x.isFinite, event.y.isFinite else {
             throw InputError(code: "invalid_pointer", message: "pointer coordinates must be numbers")
         }
-        let point = Self.displayPoint(x: event.x, y: event.y)
+        let point = displayPoint(x: event.x, y: event.y)
         let flags = Self.flags(event.mods)
         switch event.kind {
         case .move:
@@ -378,9 +381,11 @@ final class InputInjector {
         cgEvent.post(tap: .cghidEventTap)
     }
 
-    /// Maps normalized coordinates to the main display, in global points.
-    private static func displayPoint(x: Double, y: Double) -> CGPoint {
-        let bounds = CGDisplayBounds(CGMainDisplayID())
+    /// Maps normalized coordinates to the captured display (`displayID`), in global points.
+    /// A display that went away falls back to the main one.
+    private func displayPoint(x: Double, y: Double) -> CGPoint {
+        var bounds = CGDisplayBounds(displayID)
+        if bounds.isEmpty { bounds = CGDisplayBounds(CGMainDisplayID()) }
         let nx = min(max(x, 0), 1)
         let ny = min(max(y, 0), 1)
         let px = min(Double(bounds.width) * nx, max(Double(bounds.width) - 1, 0))

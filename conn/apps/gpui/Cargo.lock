@@ -1765,6 +1765,10 @@ dependencies = [
 [[package]]
 name = "conn-video"
 version = "0.1.0"
+dependencies = [
+ "objc2-core-foundation",
+ "objc2-core-video",
+]
 
 [[package]]
 name = "conn-web"

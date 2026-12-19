@@ -15,9 +15,13 @@
 //!   the app trusts for it (from its authenticated server config), so a VM that went away is
 //!   never replaced by whatever answers at its address, and it never falls back to another
 //!   host. Without that id the session does not start. Video goes through `conn-video`'s
-//!   decoder; a recoverable decode error (such as `kVTInvalidSessionErr` after the host slept)
-//!   resets the decoder, waits for the next IDR and asks for one. Only deltas are dropped
-//!   when the decoder falls behind: an `avcC` or IDR waits for room.
+//!   zero-copy decoder into `420f` `IOSurface` frames that the viewport paints as they are; a
+//!   recoverable decode error (such as `kVTInvalidSessionErr` after the host slept) resets
+//!   the decoder, waits for the next IDR and asks for one. Only deltas are dropped when the
+//!   decoder falls behind: an `avcC` or IDR waits for room.
+//! - **Display size.** Always 2× Retina. [`VmDisplayMode::Dynamic`] asks the helper for a
+//!   display the size of the viewport ([`dynamic_size`]), so the Mac lays out its desktop for
+//!   the panel; [`VmDisplayMode::Fit`] streams the Mac's own display and fits it in.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -28,10 +32,10 @@ use conn_client::Connection;
 use conn_client::device_hub::{normalize_avcc_to_4byte_lengths, parse_avcc_record};
 use conn_client::screen::{
     KeyPhase, MAX_SCREEN_CLIPBOARD_BYTES, ScreenClientError, ScreenClientEvent,
-    ScreenClientMessage, ScreenCommandSender, ScreenServerMessage, ScreenStatusResponse, ScreenTag,
-    ScreenTccStatus, mods,
+    ScreenClientMessage, ScreenCommandSender, ScreenDisplayMode, ScreenServerMessage,
+    ScreenStatusResponse, ScreenTag, ScreenTccStatus, mods,
 };
-use conn_video::{DecodedFrameSlot, VideoToolboxDecoder};
+use conn_video::{SurfaceFrameSlot, VideoToolboxDecoder};
 use gpui_kit::Keystroke;
 use tokio::sync::{Notify, mpsc};
 use tokio::task::AbortHandle;
@@ -44,10 +48,85 @@ const EVENT_QUEUE: usize = 64;
 const KEYFRAME_REQUEST_GAP: Duration = Duration::from_millis(500);
 /// The longest wait between two reconnect attempts.
 const MAX_BACKOFF: Duration = Duration::from_secs(10);
-/// The stream size `1x` asks for, in pixels.
-pub(super) const STANDARD_SIZE: (u32, u32) = (1440, 900);
-/// The stream size `2x Retina` asks for, in pixels.
-pub(super) const RETINA_SIZE: (u32, u32) = (2880, 1800);
+/// The stream size Fit asks for, in pixels: a 1440×900 pt display at 2×.
+pub(super) const FIT_RETINA_SIZE: (u32, u32) = (2880, 1800);
+/// The display widths Dynamic asks for, in points (the helper clamps to the same range).
+pub(super) const DYNAMIC_WIDTH: std::ops::RangeInclusive<u32> = 480..=1920;
+/// The display heights Dynamic asks for, in points.
+pub(super) const DYNAMIC_HEIGHT: std::ops::RangeInclusive<u32> = 480..=1500;
+/// How long the viewport must keep a new size before Dynamic asks for it.
+pub(super) const RESIZE_DEBOUNCE: Duration = Duration::from_millis(200);
+/// The smallest change, in points on either side, that Dynamic asks for: layout jitter of a
+/// pixel or two never resizes the Mac's display.
+pub(super) const RESIZE_THRESHOLD: u32 = 8;
+
+/// How the Mac's display fills the viewport. Both stream at 2× Retina.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum VmDisplayMode {
+    /// The Mac's display is resized to the viewport, so its desktop fills it 1:1.
+    #[default]
+    Dynamic,
+    /// The Mac's own 1440×900 pt display, fitted into the viewport.
+    Fit,
+}
+
+/// The display size Dynamic asks for a viewport of `width` by `height` points: clamped to
+/// [`DYNAMIC_WIDTH`] by [`DYNAMIC_HEIGHT`], in even points.
+pub(super) fn dynamic_size(width: f32, height: f32) -> (u32, u32) {
+    let fit = |value: f32, range: &std::ops::RangeInclusive<u32>| {
+        // Finite and clamped to the range first, so the cast neither truncates nor wraps.
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped to a u32 range first"
+        )]
+        let points = if value.is_finite() {
+            value
+                .round()
+                .clamp(*range.start() as f32, *range.end() as f32) as u32
+        } else {
+            *range.start()
+        };
+        points & !1
+    };
+    (fit(width, &DYNAMIC_WIDTH), fit(height, &DYNAMIC_HEIGHT))
+}
+
+/// Whether `next` differs from the size last asked for by at least [`RESIZE_THRESHOLD`].
+pub(super) fn is_resize(last: Option<(u32, u32)>, next: (u32, u32)) -> bool {
+    last.is_none_or(|(w, h)| {
+        w.abs_diff(next.0) >= RESIZE_THRESHOLD || h.abs_diff(next.1) >= RESIZE_THRESHOLD
+    })
+}
+
+/// The `configure` for `mode`: Dynamic sizes the display to `viewport` (logical points) at 2×;
+/// Fit asks for the fixed display at 2×. Dynamic without a viewport yet sends nothing.
+pub(super) fn configure_message(
+    mode: VmDisplayMode,
+    viewport: Option<(u32, u32)>,
+) -> Option<ScreenClientMessage> {
+    match mode {
+        VmDisplayMode::Dynamic => {
+            let (width, height) = viewport?;
+            Some(ScreenClientMessage::Configure {
+                max_width: Some(width * 2),
+                max_height: Some(height * 2),
+                fps: None,
+                mode: Some(ScreenDisplayMode::Dynamic),
+                logical_width: Some(width),
+                logical_height: Some(height),
+            })
+        }
+        VmDisplayMode::Fit => Some(ScreenClientMessage::Configure {
+            max_width: Some(FIT_RETINA_SIZE.0),
+            max_height: Some(FIT_RETINA_SIZE.1),
+            fps: None,
+            mode: Some(ScreenDisplayMode::Fixed),
+            logical_width: None,
+            logical_height: None,
+        }),
+    }
+}
 
 /// A running environment that may serve a Mac screen.
 #[derive(Clone, Debug)]
@@ -148,6 +227,8 @@ pub(super) struct VmConfig {
     pub(super) logical_height: u32,
     pub(super) encoded_width: u32,
     pub(super) encoded_height: u32,
+    /// The helper's mode for this epoch; `None` from a helper that cannot resize.
+    pub(super) mode: Option<ScreenDisplayMode>,
 }
 
 impl VmConfig {
@@ -277,14 +358,14 @@ impl Drop for VmStreamHandle {
 
 /// What the panel reads from a session.
 pub(super) struct VmStreamReceivers {
-    pub(super) decoded_slot: Arc<DecodedFrameSlot>,
+    pub(super) surface_slot: Arc<SurfaceFrameSlot>,
     pub(super) frame_wake_rx: mpsc::Receiver<()>,
     pub(super) events_rx: mpsc::Receiver<VmEvent>,
 }
 
 /// Starts the session for `target` on its connection's runtime.
 pub(super) fn start_vm_stream(target: &ScreenCandidate) -> (VmStreamHandle, VmStreamReceivers) {
-    let decoded_slot = Arc::new(DecodedFrameSlot::default());
+    let surface_slot = Arc::new(SurfaceFrameSlot::default());
     let (frame_wake_tx, frame_wake_rx) = mpsc::channel(1);
     let (events_tx, events_rx) = mpsc::channel(EVENT_QUEUE);
     let commands = Arc::new(Mutex::new(None));
@@ -296,7 +377,7 @@ pub(super) fn start_vm_stream(target: &ScreenCandidate) -> (VmStreamHandle, VmSt
         commands: Arc::clone(&commands),
         cancel: Arc::clone(&cancel),
         wake: Arc::clone(&wake),
-        decoded_slot: Arc::clone(&decoded_slot),
+        surface_slot: Arc::clone(&surface_slot),
         frame_wake_tx,
         events_tx,
     };
@@ -310,7 +391,7 @@ pub(super) fn start_vm_stream(target: &ScreenCandidate) -> (VmStreamHandle, VmSt
             abort: task.abort_handle(),
         },
         VmStreamReceivers {
-            decoded_slot,
+            surface_slot,
             frame_wake_rx,
             events_rx,
         },
@@ -323,7 +404,7 @@ struct Session {
     commands: Arc<Mutex<Option<ScreenCommandSender>>>,
     cancel: Arc<AtomicBool>,
     wake: Arc<Notify>,
-    decoded_slot: Arc<DecodedFrameSlot>,
+    surface_slot: Arc<SurfaceFrameSlot>,
     frame_wake_tx: mpsc::Sender<()>,
     events_tx: mpsc::Sender<VmEvent>,
 }
@@ -414,7 +495,7 @@ impl Session {
     ) -> conn_client::screen::ScreenCloseReason {
         let (video_tx, mut video_rx) = mpsc::channel::<(ScreenTag, Vec<u8>)>(DECODE_QUEUE);
         let decoder = DecodeWorker {
-            slot: Arc::clone(&self.decoded_slot),
+            slot: Arc::clone(&self.surface_slot),
             wake: self.frame_wake_tx.clone(),
             events: self.events_tx.clone(),
             commands: commands.clone(),
@@ -495,6 +576,7 @@ impl Session {
                 logical_height,
                 encoded_width,
                 encoded_height,
+                mode,
                 ..
             } => self.emit(VmEvent::Config(VmConfig {
                 epoch,
@@ -502,6 +584,7 @@ impl Session {
                 logical_height,
                 encoded_width,
                 encoded_height,
+                mode,
             })),
             ScreenServerMessage::Clipboard { text } => self.emit(VmEvent::Clipboard(text)),
             ScreenServerMessage::ClipboardAck => self.emit(VmEvent::ClipboardAck),
@@ -513,9 +596,10 @@ impl Session {
     }
 }
 
-/// Owns the VideoToolbox decoder for one socket, on a blocking thread.
+/// Owns the VideoToolbox decoder for one socket, on a blocking thread. Frames stay in the
+/// decoder's `IOSurface`s: the slot holds a retained buffer, never a copy.
 struct DecodeWorker {
-    slot: Arc<DecodedFrameSlot>,
+    slot: Arc<SurfaceFrameSlot>,
     wake: mpsc::Sender<()>,
     events: mpsc::Sender<VmEvent>,
     commands: ScreenCommandSender,
@@ -550,7 +634,7 @@ impl DecodeWorker {
                     config = parse_avcc_record(&payload);
                     decoder = config
                         .as_ref()
-                        .and_then(|cfg| VideoToolboxDecoder::new(&cfg.sps, &cfg.pps).ok());
+                        .and_then(|cfg| VideoToolboxDecoder::new_surface(&cfg.sps, &cfg.pps).ok());
                     if decoder.is_none() {
                         let _ = self.events.try_send(VmEvent::VideoIssue(
                             "The VM's video configuration could not be decoded; waiting for the next one."
@@ -567,7 +651,7 @@ impl DecodeWorker {
                     if decoder.is_none()
                         && let Some(cfg) = config.as_ref()
                     {
-                        decoder = VideoToolboxDecoder::new(&cfg.sps, &cfg.pps).ok();
+                        decoder = VideoToolboxDecoder::new_surface(&cfg.sps, &cfg.pps).ok();
                     }
                     let (Some(dec), Some(cfg)) = (decoder.as_mut(), config.as_ref()) else {
                         continue;
@@ -577,7 +661,7 @@ impl DecodeWorker {
                     else {
                         continue;
                     };
-                    match dec.decode_avcc(&sample) {
+                    match dec.decode_avcc_surface(&sample) {
                         Ok(Some(frame)) => {
                             awaiting_keyframe = false;
                             self.slot.store(frame);
@@ -950,6 +1034,75 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_sizes_follow_the_viewport_within_the_served_range() {
+        assert_eq!(
+            dynamic_size(920.4, 1100.6),
+            (920, 1100),
+            "a mid-size panel maps 1:1 in points"
+        );
+        assert_eq!(dynamic_size(921.0, 1101.0), (920, 1100), "even points");
+        assert_eq!(
+            dynamic_size(200.0, 3000.0),
+            (480, 1500),
+            "clamped to the helper's range"
+        );
+        assert_eq!(
+            dynamic_size(f32::NAN, f32::INFINITY),
+            (480, 480),
+            "a degenerate layout asks for the smallest display"
+        );
+
+        assert!(
+            is_resize(None, (920, 1100)),
+            "the first size is always sent"
+        );
+        assert!(
+            !is_resize(Some((920, 1100)), (926, 1094)),
+            "layout jitter below 8 pt is ignored"
+        );
+        assert!(
+            is_resize(Some((920, 1100)), (928, 1100)),
+            "8 pt on one side is a resize"
+        );
+
+        assert_eq!(
+            configure_message(VmDisplayMode::Dynamic, Some((1280, 760))),
+            Some(ScreenClientMessage::Configure {
+                max_width: Some(2560),
+                max_height: Some(1520),
+                fps: None,
+                mode: Some(ScreenDisplayMode::Dynamic),
+                logical_width: Some(1280),
+                logical_height: Some(760),
+            }),
+            "Dynamic asks for the viewport at 2x"
+        );
+        assert_eq!(
+            configure_message(VmDisplayMode::Dynamic, None),
+            None,
+            "Dynamic waits for the viewport's size"
+        );
+        assert!(
+            matches!(
+                configure_message(VmDisplayMode::Fit, None),
+                Some(ScreenClientMessage::Configure {
+                    max_width: Some(2880),
+                    max_height: Some(1800),
+                    mode: Some(ScreenDisplayMode::Fixed),
+                    logical_width: None,
+                    ..
+                })
+            ),
+            "Fit asks for the fixed display at 2x"
+        );
+        assert_eq!(
+            VmDisplayMode::default(),
+            VmDisplayMode::Dynamic,
+            "Dynamic is the default"
+        );
+    }
+
+    #[test]
     fn config_aspect_and_missing_grants() {
         let config = VmConfig {
             epoch: 1,
@@ -957,6 +1110,7 @@ mod tests {
             logical_height: 900,
             encoded_width: 2880,
             encoded_height: 1800,
+            mode: Some(ScreenDisplayMode::Fixed),
         };
         assert!((config.aspect() - 1.6).abs() < 1e-6, "16:10 desktop");
         let hello = VmHello {

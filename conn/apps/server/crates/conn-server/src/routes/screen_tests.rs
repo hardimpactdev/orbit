@@ -9,7 +9,8 @@ use crate::{
     table::MethodTable,
 };
 use conn_ws::screen::{
-    KeyPhase, MouseButton, PointerKind, ScreenTccStatus, decode_uds_frame, encode_uds_frame,
+    KeyPhase, MouseButton, PointerKind, ScreenDisplayMode, ScreenTccStatus, decode_uds_frame,
+    encode_uds_frame,
 };
 use std::net::SocketAddr;
 use tokio::net::{TcpListener, TcpStream, UnixListener};
@@ -195,6 +196,7 @@ fn config(epoch: u64) -> ScreenServerMessage {
         encoded_width: 1440,
         encoded_height: 900,
         scale: 2.0,
+        mode: None,
     }
 }
 
@@ -499,11 +501,15 @@ async fn an_operator_controls_input_clipboard_and_video() {
         ScreenServerMessage::Error { code, .. } if code == "clipboard_too_large"
     ));
 
-    // A reconfigure: config, avcC and IDR of the new epoch, then deltas.
+    // A reconfigure, here to a view-sized display: the mode and size reach the helper as
+    // sent, then config, avcC and IDR of the new epoch, then deltas.
     let configure = ScreenClientMessage::Configure {
-        max_width: Some(2880),
-        max_height: Some(1800),
+        max_width: Some(1840),
+        max_height: Some(2200),
         fps: Some(60),
+        mode: Some(ScreenDisplayMode::Dynamic),
+        logical_width: Some(920),
+        logical_height: Some(1100),
     };
     send(&mut socket, &configure).await;
     assert_eq!(helper.recv().await, configure);

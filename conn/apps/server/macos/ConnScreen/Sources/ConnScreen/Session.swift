@@ -27,7 +27,7 @@ final class Session: VideoSink, @unchecked Sendable {
     init(fd: Int32, id: Int, onEnd: @escaping (Session) -> Void) {
         self.id = id
         self.queue = DispatchQueue(label: "com.nckrtl.conn-screen.session.\(id)", qos: .userInteractive)
-        self.pipeline = VideoPipeline(queue: queue)
+        self.pipeline = VideoPipeline(queue: queue, owner: id)
         self.onEnd = onEnd
         pipeline.sink = self
         connection = Connection(
@@ -71,6 +71,10 @@ final class Session: VideoSink, @unchecked Sendable {
     // MARK: VideoSink
 
     func pipelineSend(_ message: HelperMessage) {
+        // Pointer coordinates are normalized to the display this epoch captures.
+        if case let .config(config) = message {
+            input.displayID = config.displayID
+        }
         connection?.sendJSON(message)
     }
 
@@ -104,9 +108,9 @@ final class Session: VideoSink, @unchecked Sendable {
     private func handle(_ message: ClientMessage) {
         guard !ended else { return }
         switch message {
-        case let .configure(maxWidth, maxHeight, fps):
+        case let .configure(request):
             input.releaseAll()
-            pipeline.reconfigure(maxWidth: maxWidth, maxHeight: maxHeight, fps: fps)
+            pipeline.reconfigure(request)
         case .requestKeyframe:
             pipeline.requestKeyframe()
         case let .pointer(event):
@@ -198,7 +202,7 @@ final class Session: VideoSink, @unchecked Sendable {
             screenLocked: Permissions.screenLocked(),
             secureInput: Permissions.secureInput(),
             controlGranted: false,
-            display: MainDisplay.current()?.info
+            display: DisplayGeometry.main()?.info
         )
     }
 }

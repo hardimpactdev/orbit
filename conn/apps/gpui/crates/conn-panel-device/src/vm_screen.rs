@@ -1,9 +1,15 @@
 //! The Devices panel's **Virtual Machines** list and the Mac desktop viewport.
 //!
 //! No bezel, orientation or home buttons: a slim toolbar (VM label and host badge, status
-//! dot, resolution, Capture shortcuts, `Cmd+Tab` / `Cmd+Space`, Paste / Copy, Refresh
-//! keyframe, Disconnect) over the live desktop, decoded by `conn-video` and drawn with
-//! `ObjectFit::Contain`.
+//! dot, Dynamic / Fit, Capture shortcuts, `Cmd+Tab` / `Cmd+Space`, Paste / Copy, Refresh
+//! keyframe, Disconnect) over the live desktop. `conn-video` decodes it into `420f`
+//! `IOSurface`s, which the viewport paints with `Window::paint_surface`, fitted with
+//! `conn_video::fit`: no pixel is copied on the CPU.
+//!
+//! Always 2× Retina. In **Dynamic** (the default) the Mac's display follows the viewport: a
+//! size the viewport keeps for 200 ms, at least 8 pt from the last one asked for, becomes a
+//! `configure` for a display of that many points at 2×, so the desktop fills the panel 1:1.
+//! **Fit** streams the Mac's own 1440×900 pt display at 2× and letterboxes it.
 //!
 //! Input follows `conn_client::screen`: pointer coordinates are normalized to the fitted
 //! frame; moves are sent on hover, not only while dragging (the client coalesces them).
@@ -24,7 +30,6 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::Duration;
 
 use conn_client::screen::{
@@ -36,16 +41,17 @@ use conn_ui::chrome::{
 };
 use conn_ui::color::to_hsla;
 use conn_ui::icons::superhero_icon;
-use conn_video::fit::{FrameRect, map_window_point_to_screen};
+use conn_video::SurfaceFrame;
+use conn_video::fit::{FrameRect, fitted_frame_rect, map_window_point_to_screen};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler,
-    FocusHandle, FontWeight, ImageSource, InteractiveElement, IntoElement, KeyDownEvent,
-    KeyUpEvent, Keystroke, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, ParentElement, Pixels, Point, RenderImage, ScrollDelta, ScrollEvent,
-    SharedString, Styled, Subscription, Task, UTF16Selection, Window, canvas, div, img, px, size,
+    FocusHandle, FontWeight, InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Point, ScrollDelta, ScrollEvent, SharedString, Styled, Subscription,
+    Task, UTF16Selection, Window, canvas, div, point, px, size,
 };
 
 use super::DevicePanel;
@@ -54,9 +60,10 @@ use super::ui::{
     outline_sm_button, outline_xs_button,
 };
 use super::vm_stream::{
-    HeldKeys, KeyRoute, RETINA_SIZE, STANDARD_SIZE, ScreenCandidate, VmConfig, VmEntry, VmEvent,
-    VmHello, VmStatus, VmStreamHandle, candidate_keys, chord_messages, clipboard_payload,
-    is_capture_exit_chord, mods_of, probe_candidates, route_key_down, start_vm_stream,
+    HeldKeys, KeyRoute, RESIZE_DEBOUNCE, ScreenCandidate, VmConfig, VmDisplayMode, VmEntry,
+    VmEvent, VmHello, VmStatus, VmStreamHandle, candidate_keys, chord_messages, clipboard_payload,
+    configure_message, dynamic_size, is_capture_exit_chord, is_resize, mods_of, probe_candidates,
+    route_key_down, start_vm_stream,
 };
 
 /// How long Paste waits for `clipboard_ack` before giving up on the keystroke.
@@ -79,13 +86,18 @@ pub(super) struct VmState {
     stream_tasks: Vec<Task<()>>,
     stream_gen: u64,
     status: VmStatus,
-    frame: Option<Arc<RenderImage>>,
+    /// The newest decoded frame: the decoder's own pixel buffer, painted as it is.
+    frame: Option<SurfaceFrame>,
     pub(super) config: Option<VmConfig>,
     hello: Option<VmHello>,
     capture: bool,
-    pub(super) retina: bool,
-    /// Whether this socket was asked for the chosen resolution yet (`2x` after a reconnect).
+    pub(super) mode: VmDisplayMode,
+    /// Whether this socket was asked for the chosen mode yet (again after a reconnect).
     configured: bool,
+    /// The display size Dynamic last asked this socket for, in points.
+    requested_size: Option<(u32, u32)>,
+    /// Bumped by each viewport resize; a debounced resize only sends if it is still the newest.
+    resize_nonce: u64,
     note: Option<String>,
     focus: FocusHandle,
     viewport: Rc<Cell<Option<Bounds<Pixels>>>>,
@@ -135,8 +147,10 @@ impl VmState {
             config: None,
             hello: None,
             capture: false,
-            retina: false,
+            mode: VmDisplayMode::default(),
             configured: false,
+            requested_size: None,
+            resize_nonce: 0,
             note: None,
             focus,
             viewport: Rc::new(Cell::new(None)),
@@ -283,7 +297,7 @@ impl DevicePanel {
         cx.notify();
     }
 
-    fn vm_stop_stream(&mut self, cx: &mut Context<'_, Self>) {
+    fn vm_stop_stream(&mut self, _cx: &mut Context<'_, Self>) {
         self.vm.stream_gen = self.vm.stream_gen.wrapping_add(1);
         self.vm.held_keys.clear();
         self.vm.held_buttons.clear();
@@ -293,9 +307,9 @@ impl DevicePanel {
         if let Some(mut stream) = self.vm.stream.take() {
             stream.stop();
         }
-        if let Some(old) = self.vm.frame.take() {
-            cx.defer(move |cx| cx.drop_image(old, None));
-        }
+        self.vm.frame = None;
+        self.vm.configured = false;
+        self.vm.requested_size = None;
         self.vm.config = None;
         self.vm.hello = None;
         self.vm.status = VmStatus::Connecting(None);
@@ -317,27 +331,21 @@ impl DevicePanel {
         let (handle, receivers) = start_vm_stream(&target);
         self.vm.stream = Some(handle);
 
-        let slot = receivers.decoded_slot;
+        let slot = receivers.surface_slot;
         let mut wake = receivers.frame_wake_rx;
         let frames = cx.spawn(async move |this, cx| {
             while wake.recv().await.is_some() {
                 let Some(frame) = slot.take() else {
                     continue;
                 };
-                let Some(rgba) = image::RgbaImage::from_raw(frame.width, frame.height, frame.bgra)
-                else {
-                    continue;
-                };
-                let image = Arc::new(RenderImage::new(vec![image::Frame::new(rgba)]));
                 let keep = this
                     .update(cx, |panel, cx| {
                         if panel.vm.stream_gen != generation {
-                            cx.defer(move |cx| cx.drop_image(image, None));
                             return false;
                         }
-                        if let Some(old) = panel.vm.frame.replace(image) {
-                            cx.defer(move |cx| cx.drop_image(old, None));
-                        }
+                        // The previous buffer goes back to the decoder's pool once GPUI's last
+                        // frame that drew it is done with it.
+                        panel.vm.frame = Some(frame);
                         cx.notify();
                         true
                     })
@@ -379,18 +387,16 @@ impl DevicePanel {
                     self.vm.paste_pending = None;
                     self.vm.copy_pending = None;
                     self.vm.configured = false;
+                    self.vm.requested_size = None;
                 }
                 self.vm.status = status;
             }
             VmEvent::Hello(hello) => {
                 self.vm.hello = Some(hello);
-                // A new socket starts at the helper's default size; ask again for 2x.
+                // A new socket starts on the helper's own display; ask for the chosen mode.
                 if !self.vm.configured {
                     self.vm.configured = true;
-                    if self.vm.retina {
-                        let retina = self.vm.retina;
-                        self.vm_configure(retina, cx);
-                    }
+                    self.vm_send_mode(cx);
                 }
             }
             VmEvent::Config(config) => {
@@ -398,6 +404,15 @@ impl DevicePanel {
                 // everything; forget what was held here too.
                 self.vm.held_keys.clear();
                 self.vm.held_buttons.clear();
+                if self.vm.mode == VmDisplayMode::Dynamic
+                    && self.vm.requested_size.is_some()
+                    && config.mode.is_none()
+                {
+                    self.vm.note = Some(
+                        "This VM's screen helper cannot resize its display, so it is fitted instead."
+                            .to_owned(),
+                    );
+                }
                 self.vm.config = Some(config);
             }
             // Only the answer to this session's pending Copy; anything else is ignored.
@@ -582,15 +597,76 @@ impl DevicePanel {
         }
     }
 
-    fn vm_configure(&mut self, retina: bool, cx: &mut Context<'_, Self>) {
-        self.vm.retina = retina;
-        let (w, h) = if retina { RETINA_SIZE } else { STANDARD_SIZE };
-        self.vm_send(ScreenClientMessage::Configure {
-            max_width: Some(w),
-            max_height: Some(h),
-            fps: None,
-        });
+    /// Switches between Dynamic and Fit and asks the VM for it.
+    pub(super) fn vm_set_mode(&mut self, mode: VmDisplayMode, cx: &mut Context<'_, Self>) {
+        if self.vm.mode == mode {
+            return;
+        }
+        self.vm.mode = mode;
+        self.vm.note = None;
+        self.vm.requested_size = None;
+        self.vm_send_mode(cx);
         cx.notify();
+    }
+
+    /// The viewport's size in points, as Dynamic asks for it.
+    fn vm_viewport_size(&self) -> Option<(u32, u32)> {
+        let bounds = self.vm.viewport.get()?;
+        Some(dynamic_size(
+            f32::from(bounds.size.width),
+            f32::from(bounds.size.height),
+        ))
+    }
+
+    /// Asks the live socket for the chosen mode at once: Fit, or Dynamic at the viewport's
+    /// current size (once it has one; the next layout sends it otherwise).
+    fn vm_send_mode(&mut self, cx: &mut Context<'_, Self>) {
+        let size = match self.vm.mode {
+            VmDisplayMode::Dynamic => match self.vm_viewport_size() {
+                Some(size) => Some(size),
+                None => return,
+            },
+            VmDisplayMode::Fit => None,
+        };
+        if let Some(message) = configure_message(self.vm.mode, size)
+            && self.vm_send(message)
+        {
+            self.vm.requested_size = size;
+        }
+        cx.notify();
+    }
+
+    /// The viewport changed size. In Dynamic, once it keeps a size for [`RESIZE_DEBOUNCE`]
+    /// that is far enough from the last one asked for, the Mac's display follows it.
+    pub(super) fn vm_viewport_resized(&mut self, cx: &mut Context<'_, Self>) {
+        if self.vm.mode != VmDisplayMode::Dynamic || !self.vm.configured {
+            return;
+        }
+        let Some(size) = self.vm_viewport_size() else {
+            return;
+        };
+        if !is_resize(self.vm.requested_size, size) {
+            return;
+        }
+        self.vm.resize_nonce = self.vm.resize_nonce.wrapping_add(1);
+        let nonce = self.vm.resize_nonce;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(RESIZE_DEBOUNCE).await;
+            let _ = this.update(cx, |panel, cx| {
+                if panel.vm.resize_nonce != nonce
+                    || panel.vm.mode != VmDisplayMode::Dynamic
+                    || !panel.vm.configured
+                {
+                    return;
+                }
+                if let Some(size) = panel.vm_viewport_size()
+                    && is_resize(panel.vm.requested_size, size)
+                {
+                    panel.vm_send_mode(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Handles a key press on the focused viewport. True when it went to the VM.
@@ -1097,22 +1173,73 @@ impl DevicePanel {
                 .test_support()
         };
 
-        let resolution = {
-            let entity = entity.clone();
-            let retina = self.vm.retina;
-            outline_xs_button(
-                "vm-resolution",
-                if retina {
-                    "2x Retina 2880×1800"
+        let display_mode = {
+            let segment = |id: &'static str,
+                           label: &'static str,
+                           mode: VmDisplayMode,
+                           tooltip: &'static str| {
+                let selected = self.vm.mode == mode;
+                let entity = entity.clone();
+                let (bg, fg) = if selected {
+                    (to_hsla(tokens.primary), to_hsla(tokens.primary_foreground))
                 } else {
-                    "1x 1440×900"
-                },
-                tokens,
-                !connected,
-                move |_, _, cx| entity.update(cx, |p, cx| p.vm_configure(!retina, cx)),
-            )
-            .conn_tooltip("Stream resolution", tokens)
-            .test_support()
+                    (
+                        chrome::alpha(tokens.foreground, 0.0),
+                        to_hsla(tokens.foreground),
+                    )
+                };
+                div()
+                    .id(id)
+                    .a11y_tab(
+                        SharedString::from(format!("panel.device.{id}")),
+                        label,
+                        selected,
+                    )
+                    .flex_shrink_0()
+                    .h_full()
+                    .px(px(7.0))
+                    .flex()
+                    .items_center()
+                    .rounded(px(CONTROL_RADIUS_PX - 1.0))
+                    .bg(bg)
+                    .text_color(fg)
+                    .child(label)
+                    .when(connected && !selected, |el| {
+                        el.cursor_pointer().on_click(move |_, _, cx| {
+                            entity.update(cx, |p, cx| p.vm_set_mode(mode, cx));
+                        })
+                    })
+                    .conn_tooltip(tooltip, tokens)
+                    .test_support()
+            };
+            h_flex()
+                .id("vm-display-mode")
+                .a11y_group("panel.device.vm-display-mode", "Display size")
+                .flex_shrink_0()
+                .h(px(XS_BUTTON_HEIGHT_PX))
+                .p(px(1.0))
+                .gap(px(1.0))
+                .items_center()
+                .rounded(px(CONTROL_RADIUS_PX))
+                .border_1()
+                .border_color(to_hsla(tokens.input))
+                .text_size(px(XS_TEXT_PX))
+                .line_height(px(XS_LINE_HEIGHT_PX))
+                .font_weight(FontWeight::MEDIUM)
+                .when(!connected, |el| el.opacity(0.64))
+                .child(segment(
+                    "vm-mode-dynamic",
+                    "Dynamic",
+                    VmDisplayMode::Dynamic,
+                    "Resize the Mac's display to this panel, at 2x Retina",
+                ))
+                .child(segment(
+                    "vm-mode-fit",
+                    "Fit",
+                    VmDisplayMode::Fit,
+                    "Show the Mac's own 1440×900 display at 2x Retina, fitted to this panel",
+                ))
+                .test_support()
         };
 
         // Shrinks to the panel so its buttons wrap: at its full width (2x and Capturing make it
@@ -1124,7 +1251,7 @@ impl DevicePanel {
             .items_center()
             .gap(px(6.0));
         toolbar_actions = toolbar_actions
-            .child(resolution)
+            .child(display_mode)
             .child(capture_pill)
             .child(button("vm-cmd-tab", "⌘Tab", !has_input, |p, _| {
                 p.vm_chord("command", mods::COMMAND, "tab");
@@ -1202,9 +1329,25 @@ impl DevicePanel {
         let viewport_bounds = self.vm.viewport.clone();
         let input_focus = self.vm.focus.clone();
         let input_entity = entity.clone();
+        let resize_entity = entity.clone();
+        let surface = self.vm.frame.as_ref().map(PaintableFrame::new);
         let bounds_tracker = canvas(
-            move |bounds, _window, _cx| viewport_bounds.set(Some(bounds)),
+            move |bounds, _window, cx| {
+                let resized = viewport_bounds
+                    .get()
+                    .is_none_or(|old| old.size != bounds.size);
+                viewport_bounds.set(Some(bounds));
+                if resized {
+                    cx.defer(move |cx| {
+                        resize_entity.update(cx, |panel, cx| panel.vm_viewport_resized(cx));
+                    });
+                }
+            },
             move |bounds, (), window, cx| {
+                // The decoder's own buffer, fitted: Metal samples its planes directly.
+                if let Some(surface) = surface {
+                    surface.paint(bounds, window);
+                }
                 // Typed text reaches the VM through macOS text input, composed.
                 window.handle_input(
                     &input_focus,
@@ -1226,13 +1369,7 @@ impl DevicePanel {
             .items_center()
             .justify_center()
             .child(bounds_tracker);
-        if let Some(frame) = self.vm.frame.as_ref() {
-            media = media.child(
-                img(ImageSource::Render(frame.clone()))
-                    .size_full()
-                    .object_fit(ObjectFit::Contain),
-            );
-        } else {
+        if self.vm.frame.is_none() {
             let message = match &self.vm.status {
                 VmStatus::Disconnected(detail) => detail.clone(),
                 VmStatus::Connecting(Some(detail)) => format!("Connecting… {detail}"),
@@ -1438,6 +1575,40 @@ impl EntityInputHandler for DevicePanel {
 
     fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<'_, Self>) -> bool {
         self.vm.selected.is_some() && self.vm.config.is_some()
+    }
+}
+
+/// A decoded frame as the viewport's paint step draws it.
+struct PaintableFrame {
+    #[cfg(target_os = "macos")]
+    buffer: conn_video::CFRetained<conn_video::CVPixelBuffer>,
+    aspect: f32,
+}
+
+impl PaintableFrame {
+    fn new(frame: &SurfaceFrame) -> Self {
+        Self {
+            #[cfg(target_os = "macos")]
+            buffer: frame.pixel_buffer(),
+            aspect: frame.width() as f32 / frame.height().max(1) as f32,
+        }
+    }
+
+    /// Paints the frame fitted into `bounds` (`object-fit: contain`), the same rectangle
+    /// pointer input maps to.
+    fn paint(self, bounds: Bounds<Pixels>, window: &mut Window) {
+        let rect = fitted_frame_rect(frame_rect(bounds), self.aspect);
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return;
+        }
+        let fitted = Bounds {
+            origin: point(px(rect.x), px(rect.y)),
+            size: size(px(rect.width), px(rect.height)),
+        };
+        #[cfg(target_os = "macos")]
+        window.paint_surface(fitted, self.buffer);
+        #[cfg(not(target_os = "macos"))]
+        let _ = (fitted, window);
     }
 }
 
