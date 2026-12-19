@@ -1,15 +1,21 @@
 //! Persisted desktop screen state (`session_state.json`) restored across launches and restarts.
 //!
-//! Keeps the last viewed thread, right-panel open/active-tab state, sidebar visibility, and window
-//! bounds/mode so restarting Conn (including via the quiet "Update ready" pill) puts the user right
-//! back where they were. Bounds are validated and clamped against the currently attached displays
-//! so unplugging an external monitor never leaves the window off-screen.
+//! Keeps the last viewed thread, right-panel open/active-tab state, sidebar visibility, window
+//! bounds/mode, the timeline reading positions, the sidebar scroll, the composer selection and
+//! which surface had the keyboard, so restarting Conn (including via the quiet "Update ready"
+//! pill) puts the user right back where they were. Bounds are validated and clamped against the
+//! currently attached displays so unplugging an external monitor never leaves the window
+//! off-screen.
+//!
+//! Every field after `window` reads leniently: a value this build does not understand (a newer
+//! build's focus surface, a non-finite offset) drops only that value, never the whole file.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use conn_state::{PanelSurface, RightPanelTab, ThreadPanel};
 use gpui_kit::{App, Bounds, DisplayId, Window, WindowBounds, point, px, size};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// File name stored beside `sidebar.json`, `theme.json`, and `drafts.json`.
@@ -21,6 +27,9 @@ pub(crate) const SESSION_STATE_VERSION: u32 = 1;
 const fn default_version() -> u32 {
     SESSION_STATE_VERSION
 }
+
+/// Most per-thread reading positions a session keeps, newest first.
+pub(crate) const MAX_SAVED_READING_POSITIONS: usize = 32;
 
 /// Persisted window presentation mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +56,37 @@ pub(crate) struct SavedWindowBounds {
     /// when it is still attached.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) display_uuid: Option<String>,
+}
+
+/// Where the reader was in one thread's timeline: the top visible entry and how far into it the
+/// viewport starts (`ReadingPosition`). A thread scrolled to the bottom has none.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SavedReadingPosition {
+    /// The thread's environment key (`ConnApp::thread_env`), empty for the primary fallback.
+    pub(crate) environment: String,
+    pub(crate) thread_id: String,
+    pub(crate) item: String,
+    pub(crate) offset_px: f32,
+}
+
+/// The composer selection of the selected thread's draft, as UTF-8 byte offsets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SavedSelection {
+    pub(crate) thread_id: String,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+}
+
+/// The surface that had the keyboard. Only surfaces with one unambiguous focus handle are saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum FocusedSurface {
+    /// The composer's prompt input.
+    Composer,
+    /// The terminal (drawer or right-panel tab), restored only where it shows.
+    Terminal,
 }
 
 /// Right-panel open state and active tab captured for launch-time restore.
@@ -91,6 +131,32 @@ pub(crate) struct SessionState {
     pub(crate) right_panel_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) window: Option<SavedWindowBounds>,
+    /// Newest first, at most [`MAX_SAVED_READING_POSITIONS`], one per thread.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_reading_positions"
+    )]
+    pub(crate) reading_positions: Vec<SavedReadingPosition>,
+    /// The thread sidebar's vertical scroll offset (GPUI: negative when scrolled down).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_sidebar_scroll_y"
+    )]
+    pub(crate) sidebar_scroll_y: Option<f32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient"
+    )]
+    pub(crate) composer_selection: Option<SavedSelection>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient"
+    )]
+    pub(crate) focused_surface: Option<FocusedSurface>,
 }
 
 impl Default for SessionState {
@@ -104,6 +170,10 @@ impl Default for SessionState {
             right_panel_tab: None,
             right_panel_file: None,
             window: None,
+            reading_positions: Vec::new(),
+            sidebar_scroll_y: None,
+            composer_selection: None,
+            focused_surface: None,
         }
     }
 }
@@ -198,6 +268,74 @@ where
 {
     let raw = Option::<String>::deserialize(deserializer)?;
     Ok(raw.and_then(|value| RightPanelTab::from_serialized_str(&value)))
+}
+
+/// Tolerates an unknown or malformed value (a newer build's focus surface, a selection of another
+/// shape) by dropping just that field.
+fn deserialize_lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(raw.and_then(|value| serde_json::from_value(value).ok()))
+}
+
+/// Keeps the well-formed reading positions only, capped and one per thread.
+fn deserialize_reading_positions<'de, D>(
+    deserializer: D,
+) -> Result<Vec<SavedReadingPosition>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<Vec<serde_json::Value>>::deserialize(deserializer)?.unwrap_or_default();
+    Ok(sanitize_reading_positions(
+        raw.into_iter()
+            .filter_map(|value| serde_json::from_value(value).ok()),
+    ))
+}
+
+fn deserialize_sidebar_scroll_y<'de, D>(deserializer: D) -> Result<Option<f32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "an out-of-range offset becomes infinite and is dropped"
+    )]
+    let y = raw.and_then(|value| value.as_f64()).map(|y| y as f32);
+    Ok(y.and_then(sidebar_scroll_to_save))
+}
+
+/// Drops non-finite offsets and repeated threads (the first wins) and keeps the newest
+/// [`MAX_SAVED_READING_POSITIONS`]. `positions` comes newest first.
+#[must_use]
+pub(crate) fn sanitize_reading_positions(
+    positions: impl IntoIterator<Item = SavedReadingPosition>,
+) -> Vec<SavedReadingPosition> {
+    let mut seen = std::collections::HashSet::new();
+    positions
+        .into_iter()
+        .filter(|p| p.offset_px.is_finite())
+        .filter(|p| seen.insert((p.environment.clone(), p.thread_id.clone())))
+        .take(MAX_SAVED_READING_POSITIONS)
+        .collect()
+}
+
+/// The sidebar scroll offset worth saving: finite and scrolled at all.
+#[must_use]
+pub(crate) fn sidebar_scroll_to_save(y: f32) -> Option<f32> {
+    (y.is_finite() && y != 0.0).then_some(y)
+}
+
+/// Clamps a saved byte selection onto `text`: both ends inside `0..=text.len()`, on character
+/// boundaries (rounded down), and in order.
+#[must_use]
+pub(crate) fn clamp_selection(text: &str, start: usize, end: usize) -> std::ops::Range<usize> {
+    let start = text.floor_char_boundary(start);
+    let end = text.floor_char_boundary(end);
+    start.min(end)..start.max(end)
 }
 
 /// Applies a saved right-panel open/tab state onto `panel` when no richer per-thread panel entry
@@ -465,6 +603,19 @@ mod tests {
                 height: 1000.0,
                 display_uuid: Some("11111111-2222-3333-4444-555555555555".to_owned()),
             }),
+            reading_positions: vec![SavedReadingPosition {
+                environment: "https://conn.example".to_owned(),
+                thread_id: "thread-42".to_owned(),
+                item: "item-7".to_owned(),
+                offset_px: -12.5,
+            }],
+            sidebar_scroll_y: Some(-340.0),
+            composer_selection: Some(SavedSelection {
+                thread_id: "thread-42".to_owned(),
+                start: 3,
+                end: 9,
+            }),
+            focused_surface: Some(FocusedSurface::Terminal),
         };
 
         original
@@ -775,5 +926,162 @@ mod tests {
             closed_browser.tabs.tabs().is_empty(),
             "closed browser state must not spawn a blank browser tab"
         );
+    }
+
+    #[test]
+    fn legacy_v1_file_without_view_state_loads_with_defaults() {
+        let json = r#"{
+            "version": 1,
+            "selectedThreadId": "thread-old",
+            "sidebarOpen": true,
+            "rightPanelOpen": false
+        }"#;
+        let parsed = SessionState::from_json(json).expect("a v1 file from before view state");
+        assert_eq!(parsed.selected_thread_id.as_deref(), Some("thread-old"));
+        assert!(parsed.reading_positions.is_empty());
+        assert_eq!(parsed.sidebar_scroll_y, None);
+        assert_eq!(parsed.composer_selection, None);
+        assert_eq!(parsed.focused_surface, None);
+        let json = SessionState::default()
+            .to_json()
+            .expect("serialize default");
+        for key in [
+            "readingPositions",
+            "sidebarScrollY",
+            "composerSelection",
+            "focusedSurface",
+        ] {
+            assert!(!json.contains(key), "empty {key} is not written");
+        }
+    }
+
+    #[test]
+    fn view_state_round_trips_and_uses_camel_case() {
+        let state = SessionState {
+            reading_positions: vec![SavedReadingPosition {
+                environment: String::new(),
+                thread_id: "t".to_owned(),
+                item: "i".to_owned(),
+                offset_px: 4.0,
+            }],
+            sidebar_scroll_y: Some(-12.0),
+            composer_selection: Some(SavedSelection {
+                thread_id: "t".to_owned(),
+                start: 0,
+                end: 2,
+            }),
+            focused_surface: Some(FocusedSurface::Composer),
+            ..SessionState::default()
+        };
+        let json = state.to_json().expect("serialize");
+        assert!(json.contains(r#""offsetPx": 4.0"#), "{json}");
+        assert!(json.contains(r#""focusedSurface": "composer""#), "{json}");
+        assert_eq!(SessionState::from_json(&json), Some(state));
+    }
+
+    #[test]
+    fn unknown_focus_and_malformed_view_state_drop_only_that_field() {
+        let json = r#"{
+            "version": 1,
+            "selectedThreadId": "thread-keep",
+            "focusedSurface": "rightPanelBrowser",
+            "composerSelection": { "threadId": "thread-keep", "start": -1, "end": "x" },
+            "sidebarScrollY": 1e60,
+            "readingPositions": [
+                { "environment": "", "threadId": "a", "item": "i", "offsetPx": 1e60 },
+                { "environment": "", "threadId": "b", "item": "i", "offsetPx": null },
+                { "threadId": "c" },
+                { "environment": "", "threadId": "d", "item": "i", "offsetPx": 8 }
+            ]
+        }"#;
+        let parsed = SessionState::from_json(json).expect("the rest of the file still loads");
+        assert_eq!(parsed.selected_thread_id.as_deref(), Some("thread-keep"));
+        assert_eq!(
+            parsed.focused_surface, None,
+            "unknown surface reads as none"
+        );
+        assert_eq!(
+            parsed.composer_selection, None,
+            "malformed selection dropped"
+        );
+        assert_eq!(parsed.sidebar_scroll_y, None, "infinite scroll dropped");
+        let threads: Vec<_> = parsed
+            .reading_positions
+            .iter()
+            .map(|p| p.thread_id.as_str())
+            .collect();
+        assert_eq!(
+            threads,
+            ["d"],
+            "only the finite, complete position survives"
+        );
+
+        let null_scroll = r#"{ "sidebarScrollY": null, "readingPositions": null }"#;
+        let parsed = SessionState::from_json(null_scroll).expect("nulls load");
+        assert_eq!(parsed.sidebar_scroll_y, None);
+        assert!(parsed.reading_positions.is_empty());
+    }
+
+    #[test]
+    fn reading_positions_are_capped_deduplicated_and_finite() {
+        let position = |thread: usize, offset: f32| SavedReadingPosition {
+            environment: "env".to_owned(),
+            thread_id: format!("t-{thread}"),
+            item: "i".to_owned(),
+            offset_px: offset,
+        };
+        let mut input = vec![position(0, f32::NAN), position(1, 1.0), position(1, 2.0)];
+        input.extend((2..60).map(|n| position(n, 0.0)));
+        input.push(position(99, f32::INFINITY));
+        let kept = sanitize_reading_positions(input);
+        assert_eq!(kept.len(), MAX_SAVED_READING_POSITIONS);
+        assert_eq!(kept[0], position(1, 1.0), "newest entry per thread wins");
+        assert!(kept.iter().all(|p| p.offset_px.is_finite()));
+        assert_eq!(kept[MAX_SAVED_READING_POSITIONS - 1].thread_id, "t-32");
+
+        let over_cap: Vec<serde_json::Value> = (0..40)
+            .map(|n| {
+                serde_json::json!({
+                    "environment": "", "threadId": format!("t-{n}"), "item": "i", "offsetPx": 1
+                })
+            })
+            .collect();
+        let json = serde_json::json!({ "readingPositions": over_cap }).to_string();
+        let parsed = SessionState::from_json(&json).expect("parse");
+        assert_eq!(parsed.reading_positions.len(), MAX_SAVED_READING_POSITIONS);
+    }
+
+    #[test]
+    fn sidebar_scroll_saves_only_finite_scrolled_offsets() {
+        assert_eq!(sidebar_scroll_to_save(-120.0), Some(-120.0));
+        assert_eq!(sidebar_scroll_to_save(0.0), None);
+        assert_eq!(sidebar_scroll_to_save(-0.0), None);
+        assert_eq!(sidebar_scroll_to_save(f32::NAN), None);
+        assert_eq!(sidebar_scroll_to_save(f32::NEG_INFINITY), None);
+    }
+
+    #[test]
+    fn selection_clamps_to_utf8_boundaries_bounds_and_order() {
+        // "a" (1) + "é" (2) + "😀" (4) + "b" (1): boundaries at 0, 1, 3, 7, 8.
+        let text = "aé😀b";
+        assert_eq!(clamp_selection(text, 1, 3), 1..3, "valid range kept");
+        assert_eq!(
+            clamp_selection(text, 2, 5),
+            1..3,
+            "inside é and 😀 round down"
+        );
+        assert_eq!(
+            clamp_selection(text, 4, 6),
+            3..3,
+            "inside the emoji collapses"
+        );
+        assert_eq!(
+            clamp_selection(text, 7, 100),
+            7..8,
+            "end past the text clamps"
+        );
+        assert_eq!(clamp_selection(text, 100, 200), 8..8, "both past the text");
+        assert_eq!(clamp_selection(text, 8, 1), 1..8, "inverted range reorders");
+        assert_eq!(clamp_selection("", 3, 1), 0..0, "empty text");
     }
 }

@@ -6,17 +6,21 @@ use std::collections::HashMap;
 use conn_cache::{Engine, Window};
 use conn_client::ClientError;
 use conn_contract::OrchestrationV2ThreadHistoryPage;
-use gpui_kit::Context;
+use gpui_kit::{App, Context, px};
 
 use super::ConnApp;
 use crate::chat::{HistoryAction, ReadingPosition};
+use crate::session_state::{SavedReadingPosition, sanitize_reading_positions};
 
 type Key = (String, String);
 
 #[derive(Default)]
 pub(super) struct History {
     shown: Option<Key>,
-    positions: HashMap<Key, ReadingPosition>,
+    /// Where the reader left each thread, with when (`parked`), so a saved session keeps the
+    /// newest ones.
+    positions: HashMap<Key, (u64, ReadingPosition)>,
+    parked: u64,
     /// Wait for the first device read or snapshot before attempting a return.
     destination: Option<Read>,
     flight: Option<Flight>,
@@ -118,28 +122,15 @@ impl ConnApp {
             return;
         }
 
-        let history = &self.threads.history;
-        if let Some(key) = history.shown.clone() {
-            // A second switch before a seek finishes must not save the temporary tail.
-            let returning = history
-                .destination
-                .as_ref()
-                .or_else(|| history.flight.as_ref().map(|flight| &flight.read))
-                .or(history
-                    .retry
-                    .as_ref()
-                    .filter(|read| matches!(read, Read::Return(_))));
-            let position = match returning {
-                Some(Read::Return(position)) => Some(position.clone()),
-                Some(Read::Latest) => None,
-                _ if history.awaiting_snapshot => None,
-                _ => self.chat.read(cx).reading_position(),
-            };
+        if let Some(key) = self.threads.history.shown.clone() {
+            let position = self.shown_reading_position(cx);
             self.pin_history(&key, position.as_ref());
+            let history = &mut self.threads.history;
             if let Some(position) = position {
-                self.threads.history.positions.insert(key, position);
+                history.parked += 1;
+                history.positions.insert(key, (history.parked, position));
             } else {
-                self.threads.history.positions.remove(&key);
+                history.positions.remove(&key);
             }
         }
         self.cancel_history();
@@ -149,11 +140,81 @@ impl ConnApp {
             history
                 .positions
                 .remove(key)
-                .map_or(Read::Latest, Read::Return)
+                .map_or(Read::Latest, |(_, position)| Read::Return(position))
         });
         history.shown = next;
         self.chat
             .update(cx, |chat, cx| chat.history_error(false, cx));
+    }
+
+    /// Where the reader is in the shown thread, as leaving it would park it: `None` at the bottom.
+    fn shown_reading_position(&self, cx: &App) -> Option<ReadingPosition> {
+        let history = &self.threads.history;
+        history.shown.as_ref()?;
+        // A second switch before a seek finishes must not save the temporary tail.
+        let returning = history
+            .destination
+            .as_ref()
+            .or_else(|| history.flight.as_ref().map(|flight| &flight.read))
+            .or(history
+                .retry
+                .as_ref()
+                .filter(|read| matches!(read, Read::Return(_))));
+        match returning {
+            Some(Read::Return(position)) => Some(position.clone()),
+            Some(Read::Latest) => None,
+            _ if history.awaiting_snapshot => None,
+            _ => self.chat.read(cx).reading_position(),
+        }
+    }
+
+    /// The reading positions a session saves, newest first: the shown thread's live one, then the
+    /// parked ones. The shown thread at the bottom saves none, so it reopens at the bottom.
+    pub(in crate::app) fn saved_reading_positions(&self, cx: &App) -> Vec<SavedReadingPosition> {
+        let history = &self.threads.history;
+        let saved = |(env, id): &Key, position: &ReadingPosition| SavedReadingPosition {
+            environment: env.clone(),
+            thread_id: id.clone(),
+            item: position.item.clone(),
+            offset_px: f32::from(position.offset),
+        };
+        let shown = history.shown.as_ref().and_then(|key| {
+            self.shown_reading_position(cx)
+                .map(|position| saved(key, &position))
+        });
+        let mut parked: Vec<_> = history
+            .positions
+            .iter()
+            .filter(|(key, _)| history.shown.as_ref() != Some(*key))
+            .collect();
+        parked.sort_by_key(|(_, (parked, _))| std::cmp::Reverse(*parked));
+        sanitize_reading_positions(
+            shown
+                .into_iter()
+                .chain(parked.into_iter().map(|(key, (_, p))| saved(key, p))),
+        )
+    }
+
+    /// Parks the reading positions a saved session kept (newest first), so opening any of those
+    /// threads returns to where the reader was, the restored thread included.
+    pub(in crate::app) fn seed_reading_positions(&mut self, saved: &[SavedReadingPosition]) {
+        let history = &mut self.threads.history;
+        for position in saved.iter().rev() {
+            if !position.offset_px.is_finite() {
+                continue;
+            }
+            history.parked += 1;
+            history.positions.insert(
+                (position.environment.clone(), position.thread_id.clone()),
+                (
+                    history.parked,
+                    ReadingPosition {
+                        item: position.item.clone(),
+                        offset: px(position.offset_px),
+                    },
+                ),
+            );
+        }
     }
 
     fn reconcile_history(&mut self, next: Option<&Key>, cx: &Context<'_, Self>) {

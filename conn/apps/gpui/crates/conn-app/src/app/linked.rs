@@ -1589,7 +1589,7 @@ impl ConnApp {
         let primary = self.save_primary_shell(true);
         let linked = self.linked_on_quit();
         let panels = self.thread_panels_on_quit(cx);
-        let session = self.session_state_on_quit();
+        let session = self.session_state_on_quit(cx);
         async move {
             let primary = async move {
                 if let Some(written) = primary {

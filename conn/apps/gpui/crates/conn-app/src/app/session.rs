@@ -1,5 +1,11 @@
 //! Debounced screen-state persistence (`session_state.json`), periodic bundle update checks,
 //! and clean state-flushed restart when the user clicks the subtle "Update ready" header pill.
+//!
+//! Beside the layout, a session keeps the live view: reading positions (`history.rs`), the
+//! sidebar scroll, the composer selection and which surface has the keyboard. None of them is
+//! observed: they are read whenever a snapshot is taken (a debounced save, the restart flush, the
+//! quit hook), so scrolling never writes to disk. Focus needs the window, so it is read where one
+//! is at hand and the last reading is kept.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,11 +13,12 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use conn_state::{PanelSurface, RightPanelTab};
-use gpui_kit::{Context, Task, Window};
+use gpui_kit::{AnyWindowHandle, App, Context, Focusable as _, Task, Window, point, px};
 
 use super::ConnApp;
 use crate::session_state::{
-    SESSION_STATE_VERSION, SavedWindowBounds, SessionState, capture_window_bounds,
+    FocusedSurface, SESSION_STATE_VERSION, SavedSelection, SavedWindowBounds, SessionState,
+    capture_window_bounds, sidebar_scroll_to_save,
 };
 use crate::update_check::{UPDATE_CHECK_INTERVAL, spawn_relaunch_after_exit};
 
@@ -54,6 +61,13 @@ fn drain_session_write_lock() {
         .unwrap_or_else(|e| e.into_inner());
 }
 
+/// The saved sidebar scroll and focus, waiting for the restored thread to show.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct PendingView {
+    sidebar_scroll_y: Option<f32>,
+    focus: Option<FocusedSurface>,
+}
+
 /// Coalesced background saver for `session_state.json`.
 #[derive(Default)]
 pub(super) struct SessionSaves {
@@ -64,18 +78,36 @@ pub(super) struct SessionSaves {
     last_scheduled: Option<SessionState>,
     /// Latest window bounds observed via `observe_window_bounds`.
     pub(super) latest_window: Option<SavedWindowBounds>,
+    /// What had the keyboard when a window was last at hand ([`ConnApp::capture_live_focus`]).
+    latest_focus: Option<FocusedSurface>,
+    /// The loaded session's sidebar scroll and focus until [`ConnApp::apply_restored_view`].
+    pending_view: Option<PendingView>,
+    /// The main window, to read the focus in the quit hook.
+    window: Option<AnyWindowHandle>,
     scheduled: Option<Task<()>>,
     quitting: bool,
 }
 
 impl SessionSaves {
-    pub(super) fn new(path: Option<PathBuf>, loaded: &SessionState) -> Self {
+    pub(super) fn new(
+        path: Option<PathBuf>,
+        loaded: &SessionState,
+        window: Option<AnyWindowHandle>,
+    ) -> Self {
         let initial_window = loaded.window.clone();
+        let pending_view = PendingView {
+            sidebar_scroll_y: loaded.sidebar_scroll_y,
+            focus: loaded.focused_surface,
+        };
+        let has_view = pending_view.sidebar_scroll_y.is_some() || pending_view.focus.is_some();
         Self {
             path,
             last_written: Some(loaded.clone()),
             last_scheduled: Some(loaded.clone()),
             latest_window: initial_window,
+            latest_focus: None,
+            pending_view: has_view.then_some(pending_view),
+            window,
             scheduled: None,
             quitting: false,
         }
@@ -84,7 +116,7 @@ impl SessionSaves {
 
 impl ConnApp {
     /// Builds the current [`SessionState`] snapshot to persist on disk.
-    pub(super) fn current_session_state(&self) -> SessionState {
+    pub(super) fn current_session_state(&self, cx: &App) -> SessionState {
         // Preserve any pending launch-time selection while waiting for the first live server sync
         // so resizing the window before sync completes never clobbers the saved thread id.
         let selected_thread_id = if self.connection.is_some() || self.user_selected_thread {
@@ -138,12 +170,125 @@ impl ConnApp {
             right_panel_tab,
             right_panel_file,
             window: self.session_saves.latest_window.clone(),
+            reading_positions: self.saved_reading_positions(cx),
+            sidebar_scroll_y: self.saved_sidebar_scroll_y(),
+            composer_selection: self.saved_composer_selection(cx),
+            focused_surface: self
+                .session_saves
+                .pending_view
+                .as_ref()
+                .map_or(self.session_saves.latest_focus, |pending| pending.focus),
         }
+    }
+
+    /// The sidebar scroll to save: the restored one until it applies, then the live offset.
+    fn saved_sidebar_scroll_y(&self) -> Option<f32> {
+        if let Some(pending) = &self.session_saves.pending_view {
+            return pending.sidebar_scroll_y;
+        }
+        sidebar_scroll_to_save(f32::from(self.sidebar_tree.scroll().offset().y))
+    }
+
+    /// The shown thread draft's selection, or the restored one still waiting for its draft.
+    fn saved_composer_selection(&self, cx: &App) -> Option<SavedSelection> {
+        let (thread_id, range) = self.chat.read(cx).saved_composer_selection(cx)?;
+        Some(SavedSelection {
+            thread_id,
+            start: range.start,
+            end: range.end,
+        })
+    }
+
+    /// The surface that has the keyboard in `window`, among those a session restores.
+    fn live_focused_surface(&self, window: &Window, cx: &App) -> Option<FocusedSurface> {
+        let terminal = self.right_panel.read(cx).terminal_entity();
+        if terminal.focus_handle(cx).contains_focused(window, cx) {
+            Some(FocusedSurface::Terminal)
+        } else if self.chat.read(cx).spike_input_focused(window, cx) {
+            Some(FocusedSurface::Composer)
+        } else {
+            None
+        }
+    }
+
+    /// Reads what has the keyboard now, for the next snapshot. A restore still waiting keeps
+    /// its saved focus.
+    pub(super) fn capture_live_focus(&mut self, window: &Window, cx: &App) {
+        if self.session_saves.pending_view.is_none() {
+            self.session_saves.latest_focus = self.live_focused_surface(window, cx);
+        }
+    }
+
+    /// Restores the saved sidebar scroll and focus once the startup selection settled and a
+    /// thread shows. A thread the user opened first wins: the saved view is dropped. Runs as the
+    /// root renders, before the sidebar lays out, so the offset is clamped to its real content.
+    pub(super) fn apply_restored_view(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.session_saves.pending_view.is_none() {
+            return;
+        }
+        if self.user_selected_thread {
+            self.session_saves.pending_view = None;
+            return;
+        }
+        // A live shell has synchronized and resolved the saved thread, or the offline fixture
+        // is all there will be. The fixture shown while Orbit may still connect waits.
+        let settled = if self.shell.synchronized {
+            self.pending_restore_thread_id.is_none()
+        } else {
+            self.offline_demo
+        };
+        if !settled || self.layout.selected_thread_id.is_none() {
+            return;
+        }
+        if let Some(view) = self.session_saves.pending_view.take() {
+            self.apply_view_state(view.sidebar_scroll_y, view.focus, window, cx);
+        }
+    }
+
+    /// Scrolls the sidebar to `sidebar_scroll_y` and gives the keyboard to `focus` where it shows.
+    /// Focus moves only inside the window; it never activates the app.
+    pub(super) fn apply_view_state(
+        &mut self,
+        sidebar_scroll_y: Option<f32>,
+        focus: Option<FocusedSurface>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(y) = sidebar_scroll_y.filter(|y| y.is_finite()) {
+            let scroll = self.sidebar_tree.scroll();
+            // The sidebar's next prepaint clamps this to its content.
+            scroll.set_offset(point(scroll.offset().x, px(y.min(0.0))));
+            self.regions.sidebar.update(cx, |_, cx| cx.notify());
+        }
+        let applied = match focus {
+            Some(FocusedSurface::Composer)
+                if self.layout.selected_thread_id.is_some() || self.draft.is_some() =>
+            {
+                self.chat
+                    .update(cx, |chat, cx| chat.focus_composer(window, cx));
+                focus
+            }
+            Some(FocusedSurface::Terminal) if self.terminal_shows() => {
+                let terminal = self.right_panel.read(cx).terminal_entity();
+                terminal.update(cx, |terminal, cx| terminal.focus(window, cx));
+                focus
+            }
+            _ => None,
+        };
+        self.session_saves.latest_focus = applied;
+    }
+
+    /// Whether the terminal is on screen: in the drawer or as the right panel's tab.
+    fn terminal_shows(&self) -> bool {
+        self.terminal_drawer_open
+            || self.layout.right_panel_open
+                && self.layout.right_panel_tab == RightPanelTab::Terminal
     }
 
     /// Records live window bounds changes (move, resize, fullscreen) and schedules a debounced
     /// save so dragging never spams disk.
     pub(super) fn record_window_bounds(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
+        self.capture_live_focus(window, cx);
         let captured = capture_window_bounds(window, cx);
         if self.session_saves.latest_window.as_ref() == Some(&captured) {
             return;
@@ -158,7 +303,7 @@ impl ConnApp {
         if self.session_saves.path.is_none() || self.session_saves.quitting {
             return;
         }
-        let snapshot = self.current_session_state();
+        let snapshot = self.current_session_state(cx);
         if self.session_saves.last_scheduled.as_ref() == Some(&snapshot) {
             return;
         }
@@ -177,7 +322,7 @@ impl ConnApp {
         if self.session_saves.quitting {
             return;
         }
-        let snapshot = self.current_session_state();
+        let snapshot = self.current_session_state(cx);
         if self.session_saves.last_written.as_ref() == Some(&snapshot) {
             return;
         }
@@ -194,18 +339,19 @@ impl ConnApp {
         self.session_saves.last_scheduled = Some(written);
     }
 
-    /// Captures window bounds (if provided) and writes `session_state.json` synchronously right
-    /// now. Used before restarting for an update so the relaunched process sees the exact latest
-    /// screen state.
-    pub(super) fn flush_session_state_now(&mut self, window: Option<&Window>, cx: &gpui_kit::App) {
+    /// Captures window bounds and focus (if a window is provided) and writes
+    /// `session_state.json` synchronously right now. Used before restarting for an update so the
+    /// relaunched process sees the exact latest screen state.
+    pub(super) fn flush_session_state_now(&mut self, window: Option<&Window>, cx: &App) {
         self.session_saves.scheduled = None;
         if let Some(window) = window {
             self.session_saves.latest_window = Some(capture_window_bounds(window, cx));
+            self.capture_live_focus(window, cx);
         }
         let Some(path) = self.session_saves.path.clone() else {
             return;
         };
-        let snapshot = self.current_session_state();
+        let snapshot = self.current_session_state(cx);
         if self.session_saves.last_written.as_ref() == Some(&snapshot) {
             // Ensure any in-flight background write for this snapshot has finished renaming.
             drain_session_write_lock();
@@ -225,13 +371,18 @@ impl ConnApp {
     }
 
     /// Quit hook future that flushes `session_state.json` if it differs from what is on disk.
+    /// The main window is still open while quit hooks run, so the focus is read fresh.
     pub(super) fn session_state_on_quit(
         &mut self,
+        cx: &mut Context<'_, Self>,
     ) -> impl std::future::Future<Output = ()> + use<> {
         self.session_saves.quitting = true;
         self.session_saves.scheduled = None;
+        if let Some(handle) = self.session_saves.window {
+            let _ = handle.update(cx, |_, window, cx| self.capture_live_focus(window, cx));
+        }
         let path = self.session_saves.path.clone();
-        let latest = path.as_ref().map(|_| self.current_session_state());
+        let latest = path.as_ref().map(|_| self.current_session_state(cx));
         let written = self.session_saves.last_written.clone();
         let generation =
             (path.is_some() && written.as_ref() != latest.as_ref()).then(next_session_write_gen);

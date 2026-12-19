@@ -695,7 +695,8 @@ impl ConnApp {
             }
             initial_right_panel_tabs = restored_panel.tabs;
         }
-        let session_saves = session::SessionSaves::new(session_path, &session_state);
+        let session_saves =
+            session::SessionSaves::new(session_path, &session_state, Some(window.window_handle()));
         // The widths the user dragged the panels to last time (`useResizableWidth`).
         let sidebar_state = sidebar_more::SidebarState::load();
         let (saved_sidebar_width, saved_panel_width) = sidebar_state.saved_widths();
@@ -1053,7 +1054,7 @@ impl ConnApp {
         )
         .detach();
 
-        let window_activation_sub = cx.observe_window_activation(window, |app, window, _cx| {
+        let window_activation_sub = cx.observe_window_activation(window, |app, window, cx| {
             if window.is_window_active() {
                 if let Some(away_since) = app.last_deactivated_at.take()
                     && away_since.elapsed() >= std::time::Duration::from_secs(15)
@@ -1062,6 +1063,8 @@ impl ConnApp {
                 }
             } else {
                 app.last_deactivated_at = Some(std::time::Instant::now());
+                // What had the keyboard as the user left, for a quit from elsewhere.
+                app.capture_live_focus(window, cx);
             }
         });
         let window_bounds_sub = cx.observe_window_bounds(window, |app, window, cx| {
@@ -1241,10 +1244,26 @@ impl ConnApp {
             files_subscription: None,
             annotations: Vec::new(),
         };
+        // Before the first `sync_chat`, so the restored thread opens where the reader left it.
+        app.seed_reading_positions(&session_state.reading_positions);
         if let (Some(env), Some(connection)) = (app.server_url.clone(), app.connection.clone()) {
             app.start_engine(&env, connection, cx);
         }
         app.restore_saved_drafts(cx);
+        // The saved thread's cursor waits for its draft to show; another thread never takes it.
+        if let Some(selection) = session_state
+            .composer_selection
+            .as_ref()
+            .filter(|s| session_state.selected_thread_id.as_deref() == Some(s.thread_id.as_str()))
+        {
+            app.chat.update(cx, |chat, cx| {
+                chat.restore_composer_selection(
+                    &selection.thread_id,
+                    selection.start..selection.end,
+                    cx,
+                );
+            });
+        }
         app.restore_thread_panels(cx);
         let preview_handles = app.preview_host.handles();
         app.right_panel.update(cx, |panel, cx| {

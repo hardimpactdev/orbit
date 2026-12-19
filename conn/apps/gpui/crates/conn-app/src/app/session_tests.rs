@@ -9,13 +9,14 @@ use conn_state::{PanelSurface, RightPanelTab, ShellState, ShellStreamItem};
 use conn_theme::Tokens;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, Entity, Point, TestAppContext, WindowBounds,
-    WindowOptions, px, size,
+    AnyWindowHandle, AppContext as _, Bounds, Entity, Point, ScrollDelta, TestAppContext,
+    WindowBounds, WindowOptions, px, size,
 };
 use serde_json::json;
 
 use super::ConnApp;
-use crate::session_state::SessionState;
+use crate::chat::ReadingPosition;
+use crate::session_state::{FocusedSurface, SavedReadingPosition, SavedSelection, SessionState};
 use crate::theme::apply_kit_theme;
 use crate::update_check::AvailableUpdate;
 
@@ -415,5 +416,355 @@ fn update_ready_pill_renders_in_header_only_when_update_is_available(cx: &mut Te
     assert!(
         !has_element_id(cx, window, "header-update-ready"),
         "header-update-ready pill must disappear when available_update becomes None"
+    );
+}
+
+/// A synced shell long enough for the sidebar to scroll: `thread-00` (newest) to `thread-39`.
+fn deliver_many_threads(app: &mut ConnApp, cx: &mut gpui_kit::Context<'_, ConnApp>) {
+    let ids: Vec<String> = (0..40).map(|n| format!("thread-{n:02}")).collect();
+    let stamps: Vec<String> = (0..40)
+        .map(|n| format!("2026-12-17T11:{:02}:00Z", 59 - n))
+        .collect();
+    let threads: Vec<(&str, &str, &str)> = ids
+        .iter()
+        .zip(&stamps)
+        .map(|(id, at)| (id.as_str(), id.as_str(), at.as_str()))
+        .collect();
+    reset_for_live_sync(app);
+    deliver_synced_shell(app, &threads, cx);
+}
+
+/// A timeline tall enough to scroll away from the bottom.
+fn long_thread(id: &str) -> conn_state::ThreadState {
+    use conn_state::{ItemStatus, TimelineEntry};
+    let mut thread = conn_state::ThreadState::new(id.to_owned());
+    thread.synchronized = true;
+    for i in 0..12 {
+        thread.entries.push(TimelineEntry::User {
+            id: format!("u-{i}"),
+            text: format!("Question {i}\n\nwith multiple\nlines of\ncontent to fill viewport"),
+            created_by_agent: false,
+            sender: None,
+            created_at: None,
+            attachments: Vec::new(),
+            is_steer: false,
+            review_comments: Vec::new(),
+            run_id: None,
+        });
+        thread.entries.push(TimelineEntry::Assistant {
+            id: format!("a-{i}"),
+            markdown: format!("Answer {i}\n\nParagraph 1.\n\nParagraph 2.\n\nParagraph 3."),
+            streaming: false,
+            created_at: None,
+            run_id: None,
+            status: ItemStatus::Completed,
+        });
+    }
+    thread
+}
+
+/// Opens a fresh app on `session` and shows `thread`. A restart (`session` saved `thread`)
+/// selects it as the shell syncs; otherwise the user opens it.
+fn restart_on(
+    cx: &mut TestAppContext,
+    session: SessionState,
+    path: PathBuf,
+    thread: &str,
+) -> (AnyWindowHandle, Entity<ConnApp>) {
+    let restored = session.selected_thread_id.as_deref() == Some(thread);
+    let (window, app) = mount_with_session(cx, session, Some(path));
+    let thread = thread.to_owned();
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            deliver_many_threads(app, cx);
+            if !restored {
+                app.select_thread(thread.clone(), cx);
+            }
+            app.set_thread_for_test(thread.clone(), long_thread(&thread), cx);
+        });
+    });
+    render(cx, window);
+    (window, app)
+}
+
+fn render(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+    })
+    .expect("render frames");
+}
+
+fn reading_position(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> Option<ReadingPosition> {
+    cx.read(|cx| app.read(cx).chat.read(cx).reading_position())
+}
+
+fn flush(cx: &mut TestAppContext, window: AnyWindowHandle, app: &Entity<ConnApp>) {
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| app.flush_session_state_now(Some(window), cx));
+    })
+    .expect("flush session state");
+}
+
+#[gpui_kit::test]
+fn restart_returns_to_the_reading_position_and_bottom_clears_it(cx: &mut TestAppContext) {
+    use gpui_kit::point;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("session_state.json");
+
+    // The reader scrolls the active thread up and never switches threads.
+    let (window, app) = restart_on(cx, SessionState::default(), path.clone(), "thread-05");
+    cx.update_window(window, |_, window, cx| {
+        window.scroll(
+            "chat-timeline-scroll",
+            ScrollDelta::Pixels(point(px(0.0), px(400.0))),
+            cx,
+        );
+        window.render_frame(cx);
+    })
+    .expect("scroll up");
+    cx.run_until_parked();
+    let scrolled = reading_position(cx, &app).expect("scrolled away from the bottom");
+    flush(cx, window, &app);
+
+    let mut saved = SessionState::load_from(&path);
+    assert_eq!(saved.selected_thread_id.as_deref(), Some("thread-05"));
+    assert_eq!(
+        saved.reading_positions,
+        vec![SavedReadingPosition {
+            environment: String::new(),
+            thread_id: "thread-05".to_owned(),
+            item: scrolled.item.clone(),
+            offset_px: f32::from(scrolled.offset),
+        }],
+        "the active thread's live position is saved without a thread switch"
+    );
+    // A thread read on an earlier visit is parked; it must outlive the restart too.
+    let parked = SavedReadingPosition {
+        environment: String::new(),
+        thread_id: "thread-09".to_owned(),
+        item: "u-3".to_owned(),
+        offset_px: 6.0,
+    };
+    saved.reading_positions.push(parked.clone());
+
+    let (window, app) = restart_on(cx, saved, path.clone(), "thread-05");
+    assert_eq!(
+        reading_position(cx, &app),
+        Some(scrolled),
+        "the restored thread opens at the saved entry and offset, not the bottom"
+    );
+
+    // Back at the bottom: the saved entry goes, so the next start follows the tail.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.chat.update(cx, |chat, cx| chat.follow_latest(cx));
+        });
+    });
+    render(cx, window);
+    assert_eq!(reading_position(cx, &app), None, "at the bottom");
+    flush(cx, window, &app);
+    let saved = SessionState::load_from(&path);
+    assert_eq!(
+        saved.reading_positions,
+        vec![parked],
+        "the bottom clears the active thread's entry and keeps the parked one"
+    );
+
+    let (_window, app) = restart_on(cx, saved, path, "thread-05");
+    assert_eq!(reading_position(cx, &app), None, "restores to the bottom");
+}
+
+/// "é" and "😀" make byte offsets differ from character offsets.
+const DRAFT: &str = "héllo 😀 wörld";
+
+/// Writes a session whose active thread `thread-05` has [`DRAFT`] with `selection` selected,
+/// the composer focused and the sidebar scrolled. Returns the saved state and sidebar offset.
+fn save_composer_session(
+    cx: &mut TestAppContext,
+    path: &std::path::Path,
+    drafts: &std::path::Path,
+    selection: std::ops::Range<usize>,
+) -> (SessionState, f32) {
+    let (window, app) = mount_with_session(cx, SessionState::default(), Some(path.to_owned()));
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_drafts_path_for_test(drafts.to_owned());
+            deliver_many_threads(app, cx);
+            app.select_thread("thread-05", cx);
+            app.set_thread_for_test("thread-05".to_owned(), long_thread("thread-05"), cx);
+        });
+    });
+    render(cx, window);
+    let chat = cx.read(|cx| app.read(cx).chat.clone());
+    cx.update_window(window, |_, window, cx| {
+        chat.update(cx, |chat, cx| {
+            chat.set_draft_text(DRAFT.to_owned(), window, cx);
+            chat.restore_composer_selection("thread-05", selection.clone(), cx);
+        });
+        window.render_frame(cx);
+    })
+    .expect("type the draft");
+    let max = cx.read(|cx| app.read(cx).sidebar_tree.scroll().max_offset().y);
+    assert!(
+        max > px(100.0),
+        "the sidebar must be able to scroll: {max:?}"
+    );
+    let offset = -f32::from(max) / 2.0;
+    cx.update_window(window, |_, window, cx| {
+        window.scroll(
+            "sidebar-thread-scroll",
+            ScrollDelta::Pixels(gpui_kit::point(px(0.0), px(offset))),
+            cx,
+        );
+        window.render_frame(cx);
+    })
+    .expect("scroll the sidebar");
+    cx.update(|cx| app.update(cx, |app, cx| app.settle_drafts_for_test(cx)));
+    flush(cx, window, &app);
+    let saved = SessionState::load_from(path);
+    (saved, offset)
+}
+
+/// Mounts as a live start does: the fixture shows while Orbit may still connect (and draws a
+/// frame), then the live shell syncs. The saved view waits for that sync instead of applying to
+/// the fixture.
+fn mount_live(
+    cx: &mut TestAppContext,
+    session: SessionState,
+    path: PathBuf,
+    drafts: PathBuf,
+) -> (AnyWindowHandle, Entity<ConnApp>) {
+    crate::live::ORBIT_SYNC_AT_LAUNCH_FOR_TEST.set(true);
+    let (window, app) = mount_with_session(cx, session, Some(path));
+    crate::live::ORBIT_SYNC_AT_LAUNCH_FOR_TEST.set(false);
+    render(cx, window);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            assert!(!app.offline_demo, "the fixture waits for Orbit");
+            app.set_drafts_path_for_test(drafts);
+            app.restore_saved_drafts_for_test(cx);
+            deliver_many_threads(app, cx);
+        });
+    });
+    (window, app)
+}
+
+fn composer_selection(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> std::ops::Range<usize> {
+    cx.read(|cx| {
+        let chat = app.read(cx).chat.read(cx);
+        chat.composer_for_test()
+            .read(cx)
+            .selected_range_for_test(cx)
+    })
+}
+
+fn composer_focused(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    app: &Entity<ConnApp>,
+) -> bool {
+    cx.update_window(window, |_, window, cx| {
+        app.read(cx).chat.read(cx).spike_input_focused(window, cx)
+    })
+    .expect("read focus")
+}
+
+#[gpui_kit::test]
+fn restart_restores_composer_selection_focus_and_sidebar_scroll(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("session_state.json");
+    let drafts = dir.path().join("drafts.json");
+    // "😀" spans bytes 7..11; select "😀 w".
+    let selection = 7..13;
+    let (saved, offset) = save_composer_session(cx, &path, &drafts, selection.clone());
+    assert_eq!(
+        saved.composer_selection,
+        Some(SavedSelection {
+            thread_id: "thread-05".to_owned(),
+            start: 7,
+            end: 13,
+        })
+    );
+    assert_eq!(saved.focused_surface, Some(FocusedSurface::Composer));
+    let saved_scroll = saved.sidebar_scroll_y.expect("sidebar scroll saved");
+    assert!(
+        (saved_scroll - offset).abs() < 0.5,
+        "{saved_scroll} vs {offset}: scrolled down is negative"
+    );
+
+    let (window, app) = mount_live(cx, saved, path.clone(), drafts);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            assert_eq!(app.layout.selected_thread_id.as_deref(), Some("thread-05"));
+            app.set_thread_for_test("thread-05".to_owned(), long_thread("thread-05"), cx);
+        });
+    });
+    render(cx, window);
+    assert_eq!(
+        cx.read(|cx| {
+            let chat = app.read(cx).chat.read(cx);
+            chat.composer_for_test().read(cx).draft_text_for_test(cx)
+        }),
+        DRAFT,
+        "the draft is back"
+    );
+    assert_eq!(
+        composer_selection(cx, &app),
+        selection,
+        "selection restored"
+    );
+    assert!(
+        composer_focused(cx, window, &app),
+        "composer has the keyboard"
+    );
+    let restored = cx.read(|cx| f32::from(app.read(cx).sidebar_tree.scroll().offset().y));
+    assert!(
+        (restored - offset).abs() < 0.5,
+        "sidebar scroll survives the first layout: {restored} vs {offset}"
+    );
+
+    // Saved again before anything moved, the restored state is what is written.
+    flush(cx, window, &app);
+    let again = SessionState::load_from(&path);
+    assert_eq!(
+        again.composer_selection.map(|s| s.start..s.end),
+        Some(selection)
+    );
+    assert_eq!(again.focused_surface, Some(FocusedSurface::Composer));
+}
+
+#[gpui_kit::test]
+fn restored_selection_never_lands_on_another_thread(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("session_state.json");
+    let drafts = dir.path().join("drafts.json");
+    let (mut saved, _) = save_composer_session(cx, &path, &drafts, 1..6);
+    // The saved thread is gone on the next start: the newest thread opens instead.
+    saved.selected_thread_id = Some("thread-deleted".to_owned());
+    if let Some(selection) = &mut saved.composer_selection {
+        selection.thread_id = "thread-deleted".to_owned();
+    }
+
+    let (window, app) = mount_live(cx, saved, path, drafts);
+    render(cx, window);
+    cx.read(|cx| {
+        assert_eq!(
+            app.read(cx).layout.selected_thread_id.as_deref(),
+            Some("thread-00")
+        );
+    });
+    cx.update_window(window, |_, window, cx| {
+        let chat = app.read(cx).chat.clone();
+        chat.update(cx, |chat, cx| {
+            chat.set_draft_text("other thread text".to_owned(), window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .expect("type into the other thread");
+    assert_ne!(
+        composer_selection(cx, &app),
+        1..6,
+        "the other thread keeps its own caret, not the saved selection"
     );
 }
