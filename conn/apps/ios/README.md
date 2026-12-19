@@ -115,10 +115,11 @@ the refusal. A transport error offers Try again. A bare link without a task is `
 opens as an ordinary thread link; iOS never looks a task up from an environment. A newer link, a
 sign-out or an account switch drops an answer still on its way. The session opens only the
 dispositions that may connect (`ConnSession.followAgentLink`, `connectAgentLink`), and a link
-never wakes an Instance: one Orbit lists asleep fails with a message. While the Tasks,
-Pull requests or Panels list is on screen, `OrbitRealtimeFollower` (`SharedRows.swift`) follows
-Orbit's realtime notices. It turns pull request changes into `.orbitPullRequestsChanged` for the
-Pull requests tab and reads the panels again on a profile change.
+never wakes an Instance: one Orbit lists asleep fails with a message. While the Tasks or Panels
+tab is on screen, `OrbitRealtimeFollower` (`SharedRows.swift`) follows Orbit's realtime notices
+and reads the panels again on a profile change. The workspace's tab bar holds Threads, Tasks,
+Panels and Search; the hosted `pull-request-addon` panel is the pull request inbox, and a thread's
+linked pull request still opens the native record (`PullRequestRecordView.swift`).
 
 `ConnTests/PanelBridgeTests` serves panels over real TLS from a test-only Fleet Root CA
 (`ConnTests/Fixtures`). The `Conn` scheme's test pre-action

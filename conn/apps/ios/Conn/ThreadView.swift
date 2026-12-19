@@ -14,7 +14,7 @@ struct ThreadView: View {
     /// task agent's identity it names. The workspace resolves it Hub-first.
     let onOpenLink: (ThreadLink) -> Void
     let onTemplate: (String) -> Void
-    /// Opens a pull request's record, as the Pull requests tab does.
+    /// Opens a pull request's native record (`PullRequestRecord`).
     let onOpenPullRequest: (FfiThreadPullRequest) -> Void
     @State private var setup: FfiWorktreeSetup?
 

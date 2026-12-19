@@ -7,7 +7,6 @@ private enum WorkspaceSelection: Hashable {
 }
 
 enum WorkspaceRoute: Hashable, Codable {
-    case pullRequest(PullRequestRow)
     /// A pull request opened from a thread of a linked environment (`scope`).
     case scopedPullRequest(PullRequestRow, scope: String)
     case thread(String, scope: String)
@@ -33,12 +32,11 @@ struct WorkspaceRootView: View {
     @State private var selectedProjectFilter: String? = nil
     @State private var environmentFilter: String?
     @State private var settledExpanded = false
-    @State private var pullRequests = WorkspacePullRequests()
     @State private var panels = PanelsModel()
     /// Bumped by the Tasks tab's reload button.
     @State private var tasksReload = 0
-    /// Orbit's realtime notices while the Tasks, Pull requests or Panels list is on screen: pull
-    /// request changes reach the Pull requests tab and a profile change reads the panels again.
+    /// Orbit's realtime notices while the Tasks or Panels list is on screen: a profile change
+    /// reads the panels again.
     @State private var realtime: OrbitRealtimeFollower?
     @FocusState private var searchFocused: Bool
 
@@ -81,10 +79,6 @@ struct WorkspaceRootView: View {
             return ("Threads", "\(count) \(count == 1 ? "thread" : "threads")", "inbox.threadCount")
         case .tasks:
             return ("Tasks", nil, "tasks.subtitle")
-        case .pullRequests:
-            let selected = pullRequests.selected(query: listQuery)
-            let running = selected.filter { $0.status == "Checks running" }.count
-            return ("Pull Requests", "\(selected.count) open · \(running) in progress", "pr.subtitle")
         case .panels:
             let count = panels.listed(query: listQuery).count
             return ("Panels", panels.state == .loaded ? "\(count) \(count == 1 ? "panel" : "panels")" : nil, "panels.subtitle")
@@ -107,8 +101,6 @@ struct WorkspaceRootView: View {
                 .accessibilityLabel("Reload tasks")
                 .accessibilityIdentifier("tasks.reload")
             }
-        case .pullRequests:
-            PullRequestFilterMenu(model: pullRequests, searchQuery: listQuery)
         case .panels:
             PanelProjectMenu(model: panels)
         }
@@ -137,9 +129,6 @@ struct WorkspaceRootView: View {
                 Tab("Tasks", systemImage: "checklist", value: WorkspaceSelection.section(.tasks)) {
                     section(.tasks)
                 }
-                Tab("Pull requests", systemImage: "arrow.triangle.pull", value: WorkspaceSelection.section(.pullRequests)) {
-                    section(.pullRequests)
-                }
                 Tab("Panels", systemImage: "square.grid.2x2", value: WorkspaceSelection.section(.panels)) {
                     section(.panels)
                 }
@@ -154,8 +143,6 @@ struct WorkspaceRootView: View {
             .toolbar { rootHeader }
             .navigationDestination(for: WorkspaceRoute.self) { route in
                 switch route {
-                case let .pullRequest(row):
-                    PullRequestRecord(store: store, row: row)
                 case let .scopedPullRequest(row, scope):
                     if let owner = scope.isEmpty ? store : store.linked[scope] {
                         PullRequestRecord(store: owner, row: row)
@@ -229,10 +216,6 @@ struct WorkspaceRootView: View {
         .onChange(of: selectedTab == .panels && navigationPath.isEmpty, initial: true) { _, visible in
             if visible { panels.appear() } else { panels.disappear() }
         }
-        .task(id: selectedTab == .pullRequests && navigationPath.isEmpty ? (store.environmentId ?? "") : nil) {
-            guard selectedTab == .pullRequests, navigationPath.isEmpty else { return }
-            await pullRequests.load(store: store)
-        }
         .onDisappear {
             followRealtime(false)
         }
@@ -296,7 +279,6 @@ struct WorkspaceRootView: View {
                         .frame(maxWidth: .infinity).padding(.vertical, 40)
                         .accessibilityIdentifier("tasks.searchUnavailable")
                 }
-            case .pullRequests: PullRequestsTabView(store: store, searchQuery: query ?? "", model: pullRequests)
             case .panels: PanelsTabView(model: panels, searchQuery: query ?? "")
             }
         }
@@ -379,8 +361,8 @@ struct WorkspaceRootView: View {
         }
     }
 
-    /// Opens a pull request from a thread's details, as the Pull requests tab does; one the
-    /// server has not linked yet (no host) opens in the browser.
+    /// Opens a pull request from a thread's details in the native record; one the server has not
+    /// linked yet (no host) opens in the browser.
     private func openPullRequest(_ pr: FfiThreadPullRequest, projectTitle: String?, scope: String) {
         guard let host = pr.host else {
             if let url = URL(string: pr.url) { UIApplication.shared.open(url) }

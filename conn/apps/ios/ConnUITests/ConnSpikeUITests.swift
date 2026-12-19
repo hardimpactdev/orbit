@@ -3,8 +3,8 @@ import XCTest
 
 @MainActor
 extension XCUIApplication {
-    /// The workspace's native tab bar (`WorkspaceRootView`'s `TabView`): Threads, Tasks, Pull
-    /// requests, Panels and the Search tab. It shows on every root screen, Tasks included, and a
+    /// The workspace's native tab bar (`WorkspaceRootView`'s `TabView`): Threads, Tasks,
+    /// Panels and the Search tab. It shows on every root screen, Tasks included, and a
     /// pushed screen covers it.
     var workspaceTabBar: XCUIElement { tabBars.firstMatch }
 
@@ -140,13 +140,8 @@ final class ConnSpikeUITests: XCTestCase {
             saveScreenshot(named: "tasks\(themeSuffix)", dir: screensDir)
         }
 
-        // 2d. Pull requests tab
-        let prsTab = app.workspaceTab("Pull requests").firstMatch
-        if prsTab.waitForExistence(timeout: 5) {
-            prsTab.tap()
-            RunLoop.current.run(until: Date().addingTimeInterval(0.5))
-            saveScreenshot(named: "prs\(themeSuffix)", dir: screensDir)
-        }
+        // 2d. The retired native Pull requests tab stays gone; the hosted panel replaces it.
+        XCTAssertFalse(app.workspaceTab("Pull requests").exists, "The tab bar must not show a native Pull requests tab")
 
         // Return to Threads tab
         let threadsTab = app.workspaceTab("Threads").firstMatch
@@ -491,8 +486,8 @@ final class ConnSpikeUITests: XCTestCase {
         capture("excerpt")
     }
 
-    /// The native tab bar moves between Threads, Tasks and Pull requests, its Search tab shows the
-    /// search field above the bar, and Back from a result returns to it.
+    /// The native tab bar holds exactly Threads, Tasks, Panels and Search, moves between them, its
+    /// Search tab shows the search field above the bar, and Back from a result returns to it.
     func testWorkspaceTabBar() throws {
         let env = ProcessInfo.processInfo.environment
         guard let gateway = env["CONN_TEST_TASK_GATEWAY"], !gateway.isEmpty else {
@@ -506,11 +501,12 @@ final class ConnSpikeUITests: XCTestCase {
         XCTAssertTrue(tabBar.waitForExistence(timeout: 25))
         let threads = app.workspaceTab("Threads")
         let tasks = app.workspaceTab("Tasks")
-        let pullRequests = app.workspaceTab("Pull requests")
         let panels = app.workspaceTab("Panels")
         let search = app.workspaceTab("Search")
         XCTAssertTrue(threads.wait(for: \.isSelected, toEqual: true, timeout: 5), "a launch opens on Threads")
-        XCTAssertTrue(tasks.isHittable && pullRequests.isHittable && panels.isHittable && search.isHittable)
+        XCTAssertTrue(tasks.isHittable && panels.isHittable && search.isHittable)
+        XCTAssertEqual(tabBar.buttons.allElementsBoundByIndex.map(\.label), ["Threads", "Tasks", "Panels", "Search"])
+        XCTAssertFalse(app.workspaceTab("Pull requests").exists, "the native Pull requests tab is retired")
 
         tasks.tap()
         XCTAssertTrue(tasks.wait(for: \.isSelected, toEqual: true, timeout: 5))
@@ -519,16 +515,16 @@ final class ConnSpikeUITests: XCTestCase {
         XCTAssertTrue(threads.isHittable, "the Tasks panel must leave the tab bar reachable")
         XCTAssertTrue(app.buttons["workspace.settingsButton"].isHittable && app.buttons["inbox.newThreadButton"].isHittable)
 
-        pullRequests.tap()
-        XCTAssertTrue(pullRequests.wait(for: \.isSelected, toEqual: true, timeout: 5))
+        panels.tap()
+        XCTAssertTrue(panels.wait(for: \.isSelected, toEqual: true, timeout: 5))
         search.tap()
         let field = app.textFields["workspace.searchField"]
         XCTAssertTrue(field.waitForExistence(timeout: 5))
-        XCTAssertEqual(field.placeholderValue, "Search pull requests")
+        XCTAssertEqual(field.placeholderValue, "Search panels")
         let cancel = app.buttons["workspace.cancelSearch"]
         cancel.tap()
         XCTAssertTrue(field.waitForNonExistence(timeout: 5))
-        XCTAssertTrue(pullRequests.wait(for: \.isSelected, toEqual: true, timeout: 5))
+        XCTAssertTrue(panels.wait(for: \.isSelected, toEqual: true, timeout: 5))
 
         threads.tap()
         search.tap()
@@ -813,90 +809,8 @@ final class ConnSpikeUITests: XCTestCase {
         XCTAssertFalse(app.nativeTaskRow.exists)
         XCTAssertFalse(app.buttons["tasks.laneMenu"].exists, "the native lane menu is gone")
         capture(app.descendants(matching: .any)["tasks.unavailable"].exists ? "tasks-unavailable" : "tasks")
-        app.workspaceTab("Pull requests").tap()
-        let pr = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'pr.row.'")).firstMatch
-        XCTAssertTrue(pr.waitForExistence(timeout: 40), "The test server should list at least one open pull request")
-        app.buttons["Filter pull requests"].tap()
-        capture("pull-requests-populated-filter")
-        app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Draft ·")).firstMatch.tap()
-        capture("filtered-prs")
-        app.buttons["Filter pull requests"].tap()
-        app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "All ·")).firstMatch.tap()
-        if fixture != nil { XCTAssertTrue(pr.label.contains("25d")) }
-        capture("pull-requests")
-        pr.tap()
-        for section in ["Overview", "Checks", "Timeline", "Code"] {
-            let tab = app.buttons[section]
-            XCTAssertTrue(tab.waitForExistence(timeout: 20))
-            tab.tap()
-            if section == "Timeline" {
-                if fixture != nil { XCTAssertTrue(app.staticTexts["Updated 25d ago"].exists) }
-                let item = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH 'pr.timeline.'")).firstMatch
-                XCTAssertTrue(item.waitForExistence(timeout: 30))
-            }
-            if section == "Checks", env["CONN_TEST_TASK_GATEWAY"] != nil {
-                XCTAssertTrue(app.staticTexts["1m 12s"].waitForExistence(timeout: 8))
-                app.buttons["Filter checks"].tap()
-                capture("pr-detail-checks-filter")
-                app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "All")).firstMatch.tap()
-            }
-            if section != "Code" { capture("pr-" + section) }
-        }
-        let file = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'pr.file.'")).firstMatch
-        XCTAssertTrue(file.waitForExistence(timeout: 30))
-        capture("pr-Files")
-        file.tap()
-        let backToFiles = app.navigationBars.buttons.firstMatch
-        XCTAssertTrue(backToFiles.waitForExistence(timeout: 10))
-        capture("code-diff")
-        let comment = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Comment on line")).firstMatch
-        if env["CONN_TEST_INLINE_FIXTURE"] == "1" {
-            XCTAssertTrue(gateway.hasPrefix("http://127.0.0.1:"))
-            XCTAssertTrue(app.navigationBars["ios-fixture.txt"].exists)
-            XCTAssertTrue(comment.exists)
-        }
-        if comment.exists {
-            comment.tap()
-            XCTAssertTrue(app.buttons["Submit"].exists)
-            XCTAssertFalse(app.buttons["Submit"].isEnabled)
-            capture("inline-comment")
-            if env["CONN_TEST_INLINE_FIXTURE"] == "1" {
-                let field = app.textFields["Comment"]
-                field.tap()
-                field.typeText("Isolated line review")
-                app.buttons["Submit"].tap()
-                XCTAssertTrue(app.staticTexts["Isolated line review"].waitForExistence(timeout: 10))
-                capture("inline-comment-posted")
-            } else {
-                app.buttons["Cancel"].tap()
-            }
-        }
-        backToFiles.tap()
-        app.navigationBars.buttons.firstMatch.tap()
-        if fixture != nil {
-            let running = app.buttons["pr.row.nckrtl/conn.1931"]
-            running.tap()
-            app.buttons["Checks"].tap()
-            XCTAssertTrue(app.staticTexts["4 of 12 checks passed"].waitForExistence(timeout: 10))
-            capture("pr-running-checks")
-            app.buttons["Filter checks"].tap()
-            capture("pr-detail-checks-filter")
-            app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "All")).firstMatch.tap()
-            app.buttons["Code"].tap()
-            let filter = app.buttons["Filter files"]
-            if filter.waitForExistence(timeout: 10) {
-                filter.tap()
-                capture("pr-detail-code-filter")
-                app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Changed")).firstMatch.tap()
-            }
-            app.navigationBars.buttons.firstMatch.tap()
-            try await mode("empty")
-            threads.tap()
-            app.workspaceTab("Pull requests").tap()
-            XCTAssertTrue(app.staticTexts["No pull requests"].waitForExistence(timeout: 12))
-            capture("pull-requests-empty")
-            try await mode("normal")
-        }
+        // The hosted Pull Requests panel replaced the native Pull requests tab and list.
+        XCTAssertFalse(app.workspaceTab("Pull requests").exists, "the native Pull requests tab is retired")
         threads.tap()
         firstThread.tap()
         let expectedTitle = app.navigationBars.firstMatch.identifier
@@ -972,8 +886,7 @@ final class ConnSpikeUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["Not connected"].exists)
         XCTAssertFalse(alert.exists)
         XCTAssertTrue(row.exists)
-        app.workspaceTab("Pull requests").tap()
-        XCTAssertTrue(app.buttons["pr.row.hardimpactdev/hauzer.140"].waitForExistence(timeout: 15))
+        XCTAssertFalse(app.workspaceTab("Pull requests").exists, "the native Pull requests tab is retired")
     }
 
     func testCachedThreadWhileDisconnected() async throws {
@@ -1383,7 +1296,9 @@ final class ConnSpikeUITests: XCTestCase {
             return tap(app, keys)
         }
         if barTap(["workspace.tab.tasks", "Tasks"], swiftX: 0.43) { settle(3); capture("tasks") }
-        if barTap(["workspace.tab.pullRequests", "Pull requests"], swiftX: 0.57) {
+        // The Swift app retired its native Pull requests tab for the hosted panel; only the Expo
+        // reference still has one.
+        if expo, barTap(["Pull requests"], swiftX: 0.57) {
             settle(3)
             capture("prs")
             // PR search: the field and `+`, with no filter menu.
@@ -1446,9 +1361,10 @@ final class ConnSpikeUITests: XCTestCase {
         XCTAssertTrue(tabBar.waitForExistence(timeout: 25))
         let settings = app.buttons["workspace.settingsButton"]
         let newThread = app.buttons["inbox.newThreadButton"]
-        let tabs = ["Threads", "Tasks", "Pull requests", "Panels"].map { app.workspaceTab($0) }
+        let tabs = ["Threads", "Tasks", "Panels"].map { app.workspaceTab($0) }
         let search = app.workspaceTab("Search")
         XCTAssertTrue(settings.waitForExistence(timeout: 5) && newThread.exists)
+        XCTAssertEqual(tabBar.buttons.allElementsBoundByIndex.map(\.label), ["Threads", "Tasks", "Panels", "Search"])
 
         func capture(_ name: String) {
             let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
@@ -1478,7 +1394,7 @@ final class ConnSpikeUITests: XCTestCase {
 
         for appearance in ["light", "dark"] {
             XCUIDevice.shared.appearance = appearance == "dark" ? .dark : .light
-            for (name, tab) in zip(["threads", "tasks", "pullRequests", "panels"], tabs) {
+            for (name, tab) in zip(["threads", "tasks", "panels"], tabs) {
                 tab.tap()
                 XCTAssertTrue(tab.wait(for: \.isSelected, toEqual: true, timeout: 5))
                 RunLoop.current.run(until: Date().addingTimeInterval(1))
@@ -1490,7 +1406,7 @@ final class ConnSpikeUITests: XCTestCase {
             RunLoop.current.run(until: Date().addingTimeInterval(1))
             capture(appearance + "-tab-search")
             app.buttons["workspace.cancelSearch"].tap()
-            XCTAssertTrue(tabs[3].wait(for: \.isSelected, toEqual: true, timeout: 5))
+            XCTAssertTrue(tabs[2].wait(for: \.isSelected, toEqual: true, timeout: 5))
             tabs[0].tap()
         }
 

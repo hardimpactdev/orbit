@@ -25,7 +25,8 @@ func expect<T: Equatable>(_ actual: T, _ expected: T, _ name: String) {
 expect(WorkspaceStartup.initialTab(arguments: []), .threads, "no arguments")
 expect(WorkspaceStartup.initialTab(arguments: ["Conn", "--reset-session"]), .threads, "unrelated arguments")
 expect(WorkspaceStartup.initialTab(arguments: ["--test-selected-tab=tasks"]), .tasks, "test tab tasks")
-expect(WorkspaceStartup.initialTab(arguments: ["--test-selected-tab=pullRequests"]), .pullRequests, "test tab pullRequests")
+expect(WorkspaceStartup.initialTab(arguments: ["--test-selected-tab=panels"]), .panels, "test tab panels")
+expect(WorkspaceStartup.initialTab(arguments: ["--test-selected-tab=pullRequests"]), .threads, "retired pull requests tab")
 expect(WorkspaceStartup.initialTab(arguments: ["--test-selected-tab=bogus"]), .threads, "unknown test tab")
 expect(WorkspaceStartup.initialTab(arguments: ["--test-selected-tab="]), .threads, "empty test tab")
 expect(WorkspaceStartup.initialTab(arguments: ["--test-selected-tab=panels", "--test-selected-tab=tasks"]), .tasks, "last test tab wins")
@@ -44,9 +45,10 @@ expect(WorkspaceStartup.restoredPath(Route.panel("other"), panelId: \.panelId), 
 expect(WorkspaceStartup.restoredPath(Route.thread("t1"), panelId: \.panelId), [.thread("t1")], "thread route")
 expect(WorkspaceStartup.restoredPath(Route?.none, panelId: \.panelId), [], "no route")
 
-// Search placeholders follow the tab.
+// The tab bar holds Threads, Tasks and Panels (Search is its own tab); placeholders follow the tab.
+expect(WorkspaceTab.allCases, [.threads, .tasks, .panels], "tabs")
 expect(WorkspaceTab.allCases.map(\.searchPlaceholder),
-       ["Search threads", "Search tasks", "Search pull requests", "Search panels"], "placeholders")
+       ["Search threads", "Search tasks", "Search panels"], "placeholders")
 
 if failures.isEmpty {
     print("workspace-startup-check: ok")
