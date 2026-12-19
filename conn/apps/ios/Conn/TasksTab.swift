@@ -256,7 +256,8 @@ struct TasksTabView: View {
             .accessibilityElement(children: .combine)
             .accessibilityIdentifier("tasks.error")
         case let .loaded(list):
-            let projects = Dictionary(list.tasks.map { ($0.id, $0.project.name) }, uniquingKeysWith: { first, _ in first })
+            let projects = Dictionary(list.tasks.map { ($0.id, ProjectIdentity.hub(name: $0.project.name, slug: $0.project.slug)) },
+                                      uniquingKeysWith: { first, _ in first })
             if let emptyText = view.emptyText {
                 Text(emptyText)
                     .font(.system(size: 16))
@@ -269,7 +270,7 @@ struct TasksTabView: View {
             } else {
                 ForEach(view.rows, id: \.id) { row in
                     NavigationLink(value: WorkspaceRoute.task(row.id)) {
-                        TaskRowView(row: row, project: projects[row.id])
+                        TaskRowView(row: row, project: projects[row.id] ?? .general)
                     }
                     .buttonStyle(.plain)
                 }
@@ -299,7 +300,7 @@ struct TaskLaneMenuItems: View {
 /// then Hub's own facts: lifecycle, attention, Instance power, setup, Station and the actions Hub allows.
 struct TaskRowView: View {
     let row: FfiPhoneTaskRow
-    let project: String?
+    let project: ProjectIdentity
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
@@ -507,7 +508,7 @@ enum TaskAuthorityText {
 /// The lab's `ProjectListRow`, shared by Tasks and Pull requests: inset 8, padding 12/8/12/4, the
 /// project favicon (status dot on its corner) and title on line 1, 13/17 details under the title.
 struct ProjectListRow<Trailing: View, Meta: View>: View {
-    let project: String?
+    let project: ProjectIdentity
     let status: ProjectListStatus
     let title: String
     var titleWeight: Font.Weight = .medium
@@ -522,12 +523,12 @@ struct ProjectListRow<Trailing: View, Meta: View>: View {
             HStack(alignment: .center, spacing: 12) {
                 switch status {
                 case let .dot(state):
-                    ProjectFaviconView(title: project, size: 20)
+                    ProjectFaviconView(identity: project, size: 20)
                         .overlay(alignment: .topTrailing) {
                             StatusDot(state: state).offset(x: 4, y: -4)
                         }
                 case let .badge(badge):
-                    ProjectFaviconView(title: project, size: 20).rowStatusBadge(badge)
+                    ProjectFaviconView(identity: project, size: 20).rowStatusBadge(badge)
                 }
                 Text(title)
                     .font(.system(size: 16, weight: titleWeight))

@@ -246,6 +246,9 @@ pub(crate) enum RightPanelEvent {
     },
     /// The Tasks panel's agent page closed.
     CloseTaskAgent,
+    /// A panel's place waits for, or lacks, its profile registration and the user pressed Retry:
+    /// the shell reads the Orbit profile again.
+    RetryPanelRegistration,
     /// A page asked Mission Control's Fleet to show an Instance (`openFleetInstance`) and the
     /// panel already selected it. The shell shows the Mission Control tab and nothing else: no
     /// connect, wake or Hub change.
@@ -470,6 +473,8 @@ pub struct RightPanel {
     selected_task_id: Option<i64>,
     /// Pending task id not yet sent to a mounted `tasks-addon` host.
     pending_open_task_id: Option<i64>,
+    /// Keyboard focus of the Retry a panel's place offers while it awaits its registration.
+    registration_retry_focus: gpui_kit::FocusHandle,
     /// Mission Control's shown section. Fleet hides the Work page without dropping it.
     mission_control_section: MissionControlSection,
     /// The native Fleet view's Hub inventory.
@@ -716,6 +721,7 @@ impl RightPanel {
             task_agent_overlay: None,
             selected_task_id: None,
             pending_open_task_id: None,
+            registration_retry_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             mission_control_section: MissionControlSection::default(),
             mission_control_fleet: MissionControlFleet::default(),
             fleet_selected_instance: None,
@@ -3673,6 +3679,7 @@ impl Render for RightPanel {
                     None => self.missing_addon_state(
                         addons::API_CLIENT_ADDON_ID,
                         "The API panel add-on is not installed.",
+                        cx,
                     ),
                 }
             }
@@ -3689,6 +3696,7 @@ impl Render for RightPanel {
                 None => self.missing_addon_state(
                     addons::MCP_ADDON_ID,
                     "The MCP panel add-on is not installed.",
+                    cx,
                 ),
             },
             RightPanelTab::Tasks => self.render_tasks_surface(window, cx),
@@ -3699,6 +3707,7 @@ impl Render for RightPanel {
                     None => self.missing_addon_state(
                         addons::LINKED_ITEMS_ADDON_ID,
                         "The Linked items panel add-on is not installed.",
+                        cx,
                     ),
                 }
             }
@@ -3715,6 +3724,7 @@ impl Render for RightPanel {
                         None => self.missing_addon_state(
                             &id,
                             format!("Add-on panel \"{id}\" is not installed."),
+                            cx,
                         ),
                     }
                 }
@@ -4155,6 +4165,7 @@ impl RightPanel {
             None => self.missing_addon_state(
                 addons::TASKS_ADDON_ID,
                 "The Tasks panel add-on is not installed.",
+                cx,
             ),
         }
     }
@@ -4180,26 +4191,50 @@ impl RightPanel {
                 } else {
                     "The Pull request panel add-on is not installed."
                 },
+                cx,
             ),
         }
     }
 
     /// What a web panel's place shows without a page: why the profile left it without one
-    /// (not loaded yet, a configuration error, turned off), else `missing`.
+    /// (not loaded yet, not registered, a configuration error, turned off), else `missing`. A
+    /// place that awaits its registration offers a Retry that reads the profile again.
     fn missing_addon_state(
         &self,
         id: &str,
         missing: impl Into<gpui_kit::SharedString>,
+        cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let reason = self
-            .addons
-            .iter()
-            .find(|addon| addon.manifest.id == id)
-            .and_then(addons::PanelAddon::unavailable_reason);
+        let addon = self.addons.iter().find(|addon| addon.manifest.id == id);
+        let reason = addon.and_then(addons::PanelAddon::unavailable_reason);
         let message: gpui_kit::SharedString = match reason {
             Some(reason) => reason.into(),
             None => missing.into(),
         };
+        if addon.is_some_and(addons::PanelAddon::awaits_registration) {
+            let name = addon.map_or(id, |addon| addon.manifest.name.as_str());
+            return div()
+                .relative()
+                .size_full()
+                .child(conn_panel_browser::load_error_view::render_load_error(
+                    conn_panel_browser::load_error_view::LoadErrorIds {
+                        view: format!("panel.unavailable.{id}").into(),
+                        view_ax: format!("panel.unavailable.{id}").into(),
+                        view_label: format!("{name} is unavailable").into(),
+                        retry: format!("panel-unavailable-retry-{id}").into(),
+                        retry_ax: format!("panel.unavailable.{id}.retry").into(),
+                    },
+                    conn_panel_browser::load_error_view::LoadErrorText {
+                        message: message.to_string(),
+                        detail: "Waiting for the Hub panel registry".to_owned(),
+                        address: None,
+                    },
+                    &self.registration_retry_focus,
+                    &self.tokens,
+                    cx.listener(|_, _, _, cx| cx.emit(RightPanelEvent::RetryPanelRegistration)),
+                ))
+                .into_any_element();
+        }
         div()
             .id(gpui_kit::SharedString::from(format!(
                 "panel.unavailable.{id}"

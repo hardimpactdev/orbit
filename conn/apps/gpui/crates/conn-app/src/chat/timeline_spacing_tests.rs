@@ -337,6 +337,7 @@ fn block_name(items: &[VirtualItem], index: usize, chat: &super::ChatView) -> St
         }
         .to_owned(),
         VirtualItem::Approval { .. } => "approval".to_owned(),
+        VirtualItem::BriefProposal { .. } => "brief proposal".to_owned(),
         VirtualItem::Notice { row_idx } => match &rows[*row_idx].entry {
             TimelineEntry::Notice {
                 level: NoticeLevel::Warning,
