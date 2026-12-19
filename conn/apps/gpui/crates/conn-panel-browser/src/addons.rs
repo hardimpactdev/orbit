@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-pub use conn_desktop::orbit::panels::{is_loopback_url, is_valid_panel_url};
+pub use conn_desktop::orbit::panels::{is_loopback_url, is_valid_panel_url, panel_url_origin};
 use conn_desktop::orbit::profile::{PanelDriver, ProfilePanelRow, ProfilePanelsSection};
 use conn_desktop::orbit::{OrbitPanelDescriptor, OrbitPanelPlatform};
 use serde::{Deserialize, Serialize};

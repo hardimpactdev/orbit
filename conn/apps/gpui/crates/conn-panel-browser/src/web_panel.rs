@@ -1360,6 +1360,11 @@ impl WebPanelHost {
             .map(|(bridge, url)| (url, bridge.token()));
         let (target_url, attach_bridge_credentials) = config.resolve_target_url(bridge_parts);
         let config_bridge_origin = config.credential_origin(bridge_url_owned.as_deref());
+        // The page reaches its exact mounted origin and its own bridge, and nothing else: Chromium
+        // refuses every other request before it leaves.
+        let network_policy: Arc<dyn conn_web::RequestPolicy> = Arc::new(
+            PanelNetworkPolicy::for_panel(&config, bridge_url_owned.as_deref()),
+        );
         let ax_id = format!("web-panel-{}", config.id);
         let panel_id = config.id.clone();
         let annotator_id = format!("web-panel.{}.{}", config.id, cx.entity_id().as_u64());
@@ -1400,8 +1405,10 @@ impl WebPanelHost {
                     bridge.as_ref().map(WebBridge::token),
                 ),
             );
-            // The panel never leaves the origin it was made with, whatever it clicks or follows.
+            // The panel never leaves the origin it was made with, whatever it clicks or follows,
+            // and its page loads nothing beyond that origin and its bridge.
             surface.set_navigation_origin(expected_origin);
+            surface.set_request_policy(network_policy);
             surface.set_console_prefix(webmcp_console_prefix);
             surface.set_document_start_script(move |url| {
                 let origin = bootstrap_origin.as_deref()?;
@@ -2441,6 +2448,10 @@ impl Render for WebPanelHost {
     }
 }
 
+#[path = "web_panel_network_policy.rs"]
+pub mod network_policy;
+pub use network_policy::{PanelNetworkPolicy, PanelRequestKind};
+
 #[cfg(all(test, feature = "panel-api", feature = "panel-web-toolbar"))]
 #[path = "web_panel_requests_tests.rs"]
 mod requests_toolbar_tests;
@@ -2466,7 +2477,7 @@ mod tests {
         let mut ctx = crate::shots::context();
         let tokens = crate::shots::tokens_for("dark-ocean");
         ctx.update(|cx| {
-            cx.set_global(TestViewOpener(Rc::new(move |profile| {
+            cx.set_global(TestViewOpener(Rc::new(move |profile, _| {
                 recorder.borrow_mut().push(profile.clone());
                 Err(WebError::Profile("the disk is read-only".to_owned()))
             })));
@@ -2546,7 +2557,7 @@ mod tests {
         let mut ctx = crate::shots::context();
         let tokens = crate::shots::tokens_for("dark-ocean");
         ctx.update(|cx| {
-            cx.set_global(TestViewOpener(Rc::new(|_| {
+            cx.set_global(TestViewOpener(Rc::new(|_, _| {
                 Err(WebError::Profile("the disk is read-only".to_owned()))
             })));
         });
@@ -2620,6 +2631,99 @@ mod tests {
             assert_eq!(host.pending_tool_calls_for_test(), 0);
             assert_eq!(host.take_deliveries_for_test(), Vec::<&str>::new());
         });
+    }
+
+    /// A web panel's view is asked for with the panel's own network policy, from its first
+    /// request: its exact mounted origin, and nothing at another loopback port or host. Every other
+    /// surface (an embedded document here; Browser tabs make their views without a surface) is
+    /// asked for with no policy at all, so its page loads as it always did.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_panel_view_is_made_with_the_panel_network_policy() {
+        use crate::isolated_surface::{IsolatedSurface, SurfaceRequestPolicy, TestViewOpener};
+        use conn_web::{RequestKind, WebError};
+        use gpui_kit::test::TestWindowExt as _;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let asked = Rc::new(RefCell::new(Vec::<SurfaceRequestPolicy>::new()));
+        let recorder = asked.clone();
+        let mut ctx = crate::shots::context();
+        let tokens = crate::shots::tokens_for("dark-ocean");
+        ctx.update(|cx| {
+            cx.set_global(TestViewOpener(Rc::new(move |_, policy| {
+                recorder.borrow_mut().push(policy.clone());
+                Err(WebError::Profile("stand-in".to_owned()))
+            })));
+        });
+        let host_tokens = tokens.clone();
+        let (window, _host) =
+            crate::shots::open(&mut ctx, &tokens, (480.0, 320.0), move |w, cx| {
+                let config = WebPanelConfig {
+                    id: "probe".to_owned(),
+                    label: "Probe".to_owned(),
+                    external_url: Some("http://127.0.0.1:5199/app".to_owned()),
+                    is_preview_route: false,
+                    static_root: None,
+                    capabilities: Vec::new(),
+                    registered_origins: HashSet::new(),
+                    requests_store: None,
+                    orbit_route: None,
+                };
+                WebPanelHost::new(
+                    config,
+                    host_tokens,
+                    WebPanelContext::default(),
+                    conn_ui::chrome::CardClip::default(),
+                    w,
+                    cx,
+                )
+            });
+        for _ in 0..3 {
+            ctx.update_window(window, |_, w, cx| w.render_frame(cx))
+                .expect("render");
+        }
+        let panel = asked
+            .borrow()
+            .first()
+            .cloned()
+            .expect("the panel asked for a view")
+            .expect("the panel view carries a policy");
+        assert!(panel.allows(RequestKind::Navigation, "http://127.0.0.1:5199/route"));
+        assert!(panel.allows(RequestKind::Subresource, "http://127.0.0.1:5199/a.js"));
+        for (kind, url) in [
+            (RequestKind::Fetch, "http://127.0.0.1:5200/api"),
+            (RequestKind::Subresource, "https://cdn.example.test/a.js"),
+            (RequestKind::WebSocket, "ws://127.0.0.1:5200/"),
+            (RequestKind::Navigation, "http://localhost:5199/"),
+            (RequestKind::Popup, "http://127.0.0.1:5199/"),
+        ] {
+            assert!(!panel.allows(kind, url), "{kind:?} {url}");
+        }
+
+        asked.borrow_mut().clear();
+        let doc_tokens = tokens.clone();
+        let (doc_window, _doc) =
+            crate::shots::open(&mut ctx, &tokens, (480.0, 320.0), move |w, cx| {
+                IsolatedSurface::new(
+                    |_| "<!doctype html><p>doc</p>".to_owned(),
+                    "doc",
+                    "Doc",
+                    doc_tokens,
+                    w,
+                    cx,
+                )
+            });
+        for _ in 0..3 {
+            ctx.update_window(doc_window, |_, w, cx| w.render_frame(cx))
+                .expect("render");
+        }
+        let asked = asked.borrow();
+        assert!(!asked.is_empty(), "the document asked for a view");
+        assert!(
+            asked.iter().all(Option::is_none),
+            "a surface that is not a panel is never held to a policy"
+        );
     }
 
     #[test]

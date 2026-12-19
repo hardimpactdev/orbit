@@ -3104,4 +3104,48 @@ mod tests {
         }
         assert!(!origin_served(Some(own), None));
     }
+
+    /// The panel network policy admits exactly the origin a started bridge serves and the bridge's
+    /// own loopback origin: the page's network allowlist and the bridge's `Origin` rule agree, and
+    /// neither admits another loopback port.
+    #[test]
+    fn the_panel_network_policy_matches_the_bridge_origin_and_its_mounted_origin() {
+        use super::super::web_panel::{PanelNetworkPolicy, PanelRequestKind, WebPanelConfig};
+
+        let hosted = WebPanelConfig {
+            id: "fleet-tools".to_owned(),
+            label: "Fleet tools".to_owned(),
+            external_url: Some("https://fleet-tools.example.test:8443/app".to_owned()),
+            is_preview_route: false,
+            static_root: None,
+            capabilities: vec![CAPABILITY_API_SEND.to_owned()],
+            registered_origins: HashSet::from(["https://fleet-tools.example.test:8443".to_owned()]),
+            requests_store: None,
+            orbit_route: None,
+        };
+        let mut bundled = hosted.clone();
+        bundled.external_url = None;
+        bundled.registered_origins.clear();
+        bundled.static_root = Some(StaticAddonRoot {
+            root_dir: std::path::PathBuf::from("/tmp/fleet-tools"),
+            entry_rel_path: "index.html".to_owned(),
+        });
+        for config in [hosted, bundled] {
+            let bridge_config = config.bridge_config();
+            let bridge = WebBridge::start_with_config(bridge_config.clone()).expect("bridge");
+            let served = mounted_origin(&bridge_config.allowed_origins, &bridge.url());
+            let policy = PanelNetworkPolicy::for_panel(&config, Some(&bridge.url()));
+            assert_eq!(policy.bridge_origin(), Some(bridge.url().as_str()));
+            assert_eq!(policy.mounted_origin(), served.as_deref());
+            let mounted = policy.mounted_origin().expect("a mounted origin");
+            assert!(origin_served(Some(mounted), served.as_deref()));
+            assert!(policy.allows(
+                PanelRequestKind::Fetch,
+                &format!("{}/api/send", bridge.url())
+            ));
+            let other_port = format!("http://127.0.0.1:{}", bridge.port.wrapping_add(1));
+            assert!(!policy.allows(PanelRequestKind::Fetch, &format!("{other_port}/api/send")));
+            assert!(!origin_served(Some(&other_port), served.as_deref()));
+        }
+    }
 }
