@@ -20,6 +20,7 @@ pub mod link_sync;
 pub mod listing;
 pub mod merge_message;
 pub mod normalize;
+pub mod revision;
 pub mod run_action;
 mod stack;
 #[cfg(test)]
