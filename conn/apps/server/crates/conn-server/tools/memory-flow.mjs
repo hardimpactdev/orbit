@@ -14,6 +14,7 @@ import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
+import { projectIdFor } from "../../../tools/project-id.mjs";
 import { gitEnv, sealedEnv } from "../../../tools/sealed-env.mjs";
 
 import { rpcWorkload } from "../../../tools/bench/workload.mjs";
@@ -141,7 +142,6 @@ try {
   await sleep(5000);
   sample("just started", server.pid);
 
-  cli("project", "add", workspace, "--title", "Workspace");
   // The server prints no pairing URL; both loads use a CLI session.
   const token = cli("auth", "session", "issue", "--label", "Memory", "--token-only");
   const bearer = { authorization: `Bearer ${token}` };
@@ -198,21 +198,21 @@ try {
     if (reply.result?.isError !== false) throw new Error(`${name}: ${JSON.stringify(reply)}`);
     return reply.result.structuredContent;
   };
-  const projects = await tool("conn_project_list", {});
-  const project = projects.projects.find((p) => p.workspaceRoot === NodeFS.realpathSync(workspace));
+  // Each thread binds the workspace folder: no project row (7D-8d).
+  const folderPath = NodeFS.realpathSync(workspace);
   const threads = [];
   for (let n = 1; n <= turns; n++) {
     const index = (n - 1) % threadCount;
     let run;
     if (threads[index] === undefined) {
       run = await tool("conn_thread_launch", {
-        projectId: project.id,
+        projectId: projectIdFor(folderPath),
         title: `Memory ${index + 1}`,
         message: `Turn ${n}`,
         modelSelection: recorded ? { instanceId: "codex", model: "gpt-6-luna" } : { instanceId: "claudeAgent", model: "claude-haiku-5-5" },
         runtimeMode: "full-access",
         interactionMode: "default",
-        workspaceStrategy: { type: "root" },
+        workspaceStrategy: { type: "existing_folder", folderPath },
         clientRequestId: `memory-${index}`,
       });
       threads[index] = run.threadId;

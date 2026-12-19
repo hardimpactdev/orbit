@@ -1843,7 +1843,7 @@ mod tests {
         );
     }
 
-    /// A Conn whose one project is stored at the real path macOS gives `/srv/workspace` (`/etc/synthetic.conf`).
+    /// A Conn that launches the task thread only on the real path macOS gives `/srv/workspace` (`/etc/synthetic.conf`).
     async fn mock_conn(
         headers: axum::http::HeaderMap,
         axum::Json(request): axum::Json<Value>,
@@ -1865,12 +1865,13 @@ mod tests {
                     "models": [{"id": "gpt"}]
                 }]
             }),
-            Some("conn_project_list") => json!({
-                "projects": [{"id": "project-1", "workspaceRoot": "/Users/Shared/srv/workspace"}],
-                "nextCursor": null
-            }),
             Some("conn_thread_launch") => {
-                assert_eq!(request["params"]["arguments"]["projectId"], "project-1");
+                let arguments = &request["params"]["arguments"];
+                assert_eq!(arguments["projectId"], "project:50f7c518676ca542");
+                assert_eq!(
+                    arguments["workspaceStrategy"],
+                    json!({"type": "existing_folder", "folderPath": "/Users/Shared/srv/workspace"})
+                );
                 // A current Conn Server: it checked the selection and saved it without `exact`.
                 json!({
                     "threadId": "thread-1",
@@ -1910,7 +1911,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_mac_relay_finds_the_project_conn_stores_at_the_canonical_workspace() {
+    async fn the_mac_relay_launches_on_the_canonical_workspace_conn_sees() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let conn = ConnAt(format!("http://{}", listener.local_addr().unwrap()));
         let server = tokio::spawn(async move {
@@ -1935,12 +1936,8 @@ mod tests {
             prompt: "Do it".into(),
         };
 
-        let mac = Relay::new(ConnAt(conn.0.clone()), vmpal::GUEST_CONN_WORKSPACE_ROOT).unwrap();
+        let mac = Relay::new(conn, vmpal::GUEST_CONN_WORKSPACE_ROOT).unwrap();
         assert_eq!(mac.task_turn(turn()).await.unwrap().thread_id, "thread-1");
-        // The guest path the commands use is not what Conn stores.
-        let linux = Relay::new(conn, vmpal::GUEST_WORKSPACE).unwrap();
-        let error = linux.task_turn(turn()).await.unwrap_err();
-        assert!(error.starts_with("conn.project_missing"), "{error}");
         server.abort();
     }
 

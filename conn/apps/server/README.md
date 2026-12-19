@@ -20,11 +20,12 @@ were generated from `packages/contracts` until the generators were removed; see
 ```sh
 cargo build --release
 ./target/release/conn-server serve --host 127.0.0.1 --port 3773 --base-dir /tmp/conn-home
-./target/release/conn-server --state-dir /tmp/conn-state --project ~/code/my-repo   # short form
+./target/release/conn-server --state-dir /tmp/conn-state ~/code/my-repo   # short form: the folder is a project
 ```
 
 The command line follows the T3 server's (`t3 serve`, `t3 pair`, `t3 auth …`,
-`t3 project add`, `t3 thread list|start|send|show`); [`crates/conn-server/DROP-IN.md`](crates/conn-server/DROP-IN.md) lists what
+`t3 thread list|start|send|show`). `project add` and `--project` are gone (7D-8d): a thread
+binds its folder with no project row, and clients add projects over `projects.mutate`; [`crates/conn-server/DROP-IN.md`](crates/conn-server/DROP-IN.md) lists what
 Orbit and Conn desktop run and what the Conn Server does with it. `conn-server --help` prints
 every command.
 
@@ -33,7 +34,7 @@ every command.
 | `--host`, `--port` (`T3CODE_HOST`, `_PORT`) | `127.0.0.1`, first free from 3773                      | Listen address; `--listen <host:port>` sets both                   |
 | `--base-dir` (`T3CODE_HOME`)                | `~/.t3`                                                | T3 home; state lives in `<home>/userdata`, shared with T3's format |
 | `--state-dir`                               | `<home>/userdata`                                      | The state directory itself (`$CONN_SERVER_HOME` still works)       |
-| `--project <dir>` (repeatable)              | the current folder in the short form; none with `serve` | Folders offered as projects, plus `projects.json` (`project add`)  |
+| `<dir>`, `--auto-bootstrap-project-from-cwd` | the current folder in the short form; none with `serve` | The served folder, offered as a project                            |
 | `--label <name>`                            | the host name                                          | Environment label in clients                                       |
 | `--mode desktop`, `--bootstrap-fd <fd>`     | web                                                    | Conn desktop's start: reads its bootstrap line, accepts its token  |
 
@@ -81,7 +82,7 @@ CI runs the same two groups (the monorepo root's `.github/workflows/conn-server-
 | Sealed run          | `node tools/sealed-run-check.mjs` | A hand run of `cargo test` is sealed, the way out works, and the runner order holds |
 | Release build       | `cargo build --release --workspace --bins --examples --features fake-provider`                                                  | The binaries and every example build, the audit kit's included                                       |
 | Capabilities        | `node crates/conn-server/tools/capabilities-check.mjs target/release/conn-server` | A capability is advertised if and only if what it promises is registered; every contract flag has a row in `capabilities.json` |
-| Orbit flow          | `node crates/conn-server/tools/orbit-flow.mjs target/release/examples/replay_server`                                            | Orbit's container flow: start, project add, session issue, launch over `/mcp`, revoke, clean stop; then its task-turn path: the model check on the written `model-manifest.json`, `t3 thread` start, list, show, send, a turn that asks, and `t3_copy_rpc.mjs`'s read and interrupt   |
+| Orbit flow          | `node crates/conn-server/tools/orbit-flow.mjs target/release/examples/replay_server`                                            | Orbit's container flow: start, session issue, a launch on the bound folder over `/mcp` with no project row, revoke, clean stop; then its task-turn path: `conn_project_create`, the model check on the written `model-manifest.json`, `t3 thread` start, list, show, send, a turn that asks, and `t3_copy_rpc.mjs`'s read and interrupt   |
 | Instances flow      | `node crates/conn-server/tools/instances-flow.mjs target/release/conn-server` (skipped without `npm ci` in `helpers/sdk-host`)  | Claude and Codex instances from `providerInstances` written before start: a turn on each starts its stub with its settings; a change and a removal through `server.updateSettings` apply to the next session; disabled instances refused and listed disabled |
 | Canary (last)       | `node tools/canary.mjs verify` (set up before the first check) | No check read a decoy file of the home, changed the home, let a marker variable or file reach any output or written file, ran a provider or host CLI, or connected outside loopback; no passwd home lookup in our code |
 

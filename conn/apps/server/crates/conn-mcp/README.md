@@ -354,8 +354,7 @@ From Orbit `origin/main` at `77f6bf5c22` (read by ref; the local checkout is old
 - **HTTP** — `GET /.well-known/t3/environment` (readiness, 30 × 1 s, `instance-container-phase.yml:866`;
   `HttpT3ServerClient.php:56`); `GET /api/auth/session` (`:72`, `instance-container-phase.yml:922`);
   `POST /api/auth/clients/revoke` and `/api/auth/pairing-links/revoke` (`workflow-operation-conn-pairing-revoke.yaml:148,197`).
-- **CLI** — `t3 project add /srv/workspace --title <t>` (stdout: the project id only,
-  `instance-container-phase.yml:893`); `t3 auth session issue --label "Orbit Gateway"|"Orbit Swamp"
+- **CLI** — `t3 auth session issue --label "Orbit Gateway"|"Orbit Swamp"
   --token-only` (stdout: the token only, `:917`).
 - **Start** — `t3 serve --host=0.0.0.0 --port=3773 --no-browser` as `agent`, state in
   `~/.t3/userdata`, `settings.json` merged with `linkedEnvironmentsEnabled: true`

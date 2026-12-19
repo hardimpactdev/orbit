@@ -162,7 +162,7 @@ fn mutate(tx: &mut Tx<'_>, input: &Value) -> ProjectResult<(Value, Vec<Effect>)>
         Some("project.update") => {
             let Some(mut project) = tx.project(&project_id)? else {
                 return Err(ProjectFailure::tagged(
-                    "ProjectNotFoundError",
+                    "ProjectInvalidError",
                     format!("Project {project_id} does not exist."),
                 ));
             };
@@ -238,7 +238,7 @@ fn mutate(tx: &mut Tx<'_>, input: &Value) -> ProjectResult<(Value, Vec<Effect>)>
         Some("project.delete") => {
             let Some(mut project) = tx.project(&project_id)? else {
                 return Err(ProjectFailure::tagged(
-                    "ProjectNotFoundError",
+                    "ProjectInvalidError",
                     format!("Project {project_id} does not exist."),
                 ));
             };

@@ -54,9 +54,9 @@ pub(crate) const GUEST_CONN_STATE: &str = "/opt/conn-server/state";
 /// The task checkout in the guest. It is the Instance workspace path; the golden template provides `/srv` through
 /// `/etc/synthetic.conf`.
 pub(crate) const GUEST_WORKSPACE: &str = orbit_proto::INSTANCE_WORKSPACE;
-/// The task checkout as Conn Server stores it. macOS keeps `/` read-only, so `/etc/synthetic.conf` maps `/srv` to
-/// `Users/Shared/srv`, and `conn-server project add` records the real path as the project's `workspaceRoot`. The Conn
-/// relay matches this value against `conn_project_list`; [`GUEST_WORKSPACE`] is the path the guest's commands use.
+/// The task checkout as Conn Server sees it. macOS keeps `/` read-only, so `/etc/synthetic.conf` maps `/srv` to
+/// `Users/Shared/srv`, and Conn Server resolves a folder to that real path. The Conn relay launches task threads on
+/// this folder (`existing_folder`, no project row); [`GUEST_WORKSPACE`] is the path the guest's commands use.
 pub(crate) const GUEST_CONN_WORKSPACE_ROOT: &str = "/Users/Shared/srv/workspace";
 /// The guest account's LaunchAgent that runs Conn Server.
 pub(crate) const GUEST_CONN_LAUNCH_AGENT: &str = "com.nckrtl.conn-server";
