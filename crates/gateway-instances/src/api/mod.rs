@@ -1,4 +1,5 @@
 pub use orbit_gateway_core::api::*;
+pub mod annotations;
 pub mod instances;
 pub mod seed_archives;
 
