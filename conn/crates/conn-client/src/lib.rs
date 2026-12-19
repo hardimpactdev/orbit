@@ -2585,6 +2585,16 @@ mod redirect_tests {
         use serde_json::json;
         use std::time::Duration;
 
+        // `CONN_QUIC=0` (set in some Instance environments) turns QUIC off before any pin is checked,
+        // so there is no QUIC handshake to reject and connecting over WebSocket is correct.
+        if crate::quic::quic_env_override() == Some(false) {
+            eprintln!(
+                "skipped: {}=0 turns QUIC off in this environment",
+                crate::quic::QUIC_ENV
+            );
+            return;
+        }
+
         let discovery = json!({
             "environmentId": "env-pin-test",
             "binaryProtocolVersion": 3,
