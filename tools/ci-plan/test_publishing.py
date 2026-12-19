@@ -75,13 +75,13 @@ def required(needs, outputs, *, event="push", ref="refs/heads/main", repo="hardi
 
 class PublishingSwitchTests(unittest.TestCase):
     def test_the_checked_in_switches(self):
-        # builds-main keeps Orbit's existing main builds (the Gateway and Agent release pipeline); static-php
-        # and core-yaml-nightly stay off until their own reviewed opt-in.
-        self.assertEqual(publishing.load(), {"builds-main": True, "static-php": False, "core-yaml-nightly": False})
+        # builds-main keeps Orbit's existing main builds (the Gateway and Agent release pipeline);
+        # builds-rehearsal, static-php and core-yaml-nightly stay off until their own reviewed opt-in.
+        self.assertEqual(publishing.load(), {"builds-main": True, "builds-rehearsal": False, "static-php": False, "core-yaml-nightly": False})
 
     def test_the_switch_file_is_strict(self):
         for text in ("", "[]", '{"builds-main": false}', '{"builds-main": "true", "static-php": false, '
-                     '"core-yaml-nightly": false}', '{"builds-main": false, "static-php": false, '
+                     '"core-yaml-nightly": false}', '{"builds-main": false, "builds-rehearsal": false, "static-php": false, '
                      '"core-yaml-nightly": false, "extra": true}'):
             with self.subTest(text=text), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / "publishing.json"

@@ -92,6 +92,8 @@ fn is_card_protected_tool(payload: &Value) -> bool {
             name.contains("render_html")
                 || name.contains("mcp_app")
                 || (name.contains("orbit") && name.contains("task"))
+                // A brief proposal stays whole for its card (`MAX_BRIEF_PROPOSAL_BYTES`, under the card cap).
+                || name.ends_with(conn_contract::brief_proposal::BRIEF_PROPOSAL_TOOL)
         })
 }
 
@@ -369,6 +371,20 @@ mod tests {
             extracted.is_empty(),
             "24 KiB HTML card under 256 KiB cap must stay inline"
         );
+    }
+
+    #[test]
+    fn keeps_brief_proposals_inline_up_to_card_cap() {
+        let proposal =
+            json!({"orbitTaskBriefProposal": {"title": "t", "problem": ["p".repeat(30 * 1024)]}});
+        let mut item = json!({
+            "id": "ti-proposal",
+            "type": "dynamic_tool",
+            "toolName": "mcp__conn__propose_orbit_task_brief",
+            "output": {"content": [{"type": "text", "text": proposal.to_string()}], "structuredContent": proposal},
+        });
+        assert!(tier_turn_item_payload(&mut item).is_empty());
+        assert!(item.get("outputOmitted").is_none());
     }
 
     #[test]

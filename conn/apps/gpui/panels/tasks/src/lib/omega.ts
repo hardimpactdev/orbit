@@ -4,7 +4,21 @@
 
 import type {
   AttentionKind,
+  ConversationUsage,
+  CostSource,
   Deliverable,
+  EvidenceCheck,
+  EvidenceConversation,
+  EvidenceDelivery,
+  EvidenceFinding,
+  EvidenceReview,
+  EvidenceUsageTotal,
+  HistoryAttempt,
+  HistoryAvailability,
+  HistoryStatus,
+  TaskEvidence,
+  TaskHistory,
+  UsageTokens,
   HubTaskState,
   HubUnrecognized,
   InsightsPeriod,
@@ -342,13 +356,268 @@ export function decodeTaskDetail(body: unknown): TaskDetail | null {
   }
   subtasks.sort((a, b) => a.position - b.position);
   const agents = Array.isArray(value.agents) ? normalizeTaskAgents(value.agents) : [];
+  const pr = isObject(summary.pull_request)
+    ? { ...summary.pull_request, commit: textOrNull(summary.pull_request.commit) }
+    : summary.pull_request;
   return {
     ...(summary as TaskSummary),
+    pull_request: pr,
     brief: textOrEmpty(value.brief),
     execution: isObject(value.execution) ? (value.execution as TaskDetail["execution"]) : null,
     metrics: isObject(value.metrics) ? (value.metrics as TaskMetrics) : null,
     subtasks,
     agents,
+    merge_commit_sha: textOrNull(value.merge_commit_sha),
+    deploy_commit: textOrNull(value.deploy_commit),
+    deploy_release_id: textOrNull(value.deploy_release_id),
+    deploy_outcome: textOrNull(value.deploy_outcome),
+    deployed_at: textOrNull(value.deployed_at),
+    archived_at: textOrNull(value.archived_at),
+    evidence: decodeTaskEvidence(value.evidence),
+  };
+}
+
+/** A non-blank string, else `null`. */
+function textOrNull(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value : null;
+}
+
+function intOrNull(value: unknown): number | null {
+  return isInteger(value) ? value : null;
+}
+
+function count(value: unknown): number {
+  return isInteger(value) && value >= 0 ? value : 0;
+}
+
+function connOrNull(value: unknown): { environment_id: string; thread_id: string } | null {
+  if (!isObject(value)) return null;
+  const env = textOrNull(value.environment_id);
+  const thread = textOrNull(value.thread_id);
+  return env && thread ? { environment_id: env, thread_id: thread } : null;
+}
+
+function listOf<T>(raw: unknown, decode: (item: unknown) => T | null): T[] {
+  if (!Array.isArray(raw)) return [];
+  const out: T[] = [];
+  for (const item of raw) {
+    const decoded = decode(item);
+    if (decoded !== null) out.push(decoded);
+  }
+  return out;
+}
+
+const CHECK_KINDS: ReadonlySet<string> = new Set(["command", "verification"]);
+const CHECK_STATUSES: ReadonlySet<string> = new Set(["passed", "failed", "refused", "unverified", "error"]);
+const VERDICTS: ReadonlySet<string> = new Set(["approved", "changes_requested", "blocked"]);
+const COST_SOURCES: ReadonlySet<string> = new Set(["provider_reported", "estimated", "unreported"]);
+const HISTORY_STATUSES: ReadonlySet<string> = new Set(["complete", "incomplete", "unavailable", "archived"]);
+
+/** One check the Gateway ran (`task_checks::list`); an unknown kind or status keeps Hub's word. */
+export function decodeEvidenceCheck(raw: unknown): EvidenceCheck | null {
+  if (!isObject(raw) || typeof raw.status !== "string" || typeof raw.kind !== "string") return null;
+  const kindKnown = CHECK_KINDS.has(raw.kind);
+  const statusKnown = CHECK_STATUSES.has(raw.status);
+  return {
+    id: intOrNull(raw.id),
+    subtask_id: intOrNull(raw.subtask_id),
+    handoff_id: intOrNull(raw.handoff_id),
+    kind: kindKnown ? (raw.kind as EvidenceCheck["kind"]) : "unknown",
+    status: statusKnown ? (raw.status as EvidenceCheck["status"]) : "unknown",
+    ...(kindKnown ? {} : { raw_kind: raw.kind }),
+    ...(statusKnown ? {} : { raw_status: raw.status }),
+    commit: textOrNull(raw.commit),
+    exit_code: intOrNull(raw.exit_code),
+    summary: textOrEmpty(raw.summary),
+    created_at: textOrNull(raw.created_at),
+  };
+}
+
+function decodeDelivery(raw: unknown): EvidenceDelivery | null {
+  if (!isObject(raw)) return null;
+  return {
+    handoff_id: intOrNull(raw.handoff_id),
+    subtask_id: intOrNull(raw.subtask_id),
+    agent_id: intOrNull(raw.agent_id),
+    commit: textOrNull(raw.commit),
+    reported_checks: listOf(raw.reported_checks, (item) =>
+      isObject(item) && typeof item.command === "string" && typeof item.status === "string"
+        ? { command: item.command, status: item.status }
+        : null,
+    ),
+    verification_summary: textOrNull(raw.verification_summary),
+    created_at: textOrNull(raw.created_at),
+  };
+}
+
+function decodeReview(raw: unknown): EvidenceReview | null {
+  if (!isObject(raw) || typeof raw.verdict !== "string") return null;
+  const known = VERDICTS.has(raw.verdict);
+  return {
+    handoff_id: intOrNull(raw.handoff_id),
+    subtask_id: intOrNull(raw.subtask_id),
+    agent_id: intOrNull(raw.agent_id),
+    commit: textOrNull(raw.commit),
+    verdict: known ? (raw.verdict as EvidenceReview["verdict"]) : "unknown",
+    ...(known ? {} : { raw_verdict: raw.verdict }),
+    title: textOrNull(raw.title),
+    capability: textOrNull(raw.capability),
+    reason: textOrNull(raw.reason),
+    created_at: textOrNull(raw.created_at),
+  };
+}
+
+function decodeFinding(raw: unknown): EvidenceFinding | null {
+  if (!isObject(raw) || typeof raw.description !== "string") return null;
+  return {
+    handoff_id: intOrNull(raw.handoff_id),
+    subtask_id: intOrNull(raw.subtask_id),
+    commit: textOrNull(raw.commit),
+    category: textOrNull(raw.category) ?? "other",
+    description: raw.description,
+    created_at: textOrNull(raw.created_at),
+  };
+}
+
+/** Conn's token counts; `null` when they are not an object of counts. */
+function decodeTokens(raw: unknown): UsageTokens | null {
+  if (!isObject(raw)) return null;
+  const keys = [
+    "inputTokens",
+    "cachedInputTokens",
+    "cacheCreationTokens",
+    "outputTokens",
+    "reasoningTokens",
+    "otherInputTokens",
+    "otherOutputTokens",
+    "turns",
+  ] as const;
+  if (!keys.some((key) => isInteger(raw[key]))) return null;
+  const out = {} as UsageTokens;
+  for (const key of keys) out[key] = count(raw[key]);
+  return out;
+}
+
+/**
+ * A usage snapshot's cost: a number only when Hub says where it came from. An `unreported` or
+ * unknown source, or a missing number, is unknown: never zero.
+ */
+function decodeCost(raw: Json): { costUsd: number | null; costSource: CostSource } {
+  const source: CostSource =
+    typeof raw.costSource === "string" && COST_SOURCES.has(raw.costSource) ? (raw.costSource as CostSource) : "unknown";
+  const value = typeof raw.costUsd === "number" && Number.isFinite(raw.costUsd) && raw.costUsd >= 0 ? raw.costUsd : null;
+  const known = value !== null && (source === "provider_reported" || source === "estimated");
+  return { costUsd: known ? value : null, costSource: known ? source : source === "unknown" ? "unknown" : "unreported" };
+}
+
+export function decodeConversationUsage(raw: unknown): ConversationUsage | null {
+  if (!isObject(raw)) return null;
+  const totals = decodeTokens(raw.totals);
+  if (!totals) return null;
+  return { totals, turnsWithoutUsage: count(raw.turnsWithoutUsage), ...decodeCost(raw) };
+}
+
+/** One kept conversation (its identity and usage). Message and tool content is never kept. */
+function decodeConversation(raw: unknown): EvidenceConversation | null {
+  if (!isObject(raw) || !isInteger(raw.agent_id)) return null;
+  return {
+    agent_id: raw.agent_id,
+    role: textOrNull(raw.role),
+    subtask_id: intOrNull(raw.subtask_id),
+    conn: connOrNull(raw.conn),
+    provider: textOrNull(raw.provider),
+    model: textOrNull(raw.model),
+    accepted_at: textOrNull(raw.accepted_at),
+    usage: decodeConversationUsage(raw.usage),
+  };
+}
+
+function decodeUsageTotal(raw: unknown): EvidenceUsageTotal | null {
+  if (!isObject(raw)) return null;
+  const totals = decodeTokens(raw.totals);
+  if (!totals) return null;
+  return {
+    conversations: count(raw.conversations),
+    conversationsWithoutUsage: count(raw.conversationsWithoutUsage),
+    totals,
+    turnsWithoutUsage: count(raw.turnsWithoutUsage),
+    ...decodeCost(raw),
+  };
+}
+
+/**
+ * Hub's retained `evidence` (`ext-tasks` `evidence::of`): the Gateway's checks, the delivery and
+ * review receipts, the findings and the kept conversations with their usage. A row off the
+ * contract is left out, not the evidence. `null` when the Gateway sent no evidence object.
+ */
+export function decodeTaskEvidence(raw: unknown): TaskEvidence | null {
+  if (!isObject(raw)) return null;
+  return {
+    checks: listOf(raw.checks, decodeEvidenceCheck),
+    deliveries: listOf(raw.deliveries, decodeDelivery),
+    reviews: listOf(raw.reviews, decodeReview),
+    findings: listOf(raw.findings, decodeFinding),
+    conversations: listOf(raw.conversations, decodeConversation),
+    usage: decodeUsageTotal(raw.usage),
+  };
+}
+
+/** Text Hub stored for `omitted`: a string as-is, JSON as compact JSON. */
+function omittedText(value: unknown): string | null {
+  if (value == null) return null;
+  if (typeof value === "string") return value.trim() ? value : null;
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return null;
+  }
+}
+
+/** One export's availability, without its `messages` or `tool_activity`. */
+export function decodeHistoryAvailability(raw: unknown): HistoryAvailability {
+  if (!isObject(raw)) return { status: "unknown", reason: null, omitted: null };
+  const known = typeof raw.status === "string" && HISTORY_STATUSES.has(raw.status);
+  return {
+    status: known ? (raw.status as HistoryStatus) : "unknown",
+    ...(known || typeof raw.status !== "string" ? {} : { raw_status: raw.status }),
+    reason: textOrNull(raw.reason),
+    omitted: omittedText(raw.omitted),
+  };
+}
+
+function decodeHistoryAttempt(raw: unknown): HistoryAttempt | null {
+  if (!isObject(raw) || !isInteger(raw.id)) return null;
+  return {
+    id: raw.id,
+    agent_id: intOrNull(raw.agent_id),
+    role: textOrNull(raw.role),
+    subtask_id: intOrNull(raw.subtask_id),
+    conn: connOrNull(raw.conn),
+    history: decodeHistoryAvailability(raw.history),
+    children: Array.isArray(raw.children)
+      ? raw.children.map((child) => decodeHistoryAvailability(isObject(child) ? child.history : null))
+      : [],
+  };
+}
+
+/**
+ * One page of `GET /api/v1/tasks/{task}/history` (`{ data: { task_id, archived_at, attempts },
+ * meta: { next_cursor } }`), keeping only each attempt's identity and availability: its
+ * messages and tool activity are dropped here and never stored. `null` off the contract.
+ */
+export function decodeTaskHistoryPage(
+  body: unknown,
+): { history: Omit<TaskHistory, "truncated">; nextCursor: string | null } | null {
+  if (!isObject(body) || !isObject(body.data) || !Array.isArray(body.data.attempts)) return null;
+  const data = body.data;
+  const cursor = isObject(body.meta) ? body.meta.next_cursor : null;
+  return {
+    history: {
+      task_id: isInteger(data.task_id) ? data.task_id : 0,
+      archived_at: textOrNull(data.archived_at),
+      attempts: listOf(data.attempts, decodeHistoryAttempt),
+    },
+    nextCursor: typeof cursor === "string" && cursor.trim() ? cursor : null,
   };
 }
 

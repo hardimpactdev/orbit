@@ -169,10 +169,11 @@ class RealTree(unittest.TestCase):
     def test_the_counts_separate_uses_from_permissions_and_conn_from_orbit(self):
         counts = callers.counts(self.calls, self.other)
         self.assertEqual((counts["allowlist_arms"], counts["use_records_in_shipped_code"],
-                          counts["use_records_test_only"]), (46, 88, 0))
+                          counts["use_records_test_only"]), (46, 89, 0))
         # 2E-26: the tasks panel sends Hub's six offered task actions.
-        self.assertEqual(counts["served_ids_called"], 61)
-        self.assertEqual(counts["served_ids_called_by"], {"conn": 57, "orbit": 4, "orbit_local": 2})
+        # 4D-5: the tasks panel reads each open task's history availability (task:history).
+        self.assertEqual(counts["served_ids_called"], 62)
+        self.assertEqual(counts["served_ids_called_by"], {"conn": 58, "orbit": 4, "orbit_local": 2})
         # 3H-5a: Station files threads and reads their filings on the Hub, all three served.
         filings = sorted((c["method"], c["id"]) for c in self.calls
                          if c["client"] == "conn-server thread_filings")
@@ -337,7 +338,7 @@ class Mutations(unittest.TestCase):
         self.assertEqual(len(found), 2, found)
         self.assertIn(f"undocumented Gateway call: PUT /api/v1/conn/me/devices at {BEACON}:{BEACON_PUT_SITE + 1}", found)
         self.assertIn("undocumented Gateway call: GET /api/v1/projects/{}/documents at "
-                      f"{LOADING}:50", found)
+                      f"{LOADING}:57", found)
 
     def test_a_new_panel_capability_grant(self):
         self.add("conn/apps/gpui/panels/notes/conn-panel.json",
@@ -437,7 +438,7 @@ class Regressions(Mutations):
                   "await orbitGatewayPost(activeBridge, `${ORBIT_BASE}/task-insights")
         self.assertEqual(problems(self.tmp), [
             f"stale caller row: GET /api/v1/task-insights (tasks panel (bundled)) not found in {APP}",
-            f"undocumented Gateway call: ? /api/v1/task-insights via orbitGatewayPost at {APP}:184",
+            f"undocumented Gateway call: ? /api/v1/task-insights via orbitGatewayPost at {APP}:192",
             f"boundary changed: the tasks panel has one Gateway send ({BRIDGE}) "
             "matches 2 times, not 1; review the calls it lets through and update callers.json"])
 
@@ -482,9 +483,9 @@ class Regressions(Mutations):
         self.json_row(APP, "/api/v1/{}", count=2)
         # The join's row names its function, so a second `?` join elsewhere is not covered by it.
         self.assertEqual(problems(self.tmp), [
-            f"{APP} has 1 relative sites ? /api/v1/{{}} (lines 71), its row names 2: document the new one",
-            f"undocumented Gateway call: ? /api/v1/{{}} via orbitGatewayPost at {APP}:80",
-            f"undocumented Gateway call: ? /api/v1/tasks/{{}}/cancel via gatewayPost at {APP}:225"])
+            f"{APP} has 1 relative sites ? /api/v1/{{}} (lines 74), its row names 2: document the new one",
+            f"undocumented Gateway call: ? /api/v1/{{}} via orbitGatewayPost at {APP}:83",
+            f"undocumented Gateway call: ? /api/v1/tasks/{{}}/cancel via gatewayPost at {APP}:237"])
 
     def test_curl_methods_in_the_registration_shell(self):
         self.edit(REGISTER, '--data-binary @- "$gateway/api/v1/conn/environments")',

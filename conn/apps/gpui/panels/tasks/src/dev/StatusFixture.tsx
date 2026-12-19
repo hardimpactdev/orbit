@@ -8,7 +8,7 @@ import { Board } from "@/components/Board";
 import { TaskDetailView } from "@/components/TaskDetailView";
 import { DEFAULT_BOARD_SETTINGS } from "@/lib/board";
 import { decodeTaskDetail, decodeTaskRow } from "@/lib/omega";
-import type { TaskDetail, TaskSummary } from "@/types";
+import type { TaskDetail, TaskSummary, TasksDetailTab } from "@/types";
 
 const params = new URLSearchParams(window.location.search);
 
@@ -197,7 +197,7 @@ function detailFor(id: number): TaskDetail | null {
 
 export function StatusFixture() {
   const [taskId, setTaskId] = useState(() => Number(params.get("task")) || 109);
-  const [tab, setTab] = useState<"brief" | "subtasks" | "agents">("subtasks");
+  const [tab, setTab] = useState<TasksDetailTab>("subtasks");
   const detail = detailFor(taskId);
   const noop = () => {};
   return (

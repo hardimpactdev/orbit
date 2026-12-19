@@ -8,14 +8,17 @@
 - `builds-main`: the rolling `builds-main` release: ci.yml's Gateway and Agent builds (github.py
   publish) and station-linux.yml's Linux Agent Station archives (github.py station-publish and
   station-prune);
+- `builds-rehearsal`: the isolated rolling `builds-rehearsal` release, the same publishers run with
+  `--rehearsal` (github.py REHEARSAL). It is its own switch: turning it on never turns on, or stands
+  in for, `builds-main`, and a rehearsal never reads, writes or prunes a `builds-main` asset;
 - `static-php`: static-php.yml's releases of the static PHP builds;
 - `core-yaml-nightly`: core-yaml-nightly.yml's upgrade job, which also needs its repository
   variables and runner.
 
 `builds-main` is on: it keeps Orbit's existing main builds, which the Gateway and agents fetch
 (fleet releases). They run only for a main push that changed the Gateway or the Agent. The Linux
-Station builds only for a main push that selects it (station.py select). `static-php`
-and `core-yaml-nightly` are off until their own reviewed opt-in. Changing a switch is a reviewed
+Station builds only for a main push that selects it (station.py select). `builds-rehearsal`,
+`static-php` and `core-yaml-nightly` are off until their own reviewed opt-in. Changing a switch is a reviewed
 change to this file: it sits under tools/ci-plan, so the change runs every check cold, and a main push reuses
 a proof only with main's own copy. The planner still describes the releases a change would make;
 the workflows and the write itself read this switch. Conn Server releases have their own reviewed
@@ -29,7 +32,7 @@ from pathlib import Path
 import sys
 
 FILE = Path(__file__).resolve().parent / "publishing.json"
-PUBLISHERS = ("builds-main", "static-php", "core-yaml-nightly")
+PUBLISHERS = ("builds-main", "builds-rehearsal", "static-php", "core-yaml-nightly")
 
 
 class PublishingError(Exception):
