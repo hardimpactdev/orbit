@@ -49,6 +49,7 @@
 		5E0AAF04DEBD520DBF5F863D /* panel-test-fleet-root-ca.pem in Resources */ = {isa = PBXBuildFile; fileRef = 7982A99899D96A225E7F103E /* panel-test-fleet-root-ca.pem */; };
 		602D3D56EC81B85D1519B170 /* OpenThreadStrip.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2518B65B36CD547EC3769209 /* OpenThreadStrip.swift */; };
 		61076398806FFD92BE0A5E40 /* ModelPickerSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 195AC4C2F3764E276F2218A3 /* ModelPickerSheet.swift */; };
+		68999834ABF4B068B4A272F5 /* AgentLinkNotice.swift in Sources */ = {isa = PBXBuildFile; fileRef = 598BD57C93408255D1808E6D /* AgentLinkNotice.swift */; };
 		69C03BDDBBAF2D4F5AC8F26E /* ThreadView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8CCA06E54355676CFB571582 /* ThreadView.swift */; };
 		6A166A14F61CD909AA333A65 /* ConnSymbols.swift in Sources */ = {isa = PBXBuildFile; fileRef = F44D3E63F9DA6645C0DFCA78 /* ConnSymbols.swift */; };
 		6F1D7977A5C96CB33034152D /* QueuedMessages.swift in Sources */ = {isa = PBXBuildFile; fileRef = A88C37B64F1C332B62B5D905 /* QueuedMessages.swift */; };
@@ -156,6 +157,7 @@
 		4ACDAF1FE7D50A1A99F759F1 /* BodyCount.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BodyCount.swift; sourceTree = "<group>"; };
 		514FE91791CFC73D65F2978C /* Conn.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = Conn.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		5790483D75FB12EC9D5E8AA0 /* CoreStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CoreStore.swift; sourceTree = "<group>"; };
+		598BD57C93408255D1808E6D /* AgentLinkNotice.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentLinkNotice.swift; sourceTree = "<group>"; };
 		5A9D686515EDA242E7B71E29 /* BriefProposalSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BriefProposalSheet.swift; sourceTree = "<group>"; };
 		5AFAD17CE834144D9E4B0D25 /* ThreadLink.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThreadLink.swift; sourceTree = "<group>"; };
 		5BD36778E7FEDE6EFAC41041 /* ThreadSandbox.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThreadSandbox.swift; sourceTree = "<group>"; };
@@ -337,6 +339,7 @@
 		F25464DCE8842484FA2143DF /* Conn */ = {
 			isa = PBXGroup;
 			children = (
+				598BD57C93408255D1808E6D /* AgentLinkNotice.swift */,
 				2A101A8DA8F4F68706844776 /* Assets.xcassets */,
 				4ACDAF1FE7D50A1A99F759F1 /* BodyCount.swift */,
 				2E78921A100CBC6F4F362E84 /* BriefProposal.swift */,
@@ -573,6 +576,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				68999834ABF4B068B4A272F5 /* AgentLinkNotice.swift in Sources */,
 				AD936B4569A796FCEB7F800B /* BodyCount.swift in Sources */,
 				764267642409B673F6D7F6CE /* BriefProposal.swift in Sources */,
 				22D056AB6DD4600735ABCC67 /* BriefProposalSheet.swift in Sources */,

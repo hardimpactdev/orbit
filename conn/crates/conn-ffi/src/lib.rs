@@ -4,6 +4,12 @@
 //! Hand-written code in this crate stays free of `unsafe`; only the UniFFI proc-macro
 //! scaffolding generates FFI boundary code.
 
+mod agent_links;
+pub use agent_links::{
+    FfiAgentLinkConversation, FfiAgentLinkDisposition, FfiAgentLinkError, FfiAgentLinkHistory,
+    FfiAgentLinkHistoryReason, FfiAgentLinkHistoryState, FfiAgentLinkRevocation,
+    FfiAgentLinkRevocationReason, FfiAgentLinkRole, FfiAgentLinkTarget, FfiLiveAgentLink,
+};
 mod approvals;
 mod brief_proposal;
 pub use brief_proposal::{

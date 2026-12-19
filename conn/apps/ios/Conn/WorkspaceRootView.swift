@@ -24,8 +24,6 @@ struct WorkspaceRootView: View {
     /// Threads (`WorkspaceStartup`), never on the tab the app was last left on.
     @State private var selectedTab: WorkspaceTab = WorkspaceStartup.initialTab(arguments: ProcessInfo.processInfo.arguments)
     @State private var navigationPath: [WorkspaceRoute] = []
-    /// The next pending link was tapped inside a thread: push it instead of replacing the stack.
-    @State private var pushNextLink = false
     @State private var restoredEnvironment: String?
     @Environment(\.scenePhase) private var scenePhase
     @State private var showingSettings = false
@@ -200,7 +198,7 @@ struct WorkspaceRootView: View {
             let switching = restoredEnvironment != nil
             restoredEnvironment = environment
             if switching { navigationPath = [] }
-            guard navigationPath.isEmpty, store.pendingLink == nil else { return }
+            guard navigationPath.isEmpty, store.pendingLink == nil, store.resolvingLink == nil else { return }
             let arguments = ProcessInfo.processInfo.arguments
             let saved: WorkspaceRoute? = WorkspaceStartup.testSavedPanel(arguments: arguments).map { WorkspaceRoute.panel($0) }
                 ?? UserDefaults.standard.data(forKey: "workspace.route." + environment)
@@ -239,6 +237,26 @@ struct WorkspaceRootView: View {
             followRealtime(false)
         }
         .onChange(of: store.pendingLink) { _, _ in showPendingLink() }
+        .onChange(of: store.agentLinkNotice) { _, notice in showAgentLinkNotice(notice) }
+        .alert(
+            store.agentLinkNotice?.title ?? "",
+            isPresented: Binding(
+                get: { store.agentLinkNotice != nil },
+                set: { shown in if !shown, let notice = store.agentLinkNotice { store.dismissAgentLinkNotice(notice) } }
+            ),
+            presenting: store.agentLinkNotice
+        ) { notice in
+            if notice.retry != nil {
+                Button("Try again") { store.retryAgentLink(notice) }
+                    .accessibilityIdentifier("agentLink.retry")
+                Button("Cancel", role: .cancel) { store.dismissAgentLinkNotice(notice) }
+            } else {
+                Button("OK", role: .cancel) { store.dismissAgentLinkNotice(notice) }
+                    .accessibilityIdentifier("agentLink.dismiss")
+            }
+        } message: { notice in
+            Text(notice.message).accessibilityIdentifier("agentLink.message")
+        }
     }
 
     private var selection: Binding<WorkspaceSelection> {
@@ -334,11 +352,15 @@ struct WorkspaceRootView: View {
                 onOpenThread: { childId, environment in
                     if let environment, environment != owner.environmentId {
                         // Opened from a thread: push it, so Back returns to that thread.
-                        pushNextLink = true
-                        store.open(ThreadLink(environmentId: environment, threadId: childId))
+                        store.open(ThreadLink(environmentId: environment, threadId: childId), push: true)
                     } else {
                         navigationPath.append(.thread(childId, scope: scope))
                     }
+                },
+                onOpenLink: { link in
+                    // A link in a message: Hub-first, also on this thread's own environment, and
+                    // pushed so Back returns to this thread.
+                    store.open(link, push: true)
                 },
                 onTemplate: { prompt in
                     let opened = owner.openThread
@@ -376,23 +398,12 @@ struct WorkspaceRootView: View {
     }
 
     /// Opens the native thread an authorized Tasks panel `openTaskAgent` names, pushed above the
-    /// panel so Back returns to it with its document intact. An environment this app already
-    /// holds opens at once on its own store (`scope`), never on another environment's. One it
-    /// does not hold yet takes the same path as a tapped thread link: the user's tap connects it.
-    /// Nothing here runs on a read or refresh, so a passive live-or-history check never wakes a
-    /// sleeping Instance; the panel opens retained history itself and sends no action for it.
+    /// panel so Back returns to it with its document intact. Hub answers first, also for an
+    /// environment this app already holds (`CoreStore.open`): only a fresh `Live` answer, or a
+    /// handoff without a task, opens the thread; history stays on the hosted panel, which reads
+    /// it, and nothing here wakes a sleeping Instance.
     private func openTaskAgent(_ handoff: TaskAgentHandoff) {
-        let held = WorkspaceRootView.linkScope(
-            for: handoff.environmentId,
-            primary: (store.environmentId, store.fleetID),
-            linked: store.linked.mapValues { (environmentId: $0.environmentId, fleetID: $0.fleetID) }
-        )
-        if let scope = held {
-            navigationPath = Self.pushing(.thread(handoff.threadId, scope: scope), onto: navigationPath)
-            return
-        }
-        pushNextLink = true
-        store.open(ThreadLink(environmentId: handoff.environmentId, threadId: handoff.threadId))
+        store.open(handoff.link, push: true)
     }
 
     /// The scope of the store that already holds `environmentId`: `""` for the primary store, a
@@ -425,25 +436,45 @@ struct WorkspaceRootView: View {
     }
 
     private func showPendingLink() {
-        guard let link = store.consumePendingLink() else { return }
+        guard let pending = store.consumePendingLink() else { return }
+        let link = pending.link
         showingSettings = false
         isSearching = false
         searchQuery = ""
         // A link pushed above an open screen or the Tasks tab keeps the root tab beneath it, so
         // Back all the way returns where the user came from (a panel or the Tasks tab, for a
         // task agent).
-        if !pushNextLink { selectedTab = .threads }
+        if !pending.push { selectedTab = .threads }
         // An environment opened from a link is keyed by its id before it knows it.
-        let scope = store.linked[link.environmentId] != nil
-            ? link.environmentId
-            : store.linked.first { $0.value.environmentId == link.environmentId }?.key ?? ""
+        let scope = Self.linkScope(
+            for: link.environmentId,
+            primary: (store.environmentId, store.fleetID),
+            linked: store.linked.mapValues { (environmentId: $0.environmentId, fleetID: $0.fleetID) }
+        ) ?? ""
         let route = WorkspaceRoute.thread(link.threadId, scope: scope)
-        if pushNextLink {
-            navigationPath = Self.pushing(route, onto: navigationPath)
-        } else {
-            navigationPath = [route]
-        }
-        pushNextLink = false
+        navigationPath = pending.push ? Self.pushing(route, onto: navigationPath) : [route]
+    }
+
+    /// History opens the hosted Tasks panel, which reads what Hub kept; the notice says why and
+    /// what state it is in. Nothing connects or wakes for it.
+    private func showAgentLinkNotice(_ notice: AgentLinkNotice?) {
+        guard let notice, case .history = notice.kind else { return }
+        showingSettings = false
+        isSearching = false
+        searchQuery = ""
+        let destination = Self.historyDestination(push: notice.push, tab: selectedTab, path: navigationPath)
+        selectedTab = destination.tab
+        navigationPath = destination.path
+    }
+
+    /// Where a task agent's history opens: the hosted Tasks panel. One opened above a screen (a
+    /// thread, or the panel itself) pushes the panel above it so Back returns there, or stays put
+    /// when the panel is already on top; any other opens the Tasks tab.
+    static func historyDestination(push: Bool, tab: WorkspaceTab, path: [WorkspaceRoute]) -> (tab: WorkspaceTab, path: [WorkspaceRoute]) {
+        let panel = WorkspaceRoute.panel(PanelsModel.tasksPanelId)
+        guard push else { return (.tasks, []) }
+        if path.isEmpty { return (.tasks, []) }
+        return (tab, pushing(panel, onto: path))
     }
 }
 

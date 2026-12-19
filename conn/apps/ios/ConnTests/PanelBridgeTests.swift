@@ -617,6 +617,14 @@ final class PanelBridgeTests: XCTestCase {
         XCTAssertEqual(full, TaskAgentHandoff(environmentId: "env-01J.task:624", threadId: "thread_9f2c-1", taskId: 624, agentLabel: "Implementer"))
         let bare = try TaskAgentHandoff.parse(["hostAction": ["action": "openTaskAgent", "environmentId": "e", "threadId": "t", "taskId": NSNull()]])
         XCTAssertEqual(bare, TaskAgentHandoff(environmentId: "e", threadId: "t", taskId: nil, agentLabel: nil))
+        // Desktop's `agentRole` is optional: a panel that sends it and one that omits it both work.
+        let role = try TaskAgentHandoff.parse(Self.taskAgentMessage(["agentRole": "Reviewer"]))
+        XCTAssertEqual(role.agentRole, "Reviewer")
+        XCTAssertNil(full.agentRole, "a panel without agentRole still opens its agent")
+        XCTAssertNil(try TaskAgentHandoff.parse(Self.taskAgentMessage(["agentRole": NSNull()])).agentRole)
+        // The handoff resolves Hub-first with its task; without one it is a bare thread link.
+        XCTAssertEqual(full.link, ThreadLink(environmentId: "env-01J.task:624", threadId: "thread_9f2c-1", taskId: 624))
+        XCTAssertEqual(bare.link.target.taskId, nil)
 
         let long = String(repeating: "a", count: TaskAgentHandoff.maxIdBytes + 1)
         let invalid: [(String, Any)] = [
@@ -640,6 +648,9 @@ final class PanelBridgeTests: XCTestCase {
             ("string task", Self.taskAgentMessage(["taskId": "624"])),
             ("blank label", Self.taskAgentMessage(["agentLabel": "  "])),
             ("long label", Self.taskAgentMessage(["agentLabel": String(repeating: "x", count: TaskAgentHandoff.maxLabelCharacters + 1)])),
+            ("blank role", Self.taskAgentMessage(["agentRole": " "])),
+            ("number role", Self.taskAgentMessage(["agentRole": 1])),
+            ("long role", Self.taskAgentMessage(["agentRole": String(repeating: "x", count: TaskAgentHandoff.maxLabelCharacters + 1)])),
         ]
         for (name, message) in invalid {
             XCTAssertThrowsError(try TaskAgentHandoff.parse(message), name) { error in
