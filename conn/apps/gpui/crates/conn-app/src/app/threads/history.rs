@@ -14,6 +14,33 @@ use crate::session_state::{SavedReadingPosition, sanitize_reading_positions};
 
 type Key = (String, String);
 
+/// How far (in points) a handed-over reading position may lie from the shown one and still be
+/// the same place: layout rounding, not a scroll.
+const RETURN_TOLERANCE_PX: f32 = 0.5;
+
+/// A handover guest's history read that the window in memory already answered (`handover.log`).
+fn note_history_in_memory(read: &Read) {
+    if crate::handover::waiting() {
+        crate::handover::note(format_args!(
+            "history ms=0 read={} source=memory",
+            read.label()
+        ));
+    }
+}
+
+/// Where `saved` (an update handover's GO) has the reader in the thread `key`.
+fn handed_over_read(saved: &[SavedReadingPosition], key: &Key) -> Read {
+    saved
+        .iter()
+        .find(|p| p.environment == key.0 && p.thread_id == key.1 && p.offset_px.is_finite())
+        .map_or(Read::Latest, |p| {
+            Read::Return(ReadingPosition {
+                item: p.item.clone(),
+                offset: px(p.offset_px),
+            })
+        })
+}
+
 #[derive(Default)]
 pub(super) struct History {
     shown: Option<Key>,
@@ -42,6 +69,8 @@ struct Flight {
     ticket: u64,
     engine: Option<u64>,
     read: Read,
+    /// When the read started, for a handover guest's `handover.log`.
+    started: std::time::Instant,
 }
 
 #[derive(Clone)]
@@ -73,6 +102,16 @@ impl Read {
 
     fn edge(&self) -> bool {
         matches!(self, Self::Older | Self::Newer)
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Older => "older",
+            Self::Newer => "newer",
+            Self::Return(_) => "return",
+            Self::Prompt(_) => "prompt",
+            Self::Latest => "latest",
+        }
     }
 
     fn plain_boundary<'a>(
@@ -217,15 +256,7 @@ impl ConnApp {
         let Some(key) = self.threads.history.shown.clone() else {
             return;
         };
-        let read = saved
-            .iter()
-            .find(|p| p.environment == key.0 && p.thread_id == key.1 && p.offset_px.is_finite())
-            .map_or(Read::Latest, |p| {
-                Read::Return(ReadingPosition {
-                    item: p.item.clone(),
-                    offset: px(p.offset_px),
-                })
-            });
+        let read = handed_over_read(saved, &key);
         self.threads.history.positions.remove(&key);
         self.cancel_history();
         self.threads.history.retry = None;
@@ -234,6 +265,63 @@ impl ConnApp {
         self.threads.history.destination = Some(read);
         self.restore_history(cx);
         self.sync_chat(cx);
+    }
+
+    /// [`Self::return_shown_thread`], unless the shown thread (in `environment`, when GO names
+    /// one) already rests at, or is being read to, where `saved` has its reader: then its history
+    /// read goes on. Returns whether it moved.
+    pub(in crate::app) fn return_shown_thread_if_moved(
+        &mut self,
+        saved: &[SavedReadingPosition],
+        environment: Option<&str>,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let Some(key) = self.threads.history.shown.clone() else {
+            return false;
+        };
+        let unchanged = self.threads.history.retry.is_none()
+            && environment.is_none_or(|environment| environment == key.0)
+            && match (
+                handed_over_read(saved, &key),
+                self.shown_reading_position(cx),
+            ) {
+                (Read::Latest, None) => self
+                    .selected_timeline()
+                    .is_none_or(|thread| !thread.has_newer_history),
+                (Read::Return(handed), Some(shown)) => {
+                    handed.item == shown.item
+                        && (f32::from(handed.offset) - f32::from(shown.offset)).abs()
+                            < RETURN_TOLERANCE_PX
+                }
+                _ => false,
+            };
+        if unchanged {
+            // GO parks the shown thread too; it is on screen, not parked.
+            self.threads.history.positions.remove(&key);
+            return false;
+        }
+        self.return_shown_thread(saved, cx);
+        true
+    }
+
+    /// The item the reader was last at in `thread_id` of `environment`: where the shown thread is
+    /// being read to, else its parked position. `None` for its latest messages.
+    pub(in crate::app) fn parked_reading_item(
+        &self,
+        environment: &str,
+        thread_id: &str,
+    ) -> Option<String> {
+        let history = &self.threads.history;
+        let key = (environment.to_owned(), thread_id.to_owned());
+        if history.shown.as_ref() == Some(&key)
+            && let Some(Read::Return(position)) = &history.destination
+        {
+            return Some(position.item.clone());
+        }
+        history
+            .positions
+            .get(&key)
+            .map(|(_, position)| position.item.clone())
     }
 
     /// Parks the reading positions a saved session kept (newest first), so opening any of those
@@ -436,6 +524,7 @@ impl ConnApp {
             return;
         }
         if matches!(read, Read::Latest) && !state.has_newer_history {
+            note_history_in_memory(&read);
             self.pin_history(&key, None);
             self.chat.update(cx, |chat, cx| chat.follow_latest(cx));
             return;
@@ -443,6 +532,7 @@ impl ConnApp {
         if let Some(item) = read.target()
             && self.entry_is_displayed(state, item, cx)
         {
+            note_history_in_memory(&read);
             self.chat.update(cx, |chat, cx| {
                 if let Read::Return(position) = &read {
                     chat.restore_position(position);
@@ -500,6 +590,7 @@ impl ConnApp {
                 ticket,
                 engine: Some(generation),
                 read,
+                started: std::time::Instant::now(),
             });
             cx.spawn(async move |this, cx| {
                 let window = pending.await.ok().flatten();
@@ -534,7 +625,20 @@ impl ConnApp {
         if history.shown.as_ref() != Some(key) {
             return None;
         }
-        history.flight.take_if(|flight| flight.ticket == ticket)
+        let flight = history.flight.take_if(|flight| flight.ticket == ticket)?;
+        if crate::handover::waiting() {
+            crate::handover::note(format_args!(
+                "history ms={} read={} source={}",
+                flight.started.elapsed().as_millis(),
+                flight.read.label(),
+                if flight.engine.is_some() {
+                    "device_engine"
+                } else {
+                    "server_page"
+                },
+            ));
+        }
+        Some(flight)
     }
 
     fn history_finished(&mut self, read: Read, applied: bool, cx: &mut Context<'_, Self>) {
@@ -603,6 +707,7 @@ impl ConnApp {
             ticket,
             engine: None,
             read: read.clone(),
+            started: std::time::Instant::now(),
         });
         let request = PlainRequest {
             key,
@@ -818,6 +923,85 @@ mod tests {
                 );
                 assert!(app.threads.history.flight.is_none(), "no repeat seek");
                 assert_eq!(app.chat.read(cx).reading_position(), None);
+            })
+        });
+    }
+
+    /// An update handover's GO for the thread the guest already loaded leaves its history read
+    /// alone, unless the reader moved since.
+    #[gpui_kit::test]
+    fn a_handover_keeps_the_shown_threads_read_unless_the_reader_moved(cx: &mut TestAppContext) {
+        let (_, app) = mount_app(cx);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                let mut state = conn_state::ThreadState::new(THREAD);
+                state.apply(
+                    conn_contract::from_json(snapshot(Some("older"), false)).expect("snapshot"),
+                );
+                app.server_url = Some("server-a".into());
+                app.status = Some(conn_client::ConnectionStatus::Connected);
+                app.threads.history.plain_requests = Some(Vec::new());
+                app.set_thread_for_test(THREAD.into(), state, cx);
+                app.threads.history.destination = Some(Read::Return(ReadingPosition {
+                    item: "item-far".to_owned(),
+                    offset: px(12.),
+                }));
+                let saved = |item: &str, offset_px| {
+                    vec![SavedReadingPosition {
+                        environment: "server-a".to_owned(),
+                        thread_id: THREAD.to_owned(),
+                        item: item.to_owned(),
+                        offset_px,
+                    }]
+                };
+                let heading = |app: &ConnApp| {
+                    let history = &app.threads.history;
+                    let read = history
+                        .destination
+                        .as_ref()
+                        .or(history.flight.as_ref().map(|flight| &flight.read))
+                        .or(history.retry.as_ref());
+                    match read {
+                        Some(Read::Return(position)) => Some(position.item.clone()),
+                        _ => None,
+                    }
+                };
+
+                assert!(
+                    !app.return_shown_thread_if_moved(
+                        &saved("item-far", 12.2),
+                        Some("server-a"),
+                        cx
+                    ),
+                    "the same place, give or take layout rounding"
+                );
+                assert_eq!(
+                    heading(app).as_deref(),
+                    Some("item-far"),
+                    "the read goes on"
+                );
+                assert!(
+                    app.threads.history.positions.is_empty(),
+                    "the shown thread is not parked"
+                );
+                assert!(
+                    app.return_shown_thread_if_moved(
+                        &saved("item-far", 12.0),
+                        Some("server-b"),
+                        cx
+                    ),
+                    "the same thread id in another environment is read again"
+                );
+
+                assert!(
+                    app.return_shown_thread_if_moved(
+                        &saved("item-near", 3.0),
+                        Some("server-a"),
+                        cx
+                    ),
+                    "the reader moved"
+                );
+                assert_eq!(heading(app).as_deref(), Some("item-near"));
             })
         });
     }

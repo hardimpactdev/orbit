@@ -48,6 +48,32 @@ impl LinkedEnvironmentSettings {
     }
 }
 
+/// One version of a saved snapshot file: its size, modification time and (on Unix) device and
+/// inode. A save writes a new file and renames it into place, so any save changes the stamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShellStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    file_id: Option<(u64, u64)>,
+}
+
+impl ShellStamp {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let file_id = {
+            use std::os::unix::fs::MetadataExt as _;
+            Some((meta.dev(), meta.ino()))
+        };
+        #[cfg(not(unix))]
+        let file_id = None;
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            file_id,
+        }
+    }
+}
+
 /// The directory of the linked-environment files.
 #[derive(Debug, Clone)]
 pub struct LinkedStore {
@@ -152,6 +178,55 @@ impl LinkedStore {
     /// The bytes of every saved snapshot, in file-name order.
     #[must_use]
     pub fn load_shells(&self) -> Vec<Vec<u8>> {
+        self.shell_files()
+            .into_iter()
+            .filter_map(|path| std::fs::read(path).ok())
+            .collect()
+    }
+
+    /// Every saved snapshot with its file and that file's [`ShellStamp`], in file-name order. Each
+    /// stamp describes the file the bytes were read from.
+    #[must_use]
+    pub fn load_shells_stamped(&self) -> Vec<(PathBuf, ShellStamp, Vec<u8>)> {
+        self.shell_files()
+            .into_iter()
+            .filter_map(|path| {
+                let (stamp, bytes) = self.read_shell_file(&path)?;
+                Some((path, stamp, bytes))
+            })
+            .collect()
+    }
+
+    /// Every saved snapshot file with its current [`ShellStamp`], in file-name order, without
+    /// reading any.
+    #[must_use]
+    pub fn shell_stamps(&self) -> Vec<(PathBuf, ShellStamp)> {
+        self.shell_files()
+            .into_iter()
+            .filter_map(|path| {
+                let stamp = ShellStamp::of(&std::fs::metadata(&path).ok()?);
+                Some((path, stamp))
+            })
+            .collect()
+    }
+
+    /// Reads one snapshot file of this store's, with the stamp of the file it read.
+    #[must_use]
+    pub fn read_shell_file(&self, path: &Path) -> Option<(ShellStamp, Vec<u8>)> {
+        use std::io::Read as _;
+
+        if path.parent() != Some(self.shells_dir().as_path()) {
+            return None;
+        }
+        let mut file = std::fs::File::open(path).ok()?;
+        let stamp = ShellStamp::of(&file.metadata().ok()?);
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).ok()?;
+        Some((stamp, bytes))
+    }
+
+    /// The snapshot files, in file-name order.
+    fn shell_files(&self) -> Vec<PathBuf> {
         let Ok(entries) = std::fs::read_dir(self.shells_dir()) else {
             return Vec::new();
         };
@@ -162,9 +237,6 @@ impl LinkedStore {
             .collect();
         files.sort();
         files
-            .into_iter()
-            .filter_map(|path| std::fs::read(path).ok())
-            .collect()
     }
 
     /// Forgets an environment's snapshot. Returns whether a file was removed.
@@ -196,6 +268,40 @@ impl LinkedStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_snapshot_s_stamp_changes_with_each_save_and_only_then() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = LinkedStore::at(dir.path());
+        store.save_shell("env-a", b"{\"v\":1}").expect("saved");
+        store.save_shell("env-b", b"{\"v\":1}").expect("saved");
+        let read = store.load_shells_stamped();
+        assert_eq!(read.len(), 2);
+        assert_eq!(
+            store.shell_stamps(),
+            read.iter()
+                .map(|(path, stamp, _)| (path.clone(), *stamp))
+                .collect::<Vec<_>>(),
+            "listing reports the stamps the reads saw"
+        );
+        store
+            .save_shell("env-a", b"{\"v\":1}")
+            .expect("saved again");
+        let now = store.shell_stamps();
+        assert_ne!(now[0].1, read[0].1, "a save replaces the file");
+        assert_eq!(now[1].1, read[1].1, "an untouched file keeps its stamp");
+        let (stamp, bytes) = store.read_shell_file(&now[0].0).expect("read");
+        assert_eq!(
+            (stamp, bytes.as_slice()),
+            (now[0].1, b"{\"v\":1}".as_slice())
+        );
+        assert!(
+            store
+                .read_shell_file(&dir.path().join("linked-environments.json"))
+                .is_none(),
+            "only snapshot files of this store"
+        );
+    }
 
     #[test]
     fn snapshots_round_trip_replace_and_are_removed_by_environment() {

@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use conn_desktop::orbit::projects::{OrbitProjectIcon, ProjectSyncChanges, ProjectSyncSnapshot};
@@ -1173,17 +1174,30 @@ pub(crate) async fn fetch_orbit_profile(
         OrbitProfileClient::live().map_err(|err| ProfileError::Unreachable(err.to_string()))?;
     let fleet_client =
         OrbitFleetClient::live().map_err(|err| ProfileError::Unreachable(err.to_string()))?;
+    let mut lap = Lap::new();
     let node = client.me().await?;
+    let me_ms = lap.next();
     let profiles = client.profiles().await.unwrap_or_default();
+    let profiles_ms = lap.next();
     let settings = match &node.profile {
         Some(profile) => Some(client.settings(profile.id).await?),
         None => None,
     };
+    let settings_ms = lap.next();
     let fleet = fleet_client
         .list_fleet(Some(&node.name))
         .await
         .unwrap_or_default();
+    let fleet_ms = lap.next();
     let (confirmed, project_sync) = confirm_and_read(&client, &node, project_sync).await;
+    let project_sync_ms = lap.next();
+    if crate::handover::waiting() {
+        crate::handover::note(format_args!(
+            "orbit_profile me_ms={me_ms} profiles_ms={profiles_ms} settings_ms={settings_ms} \
+             fleet_ms={fleet_ms} project_sync_ms={project_sync_ms} total_ms={}",
+            lap.total()
+        ));
+    }
     Ok(OrbitFetchResult {
         node,
         profiles,
@@ -1192,6 +1206,34 @@ pub(crate) async fn fetch_orbit_profile(
         confirmed,
         project_sync,
     })
+}
+
+/// Splits one run into the milliseconds each step took (`handover.log`).
+struct Lap {
+    started: std::time::Instant,
+    last: std::time::Instant,
+}
+
+impl Lap {
+    fn new() -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            started: now,
+            last: now,
+        }
+    }
+
+    /// Milliseconds since the last step.
+    fn next(&mut self) -> u128 {
+        let now = std::time::Instant::now();
+        let ms = (now - self.last).as_millis();
+        self.last = now;
+        ms
+    }
+
+    fn total(&self) -> u128 {
+        self.started.elapsed().as_millis()
+    }
 }
 
 /// Binds this Orbit Node to `profile_id` and immediately fetches the bound profile + fleet.
@@ -1336,9 +1378,67 @@ pub(crate) async fn orbit_confirmed_connect(
             .resolve_environment_connect(&server_id)
             .await;
     }
-    let client =
-        OrbitFleetClient::live().map_err(|err| ProfileError::Unreachable(err.to_string()))?;
-    client.resolve_environment_connect(&server_id).await
+    if !crate::handover::waiting() {
+        let client =
+            OrbitFleetClient::live().map_err(|err| ProfileError::Unreachable(err.to_string()))?;
+        return client.resolve_environment_connect(&server_id).await;
+    }
+    // A handover guest counts the Gateway's answers for `handover.log`; the read is the same.
+    let gateway = conn_desktop::orbit::OrbitGateway::new()
+        .map_err(|err| ProfileError::Unreachable(err.to_string()))?;
+    let counted = Arc::new(CountedTransport {
+        inner: gateway,
+        requests: AtomicU32::new(0),
+        waits: AtomicU32::new(0),
+    });
+    let started = std::time::Instant::now();
+    let plan = OrbitFleetClient::new(counted.clone())
+        .resolve_environment_connect(&server_id)
+        .await;
+    crate::handover::note(format_args!(
+        "held_session ms={} requests={} held_session_polls={} ok={}",
+        started.elapsed().as_millis(),
+        counted.requests.load(Ordering::Relaxed),
+        counted.waits.load(Ordering::Relaxed),
+        plan.is_ok(),
+    ));
+    plan
+}
+
+/// A Gateway transport that counts its requests and the `202`/`409` answers that make a
+/// held-session read wait and ask again. Statuses only: nothing of a body is kept.
+struct CountedTransport<T> {
+    inner: T,
+    requests: AtomicU32,
+    waits: AtomicU32,
+}
+
+impl<T: conn_desktop::orbit::GatewayTransport> conn_desktop::orbit::GatewayTransport
+    for CountedTransport<T>
+{
+    fn send(
+        &self,
+        request: conn_desktop::orbit::GatewayRequest,
+    ) -> futures::future::BoxFuture<
+        '_,
+        Result<conn_desktop::orbit::GatewayResponse, conn_desktop::orbit::GatewayError>,
+    > {
+        Box::pin(async move {
+            self.requests.fetch_add(1, Ordering::Relaxed);
+            let response = self.inner.send(request).await;
+            if response
+                .as_ref()
+                .is_ok_and(|response| matches!(response.status, 202 | 409))
+            {
+                self.waits.fetch_add(1, Ordering::Relaxed);
+            }
+            response
+        })
+    }
+
+    fn hub_identity(&self) -> Option<String> {
+        self.inner.hub_identity()
+    }
 }
 
 /// Test seam: a scripted Gateway for one environment's held-session read. The app's entry points

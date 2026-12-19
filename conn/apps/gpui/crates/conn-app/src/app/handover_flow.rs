@@ -50,6 +50,10 @@ pub(super) struct HandoverSlot {
     mask_identity: Option<MaskIdentity>,
     /// GO's view for a thread this copy does not list yet; it applies once that thread opens.
     pending_go: Option<Go>,
+    /// The guest's wait for the mask PNG, read and decoded off the main thread.
+    mask_task: Option<Task<()>>,
+    /// When the guest's primary connection started, until its shell synced (`handover.log`).
+    connect_started: Option<Instant>,
     /// How many handovers started (tests).
     #[cfg(test)]
     pub(super) starts: usize,
@@ -123,7 +127,12 @@ impl ConnApp {
         self.handover.channel = Some(dir.clone());
         self.handover.state = HandoverUiState::Preparing;
         cx.notify();
+        let flush_started = Instant::now();
         self.flush_all_state_now(Some(window), cx);
+        handover::note(format_args!(
+            "flush ms={}",
+            flush_started.elapsed().as_millis()
+        ));
         let mask = self.right_panel.read(cx).shown_web_frame(cx);
         self.handover.mask_identity = mask
             .as_ref()
@@ -140,19 +149,18 @@ impl ConnApp {
         let args = handover::arguments(prior, &launch);
         self.handover.task = Some(cx.spawn_in(window, async move |this, cx| {
             let executor = cx.background_executor().clone();
-            let channel = dir.clone();
-            let launched = executor
-                .spawn(async move {
-                    if let Some(png) = mask.as_deref().and_then(mask_png) {
-                        // Best effort: without it the new copy shows its own page loading.
-                        let _ = handover::write_file(&channel, handover::MASK, &png);
-                    }
-                    handover::launch(&bundle, &args)
-                })
-                .await;
+            // `open` first: the new copy starts while the mask is encoded beside it.
+            let launch = executor.spawn(async move {
+                let started = Instant::now();
+                (handover::launch(&bundle, &args), started.elapsed())
+            });
+            let mask_written = mask.map(|image| executor.spawn(write_mask(image, dir.clone())));
+            let (launched, open_took) = launch.await;
             let launched_at = Instant::now();
             match &launched {
-                Ok(()) => handover::note("launched"),
+                Ok(()) => {
+                    handover::note(format_args!("launched open_ms={}", open_took.as_millis()))
+                }
                 Err(err) => {
                     log::warn!("handover: could not open the new version: {err}");
                     handover::note(format_args!("launch_failed error={err}"));
@@ -194,8 +202,21 @@ impl ConnApp {
                 };
             let mut go_active = false;
             if let (true, Some(started)) = (ready, started) {
+                let mask_written = match mask_written {
+                    Some(written) => {
+                        let timeout = executor.timer(handover::MASK_WRITE_WAIT);
+                        match futures::future::select(written, timeout).await {
+                            futures::future::Either::Left((written, _)) => written,
+                            futures::future::Either::Right(_) => {
+                                handover::note("mask timed_out=true");
+                                false
+                            }
+                        }
+                    }
+                    None => false,
+                };
                 let sent = this.update_in(cx, |app, window, cx| {
-                    app.send_go(started.pid, &dir, window, cx)
+                    app.send_go(started.pid, &dir, mask_written, window, cx)
                 });
                 if let Ok(Some(active)) = sent {
                     go_active = active;
@@ -275,12 +296,13 @@ impl ConnApp {
         self.flush_thread_panels_sync(cx);
     }
 
-    /// READY came: writes the last state, stops writing, and sends GO with the live delta.
-    /// Returns GO's `active` once sent.
+    /// READY came: writes the last state, stops writing, and sends GO with the live delta
+    /// (`mask_written`: the mask PNG is whole in the channel). Returns GO's `active` once sent.
     fn send_go(
         &mut self,
         incoming: u32,
         dir: &Path,
+        mask_written: bool,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Option<bool> {
@@ -290,15 +312,21 @@ impl ConnApp {
         let frame = handover::outgoing_spot(window).map(|(_, frame)| frame);
         let state = self.current_session_state(cx);
         let shown = self.right_panel.read(cx).shown_web_identity();
+        // Named as the history and reading positions name it.
+        let selected_environment = state
+            .selected_thread_id
+            .as_deref()
+            .map(|id| self.thread_env(id).unwrap_or_default().to_owned());
         let go = Go {
             active,
             frame,
             selected_thread_id: state.selected_thread_id,
+            selected_environment,
             reading_positions: state.reading_positions,
             sidebar_scroll_y: state.sidebar_scroll_y,
             composer_selection: state.composer_selection,
             focused_surface: state.focused_surface,
-            mask_current: shown.is_some() && shown == self.handover.mask_identity,
+            mask_current: mask_written && shown.is_some() && shown == self.handover.mask_identity,
         };
         handover::stop_taking_clicks();
         if active {
@@ -350,7 +378,7 @@ impl ConnApp {
     /// thread has loaded, and GO commits the takeover.
     pub(crate) fn begin_quiet_guest(
         &mut self,
-        mask: Option<Arc<RenderImage>>,
+        window_open: Duration,
         deferred_control: DeferredControl,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
@@ -359,12 +387,19 @@ impl ConnApp {
             return;
         };
         self.handover.deferred_control = Some(deferred_control);
-        if let Some(mask) = mask {
-            self.right_panel
-                .update(cx, |panel, cx| panel.set_handover_mask(mask, cx));
-        }
         let started = Instant::now();
-        handover::note(format_args!("guest_start from={}", incoming.from));
+        let linked = self.linked_load_stats();
+        handover::note(format_args!(
+            "guest_start from={} window_open_ms={} linked_load_ms={} linked_count={} \
+             linked_bytes={}",
+            incoming.from,
+            window_open.as_millis(),
+            linked.took.as_millis(),
+            linked.count,
+            linked.bytes,
+        ));
+        self.load_handover_mask(&incoming.dir, cx);
+        self.peek_device_cache();
         let dir = incoming.dir.as_path();
         self.handover.task = Some(cx.spawn_in(window, async move |this, cx| {
             // Where the load wait goes: the shell's sync, the restored view, the history read.
@@ -402,7 +437,8 @@ impl ConnApp {
                 ms(settled_ms),
                 loaded >= handover::LOAD_TIMEOUT,
             ));
-            cx.background_executor().timer(handover::SETTLE_TIME).await;
+            // No pause before showing: under the old window GPUI does not draw, and the reveal
+            // draws a fresh frame ([`Self::reveal`]).
             let shown = this.update_in(cx, |_, window, _| {
                 handover::show_under(window, incoming.below);
             });
@@ -466,6 +502,132 @@ impl ConnApp {
                 app.commit_go(dir, cx);
             });
         }));
+    }
+
+    /// Reads the outgoing app's mask PNG off the main thread once it is written whole (the
+    /// outgoing app encodes it while this copy starts), and shows it in place of the web surface.
+    /// GO ends the wait ([`Self::settle_handover_mask`]).
+    fn load_handover_mask(&mut self, dir: &Path, cx: &mut Context<'_, Self>) {
+        let dir = dir.to_owned();
+        self.handover.mask_task = Some(cx.spawn(async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            let timer = executor.clone();
+            let started = Instant::now();
+            let read = executor.spawn(async move {
+                loop {
+                    if let Some(png) = handover::read_file(&dir, handover::MASK) {
+                        return Some((png.len(), handover::mask_image(&png)));
+                    }
+                    if started.elapsed() >= handover::READY_TIMEOUT {
+                        return None;
+                    }
+                    timer.timer(handover::POLL).await;
+                }
+            });
+            let Some((bytes, image)) = read.await else {
+                return;
+            };
+            handover::note(format_args!(
+                "mask_loaded ms={} bytes={bytes} decoded={}",
+                started.elapsed().as_millis(),
+                image.is_some()
+            ));
+            if let Some(image) = image {
+                let _ = this.update(cx, |app, cx| {
+                    app.right_panel
+                        .update(cx, |panel, cx| panel.set_handover_mask(image, cx));
+                });
+            }
+        }));
+    }
+
+    /// GO came (`None`: the outgoing app is gone without one): the mask wait ends. A mask the
+    /// background read already decoded stays when GO calls it current; one still being read (or
+    /// that failed) is dropped, never read on the main thread, and the web surface shows its own
+    /// page loading instead.
+    fn settle_handover_mask(&mut self, go: Option<&Go>, cx: &mut Context<'_, Self>) {
+        self.handover.mask_task = None;
+        let held = self.right_panel.read(cx).handover_mask_held();
+        if !go.is_none_or(|go| go.mask_current) {
+            self.right_panel
+                .update(cx, |panel, cx| panel.clear_handover_mask(cx));
+        } else if !held && go.is_some_and(|go| go.mask_current) {
+            handover::note("mask skipped reason=not_decoded_at_go");
+        }
+    }
+
+    /// Logs what the device cache already holds for the saved primary environment and the
+    /// restored thread, read-only and off the main thread (`conn_cache::peek`): what a cached
+    /// first paint could draw. Nothing on screen changes.
+    fn peek_device_cache(&self) {
+        let Some(path) = self.device_db_path().map(Path::to_owned) else {
+            handover::note("peek skipped=no_device_db");
+            return;
+        };
+        let sessions = &self.orbit.sessions;
+        let primary_id = sessions.active_server_id.as_deref();
+        let Some(env) = primary_id
+            .and_then(|id| sessions.sessions.get(id))
+            .map(|session| session.url.clone())
+        else {
+            handover::note("peek skipped=no_saved_primary");
+            return;
+        };
+        let thread = self
+            .pending_restore_thread_id
+            .clone()
+            .or_else(|| self.layout.selected_thread_id.clone());
+        // The primary environment's cache only: a thread a linked environment lists is not in it.
+        if thread
+            .as_deref()
+            .is_some_and(|id| self.thread_of_linked_environment(id, primary_id))
+        {
+            handover::note("peek skipped=linked_thread");
+            return;
+        }
+        let anchor = thread
+            .as_deref()
+            .and_then(|id| self.parked_reading_item(&env, id));
+        crate::live::RT.spawn(async move {
+            let started = Instant::now();
+            let peek = conn_cache::peek(&path, &env, thread.as_deref()).await;
+            let anchor_hit = match (&anchor, &peek.thread) {
+                (None, _) => "latest",
+                (Some(item), Some(state)) if state.entries.iter().any(|e| e.id() == item) => {
+                    "true"
+                }
+                _ => "false",
+            };
+            handover::note(format_args!(
+                "peek ms={} shell_ok={} shell_threads={} thread={} thread_rows={} anchor_hit={anchor_hit}",
+                started.elapsed().as_millis(),
+                peek.shell.is_some(),
+                peek.shell.as_ref().map_or(0, |shell| shell.threads.len()),
+                thread.is_some(),
+                peek.thread.as_ref().map_or(0, |state| state.entries.len()),
+            ));
+        });
+    }
+
+    /// The guest's primary connection starts (`handover.log` times it to its synced shell).
+    pub(super) fn mark_guest_connect(&mut self) -> bool {
+        let waiting = handover::waiting();
+        if waiting {
+            self.handover.connect_started = Some(Instant::now());
+        }
+        waiting
+    }
+
+    /// The primary shell synced: logs how long the guest's connection took to get there.
+    pub(super) fn note_guest_shell_synced(&mut self) {
+        if let Some(started) = self.handover.connect_started.take()
+            && handover::waiting()
+        {
+            handover::note(format_args!(
+                "shell_synced connect_to_shell_ms={}",
+                started.elapsed().as_millis()
+            ));
+        }
     }
 
     /// The outgoing app cancelled (this copy quits), or exited without cancelling (it crashed:
@@ -570,8 +732,9 @@ impl ConnApp {
         if !handover::waiting() {
             return;
         }
-        if let Some(go) = go {
-            self.apply_handed_over(go, window, cx);
+        match go {
+            Some(go) => self.apply_handed_over(go, window, cx),
+            None => self.settle_handover_mask(None, cx),
         }
         handover::mark_taken_over();
         self.reveal(go, window, cx);
@@ -597,10 +760,7 @@ impl ConnApp {
         let drafts = self.restore_saved_drafts(cx);
         self.sidebar.reload_prefs();
         self.reload_thread_panels(cx);
-        if !go.mask_current {
-            self.right_panel
-                .update(cx, |panel, cx| panel.clear_handover_mask(cx));
-        }
+        self.settle_handover_mask(Some(go), cx);
         self.session_saves.drop_pending_view();
         self.replace_reading_positions(&go.reading_positions);
         // Before anything returns: the live draft the reload left alone is the outgoing app's.
@@ -609,8 +769,9 @@ impl ConnApp {
                 .update(cx, |chat, cx| chat.replace_live_draft(drafts, window, cx));
         }
         match go.selected_thread_id.as_deref() {
-            Some(id) if self.shell.find_thread(id).is_none() => {
-                // Not listed here yet: it opens when it arrives, and its view waits for it.
+            Some(id) if !self.lists_thread_in(id, go.selected_environment.as_deref()) => {
+                // Not listed here yet, or listed only as another environment's thread of that id:
+                // it opens when GO's environment lists it, and its view waits for it.
                 self.pending_restore_thread_id = None;
                 self.pending_open_thread = Some(id.to_owned());
                 self.handover.pending_go = Some(go.clone());
@@ -620,11 +781,38 @@ impl ConnApp {
                 self.select_thread(id.to_owned(), cx);
                 // Leaving the old thread parked its position here; GO's wins.
                 self.replace_reading_positions(&go.reading_positions);
+                self.return_shown_thread(&go.reading_positions, cx);
             }
-            _ => {}
+            // The thread the guest loaded: its history read goes on unless the reader moved.
+            _ => {
+                let returned = self.return_shown_thread_if_moved(
+                    &go.reading_positions,
+                    go.selected_environment.as_deref(),
+                    cx,
+                );
+                handover::note(format_args!("go_thread returned={returned}"));
+            }
         }
-        self.return_shown_thread(&go.reading_positions, cx);
         self.apply_go_view(go, window, cx);
+    }
+
+    /// Whether the list has thread `id` as `environment`'s (as history names environments). The
+    /// list holds one thread per id; `None` (an outgoing app that names no environment) takes any.
+    fn lists_thread_in(&self, id: &str, environment: Option<&str>) -> bool {
+        self.shell.find_thread(id).is_some()
+            && environment.is_none_or(|env| self.thread_env(id).unwrap_or_default() == env)
+    }
+
+    /// Whether the thread `id` waiting to open may open now: it is listed, and when it is the
+    /// thread a waiting GO names, as GO's environment's.
+    pub(super) fn can_open_pending_thread(&self, id: &str) -> bool {
+        let environment = self
+            .handover
+            .pending_go
+            .as_ref()
+            .filter(|go| go.selected_thread_id.as_deref() == Some(id))
+            .and_then(|go| go.selected_environment.as_deref());
+        self.lists_thread_in(id, environment)
     }
 
     /// GO's composer selection, sidebar scroll and focus for the thread on screen.
@@ -644,7 +832,10 @@ impl ConnApp {
         if handover::waiting() {
             return;
         }
-        if self.layout.selected_thread_id.as_deref() == target {
+        let environment = go.selected_environment.as_deref();
+        if self.layout.selected_thread_id.as_deref() == target
+            && target.is_none_or(|id| self.lists_thread_in(id, environment))
+        {
             if let Some(go) = self.handover.pending_go.take() {
                 self.apply_go_view(&go, window, cx);
             }
@@ -746,6 +937,24 @@ pub(super) fn serve_agent_panels(connection: &conn_client::Connection, device: S
     #[cfg(test)]
     handover::note_panel_subscription();
     connection.subscribe_panel_requests(Some(device));
+}
+
+/// Encodes `image` and writes it whole as the channel's mask PNG. Returns whether it was written;
+/// without it the new copy shows its own page loading.
+async fn write_mask(image: Arc<RenderImage>, dir: PathBuf) -> bool {
+    let started = Instant::now();
+    let png = mask_png(&image);
+    let encoded = started.elapsed();
+    let written = png
+        .as_deref()
+        .is_some_and(|png| handover::write_file(&dir, handover::MASK, png).is_ok());
+    handover::note(format_args!(
+        "mask encode_ms={} write_ms={} bytes={} written={written}",
+        encoded.as_millis(),
+        (started.elapsed() - encoded).as_millis(),
+        png.as_ref().map_or(0, Vec::len),
+    ));
+    written
 }
 
 /// Encodes a drawn frame (GPUI keeps CEF's BGRA pixels) as the mask PNG.

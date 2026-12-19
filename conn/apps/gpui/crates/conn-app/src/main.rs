@@ -211,14 +211,13 @@ fn main() {
     handover::announce_start();
     let guest = handover::incoming();
     if guest.is_some() {
+        if let Some(ms) = ms_since_process_start() {
+            handover::note(format_args!("main_enter since_birth_ms={ms}"));
+        }
         // Before the window opens: GPUI draws once while opening it, and a surface that starts
         // Chromium then must wait for the old process to exit.
         runtime_warmup::hold();
     }
-    // Read now: the outgoing app removes the channel folder once it has quit.
-    let handover_mask = guest
-        .and_then(|incoming| handover::read_file(&incoming.dir, handover::MASK))
-        .and_then(|png| handover::mask_image(&png));
     // Capture the canonical `.app` install path and launch-time commit SHA once at startup,
     // before Orbit's silent `macos.app_install` swap can rename the running bundle on disk.
     let running_bundle = update_check::RunningBundle::detect_at_launch();
@@ -302,6 +301,7 @@ fn main() {
             cx,
         );
 
+        let window_opening = std::time::Instant::now();
         #[expect(
             clippy::expect_used,
             reason = "with no main window there is no desktop app to run"
@@ -349,6 +349,7 @@ fn main() {
             },
         )
         .expect("failed to open Conn main window");
+        let window_open = window_opening.elapsed();
         if guest.is_none() {
             // Become the active app with the window in front, as a launched app should.
             cx.activate(true);
@@ -382,7 +383,7 @@ fn main() {
             window
                 .update(cx, |_, window, cx| {
                     app.update(cx, |app, cx| {
-                        app.begin_quiet_guest(handover_mask, deferred_control, window, cx);
+                        app.begin_quiet_guest(window_open, deferred_control, window, cx);
                     });
                 })
                 .ok();
@@ -434,6 +435,22 @@ fn start_desktop_control_socket(
 fn nix_uid() -> Option<u32> {
     // SAFETY: `libc::getuid` is an always-safe POSIX syscall returning the process's real UID.
     Some(unsafe { libc::getuid() })
+}
+
+/// How long ago this process started, in whole milliseconds (`handover.log`).
+fn ms_since_process_start() -> Option<u64> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs_f64()
+        * 1000.0;
+    let since = now - process_start_epoch_ms()?;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a finite, non-negative span of milliseconds well under u64::MAX"
+    )]
+    (since.is_finite() && since >= 0.0).then_some(since as u64)
 }
 
 /// When this process started (Unix ms), for the `sync.*` perf lines.

@@ -39,8 +39,9 @@ pub(crate) use trace::note;
 pub(crate) const READY_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long the new copy waits for its restored thread before it says READY anyway.
 pub(crate) const LOAD_TIMEOUT: Duration = Duration::from_secs(10);
-/// A pause after loading, so the frames behind the window settle before it shows.
-pub(crate) const SETTLE_TIME: Duration = Duration::from_millis(250);
+/// How long GO waits for the mask PNG still being written once READY came; past it GO says the
+/// mask is not current and the new copy shows its own page loading.
+pub(crate) const MASK_WRITE_WAIT: Duration = Duration::from_millis(250);
 /// How long the outgoing app waits for DONE after GO (the new copy only applies the delta).
 pub(crate) const DONE_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long the new copy waits to become the active app before it commits.
@@ -149,11 +150,16 @@ pub(crate) struct Go {
     pub(crate) active: bool,
     pub(crate) frame: Option<Frame>,
     pub(crate) selected_thread_id: Option<String>,
+    /// The environment of the selected thread, as reading positions name it; an outgoing app
+    /// older than this field leaves it out.
+    #[serde(default)]
+    pub(crate) selected_environment: Option<String>,
     pub(crate) reading_positions: Vec<SavedReadingPosition>,
     pub(crate) sidebar_scroll_y: Option<f32>,
     pub(crate) composer_selection: Option<SavedSelection>,
     pub(crate) focused_surface: Option<FocusedSurface>,
-    /// The handed-over frame still shows the surface on screen (else the new copy drops it).
+    /// The mask PNG is written whole and still shows the surface on screen (else the new copy
+    /// drops it).
     pub(crate) mask_current: bool,
 }
 
@@ -1470,6 +1476,7 @@ mod tests {
             active: true,
             frame: Some(launch().frame),
             selected_thread_id: Some("thread-1".to_owned()),
+            selected_environment: Some("env".to_owned()),
             reading_positions: vec![SavedReadingPosition {
                 environment: "env".to_owned(),
                 thread_id: "thread-1".to_owned(),
@@ -1496,6 +1503,11 @@ mod tests {
             serde_json::from_str::<Go>("{}").expect("parse"),
             Go::default()
         );
+        // An older outgoing app sends no environment.
+        let older =
+            serde_json::from_str::<Go>(r#"{"selected_thread_id":"thread-1"}"#).expect("parse");
+        assert_eq!(older.selected_thread_id.as_deref(), Some("thread-1"));
+        assert_eq!(older.selected_environment, None);
     }
 
     #[test]

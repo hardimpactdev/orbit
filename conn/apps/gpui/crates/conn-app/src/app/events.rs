@@ -560,6 +560,9 @@ impl ConnApp {
         if self.shell.synchronized && std::mem::take(&mut self.perf_shell_pending) {
             conn_client::perf::shell_current();
         }
+        if self.shell.synchronized {
+            self.note_guest_shell_synced();
+        }
         self.save_primary_shell(false);
         if self.shell.synchronized
             && self.layout.selected_thread_id.as_deref().is_some_and(|id| {
@@ -581,7 +584,7 @@ impl ConnApp {
             connection.subscribe_shell_with_idle_subagents();
         }
         if let Some(pending_id) = self.pending_open_thread.clone()
-            && self.shell.find_thread(&pending_id).is_some()
+            && self.can_open_pending_thread(&pending_id)
         {
             self.pending_open_thread = None;
             self.select_thread(pending_id, cx);

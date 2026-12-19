@@ -882,6 +882,11 @@ impl ConnApp {
 
     #[cfg(test)]
     pub(crate) fn device_db_for_test(&self) -> Option<&std::path::Path> {
+        self.device_db_path()
+    }
+
+    /// Where the device's thread database lives, if it has one.
+    pub(super) fn device_db_path(&self) -> Option<&std::path::Path> {
         self.threads.db.as_deref()
     }
 
