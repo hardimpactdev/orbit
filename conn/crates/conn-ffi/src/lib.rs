@@ -118,8 +118,9 @@ pub use crate::phone_tasks::{
     FfiTaskDot, phone_tasks_error_text, phone_tasks_view, task_receipt_row,
 };
 pub use crate::project_sync::{
-    FfiCachedProjectIdentity, FfiOrbitProjectIconFace, hub_filings_of, hub_filings_of_cached,
-    orbit_project_icon_face, orbit_project_identity_color, orbit_project_monogram,
+    FfiCachedProjectIdentity, FfiOrbitProjectIconFace, FfiProjectIdentityOrigin,
+    FfiProjectIdentityStatus, hub_filings_of, hub_filings_of_cached, orbit_project_icon_face,
+    orbit_project_identity_color, orbit_project_monogram,
 };
 pub use crate::questions::{
     FfiPendingQuestion, FfiQuestionDraft, FfiQuestionPanel, FfiQuestionPanelOption, FfiTextFits,

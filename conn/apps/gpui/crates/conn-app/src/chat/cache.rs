@@ -120,6 +120,14 @@ pub(super) enum VirtualItem {
     Card {
         row_idx: usize,
     },
+    /// A `propose_orbit_task_brief` tool row whose validated proposal the thread holds. It never
+    /// folds into a [`Self::WorkGroup`], and it is never an Orbit task card. `fingerprint`
+    /// changes with what the card shows (the proposal and any open edit), so the list measures
+    /// it again.
+    BriefProposal {
+        row_idx: usize,
+        fingerprint: u64,
+    },
     Notice {
         row_idx: usize,
     },
@@ -143,6 +151,7 @@ impl VirtualItem {
             | Self::Assistant { row_idx, .. }
             | Self::Approval { row_idx }
             | Self::Card { row_idx }
+            | Self::BriefProposal { row_idx, .. }
             | Self::Notice { row_idx } => Some(*row_idx..*row_idx + 1),
             Self::WorkGroup {
                 row_start, row_end, ..
@@ -206,6 +215,10 @@ impl VirtualItem {
                 format!("c:{}:{:016x}", row.entry.id(), row.card_hash())
             }
             Self::Notice { row_idx } => format!("n:{}", rows[*row_idx].entry.id()),
+            Self::BriefProposal {
+                row_idx,
+                fingerprint,
+            } => format!("bp:{}:{fingerprint:016x}", rows[*row_idx].entry.id()),
             Self::ChangedFiles { run_id, summary } => format!(
                 "cf:{run_id}:{}:{}:{}:{}",
                 summary.file_count,
@@ -243,7 +256,7 @@ impl VirtualItem {
             Self::Approval { row_idx } | Self::Notice { row_idx } => {
                 rows[*row_idx].entry.id() == target_id
             }
-            Self::Card { row_idx } => {
+            Self::Card { row_idx } | Self::BriefProposal { row_idx, .. } => {
                 let id = rows[*row_idx].entry.id();
                 target_id == id || target_id.starts_with(&format!("{id}:"))
             }
@@ -429,6 +442,8 @@ pub(super) struct RowCache {
     toc: Vec<TocEntry>,
     /// The worktree setup card's fingerprint while the card shows.
     worktree_setup: Option<u64>,
+    /// Tool rows that show a brief proposal card, by entry id, with the card's fingerprint.
+    brief_proposals: HashMap<String, u64>,
 }
 
 impl RowCache {
@@ -530,6 +545,7 @@ impl RowCache {
                 _ => 48.0,
             },
             VirtualItem::WorkGroup { .. } => 32.0,
+            VirtualItem::BriefProposal { .. } => 360.0,
             VirtualItem::Card { .. }
             | VirtualItem::Notice { .. }
             | VirtualItem::ChangedFiles { .. }
@@ -662,6 +678,14 @@ impl RowCache {
         self.splice_stats(&old_keys, total, total, 0)
     }
 
+    /// Sets which tool rows show a brief proposal card, by entry id, with each card's fingerprint.
+    /// True when it changed; the next [`Self::sync`] or [`Self::resync`] applies it.
+    pub(super) fn set_brief_proposals(&mut self, proposals: HashMap<String, u64>) -> bool {
+        let changed = self.brief_proposals != proposals;
+        self.brief_proposals = proposals;
+        changed
+    }
+
     /// Sets what the worktree setup card shows (`None`: no card). True when it changed.
     pub(super) fn set_worktree_setup(&mut self, fingerprint: Option<u64>) -> bool {
         let changed = self.worktree_setup != fingerprint;
@@ -724,6 +748,11 @@ impl RowCache {
         loading_earlier: bool,
     ) {
         let rows = &self.rows;
+        let proposals = &self.brief_proposals;
+        let proposal_of = |entry: &TimelineEntry| match entry {
+            TimelineEntry::Tool { id, .. } => proposals.get(id).copied(),
+            _ => None,
+        };
         // Terminal assistant message per run, and the live turn's start (after the last user
         // prompt) while working, for `show_meta`.
         let mut last_assistant_by_run: HashMap<&str, usize> = HashMap::new();
@@ -746,10 +775,22 @@ impl RowCache {
         let mut idx = 0usize;
 
         while idx < rows.len() {
+            // A brief proposal stands alone in the timeline, between the work around it.
+            if let Some(fingerprint) = proposal_of(&rows[idx].entry) {
+                base_items.push(VirtualItem::BriefProposal {
+                    row_idx: idx,
+                    fingerprint,
+                });
+                idx += 1;
+                continue;
+            }
             match &rows[idx].entry {
                 TimelineEntry::Thinking { .. } | TimelineEntry::Tool { .. } => {
                     let start = idx;
-                    while idx < rows.len() && is_work_entry(&rows[idx].entry) {
+                    while idx < rows.len()
+                        && is_work_entry(&rows[idx].entry)
+                        && proposal_of(&rows[idx].entry).is_none()
+                    {
                         idx += 1;
                     }
                     let has_active = rows[start..idx]
@@ -1746,6 +1787,84 @@ mod tests {
         assert!(matches!(items[2], VirtualItem::WorkGroup { .. }));
         assert!(matches!(items[3], VirtualItem::Card { row_idx: 3 }));
         assert!(matches!(items[4], VirtualItem::WorkGroup { .. }));
+    }
+
+    #[test]
+    fn a_brief_proposal_stands_apart_from_the_work_around_it() {
+        let tool = |id: &str| TimelineEntry::Tool {
+            id: id.to_owned(),
+            kind: "dynamic_tool".to_owned(),
+            title: "mcp__conn__propose_orbit_task_brief".to_owned(),
+            detail: None,
+            status: ItemStatus::Completed,
+            output_omitted: false,
+        };
+        let entries = vec![
+            tool("t1"),
+            tool("proposal"),
+            tool("t2"),
+            tool("t3"),
+            tool("broken"),
+        ];
+        let mut cache = RowCache::default();
+        // Only a row whose validated proposal the thread holds is split out; a malformed one
+        // (`broken`) stays an ordinary tool row in its work group.
+        assert!(cache.set_brief_proposals(HashMap::from([("proposal".to_owned(), 7)])));
+        cache.sync(
+            &entries,
+            &empty_timings(),
+            &empty_checkpoints(),
+            false,
+            false,
+            false,
+        );
+        let items = cache.items().to_vec();
+        assert_eq!(items.len(), 3, "work, the proposal, work: {items:?}");
+        assert!(matches!(
+            items[0],
+            VirtualItem::WorkGroup {
+                row_start: 0,
+                row_end: 1,
+                ..
+            }
+        ));
+        assert!(matches!(
+            items[1],
+            VirtualItem::BriefProposal {
+                row_idx: 1,
+                fingerprint: 7
+            }
+        ));
+        assert!(matches!(
+            items[2],
+            VirtualItem::WorkGroup {
+                row_start: 2,
+                row_end: 5,
+                ..
+            }
+        ));
+        assert!(
+            !cache
+                .items()
+                .iter()
+                .any(|item| matches!(item, VirtualItem::Card { .. })),
+            "a proposal is never a task card"
+        );
+        assert_eq!(cache.find_item_index_for_id("proposal"), Some(1));
+
+        // A new fingerprint (an edit) changes only the proposal's key, so only it is measured
+        // again.
+        assert!(cache.set_brief_proposals(HashMap::from([("proposal".to_owned(), 8)])));
+        let stats = cache.resync(&empty_timings(), &empty_checkpoints(), false, false, false);
+        assert_eq!(
+            (
+                stats.splice_start,
+                stats.splice_old_end,
+                stats.splice_new_end
+            ),
+            (1, 2, 2)
+        );
+        assert!(!cache.set_brief_proposals(HashMap::from([("proposal".to_owned(), 8)])));
     }
 
     #[test]

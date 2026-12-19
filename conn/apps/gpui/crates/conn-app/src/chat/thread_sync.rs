@@ -44,6 +44,7 @@ impl ChatView {
             self.working_started_at_ms = None;
             self._working_tick = None;
             self.cache.clear();
+            self.clear_brief_proposals();
             self.entry_timings.clear();
             self.subagent_models.clear();
             self.has_agent_cards = false;
@@ -245,6 +246,7 @@ impl ChatView {
         };
         let sync_start = std::time::Instant::now();
         let displayed = thread.displayed_entries();
+        self.sync_brief_proposals(thread, &displayed);
         let stats = self.sync_cache_entries(&displayed);
         let tail_pad_changed =
             self.sync_turn_tail_after_cache(prev_last_user_id.as_deref(), switched_thread, None);
@@ -376,6 +378,7 @@ impl ChatView {
             let position = self.reading_position();
             let prev_scroll = self.list_state.logical_scroll_top();
             let displayed = thread.displayed_entries();
+            self.sync_brief_proposals(thread, &displayed);
             let stats = self.sync_cache_entries(&displayed);
             let tail_pad_changed = self.sync_turn_tail_after_cache(
                 prev_last_user_id.as_deref(),

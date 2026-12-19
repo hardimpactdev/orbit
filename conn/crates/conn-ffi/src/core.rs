@@ -148,6 +148,8 @@ enum PumpControl {
     OpenThread(String),
     /// The session learned which environment this core serves.
     NameEnvironment(String),
+    /// The session's Hub Project identity changed: `None` once it was withdrawn.
+    HubFilings(Option<Arc<conn_state::HubFilings>>),
     /// The window [`conn_cache::Engine::open_thread`] read from the device.
     FinishOpen {
         ticket: u64,
@@ -649,6 +651,11 @@ impl ConnCore {
         let _ = self
             .ctrl_tx
             .send(PumpControl::NameEnvironment(environment_id));
+    }
+
+    /// Resolves this core's threads with the session's Hub Project identity from now on.
+    pub(crate) fn set_hub_filings(&self, hub: Option<Arc<conn_state::HubFilings>>) {
+        let _ = self.ctrl_tx.send(PumpControl::HubFilings(hub));
     }
 
     /// True when another environment answered at this server's address (the bearer wasn't sent).
@@ -2199,6 +2206,13 @@ impl PumpState {
             }
             PumpControl::NameEnvironment(environment_id) => {
                 self.shell.name_environment(&environment_id);
+                if self.shell.synchronized {
+                    self.mark_shell();
+                }
+                true
+            }
+            PumpControl::HubFilings(hub) => {
+                self.shell.set_hub_filings(hub);
                 if self.shell.synchronized {
                     self.mark_shell();
                 }

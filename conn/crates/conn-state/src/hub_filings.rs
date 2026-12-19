@@ -19,7 +19,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-/// A Project as the sidebar shows it: its Hub id, slug, display name and icon.
+/// A Project as the sidebar shows it: its Hub id, slug, display name and icon, with the icon
+/// revision the Hub confirmed alongside it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HubProject {
     pub id: i64,
@@ -27,6 +28,10 @@ pub struct HubProject {
     pub name: String,
     /// `None` when the Project has no icon: the sidebar draws the name's monogram.
     pub icon: Option<HubProjectIcon>,
+    /// The `icon_revision` the Hub's `project-sync` snapshot confirmed with [`Self::icon`]: the
+    /// `expected_icon_revision` an icon edit names. `None` when no snapshot confirmed one; an
+    /// edit then reads the Project from the Hub first and never assumes revision `0`.
+    pub icon_revision: Option<i64>,
 }
 
 /// A Project icon the Hub serves.
@@ -198,6 +203,7 @@ mod tests {
             slug: slug.to_owned(),
             name: String::new(),
             icon: None,
+            icon_revision: Some(0),
         }
     }
 
