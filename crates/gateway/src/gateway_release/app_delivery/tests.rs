@@ -1003,6 +1003,11 @@ async fn reconciles_commander_and_station_independently_and_backs_off_legacy_age
         vec![POLAR_HOST]
     );
     assert_eq!(r1.apps[&ApprovedMacApp::Station].failed.len(), 1);
+    assert_eq!(
+        rollout_pause().await,
+        None,
+        "a pre-Station agent rejection retries; it never pauses rollout"
+    );
 
     let cmd_row = macos_app_deliveries::get(POLAR_HOST, "commander")
         .await
@@ -1045,6 +1050,112 @@ async fn reconciles_commander_and_station_independently_and_backs_off_legacy_age
     assert_eq!(sta_row.status, DeliveryStatus::Installed);
     assert_eq!(sta_row.installed_revision.as_deref(), Some(COMMIT_V2));
     assert_eq!(sta_row.attempts, 0);
+}
+
+/// The automatic rollout pause's `(reason, node, error_code)`, if any.
+async fn rollout_pause() -> Option<(String, Option<String>, Option<String>)> {
+    let row = db::sql(
+        "SELECT json_extract(pause, '$.reason'), json_extract(pause, '$.node'),
+                json_extract(pause, '$.error_code')
+         FROM gateway_release_automation WHERE id = 1 AND pause IS NOT NULL",
+    )
+    .unwrap()
+    .select_one()
+    .await
+    .unwrap()?;
+    Some((
+        row.try_get(0).unwrap(),
+        row.try_get(1).unwrap(),
+        row.try_get(2).unwrap(),
+    ))
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_terminal_station_install_failure_pauses_rollout_but_commander_never_does(
+    app: Application,
+) {
+    let failing = Arc::new(Mutex::new(ApprovedMacApp::Commander));
+    let failing_c = Arc::clone(&failing);
+    let agent = Agent::new(move |kind, params| {
+        assert_eq!(kind, action::MACOS_APP_INSTALL);
+        let order: AppInstallOrder = serde_json::from_value(params.clone()).expect("order");
+        if order.app == *failing_c.lock().unwrap() {
+            return Err(ActionError::coded(
+                orbit_proto::macos_app_install::error_code::VERIFY_FAILED,
+                "codesign verification failed",
+            ));
+        }
+        Ok(ok_install_receipt(&order, None))
+    });
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+
+    let t0 = Utc::now();
+    configure_s3_storage().await;
+    publish_commander_release(COMMIT_V1, "0.9.1", ARCHIVE_SHA_V1, 50_000_000, t0).await;
+    setup_macos_node(
+        &gateway,
+        &agent,
+        POLAR_HOST,
+        "10.44.0.12",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+
+    // Commander's independent delivery fails a signature check: rollout keeps running.
+    let r1 = reconcile_with_options(&gateway, &test_opts(t0)).await;
+    assert_eq!(r1.apps[&ApprovedMacApp::Commander].failed.len(), 1);
+    assert_eq!(rollout_pause().await, None);
+
+    // A Station signature failure is terminal: rollout pauses durably on that node.
+    *failing.lock().unwrap() = ApprovedMacApp::Station;
+    publish_station_release(COMMIT_V2, "0.8.2", ARCHIVE_SHA_V2, 20_000_000, t0, true).await;
+    let r2 = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::seconds(1))).await;
+    assert_eq!(r2.apps[&ApprovedMacApp::Station].failed.len(), 1);
+    assert_eq!(
+        rollout_pause().await,
+        Some((
+            "mac_install_failed".to_owned(),
+            Some(POLAR_HOST.to_owned()),
+            Some(orbit_proto::macos_app_install::error_code::VERIFY_FAILED.to_owned()),
+        ))
+    );
+}
+
+#[test]
+fn only_terminal_station_failures_pause_rollout() {
+    use orbit_proto::macos_app_install::error_code as code;
+    for terminal in [
+        code::DOWNLOAD_MISMATCH,
+        code::ARCHIVE_INVALID,
+        code::VERIFY_FAILED,
+        code::SWAP_FAILED,
+        code::STATE_FAILED,
+        code::POLICY_VIOLATION,
+        ERROR_BAD_RECEIPT,
+    ] {
+        assert!(
+            pauses_fleet_rollout(ApprovedMacApp::Station, terminal),
+            "{terminal}"
+        );
+        assert!(
+            !pauses_fleet_rollout(ApprovedMacApp::Commander, terminal),
+            "{terminal}"
+        );
+    }
+    for retried in [
+        code::VALIDATION_FAILED,
+        code::DOWNLOAD_FAILED,
+        code::HOST_REFUSED,
+        "node.busy",
+        "operation.interrupted",
+        orbit_proto::ACTION_FAILED,
+    ] {
+        assert!(
+            !pauses_fleet_rollout(ApprovedMacApp::Station, retried),
+            "{retried}"
+        );
+    }
 }
 
 #[test]

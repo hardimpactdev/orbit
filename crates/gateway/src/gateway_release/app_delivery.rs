@@ -58,6 +58,7 @@ use crate::AppState;
 
 use super::{
     automation::{
+        self,
         fleet::{self, NodeLockCheck},
         promoted,
     },
@@ -438,7 +439,9 @@ pub(crate) fn spawn_reconcile_with_force(
 
 /// Runs one complete, strictly error-isolated macOS app auto-delivery reconciliation pass.
 ///
-/// Never returns an error or pauses Gateway, Fleet, Signing, or Polar automation.
+/// Never returns an error. It pauses automatic rollout (`mac_install_failed`) only after a terminal
+/// Station install failure; Commander failures never pause Gateway, Fleet, Signing, or Polar
+/// automation.
 #[cfg(test)]
 pub(crate) async fn reconcile(
     gateway: &AppState,
@@ -1436,6 +1439,18 @@ async fn reconcile_node(
                 }),
             )
             .await;
+            if pauses_fleet_rollout(app, error_code) {
+                match db::transaction(async |_| {
+                    automation::pause_mac_install(node_name, commit, error_code).await
+                })
+                .await
+                {
+                    Ok(_) => {}
+                    Err(err) => report.errors.push(format!(
+                        "pause rollout after {node_name}/{app_id} install failure: {err}"
+                    )),
+                }
+            }
             report.failed.push((node_name.to_owned(), redacted));
             false
         }
@@ -1456,6 +1471,27 @@ async fn reconcile_node(
             false
         }
     }
+}
+
+/// Whether a settled `macos.app_install` failure must durably pause automatic rollout.
+///
+/// Only a Station install pauses, and only on a terminal archive, signature, swap, state or
+/// receipt failure. Commander delivery stays independent of fleet rollout, and download, busy,
+/// offline or pre-Station agent (`validation.failed`) failures retry through the delivery
+/// backoff instead.
+fn pauses_fleet_rollout(app: ApprovedMacApp, error_code: &str) -> bool {
+    use orbit_proto::macos_app_install::error_code as code;
+    app == ApprovedMacApp::Station
+        && matches!(
+            error_code,
+            code::DOWNLOAD_MISMATCH
+                | code::ARCHIVE_INVALID
+                | code::VERIFY_FAILED
+                | code::SWAP_FAILED
+                | code::STATE_FAILED
+                | code::POLICY_VIOLATION
+                | ERROR_BAD_RECEIPT
+        )
 }
 
 fn is_in_failure_backoff(

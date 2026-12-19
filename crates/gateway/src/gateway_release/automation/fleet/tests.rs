@@ -4013,3 +4013,192 @@ async fn fleet_wait_until_available_wakes_when_exclusive_clears_and_queues_behin
         "Shared C must promote once fleet rollout finishes"
     );
 }
+
+/// Records a settled `tool.update` of `node`'s agent to `sha` that failed with `code`.
+async fn failed_macos_update(node_name: &str, sha: &str, code: &str) {
+    let agent = tool(node_name).await;
+    let mut op = operations::record(
+        node_name,
+        operations::tools::UPDATE,
+        json!({
+            "tool_id": agent.id,
+            "manager": tools::AGENT_MANAGER,
+            "package": tools::AGENT_PACKAGE,
+            "desired_version": sha,
+        }),
+    )
+    .await
+    .unwrap();
+    op.status = db::Status::Failed;
+    op.error_code = Some(code.into());
+    op.finished_at = Some(Utc::now() - TimeDelta::seconds(10));
+    db::finish_operation(&op).await.unwrap();
+    tools::set_failed(agent.id, "update", code, Utc::now())
+        .await
+        .unwrap();
+}
+
+/// One agent-only pass toward [`AGENT`], or toward a newer verified green Gateway commit when
+/// `green` is set, with signed Darwin and Linux pins available.
+async fn mac_pass(gateway: &AppState, green: Option<&str>) -> Work {
+    tick_with_signing(
+        gateway,
+        || Some(GATEWAY.to_owned()),
+        async |_, _| {
+            Ok(Inspection {
+                head: green.unwrap_or(AGENT).into(),
+                green: green.map(str::to_owned),
+            })
+        },
+        async |_| Ok(Some(AGENT.into())),
+        async |sha, platform| Ok(platform_resolved_pin(&sha, platform)),
+        async |_| Ok(MigrationEligibility::Eligible),
+        async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
+        async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+    )
+    .await
+    .unwrap()
+}
+
+#[laravel::test(app = testing_with_darwin_origin)]
+async fn a_terminal_canary_install_failure_pauses_rollout_durably(app: Application) {
+    record_serving().await;
+    let gateway = gateway_state(&app).await;
+    change(Change::Enable).await.unwrap();
+    node(&gateway, "prod1", &[], true).await;
+    register_baseline_mac(&gateway, CANARY_MAC_HOST).await;
+    register_baseline_mac(&gateway, SIGNING_HOST).await;
+    // The canary's install of AGENT failed its health check: a terminal failure.
+    failed_macos_update(CANARY_MAC_HOST, AGENT, "tool.agent_health_check_failed").await;
+
+    assert!(matches!(mac_pass(&gateway, None).await, Work::Idle));
+
+    let state = super::super::state().await.unwrap();
+    let pause = state.pause.as_ref().expect("a terminal Mac failure pauses");
+    assert_eq!(pause.reason, super::super::PauseReason::MacInstallFailed);
+    assert_eq!(pause.node.as_deref(), Some(CANARY_MAC_HOST));
+    assert_eq!(pause.sha, AGENT);
+    assert_eq!(
+        pause.error_code.as_deref(),
+        Some("tool.agent_health_check_failed")
+    );
+    assert!(!state.running());
+    assert!(
+        !state.can_auto_heal_fleet_pause(),
+        "a green main webhook must not wake a Mac install pause"
+    );
+    // Neither the next Mac nor Linux took the build.
+    assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 0);
+    assert_eq!(count_tool_updates(CANARY_MAC_HOST, AGENT).await, 1);
+    assert_eq!(converges().await, 0);
+    assert_ne!(tool("prod1").await.desired_version.as_deref(), Some(AGENT));
+
+    // The pause lives in the database, so every later pass (a periodic tick, a webhook wake, or
+    // the first pass after a Gateway restart) reads it back and stays idle, even when a strictly
+    // newer verified green commit arrives.
+    let revision = state.revision;
+    for green in [None, Some(NEXT)] {
+        assert!(matches!(mac_pass(&gateway, green).await, Work::Idle));
+        let after = super::super::state().await.unwrap();
+        assert_eq!(after.revision, revision, "nothing moved");
+        assert_eq!(
+            after.pause.unwrap().reason,
+            super::super::PauseReason::MacInstallFailed
+        );
+    }
+    // A later Linux fleet failure cannot replace it with an auto-healable pause, and the
+    // auto-heal path refuses to clear it.
+    db::transaction(async |_| super::super::pause_fleet(GATEWAY, Some("operator")).await)
+        .await
+        .unwrap();
+    assert!(!super::super::clear_fleet_pause(revision).await.unwrap());
+    assert_eq!(
+        super::super::state().await.unwrap().pause.unwrap().reason,
+        super::super::PauseReason::MacInstallFailed
+    );
+    assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 0);
+    assert_eq!(converges().await, 0);
+
+    // The operator resume is the only way out; the same unresolved failure pauses again before
+    // the next Mac takes the build.
+    change(Change::Resume).await.unwrap();
+    assert!(matches!(mac_pass(&gateway, None).await, Work::Idle));
+    assert_eq!(
+        super::super::state().await.unwrap().pause.unwrap().reason,
+        super::super::PauseReason::MacInstallFailed
+    );
+    assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 0);
+    assert_eq!(converges().await, 0);
+}
+
+#[laravel::test(app = testing_with_darwin_origin)]
+async fn a_mac_install_pause_escalates_an_auto_healable_fleet_pause(app: Application) {
+    record_serving().await;
+    let gateway = gateway_state(&app).await;
+    change(Change::Enable).await.unwrap();
+    db::transaction(async |_| super::super::pause_fleet(GATEWAY, Some("operator")).await)
+        .await
+        .unwrap();
+    assert!(
+        db::transaction(async |_| {
+            super::super::pause_mac_install(
+                CANARY_MAC_HOST,
+                AGENT,
+                "macos_app_install.verify_failed",
+            )
+            .await
+        })
+        .await
+        .unwrap()
+    );
+    let state = super::super::state().await.unwrap();
+    assert_eq!(
+        state.pause.as_ref().unwrap().reason,
+        super::super::PauseReason::MacInstallFailed
+    );
+    assert!(!state.can_auto_heal_fleet_pause());
+    let (status, body) = call(
+        &gateway,
+        Method::GET,
+        "/api/v1/gateway/release-automation",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"]["pause"]["reason"], "mac_install_failed");
+    assert_eq!(body["data"]["pause"]["node"], CANARY_MAC_HOST);
+    assert_eq!(
+        body["data"]["pause"]["error_code"],
+        "macos_app_install.verify_failed"
+    );
+}
+
+#[laravel::test(app = testing_with_darwin_origin)]
+async fn a_busy_mac_defers_without_spending_the_retry_budget_or_pausing(app: Application) {
+    record_serving().await;
+    let gateway = gateway_state(&app).await;
+    change(Change::Enable).await.unwrap();
+    register_baseline_mac(&gateway, CANARY_MAC_HOST).await;
+    for _ in 0..MAX_INTERRUPTED_MACOS_RETRIES + 1 {
+        failed_macos_update(CANARY_MAC_HOST, AGENT, BUSY_SWAP).await;
+    }
+    let action = plan_macos_node_action(
+        &gateway,
+        &tool(CANARY_MAC_HOST).await,
+        AGENT,
+        DIGEST,
+        DARWIN_BINARY_DIGEST,
+        MigrationEligibility::Eligible,
+    )
+    .await
+    .unwrap();
+    assert_eq!(action, MacosNodeAction::DispatchUpdate { pass2: false });
+
+    let work = mac_pass(&gateway, None).await;
+    assert!(!paused().await, "a busy Mac never pauses rollout: {work:?}");
+    assert_eq!(
+        count_tool_updates(CANARY_MAC_HOST, AGENT).await,
+        MAX_INTERRUPTED_MACOS_RETRIES + 2,
+        "the busy node retries"
+    );
+}
