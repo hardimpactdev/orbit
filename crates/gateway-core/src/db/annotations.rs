@@ -450,6 +450,7 @@ pub async fn intake(
         if let Some(key) = key {
             store_receipt(key, &request_print, &new.capture, now).await?;
         }
+        record_change(id, new.project_id, &new.owner, now).await?;
         let created = visible(id, &new.owner, attempts)
             .await?
             .ok_or_else(|| laravel::Error::msg("inserted annotation missing"))?;
@@ -553,6 +554,9 @@ pub async fn claim(
         .update()
         .await?;
         let current = visible(id, owner, attempts).await?;
+        if let (Some(a), true) = (&current, claimed > 0) {
+            record_change(id, a.project_id, owner, now).await?;
+        }
         Ok(match current {
             None => Transition::NotFound,
             Some(a) if claimed > 0 => Transition::Done(Box::new(a)),
@@ -590,9 +594,11 @@ pub async fn release(
         if released == 0 {
             return refusal(id, owner, claimant).await;
         }
-        Ok(visible(id, owner, attempts)
-            .await?
-            .map_or(Transition::NotFound, |a| Transition::Done(Box::new(a))))
+        let Some(a) = visible(id, owner, attempts).await? else {
+            return Ok(Transition::NotFound);
+        };
+        record_change(id, a.project_id, owner, now).await?;
+        Ok(Transition::Done(Box::new(a)))
     })
     .await
 }
@@ -623,6 +629,9 @@ pub async fn complete(
         .update()
         .await?;
         let current = visible(id, owner, attempts).await?;
+        if let (Some(a), true) = (&current, completed > 0) {
+            record_change(id, a.project_id, owner, now).await?;
+        }
         Ok(match current {
             None => Transition::NotFound,
             Some(a) if completed > 0 || a.status == Status::Done => Transition::Done(Box::new(a)),
@@ -675,9 +684,15 @@ pub async fn reassign(
         .update()
         .await?;
         if moved > 0 {
-            return Ok(visible(id, to, attempts)
-                .await?
-                .map_or(Reassign::NotFound, Reassign::Reassigned));
+            let Some(a) = visible(id, to, attempts).await? else {
+                return Ok(Reassign::NotFound);
+            };
+            // The old owner sees it leave and the new one sees it arrive.
+            record_change(id, a.project_id, from, now).await?;
+            if to != from {
+                record_change(id, a.project_id, to, now).await?;
+            }
+            return Ok(Reassign::Reassigned(a));
         }
         Ok(visible(id, from, attempts)
             .await?
@@ -714,10 +729,17 @@ pub async fn remove(id: i64, owner: &Owner, now: DateTime<Utc>) -> Result<Remova
         .update()
         .await?;
         if tombstoned > 0 {
+            let project_id: i64 =
+                sql("SELECT project_id FROM annotation_tombstones WHERE annotation_id = ?1")?
+                    .bind(id)
+                    .scalar()
+                    .await?
+                    .ok_or_else(|| laravel::Error::msg("inserted tombstone missing"))?;
             sql("DELETE FROM annotations WHERE id = ?1")?
                 .bind(id)
                 .delete()
                 .await?;
+            record_change(id, project_id, owner, now).await?;
             return Ok(Removal::Removed);
         }
         let before: Option<i64> = sql("SELECT 1 FROM annotation_tombstones
@@ -734,6 +756,210 @@ pub async fn remove(id: i64, owner: &Owner, now: DateTime<Utc>) -> Result<Remova
         })
     })
     .await
+}
+
+/// How long the change log keeps a change. A cursor older than this is answered with the whole list again.
+pub const CHANGE_RETENTION: chrono::Duration = chrono::Duration::days(7);
+
+/// Takes the next change sequence and logs that `owner`'s view of annotation `id`, in `project_id`, changed. Called
+/// in the transaction that makes the change, so the sequence advances exactly when it commits; the Gateway's one
+/// writer connection commits changes in sequence order. Prunes changes older than [`CHANGE_RETENTION`] and raises the
+/// floor past them.
+pub async fn record_change(
+    id: i64,
+    project_id: i64,
+    owner: &Owner,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let seq: i64 =
+        sql("UPDATE annotation_change_cursor SET head = head + 1 WHERE id = 1 RETURNING head")?
+            .scalar()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("annotation change cursor missing"))?;
+    sql("INSERT INTO annotation_changes (seq, annotation_id, project_id, owner_environment_id, owner_thread_id,
+             changed_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?
+    .bind(seq)
+    .bind(id)
+    .bind(project_id)
+    .bind(&owner.environment_id)
+    .bind(&owner.thread_id)
+    .bind(ts(now))
+    .statement()
+    .await?;
+    let expired = sql("SELECT max(seq) FROM annotation_changes WHERE changed_at < ?1")?
+        .bind(ts(now - CHANGE_RETENTION))
+        .scalar::<Option<i64>>()
+        .await?
+        .flatten();
+    if let Some(expired) = expired {
+        sql("DELETE FROM annotation_changes WHERE seq <= ?1")?
+            .bind(expired)
+            .delete()
+            .await?;
+        sql("UPDATE annotation_change_cursor SET floor = max(floor, ?1) WHERE id = 1")?
+            .bind(expired)
+            .statement()
+            .await?;
+    }
+    Ok(())
+}
+
+/// Logs a change for the owner of `id` as it stands now, if it exists: for a write that changes what its owner sees
+/// without a store transition here, such as an attached screenshot.
+pub async fn record_owner_change(id: i64, now: DateTime<Utc>) -> Result<()> {
+    let current = sql(
+        "SELECT project_id, owner_environment_id, owner_thread_id FROM annotations WHERE id = ?1",
+    )?
+    .bind(id)
+    .select_one()
+    .await?;
+    if let Some(r) = current {
+        let owner = Owner {
+            environment_id: r.try_get(1)?,
+            thread_id: r.try_get(2)?,
+        };
+        record_change(id, r.try_get(0)?, &owner, now).await?;
+    }
+    Ok(())
+}
+
+/// What a removed or cleared destination takes from its annotations' owners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Destination {
+    /// The Project and, by cascade, its annotations are about to be deleted.
+    Project(i64),
+    /// The Instance is about to be deleted, which clears its annotations' `instance_id`.
+    Instance(i64),
+}
+
+/// Logs a change for every annotation `destination` holds, before the delete that changes them by cascade. Called in
+/// the deleting transaction.
+pub async fn record_destination_change(destination: Destination, now: DateTime<Utc>) -> Result<()> {
+    let rows = match destination {
+        Destination::Project(project_id) => sql(
+            "SELECT id, project_id, owner_environment_id, owner_thread_id FROM annotations WHERE project_id = ?1",
+        )?
+        .bind(project_id),
+        Destination::Instance(instance_id) => sql(
+            "SELECT id, project_id, owner_environment_id, owner_thread_id FROM annotations WHERE instance_id = ?1",
+        )?
+        .bind(instance_id),
+    }
+    .select()
+    .await?;
+    for r in &rows {
+        let owner = Owner {
+            environment_id: r.try_get(2)?,
+            thread_id: r.try_get(3)?,
+        };
+        record_change(r.try_get(0)?, r.try_get(1)?, &owner, now).await?;
+    }
+    Ok(())
+}
+
+/// The change log's bounds and the Hub's cursor key, read in the refresh's transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeLog {
+    /// The last change sequence handed out.
+    pub head: i64,
+    /// The highest sequence pruned: a cursor below it is answered with the whole list again.
+    pub floor: i64,
+    /// A random key this Hub made once, so a cursor's scope fingerprint names nothing the caller cannot already see
+    /// and a cursor from another Hub's database never matches.
+    key: String,
+}
+
+/// The change log's bounds now.
+pub async fn change_log() -> Result<ChangeLog> {
+    let r = sql("SELECT head, floor, key FROM annotation_change_cursor WHERE id = 1")?
+        .select_one()
+        .await?
+        .ok_or_else(|| laravel::Error::msg("annotation change cursor missing"))?;
+    Ok(ChangeLog {
+        head: r.try_get(0)?,
+        floor: r.try_get(1)?,
+        key: r.try_get(2)?,
+    })
+}
+
+/// Each annotation `owner`'s view changed after sequence `after`, once, with its Project: oldest change first.
+pub async fn changed_since(owner: &Owner, after: i64) -> Result<Vec<(i64, i64)>> {
+    sql(
+        "SELECT annotation_id, project_id, min(seq) AS first FROM annotation_changes
+         WHERE owner_environment_id = ?1 AND owner_thread_id = ?2 AND seq > ?3
+         GROUP BY annotation_id, project_id ORDER BY first",
+    )?
+    .bind(&owner.environment_id)
+    .bind(&owner.thread_id)
+    .bind(after)
+    .select()
+    .await?
+    .iter()
+    .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+    .collect()
+}
+
+/// The Projects `owner` holds annotations in, in order.
+pub async fn owner_projects(owner: &Owner) -> Result<Vec<i64>> {
+    sql("SELECT DISTINCT project_id FROM annotations
+         WHERE owner_environment_id = ?1 AND owner_thread_id = ?2 ORDER BY project_id")?
+    .bind(&owner.environment_id)
+    .bind(&owner.thread_id)
+    .select()
+    .await?
+    .iter()
+    .map(|r| r.try_get(0))
+    .collect()
+}
+
+/// What a refresh cursor is valid for: one owner, one filter, and the caller's reach. A cursor read with another scope
+/// is refused, so a client whose access changed reads the whole list again instead of keeping rows it no longer
+/// reaches or missing rows it reaches again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorScope<'a> {
+    pub owner: &'a Owner,
+    pub filter: Filter,
+    /// The Projects among `owner`'s annotations the caller does not reach, in order.
+    pub unreached: &'a [i64],
+}
+
+/// The longest cursor accepted; anything longer is not one this Hub wrote.
+const CURSOR_MAX: usize = 64;
+
+fn scope_fingerprint(log: &ChangeLog, scope: &CursorScope<'_>) -> String {
+    let digest = sha256(&json!({
+        "key": log.key,
+        "owner_environment_id": scope.owner.environment_id,
+        "owner_thread_id": scope.owner.thread_id,
+        "project_id": scope.filter.project_id,
+        "status": scope.filter.status.map(Status::as_str),
+        "unreached": scope.unreached,
+    }));
+    digest[..16].to_owned()
+}
+
+/// The opaque cursor for a read of `scope` that saw every change up to `log.head`.
+#[must_use]
+pub fn cursor(log: &ChangeLog, scope: &CursorScope<'_>) -> String {
+    format!("{}-{}", log.head, scope_fingerprint(log, scope))
+}
+
+/// The sequence `token` was read at, if it is a cursor this Hub wrote for `scope` and the change log still holds
+/// every change after it. `None` asks for the whole list: a malformed or foreign cursor, one for another scope, one
+/// ahead of the log (such as after a restore) or one older than its retained floor.
+#[must_use]
+pub fn resume_from(token: &str, log: &ChangeLog, scope: &CursorScope<'_>) -> Option<i64> {
+    if token.len() > CURSOR_MAX {
+        return None;
+    }
+    let (seq, fingerprint) = token.split_once('-')?;
+    if seq.is_empty() || !seq.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let seq: i64 = seq.parse().ok()?;
+    (seq >= log.floor && seq <= log.head && fingerprint == scope_fingerprint(log, scope))
+        .then_some(seq)
 }
 
 #[cfg(test)]
@@ -1279,5 +1505,145 @@ mod tests {
         assert_eq!(last, Some(1));
         assert_eq!(count("annotation_requests").await, 0);
         assert_eq!(count("annotations").await, 2);
+    }
+
+    fn scope<'a>(owner: &'a Owner, unreached: &'a [i64]) -> CursorScope<'a> {
+        CursorScope {
+            owner,
+            filter: Filter::default(),
+            unreached,
+        }
+    }
+
+    async fn changed(owner: &Owner, after: i64) -> Vec<i64> {
+        changed_since(owner, after)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn every_change_advances_the_cursor_for_each_owner_it_touches() {
+        let p = project("shop", "SHP").await;
+        let (t1, t2) = (owner("t1"), owner("t2"));
+        let start = change_log().await.unwrap();
+        let a = created(
+            intake(&new(p, "cap-1", "Fix"), None, &NoTasks, Utc::now())
+                .await
+                .unwrap(),
+        );
+        let b = created(
+            intake(&new(p, "cap-2", "Other"), None, &NoTasks, Utc::now())
+                .await
+                .unwrap(),
+        );
+        let after_intake = change_log().await.unwrap().head;
+        assert_eq!(after_intake, start.head + 2);
+        assert_eq!(changed(&t1, start.head).await, [a.id, b.id]);
+        // A replay and a refused claim change nothing.
+        intake(&new(p, "cap-1", "Fix"), None, &NoTasks, Utc::now())
+            .await
+            .unwrap();
+        claim(a.id, &t2, "w", &NoTasks, Utc::now()).await.unwrap();
+        assert_eq!(change_log().await.unwrap().head, after_intake);
+
+        claim(a.id, &t1, "w", &NoTasks, Utc::now()).await.unwrap();
+        assert_eq!(changed(&t1, after_intake).await, [a.id]);
+        let claimed = change_log().await.unwrap().head;
+
+        // A reassignment touches the old owner and the new one; the sibling it never reached sees nothing.
+        let Reassign::Reassigned(moved) =
+            reassign(a.id, &t1, 2, &t2, Binding::default(), &NoTasks, Utc::now())
+                .await
+                .unwrap()
+        else {
+            panic!("reassigned");
+        };
+        assert_eq!(moved.owner, t2);
+        assert_eq!(changed(&t1, claimed).await, [a.id]);
+        assert_eq!(changed(&t2, claimed).await, [a.id]);
+        assert!(changed(&owner("t3"), start.head).await.is_empty());
+
+        // A removal is logged for its owner after the row is gone.
+        let moved_at = change_log().await.unwrap().head;
+        assert_eq!(
+            remove(b.id, &t1, Utc::now()).await.unwrap(),
+            Removal::Removed
+        );
+        assert_eq!(changed(&t1, moved_at).await, [b.id]);
+        assert!(get(b.id, &t1, &NoTasks).await.unwrap().is_none());
+
+        // Deleting the Project logs its remaining annotations for their owners.
+        let removed_at = change_log().await.unwrap().head;
+        crate::db::projects::delete_project(p).await.unwrap();
+        assert_eq!(changed(&t2, removed_at).await, [a.id]);
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_cursor_resumes_only_within_its_scope_and_the_retained_window() {
+        let p = project("shop", "SHP").await;
+        let t1 = owner("t1");
+        let long_ago = Utc::now() - CHANGE_RETENTION - chrono::Duration::hours(1);
+        let old = created(
+            intake(&new(p, "cap-1", "Old"), None, &NoTasks, long_ago)
+                .await
+                .unwrap(),
+        );
+        let log = change_log().await.unwrap();
+        let token = cursor(&log, &scope(&t1, &[]));
+        assert_eq!(resume_from(&token, &log, &scope(&t1, &[])), Some(log.head));
+
+        // Another owner, filter or reach, a foreign or malformed cursor, and one ahead of the log, resume nothing.
+        assert_eq!(resume_from(&token, &log, &scope(&owner("t2"), &[])), None);
+        assert_eq!(resume_from(&token, &log, &scope(&t1, &[p])), None);
+        let filtered = CursorScope {
+            filter: Filter {
+                project_id: Some(p),
+                status: None,
+            },
+            ..scope(&t1, &[])
+        };
+        assert_eq!(resume_from(&token, &log, &filtered), None);
+        let ahead = format!("{}{}", log.head + 1, &token[token.find('-').unwrap()..]);
+        for bad in [
+            "",
+            "x",
+            "1",
+            "-1-abc",
+            "1-zz",
+            ahead.as_str(),
+            &"9".repeat(80),
+        ] {
+            assert_eq!(resume_from(bad, &log, &scope(&t1, &[])), None, "{bad}");
+        }
+        let foreign = ChangeLog {
+            key: "another-hub".into(),
+            ..log.clone()
+        };
+        assert_eq!(resume_from(&token, &foreign, &scope(&t1, &[])), None);
+
+        // A change now prunes the one older than the retention window and raises the floor past the cursor.
+        let initial = cursor(
+            &ChangeLog {
+                head: log.head - 1,
+                ..log.clone()
+            },
+            &scope(&t1, &[]),
+        );
+        created(
+            intake(&new(p, "cap-2", "New"), None, &NoTasks, Utc::now())
+                .await
+                .unwrap(),
+        );
+        let pruned = change_log().await.unwrap();
+        assert_eq!(pruned.floor, log.head);
+        assert_eq!(resume_from(&initial, &pruned, &scope(&t1, &[])), None);
+        assert_eq!(
+            resume_from(&token, &pruned, &scope(&t1, &[])),
+            Some(log.head)
+        );
+        assert!(!changed(&t1, 0).await.contains(&old.id));
     }
 }

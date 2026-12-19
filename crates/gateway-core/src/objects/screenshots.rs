@@ -337,6 +337,7 @@ impl Store {
                 .await
                 .map_err(|e| laravel::Error::msg(format!("publish annotation screenshot: {e}")))?;
             annotation_assets::insert(&asset).await?;
+            crate::db::annotations::record_owner_change(annotation_id, now).await?;
             Ok(Attach::Created(asset))
         })
         .await;

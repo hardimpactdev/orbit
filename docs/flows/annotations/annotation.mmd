@@ -11,7 +11,7 @@ sequenceDiagram
   C->>G: Accept, list, claim, reassign or remove<br/>/api/v1/annotations[/{annotation}[/claim · /reassign]]
   %%> Requests:
   %%> - `POST /annotations` (`annotation:create`): one capture for an owner thread, with `target` (the `resolve-target` lookup) and an optional `Idempotency-Key`
-  %%> - `GET /annotations?environment_id&thread_id` (`annotation:list`): the owner thread's annotations, optionally by `project_id` and `status`
+  %%> - `GET /annotations?environment_id&thread_id` (`annotation:list`): the owner thread's annotations, optionally by `project_id` and `status`, and with `cursor` only what changed since an earlier read
   %%> - `POST /annotations/{annotation}/claim` (`annotation:claim`): claim a `todo` annotation for `claimant_thread_id`
   %%> - `POST /annotations/{annotation}/reassign` (`annotation:reassign`): move it to the thread `to` names at `expected_revision`
   %%> - `DELETE /annotations/{annotation}?environment_id&thread_id` (`annotation:delete`): remove it and keep its tombstone
@@ -48,11 +48,26 @@ sequenceDiagram
       end
     end
   else GET: list
-    G->>D: Read the owner thread's rows<br/>owner filter · Project access
+    G->>D: Read the owner thread's Projects and the change log<br/>owner filter · Project access · annotation_change_cursor
     %%> What it does:
     %%> - only the named thread's rows are read: a sibling thread's are never counted
     %%> - rows in a Project the caller no longer reaches are left out; naming one in `project_id` is `403 node_access.required`
-    G-->>C: 200 OK<br/>annotations by Project and number
+    %%> - every answer carries an opaque `meta.cursor`: the change sequence read, fingerprinted with the owner, the filters and the thread's Projects the caller does not reach, under a key the Hub made once
+    alt a cursor the Hub can resume
+      G->>D: Read the thread's changes after the cursor<br/>annotation_changes · annotations
+      %%> What it does:
+      %%> - every intake, claim, release, completion, screenshot and removal logs its owner; a reassignment logs the old owner and the new one; deleting a Project or Instance logs each annotation's owner; each change takes the next sequence in its own transaction
+      %%> - a change in a Project the caller does not reach is skipped, never named; one that left a Project the thread no longer holds and the caller no longer reaches cannot be named either, so the whole list is answered instead
+      G-->>C: 200 OK · meta.mode changes<br/>changed rows as they are now · meta.removed IDs
+      %%> Returns:
+      %%> - `data`: each changed annotation still in the thread's view and the filter, as it is now
+      %%> - `meta.removed`: each that left it: removed, reassigned to another thread, deleted with its Project or out of the status filter
+    else no cursor, or one it cannot resume
+      G->>D: Read the owner thread's rows<br/>annotations by Project and number
+      %%> What it does:
+      %%> - a cursor that is malformed, for another owner, filter or Hub, ahead of the sequence, below the floor of changes kept 7 days, or read before the caller's reach to one of the thread's Projects changed is never refused and never answered with changes
+      G-->>C: 200 OK · meta.mode full<br/>annotations by Project and number · meta.full_refresh_required when a cursor was sent
+    end
   else POST claim
     G->>D: Claim in one statement<br/>owner · todo → in_progress · revision + 1
     %%> Requirements:
