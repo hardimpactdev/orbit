@@ -22794,6 +22794,144 @@
         }
       }
     },
+    "/api/v1/tasks/{task}/history": {
+      "parameters": [
+        {
+          "name": "task",
+          "in": "path",
+          "required": true,
+          "description": "The task or subtask ID.",
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      ],
+      "get": {
+        "operationId": "task-history",
+        "summary": "Read a task's conversation history",
+        "tags": [
+          "Tasks"
+        ],
+        "description": "Reads one page of the task's attempts, oldest first: each recorded conversation of the task's agents (every first, correction and conflict round) with its temporary, redacted conversation history (message content, tool activity and the child threads captured under it) and its availability. A task reads its own agents' attempts, its subtasks' included; a subtask reads only its own agents' attempts, as its `task:show` evidence does. Another task's attempt is never read: naming one answers `404 not_found`. Each export is `archived` once `task:archive` deleted the task's history, `unavailable` when none was stored, and otherwise `complete` or `incomplete` with its `reason` and `omitted` items. Needs Gateway access, because it shows conversation content. The read is passive: it reads stored records only and never reaches the task instance or Conn.",
+        "parameters": [
+          {
+            "name": "attempt",
+            "in": "query",
+            "description": "Read only this attempt, an `attempts[].id` of the task.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum attempts to return.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 20,
+              "default": 5
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "The previous page\u2019s `meta.next_cursor` value.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of the task's attempts.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "meta"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "task_id",
+                        "archived_at",
+                        "attempts"
+                      ],
+                      "properties": {
+                        "task_id": {
+                          "type": "integer"
+                        },
+                        "archived_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "format": "date-time",
+                          "description": "When `task:archive` deleted the task's history (a subtask's task); `null` until then."
+                        },
+                        "attempts": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/TaskHistoryAttempt"
+                          }
+                        }
+                      }
+                    },
+                    "meta": {
+                      "type": "object",
+                      "required": [
+                        "next_cursor"
+                      ],
+                      "properties": {
+                        "next_cursor": {
+                          "type": [
+                            "string",
+                            "null"
+                          ],
+                          "description": "Pass as `cursor` for the next page; `null` on the last one."
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The extension is off (`extension.disabled`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid task ID, `attempt`, `limit` or `cursor`, or an unknown argument (`validation_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/tasks/{task}/start": {
       "parameters": [
         {
@@ -28523,6 +28661,240 @@
         },
         "description": "Linux public DNS upstream observation. Null fields mean unknown or unavailable."
       },
+      "WireGuardHealth": {
+        "type": "object",
+        "required": [
+          "status",
+          "reason",
+          "observed_at",
+          "interface",
+          "interface_state",
+          "peers"
+        ],
+        "properties": {
+          "status": {
+            "$ref": "#/components/schemas/HealthStatus",
+            "description": "`ok` when at least one peer has a live handshake, `failing` when every handshake the peers completed has expired, else `unknown`."
+          },
+          "reason": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HealthReason"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the tunnel is not `ok`; null when it is."
+          },
+          "observed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "UTC time the agent sampled the tunnel (RFC 3339), or null without an observation."
+          },
+          "interface": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The interface name the agent read."
+          },
+          "interface_state": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WireGuardInterfaceState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The interface state, or null when unknown."
+          },
+          "peers": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "description": "Every peer sorted by public key: a hub lists one per Node, a Node one per hub it holds. Null when the device is not up or the observation is not usable.",
+            "items": {
+              "$ref": "#/components/schemas/WireGuardPeerHealth"
+            }
+          }
+        },
+        "description": "The Node's WireGuard tunnel health as the Hub reads its latest report. An observation only: it never marks the Node out of sync and never triggers a repair."
+      },
+      "HealthStatus": {
+        "type": "string",
+        "enum": [
+          "ok",
+          "failing",
+          "unknown"
+        ],
+        "description": "How a Node's health signal reads from the Hub. Shared by every observed health signal, so each one reads the same way: `unknown` is never a failure."
+      },
+      "HealthReason": {
+        "type": "string",
+        "enum": [
+          "agentless",
+          "offline",
+          "no_report",
+          "not_reported",
+          "stale_observation",
+          "interface_unavailable",
+          "no_peers",
+          "no_handshake",
+          "handshake_expired",
+          "disconnected",
+          "pending"
+        ],
+        "description": "Why a health signal is `failing` or `unknown`. The first five apply to every observed signal, in this order: the Hub checks them before it reads the observation."
+      },
+      "WireGuardInterfaceState": {
+        "type": "string",
+        "enum": [
+          "up",
+          "down",
+          "missing"
+        ],
+        "description": "The administrative state of the Node's WireGuard interface."
+      },
+      "WireGuardPeerHealth": {
+        "type": "object",
+        "required": [
+          "public_key",
+          "status",
+          "reason",
+          "last_handshake_at",
+          "rx_bytes",
+          "tx_bytes"
+        ],
+        "properties": {
+          "public_key": {
+            "type": "string",
+            "description": "The peer's WireGuard public key (base64)."
+          },
+          "status": {
+            "$ref": "#/components/schemas/HealthStatus",
+            "description": "`ok` with a handshake inside WireGuard's session lifetime, `failing` once it expired, `unknown` before the first."
+          },
+          "reason": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HealthReason"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the peer is not `ok`; null when it is."
+          },
+          "last_handshake_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "UTC time of the latest completed handshake (RFC 3339), or null before the first."
+          },
+          "rx_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Bytes received from the peer since the peer was configured."
+          },
+          "tx_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Bytes sent to the peer since the peer was configured."
+          }
+        },
+        "description": "One WireGuard peer and how its handshake reads."
+      },
+      "BrokerHealth": {
+        "type": "object",
+        "required": [
+          "status",
+          "reason",
+          "observed_at",
+          "state",
+          "target",
+          "configured_target",
+          "target_matches"
+        ],
+        "properties": {
+          "status": {
+            "$ref": "#/components/schemas/HealthStatus",
+            "description": "`ok` when connected, `failing` when disconnected or still connecting, else `unknown`. A target other than the configured one (as during a hub switch) shows in `target_matches` only."
+          },
+          "reason": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HealthReason"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the connection is not `ok`; null when it is."
+          },
+          "observed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "UTC time the agent sampled the connection (RFC 3339), or null without an observation."
+          },
+          "state": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BrokerConnectionState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The live client connection state, or null when unknown."
+          },
+          "target": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The broker servers the agent uses as `scheme://host:port`, comma separated, or null when unknown."
+          },
+          "configured_target": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The broker servers the Hub tells agents to use, in the same form."
+          },
+          "target_matches": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether `target` names the same servers as `configured_target`; null when either is unknown."
+          }
+        },
+        "description": "The health of the agent's NATS broker connection as the Hub reads its latest report. An observation only: it never marks the Node out of sync and never triggers a repair. Neither target carries credentials."
+      },
+      "BrokerConnectionState": {
+        "type": "string",
+        "enum": [
+          "connected",
+          "disconnected",
+          "pending"
+        ],
+        "description": "The agent's own NATS client connection to its broker."
+      },
       "Node": {
         "type": "object",
         "required": [
@@ -28574,6 +28946,12 @@
                 "type": "null"
               }
             ]
+          },
+          "wireguard": {
+            "$ref": "#/components/schemas/WireGuardHealth"
+          },
+          "broker": {
+            "$ref": "#/components/schemas/BrokerHealth"
           },
           "reboot_required": {
             "type": [
@@ -36656,6 +37034,179 @@
           },
           "usage": {
             "$ref": "#/components/schemas/TaskUsageTotal"
+          }
+        }
+      },
+      "TaskHistoryExport": {
+        "type": "object",
+        "description": "One export's availability and content. `archived`: `task:archive` deleted the task's history, and nothing is shown. `unavailable`: no export was stored. `complete` or `incomplete`: the stored capture, in the `task.history` vocabulary; an incomplete capture names its `reason` and may describe what it left out in `omitted`.",
+        "required": [
+          "status",
+          "reason",
+          "omitted",
+          "envelope_version",
+          "exported_at",
+          "messages",
+          "tool_activity"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "complete",
+              "incomplete",
+              "unavailable",
+              "archived"
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why a capture is incomplete: a safe, fixed text. `null` otherwise."
+          },
+          "omitted": {
+            "description": "What an incomplete capture left out, as Station described it (JSON); `null` when nothing was described."
+          },
+          "envelope_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The `task.history` envelope version the export was captured with; `null` without an export."
+          },
+          "exported_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the export was stored; `null` without an export."
+          },
+          "messages": {
+            "description": "The redacted message content as Station exported it (JSON); `null` without an export or once archived."
+          },
+          "tool_activity": {
+            "description": "The redacted tool activity as Station exported it (JSON); `null` without an export or once archived."
+          }
+        }
+      },
+      "TaskHistoryAttempt": {
+        "type": "object",
+        "description": "One attempt of a task: one recorded conversation of one of its agents (a first, correction or conflict round), with its own temporary export and the child threads captured under it.",
+        "required": [
+          "id",
+          "agent_id",
+          "role",
+          "subtask_id",
+          "conn",
+          "provider",
+          "model",
+          "effort",
+          "accepted_at",
+          "history",
+          "children"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "The attempt ID, for the `attempt` argument."
+          },
+          "agent_id": {
+            "type": "integer"
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "implementer",
+              "reviewer"
+            ]
+          },
+          "subtask_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The subtask whose agent ran the attempt, or `null` for a task-wide agent."
+          },
+          "conn": {
+            "type": "object",
+            "required": [
+              "environment_id",
+              "thread_id",
+              "link"
+            ],
+            "properties": {
+              "environment_id": {
+                "type": "string"
+              },
+              "thread_id": {
+                "type": "string",
+                "description": "The conversation ID in Conn."
+              },
+              "link": {
+                "type": "string",
+                "format": "uri"
+              }
+            }
+          },
+          "provider": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "effort": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "accepted_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "history": {
+            "$ref": "#/components/schemas/TaskHistoryExport"
+          },
+          "children": {
+            "type": "array",
+            "description": "The child threads captured under the attempt, by thread; empty once archived.",
+            "items": {
+              "type": "object",
+              "required": [
+                "conn",
+                "history"
+              ],
+              "properties": {
+                "conn": {
+                  "type": "object",
+                  "required": [
+                    "environment_id",
+                    "thread_id",
+                    "link"
+                  ],
+                  "properties": {
+                    "environment_id": {
+                      "type": "string"
+                    },
+                    "thread_id": {
+                      "type": "string",
+                      "description": "The conversation ID in Conn."
+                    },
+                    "link": {
+                      "type": "string",
+                      "format": "uri"
+                    }
+                  }
+                },
+                "history": {
+                  "$ref": "#/components/schemas/TaskHistoryExport"
+                }
+              }
+            }
           }
         }
       }

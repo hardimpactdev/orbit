@@ -17,6 +17,18 @@ BASE = "c8d75c4cbb968243f7651da029c0cff11e3a92b2"
 MERGE = "4a16d9c60b3fe88376e286d2547ebaf6b90d620f"
 BRANCH = "refactor/rust-agent-cli-staging"
 QUOTED = "example%3Arefactor%2Frust-agent-cli-staging"
+# The evidence #118 left on main: its merge commit and merged tree, main before it (the first
+# parent) and that tree, and the pull request's head (the second parent) and its tree.
+PR118 = {
+    "number": 118,
+    "merge": "1411c46aaa06f7f09f224efb309a8723d86d4ade",
+    "tree": "3b0983935d0ce2d8b865a804870d4b9b6554b58c",
+    "base": "eac0b50b72d9d9ad11ed421658a7bf81d9f54b18",
+    "base_tree": "1e8f1a07939e4599276fcfd98e8594781d62ed4f",
+    "head": "b65ec82269cb54ebac9576db6237203145a9a29d",
+    "head_tree": "e16a3e3ec4efb6ec680195b4fb6cb7fa5ca8b415",
+    "branch": "task-35-8692c98c471a48e9ac7d12269401c2b8",
+}
 
 
 class GitHubTests(unittest.TestCase):
@@ -67,7 +79,8 @@ class GitHubTests(unittest.TestCase):
                     head_changes=None, merge_changes=None, base_missing=(), head_branch=BRANCH,
                     pulls=False, head_is_tree=False, artifact_digest=None, expired=False,
                     calls=None, attempt=None, branch_pulls=((132,),), pull=None, events=("merged",),
-                    parents=None, merge_tree=None, parent_tree=None, failing=None, job_rows=None):
+                    parents=None, merge_tree=None, parent_tree=None, failing=None, job_rows=None,
+                    group_parents=None):
         """main at `base_tree`, and one CI run of #132 (head HEAD on BRANCH) with one tree proof artifact.
 
         By default the run is the evidence #132 left: its attempt records ci.yml's local calls at
@@ -81,11 +94,14 @@ class GitHubTests(unittest.TestCase):
                  **self.trees_for(head_tree, {**main, **(head_changes or {})})}
         if not head_is_tree:
             trees.update(self.trees_for(tree, {**main, **(merge_changes or {})}))
-        commits = {HEAD: {"tree": {"sha": head_tree}},
-                   BASE: {"tree": {"sha": parent_tree or base_tree}},
-                   MERGE: {"tree": {"sha": merge_tree or tree},
+        # A merge group's commit (HEAD when head_is_tree) is built on main (BASE), its first parent.
+        commits = {HEAD: {"sha": HEAD, "tree": {"sha": head_tree},
+                          "parents": [{"sha": sha} for sha in (group_parents or (BASE, "e" * 40))]},
+                   BASE: {"sha": BASE, "tree": {"sha": parent_tree or base_tree}},
+                   MERGE: {"sha": MERGE, "tree": {"sha": merge_tree or tree},
                            "parents": [{"sha": sha} for sha in (parents or (BASE, HEAD))]},
-                   "landed-sha": {"tree": {"sha": landed_tree or tree}}}
+                   "e" * 40: {"sha": "e" * 40, "tree": {"sha": "3" * 40}},
+                   "landed-sha": {"sha": "landed-sha", "tree": {"sha": landed_tree or tree}}}
         run = {"id": 42, "event": event, "path": path, "run_attempt": 2, "head_sha": HEAD,
                "head_branch": head_branch, "head_repository": {"full_name": head} if head else None,
                "pull_requests": [{"number": 132}] if pulls is True else (pulls or [])}
@@ -255,6 +271,158 @@ class GitHubTests(unittest.TestCase):
         self.assertFalse(self.proved(**{**group, "head_is_tree": False}))
         self.assertFalse(self.proved(**{**group, "head_branch": "gh-readonly-queue/release/pr-7-abc"}))
         self.assertFalse(self.proved(**{**group, "head_changes": {github.WORKFLOW: "forged"}}))
+
+    GROUP = {"event": "merge_group", "head": None, "head_is_tree": True,
+             "head_branch": "gh-readonly-queue/main/pr-7-abc"}
+
+    def test_a_merge_group_proves_only_against_its_first_parents_tree(self):
+        # The queue built the group's commit on main (BASE): the base tree it tested is BASE's tree.
+        self.assertTrue(self.proved(**self.GROUP))
+        self.assertTrue(self.proved(**self.GROUP, group_parents=(BASE,)))
+        for label, state in [
+            ("first parent of another tree", {"parent_tree": "3" * 40}),
+            ("another commit as the first parent", {"group_parents": ("e" * 40, BASE)}),
+            ("the base only as a later parent", {"group_parents": (HEAD, BASE)}),
+        ]:
+            with self.subTest(label):
+                state = {**self.GROUP, **state}
+                self.assertFalse(self.proved(**state))
+                self.assertEqual(self.lookup(**state), ["proved=false"])
+
+    def lookup_group(self, commits=(), run=None):
+        """`github.py proof` for the merge group run, with GitHub's commit answers changed per sha."""
+        tree, base_tree, api, pages = self.fake_github(**self.GROUP)
+        commits = dict(commits)
+
+        def changed(route, *args):
+            answer = api(route, *args)
+            sha = route.removeprefix("git/commits/")
+            if route.startswith("git/commits/") and sha in commits:
+                return commits[sha](answer)
+            if route == "actions/runs/42" and run:
+                return run(answer)
+            return answer
+
+        with (patch.object(sys, "argv", ["github.py", "proof", tree, base_tree, self.DIGEST]),
+              patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+              patch.object(github, "api", side_effect=changed),
+              patch.object(github, "pages", side_effect=pages),
+              patch("builtins.print") as printed):
+            github.main()
+        return [call.args[0] for call in printed.call_args_list
+                if call.args and call.kwargs.get("file") is not sys.stderr]
+
+    def test_malformed_merge_group_evidence_is_unproved(self):
+        self.assertEqual(self.lookup_group(), ["proved=true"])
+        drop = lambda key: lambda c: {k: v for k, v in c.items() if k != key}  # noqa: E731
+        for label, state in [
+            ("head sha null", {"run": lambda r: {**r, "head_sha": None}}),
+            ("head sha short", {"run": lambda r: {**r, "head_sha": HEAD[:12]}}),
+            ("head sha upper case", {"run": lambda r: {**r, "head_sha": HEAD.upper()}}),
+            ("head branch null", {"run": lambda r: {**r, "head_branch": None}}),
+            ("head branch of another queue", {"run": lambda r: {**r, "head_branch": "gh-readonly-queue/mainx/pr-7"}}),
+            ("commit not an object", {"commits": {HEAD: lambda c: [c]}}),
+            ("commit of another sha", {"commits": {HEAD: lambda c: {**c, "sha": "e" * 40}}}),
+            ("commit without its sha", {"commits": {HEAD: drop("sha")}}),
+            ("commit without a tree", {"commits": {HEAD: drop("tree")}}),
+            ("commit tree null", {"commits": {HEAD: lambda c: {**c, "tree": None}}}),
+            ("commit tree sha numeric", {"commits": {HEAD: lambda c: {**c, "tree": {"sha": 1}}}}),
+            ("parents missing", {"commits": {HEAD: drop("parents")}}),
+            ("parents null", {"commits": {HEAD: lambda c: {**c, "parents": None}}}),
+            ("parents an object", {"commits": {HEAD: lambda c: {**c, "parents": {"sha": BASE}}}}),
+            ("parents empty", {"commits": {HEAD: lambda c: {**c, "parents": []}}}),
+            ("first parent not an object", {"commits": {HEAD: lambda c: {**c, "parents": [BASE]}}}),
+            ("first parent without a sha", {"commits": {HEAD: lambda c: {**c, "parents": [{}]}}}),
+            ("first parent sha short", {"commits": {HEAD: lambda c: {**c, "parents": [{"sha": BASE[:12]}]}}}),
+            ("a later parent malformed", {"commits": {HEAD: lambda c: {**c, "parents": [{"sha": BASE}, None]}}}),
+            ("first parent commit of another sha", {"commits": {BASE: lambda c: {**c, "sha": "e" * 40}}}),
+            ("first parent commit without its sha", {"commits": {BASE: drop("sha")}}),
+            ("first parent commit without a tree", {"commits": {BASE: drop("tree")}}),
+            ("first parent commit not an object", {"commits": {BASE: lambda c: None}}),
+        ]:
+            with self.subTest(label):
+                self.assertEqual(self.lookup_group(**state), ["proved=false"])
+
+    def test_an_error_reading_merge_group_evidence_is_never_a_proof(self):
+        for route in (f"git/commits/{HEAD}", f"git/commits/{BASE}"):
+            with self.subTest(route):
+                self.assertEqual(self.lookup(**self.GROUP, failing=route), ["proved=false"])
+
+    def pr118_github(self, *, event="pull_request", base_tree=None, landed=None, parents=None):
+        """main at #118's first parent, and one CI run of #118 that recorded its merged tree's proof.
+
+        As a pull_request run, the attempt records ci.yml's local calls at the merge GitHub then
+        landed; as a merge_group run, the queue's commit is that merge, built on main."""
+        number, merge, tree, head = PR118["number"], PR118["merge"], PR118["tree"], PR118["head"]
+        claimed_base = base_tree or PR118["base_tree"]
+        main = {name: f"main:{name}" for name in github.TRUSTED}
+        trees = {**self.trees_for(PR118["base_tree"], main), **self.trees_for(tree, main),
+                 **self.trees_for(PR118["head_tree"], main)}
+        commits = {
+            merge: {"sha": merge, "tree": {"sha": tree},
+                    "parents": [{"sha": sha} for sha in (parents or (PR118["base"], head))]},
+            PR118["base"]: {"sha": PR118["base"], "tree": {"sha": PR118["base_tree"]}},
+            head: {"sha": head, "tree": {"sha": PR118["head_tree"]}},
+        }
+        group = event == "merge_group"
+        run = {"id": 42, "event": event, "path": github.WORKFLOW, "run_attempt": 1,
+               "head_sha": merge if group else head,
+               "head_branch": f"gh-readonly-queue/main/pr-{number}-{PR118['base']}" if group else PR118["branch"],
+               "head_repository": None if group else {"full_name": "example/orbit"}, "pull_requests": []}
+        recorded = {**run, "referenced_workflows": [
+            {"path": f"example/orbit/.github/workflows/macos-ipc.yml@{merge}", "sha": merge,
+             "ref": f"refs/pull/{number}/merge"}]}
+        pull = {"number": number, "merge_commit_sha": landed or merge,
+                "base": {"ref": "main", "repo": {"full_name": "example/orbit"}},
+                "head": {"ref": PR118["branch"], "sha": head, "repo": {"full_name": "example/orbit"}}}
+
+        def api(route, *args):
+            if route == "actions/runs/42":
+                return run
+            if route == "actions/runs/42/attempts/1":
+                return recorded
+            if route == f"pulls/{number}":
+                return pull
+            if route.startswith("git/commits/"):
+                return commits[route.removeprefix("git/commits/")]
+            if route.startswith("git/trees/"):
+                return {"tree": [{"path": name, "sha": sha}
+                                 for name, sha in trees[route.removeprefix("git/trees/")].items()]}
+            raise AssertionError(route)
+
+        name = github.proof_name(tree, claimed_base, self.DIGEST)
+
+        def pages(route):
+            if route.startswith("actions/artifacts?"):
+                self.assertIn(f"name={name}", route)
+                return [{"artifacts": [{"expired": False, "name": name, "workflow_run": {"id": 42}}]}]
+            if route.startswith("pulls?"):
+                self.assertEqual(route, f"pulls?state=all&head=example%3A{PR118['branch']}&per_page=100")
+                return [[{"number": number}]]
+            if route == f"issues/{number}/events?per_page=100":
+                return [[{"event": "merged"}, {"event": "closed"}]]
+            self.assertIn("/attempts/1/jobs", route)
+            return [{"jobs": [{"name": github.CHECK, "conclusion": "success"}]}]
+
+        with (patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+              patch.object(github, "api", side_effect=api),
+              patch.object(github, "pages", side_effect=pages)):
+            return github.proved(tree, claimed_base, self.DIGEST)
+
+    def test_pr_118_merged_tree_proves_only_against_its_first_parents_tree(self):
+        # #118 merged as 1411c46a: tree 3b098393 on main at eac0b50b (tree 1e8f1a07) and head b65ec822.
+        self.assertTrue(self.pr118_github())
+        self.assertTrue(self.pr118_github(event="merge_group"))
+        for event in ("pull_request", "merge_group"):
+            with self.subTest(event, claim="the head's tree as the base"):
+                # The second parent's tree is not the base #118 was tested against.
+                self.assertFalse(self.pr118_github(event=event, base_tree=PR118["head_tree"]))
+            with self.subTest(event, claim="the merged tree as its own base"):
+                self.assertFalse(self.pr118_github(event=event, base_tree=PR118["tree"]))
+            with self.subTest(event, claim="parents swapped"):
+                self.assertFalse(self.pr118_github(event=event, parents=(PR118["head"], PR118["base"])))
+        with self.subTest("landed as another commit"):
+            self.assertFalse(self.pr118_github(landed=PR118["head"]))
 
     def test_a_forged_or_foreign_proof_does_not_prove_the_tree(self):
         for label, state in [
@@ -472,6 +640,50 @@ class GitHubTests(unittest.TestCase):
         with (patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
               patch.object(github, "api", side_effect=api),
               patch.object(github, "pages", side_effect=with_broken_first)):
+            self.assertTrue(github.proved(tree, base_tree, self.DIGEST))
+
+    def test_a_malformed_later_page_after_a_valid_first_page_is_unproved(self):
+        # Every listing is read whole: a valid first page never stands for pages GitHub answered malformed.
+        tree, base_tree, api, pages = self.fake_github()
+        for label, prefix, later in [
+            ("artifacts: page not an object", "actions/artifacts?", "artifacts"),
+            ("artifacts: listing null", "actions/artifacts?", {"artifacts": None}),
+            ("artifacts: listing an object", "actions/artifacts?", {"artifacts": {}}),
+            ("artifacts: listing missing", "actions/artifacts?", {}),
+            ("pull requests: page an object", "pulls?", {"number": 140}),
+            ("pull requests: page null", "pulls?", None),
+            ("issue events: page an object", "issues/", {"event": "base_ref_changed"}),
+            ("issue events: an unnamed event", "issues/", [{"event": None}]),
+            ("jobs: listing null", "actions/runs/42/attempts/2/jobs", {"jobs": None}),
+            ("jobs: page not an object", "actions/runs/42/attempts/2/jobs", []),
+        ]:
+            for group in (False, True):
+                if group and prefix in ("pulls?", "issues/"):
+                    continue
+                with self.subTest(label, merge_group=group):
+                    state = self.GROUP if group else {}
+                    tree, base_tree, api, pages = self.fake_github(**state)
+
+                    def paged(route, pages=pages, prefix=prefix, later=later):
+                        answer = pages(route)
+                        return [*answer, later] if route.startswith(prefix) else answer
+
+                    with (patch.object(sys, "argv", ["github.py", "proof", tree, base_tree, self.DIGEST]),
+                          patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+                          patch.object(github, "api", side_effect=api),
+                          patch.object(github, "pages", side_effect=paged),
+                          patch("builtins.print") as printed):
+                        with self.assertRaises(github.Malformed):
+                            github.proved(tree, base_tree, self.DIGEST)
+                        github.main()
+                    self.assertEqual([c.args[0] for c in printed.call_args_list
+                                      if c.args and c.kwargs.get("file") is not sys.stderr], ["proved=false"])
+        # A valid later page still leaves the genuine proof standing.
+        tree, base_tree, api, pages = self.fake_github()
+        with (patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+              patch.object(github, "api", side_effect=api),
+              patch.object(github, "pages", side_effect=lambda route: [*pages(route), {"artifacts": []}]
+                           if route.startswith("actions/artifacts?") else pages(route))):
             self.assertTrue(github.proved(tree, base_tree, self.DIGEST))
 
     def test_listings_that_are_not_lists_are_unproved(self):
@@ -2046,6 +2258,88 @@ class BatchProofChainingTests(unittest.TestCase):
                 patch.object(github, "proved", return_value=True),
             ):
                 self.assertFalse(github.proved_batch(root, shas[3], shas[0], combined_digest))
+
+    def test_chained_steps_need_merge_group_runs_built_on_the_previous_step(self):
+        """Through the real proof lookup, each step's merge group run must be the step commit itself,
+        on a gh-readonly-queue/main branch, whose first parent's tree is the previous step's tree."""
+        import hashlib
+        import plan as ci_plan
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            shas = self._make_repo(root, 3)
+
+            def git(*args):
+                return subprocess.run(["git", *args], cwd=root, check=True, capture_output=True,
+                                      text=True).stdout.strip()
+
+            def commit(sha):
+                parents = git("rev-list", "--parents", "-n", "1", sha).split()[1:]
+                return {"sha": sha, "tree": {"sha": git("rev-parse", f"{sha}^{{tree}}")},
+                        "parents": [{"sha": parent} for parent in parents]}
+
+            def outputs(orbit, _sel):
+                digest = hashlib.sha256(",".join(orbit).encode()).hexdigest()[:16]
+                return {"clean": False, "plan_digest": digest, "selected": json.dumps([f"job-{n}" for n in orbit])}
+
+            combined = outputs(["f1.txt", "f2.txt"], None)["plan_digest"]
+
+            def lookup(change_commit=None, later_page=None, branch="gh-readonly-queue/main/pr-7-x"):
+                runs = {}
+                for run_id, sha in enumerate(shas[1:], start=100):
+                    step = outputs([f"f{run_id - 99}.txt"], None)["plan_digest"]
+                    parent_tree = commit(f"{sha}~1")["tree"]["sha"]
+                    name = github.proof_name(commit(sha)["tree"]["sha"], parent_tree, step)
+                    runs[name] = {"id": run_id, "event": "merge_group", "path": github.WORKFLOW, "run_attempt": 1,
+                                  "head_sha": sha, "head_branch": branch, "head_repository": None}
+                by_id = {run["id"]: run for run in runs.values()}
+
+                def api(route, *args):
+                    if route.startswith("actions/runs/"):
+                        return by_id[int(route.removeprefix("actions/runs/"))]
+                    if route.startswith("git/commits/"):
+                        sha = route.removeprefix("git/commits/")
+                        answer = commit(sha)
+                        return change_commit(sha, answer) if change_commit else answer
+                    raise AssertionError(route)
+
+                def pages(route):
+                    if route.startswith("actions/artifacts?name="):
+                        name = route.removeprefix("actions/artifacts?name=").split("&")[0]
+                        run = runs.get(name)
+                        first = {"artifacts": [{"expired": False, "name": name, "workflow_run": {"id": run["id"]}}]
+                                 if run else []}
+                        return [first, later_page] if later_page is not None else [first]
+                    if "/jobs" in route:
+                        return [{"jobs": [{"name": github.CHECK, "conclusion": "success"}]}]
+                    raise AssertionError(route)
+
+                with (
+                    patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+                    patch.object(github, "trusted_value", side_effect=lambda tree, path, entries=None: f"obj:{path}"),
+                    patch.object(ci_plan, "plan_paths", side_effect=lambda _r, changed, base=None: (sorted(changed), base)),
+                    patch.object(ci_plan, "outputs", side_effect=outputs),
+                    patch.object(github, "api", side_effect=api),
+                    patch.object(github, "pages", side_effect=pages),
+                ):
+                    return github.proved_batch(root, shas[2], shas[0], combined)
+
+            self.assertTrue(lookup())
+            self.assertTrue(lookup(later_page={"artifacts": []}))
+            # The second step's group claims a first parent whose tree is not the first step's tree.
+            other = shas[0]
+            self.assertFalse(lookup(change_commit=lambda sha, c: {**c, "parents": [{"sha": other}]}
+                                    if sha == shas[2] else c))
+            # A step's commit or its first parent answered malformed.
+            self.assertFalse(lookup(change_commit=lambda sha, c: {**c, "parents": None} if sha == shas[1] else c))
+            self.assertFalse(lookup(change_commit=lambda sha, c: {**c, "sha": shas[0]} if sha == shas[2] else c))
+            self.assertFalse(lookup(change_commit=lambda sha, c: {k: v for k, v in c.items() if k != "tree"}
+                                    if sha == shas[0] else c))
+            # A group of another queue never proves a step.
+            self.assertFalse(lookup(branch="gh-readonly-queue/release/pr-7-x"))
+            # A malformed later page of a step's artifacts ends the batch lookup unproved.
+            with self.assertRaises(github.Malformed):
+                lookup(later_page={"artifacts": None})
 
 
 if __name__ == "__main__":

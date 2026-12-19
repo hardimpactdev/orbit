@@ -48,7 +48,14 @@ install -d -m 755 "$stage/bin"
 install -m 755 "$SRC/orbit-gateway" "$stage/bin/"
 install -m 755 "$NATS" "$stage/bin/nats-server"
 printf 'commit=%s\nbuilt=%s\nnats=%s\n' "$commit" "$(date -u +%FT%TZ)" "$NATS_VERSION" > "$stage/VERSION"
+old_nats=$(sha256sum "$RT/current/bin/nats-server" 2>/dev/null | cut -d' ' -f1 || true)
+old_gw=$(sha256sum "$RT/current/bin/orbit-gateway" 2>/dev/null | cut -d' ' -f1 || true)
 rt=$(publish "$RT" "$stage")
+new_nats=$(sha256sum "$RT/$rt/bin/nats-server" | cut -d' ' -f1)
+new_gw=$(sha256sum "$RT/$rt/bin/orbit-gateway" | cut -d' ' -f1)
+nats_changed=0; gw_changed=0
+[[ $old_nats == "$new_nats" ]] || nats_changed=1
+[[ $old_gw == "$new_gw" ]] || gw_changed=1
 
 stage=$(mktemp -d "$AG/.stage-XXXXXX")
 install -d -m 755 "$stage/bin"
@@ -63,4 +70,16 @@ incus config device get gateway runtime source >/dev/null 2>&1 \
 incus config device get gateway agent source >/dev/null 2>&1 \
   || incus config device add gateway agent disk source="$AG" path=/opt/orbit-agent readonly=true shift=false </dev/null
 # Restart the services that run from the runtime folder, where they exist. The app nodes run their own agent folder.
-incus exec gateway -- sh -c 'for u in nats-server orbit-gateway; do systemctl is-enabled -q $u 2>/dev/null && systemctl restart $u; done; true' </dev/null
+incus exec gateway -- sh -c '
+  for u in nats-server orbit-gateway; do
+    changed=$1; shift
+    systemctl is-enabled -q "$u" 2>/dev/null || continue
+    if [ "$changed" = 0 ] && systemctl is-active -q "$u" 2>/dev/null; then
+      # A previous publish may have flipped current but stopped before restarting the unit.
+      pid=$(systemctl show --value -p MainPID "$u")
+      cmp -s "/proc/$pid/exe" "/opt/orbit-runtime/current/bin/$u" && continue
+    fi
+    systemctl restart "$u"
+  done
+  true
+' sh "$nats_changed" "$gw_changed" </dev/null

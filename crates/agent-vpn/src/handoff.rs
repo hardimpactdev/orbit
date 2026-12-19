@@ -349,12 +349,11 @@ pub fn handshakes(host: &Host) -> Result<Value, String> {
         .device(&host.interface)
         .map_err(|error| format!("vpn.handshakes_unreadable: {error}"))?
         .ok_or("vpn.hub_missing: the interface is missing")?;
-    let peers: Vec<Value> = device
-        .peers
-        .iter()
+    let peers: Vec<Value> = super::health::traffic(&device)
+        .into_iter()
         .map(|peer| {
             json!({
-                "public_key": super::keys::encode(&peer.public_key),
+                "public_key": peer.public_key,
                 "last_handshake": peer.last_handshake.map(|at| at.as_secs()),
                 "rx_bytes": peer.rx_bytes,
                 "tx_bytes": peer.tx_bytes,

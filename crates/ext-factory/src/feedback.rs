@@ -16,6 +16,7 @@ use crate::{
     merge::{
         self, Repository, TASKS, connected_repository, github_error, queued, resolve_services,
     },
+    repairs::Shared,
 };
 
 /// The only App whose check runs count for red CI, as for the Required check.
@@ -84,6 +85,9 @@ pub(super) enum Checked<'a> {
     /// The merge group GitHub evicted the green head from for `CI_FAILURE` or `CI_TIMEOUT`: GitHub already decided,
     /// so a check that never finished counts as failing.
     Group(&'a Commit),
+    /// The published head is green after a rerun, yet this check's recorded failure on it vetoes it: a rerun never
+    /// clears a failure, so only a new commit does. Its job log may be the rerun's, so none is read.
+    Vetoed(&'a str),
 }
 
 /// Red CI read for one published task pull request.
@@ -161,13 +165,35 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
     if !admits {
         return Ok(Red::Round(false));
     }
-    if let Some(hold) = crate::repairs::hold(&*host, &red, &failing).await? {
-        reviews
-            .set_admission_refusal(red.task, Some(crate::repairs::MAIN_RED.to_owned()))
-            .await?;
-        tracing::info!(task = red.task, pr = red.number, "{hold}");
-        return Ok(Red::Held);
-    }
+    // A vetoed head's own failure is not shared with the base branch: its checks there are not read.
+    let shared = if let Checked::Vetoed(_) = red.checked {
+        Shared::Own
+    } else {
+        let refusal = reviews.admission_refusal(red.task).await?;
+        crate::repairs::hold(&*host, &red, &failing, refusal.as_deref()).await?
+    };
+    let released = match shared {
+        Shared::Own => false,
+        Shared::Held(hold) => {
+            reviews
+                .set_admission_refusal(red.task, Some(crate::repairs::MAIN_RED.to_owned()))
+                .await?;
+            tracing::info!(task = red.task, pr = red.number, "{hold}");
+            return Ok(Red::Held);
+        }
+        Shared::Settling => {
+            tracing::info!(
+                task = red.task,
+                pr = red.number,
+                "Waiting for the base branch's checks after its shared repair"
+            );
+            return Ok(Red::Held);
+        }
+        Shared::Released(instruction) => {
+            feedback.body.insert_str(0, &instruction);
+            true
+        }
+    };
     if let Some(repository_id) = red.repository_id {
         logs(
             &*host,
@@ -178,9 +204,11 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
         )
         .await;
     }
-    handle(red.repository.project, red.number, feedback)
-        .await
-        .map(Red::Round)
+    let round = handle(red.repository.project, red.number, feedback).await?;
+    if round && released {
+        reviews.set_admission_refusal(red.task, None).await?;
+    }
+    Ok(Red::Round(round))
 }
 
 /// Whether `red` was read on the task's publication: its pull request, on the task's branch, at the published head.
@@ -207,11 +235,20 @@ async fn published(
 fn failing<'a>(
     runs: &'a [CheckRun],
     statuses: &'a [CommitStatus],
-    checked: Checked<'_>,
+    checked: Checked<'a>,
 ) -> Option<Vec<Failing<'a>>> {
+    // No job: its log may be a rerun's, so none is read.
+    if let Checked::Vetoed(name) = checked {
+        return Some(vec![Failing {
+            name,
+            conclusion: "failure",
+            job: None,
+            details: None,
+        }]);
+    }
     let unfinished = || match checked {
-        Checked::Head => None,
         Checked::Group(_) => Some(UNFINISHED),
+        _ => None,
     };
     let mut failing = Vec::new();
     for run in runs
@@ -258,6 +295,12 @@ fn summary(red: &RedCi<'_>, failing: &[Failing<'_>]) -> String {
              head out of its merge queue. Make these checks pass on the head merged with its base branch:\n",
             group.as_str(),
             red.head.as_str()
+        ),
+        Checked::Vetoed(check) => format!(
+            "Check {check} failed on the published head {head} before a later rerun turned its live checks green. \
+             Under repository policy a rerun cannot clear a recorded failure, so this head cannot join the merge \
+             queue. Diagnose the original failure of {check} and deliver a new commit with the fix:\n",
+            head = red.head.as_str()
         ),
     };
     let start = body.len();
