@@ -1304,29 +1304,28 @@ impl Inner {
             .unwrap_or_default()
             .to_owned();
         let id = command_id.clone();
-        let (seen, found, bound) = self
-            .db_store(
-                move |store| -> Result<(bool, Option<ChildCheckout>, bool), String> {
-                    let seen = store.receipt(&id)?.is_some();
-                    let tx = store.tx()?;
-                    let bound = tx
-                        .thread(&parent_id)?
-                        .is_some_and(|t| crate::directory::is_bound(&t));
-                    let found = child_checkout(&tx, &parent_id, &parent_run_id);
-                    tx.rollback();
-                    Ok((seen, found?, bound))
-                },
-            )
+        let (seen, found) = self
+            .db_store(move |store| -> Result<(bool, ChildBase), String> {
+                let seen = store.receipt(&id)?.is_some();
+                let tx = store.tx()?;
+                let found = child_checkout(&tx, &parent_id, &parent_run_id);
+                tx.rollback();
+                Ok((seen, found?))
+            })
             .await?;
         if seen {
             return Ok((command, None));
         }
-        // A thread in its own folder makes no managed checkout for its children.
-        if bound {
-            return Err(DispatchError::Rejected(
-                "A thread bound to its own folder cannot delegate into a new worktree.".into(),
-            ));
-        }
+        let found = match found {
+            // A thread in its own folder makes no managed checkout for its children.
+            ChildBase::BoundFolder => {
+                return Err(DispatchError::Rejected(
+                    "A thread bound to its own folder cannot delegate into a new worktree.".into(),
+                ));
+            }
+            ChildBase::Managed(checkout) => Some(checkout),
+            ChildBase::None => None,
+        };
         // The handler's refusals that need no write are checked first, so a command it would
         // refuse makes no checkout: no parent, project or running parent run, or no task.
         // It checks them again when it commits.
@@ -2015,18 +2014,26 @@ impl Inner {
         }
     }
 
+    /// The root of the registered project `project_id`; `None` when this server has no row
+    /// for it. Only a launch that works in the project's root or one of its managed worktrees
+    /// needs it: a directory-bound thread works in its verified folder instead.
+    async fn project_root(&self, project_id: &str) -> Result<Option<String>, String> {
+        let project_id = project_id.to_owned();
+        self.db(move |store| -> Result<Option<String>, String> {
+            let tx = store.tx()?;
+            let project = tx.project(&project_id);
+            tx.rollback();
+            Ok(project?.and_then(|p| p["workspaceRoot"].as_str().map(str::to_owned)))
+        })
+        .await
+    }
+
     /// The branch checked out in the launch's project folder; `None` without a host, a
-    /// project or a branch.
+    /// project row or a branch. A directory-bound launch records no branch and never asks.
     async fn project_branch(&self, input: &Value) -> Option<String> {
         let host = self.host.as_ref()?;
-        let project_id = input["projectId"].as_str()?.to_owned();
         let root = self
-            .db(move |store| -> Result<Option<String>, String> {
-                let tx = store.tx()?;
-                let project = tx.project(&project_id);
-                tx.rollback();
-                Ok(project?.and_then(|p| p["workspaceRoot"].as_str().map(str::to_owned)))
-            })
+            .project_root(input["projectId"].as_str()?)
             .await
             .ok()??;
         host.current_branch(&root).await
@@ -2041,14 +2048,11 @@ impl Inner {
         let Some(host) = &self.host else {
             return Err(("This server cannot create worktrees.".into(), false));
         };
-        let project_id = input["projectId"].as_str().unwrap_or_default().to_owned();
+        // A managed worktree is made from its project's root, the one authoritative checkout
+        // base. A launch without a project row has none: it is refused, never guessed from a
+        // folder or a path.
         let root = self
-            .db(move |store| -> Result<Option<String>, String> {
-                let tx = store.tx()?;
-                let project = tx.project(&project_id);
-                tx.rollback();
-                Ok(project?.and_then(|p| p["workspaceRoot"].as_str().map(str::to_owned)))
-            })
+            .project_root(input["projectId"].as_str().unwrap_or_default())
             .await
             .map_err(|e| (e, true))?
             .ok_or_else(|| ("The project does not exist.".to_owned(), false))?;
@@ -2088,15 +2092,12 @@ impl Inner {
     /// one of its project's git worktrees, the root among them. It runs before the launch
     /// makes, claims or rebinds anything, on a retry too, since the path is what the thread
     /// binds.
+    ///
+    /// Without a project row there is no root to check the path against, so the path is
+    /// refused: a worktree's base is never guessed from the path itself.
     async fn refuse_unmanaged_worktree(&self, input: &Value) -> Result<(), (String, bool)> {
-        let project_id = input["projectId"].as_str().unwrap_or_default().to_owned();
         let root = self
-            .db(move |store| -> Result<Option<String>, String> {
-                let tx = store.tx()?;
-                let project = tx.project(&project_id);
-                tx.rollback();
-                Ok(project?.and_then(|p| p["workspaceRoot"].as_str().map(str::to_owned)))
-            })
+            .project_root(input["projectId"].as_str().unwrap_or_default())
             .await
             .map_err(|e| (e, true))?;
         let path = input["workspaceStrategy"]["worktreePath"]
@@ -2248,23 +2249,32 @@ impl Inner {
         // a worktree is made for it.
         let listing = self.provider_listing();
         let selection = input["modelSelection"].clone();
-        let disabled = self
-            .db(move |store| -> Result<Option<LaunchFailure>, String> {
+        // A launch into an existing folder binds that folder, not the project's root: it needs
+        // no project row here. Its folder must pass the same checks the launch runs, before
+        // the project is excused; any other launch still names a project this server has.
+        let launch_folder = explicit_launch_folder(input);
+        let folder_bound = launch_folder.is_some();
+        let (disabled, rowless) = self
+            .db(move |store| -> Result<(Option<LaunchFailure>, bool), String> {
                 let accepted = store.receipt(&ids.0)?.is_some()
                     || store.accepted_first_message(&ids.1, &ids.2)?;
                 // T3's `resolve-project` step: a new thread never binds a project this server
                 // lacks. A replay answers from its receipt.
+                let mut rowless = false;
                 if let (false, Some(project)) = (accepted, &target.0) {
                     let tx = store.tx()?;
                     let found = tx.project(project);
                     tx.rollback();
                     if found?.is_none() {
-                        return Ok(Some(LaunchFailure::from((format!(
-                            "Project {project} was not found. conn_project_list lists this environment's projects."
-                        ), false))));
+                        if !folder_bound {
+                            return Ok((Some(LaunchFailure::from((format!(
+                                "Project {project} was not found. conn_project_list lists this environment's projects."
+                            ), false))), false));
+                        }
+                        rowless = true;
                     }
                 }
-                Ok(match (accepted, host, target) {
+                let refusal = match (accepted, host, target) {
                     (false, Some(host), (Some(project), Some(instance)))
                         if !host.provider_instance_enabled(Some(&project), &instance) =>
                     {
@@ -2279,14 +2289,22 @@ impl Inner {
                     .err()
                     .map(LaunchFailure::from),
                     _ => None,
-                })
+                };
+                Ok((refusal, rowless))
             })
             .await
             .map_err(|e| (e, true))?;
-        match disabled {
-            Some(refusal) => Err(refusal),
-            None => Ok(()),
+        if let Some(refusal) = disabled {
+            return Err(refusal);
         }
+        // No project row excuses the launch only when its folder passes the launch's own
+        // checks now: the switch is on, the folder exists at its canonical path and no
+        // registered project owns it. Nothing is made or registered for it.
+        if let (true, Some(path)) = (rowless, launch_folder) {
+            let project = input["projectId"].as_str().unwrap_or_default();
+            self.admit_launch_folder(project, path).await?;
+        }
+        Ok(())
     }
 
     /// [`Self::launch`] after [`Self::admit_launch`] passed.
@@ -2727,6 +2745,23 @@ impl Inner {
     }
 }
 
+/// The folder an `existing_folder` launch names, when its strategy names nothing else.
+/// Only such a launch may bind a folder without a project row. Any other launch, a malformed
+/// folder launch among them, still needs its project's row.
+fn explicit_launch_folder(input: &Value) -> Option<&str> {
+    let strategy = &input["workspaceStrategy"];
+    if strategy["type"] != "existing_folder" || input["reuseExistingThread"] == true {
+        return None;
+    }
+    if ["worktreePath", "baseRef", "branch", "startFromOrigin"]
+        .iter()
+        .any(|key| strategy.get(*key).is_some_and(|v| !v.is_null()))
+    {
+        return None;
+    }
+    strategy["folderPath"].as_str()
+}
+
 /// What a `worktree` delegate's child checkout is made from.
 struct ChildCheckout {
     project_id: String,
@@ -2735,31 +2770,46 @@ struct ChildCheckout {
     link_origin: Option<Value>,
 }
 
-/// The parent's project and origin, when the parent and its run are there and running.
-fn child_checkout(
-    tx: &Tx<'_>,
-    parent_id: &str,
-    parent_run_id: &str,
-) -> Result<Option<ChildCheckout>, String> {
+/// Where a `worktree` delegate's parent stands, read before any checkout is made.
+enum ChildBase {
+    /// The parent, its running run or its project row is missing: nothing is made, and the
+    /// handler refuses the command when it commits.
+    None,
+    /// The parent is bound to its own folder. Its children inherit that folder and never get
+    /// a managed checkout, so no project row is read for it.
+    BoundFolder,
+    /// The parent's project root, the one authoritative base for a managed checkout.
+    Managed(ChildCheckout),
+}
+
+/// The base of a `worktree` delegate's child checkout. A bound parent is told apart first; a
+/// managed checkout is made only from a registered project's root, never from a path the
+/// parent happens to work in.
+fn child_checkout(tx: &Tx<'_>, parent_id: &str, parent_run_id: &str) -> Result<ChildBase, String> {
     let Some(parent) = tx.thread(parent_id)? else {
-        return Ok(None);
+        return Ok(ChildBase::None);
     };
+    if crate::directory::is_bound(&parent) {
+        return Ok(ChildBase::BoundFolder);
+    }
     if !tx
         .entity(parent_id, "runs", parent_run_id)?
         .is_some_and(|run| commands::is_active(&run))
     {
-        return Ok(None);
+        return Ok(ChildBase::None);
     }
     let Some(project_id) = parent["projectId"].as_str() else {
-        return Ok(None);
+        return Ok(ChildBase::None);
     };
     let root = tx
         .project(project_id)?
         .and_then(|p| p["workspaceRoot"].as_str().map(str::to_owned));
-    Ok(root.map(|root| ChildCheckout {
-        project_id: project_id.to_owned(),
-        root,
-        link_origin: parent.get("linkOrigin").filter(|o| o.is_object()).cloned(),
+    Ok(root.map_or(ChildBase::None, |root| {
+        ChildBase::Managed(ChildCheckout {
+            project_id: project_id.to_owned(),
+            root,
+            link_origin: parent.get("linkOrigin").filter(|o| o.is_object()).cloned(),
+        })
     }))
 }
 
