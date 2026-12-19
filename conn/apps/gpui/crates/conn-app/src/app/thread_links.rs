@@ -5,10 +5,44 @@
 //! `t3-thread://v2/…`) is `conn_desktop::control::parse_thread_link`; the chip label rules are in
 //! `chat::thread_links`.
 
+use conn_desktop::orbit::agent_links::AgentLinkErrorReason;
+use conn_desktop::orbit::{
+    AgentLinkDisposition, AgentLinkError, AgentLinkHistory, AgentLinkTarget,
+};
 use gpui_kit::Context;
 
 use super::ConnApp;
+use super::task_agent::{error_message, history_availability, history_reason, revoked_message};
 use crate::chat::thread_links::{ThreadDirectory, ThreadLink, fingerprint, format_thread_link};
+
+/// A passive link open (a thread chip, a saved `orbit://thread/…` or `conn://thread/…` link)
+/// that waits for Hub before it opens anything of an Orbit Instance.
+#[derive(Clone, Debug)]
+pub(super) enum PassiveOpen {
+    /// [`ConnApp::open_thread_link`], with the environment named by its Orbit target id.
+    Link(ThreadLink),
+    /// [`ConnApp::activate_thread`] (a deep link or a control request).
+    Activate {
+        thread_id: String,
+        environment_id: String,
+    },
+}
+
+impl PassiveOpen {
+    fn environment(&self) -> Option<&str> {
+        match self {
+            Self::Link(link) => link.environment_id.as_deref(),
+            Self::Activate { environment_id, .. } => Some(environment_id),
+        }
+    }
+
+    fn thread(&self) -> &str {
+        match self {
+            Self::Link(link) => &link.thread_id,
+            Self::Activate { thread_id, .. } => thread_id,
+        }
+    }
+}
 
 /// What a thread link's environment id names on this machine.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,9 +154,133 @@ impl ConnApp {
             .map_or(LinkEnvironment::Unknown, LinkEnvironment::Target)
     }
 
+    /// Why a passive open (a link, a subagent click) must not reach `environment`: an Orbit
+    /// Instance the fleet reports asleep, which only an explicit Wake may start. `None` when
+    /// the open may go ahead as it always did (the primary, a connected or awake machine, or
+    /// one Orbit does not list, which each opener reports itself).
+    pub(super) fn passive_open_block(&self, environment: &str) -> Option<String> {
+        if environment == self.primary_environment_id()
+            || self.linked_connection(environment).is_some()
+        {
+            return None;
+        }
+        let target = self.orbit.fleet.find_by_server_id(environment)?;
+        (target.is_instance() && !target.is_awake()).then(|| {
+            format!(
+                "{} is asleep. Wake it from Mission Control to open this thread; opening a link never wakes it.",
+                target.display_title()
+            )
+        })
+    }
+
+    /// Whether a passive open on `environment` asks Hub first: an Orbit Instance this app has
+    /// no live connection to, so the open could wake it or reach a Station that is gone.
+    pub(super) fn passive_open_needs_hub(&self, environment: &str) -> bool {
+        environment != self.primary_environment_id()
+            && self.linked_connection(environment).is_none()
+            && self
+                .orbit
+                .fleet
+                .find_by_server_id(environment)
+                .is_some_and(conn_desktop::orbit::OrbitServerTarget::is_instance)
+    }
+
+    /// Asks Hub about `open` before anything of its Instance opens
+    /// ([`crate::orbit_sync::resolve_agent_link`]). A bare link carries no task: Hub's own fleet
+    /// and task records name it, never the thread id alone.
+    pub(super) fn resolve_passive_open(&mut self, open: PassiveOpen, cx: &mut Context<'_, Self>) {
+        let Some(environment) = open.environment().map(str::to_owned) else {
+            return;
+        };
+        self.linked.passive_open_gen += 1;
+        let generation = self.linked.passive_open_gen;
+        self.chat.update(cx, |chat, cx| {
+            chat.set_error(None, cx);
+            chat.set_notice(Some("Checking this thread with Orbit…".to_owned()), cx);
+        });
+        let target = AgentLinkTarget::thread(environment, open.thread());
+        let task = crate::live::RT.spawn(crate::orbit_sync::resolve_agent_link(target));
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await.unwrap_or_else(|_| {
+                Err(AgentLinkError {
+                    reason: AgentLinkErrorReason::Unreachable,
+                    message: "The Orbit Gateway did not answer.".to_owned(),
+                })
+            });
+            let _ = this.update(cx, |app, cx| {
+                app.apply_passive_open(generation, open, outcome, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Acts on Hub's answer for a passive open: a live conversation, or an ordinary thread on
+    /// an awake machine, opens as before; history shows in the Tasks panel; anything else
+    /// fails closed with words in the chat. None of them wakes the Instance.
+    pub(super) fn apply_passive_open(
+        &mut self,
+        generation: u64,
+        open: PassiveOpen,
+        outcome: Result<AgentLinkDisposition, AgentLinkError>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.linked.passive_open_gen != generation {
+            return;
+        }
+        self.chat.update(cx, |chat, cx| chat.set_notice(None, cx));
+        let environment = open.environment().unwrap_or_default().to_owned();
+        let blocked = match outcome {
+            Ok(AgentLinkDisposition::Live(_)) => None,
+            Ok(AgentLinkDisposition::NotTaskAgent(_)) => self.passive_open_block(&environment),
+            Ok(AgentLinkDisposition::History(history)) => {
+                self.show_link_history(&history, cx);
+                return;
+            }
+            Ok(AgentLinkDisposition::Revoked(revoked)) => Some(revoked_message(&revoked)),
+            Err(error) => Some(error_message(None, &error)),
+        };
+        if let Some(message) = blocked {
+            self.chat
+                .update(cx, |chat, cx| chat.set_error(Some(message), cx));
+            cx.notify();
+            return;
+        }
+        match open {
+            PassiveOpen::Link(link) => {
+                self.open_thread_link_checked(&link, cx);
+            }
+            PassiveOpen::Activate {
+                thread_id,
+                environment_id,
+            } => {
+                self.activate_thread_checked(&thread_id, Some(&environment_id), cx);
+            }
+        }
+    }
+
+    /// A link to a task agent's conversation that is no longer live: the Tasks panel shows the
+    /// task, whose history keeps it, and the chat says why. Nothing wakes or asks its machine.
+    fn show_link_history(&mut self, history: &AgentLinkHistory, cx: &mut Context<'_, Self>) {
+        let message = format!(
+            "{} {} It’s shown in task #{}.",
+            history_reason(history.reason),
+            history_availability(history.state),
+            history.task_id
+        );
+        self.chat
+            .update(cx, |chat, cx| chat.set_notice(Some(message), cx));
+        self.select_right_panel_tab(conn_state::RightPanelTab::Tasks, cx);
+        let task_id = history.task_id;
+        self.right_panel
+            .update(cx, |panel, cx| panel.open_task(task_id, cx));
+        cx.notify();
+    }
+
     /// Opens the thread a link names, as a click on its chip does. A thread of the merged shell
     /// opens where it lives; one of another Orbit server connects to that server first (the
-    /// thread opens once it is up). `false` when nothing matches.
+    /// thread opens once it is up). An Orbit Instance with no live connection is asked about
+    /// through Hub first and never woken ([`Self::apply_passive_open`]). `false` when nothing
+    /// matches.
     pub(crate) fn open_thread_link(
         &mut self,
         link: &ThreadLink,
@@ -138,6 +296,22 @@ impl ConnApp {
             }),
             thread_id: link.thread_id.clone(),
         };
+        // An Instance this app has no live connection to: Hub first, before its saved copy,
+        // a wake or its Station.
+        if link
+            .environment_id
+            .as_deref()
+            .is_some_and(|environment| self.passive_open_needs_hub(environment))
+        {
+            self.resolve_passive_open(PassiveOpen::Link(link.clone()), cx);
+            return true;
+        }
+        self.open_thread_link_checked(link, cx)
+    }
+
+    /// [`Self::open_thread_link`] once nothing waits for Hub: `link` names its environment by
+    /// its Orbit target id.
+    fn open_thread_link_checked(&mut self, link: &ThreadLink, cx: &mut Context<'_, Self>) -> bool {
         if let Some(found) = self.thread_link_directory().resolve(link) {
             // The merged shell holds linked environments' threads too: selecting is enough.
             self.pending_open_thread = None;
@@ -150,7 +324,7 @@ impl ConnApp {
             self.open_remote_child(environment, &link.thread_id, cx);
             return true;
         }
-        self.activate_thread(&link.thread_id, link.environment_id.as_deref(), cx)
+        self.activate_thread_checked(&link.thread_id, link.environment_id.as_deref(), cx)
     }
 
     /// Opens a Conn link clicked in a message, or chosen from its menu: a link that names a

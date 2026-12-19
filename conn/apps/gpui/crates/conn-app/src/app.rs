@@ -1039,9 +1039,10 @@ impl ConnApp {
                 crate::panels::RightPanelEvent::OpenTaskAgent {
                     environment_id,
                     thread_id,
+                    task_id,
                 } => {
                     let (environment, thread) = (environment_id.clone(), thread_id.clone());
-                    app.open_task_agent(&environment, &thread, window, cx);
+                    app.open_task_agent(&environment, &thread, *task_id, window, cx);
                 }
                 crate::panels::RightPanelEvent::CloseTaskAgent => app.close_task_agent(cx),
                 // Navigation only: the Mission Control tab, never a connect or wake.

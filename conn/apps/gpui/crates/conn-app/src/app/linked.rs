@@ -225,6 +225,8 @@ pub(super) struct LinkedEnvironments {
     pending_child: Option<PendingChild>,
     /// Counts `pending_child` clicks, so a timeout acts only on the click that set it.
     pending_child_gen: u64,
+    /// Counts passive link opens that wait for Hub, so only the latest one's answer acts.
+    pub(super) passive_open_gen: u64,
     /// The Orbit targets background work needs now: a remote subagent of an unsettled thread
     /// still at work there, or an unsettled thread of the user's there. With the pending click
     /// and the thread in view it is the planner's `demand` ([`ConnApp::linked_demand`]).
@@ -635,13 +637,20 @@ impl ConnApp {
                 });
                 return;
             }
-            // Its saved copy opens now; its environment connects (and wakes) to bring it live,
-            // unless the user switched it off.
+            // Its saved copy opens now; its environment connects to bring it live, unless the
+            // user switched it off. A click never wakes it: an asleep machine shows its saved
+            // copy and says so.
             if environment != primary
                 && self.linked_connection(environment).is_none()
                 && self.linked.settings.is_enabled(environment)
             {
-                self.link_child_environment(environment, cx);
+                match self.passive_open_block(environment) {
+                    Some(message) => {
+                        self.chat
+                            .update(cx, |chat, cx| chat.set_notice(Some(message), cx));
+                    }
+                    None => self.hold_child_environment(environment, cx),
+                }
             }
         } else if environment != primary && self.linked_connection(environment).is_none() {
             self.connect_for_child(environment, child, cx);
@@ -659,10 +668,10 @@ impl ConnApp {
         self.select_thread(child, cx);
     }
 
-    /// Opens a subagent whose environment is not connected: links that environment through
-    /// Orbit, as Settings › Connections does (an Instance is switched on, and woken when it
-    /// sleeps; a switched-off environment is switched on again), and opens the child once it
-    /// connects. No pairing card: Orbit mints the pairing.
+    /// Opens a subagent whose environment is not connected: connects that environment through
+    /// Orbit and opens the child once it connects. No pairing card: Orbit mints the pairing. A
+    /// click is a passive open: it never wakes an asleep Instance or asks one Orbit no longer
+    /// lists; it says so instead.
     fn connect_for_child(&mut self, environment: &str, child: &str, cx: &mut Context<'_, Self>) {
         let Some(target) = self.orbit.fleet.find_by_server_id(environment).cloned() else {
             self.clear_pending_child(cx);
@@ -683,6 +692,11 @@ impl ConnApp {
             );
             return;
         }
+        if let Some(message) = self.passive_open_block(environment) {
+            self.clear_pending_child(cx);
+            self.show_child_error(message, cx);
+            return;
+        }
         self.linked.pending_child_gen += 1;
         let generation = self.linked.pending_child_gen;
         self.linked.pending_child = Some(PendingChild {
@@ -696,7 +710,7 @@ impl ConnApp {
             chat.set_error(None, cx);
             chat.set_notice(Some(format!("Connecting to {label}…")), cx);
         });
-        self.link_child_environment(environment, cx);
+        self.hold_child_environment(environment, cx);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PENDING_CHILD_TIMEOUT).await;
             let _ = this.update(cx, |app, cx| {
@@ -719,19 +733,15 @@ impl ConnApp {
 
     /// Connects a child's environment for the user's click: the click (and then the open thread)
     /// is a reason to hold it ([`Self::linked_demand`]), so the plan pairs it through Orbit now,
-    /// even when a recent attempt failed, and wakes a sleeping Instance. It never changes the
-    /// user's own links in Settings › Connections.
-    pub(super) fn link_child_environment(&mut self, environment: &str, cx: &mut Context<'_, Self>) {
-        let Some(target) = self.orbit.fleet.find_by_server_id(environment).cloned() else {
+    /// even when a recent attempt failed. It never wakes an Instance (callers check
+    /// [`Self::passive_open_block`] or Hub first) and never changes the user's own links in
+    /// Settings › Connections.
+    pub(super) fn hold_child_environment(&mut self, environment: &str, cx: &mut Context<'_, Self>) {
+        if self.orbit.fleet.find_by_server_id(environment).is_none() {
             return;
-        };
+        }
         self.linked.pair_attempted_at_ms.remove(environment);
         self.linked.pair_failures.remove(environment);
-        if let Some(instance_id) = target.instance_id()
-            && !target.is_awake()
-        {
-            self.wake_orbit_instance(instance_id, environment.to_owned(), cx);
-        }
         self.sync_linked_environments(cx);
     }
 
