@@ -325,3 +325,104 @@ async fn activity_samples_successes_across_domains_and_keeps_no_host(app: Applic
     );
     assert!(!shown.json.to_string().contains("ludix"), "{}", shown.json);
 }
+
+async fn resolve_target(app: &Application, ip: [u8; 4], body: Value) -> Http {
+    let response = app
+        .request(Method::POST, "/api/v1/annotations/resolve-target")
+        .with_ip(ip)
+        .json(body)
+        .await;
+    let text = response.text();
+    Http {
+        status: response.status(),
+        request_id: response
+            .header(super::audit::REQUEST_ID_HEADER)
+            .expect("every answer carries its request ID")
+            .to_owned(),
+        json: serde_json::from_str(&text).unwrap_or(Value::Null),
+        bytes: text.into_bytes(),
+    }
+}
+
+/// `annotation:resolve-target` through the real router: an HTTP-only POST, admitted for any caller with a grant (the
+/// handler then decides per Project and Instance), refused without one, and recorded in Activity with no origin, input
+/// or target.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn annotation_resolve_target_is_http_only_and_its_activity_names_nothing(app: Application) {
+    let (ludix, _) = fixture().await;
+    let registered = crate::api::catalogue()
+        .iter()
+        .find(|op| op.name == "annotation:resolve-target")
+        .expect("annotation:resolve-target is registered");
+    assert_eq!(
+        (registered.method.as_str(), registered.path.as_str()),
+        ("POST", "/api/v1/annotations/resolve-target")
+    );
+    assert!(!registered.tool && registered.audit && registered.extension.is_none());
+    let tools: Value = app
+        .post("/mcp")
+        .with_ip(ADMIN_IP)
+        .json(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+        .await
+        .json();
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .expect("the tool list")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert!(names.contains(&"instance-resolve"), "{names:?}");
+    assert!(
+        !names.iter().any(|name| name.contains("resolve-target")),
+        "no MCP tool: {names:?}"
+    );
+
+    let body = |host: &str| json!({"origin": format!("https://{host}"), "surface": "chrome"});
+    let ok = resolve_target(&app, DEV_PEER_IP, body("ludix.test")).await;
+    assert_eq!(ok.status, StatusCode::OK);
+    assert_eq!(ok.json["data"]["outcome"], "resolved");
+    assert_eq!(ok.json["data"]["target"]["instance_id"], ludix);
+    let miss = resolve_target(&app, DEV_PEER_IP, body("unserved.test")).await;
+    assert_eq!(miss.json, json!({"data": {"outcome": "unresolved"}}));
+    let invalid = resolve_target(&app, DEV_PEER_IP, body("bad_host.test")).await;
+    assert_eq!(invalid.status, StatusCode::UNPROCESSABLE_ENTITY);
+    // No grant at all, or no peer: admission refuses before the lookup, alike for a served and an unserved host.
+    for ip in [NO_GRANT_IP, STRANGER_IP] {
+        let served = resolve_target(&app, ip, body("ludix.test")).await;
+        let unserved = resolve_target(&app, ip, body("unserved.test")).await;
+        assert!(served.status.is_client_error(), "{}", served.json);
+        assert_eq!(
+            (served.status, &served.json["error"]["code"]),
+            (unserved.status, &unserved.json["error"]["code"])
+        );
+        let text = String::from_utf8(served.bytes).unwrap();
+        assert!(
+            !text.contains("ludix") && !text.contains(&ludix.to_string()),
+            "{text}"
+        );
+    }
+
+    let rows = activities::list(
+        &activities::Filter {
+            command: Some("annotation:resolve-target"),
+            include_reads: true,
+            ..activities::Filter::default()
+        },
+        20,
+    )
+    .await
+    .unwrap();
+    let requests: Vec<&str> = rows.iter().map(|row| row.request_id.as_str()).collect();
+    for sent in [&ok, &miss, &invalid] {
+        assert!(requests.contains(&sent.request_id.as_str()));
+    }
+    for row in &rows {
+        assert_eq!(row.properties["path"], "/api/v1/annotations/resolve-target");
+        assert!(row.properties["input"].is_null(), "{:?}", row.properties);
+        assert!(row.target_id.is_none() && row.target_type.is_none());
+        let stored = serde_json::to_string(&(&row.properties, &row.message)).unwrap();
+        for secret in ["ludix", "unserved", "bad_host", "https://"] {
+            assert!(!stored.contains(secret), "{stored}");
+        }
+    }
+}
