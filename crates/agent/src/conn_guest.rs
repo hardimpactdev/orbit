@@ -5,7 +5,7 @@
 //! live here once: their subjects, scopes and lifetimes, how an answer is read, and how a token is sealed. No token
 //! enters a command line, a log or an error.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io::{BufRead as _, BufReader, Read, Write as _};
 use std::net::{SocketAddrV4, TcpStream};
@@ -15,6 +15,7 @@ use std::time::Duration;
 use base64::Engine as _;
 
 use orbit_proto::conn::ReceiptFile;
+use orbit_proto::station::InstanceStation;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -923,24 +924,38 @@ impl<G: Guest> Instances for GuestInstances<G> {
 pub const DEFERRED_STATION_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 /// In-memory set of `(project, instance_name)` development containers whose Conn Server restart
-/// was deferred during Station reconciliation (active turns in progress or fail-closed probe).
+/// was deferred during Station reconciliation (active turns in progress or fail-closed probe), and
+/// the last Station reconciliation outcome of each running container's Conn Server, which the
+/// observer reports in [`orbit_proto::station::StationObservation::instances`].
 ///
 /// The background post-turn sweep parks on [`Self::wait_non_empty`] with zero polling whenever the
 /// set is empty.
 #[derive(Default)]
 pub struct DeferredStationSet {
-    entries: Mutex<BTreeSet<(String, String)>>,
+    entries: Mutex<Entries>,
     wake: tokio::sync::Notify,
 }
 
+#[derive(Default)]
+struct Entries {
+    /// Containers the background sweep re-checks.
+    deferred: BTreeSet<(String, String)>,
+    /// The last reconciliation outcome of each running container's Conn Server, with the container run it was
+    /// observed in (its start time; `None` when that could not be read).
+    observed: BTreeMap<(String, String), (InstanceStation, Option<String>)>,
+}
+
 impl DeferredStationSet {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Entries> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Records `(project, instance_name)` as awaiting a post-turn idle Station swap and wakes the
     /// background sweep if it is parked.
     pub fn insert(&self, project: impl Into<String>, instance_name: impl Into<String>) {
         let inserted = self
-            .entries
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+            .deferred
             .insert((project.into(), instance_name.into()));
         if inserted {
             self.wake.notify_one();
@@ -948,40 +963,104 @@ impl DeferredStationSet {
     }
 
     /// Removes `(project, instance_name)` from the deferred set. Returns whether it was present.
+    /// Its reported outcome stays until [`Self::observe`] or [`Self::forget`] changes it.
     pub fn remove(&self, project: &str, instance_name: &str) -> bool {
-        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         let key = (project.to_owned(), instance_name.to_owned());
-        entries.remove(&key)
+        self.lock().deferred.remove(&key)
+    }
+
+    /// Sets the reported Station outcome of `(project, instance_name)`, observed in the container run
+    /// `run` (see [`Self::observations`]), or clears it with `None` (the Conn Server is not running,
+    /// or the host has no Station to compare against).
+    pub fn observe(
+        &self,
+        project: &str,
+        instance_name: &str,
+        outcome: Option<InstanceStation>,
+        run: Option<String>,
+    ) {
+        let key = (project.to_owned(), instance_name.to_owned());
+        let mut entries = self.lock();
+        match outcome {
+            Some(outcome) => {
+                entries.observed.insert(key, (outcome, run));
+            }
+            None => {
+                entries.observed.remove(&key);
+            }
+        }
+    }
+
+    /// Drops `(project, instance_name)` from the deferred set and its reported outcome: the
+    /// container stopped or is gone.
+    pub fn forget(&self, project: &str, instance_name: &str) {
+        let key = (project.to_owned(), instance_name.to_owned());
+        let mut entries = self.lock();
+        entries.deferred.remove(&key);
+        entries.observed.remove(&key);
+    }
+
+    /// The reported outcome of each development Instance (`instance-<id>`), by Instance ID, for the
+    /// container runs that are still current.
+    ///
+    /// `running_since(project, name)` answers the container's current run (`Some(start time)` while
+    /// it runs, `None` when it stopped, froze or is gone). An outcome recorded in another run, or for
+    /// a container that no longer runs, is dropped: it says nothing about the Conn Server running now.
+    /// When the run cannot be read, the outcome is kept, so a deferred or failed Conn Server is never
+    /// hidden by a failed read.
+    pub fn observations(
+        &self,
+        mut running_since: impl FnMut(&str, &str) -> Result<Option<String>, String>,
+    ) -> BTreeMap<u64, InstanceStation> {
+        let recorded: Vec<_> = self
+            .lock()
+            .observed
+            .iter()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        let mut report = BTreeMap::new();
+        for ((project, name), (outcome, run)) in recorded {
+            let current = match running_since(&project, &name) {
+                Ok(Some(now)) => run.as_ref().is_none_or(|run| *run == now),
+                Ok(None) => false,
+                Err(_) => true,
+            };
+            if !current {
+                let mut entries = self.lock();
+                let key = (project, name);
+                // Drop it unless it was re-recorded meanwhile.
+                if entries.observed.get(&key).is_some_and(|(_, r)| *r == run) {
+                    entries.observed.remove(&key);
+                }
+                continue;
+            }
+            if let Some(id) = name
+                .strip_prefix("instance-")
+                .and_then(|id| id.parse::<u64>().ok())
+            {
+                report.insert(id, outcome);
+            }
+        }
+        report
     }
 
     /// Returns a cloned snapshot of all currently deferred `(project, instance_name)` pairs without
     /// holding the mutex across I/O or instance locks.
     #[must_use]
     pub fn snapshot(&self) -> Vec<(String, String)> {
-        self.entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .cloned()
-            .collect()
+        self.lock().deferred.iter().cloned().collect()
     }
 
     /// Whether no containers are currently waiting for a deferred Station swap.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_empty()
+        self.lock().deferred.is_empty()
     }
 
     /// Number of containers currently waiting for a deferred Station swap.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len()
+        self.lock().deferred.len()
     }
 
     /// Parks with zero CPU or timer ticks until at least one container is in the deferred set.

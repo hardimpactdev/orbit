@@ -207,7 +207,7 @@ def make_info_plist(
     fmt: plistlib.PlistFormat = plistlib.FMT_BINARY,
 ) -> bytes:
     payload: dict[str, object] = {
-        "CFBundleDisplayName": "Conn",
+        "CFBundleDisplayName": "Commander",
         "CFBundleExecutable": "Conn",
         "CFBundleIdentifier": bundle_id,
         "CFBundleName": "Conn",
@@ -1304,6 +1304,19 @@ class TestIosPolarRelease(unittest.TestCase):
         _, res = R.execute_release(artifact_path=a, evidence_path=e, expected_sha256=s, ctx=h.runtime())
         self.assertEqual(res["error_code"], "macho_wrong_platform")
         self.assertNotRegex(h.read_log(), r"(?m)^codesign ")
+
+    def test_info_plist_display_name_is_commander(self) -> None:
+        info = R.validate_info_plist(make_info_plist(), "0.1.0", "145")
+        self.assertEqual(info["CFBundleDisplayName"], "Commander")
+        self.assertEqual(info["CFBundleExecutable"], "Conn")
+        legacy = make_info_plist(extra={"CFBundleDisplayName": "Conn"})
+        missing = plistlib.loads(make_info_plist())
+        del missing["CFBundleDisplayName"]
+        for plist in (legacy, plistlib.dumps(missing)):
+            with self.assertRaises(R.ReleaseError) as caught:
+                R.validate_info_plist(plist, "0.1.0", "145")
+            self.assertEqual(caught.exception.code, "info_plist_mismatch")
+            self.assertEqual(caught.exception.message, "Info.plist CFBundleDisplayName must be Commander")
 
     # ---- Post-signing verification refusals ----
 

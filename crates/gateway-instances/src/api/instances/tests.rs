@@ -2193,6 +2193,7 @@ fn applied_report(
         pki: None,
         runtimes: None,
         station: None,
+        station_observation: None,
         bridge_address: None,
         apt_repositories: Default::default(),
         firewall: None,

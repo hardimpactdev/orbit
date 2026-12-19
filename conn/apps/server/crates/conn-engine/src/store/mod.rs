@@ -102,9 +102,9 @@ fn json_rows(rows: impl Iterator<Item = rusqlite::Result<String>>) -> StoreResul
 }
 
 /// Every row of a text-and-JSON query.
-fn keyed_rows(
-    rows: impl Iterator<Item = rusqlite::Result<(String, String)>>,
-) -> StoreResult<Vec<(String, Value)>> {
+fn keyed_rows<K>(
+    rows: impl Iterator<Item = rusqlite::Result<(K, String)>>,
+) -> StoreResult<Vec<(K, Value)>> {
     rows.map(|row| {
         let (key, body) = row.map_err(err)?;
         Ok((key, parse(body)?))

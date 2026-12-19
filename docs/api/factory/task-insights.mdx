@@ -2,7 +2,7 @@
 title: "task:insights"
 sidebarTitle: "task:insights"
 openapi: "/openapi.json GET /api/v1/task-insights"
-description: "Show task delivery insights: tokens, lead time, merge wait, first-pass merges and review rounds, with trends."
+description: "Show task delivery insights: tokens, lead and delivery time, merge wait, first-pass merges, touchless share, review rounds and open work, with trends."
 ---
 
 Report task delivery for a period and the period before it, with trends, a breakdown by implementer model, and a summary per Project. Conn's Tasks panel reads this report.
@@ -17,7 +17,7 @@ curl -s "$GATEWAY/api/v1/task-insights?period=7d"
 - **Extension switch**: Requires the `factory` extension to be enabled (`409 extension.disabled` when off).
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-insights` when `factory` is enabled.
 - **Periods**: `24h` covers whole UTC hours up to the end of the current hour. `7d` and `30d` cover whole UTC days up to the end of today. `previous` covers the window of equal length just before.
-- **Rows**: A row is a top-level task that completed, failed or was cancelled, counted when it ended. A task whose pull request merged while it is still open counts at the merge.
+- **Rows**: A row is a top-level task whose pull request merged, counted at the merge, or that completed, failed or was cancelled without one, counted when it ended. The per-Project summary counts merges at the same time.
 - **No sample is null**: Every number without a sample is `null`, never `0`.
 
 ## Numbers
@@ -27,14 +27,17 @@ curl -s "$GATEWAY/api/v1/task-insights?period=7d"
 | `tasks`, `completed`, `merged` | Rows, rows whose task completed, and rows whose pull request merged. |
 | `tokens` | Tokens of every task agent with complete usage: input with cache reads and writes, output with reasoning, and subagent usage. Usage with a turn still missing is unknown. |
 | `tokens_per_merged_pr` | Known tokens divided by the merged rows with known tokens. |
-| `wasted_share` | Share of known tokens spent on rows that did not merge. |
+| `wasted_share` | Share of known tokens that went to waste: every token of a failed or cancelled row that did not merge, and on a merged row the tokens of the agents of its feedback fixup subtasks. A completed row that did not merge wasted nothing. |
 | `lead_time_ms` | Median from ready to merged. |
 | `pr_merge_wait_ms` | Median from the first publication of the pull request to its merge. Pull requests published before Orbit recorded this time have none. |
-| `pr_first_pass` | Share of merged rows that needed no feedback fixup subtask. |
+| `pr_first_pass` | Share of merged rows whose first conclusive CI result passed, with no feedback fixup, conflict round, failed Project check or commit pushed to the task branch outside Orbit. Factory keeps only the first result on each task's pull request. Merged rows with no recorded first CI result are left out, whatever their rework. A draft's CI is not recorded. |
+| `touchless_share` | Share of judged rows that were touchless: merged at a head Orbit produced, with its deploy verified when a Gateway release or the live Instance's automatic deploy ships the Project's merges (its production Instance, or its default when it has none), and with no succeeded `task:start`, `task:wake`, `task:turn`, `task:resolve-conflicts`, `task:complete`, `task:request-changes`, `task:model-set` or `task:cancel` after the task was ready. Moving a task out of the backlog and `task:finish` do not count. Tasks created before Orbit recorded task Activity targets are not judged, nor is a merge still waiting for its verified deploy or with no merge commit recorded to verify it by. |
 | `review_rounds` | Review verdicts per reviewed subtask. |
-| `delivery_time_ms`, `deploy_wait_ms` | Ready to deployed, and merged to deployed. Orbit records no deploy of a merged task yet, so both are `null`. |
+| `delivery_time_ms`, `deploy_wait_ms` | Median from ready to deployed, and from merged to deployed, over merged rows whose merge a verified live release contains. |
 
-`weekly` holds the last 12 whole UTC weeks. `daily` holds each day of a `7d` or `30d` period, and `hourly` each hour of a `24h` period, with the same numbers per bucket. `breakdowns.model` groups the period's rows by the model of their first implementer agent. `projects` holds the per-Project throughput, cycle time, review receipts and failure causes that [`metrics:task-insights`](/api/factory/metrics-task-insights) scrapes.
+`weekly` holds the last 12 whole UTC weeks, each from Monday 00:00 UTC, the current week last. `daily` holds each day of a `7d` or `30d` period, and `hourly` each hour of a `24h` period, with the same numbers per bucket. `breakdowns.model` groups the period's rows by the model of their first implementer agent. `projects` holds the per-Project throughput, cycle time, review receipts and failure causes that [`metrics:task-insights`](/api/factory/metrics-task-insights) scrapes. Its failure causes count the `needs_attention` flags raised in the period by reason, open or cleared since.
+
+`open` describes the top-level tasks that have not ended and are out of the backlog at the time of the read, whatever the period: their count by status, those that need attention by reason, the median time since each was ready by status, and `oldest_red_pr`, the open unmerged task pull request whose recorded red check is the oldest. A pull request closed unmerged leaves it, and keeps its red check for a reopen. `attention_causes` counts the `needs_attention` flags raised in the period by reason: `active` are still open, `cleared` were cleared, replaced by another reason or ended with the task.
 
 ## Error codes
 

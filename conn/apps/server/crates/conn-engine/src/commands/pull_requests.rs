@@ -120,7 +120,12 @@ pub(super) fn thread_pull_request_sync(tx: &mut Tx<'_>, command: Value) -> Outco
         && tx.thread_latest_sequence(&thread_id)?
             > command["snapshotSequence"].as_u64().unwrap_or(0);
     let same = |field: &str| thread.get(field).unwrap_or(&Value::Null) == &expected[field];
-    let changed = project.is_none_or(|p| p["workspaceRoot"] != expected["workspaceRoot"])
+    // A thread bound to its own folder needs no project row to work. Without one, the lookup
+    // had no project checkout to read, which is not a change of the thread: it is refused as
+    // such, after the thread's own revision guards.
+    let rowless_bound = project.is_none() && crate::directory::is_bound(&thread);
+    let changed = (!rowless_bound
+        && project.is_none_or(|p| p["workspaceRoot"] != expected["workspaceRoot"]))
         || newer
         || thread["projectId"] != command["projectId"]
         || !same("branch")
@@ -136,6 +141,12 @@ pub(super) fn thread_pull_request_sync(tx: &mut Tx<'_>, command: Value) -> Outco
     if changed {
         return reject(format!(
             "Thread {thread_id} changed before pull request discovery."
+        ));
+    }
+    if rowless_bound {
+        return reject(format!(
+            "Thread {thread_id} works in its own folder and project {project_id} is not \
+             registered here, so it has no project checkout for pull request discovery."
         ));
     }
     let now = tx.now().to_owned();
