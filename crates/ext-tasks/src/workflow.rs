@@ -153,11 +153,7 @@ impl Agent {
             .as_ref()
             .zip(self.conversation_id.as_ref())
             .map(|(environment, conversation)| {
-                json!({
-                    "environment_id": environment,
-                    "thread_id": conversation,
-                    "link": format!("conn://thread/{environment}/{conversation}"),
-                })
+                crate::conversations::conn_view(environment, conversation)
             });
         json!({
             "id": self.id,
@@ -5591,7 +5587,7 @@ pub(crate) async fn interactive_view(task: &Row) -> HostResult<Value> {
                 .environment_id
                 .as_ref()
                 .zip(agent.conversation_id.as_ref())
-                .map(|(env, thread)| format!("conn://thread/{env}/{thread}"));
+                .map(|(env, thread)| crate::conversations::thread_link(env, thread));
             json!({
                 "id": agent.id,
                 "state": agent.state,

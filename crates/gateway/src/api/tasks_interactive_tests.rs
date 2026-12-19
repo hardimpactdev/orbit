@@ -2168,6 +2168,11 @@ async fn interactive_web_task_edits_a_private_linux_preview_until_finish() {
         assert_eq!(shown["status"], "running");
         assert_eq!(shown["instance_id"], instance_id);
         assert_eq!(shown["interactive"]["preview"], json!({"url": url, "node": DEV}));
+        assert_eq!(
+            shown["interactive"]["agent"]["link"],
+            format!("orbit://thread/env-{instance_id}/thread-1"),
+            "{shown}"
+        );
 
         // An early Finish while turn 1 (marker A) works is refused.
         let (refused, is_err) = tool(&s, "task-finish", json!({"task": task_id})).await;
