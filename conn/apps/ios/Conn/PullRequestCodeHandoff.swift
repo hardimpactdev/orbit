@@ -26,7 +26,9 @@ struct PullRequestCodeHandoff: Hashable, Identifiable, Sendable {
     let revision: PullRequestRevision
     let environmentId: String?
     let host: String?
-    /// The account the panel showed the pull request to; a phone signed in as another is refused.
+    /// `PullRequestRef.expectedAccountId`: the source-control account (e.g. the GitHub user id)
+    /// the panel saw the pull request as. It goes into the Station reference, and Station refuses
+    /// a different signed-in account on `host`.
     let expectedAccountId: String?
     /// Where to open: a file (and the name it had on the base), a line on a side.
     let path: String?

@@ -101,18 +101,37 @@ final class PullRequestReviewTests: XCTestCase {
         XCTAssertNil(minimal.path)
 
         let full = try PullRequestCodeHandoff.parse(handoff([
-            "environmentId": "env-1", "host": "github.com", "expectedAccountId": "user-1",
+            "environmentId": "env-1", "host": "github.com", "expectedAccountId": "583231",
             "path": "src/new.rs", "oldPath": "src/old.rs", "line": 3, "side": "left", "scrollTop": 12.5,
         ]))
         XCTAssertEqual(full.environmentId, "env-1")
         XCTAssertEqual(full.host, "github.com")
-        XCTAssertEqual(full.expectedAccountId, "user-1")
+        XCTAssertEqual(full.expectedAccountId, "583231")
         XCTAssertEqual(full.oldPath, "src/old.rs")
         XCTAssertEqual(full.line, 3)
         XCTAssertEqual(full.side, .left)
         XCTAssertEqual(full.scrollTop, 12.5)
         XCTAssertTrue(PullRequestCodeHandoff.isHandoff(handoff()))
         XCTAssertFalse(PullRequestCodeHandoff.isHandoff(["method": "GET", "url": "/x"]))
+    }
+
+    /// `expectedAccountId` is the `PullRequestRef` field (the GitHub user id), carried with `host`
+    /// into every Station read and the review write so Station's routed-identity check runs.
+    func testHandoffAccountGoesIntoTheStationReference() throws {
+        let handoff = try PullRequestCodeHandoff.parse(handoff(["host": "github.com", "expectedAccountId": "583231"]))
+        let reference = StationPullRequest.reference(projectId: "p1", host: try XCTUnwrap(handoff.host),
+                                                     repository: handoff.repository, number: handoff.number,
+                                                     expectedAccountId: handoff.expectedAccountId)
+        XCTAssertEqual(reference["expectedAccountId"] as? String, "583231")
+        XCTAssertEqual(reference["host"] as? String, "github.com")
+        XCTAssertEqual(reference["number"] as? Int, 7)
+        let unpinned = StationPullRequest.reference(projectId: "p1", host: "github.com", repository: "acme/widgets",
+                                                    number: 7, expectedAccountId: nil)
+        XCTAssertNil(unpinned["expectedAccountId"])
+        // Station reads and writes the same reference, with the comparison merged in.
+        let submit = reference.merging(revision.payload) { _, pinned in pinned }
+        XCTAssertEqual(submit["expectedAccountId"] as? String, "583231")
+        XCTAssertEqual(submit["headSha"] as? String, head)
     }
 
     func testHandoffRefusesAnythingButTheExactSchema() {

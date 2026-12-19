@@ -73,7 +73,9 @@ and `scrollTop`, and no other key (`PullRequestCodeHandoff.swift`). It passes th
 origin, committed-document and grant-generation checks, never reaches Rust's fetch relay, and the
 page gets only `{opened: true}`. The native code is pushed above the panel, which keeps its
 document and scroll position, so Back returns to it. It opens only on an environment the app is
-already connected to, for the expected account, and shows exactly the panel's comparison.
+already connected to and shows exactly the panel's comparison. `host` and `expectedAccountId`
+(the `PullRequestRef` source-control account id) go into every Station read and the review write,
+and Station refuses a different signed-in account.
 
 Line comments are drafts (`PullRequestReviewDrafts.swift`), keyed by account, environment,
 repository, pull request, base and head, placed only through the shared Rust coordinates and kept

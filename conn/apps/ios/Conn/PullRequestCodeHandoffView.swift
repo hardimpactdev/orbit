@@ -117,13 +117,10 @@ struct PullRequestCodeHandoffView: View {
     private func load() async {
         failure = nil
         guard let store else { failure = PullRequestReviewError.environmentUnavailable.errorDescription; return }
-        // The panel showed the pull request to one account; another account's review never opens.
-        if let expected = handoff.expectedAccountId, store.reviewAccount != expected {
-            failure = PullRequestReviewError.otherAccount.errorDescription
-            return
-        }
         do {
-            let station = StationPullRequest(store: store, row: row)
+            // The panel's `expectedAccountId` is its `PullRequestRef` field: Station checks it
+            // against the signed-in account on `host` for every read and the review write.
+            let station = StationPullRequest(store: store, row: row, expectedAccountId: handoff.expectedAccountId)
             let reference: [String: Any]
             if let known = self.reference { reference = known } else {
                 reference = try await station.reference()

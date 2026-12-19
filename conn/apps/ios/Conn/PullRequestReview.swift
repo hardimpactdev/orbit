@@ -33,8 +33,6 @@ enum PullRequestReviewError: LocalizedError, Equatable {
     case moved
     /// A review that is not an approval needs a comment or a body.
     case empty
-    /// The panel showed the pull request to another account than this iPhone's.
-    case otherAccount
     /// The panel named an environment this iPhone is not connected to.
     case environmentUnavailable
 
@@ -45,7 +43,6 @@ enum PullRequestReviewError: LocalizedError, Equatable {
         case .stationProjectNotFound: "This repository is not a project on this Station."
         case .moved: "The pull request's base or head changed since these comments were written. They stay as drafts; refresh to review the new changes."
         case .empty: "Add a comment or a summary before submitting."
-        case .otherAccount: "This pull request was opened for another account."
         case .environmentUnavailable: "This iPhone is not connected to that environment."
         }
     }

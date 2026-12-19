@@ -6,6 +6,10 @@ import SwiftUI
 struct StationPullRequest {
     let store: CoreStore
     let row: PullRequestRow
+    /// The source-control account (`PullRequestRef.expectedAccountId`, e.g. the GitHub user id)
+    /// the caller saw this pull request as. Station refuses detail, diff and review writes when
+    /// the signed-in account on `host` is another one.
+    var expectedAccountId: String? = nil
 
     /// Station names projects by its own ids, so the Hub row's project id is resolved to the
     /// Station project that lists this pull request.
@@ -25,7 +29,17 @@ struct StationPullRequest {
         }
         let host = row.host.isEmpty ? entry.host ?? "" : row.host
         guard !host.isEmpty else { throw PullRequestReviewError.stationProjectNotFound }
-        return ["projectId": entry.projectId, "host": host, "repository": entry.repository, "number": row.number]
+        return Self.reference(projectId: entry.projectId, host: host, repository: entry.repository,
+                              number: row.number, expectedAccountId: expectedAccountId)
+    }
+
+    /// Station's `PullRequestRef`. `expectedAccountId` rides along unchanged for Station's own
+    /// routed-identity check; nothing compares it here.
+    nonisolated static func reference(projectId: String, host: String, repository: String, number: Int,
+                                      expectedAccountId: String?) -> [String: Any] {
+        var reference: [String: Any] = ["projectId": projectId, "host": host, "repository": repository, "number": number]
+        if let expectedAccountId { reference["expectedAccountId"] = expectedAccountId }
+        return reference
     }
 
     func detail(_ reference: [String: Any]) async throws -> PullRequestRecord.Detail {

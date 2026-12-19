@@ -363,7 +363,7 @@ final class PanelBridgeTests: XCTestCase {
         var message: [String: Any] = [
             "action": "openPullRequestCode", "repository": "acme/widgets", "number": 42,
             "baseSha": String(repeating: "a", count: 40), "headSha": String(repeating: "b", count: 64),
-            "environmentId": "env-1", "host": "github.com", "expectedAccountId": "user-1",
+            "environmentId": "env-1", "host": "github.com", "expectedAccountId": "583231",
             "path": "src/new.rs", "oldPath": "src/old.rs", "line": 12, "side": "right", "scrollTop": 480,
         ]
         for (key, value) in overrides { message[key] = value }
@@ -385,6 +385,8 @@ final class PanelBridgeTests: XCTestCase {
         XCTAssertEqual(handoff.revision.baseSha, String(repeating: "a", count: 40))
         XCTAssertEqual(handoff.revision.headSha, String(repeating: "b", count: 64))
         XCTAssertEqual(handoff.environmentId, "env-1")
+        XCTAssertEqual(handoff.host, "github.com")
+        XCTAssertEqual(handoff.expectedAccountId, "583231", "the PullRequestRef source-control account id, as sent")
         XCTAssertEqual(handoff.path, "src/new.rs")
         XCTAssertEqual(handoff.side, .right)
         XCTAssertEqual(handoff.scrollTop, 480)
