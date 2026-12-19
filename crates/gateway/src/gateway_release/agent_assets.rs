@@ -447,7 +447,7 @@ pub(crate) async fn verify_darwin_pin(
 ) -> ApiResult<VerifiedDarwinPin> {
     let origin = release_origin()?;
     let service = super::service().await?;
-    let verified = resolve_darwin_pin(
+    let mut verified = resolve_darwin_pin(
         state,
         service.settings.database_path(),
         desired_version,
@@ -466,7 +466,58 @@ pub(crate) async fn verify_darwin_pin(
             "macOS agent pin does not match the verified retained signed archive",
         ));
     }
+    if let Some(manifest) = release.manifest.as_deref()
+        && (manifest.component != "technician"
+            || manifest.platform != Platform::DarwinArm64.as_str()
+            || !manifest.binary_sha256.as_deref().is_some_and(|binary| {
+                constant_time_eq(binary.as_bytes(), verified.binary_sha256.as_bytes())
+            }))
+    {
+        return Err(invalid_darwin_pin(
+            "macOS agent pin manifest identity does not match the verified retained signed executable",
+        ));
+    }
+    // The identity now verifies against the retained executable, so the verified pin carries it.
+    verified.release.manifest.clone_from(&release.manifest);
     Ok(verified)
+}
+
+/// The unsigned Apple signing-input digest that the settled signing Operation behind `retained`
+/// bound. The retained lookup already verified this binding against the retention record and the
+/// signing idempotency fingerprint, so it is the provenance link between a promoted
+/// `technician-darwin-arm64` entry (whose digest is that unsigned input) and the signed archive the
+/// Hub delivers. It is never the signed archive or executable digest.
+pub(crate) async fn retained_signing_input_sha256(
+    retained: &RetainedDarwinTechnician,
+) -> ApiResult<String> {
+    let corrupt = || {
+        darwin_not_ready(
+            "corrupt",
+            false,
+            "The retained signed macOS agent build has no verified signing input.",
+        )
+    };
+    let operation = db::get_operation(retained.operation_id())
+        .await
+        .map_err(|_| unavailable())?
+        .ok_or_else(corrupt)?;
+    if operation.status != db::Status::Succeeded
+        || operation
+            .input
+            .get("source_commit")
+            .and_then(serde_json::Value::as_str)
+            != Some(retained.source_commit())
+    {
+        return Err(corrupt());
+    }
+    operation
+        .input
+        .get("input")
+        .and_then(|input| input.get("sha256"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(orbit_proto::macos_signing::Sha256Hex::parse)
+        .map(|digest| digest.as_str().to_owned())
+        .ok_or_else(corrupt)
 }
 
 /// Proves that `running_commit` on macOS `node` equals
@@ -1273,6 +1324,76 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
         format!("http://{addr}")
+    }
+
+    #[laravel::test(app = testing_with_retained_store)]
+    async fn retained_signing_provenance_names_the_unsigned_input_and_pins_carry_the_signed_executable(
+        app: Application,
+    ) {
+        let unsigned_darwin_tar = gzip_tar("orbit-agent", b"unsigned-darwin-binary");
+        let signed_bin = b"signed-darwin-developer-id-binary".to_vec();
+        let signed_tar = gzip_tar("orbit-agent", &signed_bin);
+        let signed_archive_sha = format!("{:x}", Sha256::digest(&signed_tar));
+        let signed_bin_sha = format!("{:x}", Sha256::digest(&signed_bin));
+        let unsigned_darwin_sha = format!("{:x}", Sha256::digest(&unsigned_darwin_tar));
+
+        let (signing_state, store) =
+            setup_signing_and_macos_nodes(&app, signed_tar, signed_bin).await;
+        sign_retained_technician(
+            &signing_state,
+            COMMIT_SIGNED,
+            &unsigned_darwin_tar,
+            &store,
+            "retain-signed-provenance",
+        )
+        .await;
+        let caller = hub_caller(&signing_state).await.unwrap();
+        let retained =
+            lookup_retained_darwin_technician(&signing_state, &caller, COMMIT_SIGNED, &store)
+                .await
+                .unwrap()
+                .unwrap();
+
+        // The provenance is the unsigned signing input: the promoted entry's digest, distinct from
+        // the signed archive and the signed executable.
+        let input = retained_signing_input_sha256(&retained).await.unwrap();
+        assert_eq!(input, unsigned_darwin_sha);
+        assert_eq!(retained.archive_sha256().as_str(), signed_archive_sha);
+        assert_eq!(retained.binary_sha256().as_str(), signed_bin_sha);
+        assert_ne!(input, signed_archive_sha);
+        assert_ne!(input, signed_bin_sha);
+
+        // A pin with the promoted identity verifies only with the retained signed executable.
+        let origin = AssetOrigin::configured().unwrap();
+        let mut pin = origin.pin(
+            COMMIT_SIGNED,
+            Platform::DarwinArm64,
+            signed_archive_sha.clone(),
+        );
+        let identity = |platform: &str, binary: &str| {
+            Some(Box::new(db::tools::ReleaseManifest {
+                component: "technician".into(),
+                platform: platform.into(),
+                binary_sha256: Some(binary.into()),
+            }))
+        };
+        pin.manifest = identity("darwin-arm64", &signed_bin_sha);
+        let verified = verify_darwin_pin(&signing_state, COMMIT_SIGNED, &pin)
+            .await
+            .unwrap();
+        assert_eq!(verified.release, pin);
+        assert_eq!(verified.binary_sha256, signed_bin_sha);
+        for wrong in [
+            identity("darwin-arm64", &signed_archive_sha),
+            identity("darwin-arm64", &unsigned_darwin_sha),
+            identity("linux-x86_64", &signed_bin_sha),
+        ] {
+            pin.manifest = wrong;
+            let refused = verify_darwin_pin(&signing_state, COMMIT_SIGNED, &pin)
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code, "tool.release_invalid", "{:?}", pin.manifest);
+        }
     }
 
     #[laravel::test(app = testing_with_retained_store)]
