@@ -26,6 +26,11 @@ fn main() -> ExitCode {
             .collect();
         std::process::exit(conn_provider_acp::browser_main(&args));
     }
+    // `screen status | enable | disable`: the screen view's switch in `~/.conn/screen.json`.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("screen")) {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        std::process::exit(conn_server::screen_config::cli_main(&args));
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("compact-storage")) {
         let args: Vec<String> = std::env::args().skip(2).collect();
         return run_compact_storage(&args);

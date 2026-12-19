@@ -1,0 +1,382 @@
+import Foundation
+
+// The screen protocol, as `conn/apps/server/crates/conn-ws/src/screen.rs` defines it.
+// Field names, tags and limits here must match that file byte for byte.
+
+enum ScreenProtocol {
+    /// `hello.protocol_version`.
+    static let version: UInt32 = 1
+    /// The largest frame `len` (tag plus payload) either side accepts.
+    static let maxFrameBytes = 16 * 1024 * 1024
+    /// The size of a frame's big-endian length prefix.
+    static let lengthPrefixBytes = 4
+    /// The largest clipboard text, in UTF-8 bytes.
+    static let maxClipboardBytes = 1024 * 1024
+}
+
+/// What a frame's payload holds.
+enum FrameTag: UInt8 {
+    /// A UTF-8 JSON control message.
+    case json = 0x00
+    /// An `avcC` decoder configuration record.
+    case avcConfig = 0x01
+    /// An H.264 IDR access unit, AVCC framed.
+    case keyFrame = 0x02
+    /// An H.264 non-IDR access unit, AVCC framed.
+    case deltaFrame = 0x03
+}
+
+/// Modifier bits of the stateless `mods` field.
+enum Mods {
+    static let shift: UInt32 = 1 << 0
+    static let control: UInt32 = 1 << 1
+    static let option: UInt32 = 1 << 2
+    static let command: UInt32 = 1 << 3
+    static let capsLock: UInt32 = 1 << 4
+    static let function: UInt32 = 1 << 5
+    static let all: UInt32 = shift | control | option | command | capsLock | function
+}
+
+// MARK: - Helper to server
+
+struct TccStatus: Encodable, Equatable {
+    var screenCapture: Bool
+    var accessibility: Bool
+    var postEvents: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case screenCapture = "screen_capture"
+        case accessibility
+        case postEvents = "post_events"
+    }
+}
+
+struct DisplayInfo: Encodable, Equatable {
+    var displayID: UInt32
+    /// Size in points (`CGDisplayBounds`).
+    var logicalWidth: UInt32
+    var logicalHeight: UInt32
+    /// Size in pixels.
+    var pixelWidth: UInt32
+    var pixelHeight: UInt32
+    /// Pixels per point.
+    var scale: Float
+
+    enum CodingKeys: String, CodingKey {
+        case displayID = "display_id"
+        case logicalWidth = "logical_width"
+        case logicalHeight = "logical_height"
+        case pixelWidth = "pixel_width"
+        case pixelHeight = "pixel_height"
+        case scale
+    }
+}
+
+struct StreamConfig: Equatable {
+    var epoch: UInt64
+    var displayID: UInt32
+    var logicalWidth: UInt32
+    var logicalHeight: UInt32
+    var encodedWidth: UInt32
+    var encodedHeight: UInt32
+    var scale: Float
+}
+
+/// A JSON message the helper sends (`ScreenServerMessage` in Rust).
+enum HelperMessage: Encodable {
+    case hello(
+        tcc: TccStatus,
+        screenLocked: Bool,
+        secureInput: Bool,
+        controlGranted: Bool,
+        display: DisplayInfo?
+    )
+    case config(StreamConfig)
+    case clipboard(text: String)
+    case clipboardAck
+    case error(code: String, message: String)
+    case pong(ts: UInt64?)
+
+    private enum Key: String, CodingKey {
+        case type
+        case protocolVersion = "protocol_version"
+        case tcc
+        case screenLocked = "screen_locked"
+        case secureInput = "secure_input"
+        case controlGranted = "control_granted"
+        case display
+        case epoch
+        case displayID = "display_id"
+        case logicalWidth = "logical_width"
+        case logicalHeight = "logical_height"
+        case encodedWidth = "encoded_width"
+        case encodedHeight = "encoded_height"
+        case scale
+        case text
+        case code
+        case message
+        case ts
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: Key.self)
+        switch self {
+        case let .hello(tcc, screenLocked, secureInput, controlGranted, display):
+            try c.encode("hello", forKey: .type)
+            try c.encode(ScreenProtocol.version, forKey: .protocolVersion)
+            try c.encode(tcc, forKey: .tcc)
+            try c.encode(screenLocked, forKey: .screenLocked)
+            try c.encode(secureInput, forKey: .secureInput)
+            try c.encode(controlGranted, forKey: .controlGranted)
+            if let display {
+                try c.encode(display, forKey: .display)
+            } else {
+                try c.encodeNil(forKey: .display)
+            }
+        case let .config(config):
+            try c.encode("config", forKey: .type)
+            try c.encode(config.epoch, forKey: .epoch)
+            try c.encode(config.displayID, forKey: .displayID)
+            try c.encode(config.logicalWidth, forKey: .logicalWidth)
+            try c.encode(config.logicalHeight, forKey: .logicalHeight)
+            try c.encode(config.encodedWidth, forKey: .encodedWidth)
+            try c.encode(config.encodedHeight, forKey: .encodedHeight)
+            try c.encode(config.scale, forKey: .scale)
+        case let .clipboard(text):
+            try c.encode("clipboard", forKey: .type)
+            try c.encode(text, forKey: .text)
+        case .clipboardAck:
+            try c.encode("clipboard_ack", forKey: .type)
+        case let .error(code, message):
+            try c.encode("error", forKey: .type)
+            try c.encode(code, forKey: .code)
+            try c.encode(message, forKey: .message)
+        case let .pong(ts):
+            try c.encode("pong", forKey: .type)
+            if let ts {
+                try c.encode(ts, forKey: .ts)
+            } else {
+                try c.encodeNil(forKey: .ts)
+            }
+        }
+    }
+}
+
+// MARK: - Server to helper
+
+enum PointerKind: String, Decodable {
+    case move, down, up, scroll
+}
+
+enum MouseButtonName: String, Decodable {
+    case left, right, middle
+}
+
+enum KeyPhase: String, Decodable {
+    case down, up
+}
+
+struct PointerEvent {
+    var epoch: UInt64
+    var kind: PointerKind
+    var x: Double
+    var y: Double
+    var button: MouseButtonName?
+    var clickCount: Int?
+    var dx: Double?
+    var dy: Double?
+    var precise: Bool?
+    var mods: UInt32
+}
+
+struct KeyEvent {
+    var epoch: UInt64
+    var phase: KeyPhase
+    var key: String
+    var mods: UInt32
+}
+
+/// A JSON message the helper receives (`ScreenClientMessage` in Rust).
+enum ClientMessage: Decodable {
+    case configure(maxWidth: UInt32?, maxHeight: UInt32?, fps: UInt32?)
+    case requestKeyframe
+    case pointer(PointerEvent)
+    case key(KeyEvent)
+    case text(epoch: UInt64, text: String)
+    case releaseAll
+    case setClipboard(text: String)
+    case getClipboard
+    case claimControl
+    case ping(ts: UInt64?)
+
+    private enum Key: String, CodingKey {
+        case type
+        case maxWidth = "max_width"
+        case maxHeight = "max_height"
+        case fps
+        case epoch
+        case kind
+        case x
+        case y
+        case button
+        case clickCount = "click_count"
+        case dx
+        case dy
+        case precise
+        case mods
+        case phase
+        case key
+        case text
+        case ts
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Key.self)
+        let type = try c.decode(String.self, forKey: .type)
+        switch type {
+        case "configure":
+            self = .configure(
+                maxWidth: try c.decodeIfPresent(UInt32.self, forKey: .maxWidth),
+                maxHeight: try c.decodeIfPresent(UInt32.self, forKey: .maxHeight),
+                fps: try c.decodeIfPresent(UInt32.self, forKey: .fps)
+            )
+        case "request_keyframe":
+            self = .requestKeyframe
+        case "pointer":
+            self = .pointer(PointerEvent(
+                epoch: try c.decode(UInt64.self, forKey: .epoch),
+                kind: try c.decode(PointerKind.self, forKey: .kind),
+                x: try c.decode(Double.self, forKey: .x),
+                y: try c.decode(Double.self, forKey: .y),
+                button: try c.decodeIfPresent(MouseButtonName.self, forKey: .button),
+                clickCount: try c.decodeIfPresent(Int.self, forKey: .clickCount),
+                dx: try c.decodeIfPresent(Double.self, forKey: .dx),
+                dy: try c.decodeIfPresent(Double.self, forKey: .dy),
+                precise: try c.decodeIfPresent(Bool.self, forKey: .precise),
+                mods: Self.mods(try c.decode(UInt64.self, forKey: .mods))
+            ))
+        case "key":
+            self = .key(KeyEvent(
+                epoch: try c.decode(UInt64.self, forKey: .epoch),
+                phase: try c.decode(KeyPhase.self, forKey: .phase),
+                key: try c.decode(String.self, forKey: .key),
+                mods: Self.mods(try c.decode(UInt64.self, forKey: .mods))
+            ))
+        case "text":
+            self = .text(
+                epoch: try c.decode(UInt64.self, forKey: .epoch),
+                text: try c.decode(String.self, forKey: .text)
+            )
+        case "release_all":
+            self = .releaseAll
+        case "set_clipboard":
+            self = .setClipboard(text: try c.decode(String.self, forKey: .text))
+        case "get_clipboard":
+            self = .getClipboard
+        case "claim_control":
+            self = .claimControl
+        case "ping":
+            self = .ping(ts: try c.decodeIfPresent(UInt64.self, forKey: .ts))
+        default:
+            throw DecodingError.dataCorruptedError(
+                forKey: .type, in: c, debugDescription: "unknown message type"
+            )
+        }
+    }
+
+    /// Keeps only the defined bits; the rest are ignored, as the protocol says.
+    private static func mods(_ raw: UInt64) -> UInt32 {
+        UInt32(truncatingIfNeeded: raw) & Mods.all
+    }
+}
+
+// MARK: - Framing
+
+enum Framing {
+    /// One UDS frame: `[u32 big-endian len][u8 tag][payload]`, or nil when `len` would exceed
+    /// the limit.
+    static func frame(_ tag: FrameTag, payload: Data) -> Data? {
+        let len = payload.count + 1
+        guard len <= ScreenProtocol.maxFrameBytes else { return nil }
+        var frame = Data(capacity: ScreenProtocol.lengthPrefixBytes + len)
+        appendHeader(to: &frame, tag: tag, len: len)
+        frame.append(payload)
+        return frame
+    }
+
+    /// A JSON message as one frame.
+    static func json(_ message: HelperMessage) -> Data? {
+        let encoder = JSONEncoder()
+        guard let payload = try? encoder.encode(message) else { return nil }
+        return frame(.json, payload: payload)
+    }
+
+    /// Appends the length prefix and tag for a frame whose `len` (tag plus payload) is `len`.
+    static func appendHeader(to data: inout Data, tag: FrameTag, len: Int) {
+        let n = UInt32(truncatingIfNeeded: len)
+        data.append(UInt8(truncatingIfNeeded: n >> 24))
+        data.append(UInt8(truncatingIfNeeded: n >> 16))
+        data.append(UInt8(truncatingIfNeeded: n >> 8))
+        data.append(UInt8(truncatingIfNeeded: n))
+        data.append(tag.rawValue)
+    }
+}
+
+enum FrameError: Error, CustomStringConvertible {
+    case empty
+    case tooLarge(Int)
+    case unknownTag(UInt8)
+
+    var description: String {
+        switch self {
+        case .empty: return "frame has no tag"
+        case let .tooLarge(len): return "frame of \(len) bytes is above the 16 MiB limit"
+        case let .unknownTag(tag): return "unknown frame tag 0x" + String(tag, radix: 16)
+        }
+    }
+}
+
+/// Splits a byte stream into frames. A frame's length is checked as soon as its prefix is in,
+/// so an oversized frame fails before its body is buffered. The buffer holds at most one
+/// frame plus one read.
+struct FrameDecoder {
+    struct Frame {
+        let tag: FrameTag
+        let payload: Data
+    }
+
+    private var buffer: [UInt8] = []
+    private var start = 0
+
+    mutating func append(_ bytes: UnsafeRawBufferPointer) {
+        if start > 0 {
+            buffer.removeFirst(start)
+            start = 0
+        }
+        buffer.append(contentsOf: bytes)
+    }
+
+    /// The next complete frame, or nil until more bytes arrive.
+    mutating func next() throws -> Frame? {
+        let available = buffer.count - start
+        guard available >= ScreenProtocol.lengthPrefixBytes else { return nil }
+        let len = Int(buffer[start]) << 24
+            | Int(buffer[start + 1]) << 16
+            | Int(buffer[start + 2]) << 8
+            | Int(buffer[start + 3])
+        guard len >= 1 else { throw FrameError.empty }
+        guard len <= ScreenProtocol.maxFrameBytes else { throw FrameError.tooLarge(len) }
+        guard available >= ScreenProtocol.lengthPrefixBytes + len else { return nil }
+        let tagByte = buffer[start + ScreenProtocol.lengthPrefixBytes]
+        guard let tag = FrameTag(rawValue: tagByte) else { throw FrameError.unknownTag(tagByte) }
+        let payloadStart = start + ScreenProtocol.lengthPrefixBytes + 1
+        let payloadEnd = start + ScreenProtocol.lengthPrefixBytes + len
+        let payload = Data(buffer[payloadStart..<payloadEnd])
+        start = payloadEnd
+        if start == buffer.count {
+            buffer.removeAll(keepingCapacity: buffer.capacity <= 1024 * 1024)
+            start = 0
+        }
+        return Frame(tag: tag, payload: payload)
+    }
+}

@@ -12,14 +12,35 @@ use std::time::Duration;
 /// The guest port Conn Server listens on; the host forwards one of its own ports to it.
 pub(crate) const GUEST_CONN_PORT: u16 = 3773;
 
+/// A guest display that VMPal's `set --display <width>x<height>@<scale>` configures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DisplayPreset {
+    /// 1440x900 points at 2x (2880x1800 pixels): the Conn screen view's default, so the guest desktop and the
+    /// streamed frames have the same logical size.
+    Retina1440x900,
+}
+
+impl DisplayPreset {
+    /// The value of `--display`.
+    pub(crate) const fn arg(self) -> &'static str {
+        match self {
+            Self::Retina1440x900 => "1440x900@2x",
+        }
+    }
+}
+
 /// One `vmpal` subcommand with its arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum VmpalCommand {
     /// `clone <template> --name <clone>`: a copy-on-write copy of a shut-down template, which is not changed.
     Clone { template: String, clone: String },
-    /// `set <name> --network on --network-mode shared --forward <host_port>:3773`: NAT networking switched on and
-    /// the Conn Server forward.
-    Configure { name: String, host_port: u16 },
+    /// `set <name> --network on --network-mode shared --forward <host_port>:3773 [--display <preset>]`: NAT
+    /// networking switched on, the Conn Server forward and, for a task VM, its display.
+    Configure {
+        name: String,
+        host_port: u16,
+        display: Option<DisplayPreset>,
+    },
     /// `start <name> --background --wait`: headless, returning once the guest can run commands.
     Start { name: String },
     /// `delete <name> --force --permanently`: turns the VM off if it runs and deletes it for good.
@@ -61,16 +82,26 @@ impl VmpalCommand {
                 "--name".into(),
                 clone.clone(),
             ],
-            Self::Configure { name, host_port } => vec![
-                "set".into(),
-                name.clone(),
-                "--network".into(),
-                "on".into(),
-                "--network-mode".into(),
-                "shared".into(),
-                "--forward".into(),
-                format!("{host_port}:{GUEST_CONN_PORT}"),
-            ],
+            Self::Configure {
+                name,
+                host_port,
+                display,
+            } => {
+                let mut args = vec![
+                    "set".into(),
+                    name.clone(),
+                    "--network".into(),
+                    "on".into(),
+                    "--network-mode".into(),
+                    "shared".into(),
+                    "--forward".into(),
+                    format!("{host_port}:{GUEST_CONN_PORT}"),
+                ];
+                if let Some(display) = display {
+                    args.extend(["--display".to_owned(), display.arg().to_owned()]);
+                }
+                args
+            }
             Self::Start { name } => vec![
                 "start".into(),
                 name.clone(),
@@ -173,6 +204,27 @@ mod tests {
         );
     }
 
+    /// Polar's release VM clones and starts with these vectors and never runs `set`, so a display preset for task
+    /// VMs leaves its argv as it was.
+    #[test]
+    fn polar_clone_and_start_vectors_take_no_display() {
+        assert_eq!(
+            VmpalCommand::Clone {
+                template: "nick-vm".into(),
+                clone: "polar-release-1".into(),
+            }
+            .args(),
+            ["clone", "nick-vm", "--name", "polar-release-1"]
+        );
+        assert_eq!(
+            VmpalCommand::Start {
+                name: "polar-release-1".into(),
+            }
+            .args(),
+            ["start", "polar-release-1", "--background", "--wait"]
+        );
+    }
+
     #[test]
     fn a_developer_run_calls_the_cli_directly() {
         assert_eq!(
@@ -189,6 +241,7 @@ mod tests {
             VmpalCommand::Configure {
                 name: "orbit-task-7".into(),
                 host_port: 41000,
+                display: None,
             }
             .args(),
             [
@@ -200,6 +253,26 @@ mod tests {
                 "shared",
                 "--forward",
                 "41000:3773"
+            ]
+        );
+        assert_eq!(
+            VmpalCommand::Configure {
+                name: "orbit-task-7".into(),
+                host_port: 41000,
+                display: Some(DisplayPreset::Retina1440x900),
+            }
+            .args(),
+            [
+                "set",
+                "orbit-task-7",
+                "--network",
+                "on",
+                "--network-mode",
+                "shared",
+                "--forward",
+                "41000:3773",
+                "--display",
+                "1440x900@2x"
             ]
         );
         assert_eq!(

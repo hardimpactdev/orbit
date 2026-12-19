@@ -150,7 +150,7 @@ async fn cors(request: Request, next: Next) -> Response {
 }
 
 /// The bearer session behind a request, or the 401/500 refusing it (sync, for blocking tasks).
-fn authenticated_blocking(
+pub(crate) fn authenticated_blocking(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<Principal, Box<Response>> {
