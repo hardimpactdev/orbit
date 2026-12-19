@@ -207,6 +207,8 @@ impl Extension for Tasks {
                         );
                     }
                 });
+                // A requested Backlog start a restart cut off is reviewed, or promoted when already approved.
+                brief_review::auto::recover().await?;
                 // A task that entered `todo` just before a restart, before its start was queued, queues now.
                 lifecycle::queue_unqueued(&*host).await?;
                 // Requested starts that waited across, or were cut off by, a Gateway restart try again once; admission decides
@@ -368,6 +370,7 @@ impl Extension for Tasks {
     fn services(&self, services: &mut Registrar) {
         services.instance(queue::Queues::default());
         services.instance(lifecycle::Starts::default());
+        services.instance(brief_review::auto::Reviews::default());
         services.instance(wake::WakeState::default());
         services.instance(park::ParkState::default());
         services.instance_as::<dyn orbit_extension::task_groups::TaskGroups>(std::sync::Arc::new(

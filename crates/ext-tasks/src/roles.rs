@@ -293,6 +293,10 @@ pub(crate) async fn set(
         let (value, _, changed) = save(task, role, input).await?;
         if changed {
             tasks::publish(tasks::UPDATED, task).await?;
+            if role == Role::Reviewer {
+                // A requested Backlog start held on an unsupported reviewer selection is checked again.
+                crate::brief_review::auto::trigger_after_commit(task).await?;
+            }
         }
         Ok(value)
     })

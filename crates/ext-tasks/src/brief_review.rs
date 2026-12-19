@@ -21,6 +21,8 @@ use serde_json::{Value, json};
 
 use crate::store::{self, sql, ts};
 
+pub(crate) mod auto;
+
 /// The reviewer of the approval `TaskGroups::create_ready` records with the group it creates.
 pub(crate) const CREATE_READY: &str = "system:create_ready";
 /// The reviewer of the approval recorded with a fix-up subtask from trusted GitHub feedback.
@@ -90,6 +92,8 @@ pub(crate) async fn record(task: i64, now: DateTime<Utc>) -> Result<i64, Refusal
     .statement()
     .await
     .map_err(store::Error::from)?;
+    // A requested Backlog start is reviewed again once its brief changes ([`auto`]).
+    auto::trigger_after_commit(task).await?;
     current(task).await?.ok_or_else(|| {
         crate::database_error(laravel::Error::msg(format!(
             "task {task} has no brief version: it is not a top-level task"
@@ -109,7 +113,7 @@ pub(crate) async fn current(task: i64) -> store::Result<Option<i64>> {
 }
 
 /// Records `verdict` on `version` only while it is the task's current version; answers whether it did.
-async fn insert(
+pub(crate) async fn insert(
     task: i64,
     version: i64,
     verdict: BriefVerdict,
@@ -208,6 +212,47 @@ pub struct VerdictSubmission {
 }
 
 impl VerdictSubmission {
+    /// Applies the verdict rules every reviewer's submission obeys: a reviewer of 1 to 200 characters, trimmed findings
+    /// of at most 8000 characters, findings with `changes_requested`, and a version from 1.
+    ///
+    /// # Errors
+    ///
+    /// Refuses with `validation_failed` (422) for a submission that breaks one.
+    pub(crate) fn normalized(self) -> Result<Self, Refusal> {
+        let reviewer = crate::trim_text(&self.reviewer).to_owned();
+        if reviewer.is_empty() || reviewer.chars().count() > REVIEWER_MAX {
+            return Err(crate::validation(format!(
+                "reviewer: must hold 1 to {REVIEWER_MAX} characters"
+            )));
+        }
+        let findings = self
+            .findings
+            .map(|f| crate::trim_text(&f).to_owned())
+            .filter(|f| !f.is_empty());
+        if findings
+            .as_ref()
+            .is_some_and(|f| f.chars().count() > FINDINGS_MAX)
+        {
+            return Err(crate::validation(format!(
+                "findings: must hold at most {FINDINGS_MAX} characters"
+            )));
+        }
+        if self.verdict == BriefVerdict::ChangesRequested && findings.is_none() {
+            return Err(crate::validation(
+                "findings: are required when the verdict is changes_requested",
+            ));
+        }
+        if self.version < 1 {
+            return Err(crate::validation("version: must be a whole number from 1"));
+        }
+        Ok(Self {
+            version: self.version,
+            verdict: self.verdict,
+            reviewer,
+            findings,
+        })
+    }
+
     /// Reads `task:brief-review`'s body: `version`, `verdict`, `reviewer` and, with `changes_requested`, `findings`.
     /// The `system:` reviewers and `migrated_legacy_todo` are the Gateway's own, so a caller can never name them.
     ///
@@ -285,32 +330,7 @@ pub async fn submit(task: i64, submission: VerdictSubmission) -> HostResult<Valu
         verdict,
         reviewer,
         findings,
-    } = submission;
-    let reviewer = crate::trim_text(&reviewer).to_owned();
-    if reviewer.is_empty() || reviewer.chars().count() > REVIEWER_MAX {
-        return Err(crate::validation(format!(
-            "reviewer: must hold 1 to {REVIEWER_MAX} characters"
-        )));
-    }
-    let findings = findings
-        .map(|f| crate::trim_text(&f).to_owned())
-        .filter(|f| !f.is_empty());
-    if findings
-        .as_ref()
-        .is_some_and(|f| f.chars().count() > FINDINGS_MAX)
-    {
-        return Err(crate::validation(format!(
-            "findings: must hold at most {FINDINGS_MAX} characters"
-        )));
-    }
-    if verdict == BriefVerdict::ChangesRequested && findings.is_none() {
-        return Err(crate::validation(
-            "findings: are required when the verdict is changes_requested",
-        ));
-    }
-    if version < 1 {
-        return Err(crate::validation("version: must be a whole number from 1"));
-    }
+    } = submission.normalized()?;
     crate::tasks::transaction(async {
         let row = crate::tasks::find(task).await?;
         if row.parent_id.is_some() {
@@ -332,6 +352,8 @@ pub async fn submit(task: i64, submission: VerdictSubmission) -> HostResult<Valu
             return Err(stale(task, version, current(task).await?));
         }
         crate::tasks::publish(crate::tasks::UPDATED, task).await?;
+        // A requested Backlog start this approves moves to todo ([`auto`]).
+        auto::trigger_after_commit(task).await?;
         Ok(view(&state(task).await?))
     })
     .await
