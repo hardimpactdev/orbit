@@ -126,8 +126,8 @@ All MCP tools are declared with `McpToolAccess` (`S/mcp/McpToolAccess.ts`). Rule
 
 | Tool | T3 handler | What it does | State | Access rule | Needs |
 | --- | --- | --- | --- | --- | --- |
-| annotations_list | S/mcp/toolkits/annotations/handlers.ts:28 | Lists the caller thread's project annotations (todo and in progress; all with `all: true`). | annotation files | `readsAsCaller` | engine |
-| annotations_claim | handlers.ts:37 | Claims the oldest todo that is not a question, or one by id. Sets `in_progress`, `claimedAt` and Conn's `claimedByThreadId` (the calling thread). Adds `screenshotPath` (a local file path). Returns `{annotation: null}` when nothing waits. | annotation files | `actsAsCaller` | engine |
+| annotations_list | S/mcp/toolkits/annotations/handlers.ts:28 | Lists the caller thread's project annotations (todo and in progress; all with `all: true`). Conn: only the caller's own (`sourceThreadId`) and ownerless ones. | annotation files | `readsAsCaller` | engine |
+| annotations_claim | handlers.ts:37 | Claims the oldest todo that is not a question, or one by id. Sets `in_progress`, `claimedAt` and Conn's `claimedByThreadId` (the calling thread). Adds `screenshotPath` (a local file path). Returns `{annotation: null}` when nothing waits. Conn: only the caller's own or ownerless ones. | annotation files | `actsAsCaller` | engine |
 | annotations_complete | handlers.ts:50 | `in_progress` to `done` with a summary. Done already: returns it unchanged. Conn: only the claiming thread or its parent. | annotation files | `actsAsCaller` | engine |
 | annotations_release | handlers.ts:56 | Back to `todo`. With `question: true` it needs a summary and marks the annotation a question (automatic claims skip it). Conn: only the claiming thread or its parent. | annotation files | `actsAsCaller` | engine |
 | save_test_login | S/mcp/toolkits/credentials/handlers.ts:17 | Saves a test login with `createdBy: "agent"`. Needs MCP capability `preview`. | `test-logins.bin` | `actsAsCaller` | nothing |

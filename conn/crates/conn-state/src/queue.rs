@@ -212,6 +212,8 @@ pub fn create_annotation(project_id: &str, annotation: AnnotationCapture) -> Que
         project_id: project_id.to_owned(),
         annotation,
         thread_id: None,
+        source_thread_id: None,
+        source_draft_id: None,
     }))
 }
 

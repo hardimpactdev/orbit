@@ -5,8 +5,13 @@
 //! `enqueue` `orchestration:operate`).
 //!
 //! Annotations do not queue in threads: agents claim them (`annotations_claim` on `/mcp`).
-//! `claim`, `complete` and `release` here are the user's own actions, so they act on any claim:
-//! `release` frees a claim that is stuck.
+//! `complete`, `release` and `update` here are the user's own actions, so they act on any
+//! annotation and any claim: `release` frees a claim that is stuck. `claim` names the thread
+//! that will hold the claim, which must own the annotation or find it ownerless.
+//!
+//! `create` records the annotation's owner (`sourceThreadId`, `sourceDraftId`). A draft's
+//! annotations get their thread when `orchestration.launchThread` launches the draft
+//! (`orchestration.rs`).
 
 use conn_contract::{
     AnnotationClaimInput, AnnotationCompleteInput, AnnotationCreateInput, AnnotationEnqueueInput,
@@ -18,7 +23,7 @@ use tokio::sync::mpsc;
 
 use super::Deps;
 use crate::{
-    services::annotations::{AnnotationError, Annotations, is_annotation_id},
+    services::annotations::{AnnotationError, AnnotationOwner, Annotations, is_annotation_id},
     table::{Failure, MethodTable},
 };
 
@@ -94,16 +99,26 @@ pub(super) fn register(table: &mut MethodTable, deps: &Deps) {
         },
     );
 
-    // A `threadId` is ignored: annotations no longer queue in threads.
+    // A `threadId` is ignored: annotations no longer queue in threads. A `sourceThreadId`
+    // must be a live thread of the project, as a claim's holder must.
     let annotations = store.clone();
+    let engine = deps.engine.clone();
     table.unary(
         "annotations.create",
         move |_, input: AnnotationCreateInput| {
             let annotations = annotations.clone();
+            let engine = engine.clone();
             async move {
                 require_ids(std::iter::once(&input.annotation.id))?;
+                if let Some(thread_id) = &input.source_thread_id {
+                    require_project_thread(engine.as_deref(), &input.project_id, thread_id).await?;
+                }
+                let owner = AnnotationOwner {
+                    thread_id: input.source_thread_id,
+                    draft_id: input.source_draft_id,
+                };
                 annotations
-                    .create(&input.project_id, input.annotation)
+                    .create_owned(&input.project_id, input.annotation, owner)
                     .await
                     .map(|annotation| json!({ "annotation": annotation }))
                     .map_err(|e| fail_rpc(&e))
@@ -138,7 +153,8 @@ pub(super) fn register(table: &mut MethodTable, deps: &Deps) {
     );
 
     // The holder must be a live thread of the project: a claim held by a thread that is gone
-    // would stay in progress, since only that thread's deletion releases it.
+    // would stay in progress, since only that thread's deletion releases it. It claims only an
+    // annotation it owns or an ownerless one.
     let annotations = store.clone();
     let engine = deps.engine.clone();
     table.unary(

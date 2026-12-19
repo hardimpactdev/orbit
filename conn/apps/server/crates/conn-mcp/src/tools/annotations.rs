@@ -7,10 +7,14 @@
 //! own thread; a native sub-agent shares its parent's credential, so it calls as the parent.
 //! Complete and release take a claim held by the caller, or by a thread whose parent is the
 //! caller, so an orchestrator finishes its workers' claims.
+//!
+//! An annotation owned by a thread (`sourceThreadId`) or a draft (`sourceDraftId`) is listed
+//! to, claimed and finished by its owner thread only. Legacy ownerless annotations stay open
+//! to every thread of the project.
 
 use serde_json::{Value, json};
 
-use crate::ports::{AnnotationsPort, ClaimCheck};
+use crate::ports::{AnnotationViewer, AnnotationsPort, ClaimCheck};
 
 use super::{Args, Cx, ToolError, ToolResult, bool_arg, str_arg};
 
@@ -73,11 +77,13 @@ async fn acting_caller(cx: &Cx<'_>) -> Result<(), ToolError> {
     cx.writing_caller().await.map(|_| ()).map_err(plain)
 }
 
-/// `annotations_list` (`readsAsCaller`): todo and in progress, or all with `all`.
+/// `annotations_list` (`readsAsCaller`): todo and in progress, or all with `all`. Only the
+/// caller's own annotations and the ownerless ones.
 pub(super) async fn list(cx: &Cx<'_>, args: &Args) -> ToolResult {
     cx.require_thread("This tool").map_err(plain)?;
     let project = caller_project(cx).await?;
-    let mut list = store(cx)?.list(&project).await.map_err(tagged)?;
+    let viewer = AnnotationViewer::Thread(caller_id(cx)?);
+    let mut list = store(cx)?.list(&project, &viewer).await.map_err(tagged)?;
     if bool_arg(args, "all") != Some(true)
         && let Some(items) = list["annotations"].as_array_mut()
     {
@@ -86,8 +92,9 @@ pub(super) async fn list(cx: &Cx<'_>, args: &Args) -> ToolResult {
     Ok(list)
 }
 
-/// `annotations_claim`: the oldest waiting one, or one by id, with its screenshot's path. Any
-/// thread claims any `todo` annotation; the claim is held by the calling thread.
+/// `annotations_claim`: the oldest waiting one, or one by id, with its screenshot's path. A
+/// thread claims a `todo` annotation it owns or one with no owner; the claim is held by the
+/// calling thread.
 pub(super) async fn claim(cx: &Cx<'_>, args: &Args) -> ToolResult {
     let id = checked_id(args)?;
     acting_caller(cx).await?;
@@ -131,8 +138,9 @@ async fn claim_check(
     project: &str,
     id: &str,
     caller: &str,
+    viewer: &AnnotationViewer,
 ) -> Result<ClaimCheck, ToolError> {
-    let list = store.list(project).await.map_err(tagged)?;
+    let list = store.list(project, viewer).await.map_err(tagged)?;
     let record = list["annotations"]
         .as_array()
         .into_iter()
@@ -168,9 +176,10 @@ pub(super) async fn complete(cx: &Cx<'_>, args: &Args) -> ToolResult {
     let caller = caller_id(cx)?;
     let summary = str_arg(args, "summary").map(str::to_owned);
     let store = store(cx)?;
-    let check = claim_check(cx, store, &project, &id, &caller).await?;
+    let viewer = AnnotationViewer::Thread(caller.clone());
+    let check = claim_check(cx, store, &project, &id, &caller, &viewer).await?;
     let annotation = store
-        .complete(&project, id, summary, check)
+        .complete(&project, id, summary, check, &viewer)
         .await
         .map_err(tagged)?;
     Ok(json!({ "annotation": annotation }))
@@ -184,9 +193,10 @@ pub(super) async fn release(cx: &Cx<'_>, args: &Args) -> ToolResult {
     let summary = str_arg(args, "summary").map(str::to_owned);
     let question = bool_arg(args, "question") == Some(true);
     let store = store(cx)?;
-    let check = claim_check(cx, store, &project, &id, &caller).await?;
+    let viewer = AnnotationViewer::Thread(caller.clone());
+    let check = claim_check(cx, store, &project, &id, &caller, &viewer).await?;
     let annotation = store
-        .release(&project, id, summary, question, check)
+        .release(&project, id, summary, question, check, &viewer)
         .await
         .map_err(tagged)?;
     Ok(json!({ "annotation": annotation }))
