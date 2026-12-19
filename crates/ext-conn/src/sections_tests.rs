@@ -212,22 +212,18 @@ fn orbit_panel() -> Value {
 }
 
 #[test]
-fn panels_hold_builtin_and_orbit_panels_with_distinct_ids() {
+fn panels_hold_orbit_panels_with_distinct_ids() {
     let panels = |items: Value| json!({"schema": 2, "items": items});
     let mut v = Validator::default();
-    check(
-        &mut v,
-        PANELS,
-        "v",
-        &panels(
-            json!([{"id": "files", "driver": "builtin", "custom": {"kept": true}}, orbit_panel()]),
-        ),
-    );
+    let mut kept = orbit_panel();
+    kept["custom"] = json!({"kept": true});
+    check(&mut v, PANELS, "v", &panels(json!([kept])));
     let lookups = v.take_lookups();
     assert!(v.finish().is_ok());
     assert_eq!(lookups.len(), 1);
     assert_eq!(lookups[0].reference, Reference::Project);
-    assert_eq!(lookups[0].path, "v.items.1.orbitProject");
+    assert_eq!(lookups[0].path, "v.items.0.orbitProject");
+    assert!(passes(PANELS, &panels(json!([]))));
 
     assert_eq!(
         failures(PANELS, &json!({"schema": 1, "items": []})),
@@ -238,16 +234,51 @@ fn panels_hold_builtin_and_orbit_panels_with_distinct_ids() {
         ["v.items.1.id"]
     );
     assert_eq!(
-        failures(
-            PANELS,
-            &panels(json!([{"id": "files", "driver": "builtin", "url": "https://x/"}]))
-        ),
-        ["v.items.0.url"]
-    );
-    assert_eq!(
         failures(PANELS, &panels(json!([{"id": "Files", "driver": "web"}]))),
         ["v.items.0.driver", "v.items.0.id"]
     );
+    let mut nameless = orbit_panel();
+    nameless.as_object_mut().unwrap().remove("name");
+    assert_eq!(
+        failures(PANELS, &panels(json!([nameless]))),
+        ["v.items.0.name"]
+    );
+}
+
+#[test]
+fn panels_refuse_builtin_rows_without_reading_them_as_orbit_rows() {
+    let panels = |items: Value| json!({"schema": 2, "items": items});
+    // A builtin row is refused on its driver alone, however complete it looks as an Orbit row.
+    for row in [
+        json!({"id": "files", "driver": "builtin"}),
+        json!({"id": "files", "driver": "builtin", "custom": {"kept": true}}),
+        json!({"id": "files", "driver": "builtin", "name": "Files", "orbitProject": "orbit",
+               "url": "https://files.example.com/"}),
+    ] {
+        assert_eq!(
+            failures(PANELS, &panels(json!([row, orbit_panel()]))),
+            ["v.items.0.driver"]
+        );
+    }
+    let mut v = Validator::default();
+    check(
+        &mut v,
+        PANELS,
+        "v",
+        &panels(json!([{"id": "files", "driver": "builtin"}])),
+    );
+    assert!(
+        v.take_lookups().is_empty(),
+        "a builtin row looks nothing up"
+    );
+    let refusal = v.finish().unwrap_err();
+    assert_eq!(refusal.status, 422);
+    assert_eq!(refusal.code, "validation.failed");
+    let message = refusal.details.unwrap()["v.items.0.driver"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(message.contains("must be orbit"), "{message}");
 }
 
 fn project(id: i64, slug: &str) -> ProjectFacts {
@@ -357,7 +388,7 @@ fn accepts_numeric_orbit_project_id_and_enforces_mobile_opt_in() {
         ["v.items.0.platforms"]
     );
 
-    // A builtin panel takes neither field.
+    // A builtin row is refused before its fields are read.
     assert_eq!(
         failures(
             PANELS,
@@ -365,7 +396,7 @@ fn accepts_numeric_orbit_project_id_and_enforces_mobile_opt_in() {
                 json!({"id": "files", "driver": "builtin", "orbitProjectId": 7, "platforms": ["mobile"]})
             )
         ),
-        ["v.items.0.orbitProjectId", "v.items.0.platforms"]
+        ["v.items.0.driver"]
     );
 }
 
@@ -555,6 +586,7 @@ fn a_registered_orbit_panel_names_its_current_project_binding() {
     };
     let with_id = json!({"id": "shop", "driver": "orbit", "name": "Shop", "orbitProject": "shop",
         "orbitProjectId": 7, "url": "https://shop.example.com/"});
+    // A legacy builtin row that a stored document still holds registers nothing.
     let document = settings(json!([
         {"id": "files", "driver": "builtin"},
         orbit_panel(),
@@ -578,10 +610,114 @@ fn a_registered_orbit_panel_names_its_current_project_binding() {
             project_id: Some(7)
         })
     );
-    // A built-in, disabled, malformed, unknown or removed panel registers nothing.
+    // A legacy builtin, disabled, malformed, unknown or removed panel registers nothing.
     for id in ["files", "off", "bad", "absent"] {
         assert_eq!(registered_orbit_panel(&document, id), None, "{id}");
     }
     assert_eq!(registered_orbit_panel(&settings(json!([])), "tasks"), None);
     assert_eq!(registered_orbit_panel(&Map::new(), "tasks"), None);
+}
+
+fn object(value: Value) -> Map<String, Value> {
+    let Value::Object(map) = value else {
+        panic!("not an object: {value}")
+    };
+    map
+}
+
+/// A profile stored before Conn dropped its built-in panels: legacy rows between Orbit rows, a field Conn added, a
+/// theme whose `source` is `builtin`, and other written sections.
+fn legacy_profile() -> (Map<String, Value>, Map<String, Value>) {
+    let mut shop = orbit_panel();
+    shop["id"] = json!("shop");
+    shop["custom"] = json!({"kept": true});
+    let settings = object(json!({
+        "workspaces": [workspace()],
+        "appearance": {"schema": 1, "themes": {"dark": {"id": "nord", "source": "builtin"}}},
+        "panels": {"schema": 2, "items": [
+            {"id": "files", "driver": "builtin", "enabled": true},
+            orbit_panel(),
+            {"id": "terminal", "driver": "builtin", "custom": 1},
+            shop,
+        ]},
+    }));
+    let meta = object(json!({
+        "panels": {"version": 3, "updated_at": "2026-12-01T00:00:00+00:00", "updated_by": "mac"},
+        "appearance": {"version": 2, "updated_at": "2026-12-02T00:00:00+00:00", "updated_by": "phone"},
+    }));
+    (settings, meta)
+}
+
+#[test]
+fn migrating_stored_sections_drops_builtin_panels_and_keeps_the_rest() {
+    let (mut settings, mut meta) = legacy_profile();
+    let (original, original_meta) = legacy_profile();
+    let now = "2026-12-19T12:00:00+00:00";
+    assert!(drop_builtin_panels(&mut settings, &mut meta, now));
+
+    let mut shop = orbit_panel();
+    shop["id"] = json!("shop");
+    shop["custom"] = json!({"kept": true});
+    assert_eq!(
+        settings["panels"],
+        json!({"schema": 2, "items": [orbit_panel(), shop]})
+    );
+    for kept in ["workspaces", "appearance"] {
+        assert_eq!(settings[kept], original[kept], "{kept}");
+    }
+    assert_eq!(
+        settings["appearance"]["themes"]["dark"]["source"],
+        "builtin"
+    );
+    assert_eq!(
+        meta["panels"],
+        json!({"version": 4, "updated_at": now, "updated_by": null})
+    );
+    assert_eq!(meta["appearance"], original_meta["appearance"]);
+    assert!(passes(PANELS, &settings["panels"]));
+
+    // Running it again changes nothing.
+    let (again, again_meta) = (settings.clone(), meta.clone());
+    assert!(!drop_builtin_panels(
+        &mut settings,
+        &mut meta,
+        "2026-12-20T00:00:00+00:00"
+    ));
+    assert_eq!((settings, meta), (again, again_meta));
+}
+
+#[test]
+fn migrating_stored_sections_leaves_an_all_builtin_panel_list_empty_and_valid() {
+    let mut settings = object(json!({"panels": {"schema": 2, "items": [
+        {"id": "files", "driver": "builtin"}, {"id": "git", "driver": "builtin"}
+    ]}}));
+    let mut meta = Map::new();
+    assert!(drop_builtin_panels(&mut settings, &mut meta, "now"));
+    assert_eq!(settings["panels"], json!({"schema": 2, "items": []}));
+    assert!(passes(PANELS, &settings["panels"]));
+    // A section never versioned before starts at 1.
+    assert_eq!(
+        meta["panels"],
+        json!({"version": 1, "updated_at": "now", "updated_by": null})
+    );
+}
+
+#[test]
+fn migrating_stored_sections_without_builtin_panels_changes_nothing() {
+    for document in [
+        json!({}),
+        json!({"workspaces": []}),
+        json!({"panels": null}),
+        json!({"panels": {"schema": 2, "items": []}}),
+        json!({"panels": {"schema": 2, "items": [orbit_panel()]}}),
+        json!({"appearance": {"schema": 1, "themes": {"dark": {"id": "nord", "source": "builtin"}}}}),
+    ] {
+        let mut settings = object(document);
+        let before = settings.clone();
+        let mut meta =
+            object(json!({"panels": {"version": 2, "updated_at": "t", "updated_by": "mac"}}));
+        let meta_before = meta.clone();
+        assert!(!drop_builtin_panels(&mut settings, &mut meta, "now"));
+        assert_eq!((settings, meta), (before, meta_before));
+    }
 }
