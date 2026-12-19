@@ -357,7 +357,14 @@ fn derived_schemas_agree_with_the_wire_types() {
             "TimeObservation",
             "TimeSourceKind",
             "ObservedUdpEndpoint",
-            "DnsObservation"
+            "DnsObservation",
+            "WireGuardHealth",
+            "HealthStatus",
+            "HealthReason",
+            "WireGuardInterfaceState",
+            "WireGuardPeerHealth",
+            "BrokerHealth",
+            "BrokerConnectionState"
         ]
     );
     // A required field the Gateway writes as null keeps null in its type.
@@ -409,6 +416,55 @@ fn node_and_receipt_share_an_optional_nullable_kernel() {
             "Node.{field}"
         );
     }
+}
+
+/// Node's WireGuard and broker health are always-written objects whose own `status` says `unknown`, optional in the
+/// document so a client reading an older Hub still decodes its Node; both share one status and reason vocabulary.
+#[test]
+fn node_network_health_is_optional_and_shares_one_unknown_convention() {
+    let doc = document();
+    let schemas = &doc["components"]["schemas"];
+    let node = &schemas["Node"];
+    for (field, schema_name) in [("wireguard", "WireGuardHealth"), ("broker", "BrokerHealth")] {
+        assert!(
+            !node["required"]
+                .as_array()
+                .expect("required")
+                .contains(&json!(field)),
+            "Node.{field} must stay optional"
+        );
+        assert_eq!(
+            node["properties"][field],
+            json!({"$ref": format!("#/components/schemas/{schema_name}")}),
+            "Node.{field}"
+        );
+        let health = &schemas[schema_name];
+        assert_eq!(
+            health["properties"]["status"]["$ref"],
+            "#/components/schemas/HealthStatus"
+        );
+        assert_eq!(
+            health["properties"]["reason"]["oneOf"][0]["$ref"],
+            "#/components/schemas/HealthReason"
+        );
+        for key in ["status", "reason", "observed_at"] {
+            assert!(
+                health["required"].as_array().unwrap().contains(&json!(key)),
+                "{schema_name}.{key}"
+            );
+        }
+    }
+    assert_eq!(
+        schemas["HealthStatus"]["enum"],
+        json!(["ok", "failing", "unknown"])
+    );
+    // No credential-bearing field: the broker exposes sanitized targets only.
+    let broker = schemas["BrokerHealth"]["properties"].as_object().unwrap();
+    assert!(
+        broker
+            .keys()
+            .all(|k| !k.contains("url") && !k.contains("seed") && !k.contains("token"))
+    );
 }
 
 /// The Gateway writes all seven keys even when the agent reported only some facts.

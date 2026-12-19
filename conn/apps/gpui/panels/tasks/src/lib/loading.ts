@@ -1,8 +1,8 @@
 // Reading the board from the Gateway, and what a failed read does to what the panel shows.
 
-import type { TaskSummary } from "@/types";
+import type { TaskDetail, TaskSummary } from "@/types";
 import { type TasksError, isPermanentTasksError } from "./board";
-import { decodeTasksPage } from "./omega";
+import { decodeTaskAgents, decodeTaskDetail, decodeTasksPage, hydrateTaskWorkspaces, mergeTaskDetailAgents } from "./omega";
 
 /** A Gateway read's answer, as `orbitGatewayGet` returns it. */
 export interface GatewayAnswer {
@@ -60,6 +60,41 @@ export async function readTaskList(
     return { ok: false, error: unreachableError(err) };
   }
   return { ok: true, tasks };
+}
+
+export type TaskDetailResult = { ok: true; detail: TaskDetail } | { ok: false; error: TasksError };
+
+/**
+ * Opens a task: `GET /tasks/{id}`, its agents, and best-effort its Instance's descriptive
+ * workspace. Only reads: opening a task never starts, wakes or changes anything, even when Hub
+ * reports the task instance asleep and offers `wake`.
+ */
+export async function readTaskDetail(get: (path: string) => Promise<GatewayAnswer>, taskId: number): Promise<TaskDetailResult> {
+  let res: GatewayAnswer;
+  let agentsRes: GatewayAnswer | null;
+  try {
+    [res, agentsRes] = await Promise.all([get(`/tasks/${taskId}`), get(`/tasks/${taskId}/agents`).catch(() => null)]);
+  } catch (err) {
+    return { ok: false, error: unreachableError(err) };
+  }
+  if (res.error || !res.body) {
+    return { ok: false, error: { message: res.error ?? "Could not load the task.", status: res.status, code: res.code } };
+  }
+  const decoded = decodeTaskDetail(res.body);
+  if (!decoded) {
+    return {
+      ok: false,
+      error: { message: `The Orbit Gateway sent an unexpected /tasks/${taskId} response.`, status: res.status, code: null },
+    };
+  }
+  const agents = agentsRes && !agentsRes.error && agentsRes.body ? decodeTaskAgents(agentsRes.body) : null;
+  const withAgents = agents ? mergeTaskDetailAgents(decoded, agents) : decoded;
+  const [hydrated] = await hydrateTaskWorkspaces([withAgents], async (path) => {
+    const answer = await get(path);
+    if (answer.error) throw new Error(answer.error);
+    return answer.body;
+  });
+  return { ok: true, detail: hydrated ?? withAgents };
 }
 
 /**
