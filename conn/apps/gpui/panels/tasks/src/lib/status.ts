@@ -6,14 +6,17 @@
 
 import type { Subtask, TaskAgent, TaskAttention, TaskDetail, TaskPullRequest, TaskSummary } from "@/types";
 import type { IconName } from "@/components/Icon";
+import { ATTENTION_REASON_KIND } from "./omega";
 
 export type DisplayState =
   /** An agent works on it now. */
   | "working"
   /** Queued, or waiting on something that is not the user. */
   | "waiting"
-  /** Waiting on the user's answer or approval. */
+  /** Waiting on the user's answer to an agent's question. */
   | "question"
+  /** Waiting on the user's approval of something an agent asks to do. */
+  | "approval"
   /** Something broke and needs a person. */
   | "attention"
   /** Work done and approved, its pull request open: checks run, then it merges. */
@@ -27,6 +30,7 @@ export const DISPLAY_STATES: readonly DisplayState[] = [
   "working",
   "waiting",
   "question",
+  "approval",
   "attention",
   "pr_open",
   "done",
@@ -53,13 +57,15 @@ export interface DisplayStyle {
 /**
  * Glyph, colour and motion per state, as `status_badge` (`row_status.rs:92`) draws them: Working
  * the dashed dot in info, turning; Waiting the clock in muted; Question the help mark in warning;
- * Failed the error circle in destructive; Done no badge. Open pull request is the open-PR green of
+ * Failed the error circle in destructive; Done no badge. Approval is the lock in warning, so an
+ * approval request never reads as a question (the native list draws a clock for it). Open pull request is the open-PR green of
  * native's PR chips (`tokens.success`, `link_preview.rs` `tone_color`, `hover_card.rs`).
  */
 export const DISPLAY_STYLE: Record<DisplayState, DisplayStyle> = {
   working: { glyph: "circle-dashed-dot", color: "var(--info)", turns: true, label: "Working" },
   waiting: { glyph: "clock", color: "var(--muted-foreground)", turns: false, label: "Waiting" },
   question: { glyph: "help", color: "var(--warning)", turns: false, label: "Needs answer" },
+  approval: { glyph: "lock", color: "var(--warning)", turns: false, label: "Needs approval" },
   attention: { glyph: "error-circle", color: "var(--destructive)", turns: false, label: "Needs attention" },
   pr_open: { glyph: "merge", color: "var(--success)", turns: false, label: "Pull request open" },
   done: { glyph: null, color: "var(--muted-foreground)", turns: false, label: "Done" },
@@ -106,8 +112,12 @@ function needsPerson(attention: TaskAttention | null | undefined): boolean {
   return kind === "failure" || kind === "removal_failure" || kind === "blocked" || kind === "unknown";
 }
 
-function questionLabel(attention: TaskAttention): string {
-  return attention.kind === "direction" ? "Needs approval" : "Needs answer";
+const NEEDS_ANSWER: DisplayStatus = { state: "question", label: "Needs answer" };
+const NEEDS_APPROVAL: DisplayStatus = { state: "approval", label: "Needs approval" };
+
+/** What an attention that asks the user shows: an approval request or a question. */
+function askStatus(attention: TaskAttention): DisplayStatus {
+  return attention.kind === "direction" ? NEEDS_APPROVAL : NEEDS_ANSWER;
 }
 
 function attentionLabel(attention: TaskAttention): string {
@@ -149,7 +159,7 @@ const WAITING_FOR_REVIEW: DisplayStatus = { state: "waiting", label: "Waiting fo
  */
 export function taskDisplayStatus(task: TaskSummary): DisplayStatus {
   const attention = task.attention ?? null;
-  if (attention && asksUser(attention)) return { state: "question", label: questionLabel(attention) };
+  if (attention && asksUser(attention)) return askStatus(attention);
   if (task.status === "failed") return { state: "attention", label: "Failed" };
   if (task.status === "cancelled") return { state: "cancelled", label: "Cancelled" };
   if (attention && needsPerson(attention)) return { state: "attention", label: attentionLabel(attention) };
@@ -177,18 +187,28 @@ export function taskDisplayStatus(task: TaskSummary): DisplayStatus {
 }
 
 /**
- * The display state of a subtask. `implementerAsks` is whether its implementer asks for input.
- * A reviewed subtask of a task that waits for review shares the task's wait.
+ * The display state of a subtask. `implementer` is its implementer's own display state (or, as
+ * before, whether it asks for input): an implementer that asks for an answer or an approval, or
+ * holds an attention Hub reported, shows on its subtask. A reviewed subtask of a task that waits
+ * for review shares the task's wait.
  */
-export function subtaskDisplayStatus(task: TaskDetail, subtask: Subtask, implementerAsks: boolean): DisplayStatus {
+export function subtaskDisplayStatus(
+  task: TaskDetail,
+  subtask: Subtask,
+  implementer: boolean | DisplayStatus | null,
+): DisplayStatus {
   const attention = subtask.attention ?? null;
-  if (attention && asksUser(attention)) return { state: "question", label: questionLabel(attention) };
-  if (implementerAsks) return { state: "question", label: "Needs answer" };
+  const own = typeof implementer === "object" ? implementer : implementer ? NEEDS_ANSWER : null;
+  if (own?.state === "approval") return own;
+  if (attention && asksUser(attention)) return askStatus(attention);
+  if (own?.state === "question") return own;
   if (task.status === "waiting_for_review" && subtask.status === "reviewing") {
     return pullRequestDisplayStatus(task.pull_request) ?? WAITING_FOR_REVIEW;
   }
   if (subtask.status === "failed") return { state: "attention", label: "Failed" };
   if (attention && needsPerson(attention)) return { state: "attention", label: attentionLabel(attention) };
+  const open = subtask.status !== "completed" && subtask.status !== "cancelled";
+  if (own?.state === "attention" && open) return own;
   if (attention?.kind === "waiting" && subtask.status !== "completed") return { state: "waiting", label: waitingLabel(attention) };
   switch (subtask.status) {
     case "completed":
@@ -208,10 +228,71 @@ export function subtaskDisplayStatus(task: TaskDetail, subtask: Subtask, impleme
   }
 }
 
-/** The display state of an agent from its observed state. */
+/**
+ * The attention an agent holds, from Hub's `attention_reason` and `attention_message`: its kind is
+ * named from the reason, as a task's is. An agent that asks (`asking_for_input`,
+ * `awaiting_approval`, legacy `needs_input`) holds a question or an approval request even before
+ * Hub names a reason. A `failed` state alone is no attention: Hub names the reason while the
+ * failure needs a person, and clears it when the agent moves on. `null` when it needs none.
+ */
+export function agentAttention(agent: TaskAgent): TaskAttention | null {
+  const reason = agent.attention_reason ?? agent.raw_attention_reason ?? null;
+  const message = agent.attention_message ?? null;
+  if (agent.state === "awaiting_approval" && reason !== "approval") {
+    return { kind: "direction", reason: "approval", message: reason === null ? message : null };
+  }
+  if (reason !== null) {
+    const kind = ATTENTION_REASON_KIND[reason] ?? "unknown";
+    return { kind, reason, message, ...(kind === "question" && message ? { question: message } : {}) };
+  }
+  if (agent.state === "asking_for_input" || agent.needs_input === true) {
+    return { kind: "question", reason: "agent_question", message: null };
+  }
+  return null;
+}
+
+/**
+ * What an attention shows as its own indicator, or `null` for an observation: an approval request
+ * ("Needs approval"), a question ("Needs answer"), a failure, a hold for a decision, or a wait on a
+ * machine. `title` is the indicator's short name; `label` names it with its reason.
+ */
+export function attentionIndicator(attention: TaskAttention): (DisplayStatus & { title: string }) | null {
+  switch (attention.kind) {
+    case "direction":
+      return { ...NEEDS_APPROVAL, title: NEEDS_APPROVAL.label };
+    case "question":
+      return { ...NEEDS_ANSWER, title: NEEDS_ANSWER.label };
+    case "failure":
+      return { state: "attention", label: attentionLabel(attention), title: "Failed" };
+    case "removal_failure":
+      return { state: "attention", label: attentionLabel(attention), title: "Removal failed" };
+    case "blocked":
+      return { state: "attention", label: attentionLabel(attention), title: "Blocked" };
+    case "unknown":
+      return { state: "attention", label: attentionLabel(attention), title: "Needs attention" };
+    case "waiting":
+      return { state: "waiting", label: waitingLabel(attention), title: "Waiting" };
+    default:
+      return null;
+  }
+}
+
+/**
+ * The display state of an agent: an approval request before a question (as native's ladder), then
+ * the attention Hub reported, then its observed state.
+ */
 export function agentDisplayStatus(agent: TaskAgent): DisplayStatus {
-  if (agent.needs_input === true || agent.state === "asking_for_input") return { state: "question", label: "Needs answer" };
-  if (agent.state === "awaiting_approval") return { state: "question", label: "Needs approval" };
+  const attention = agentAttention(agent);
+  const shown = attention ? attentionIndicator(attention) : null;
+  if (shown) return { state: shown.state, label: shown.label };
+  return agentObservedStatus(agent);
+}
+
+/**
+ * An agent's observed state alone, without the attention it holds: what an earlier attempt shows,
+ * so a superseded agent never flags anything.
+ */
+export function agentObservedStatus(agent: TaskAgent): DisplayStatus {
   switch (agent.state) {
     case "working":
       return { state: "working", label: "Working" };
@@ -219,6 +300,8 @@ export function agentDisplayStatus(agent: TaskAgent): DisplayStatus {
       return { state: "attention", label: "Failed" };
     case "done":
       return { state: "done", label: "Done" };
+    case "stopped":
+      return { state: "cancelled", label: "Stopped" };
     case "idle":
       return { state: "idle", label: "Idle" };
     default:

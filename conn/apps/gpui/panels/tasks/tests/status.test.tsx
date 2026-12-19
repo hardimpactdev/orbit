@@ -77,7 +77,7 @@ describe("task display state", () => {
   test("every attention reason Orbit sets, on every status", () => {
     const reasons: Record<string, { state: DisplayState; label: string }> = {
       agent_question: { state: "question", label: "Needs answer" },
-      approval: { state: "question", label: "Needs approval" },
+      approval: { state: "approval", label: "Needs approval" },
       missing_receipt: { state: "attention", label: "Needs attention: agent handoff missing" },
       turn_failed: { state: "attention", label: "Needs attention: agent turn failed" },
       check_failed: { state: "attention", label: "Needs attention: checks failed" },
@@ -104,10 +104,10 @@ describe("task display state", () => {
         const task = hubTask(status, { attention: { reason, message: "m", since: "x" }, pull_request: pr });
         expect([reason, status, taskDisplayStatus(task)]).toEqual([reason, status, want]);
       }
-      // A question still wins over an ended task; a failure does not hide failed or cancelled.
+      // A question or approval still wins over an ended task; a failure does not hide failed or cancelled.
       const failed = taskDisplayStatus(hubTask("failed", { attention: { reason } }));
       const cancelled = taskDisplayStatus(hubTask("cancelled", { attention: { reason } }));
-      if (want.state === "question") {
+      if (want.state === "question" || want.state === "approval") {
         expect(failed).toEqual(want);
         expect(cancelled).toEqual(want);
       } else {
@@ -138,7 +138,7 @@ describe("task display state", () => {
   test("legacy attention kinds", () => {
     const kind = (k: string) => taskDisplayStatus(hubTask("running", { attention: { kind: k } }));
     expect(kind("question").state).toBe("question");
-    expect(kind("direction")).toEqual({ state: "question", label: "Needs approval" });
+    expect(kind("direction")).toEqual({ state: "approval", label: "Needs approval" });
     expect(kind("failure").state).toBe("attention");
     expect(kind("removal_failure")).toEqual({ state: "attention", label: "Needs attention: removal failed" });
     expect(kind("observation").state).toBe("working");
@@ -153,7 +153,7 @@ describe("task display state", () => {
 
   test("states that had their own colour keep a distinct look", () => {
     // Working, question, failure and done each had a dot; cancelled had none.
-    const looks = (["working", "question", "attention", "pr_open", "waiting", "cancelled"] as const).map(
+    const looks = (["working", "question", "approval", "attention", "pr_open", "waiting", "cancelled"] as const).map(
       (s) => `${DISPLAY_STYLE[s].glyph}|${DISPLAY_STYLE[s].color}`,
     );
     expect(new Set(looks).size).toBe(looks.length);
@@ -238,6 +238,7 @@ describe("StatusIndicator", () => {
       working: ["circle-dashed-dot", "var(--info)", true],
       waiting: ["clock", "var(--muted-foreground)", false],
       question: ["help", "var(--warning)", false],
+      approval: ["lock", "var(--warning)", false],
       attention: ["error-circle", "var(--destructive)", false],
       pr_open: ["merge", "var(--success)", false],
       done: [null, "var(--muted-foreground)", false],
