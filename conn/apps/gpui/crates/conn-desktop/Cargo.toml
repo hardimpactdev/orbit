@@ -10,7 +10,7 @@ rust-version.workspace = true
 [dependencies]
 base64 = "=0.22.1"
 conn-orbit.workspace = true
-conn-process.workspace = true
+conn-vault-xpc.workspace = true
 # Also trust the macOS system keychain: Orbit's root CA (the Gateway, `*.test` app hosts and
 # local HTTPS services) lives there, as in Conn, which uses Chromium's network stack.
 reqwest = { workspace = true, features = ["rustls-tls-native-roots"] }
@@ -30,7 +30,13 @@ security-framework = "=3.5.1"
 [dev-dependencies]
 # `tests/missed_sigchld.rs` drives `VaultClient` through the fake transport.
 conn-desktop = { path = ".", features = ["test-support"] }
+# `tests/missed_sigchld.rs` checks the child reaper with plain children.
+conn-process.workspace = true
 tokio = { workspace = true, features = ["fs", "process", "io-util", "rt-multi-thread", "macros", "test-util"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# `vault::tests` drives `VaultClient` over XPC against an in-process stand-in for Vault.
+conn-vault-xpc = { workspace = true, features = ["fixture"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 # Used by `tests/missed_sigchld.rs` to block SIGCHLD before starting Tokio.

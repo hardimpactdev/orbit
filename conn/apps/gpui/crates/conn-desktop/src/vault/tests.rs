@@ -829,3 +829,145 @@ async fn passkey_refuses_before_reaching_vault() {
     }
     assert_eq!(fake.started(), 0, "none of these reached Vault");
 }
+
+/// `VaultClient` over the real XPC transport, against an in-process stand-in for Vault's
+/// Connected Apps service (`conn_vault_xpc::fixture`).
+#[cfg(target_os = "macos")]
+mod over_xpc {
+    use conn_vault_xpc::fixture::{Fixture, Mode};
+
+    use super::super::xpc::ConnectedAppsTransport;
+    use super::*;
+
+    fn xpc_client(fixture: &Fixture) -> VaultClient {
+        VaultClient::with_transport(ConnectedAppsTransport::new(fixture.client())).with_own_slots()
+    }
+
+    fn frame() -> VaultRequestFrame {
+        let id = next_request_id();
+        let payload = json!({"version": 1, "id": id, "kind": "status", "mode": "status"});
+        VaultRequestFrame::new(id, payload.to_string().into_bytes())
+    }
+
+    async fn settled(fixture: &Fixture, calls: i64) {
+        let started = Instant::now();
+        loop {
+            let stats = fixture.stats();
+            if stats.unsettled_calls == 0 && stats.settled_calls == calls && stats.active == 0 {
+                return;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "never settled: {stats:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_call_goes_through_discovery_and_one_session() -> TestResult {
+        let fixture = Fixture::start(Mode::Echo(Duration::ZERO)).ok_or("fixture")?;
+        let client = xpc_client(&fixture);
+        let request = frame();
+        let sent = request.payload().to_vec();
+        assert_eq!(client.call(request, PASSIVE_TIMEOUT).await?, sent);
+        settled(&fixture, 1).await;
+        let stats = fixture.stats();
+        assert_eq!(
+            (stats.discoveries, stats.frames, stats.challenges_answered),
+            (1, 1, 1)
+        );
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn at_most_eight_xpc_calls_reach_vault_at_once() -> TestResult {
+        let fixture = Fixture::start(Mode::Echo(Duration::from_millis(400))).ok_or("fixture")?;
+        let client = xpc_client(&fixture);
+        let calls: Vec<_> = (0..20)
+            .map(|_| {
+                let client = client.clone();
+                tokio::spawn(async move { client.call(frame(), INTERACTIVE_TIMEOUT).await })
+            })
+            .collect();
+        for call in calls {
+            assert!(call.await?.is_ok(), "every call is answered in turn");
+        }
+        settled(&fixture, 20).await;
+        let stats = fixture.stats();
+        assert_eq!(
+            stats.max_active, 8,
+            "Vault sees at most eight calls at once: {stats:?}"
+        );
+        assert_eq!(client.slots.available_permits(), MAX_IN_FLIGHT);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_timeout_cancels_the_session_and_frees_the_slot() -> TestResult {
+        let fixture = Fixture::start(Mode::Hang).ok_or("fixture")?;
+        let client = xpc_client(&fixture).with_timeout(Duration::from_millis(300));
+        let err = client
+            .call(frame(), Duration::from_millis(300))
+            .await
+            .unwrap_err();
+        assert_eq!(err.message, TIMED_OUT);
+        settled(&fixture, 1).await;
+        let started = Instant::now();
+        while fixture.stats().sessions_ended < 1 {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "session never ended"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(client.slots.available_permits(), MAX_IN_FLIGHT);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn xpc_failures_map_to_the_error_kinds() -> TestResult {
+        for (mode, expected) in [
+            (Mode::NoEndpoint, VaultError::unavailable(UNAVAILABLE)),
+            (
+                Mode::Refuse,
+                VaultError::new(VaultErrorKind::Error, REFUSED),
+            ),
+            (
+                Mode::DropAfterChallenge,
+                VaultError::new(VaultErrorKind::Error, INTERRUPTED),
+            ),
+            (
+                Mode::Oversized,
+                VaultError::new(VaultErrorKind::Error, INTERRUPTED),
+            ),
+        ] {
+            let fixture = Fixture::start(mode).ok_or("fixture")?;
+            let client = xpc_client(&fixture);
+            assert_eq!(
+                client.call(frame(), PASSIVE_TIMEOUT).await,
+                Err(expected),
+                "{mode:?}"
+            );
+            settled(&fixture, 1).await;
+            assert_eq!(client.slots.available_permits(), MAX_IN_FLIGHT, "{mode:?}");
+        }
+        Ok(())
+    }
+
+    /// The default client only ever talks XPC to Vault's pinned service. This unsigned test
+    /// executable is no trusted caller (and Vault may not be installed), so it learns that Vault
+    /// is unavailable, with no process spawned and no other transport tried.
+    #[tokio::test]
+    async fn the_default_client_reports_vault_unavailable_to_an_unsigned_caller() {
+        let response = VaultClient::new().login_status().await;
+        assert_eq!(response.status, VaultLoginsStatus::Unavailable);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn off_macos_the_default_client_reports_vault_unavailable() {
+    let response = VaultClient::new().login_status().await;
+    assert_eq!(response.status, VaultLoginsStatus::Unavailable);
+}

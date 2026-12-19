@@ -60,7 +60,7 @@ type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 
 /// Local macOS backends for Vaultwarden (`conn_desktop::vaultwarden`) and Vault
 /// (`conn_desktop::vault`). Swappable in headless unit tests so tests never touch Keychain,
-/// network, or `/Applications/Vault.app`.
+/// network, or Vault's XPC service.
 pub(crate) trait LocalPasswordsBackend: Send + Sync + 'static {
     fn vw_status(&self) -> BoxFuture<Result<Option<vw::Connection>, String>>;
     fn vw_check(&self, account: vw::Account) -> BoxFuture<Result<Vec<vw::Collection>, String>>;

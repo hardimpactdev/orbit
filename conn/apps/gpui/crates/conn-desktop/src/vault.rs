@@ -17,8 +17,8 @@ use tokio::sync::Semaphore;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake;
-mod process;
 mod transport;
+mod xpc;
 
 pub use transport::{
     ExchangeFuture, MAX_FRAME, MAX_IN_FLIGHT, TransportError, VaultRequestFrame, VaultTransport,
@@ -528,10 +528,11 @@ impl Default for VaultClient {
 }
 
 impl VaultClient {
-    /// Creates a client for the Vault app installed on this Mac.
+    /// Creates a client for the signed-in user's Vault app, reached through Vault's Connected
+    /// Apps XPC service. Off macOS every call reports Vault as unavailable.
     #[must_use]
     pub fn new() -> Self {
-        Self::with_transport(process::BridgeProcessTransport::new())
+        Self::with_transport(xpc::ConnectedAppsTransport::vault())
     }
 
     /// Creates a client that reaches Vault through `transport` (tests pass a fake).

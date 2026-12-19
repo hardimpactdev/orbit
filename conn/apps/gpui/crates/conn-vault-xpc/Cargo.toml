@@ -1,0 +1,25 @@
+[package]
+name = "conn-vault-xpc"
+description = "Safe Rust client for Vault's Connected Apps XPC v1 service on macOS (Swift shim); Unavailable elsewhere."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+build = "build.rs"
+
+[dependencies]
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+conn-vault-xpc = { path = ".", features = ["fixture"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+
+[features]
+default = []
+# Builds an in-process stand-in for Vault's service (`fixture`), for tests here and in dependents.
+fixture = []
+
+[lints]
+workspace = true

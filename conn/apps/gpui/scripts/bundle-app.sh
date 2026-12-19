@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Wraps a built conn-app binary in a macOS .app bundle so it launches like a normal app (Dock
 # icon, activation, keyboard focus, `orbit://` and `conn://` URLs) and, in default signed mode,
-# satisfies Vault's `--conn-bridge` caller signature check (`com.nckrtl.conn.dev` signed by
-# team `9SVJ4SYB9B`, matching `apps/desktop/scripts/electron-launcher.mjs`).
+# signs it as `com.nckrtl.conn.dev` with team `9SVJ4SYB9B`. Vault's Connected Apps XPC service
+# checks that signature: a Debug Vault accepts this development-signed bundle, while a production
+# Vault requires Hardened Runtime with Developer ID (the signed release `com.nckrtl.conn`) and
+# reports Vault as unavailable to dev bundles.
 #
 #   scripts/bundle-app.sh [debug|release] [--install]
 #   scripts/bundle-app.sh --unsigned-release --version <semver> --commit <40-hex-sha> [--cef-version <cef> --cef-archive-sha256 <64-hex> --cef-archive-bytes <int>] [--out <dir>] [--zip <archive.zip>]
@@ -13,8 +15,8 @@
 # never share a path. Release bundles declare the `orbit` and `conn` URL schemes, debug bundles
 # `orbit-dev` and `conn-dev`; `conn` stays declared so older links keep opening. With
 # `--install` (or `CONN_INSTALL_APPLICATIONS=1`), it installs the signed
-# bundle to `/Applications/<bundle>` so sandboxed macOS apps like Vault (`Vault --conn-bridge`)
-# can verify its code signature on disk. Override signing with `CONN_DEV_SIGNING_IDENTITY`
+# bundle to `/Applications/<bundle>`, a regular, fully launched GUI app that Vault can verify on
+# disk. Override signing with `CONN_DEV_SIGNING_IDENTITY`
 # (`-` forces ad-hoc signing).
 #
 # Unsigned release assembly (`--unsigned-release` or `release --unsigned`) builds a clean,
