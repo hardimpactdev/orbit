@@ -391,7 +391,7 @@ fn update_ready_pill_renders_in_header_only_when_update_is_available(cx: &mut Te
         app.update(cx, |app, cx| {
             app.set_available_update_for_test(
                 Some(AvailableUpdate {
-                    install_path: PathBuf::from("/Applications/Conn GPUI.app"),
+                    install_path: PathBuf::from("/Applications/Commander.app"),
                     new_commit: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
                     new_short_version: Some("0.2.1".to_owned()),
                     new_bundle_version: Some("43".to_owned()),

@@ -1,6 +1,6 @@
 //! Standalone CEF helper subprocess binary for official signed Commander builds.
 //!
-//! Staged inside `Conn GPUI.app/Contents/MacOS/` under two signed names:
+//! Staged inside `Commander.app/Contents/MacOS/` under two signed names:
 //! - `conn-cef-helper` (`com.nckrtl.conn.cef-helper`, zero entitlements) for GPU,
 //!   network, utility, and other non-renderer CEF subprocess roles.
 //! - `conn-cef-renderer` (`com.nckrtl.conn.cef-renderer`, `com.apple.security.cs.allow-jit`
