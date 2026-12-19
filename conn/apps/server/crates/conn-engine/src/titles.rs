@@ -74,13 +74,18 @@ impl Inner {
                             message: title_message(first),
                         }
                     };
-                    let project_root = project
-                        .as_ref()
-                        .and_then(|p| p["workspaceRoot"].as_str())
-                        .map(str::to_owned);
                     // A bound folder is used only while it is still exactly that folder; a
-                    // binding that fails its check gets no title run anywhere else.
-                    let cwd = match crate::directory::resolve(&thread, project_root) {
+                    // binding that fails its check gets no title run anywhere else. It needs no
+                    // project row: the project, when there is one, gives only its title.
+                    let directory = crate::directory::resolve_with(&thread, |_| {
+                        Ok::<_, String>(
+                            project
+                                .as_ref()
+                                .and_then(|p| p["workspaceRoot"].as_str())
+                                .map(str::to_owned),
+                        )
+                    })?;
+                    let cwd = match directory {
                         Ok(crate::directory::ThreadDirectory::Folder(folder)) => {
                             if crate::directory::verify_folder(&folder).is_err() {
                                 return Ok(None);

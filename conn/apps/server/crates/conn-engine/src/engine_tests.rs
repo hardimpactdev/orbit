@@ -70,6 +70,9 @@ mod folder_launch;
 #[path = "engine_tests/folder_identity.rs"]
 mod folder_identity;
 
+#[path = "engine_tests/rowless_bound_folder.rs"]
+mod rowless_bound_folder;
+
 const ROOT: &str = "/tmp/conn-engine-project";
 
 struct TempDb(PathBuf);

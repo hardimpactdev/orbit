@@ -1,8 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { bootstrapConnPanel, dispatchHostAction, orbitGatewayGet, subscribeConnEvents } from "@/bridge";
+import { bootstrapConnPanel, dispatchHostAction, orbitGatewaySend, subscribeConnEvents } from "@/bridge";
 import { Board } from "@/components/Board";
 import { EmptyState, IconButton, LoadingState } from "@/components/chrome";
 import { type AgentOpen, type DetailNavigation, TaskDetailView } from "@/components/TaskDetailView";
+import {
+  type ActionOutcome,
+  type ActionPrompt,
+  type TaskActionAttempt,
+  type TaskActionName,
+  attemptFor,
+  attemptKey,
+  buildActionRequest,
+  keepsAttempt,
+  offeredActions,
+  promptFor,
+} from "@/lib/actions";
 import {
   type TasksError,
   loadBoardSettings,
@@ -11,17 +23,18 @@ import {
   saveBoardSettings,
   tasksErrorNotice,
 } from "@/lib/board";
-import { normalizeTaskDetail } from "@/lib/detail";
 import { decodeTaskInsights, insightsShownFor } from "@/lib/insights";
 import {
   type GatewayAnswer,
+  type GatewaySend,
   failedListReadEffect,
   failedReadEffect,
   publishListRead,
+  readTaskDetail,
   readTaskList,
-  unreachableError,
+  runTaskAction,
 } from "@/lib/loading";
-import { decodeTaskAgents, hydrateTaskWorkspaces, mergeTaskDetailAgents } from "@/lib/omega";
+import { hydrateTaskWorkspaces } from "@/lib/omega";
 import { buildTasksTools } from "@/lib/tools";
 import type {
   BoardSettings,
@@ -48,9 +61,19 @@ const CLOCK_TICK_MS = 60_000;
 /** How long a cold-boot `list_tasks` waits for the first board read. */
 const LIST_READY_TIMEOUT_MS = 15_000;
 
+/** A Gateway request below `/api/v1`: a read, or one of Hub's offered task actions. */
+function gatewaySend(
+  bridge: ConnPanelBridgeConfig,
+  method: Parameters<GatewaySend>[0],
+  path: string,
+  body: unknown = null,
+): Promise<GatewayAnswer> {
+  return orbitGatewaySend(bridge, method, `${ORBIT_BASE}${path}`, body);
+}
+
 /** A Gateway read below `/api/v1`. */
 function gatewayAnswer(bridge: ConnPanelBridgeConfig, path: string): Promise<GatewayAnswer> {
-  return orbitGatewayGet(bridge, `${ORBIT_BASE}${path}`);
+  return gatewaySend(bridge, "GET", path);
 }
 
 /** A Gateway read below `/api/v1` as JSON; throws when it fails, for best-effort callers. */
@@ -89,6 +112,13 @@ export function App() {
   const [detailError, setDetailError] = useState<TasksError | null>(null);
   const [expandedSubtasks, setExpandedSubtasks] = useState<ReadonlySet<number>>(() => new Set());
   const [actionNotice, setActionNotice] = useState<string | null>(null);
+  /** The task action in flight, its open prompt, and the last one's answer. */
+  const [pendingAction, setPendingAction] = useState<TaskActionName | null>(null);
+  const [actionPrompt, setActionPrompt] = useState<ActionPrompt | null>(null);
+  const [actionResult, setActionResult] = useState<ActionOutcome | null>(null);
+  /** The attempt whose request ID a retry reuses (`wake`, `request_changes`). */
+  const actionAttemptRef = useRef<TaskActionAttempt | null>(null);
+  const pendingActionRef = useRef(false);
 
   const listReqIdRef = useRef(0);
   /** Settles when the first board read finishes, for a WebMCP `list_tasks` during cold boot. */
@@ -151,7 +181,7 @@ export function App() {
   const fetchInsights = useCallback(
     async (activeBridge: ConnPanelBridgeConfig, period: InsightsPeriod): Promise<TaskInsights | null> => {
       try {
-        const res = await orbitGatewayGet(activeBridge, `${ORBIT_BASE}/task-insights?period=${encodeURIComponent(period)}`);
+        const res = await orbitGatewaySend(activeBridge, "GET", `${ORBIT_BASE}/task-insights?period=${encodeURIComponent(period)}`);
         if (!res.error && res.body) return decodeTaskInsights(res.body, period);
       } catch {
         // Insights are best-effort and never block the task board.
@@ -187,34 +217,14 @@ export function App() {
       if (effect.clearData) setDetail(null);
       if (effect.showError) setDetailError(error);
     };
-    let res: GatewayAnswer;
-    let agentsRes: GatewayAnswer | null = null;
-    try {
-      const [detailAnswer, agentsAnswer] = await Promise.all([
-        gatewayAnswer(activeBridge, `/tasks/${taskId}`),
-        gatewayAnswer(activeBridge, `/tasks/${taskId}/agents`).catch(() => null),
-      ]);
-      res = detailAnswer;
-      agentsRes = agentsAnswer;
-    } catch (err) {
-      if (!stale()) fail(unreachableError(err));
-      return;
-    }
+    // Reads only: opening a task wakes nothing.
+    const result = await readTaskDetail((path) => gatewayAnswer(activeBridge, path), taskId);
     if (stale()) return;
-    if (res.error || !res.body) {
-      fail({ message: res.error ?? "Could not load the task.", status: res.status, code: res.code });
+    if (!result.ok) {
+      fail(result.error);
       return;
     }
-    const decoded = normalizeTaskDetail(res.body);
-    if (!decoded) {
-      fail({ message: `The Orbit Gateway sent an unexpected /tasks/${taskId} response.`, status: res.status, code: null });
-      return;
-    }
-    const agents = agentsRes && !agentsRes.error && agentsRes.body ? decodeTaskAgents(agentsRes.body) : null;
-    const withAgents = agents ? mergeTaskDetailAgents(decoded, agents) : decoded;
-    const [hydrated] = await hydrateTaskWorkspaces([withAgents], (path) => gatewayJson(activeBridge, path));
-    if (stale()) return;
-    setDetail(hydrated ?? withAgents);
+    setDetail(result.detail);
     setDetailError(null);
   }, []);
 
@@ -226,6 +236,8 @@ export function App() {
     setNavigation({ taskId, subtaskId: null, tab: "brief" });
     setDetailError(null);
     setActionNotice(null);
+    setActionPrompt(null);
+    setActionResult(null);
     setSettingsOpen(false);
     setOpenSeq((n) => n + 1);
   }, []);
@@ -237,8 +249,67 @@ export function App() {
     setDetail(null);
     setDetailError(null);
     setActionNotice(null);
+    setActionPrompt(null);
+    setActionResult(null);
     setExpandedSubtasks(new Set());
   }, []);
+
+  /**
+   * Sends one action Hub offers for the open task, then shows Hub's answer: the task re-read
+   * through `runTaskAction` (lib/loading.ts) and the board refreshed. Nothing is changed locally
+   * on a guess; a refused or stale action shows why and what Hub offers now.
+   */
+  const runAction = useCallback(
+    async (action: TaskActionName, feedback = "") => {
+      const activeBridge = stateRef.current.bridge;
+      const taskId = stateRef.current.selectedTaskId;
+      const shown = stateRef.current.detail;
+      if (!activeBridge || taskId === null || shown?.id !== taskId || pendingActionRef.current) return;
+      const hub = shown.hub ?? null;
+      const needsId = action === "wake" || action === "request_changes";
+      const attempt = needsId && hub ? attemptFor(actionAttemptRef.current, taskId, action, attemptKey(action, hub, feedback)) : null;
+      const built = buildActionRequest(taskId, hub, action, attempt, feedback);
+      setActionPrompt(null);
+      if (!built.ok) {
+        setActionResult({ kind: "refused", message: built.message });
+        return;
+      }
+      actionAttemptRef.current = attempt;
+      pendingActionRef.current = true;
+      setPendingAction(action);
+      setActionResult(null);
+      const run = await runTaskAction((method, path, body) => gatewaySend(activeBridge, method, path, body), built.request);
+      pendingActionRef.current = false;
+      setPendingAction(null);
+      if (!keepsAttempt(run.outcome) && actionAttemptRef.current === attempt) actionAttemptRef.current = null;
+      void loadTasks(true);
+      if (stateRef.current.selectedTaskId !== taskId) return;
+      // This read is newer than any still in flight.
+      detailReqIdRef.current += 1;
+      if (run.refreshed.ok) {
+        setDetail(run.refreshed.detail);
+        stateRef.current.detail = run.refreshed.detail;
+        setDetailError(null);
+      } else {
+        const effect = failedReadEffect(run.refreshed.error, { quiet: true, hasData: true });
+        if (effect.clearData) setDetail(null);
+        if (effect.showError) setDetailError(run.refreshed.error);
+      }
+      setActionResult(run.outcome);
+    },
+    [loadTasks],
+  );
+
+  const pressAction = useCallback(
+    (action: TaskActionName) => {
+      const prompt = promptFor(action);
+      if (prompt) {
+        setActionResult(null);
+        setActionPrompt(prompt);
+      } else void runAction(action);
+    },
+    [runAction],
+  );
 
   const openPullRequest = useCallback(async (url: string) => {
     const activeBridge = stateRef.current.bridge;
@@ -402,6 +473,16 @@ export function App() {
         }
         onOpenPullRequest={(url) => void openPullRequest(url)}
         onOpenAgent={(open) => void openAgent(open)}
+        actions={{
+          offered: detail?.id === navigation.taskId ? offeredActions(detail.hub) : [],
+          pending: pendingAction,
+          prompt: actionPrompt,
+          result: actionResult,
+          onPress: pressAction,
+          onConfirm: (action, feedback) => void runAction(action, feedback),
+          onDismissPrompt: () => setActionPrompt(null),
+          onDismissResult: () => setActionResult(null),
+        }}
       />
     );
   } else if (!bridge || (!listLoaded && tasks.length === 0)) {

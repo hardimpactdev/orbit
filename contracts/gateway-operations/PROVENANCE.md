@@ -19,6 +19,7 @@
   - `crates/gateway/src/api/extensions.rs` `RequireEnabledExtension`: `409 extension.disabled` while the `conn` extension is off.
 - `KernelObservation` is the Linux kernel observation in `orbit_proto::state::NodeState`. The Gateway uses it in `Node`, `node.updated` and `NodeMaintenanceReceipt`. The exporter derives only this shared component for those records.
 - `TimeObservation` and `DnsObservation` are the read-only Linux time synchronization and public DNS upstream observations in `orbit_proto::state::NodeState`. The Gateway uses them in `Node` (including `doctor`) and `node.updated`, and `ext-upcloud` reads them to validate explicit `udp_returns` coverage.
+- `WireGuardHealth` and `BrokerHealth` (with `WireGuardPeerHealth`, `HealthStatus`, `HealthReason`, `WireGuardInterfaceState` and `BrokerConnectionState`) are the Hub's reading of the agent's `wireguard` and `broker` observations in `orbit_proto::state::NodeState`. The Gateway writes them in `Node` (including `doctor`) and `node.updated`. `HealthStatus` and `HealthReason` are the shared freshness and `unknown` vocabulary for every observed Node health signal.
 - Not documented: `500 internal`, which any database failure answers (`impl From<laravel::Error> for ApiError`). The document documents a 500 only where the code is stable.
 
 ## Dependencies

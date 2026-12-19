@@ -11,7 +11,13 @@
 //!
 //! The end is looked at again whenever something that may have stopped it is over: at Gateway start for every open
 //! task with `merged_at`, and when a park or a wake that held the task instance ends. An end whose Instance could not
-//! be removed flags `cleanup_failed` and is retried the same way.
+//! be removed flags `cleanup_failed`; from then on only the automatic retry ([`crate::retries`]), with its backoff and
+//! budget, the end of a park or wake that held the Instance, `task:complete` and `task:cancel` run it again. A repeated
+//! merged delivery, the merge queue's tick or Gateway start leave it alone.
+//!
+//! A merged head that is no commit Orbit published, an agent delivered or a conflict round published records
+//! `external_commit`: someone pushed to the task branch outside Orbit, so the task was neither touchless nor a first
+//! pass (`GET /api/v1/task-insights`). A delivery without its head records nothing.
 //!
 //! A merge into the default branch also records `merge_commit_sha`, the commit GitHub's merge created there, when the
 //! delivery names a full one; [`deploy`] then follows that commit into the Project's live release.
@@ -138,13 +144,23 @@ async fn merged(
         commit_recorded |= tasks::transaction(async {
             let recorded = store::sql(
                 "UPDATE tasks SET merged_at = COALESCE(merged_at, ?2),
-                     merge_commit_sha = COALESCE(merge_commit_sha, ?4), updated_at = ?3
+                     merge_commit_sha = COALESCE(merge_commit_sha, ?4), updated_at = ?3,
+                     external_commit = CASE
+                         WHEN ?5 IS NULL OR EXISTS (
+                             SELECT 1 FROM task_publications p
+                             WHERE p.task_id = ?1 AND lower(json_extract(p.pull_request, '$.commit')) = lower(?5)
+                             UNION ALL SELECT 1 FROM task_handoffs h
+                             WHERE h.task_id = ?1 AND lower(h.commit_sha) = lower(?5)
+                             UNION ALL SELECT 1 FROM task_conflict_rounds r
+                             WHERE r.task_id = ?1 AND lower(r.published) = lower(?5))
+                         THEN external_commit ELSE 1 END
                  WHERE id = ?1 AND (merged_at IS NULL OR (merge_commit_sha IS NULL AND ?4 IS NOT NULL))",
             )?
             .bind(task)
             .bind(store::ts(merged_at))
             .bind(store::ts(Utc::now()))
             .bind(merge_commit.as_deref())
+            .bind(head.as_ref().map(Commit::as_str))
             .update()
             .await
             .map_err(crate::database_error)?;
@@ -205,7 +221,7 @@ pub(crate) async fn after_hold(task: i64) -> HostResult<()> {
         .await?
         .is_some_and(|row| row.ended_at.is_none() && row.merged_at.is_some())
     {
-        schedule(task);
+        spawn(task, MergedHead::Hold);
     }
     Ok(())
 }
@@ -219,6 +235,8 @@ enum MergedHead {
     Unknown,
     /// The end a failed Instance removal cut off: it was authorized, so a task still flagged `cleanup_failed` ends.
     Cleanup,
+    /// As [`Self::Unknown`], once a park or a wake that held the Instance ended: a cleanup the hold refused runs again.
+    Hold,
 }
 
 /// Looks at ending merged task `task` in the background, once the task lock is free.
@@ -258,15 +276,20 @@ async fn run(task: i64, merged: MergedHead) -> HostResult<()> {
     else {
         return Ok(());
     };
+    let cleanup_failed = row
+        .attention
+        .as_ref()
+        .is_some_and(|attention| attention.reason == AttentionReason::CleanupFailed);
+    // A failed cleanup has one automatic retry owner, `crate::retries`: a repeated delivery or tick never bypasses its
+    // backoff or budget, also once the budget is spent and only the flag is left.
+    if cleanup_failed && matches!(merged, MergedHead::Published | MergedHead::Unknown) {
+        return Ok(());
+    }
     let status = tasks::status_of(&row)?;
     let held = held(task).await?;
     // A task that only waits ends, also one whose merge was held while its agents finished their round. A task still at
     // work ends too when its reviewed publication is what merged into the default branch.
-    let cleanup = merged == MergedHead::Cleanup
-        && row
-            .attention
-            .as_ref()
-            .is_some_and(|attention| attention.reason == AttentionReason::CleanupFailed);
+    let cleanup = cleanup_failed && matches!(merged, MergedHead::Cleanup | MergedHead::Hold);
     if status == TaskStatus::WaitingForReview
         || (status.active() && (merged == MergedHead::Published || cleanup))
     {

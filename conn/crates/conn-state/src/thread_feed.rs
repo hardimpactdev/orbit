@@ -138,6 +138,9 @@ fn read_receipt(thread: &str, name: &str, output: &Value, depth: u8) -> Option<F
         .replace('_', "-");
     if name == "orbit.task-create" {
         let row = output.get("orbitTask").or_else(|| output.get("data"))?;
+        // Hub `task:create` returns `subtasks` without counts: derive them before the cut drops
+        // `subtasks`.
+        let row = conn_contract::tool_output::with_subtask_counts(row);
         row.get("id")?.as_i64()?;
         row.get("title")?.as_str()?;
         let mut card = serde_json::Map::new();
@@ -217,6 +220,99 @@ pub(crate) fn notification_detail(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A Hub `task:create` row: `subtasks`, no `subtask_counts`.
+    fn hub_row(subtasks: Value) -> Value {
+        json!({
+            "id": 6120,
+            "parent_id": null,
+            "project": { "id": 78, "slug": "orbit", "name": "Orbit", "code": "ORB" },
+            "instance_id": null,
+            "start_waiting": null,
+            "title": "Receipt counts",
+            "brief": "a long brief the card never shows",
+            "status": "backlog",
+            "mode": "automatic",
+            "pull_request": null,
+            "needs_attention": false,
+            "attention": null,
+            "deliverables": null,
+            "subtasks": subtasks,
+            "todo_readiness": null,
+            "created_at": "2026-12-18T09:00:00+00:00",
+            "updated_at": "2026-12-18T09:00:00+00:00",
+        })
+    }
+
+    fn mixed_subtasks() -> Value {
+        json!([
+            { "id": 1, "position": 0, "status": "todo" },
+            { "id": 2, "position": 1, "status": "running" },
+            { "id": 3, "position": 2, "status": "reviewing" },
+            { "id": 4, "position": 3, "status": "completed" },
+            { "id": 5, "position": 4, "status": "failed" },
+            { "id": 6, "position": 5, "status": "cancelled" },
+            { "id": 7, "position": 6, "status": "backlog" },
+        ])
+    }
+
+    const MIXED_COUNTS: &str =
+        r#"{"total":7,"todo":1,"running":2,"completed":1,"failed":1,"cancelled":1}"#;
+    const ZERO_COUNTS: &str =
+        r#"{"total":0,"todo":0,"running":0,"completed":0,"failed":0,"cancelled":0}"#;
+
+    fn counts(text: &str) -> Value {
+        serde_json::from_str(text).expect("counts")
+    }
+
+    fn task_card(output: &Value) -> Option<Value> {
+        match read_receipt("thread", "mcp__orbit__task-create", output, 0)? {
+            FeedDetail::Task(card) => Some(card),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn hub_task_create_receipts_derive_counts_before_the_cut() {
+        for (subtasks, expected) in [(json!([]), ZERO_COUNTS), (mixed_subtasks(), MIXED_COUNTS)] {
+            let body = json!({ "data": hub_row(subtasks) });
+            let compacted = Value::Object(
+                conn_contract::tool_output::compact_dynamic_tool_output(&body).expect("compact"),
+            );
+            for shape in [
+                body.clone(),
+                json!(body.to_string()),
+                json!({ "content": [{ "type": "text", "text": body.to_string() }] }),
+                compacted,
+            ] {
+                let card = task_card(&shape).unwrap_or_else(|| panic!("{shape}"));
+                assert_eq!(card["subtask_counts"], counts(expected), "{shape}");
+                assert!(card.get("subtasks").is_none() && card.get("brief").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn hub_receipts_keep_explicit_counts_and_reject_failures_and_quotes() {
+        let mut explicit = hub_row(mixed_subtasks());
+        explicit["subtask_counts"] = json!({ "total": 9 });
+        let card = task_card(&json!({ "data": explicit })).expect("card");
+        assert_eq!(card["subtask_counts"], json!({ "total": 9 }));
+
+        let body = json!({ "data": hub_row(mixed_subtasks()) });
+        let mut failed = body.clone();
+        failed["isError"] = json!(true);
+        assert!(task_card(&failed).is_none());
+        let compacted_failure = Value::Object(
+            conn_contract::tool_output::compact_dynamic_tool_output(&failed).expect("compact"),
+        );
+        assert!(task_card(&compacted_failure).is_none());
+        assert!(task_card(&json!({ "isError": true, "structuredContent": body })).is_none());
+        assert!(task_card(&json!({ "error": "boom", "data": body["data"].clone() })).is_none());
+        let quoted = json!({ "content": [{ "type": "text", "text": format!("Created {body}") }] });
+        assert!(task_card(&quoted).is_none());
+        assert!(read_receipt("thread", "mcp__orbit__task-show", &body, 0).is_none());
+    }
     #[test]
     fn embedded_cards_require_matching_tool_and_asset() {
         let app = json!({"t3McpApp":{"attachmentId":"stored","server":"orbit","tool":"queue","resourceUri":"ui://queue"}});

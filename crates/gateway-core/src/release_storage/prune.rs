@@ -109,6 +109,9 @@ pub(crate) struct ProtectedPins {
     /// Protected [`orbit_proto::station::StationIdentity::digest`] values reported by live/known
     /// nodes (`NodeState.station`).
     pub station_digests: BTreeSet<String>,
+    /// Host Station release IDs (a pinned release's archive SHA-256) live/known nodes report
+    /// running or reconciling against (`NodeState.station_observation`).
+    pub station_releases: BTreeSet<String>,
     /// Open `operations.id` values whose local retained directories must NEVER be removed.
     pub open_operation_ids: BTreeSet<Uuid>,
 }
@@ -218,9 +221,10 @@ pub async fn run_prune_with_config(
         for row in &active_rows {
             if pins.archive_sha256s.contains(&row.archive_sha256)
                 || (*key == ArtifactKey::LinuxStation
-                    && row
-                        .station_identity()
-                        .is_some_and(|id| pins.station_digests.contains(&id.digest())))
+                    && (pins.station_releases.contains(&row.archive_sha256)
+                        || row
+                            .station_identity()
+                            .is_some_and(|id| pins.station_digests.contains(&id.digest()))))
             {
                 pins.insert_scoped(&key_str, row.revision.clone());
             }
@@ -544,11 +548,14 @@ pub(crate) async fn collect_protected_pins(
         }
     }
 
-    // Node-reported Station digests (`NodeState.station`), traced back to `linux/station`
-    // publications during pruning so no revision active on any known host is ever deleted.
+    // Node-reported Station digests (`NodeState.station`) and the host releases nodes actually run
+    // (`NodeState.station_observation`), traced back to `linux/station` publications during
+    // pruning so no revision active on any known host is ever deleted.
     if let Some(node_states) = options.node_states {
         pins.station_digests
             .extend(node_states.reported_station_digests());
+        pins.station_releases
+            .extend(node_states.reported_station_releases());
     }
 
     // 1. Open operations (`status IN ('queued', 'running')`).

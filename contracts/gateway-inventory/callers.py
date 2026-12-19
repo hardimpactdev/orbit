@@ -45,6 +45,8 @@ HISTORICAL = Path("conn/apps/server/crates/conn-gateway-api/tests/release-2214.t
 INVENTORY = Path("contracts/gateway-inventory/inventory.json")
 
 METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE")
+# A `helpers` value: the helper's method is the literal argument written before the path.
+METHOD_ARGUMENT = "argument"
 STATUSES = {
     # A call that runs in a shipped client and that the Gateway serves.
     "supported",
@@ -306,11 +308,12 @@ def literal_after(text: str) -> str | None:
     return found.group(0)[1:-1] if found else None
 
 
-def callee_before(code: str, at: int) -> str | None:
-    """The function whose first or second argument starts at `at`, such as `get` in
-    `get(bridge, `/x`)`; None when the text there is not a call argument."""
-    found = re.search(r"([\w.]+)\(\s*(?:[\w.]+\s*,\s*)?$", code[:at])
-    return found.group(1) if found else None
+def callee_before(code: str, at: int) -> tuple[str, str | None] | None:
+    """The function whose argument starts at `at`, and the method literal written just before it:
+    `("get", None)` for `get(bridge, `/x`)`, `("send", "POST")` for `send("POST", `/x`)` or
+    `orbitGatewaySend(bridge, "PATCH", `/x`)`. None when the text there is not a call argument."""
+    found = re.search(r"([\w.]+)\(\s*(?:[\w.]+\s*,\s*)?(?:\"(\w+)\"\s*,\s*)?$", code[:at])
+    return (found.group(1), found.group(2)) if found else None
 
 
 def enclosing(lines: list[tuple[int, str, bool]]) -> list[str | None]:
@@ -409,9 +412,13 @@ def relative(extractor: dict, call: re.Match, code: str, lines, index: int, rel:
         path = literal_after(rest)
     helper = None
     if "helpers" in extractor:
-        # A path handed to a function: the function decides the method. An unknown one is `?`.
-        helper = callee_before(code, call.start()) or "(no call)"
+        # A path handed to a function: the function decides the method. A method-aware sender
+        # (`METHOD_ARGUMENT`) takes it from the literal method written before the path, so each
+        # mutation site records its exact method; a variable method is `?`. An unknown function is `?`.
+        helper, literal = callee_before(code, call.start()) or ("(no call)", None)
         method = extractor["helpers"].get(helper, "?")
+        if method == METHOD_ARGUMENT:
+            method = literal.upper() if literal and literal.upper() in METHODS else "?"
     else:
         method = (groups.get("method") or extractor.get("method") or
                   site_method(lines, index, rel, call.start(), [])).upper()

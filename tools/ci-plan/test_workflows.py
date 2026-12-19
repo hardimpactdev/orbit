@@ -494,6 +494,25 @@ class WorkflowTests(unittest.TestCase):
                     self.assertNotIn("sparse-checkout", step.get("with", {}), name)
                     self.assertNotIn("filter", step.get("with", {}), name)
 
+    def test_no_workflow_uses_a_sparse_or_blobless_checkout(self):
+        # The same promisor fetch failed station-linux-build.yml's archive checkout (run 50391713552)
+        # after ci.yml's gate jobs stopped using it: no checkout in any workflow may be sparse or
+        # blob-less. The raw text is checked too, so no other step (a run script) adds one.
+        checkouts = 0
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            text = path.read_text()
+            with self.subTest(path.name):
+                self.assertNotIn("sparse-checkout", text)
+                self.assertNotIn("blob:none", text)
+            for job_name, job in (load(path.name).get("jobs") or {}).items():
+                for step in job.get("steps") or []:
+                    if str(step.get("uses", "")).startswith("actions/checkout@"):
+                        checkouts += 1
+                        with self.subTest(path.name, job=job_name):
+                            self.assertFalse({"sparse-checkout", "sparse-checkout-cone-mode", "filter"}
+                                             & set(step.get("with") or {}))
+        self.assertGreater(checkouts, 0)
+
     def test_plan_and_gate_jobs_retry_checkout_with_backoff(self):
         pinned = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
         expected_with = {
@@ -513,15 +532,16 @@ class WorkflowTests(unittest.TestCase):
                 for i in checkouts:
                     self.assertEqual(steps[i]["uses"], pinned)
                     self.assertEqual(steps[i]["with"], with_)
+                    self.assertEqual(steps[i]["timeout-minutes"], 1)
                 first, second, third = (steps[i] for i in checkouts)
                 self.assertNotIn("if", first)
                 self.assertIs(first["continue-on-error"], True)
-                self.assertEqual(second["if"], f"steps.{ids[0]}.outcome == 'failure'")
+                self.assertEqual(second["if"], f"steps.{ids[0]}.outcome == 'failure' || steps.{ids[0]}.outcome == 'cancelled'")
                 self.assertIs(second["continue-on-error"], True)
-                self.assertEqual(third["if"], f"steps.{ids[1]}.outcome == 'failure'")
+                self.assertEqual(third["if"], f"steps.{ids[1]}.outcome == 'failure' || steps.{ids[1]}.outcome == 'cancelled'")
                 self.assertNotIn("continue-on-error", third)
-                for wait, previous, seconds in ((steps[1], ids[0], 30), (steps[3], ids[1], 60)):
-                    self.assertEqual(wait["if"], f"steps.{previous}.outcome == 'failure'")
+                for wait, previous, seconds in ((steps[1], ids[0], 15), (steps[3], ids[1], 30)):
+                    self.assertEqual(wait["if"], f"steps.{previous}.outcome == 'failure' || steps.{previous}.outcome == 'cancelled'")
                     self.assertEqual(wait["run"], f"sleep {seconds}")
                     self.assertNotIn("continue-on-error", wait)
 
@@ -2712,12 +2732,9 @@ class WorkflowTests(unittest.TestCase):
             s for s in load("conn-server-checks.yml")["jobs"]["check"]["steps"]
             if str(s.get("uses", "")).startswith("actions/checkout@")
         )
-        sparse = checkout["with"]["sparse-checkout"]
-        for entry in sparse.split():
-            self.assertTrue((ROOT / entry.strip("/")).exists(), entry)
-        # The release tools' runner rules read every workflow (workflows.test.mjs fails on a missing one).
-        self.assertIn("/.github/workflows/", sparse.split())
-        self.assertEqual([e for e in sparse.split() if e.startswith("/.github/")], ["/.github/workflows/"])
+        # The whole tree, so the release tools' runner rules read every workflow
+        # (workflows.test.mjs fails on a missing one).
+        self.assertNotIn("sparse-checkout", checkout["with"])
 
     def test_conn_cargo_runs_inside_its_workspace(self):
         # Cargo reads .cargo/config.toml and rustup reads rust-toolchain.toml from the current
@@ -4463,11 +4480,12 @@ class StationWorkflowTests(unittest.TestCase):
         for name in ("Checkout", "Setup Rust", "Install musl tools", "Setup Node"):
             self.assertEqual(archive[name]["uses"] if "uses" in archive[name] else archive[name]["run"],
                              release_linux[name]["uses"] if "uses" in release_linux[name] else release_linux[name]["run"], name)
-        sparse = archive["Checkout"]["with"]["sparse-checkout"]
-        for folder in ("/conn/apps/server/", "/contracts/gateway-operations/", "/contracts/github-pr/"):
-            self.assertIn(folder, sparse)
+        # The whole tree: a sparse checkout implies --filter=blob:none, whose promisor fetch has no retry.
+        self.assertNotIn("sparse-checkout", archive["Checkout"]["with"])
+        # The archive's identity covers the server, the contracts it builds and this workflow;
         # conn-server no longer builds orbit-target-notices (managed mode removed in 2D-3).
-        self.assertNotIn("/contracts/target-notices/", sparse)
+        self.assertEqual(github.STATION_INPUT_PATHS, ("conn/apps/server", "contracts/gateway-operations",
+                                                      "contracts/github-pr", ".github/workflows/station-linux-build.yml"))
         self.assertEqual(archive["Setup Rust"]["with"]["targets"], "x86_64-unknown-linux-musl")
         self.assertIn("cargo metadata --locked", archive["Version and commit epoch"]["run"])
         self.assertIn("git log -1 --format=%ct HEAD", archive["Version and commit epoch"]["run"])
@@ -4868,7 +4886,7 @@ class StationWorkflowTests(unittest.TestCase):
             status, *_ = run_step(script, {"SHA256": published, "BUILD_SHA256": built})
             self.assertEqual(status == 0, ok)
         checkout = next(s for s in verify["steps"] if s.get("uses", "").startswith("actions/checkout@"))
-        self.assertEqual(checkout["with"]["sparse-checkout"].strip(), "/conn/apps/server/tools/release/")
+        self.assertNotIn("sparse-checkout", checkout["with"])
         self.assertEqual(steps["Setup Node"]["with"]["node-version"], load("conn-server-release.yml")["env"]["NODE_VERSION"])
 
     def test_retention_runs_only_after_verification_with_full_history(self):

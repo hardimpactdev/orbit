@@ -33,6 +33,32 @@ DesignKit is private and never reaches pull request CI, so CI does not build the
 it, or run `ConnTests` and `ConnUITests`. Before an iPhone release, build and test the `Conn`
 scheme on the maintainer's Mac with DesignKit checked out, and keep that result with the release.
 
+### Panels
+
+The Panels tab lists the bound profile's enabled Orbit panels that opt in to `mobile` with a
+numeric source Project (`conn-ffi` `mobile_panels`). A panel that needs a Project is listed only
+when the tab's Project context is its source Project. `PanelWebView.swift` loads the
+registered HTTPS route directly over WireGuard; iOS bundles no panel files and runs no local
+server. The app's ATS allows arbitrary loads, so `PanelNavigationPolicy` refuses every non-HTTPS
+URL, a top-level navigation or redirect off the registered origin, popups and downloads. Server
+trust always gets WebKit's default evaluation, so the Fleet Root CA must be installed and fully
+trusted on the iPhone.
+
+Pages call `window.webkit.messageHandlers.connPanel.postMessage({method, url, headers, body})`
+(`PanelBridge.swift`, a `WKScriptMessageHandlerWithReply`). Each message must come from the main
+frame, at the registered origin, from the document that committed at the registered route. Rust
+(`OrbitCore.panelBridgeSend`) then binds it again to the registration, the bound profile and the
+committed origin under the shared `2P-2` guard. Navigation, a registration or profile change,
+dismissal and teardown revoke the grant, and replies that arrive later are dropped. Nothing is
+injected into the page.
+
+`ConnTests/PanelBridgeTests` serves panels over real TLS from a test-only Fleet Root CA
+(`ConnTests/Fixtures`). The `Conn` scheme's test pre-action
+(`scripts/install-panel-test-root-ca.sh`) installs it in the destination simulator with
+`xcrun simctl keychain <udid> add-root-cert`. Without it the tests fail; they never skip. The
+leaf certificate is valid for 820 days. Regenerate the fixtures with
+`apps/ios/scripts/make-panel-test-certs.sh`.
+
 ### Thread inventory fixture
 
 `scripts/thread-inventory-fixture.mjs` runs the inventory UI tests (`testAtomicThreadInventory`,

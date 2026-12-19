@@ -66,12 +66,17 @@ impl PullRequestReactions {
     }
 
     /// Ends Project `project`'s shared repairs whose task finished, so a later failure of the same check opens a new one.
+    /// When one ended, the task pull requests that waited for it are read again now, in the background, not at the next
+    /// tick.
     ///
     /// # Errors
     ///
     /// Returns a refusal when the shared repairs cannot be read or updated.
     pub async fn finish_repairs(self, host: &dyn Host, project: i64) -> HostResult<()> {
-        repairs::finish(host, project).await
+        if repairs::finish(host, project).await? {
+            reactive::reconcile_project_soon(project);
+        }
+        Ok(())
     }
 }
 

@@ -20,14 +20,14 @@ impl ConnApp {
         reply: PanelReply,
         cx: &mut Context<'_, Self>,
     ) {
-        const NOT_ON_THREAD: &str = "The user is looking at another thread, so Conn did not run this. Ask them to open your thread, then try again.";
+        const NOT_ON_THREAD: &str = "The user is looking at another thread, so Commander did not run this. Ask them to open your thread, then try again.";
 
         let device_name = self.device_name();
         cx.spawn(async move |this, cx| {
             let thread = request.panel.thread_id.clone();
             let owner = this
                 .read_with(cx, |app, _| app.request_owner(&origin, &thread))
-                .map_err(|_| "Conn window closed.".to_owned())
+                .map_err(|_| "Commander window closed.".to_owned())
                 .and_then(|owner| owner);
             let owner = match owner {
                 Ok(owner) => owner,
@@ -129,7 +129,8 @@ impl ConnApp {
                         })
                         .map_err(|e| e.to_string())??;
                     result.await.map_err(|_| {
-                        "The file or window changed before Conn could reveal the range.".to_string()
+                        "The file or window changed before Commander could reveal the range."
+                            .to_string()
                     })??;
                 }
             }
@@ -253,7 +254,7 @@ impl ConnApp {
                 Ok(value) => resp.addon_result = Some(value),
                 Err(_) => {
                     resp.ok = false;
-                    resp.error = Some("Conn window closed.".to_owned());
+                    resp.error = Some("Commander window closed.".to_owned());
                 }
             }
             return resp;
@@ -285,7 +286,7 @@ impl ConnApp {
             let task = this.update(cx, |app, cx| app.set_panel_route(&addon_id, next_url, cx));
             let result = match task {
                 Ok(task) => task.await,
-                Err(_) => Err("Conn window closed.".to_owned()),
+                Err(_) => Err("Commander window closed.".to_owned()),
             };
             match result {
                 Ok(value) => {
@@ -325,7 +326,7 @@ impl ConnApp {
             .ok()
         else {
             resp.ok = false;
-            resp.error = Some("Conn window closed.".to_owned());
+            resp.error = Some("Commander window closed.".to_owned());
             return resp;
         };
 
@@ -353,7 +354,7 @@ impl ConnApp {
         if !on_thread {
             let Some(window_handle) = window_handle else {
                 resp.ok = false;
-                resp.error = Some("Conn window closed.".to_owned());
+                resp.error = Some("Commander window closed.".to_owned());
                 return resp;
             };
             let result = window_handle.update(cx, |_, window, cx| {
@@ -433,7 +434,7 @@ impl ConnApp {
         if let Some(action) = action {
             let Some(window_handle) = window_handle else {
                 resp.ok = false;
-                resp.error = Some("Conn window closed.".to_owned());
+                resp.error = Some("Commander window closed.".to_owned());
                 return resp;
             };
             let dispatched = window_handle.update(cx, |_, window, cx| {
@@ -462,7 +463,7 @@ impl ConnApp {
                 },
                 _ => {
                     resp.ok = false;
-                    resp.error = Some("Conn window closed.".to_owned());
+                    resp.error = Some("Commander window closed.".to_owned());
                 }
             }
         }
@@ -512,7 +513,7 @@ impl ConnApp {
 
         let Some(window_handle) = window_handle else {
             resp.ok = false;
-            resp.error = Some("Conn window closed.".into());
+            resp.error = Some("Commander window closed.".into());
             return resp;
         };
         let started = window_handle.update(cx, |_, window, cx| {
@@ -525,7 +526,7 @@ impl ConnApp {
                 .await
                 .unwrap_or_else(|_| Err("Panel tool call cancelled.".into())),
             Ok(Ok(Err(e))) => Err(e),
-            _ => Err("Conn window closed.".into()),
+            _ => Err("Commander window closed.".into()),
         };
         match result {
             Ok(value) => resp.addon_result = Some(value),
@@ -770,7 +771,7 @@ impl ConnApp {
         };
         let Some(window_handle) = window_handle else {
             resp.ok = false;
-            resp.error = Some("Conn window closed.".to_owned());
+            resp.error = Some("Commander window closed.".to_owned());
             return resp;
         };
         let started = window_handle.update(cx, |_, window, cx| {
@@ -881,7 +882,7 @@ impl ConnApp {
             }
             _ => {
                 resp.ok = false;
-                resp.error = Some("Conn window closed.".to_owned());
+                resp.error = Some("Commander window closed.".to_owned());
                 return resp;
             }
         };

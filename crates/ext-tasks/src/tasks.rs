@@ -97,7 +97,7 @@ fn contract_subtasks(rows: &[Row]) -> Result<Vec<SubtaskBrief<'_>>, Refusal> {
 
 // ---- views ----
 
-fn time(t: Option<DateTime<Utc>>) -> Value {
+pub(crate) fn time(t: Option<DateTime<Utc>>) -> Value {
     json!(t)
 }
 
@@ -419,7 +419,7 @@ impl ListArgs {
     }
 }
 
-fn whole(value: &Value) -> Option<i64> {
+pub(crate) fn whole(value: &Value) -> Option<i64> {
     match value {
         Value::Number(n) => n.as_i64(),
         Value::String(s) => s.parse().ok(),
@@ -428,7 +428,7 @@ fn whole(value: &Value) -> Option<i64> {
 }
 
 /// Cursors are opaque to callers; inside they are the hex of the last id shown.
-fn encode_cursor(id: i64) -> String {
+pub(crate) fn encode_cursor(id: i64) -> String {
     use std::fmt::Write as _;
     id.to_string().bytes().fold(String::new(), |mut hex, b| {
         let _ = write!(hex, "{b:02x}");
@@ -436,7 +436,7 @@ fn encode_cursor(id: i64) -> String {
     })
 }
 
-fn decode_cursor(cursor: &str) -> Option<i64> {
+pub(crate) fn decode_cursor(cursor: &str) -> Option<i64> {
     if cursor.is_empty() || !cursor.len().is_multiple_of(2) {
         return None;
     }

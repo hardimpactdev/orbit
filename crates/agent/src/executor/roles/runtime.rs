@@ -58,7 +58,10 @@ pub(super) use agent_cli::install as install_agent_cli;
 pub use release::Language;
 pub(super) use release::install as install_release;
 pub(super) use station::install as install_station;
-pub(crate) use station::{StationUse, active_station, ensure_host_station, station_installed};
+pub(crate) use station::{
+    ActiveStation, StationUse, active_station, ensure_host_station, inspect_active_station,
+    station_installed,
+};
 pub use tools::Tool;
 pub(super) use tools::install as install_tool;
 

@@ -14,12 +14,13 @@ const DEFAULT_LIMIT: usize = 25;
 const MAX_LIMIT: usize = 200;
 
 /// The target kinds a filter may name.
-const TARGET_KINDS: &[&str] = &[
+pub(super) const TARGET_KINDS: &[&str] = &[
     "node",
     "instance",
     "process",
     "route",
     "project",
+    "task",
     "cluster",
     "operation",
     "database_connection",

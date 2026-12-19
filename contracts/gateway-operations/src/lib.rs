@@ -22,6 +22,7 @@ pub mod conn_me;
 pub mod instance_resolve;
 pub mod instance_wake;
 mod kernel;
+mod network;
 pub mod operation_show;
 pub mod project_destination_resolve;
 #[cfg(feature = "schema")]
@@ -31,6 +32,11 @@ mod time;
 mod wire;
 
 pub use kernel::KernelObservation;
+pub use network::{
+    BrokerConnectionState, BrokerHealth, BrokerObservation, HealthReason, HealthStatus,
+    WireGuardHealth, WireGuardInterfaceState, WireGuardObservation, WireGuardPeerHealth,
+    WireGuardPeerObservation,
+};
 pub use time::{
     DnsObservation, MAX_HEALTHY_OFFSET_MICROS, ObservedUdpEndpoint, TimeObservation, TimeSourceKind,
 };

@@ -21,13 +21,15 @@ pub fn web_root(i: &Instance, p: &Project) -> Option<String> {
         .map(|r| format!("{WORKSPACE}/{r}"))
 }
 
-/// The application folder: the web root without its last `public` segment, else the workspace (Orbit's
-/// `ApplicationDirectory`). It holds `.env` and is where setup steps and FrankenPHP run.
+/// The application folder: the web root without its last `public` segment (or a static panel's build output
+/// [`crate::presets::STATIC_BUILD_DIR`]), else the workspace (Orbit's `ApplicationDirectory`). It holds `.env` and is
+/// where setup steps and FrankenPHP run, so it is never inside a static panel's web root.
 pub fn application(i: &Instance, p: &Project) -> String {
     let root = i.root.as_deref().or(p.root.as_deref()).unwrap_or(".");
+    let served = |segment: &str| segment == "public" || segment == crate::presets::STATIC_BUILD_DIR;
     match root.rsplit_once('/') {
-        Some((parent, "public")) => format!("{WORKSPACE}/{parent}"),
-        None if root == "public" => WORKSPACE.to_owned(),
+        Some((parent, last)) if served(last) => format!("{WORKSPACE}/{parent}"),
+        None if served(root) => WORKSPACE.to_owned(),
         _ if root == "." => WORKSPACE.to_owned(),
         _ => format!("{WORKSPACE}/{root}"),
     }

@@ -155,7 +155,7 @@ if [[ "$SIGN_IDENTITY" != "-" ]]; then
   rm -f "$DEV_APP_BUNDLE/index.html"
   export CONN_DX_SIGN_BUNDLE="$DEV_APP_BUNDLE"
   export CONN_DX_ICON="$ROOT/icons/Conn.icns"
-  export CONN_DX_APP_NAME="Conn"
+  export CONN_DX_APP_NAME="Commander Dev"
   export CONN_DX_SIGN_IDENTITY="$SIGN_IDENTITY"
   export CONN_DX_BUNDLE_ID="$BUNDLE_ID"
   export PATH="$ROOT/scripts/dx-codesign:$PATH"

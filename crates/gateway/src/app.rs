@@ -1101,6 +1101,7 @@ mod tests {
             "DROP TABLE task_role_models".to_owned(),
             "DROP TABLE task_project_role_models".to_owned(),
             "DROP TABLE task_retries".to_owned(),
+            "DROP TABLE task_attention_events".to_owned(),
             "DROP TABLE task_wake_requests".to_owned(),
             "DROP TABLE task_conflict_rounds".to_owned(),
             "DROP TABLE task_corrections".to_owned(),
@@ -1118,9 +1119,11 @@ mod tests {
             "DROP TABLE task_project_runners".to_owned(),
             "DROP TABLE task_project_checks".to_owned(),
             "DROP TABLE task_project_settings".to_owned(),
+            "DROP TABLE task_first_ci".to_owned(),
             "DROP TABLE task_main_repairs".to_owned(),
             "DROP TABLE task_pull_state".to_owned(),
             // The Factory's merge state, read-only since Tasks took it over: kept until a later release retires it.
+            "DROP TABLE factory_first_ci".to_owned(),
             "DROP TABLE factory_main_repairs".to_owned(),
             "DROP TABLE factory_pull_state".to_owned(),
             "DROP TABLE factory_maintenance_rounds".to_owned(),
@@ -1385,17 +1388,18 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Tasks takes over the Factory's pull request vetoes and shared repairs: a database whose Factory recorded them gets
-    /// each row in `task_pull_state` and `task_main_repairs` once, however often the copy runs, and keeps the Factory
-    /// tables as they were. A database without the Factory tables migrates with empty Tasks tables.
+    /// Tasks takes over the Factory's pull request vetoes, shared repairs and first CI results: a database whose Factory
+    /// recorded them gets each row in `task_pull_state`, `task_main_repairs` and `task_first_ci` once, however often the
+    /// copy runs, and keeps the Factory tables as they were. A database without the Factory tables migrates with empty Tasks tables.
     #[test]
     fn a_database_the_earlier_chain_built_is_adopted_with_factory_merge_state() {
-        const COPY: &str = "2026_12_18_950600_create_task_merge_state";
+        const COPY: &str = "2026_12_18_970000_create_task_merge_state";
         const PULLS: &str =
             "project_id, pull_request, failed_sha, failed_check, failed_check_id, failed_run_id,
-            failed_at, dequeued_sha, dequeued_reason, dequeued_group_sha, dequeued_at";
-        const REPAIRS: &str =
-            "id, project_id, base_branch, base_sha, check_name, task_id, created_at, finished_at";
+            failed_at, dequeued_sha, dequeued_reason, dequeued_group_sha, dequeued_at, open";
+        const REPAIRS: &str = "id, project_id, base_branch, base_sha, check_name, task_id, created_at, finished_at, resolved_base_sha";
+        const FIRST_CI: &str =
+            "task_id, project_id, pull_request, head_sha, outcome, first_check, recorded_at";
         let (dir, app) = scratch("adopt-merge-state");
         laravel::testing::__run(app.scope(async || {
             let run = async |statement: &str| {
@@ -1412,13 +1416,14 @@ mod tests {
                  VALUES (1, 'Shop', 'shop', 'SHP', 'laravel-app', 'none', 't', 't')")
             .await;
             // As the database stood before Tasks owned the merge state, with what the Factory recorded.
+            run("DROP TABLE task_first_ci").await;
             run("DROP TABLE task_main_repairs").await;
             run("DROP TABLE task_pull_state").await;
             run(&format!("DELETE FROM migrations WHERE migration = '{COPY}'")).await;
             run(&format!(
                 "INSERT INTO factory_pull_state ({PULLS}) VALUES
-                    (1, 5, '{a}', 'lint', 7, 9, 't1', NULL, NULL, NULL, NULL),
-                    (1, 6, NULL, NULL, NULL, NULL, NULL, '{b}', 'MANUAL', '{c}', 't2')",
+                    (1, 5, '{a}', 'lint', 7, 9, 't1', NULL, NULL, NULL, NULL, 1),
+                    (1, 6, NULL, NULL, NULL, NULL, NULL, '{b}', 'MANUAL', '{c}', 't2', 0)",
                 a = "a".repeat(40),
                 b = "b".repeat(40),
                 c = "c".repeat(40),
@@ -1426,9 +1431,18 @@ mod tests {
             .await;
             run(&format!(
                 "INSERT INTO factory_main_repairs ({REPAIRS}) VALUES
-                    (3, 1, 'main', '{e}', 'lint', 41, 't3', NULL),
-                    (4, 1, 'main', '{e}', 'test', 42, 't4', 't5')",
+                    (3, 1, 'main', '{e}', 'lint', 41, 't3', NULL, NULL),
+                    (4, 1, 'main', '{e}', 'test', 42, 't4', 't5', '{f}')",
                 e = "e".repeat(40),
+                f = "f".repeat(40),
+            ))
+            .await;
+            run(&format!(
+                "INSERT INTO factory_first_ci ({FIRST_CI}) VALUES
+                    (41, 1, 5, '{a}', 'failed', 'lint', 't6'),
+                    (42, 1, 6, '{b}', 'passed', NULL, 't7')",
+                a = "a".repeat(40),
+                b = "b".repeat(40),
             ))
             .await;
 
@@ -1440,6 +1454,7 @@ mod tests {
                 for (tasks, factory, columns, rows) in [
                     ("task_pull_state", "factory_pull_state", PULLS, 2),
                     ("task_main_repairs", "factory_main_repairs", REPAIRS, 2),
+                    ("task_first_ci", "factory_first_ci", FIRST_CI, 2),
                 ] {
                     assert_eq!(count(&format!("SELECT COUNT(*) FROM {tasks}")).await, rows);
                     assert_eq!(count(&format!("SELECT COUNT(*) FROM {factory}")).await, rows);
@@ -1459,13 +1474,21 @@ mod tests {
             assert_eq!(count("SELECT MAX(id) FROM task_main_repairs").await, 5);
 
             // Without the Factory tables the migration still creates the Tasks tables, empty.
-            for table in ["task_main_repairs", "task_pull_state", "factory_main_repairs", "factory_pull_state"] {
+            for table in [
+                "task_first_ci",
+                "task_main_repairs",
+                "task_pull_state",
+                "factory_first_ci",
+                "factory_main_repairs",
+                "factory_pull_state",
+            ] {
                 run(&format!("DROP TABLE {table}")).await;
             }
             run(&format!("DELETE FROM migrations WHERE migration = '{COPY}'")).await;
             migrate().await.unwrap();
             assert_eq!(count("SELECT COUNT(*) FROM task_pull_state").await, 0);
             assert_eq!(count("SELECT COUNT(*) FROM task_main_repairs").await, 0);
+            assert_eq!(count("SELECT COUNT(*) FROM task_first_ci").await, 0);
         }));
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -548,6 +548,15 @@ jobs:
       - name: Parse every Swift file
         run: find Conn ConnTests ConnUITests ConnCore -name '*.swift' -print0 | xargs -0 xcrun swiftc -parse -swift-version 6
 
+      # Conn/ThreadLink.swift needs only Foundation: build it with a small driver for this Mac and
+      # run the orbit://, conn:// and t3-thread://v2 cases and the malformed links it refuses.
+      - name: Thread link parser
+        run: |
+          set -euo pipefail
+          out="$(mktemp -d)"
+          xcrun swiftc -swift-version 6 Conn/ThreadLink.swift scripts/thread_link_check/main.swift -o "$out/thread-link-check"
+          "$out/thread-link-check"
+
       - name: Reuse warm self-hosted check target
         if: ${{ !inputs.cold && runner.environment == 'self-hosted' && (github.event_name == 'workflow_dispatch' || inputs.rust_changed) }}
         working-directory: .
@@ -658,7 +667,7 @@ jobs:
           | Check | Result |
           | --- | --- |
           | Linux: project references, regenerated UniFFI bindings equal ConnCore/Generated | $BINDINGS |
-          | macOS (hosted xcode-27 or opted-in orbit-nick): Swift parse, conn-ffi iOS builds and ConnCore.xcframework, iOS SDK typecheck of the bindings and the DesignKit-free app files | $APPLE |
+          | macOS (hosted xcode-27 or opted-in orbit-nick): Swift parse, thread link parser, conn-ffi iOS builds and ConnCore.xcframework, iOS SDK typecheck of the bindings and the DesignKit-free app files | $APPLE |
 
           **Not proved here.** DesignKit is private and never reaches pull request CI, so this run
           does not build, link or sign the Conn app, typecheck the files that import DesignKit, or

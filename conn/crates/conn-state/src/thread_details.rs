@@ -19,11 +19,12 @@ use crate::{
     subagent_settled,
 };
 
-/// The `conn://thread/<environmentId>/<threadId>` link "Copy thread link" writes. The ids go in
-/// as written, as the Conn Server writes them in its own links.
+/// The `orbit://thread/<environmentId>/<threadId>` link "Copy thread link" writes. The ids go in
+/// as written, as the Conn Server writes them in its own links. Readers keep accepting the older
+/// `conn://thread/…` and `t3-thread://v2/…` forms.
 #[must_use]
 pub fn format_thread_link(environment_id: &str, thread_id: &str) -> String {
-    format!("conn://thread/{environment_id}/{thread_id}")
+    format!("orbit://thread/{environment_id}/{thread_id}")
 }
 
 /// An open thread's own record without a shell row, paired with the active provider thread's
@@ -1027,6 +1028,16 @@ mod tests {
     use super::*;
     use crate::SubagentRecord;
     use crate::test_threads::thread;
+
+    /// "Copy thread link" writes the Orbit form with both ids as written.
+    #[test]
+    fn format_thread_link_writes_the_orbit_thread_link() {
+        assert_eq!(
+            format_thread_link("env-1", "thread-2"),
+            "orbit://thread/env-1/thread-2"
+        );
+        assert!(!format_thread_link("env-1", "thread-2").starts_with("conn://"));
+    }
 
     /// A parent lists the delegated tasks the shell holds, beyond the recent slice of its
     /// timeline; another thread's task is not its own.

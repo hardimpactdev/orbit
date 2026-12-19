@@ -14,11 +14,13 @@ import {
   failedListReadEffect,
   failedReadEffect,
   publishListRead,
+  readTaskDetail,
   readTaskList,
 } from "../src/lib/loading";
 import { decodeTasksPage } from "../src/lib/omega";
 import { buildTasksTools } from "../src/lib/tools";
 import type { TaskDetail, TaskInsights, TaskSummary } from "../src/types";
+import { hubTaskFixture } from "./hubFixtures";
 
 const project = { id: 7, slug: "demo", name: "Demo" };
 const row = (id: number, extra: Record<string, unknown> = {}) => ({ id, title: `Task ${id}`, status: "running", project, ...extra });
@@ -40,7 +42,7 @@ describe("subtask and timestamp decoding", () => {
     expect(detail.subtasks[1]!.deliverables).toEqual([]);
   });
 
-  test("subtasks off the contract fail the detail like try_decode_task_detail; unknown states read as unknown", () => {
+  test("subtasks off the contract fail the detail like try_decode_task_detail; unknown states stay named as unknown", () => {
     expect(normalizeTaskDetail({ data: row(1, { subtasks: [{ id: 11, position: 1, status: "todo" }] }) })).toBeNull();
     expect(
       normalizeTaskDetail({
@@ -55,8 +57,8 @@ describe("subtask and timestamp decoding", () => {
         ],
       }),
     })!;
-    expect(detail.subtasks.map((s) => [s.id, s.status, s.attention])).toEqual([
-      [12, "unknown", null],
+    expect(detail.subtasks.map((s) => [s.id, s.status, s.attention?.kind ?? null])).toEqual([
+      [12, "running", "unknown"],
       [11, "unknown", null],
     ]);
   });
@@ -397,5 +399,120 @@ describe("permanent board errors close the open task", () => {
       clearTasks: false,
       clearOpenTask: false,
     });
+  });
+});
+
+describe("Hub task state in the detail view; opening a task wakes nothing", () => {
+  const props = (detail: TaskDetail): TaskDetailViewProps => ({
+    navigation: { taskId: detail.id, subtaskId: null, tab: "brief" },
+    detail,
+    error: null,
+    listTitle: null,
+    liveStatus: "live",
+    notice: null,
+    expandedSubtasks: new Set(),
+    onBack: () => {},
+    onRetry: () => {},
+    onOpenSubtask: () => {},
+    onSetTab: () => {},
+    onToggleSubtask: () => {},
+    onOpenPullRequest: () => {},
+    onOpenAgent: () => {},
+  });
+
+  test("opening a sleeping task only reads: GET task, agents and the Instance inventory", async () => {
+    const paths: string[] = [];
+    const result = await readTaskDetail(async (path) => {
+      paths.push(path);
+      if (path === "/tasks/508") return { status: 200, body: { data: hubTaskFixture }, error: null, code: null };
+      if (path.startsWith("/instances")) {
+        return { status: 200, body: { data: [{ id: 3482, name: "task-508", node: "beast", status: "active", power: "awake" }] }, error: null, code: null };
+      }
+      return { status: 200, body: { data: [] }, error: null, code: null };
+    }, 508);
+    expect(paths).toEqual(["/tasks/508", "/tasks/508/agents", "/instances?limit=200&project=demo"]);
+    expect(paths.some((p) => /wake|start|:/.test(p))).toBe(false);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    // Hub says asleep; the inventory's "awake" is descriptive only and does not override it.
+    expect(result.detail.hub?.power).toBe("asleep");
+    expect(result.detail.workspace).toMatchObject({ name: "task-508", power_state: null, status: "" });
+  });
+
+  test("a failed or unexpected detail read is an error, not a partial task", async () => {
+    const failed = await readTaskDetail(async () => ({ status: 403, body: null, error: "denied", code: "access" }), 1);
+    expect(failed).toEqual({ ok: false, error: { message: "denied", status: 403, code: "access" } });
+    const odd = await readTaskDetail(async () => ({ status: 200, body: { nope: 1 }, error: null, code: null }), 1);
+    expect(odd.ok).toBe(false);
+    const thrown = await readTaskDetail(async () => {
+      throw new Error("offline");
+    }, 1);
+    expect(thrown.ok).toBe(false);
+  });
+
+  test("renders blockers, attention reason and since, and Hub evidence without lifecycle buttons", () => {
+    const detail = normalizeTaskDetail({ data: hubTaskFixture })!;
+    const html = renderToStaticMarkup(<TaskDetailView {...props(detail)} />);
+    expect(html).toContain("Blocked: review limit reached");
+    expect(html).toContain('data-attention="blocked"');
+    expect(html).toContain("Review limit reached: Changes requested three times");
+    expect(html).toContain('data-blocker="admission"');
+    expect(html).toContain("Merge refused: required check lint is failing");
+    expect(html).toContain('data-blocker="readiness"');
+    expect(html).toContain("Not ready: The brief has no Problem section.");
+    expect(html).toContain('data-blocker="start_waiting"');
+    expect(html).toContain("Power asleep · Setup ready · Station unavailable");
+    expect(html).toContain(">Asleep<");
+    // Without an action host the view stays read-only, even where Hub offers wake, start and
+    // cancel; tests/actions.test.tsx covers the offered actions.
+    expect(html).not.toMatch(/<button[^>]*>[^<]*(Wake|Start|Cancel|Complete)/);
+  });
+
+  test("every instance state, unknown evidence and missing evidence read plainly", () => {
+    const states: Record<string, string> = {
+      unassigned: "No workspace yet",
+      creating: "Creating",
+      asleep: "Asleep",
+      waking: "Waking",
+      awake: "Awake",
+      failed: "Setup failed",
+      removing: "Removing",
+      missing: "Missing",
+      unknown: "Unknown",
+    };
+    for (const [instance_state, text] of Object.entries(states)) {
+      const detail = normalizeTaskDetail({ data: { ...hubTaskFixture, hub: { ...hubTaskFixture.hub, instance_state } } })!;
+      expect([instance_state, renderToStaticMarkup(<TaskDetailView {...props(detail)} />).includes(`>${text}<`)]).toEqual([instance_state, true]);
+    }
+    const odd = normalizeTaskDetail({
+      data: { ...hubTaskFixture, hub: { ...hubTaskFixture.hub, power: "hibernating", instance_state: "migrating" } },
+    })!;
+    const oddHtml = renderToStaticMarkup(<TaskDetailView {...props(odd)} />);
+    expect(oddHtml).toContain("Power unknown · Setup ready");
+    expect(oddHtml).toContain("Unrecognized: power “hibernating”, instance state “migrating”");
+    // An older Gateway sends no `hub`: no evidence row, and the workspace says so.
+    const none = normalizeTaskDetail({ data: { ...hubTaskFixture, hub: undefined } })!;
+    const noneHtml = renderToStaticMarkup(<TaskDetailView {...props(none)} />);
+    expect(noneHtml).not.toContain("Hub instance evidence");
+    expect(noneHtml).toContain("Not reported");
+  });
+
+  test("a sleeping or off task opens without waking: the off states render read-only", () => {
+    for (const power of ["asleep", "unknown"]) {
+      const detail = normalizeTaskDetail({
+        data: {
+          ...hubTaskFixture,
+          attention: null,
+          last_admission_refusal: null,
+          todo_readiness: null,
+          start_waiting: null,
+          hub: { power, setup: power === "asleep" ? "ready" : "not_ready", station: "unavailable", instance_state: power === "asleep" ? "asleep" : "removing", instance_id: 3482, available_actions: ["wake"] },
+        },
+      })!;
+      const html = renderToStaticMarkup(<TaskDetailView {...props(detail)} />);
+      expect(html).toContain(`Power ${power}`);
+      expect(html).not.toContain('aria-label="Blockers"');
+      expect(html).not.toMatch(/<button[^>]*>[^<]*Wake/);
+    }
   });
 });

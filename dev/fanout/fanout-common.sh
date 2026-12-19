@@ -732,6 +732,15 @@ base_limits() { # base_limits <ct>
 # One line per inner node: online, agent, roles. Fails when a node is offline or a role is not active.
 fleet_check() { cx "$1" "$FLEET_TOOL" check; }
 
+# Running-binary attestation (fanout-fleet.py attest --json): the SHA-256 of /proc/<MainPID>/exe of orbit-gateway.service and
+# of each inner node's orbit-agent.service against the staged builds. Prints the evidence JSON. Exits 0 when every process
+# runs its staged binary, 10 when one runs a stale binary, 12 when the evidence is unobservable (MainPID 0 and the like).
+fleet_attest() { # fleet_attest <ct> [node...]
+  local ct=$1; shift
+  tooling_push "$ct" >&2
+  cx "$ct" "$FLEET_TOOL" attest --json "$@"
+}
+
 # The inner guests' Instance pools (inner-setup.sh): custom volumes on the inner pool, outside the guests' root disks, so a
 # guest snapshot does not hold them. Each gets its own `base` snapshot beside the guests', or a reset leaves the containers
 # of the last proof on the pool while the restored Gateway and Incus have forgotten them.

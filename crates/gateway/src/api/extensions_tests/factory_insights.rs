@@ -1,4 +1,4 @@
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Datelike, TimeDelta, Utc};
 use orbit_extension::{Host, task_insights::TaskInsights};
 
 use super::*;
@@ -163,6 +163,38 @@ async fn fixup(task: i64, subtask: i64) {
         .unwrap();
 }
 
+/// The first conclusive CI result on `task`'s pull request.
+async fn first_ci(task: i64, project: i64, outcome: &str) {
+    db::sql(
+        "INSERT INTO task_first_ci (task_id, project_id, pull_request, head_sha, outcome, recorded_at)
+         VALUES (?1, ?2, 1, 'head', ?3, ?4)",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(project)
+    .bind(outcome)
+    .bind(db::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+}
+
+/// A succeeded operator `command` on `task` at `at`, as the Activity log records it.
+async fn operator(task: i64, command: &str, at: DateTime<Utc>) {
+    db::sql(
+        "INSERT INTO activities (request_id, command, method, path, status, http_status, target_type, target_id,
+                                 created_at)
+         VALUES ('r', ?2, 'POST', '/api/v1/tasks/' || ?1, 'succeeded', 202, 'task', CAST(?1 AS TEXT), ?3)",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(command)
+    .bind(db::ts(at))
+    .statement()
+    .await
+    .unwrap();
+}
+
 async fn report(s: &TestState, query: &str) -> Value {
     let (status, body) = call(s, Method::GET, &format!("{PATH}?{query}"), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -173,7 +205,7 @@ fn empty_summary() -> Value {
     json!({
         "tasks": 0, "completed": 0, "merged": 0, "tokens": null, "tokens_per_merged_pr": null,
         "lead_time_ms": null, "delivery_time_ms": null, "deploy_wait_ms": null, "pr_merge_wait_ms": null,
-        "pr_first_pass": null, "wasted_share": null, "review_rounds": null
+        "pr_first_pass": null, "wasted_share": null, "review_rounds": null, "touchless_share": null
     })
 }
 
@@ -242,19 +274,23 @@ async fn factory_insights_report_conn_tiles_trends_and_breakdowns(app: Applicati
     // Every current task ends two hours ago, which always falls in the current 24h, 7d and 30d windows.
     let end = now - TimeDelta::hours(2);
     let at = |seconds| end + TimeDelta::seconds(seconds);
-    // Merged on the first pass: two reviewed subtasks with three verdicts, a PR opened a minute before the merge.
+    // Merged on the first pass with nothing touching it: two reviewed subtasks with three verdicts, a PR opened a
+    // minute before the merge, and green first CI.
     let first = task(
         alpha,
         None,
         "completed",
         Some(at(-90)),
         Some(end),
-        Some(at(10)),
+        Some(end),
         None,
     )
     .await;
-    ready(first, at(-100)).await;
-    published(first, 1, at(-50)).await;
+    ready(first, at(-110)).await;
+    published(first, 1, at(-60)).await;
+    first_ci(first, alpha, "passed").await;
+    // Before it was ready, an operator verb does not touch it.
+    operator(first, "task:start", at(-120)).await;
     let (one, two) = (
         task(
             alpha,
@@ -303,7 +339,8 @@ async fn factory_insights_report_conn_tiles_trends_and_breakdowns(app: Applicati
         ],
     )
     .await;
-    // Merged after a feedback fixup, with no publication time.
+    // Merged after a feedback fixup whose agent's tokens went to waste, with no publication time, and touched by an
+    // operator once it was ready.
     let fixed = task(
         alpha,
         None,
@@ -326,6 +363,8 @@ async fn factory_insights_report_conn_tiles_trends_and_breakdowns(app: Applicati
     )
     .await;
     fixup(fixed, fix).await;
+    first_ci(fixed, alpha, "passed").await;
+    operator(fixed, "task:request-changes", at(-200)).await;
     agent(
         fixed,
         fixed,
@@ -334,8 +373,16 @@ async fn factory_insights_report_conn_tiles_trends_and_breakdowns(app: Applicati
         Usage::Complete(2000),
     )
     .await;
+    agent(
+        fixed,
+        fix,
+        "implementer",
+        "claude-opus-5-5",
+        Usage::Complete(400),
+    )
+    .await;
     receipts(fixed, &[(fixed, "review", end)]).await;
-    // Failed: every token is wasted.
+    // Failed: every token is wasted. Its attention flag closed when it ended.
     let failed = task(
         alpha,
         None,
@@ -394,6 +441,30 @@ async fn factory_insights_report_conn_tiles_trends_and_breakdowns(app: Applicati
         Some("turn_failed"),
     )
     .await;
+    // Open and stuck on red CI: no row, only in the open snapshot.
+    let red = task(
+        alpha,
+        None,
+        "waiting_for_review",
+        Some(at(-60)),
+        None,
+        None,
+        Some("check_failed"),
+    )
+    .await;
+    published(red, 3, at(-50)).await;
+    db::sql(
+        "INSERT INTO task_pull_state (project_id, pull_request, failed_sha, failed_check, failed_at)
+         VALUES (?1, 3, 'head', 'test', ?2)",
+    )
+    .unwrap()
+    .bind(alpha)
+    .bind(db::ts(at(-40)))
+    .statement()
+    .await
+    .unwrap();
+    // In the backlog: not open work yet.
+    task(alpha, None, "backlog", Some(at(-60)), None, None, None).await;
     // The period before: thirty hours ago.
     let before = now - TimeDelta::hours(30);
     let earlier = task(
@@ -407,6 +478,7 @@ async fn factory_insights_report_conn_tiles_trends_and_breakdowns(app: Applicati
     )
     .await;
     ready(earlier, before - TimeDelta::seconds(200)).await;
+    first_ci(earlier, alpha, "passed").await;
     agent(
         earlier,
         earlier,
@@ -451,17 +523,20 @@ async fn factory_insights_report_conn_tiles_trends_and_breakdowns(app: Applicati
     assert_eq!(to - from, TimeDelta::days(1));
     assert!(to > now && to - now <= TimeDelta::hours(1), "{to}");
     assert_eq!(data["from"], hour(from));
-    // Tokens: 1000 + 500 + 2000 + 600 complete tokens; the open task's partial usage is unknown.
+    // Tokens: 1000 + 500 + 2000 + 400 + 600 complete tokens; the open task's partial usage is unknown. Waste: the
+    // failed task's 600 and the fixup agent's 400. First pass: the fixup is rework, and the open merge has no CI
+    // result. Touchless: of the two ready tasks, the one an operator touched after it was ready is not.
     assert_eq!(
         data["current"],
         json!({
-            "tasks": 6, "completed": 3, "merged": 3, "tokens": 4100,
-            "tokens_per_merged_pr": 2050,
+            "tasks": 6, "completed": 3, "merged": 3, "tokens": 4500,
+            "tokens_per_merged_pr": 2250,
             "lead_time_ms": 110_000, "delivery_time_ms": null, "deploy_wait_ms": null,
             "pr_merge_wait_ms": 60_000,
-            "pr_first_pass": 2.0 / 3.0,
-            "wasted_share": 600.0 / 4100.0,
-            "review_rounds": 4.0 / 3.0
+            "pr_first_pass": 0.5,
+            "wasted_share": 1000.0 / 4500.0,
+            "review_rounds": 4.0 / 3.0,
+            "touchless_share": 0.5
         })
     );
     assert_eq!(
@@ -469,19 +544,53 @@ async fn factory_insights_report_conn_tiles_trends_and_breakdowns(app: Applicati
         json!({
             "tasks": 1, "completed": 1, "merged": 1, "tokens": 800, "tokens_per_merged_pr": 800,
             "lead_time_ms": 200_000, "delivery_time_ms": null, "deploy_wait_ms": null,
-            "pr_merge_wait_ms": null, "pr_first_pass": 1.0, "wasted_share": 0.0, "review_rounds": null
+            "pr_merge_wait_ms": null, "pr_first_pass": 1.0, "wasted_share": 0.0, "review_rounds": null,
+            "touchless_share": 1.0
         })
     );
     assert_eq!(
         data["breakdowns"]["model"],
         json!([
             {"key": "", "label": "Unknown", "tasks": 2, "completed": 1, "merged": 0, "tokens_per_merged_pr": null,
-             "lead_time_ms": null, "yield": 0.0},
+             "lead_time_ms": null, "yield": 0.0, "touchless_share": null},
             {"key": "claude-opus-5-5", "label": "claude-opus-5-5", "tasks": 1, "completed": 1, "merged": 1,
-             "tokens_per_merged_pr": 2000, "lead_time_ms": 300_000, "yield": 1.0},
+             "tokens_per_merged_pr": 2400, "lead_time_ms": 300_000, "yield": 1.0, "touchless_share": 0.0},
             {"key": "gpt-6.2-sol", "label": "gpt-6.2-sol", "tasks": 3, "completed": 1, "merged": 2,
-             "tokens_per_merged_pr": 2100, "lead_time_ms": 110_000, "yield": 2.0 / 3.0}
+             "tokens_per_merged_pr": 2100, "lead_time_ms": 110_000, "yield": 2.0 / 3.0, "touchless_share": 1.0}
         ])
+    );
+    // Open now: the merged task still waiting and the red one; the backlog and ended tasks are not.
+    let open = &data["open"];
+    assert_eq!(open["total"], 2);
+    assert_eq!(open["by_status"], json!({"waiting_for_review": 2}));
+    assert_eq!(open["stuck_count"], 1);
+    assert_eq!(open["stuck_by_reason"], json!({"check_failed": 1}));
+    let age = open["median_age_ms_by_status"]["waiting_for_review"]
+        .as_i64()
+        .unwrap();
+    assert!((7_260_000..7_260_000 + 600_000).contains(&age), "{age}");
+    let oldest = &open["oldest_red_pr"];
+    assert_eq!(
+        (
+            &oldest["task_id"],
+            &oldest["project_id"],
+            &oldest["pull_request"],
+            &oldest["failed_check"]
+        ),
+        (&json!(red), &json!(alpha), &json!(3), &json!("test"))
+    );
+    assert_eq!(oldest["failed_at"], db::ts(at(-40)));
+    let age = oldest["age_ms"].as_i64().unwrap();
+    assert!((7_240_000..7_240_000 + 600_000).contains(&age), "{age}");
+    // Flags raised in the window: only the open red task's is still active; the failed and the cancelled task's
+    // closed when they ended.
+    assert_eq!(
+        data["attention_causes"],
+        json!({
+            "active": {"check_failed": 1},
+            "cleared": {"check_failed": 1, "turn_failed": 1},
+            "total": {"check_failed": 2, "turn_failed": 1}
+        })
     );
     let hourly = &data["hourly"];
     assert_eq!(hourly.as_array().unwrap().len(), 24);
@@ -492,12 +601,12 @@ async fn factory_insights_report_conn_tiles_trends_and_breakdowns(app: Applicati
     assert_eq!(found, &current);
     assert_eq!(others, 0);
     assert_eq!(data["daily"], json!([]));
+    // Whole weeks from Monday 00:00 UTC, the current one last.
     let weekly = data["weekly"].as_array().unwrap();
     assert_eq!(weekly.len(), 12);
-    assert_eq!(
-        weekly[0]["week_start"],
-        day(now + TimeDelta::days(1) - TimeDelta::weeks(12))
-    );
+    let monday = now - TimeDelta::days(i64::from(now.weekday().num_days_from_monday()));
+    assert_eq!(weekly[11]["week_start"], day(monday));
+    assert_eq!(weekly[0]["week_start"], day(monday - TimeDelta::weeks(11)));
     assert_eq!(
         weekly
             .iter()
@@ -519,12 +628,32 @@ async fn factory_insights_report_conn_tiles_trends_and_breakdowns(app: Applicati
         data["projects"][0]["throughput"],
         json!({"completed": 3, "failed": 1, "merged": 3})
     );
-    // The cancelled task neither completed, failed nor merged, so beta has no Project row.
-    assert_eq!(data["projects"].as_array().unwrap().len(), 1);
+    // Every flag raised in the window, open or cleared, is a cause.
+    assert_eq!(
+        data["projects"][0]["failure_causes"],
+        json!({"check_failed": 2})
+    );
+    // The cancelled task neither completed, failed nor merged; beta's row holds only its flag.
+    assert_eq!(
+        data["projects"][1],
+        json!({
+            "project_id": beta,
+            "throughput": {"completed": 0, "failed": 0, "merged": 0},
+            "cycle_time_seconds": {"samples": 0, "p50": null, "p90": null, "p95": null},
+            "review_rounds": 0,
+            "failure_causes": {"turn_failed": 1}
+        })
+    );
 
+    // Ages run to the moment of each read, so only the rest of the report repeats.
+    let timeless = |mut data: Value| {
+        data["open"]["median_age_ms_by_status"] = Value::Null;
+        data["open"]["oldest_red_pr"]["age_ms"] = Value::Null;
+        data
+    };
     let (mcp, is_error) = tool(&s, TOOL, json!({"period": "24h"})).await;
     assert!(!is_error, "{mcp}");
-    assert_eq!(mcp["data"], data);
+    assert_eq!(timeless(mcp["data"].clone()), timeless(data.clone()));
 
     let beta_only = report(&s, &format!("period=24h&project_id={beta}")).await;
     let mut cancelled = empty_summary();
@@ -532,6 +661,12 @@ async fn factory_insights_report_conn_tiles_trends_and_breakdowns(app: Applicati
     assert_eq!(beta_only["current"], cancelled);
     assert_eq!(beta_only["previous"], empty_summary());
     assert_eq!(beta_only["breakdowns"]["model"][0]["label"], "Unknown");
+    assert_eq!(beta_only["open"]["total"], 0);
+    assert_eq!(beta_only["open"]["oldest_red_pr"], Value::Null);
+    assert_eq!(
+        beta_only["attention_causes"]["total"],
+        json!({"turn_failed": 1})
+    );
 
     let week = report(&s, "period=7d").await;
     assert_eq!(week["period"], "7d");
@@ -674,7 +809,7 @@ async fn factory_insights_typed_summary_keeps_its_project_contract(app: Applicat
                 "throughput": {"completed": 3, "failed": 3, "merged": 2},
                 "cycle_time_seconds": {"samples": 3, "p50": 30.0, "p90": 40.0, "p95": 40.0},
                 "review_rounds": 2,
-                "failure_causes": {"check_failed": 2, "unknown": 1}
+                "failure_causes": {"check_failed": 2, "turn_failed": 1}
             },
             {
                 "project_id": beta,
@@ -687,10 +822,134 @@ async fn factory_insights_typed_summary_keeps_its_project_contract(app: Applicat
     );
     assert!(
         insights
-            .summary(&*host, Some(beta), end - TimeDelta::days(1)..end)
+            .summary(
+                &*host,
+                Some(beta),
+                end - TimeDelta::days(1)..end - TimeDelta::hours(1)
+            )
             .await
             .unwrap()
             .is_empty()
+    );
+}
+
+/// An Instance of `project` on node `n`, by `name` and `kind`, deploying automatically or not.
+async fn instance(project: i64, name: &str, kind: &str, auto_deploy: i64) {
+    db::sql(
+        "INSERT INTO instances (project_id, node, name, status, kind, auto_deploy, created_at, updated_at)
+         VALUES (?1, 'n', ?2, 'active', ?3, ?4, 't', 't')",
+    )
+    .unwrap()
+    .bind(project)
+    .bind(name)
+    .bind(kind)
+    .bind(auto_deploy)
+    .statement()
+    .await
+    .unwrap();
+}
+
+/// A Conn conversation `agent` ran, with `tokens` complete tokens.
+async fn conversation(agent: i64, thread: &str, tokens: u64) {
+    db::sql(
+        "INSERT INTO task_agent_conversations (agent_id, environment_id, conversation_id, provider, model, usage)
+         VALUES (?1, 'env', ?2, 'codex', 'm', ?3)",
+    )
+    .unwrap()
+    .bind(agent)
+    .bind(thread)
+    .bind(usage_json(tokens, 0))
+    .statement()
+    .await
+    .unwrap();
+}
+
+/// `task:insights` for `project` over the last 24 hours.
+async fn current(s: &TestState, project: i64) -> Value {
+    report(s, &format!("period=24h&project_id={project}")).await["current"].clone()
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn factory_insights_wait_for_automatic_deploys_and_count_each_conversation_once(
+    app: Application,
+) {
+    let s = state(&app).await;
+    enable_factory(&s).await;
+    let now = Utc::now();
+    crate::db::insert_node("n", "ssh.example.com", &[], now)
+        .await
+        .unwrap();
+    let end = now - TimeDelta::hours(2);
+    // A tracked task ready a minute before its merge two hours ago, with no merge commit recorded.
+    let merged = async |project: i64| {
+        let id = task(
+            project,
+            None,
+            "completed",
+            Some(end - TimeDelta::seconds(90)),
+            Some(end),
+            Some(end),
+            None,
+        )
+        .await;
+        ready(id, end - TimeDelta::seconds(60)).await;
+        id
+    };
+
+    // A manual production Instance is what serves, so the automatic default deploys nothing that counts: judged now.
+    let manual = project(&s, "manual-production").await;
+    instance(manual, "production", "production", 0).await;
+    instance(manual, "default", "development", 1).await;
+    merged(manual).await;
+    assert_eq!(current(&s, manual).await["touchless_share"], 1.0);
+    // An automatic production Instance, or an automatic default with no production one, deploys every merge: a merge
+    // waits for its verified deploy, even with no merge commit to verify it by.
+    let production = project(&s, "auto-production").await;
+    instance(production, "production", "production", 1).await;
+    let waiting = merged(production).await;
+    assert_eq!(
+        current(&s, production).await["touchless_share"],
+        Value::Null
+    );
+    db::sql("UPDATE tasks SET deployed_at = ?2, deploy_outcome = 'verified' WHERE id = ?1")
+        .unwrap()
+        .bind(waiting)
+        .bind(db::ts(end + TimeDelta::seconds(30)))
+        .statement()
+        .await
+        .unwrap();
+    let verified = current(&s, production).await;
+    assert_eq!(
+        (&verified["touchless_share"], &verified["deploy_wait_ms"]),
+        (&json!(1.0), &json!(30_000))
+    );
+    let default = project(&s, "auto-default").await;
+    instance(default, "default", "development", 1).await;
+    let failed = merged(default).await;
+    assert_eq!(current(&s, default).await["touchless_share"], Value::Null);
+    db::sql("UPDATE tasks SET deploy_outcome = 'failed' WHERE id = ?1")
+        .unwrap()
+        .bind(failed)
+        .statement()
+        .await
+        .unwrap();
+    assert_eq!(current(&s, default).await["touchless_share"], 0.0);
+
+    // No Instance: judged at once. An operator verb in the very millisecond the task became ready touches it.
+    let plain = project(&s, "plain").await;
+    let untouched = merged(plain).await;
+    let touched = merged(plain).await;
+    operator(touched, "task:wake", end - TimeDelta::seconds(60)).await;
+    // A reviewer replaced in a new conversation keeps both conversations' tokens, each once; its own row holds only
+    // the current one's. An agent with no kept conversation counts its row's usage.
+    let reviewer = agent(untouched, untouched, "reviewer", "m", Usage::Complete(300)).await;
+    conversation(reviewer, "first", 500).await;
+    conversation(reviewer, "second", 300).await;
+    agent(touched, touched, "implementer", "m", Usage::Complete(200)).await;
+    let numbers = current(&s, plain).await;
+    assert_eq!(
+        (&numbers["touchless_share"], &numbers["tokens"]),
+        (&json!(0.5), &json!(1000))
     );
 }
 
