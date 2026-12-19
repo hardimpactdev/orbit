@@ -122,3 +122,85 @@ struct ProjectFaviconView: View {
         }
     }
 }
+
+// MARK: - Hub Project icon edits (ProjectIconEditor.swift)
+
+extension FfiOrbitProjectIconColor {
+    init(_ tone: ProjectIconTone) {
+        self = switch tone {
+        case .gray: .gray
+        case .red: .red
+        case .orange: .orange
+        case .amber: .amber
+        case .yellow: .yellow
+        case .lime: .lime
+        case .green: .green
+        case .emerald: .emerald
+        case .teal: .teal
+        case .cyan: .cyan
+        case .sky: .sky
+        case .blue: .blue
+        case .indigo: .indigo
+        case .violet: .violet
+        case .purple: .purple
+        case .fuchsia: .fuchsia
+        case .pink: .pink
+        case .rose: .rose
+        }
+    }
+}
+
+extension ProjectIconChoice {
+    init(_ icon: FfiOrbitProjectIcon) {
+        self = switch icon {
+        case let .lucide(name, color): .lucide(name: name, tone: ProjectIconTone(color))
+        case let .emoji(emoji): .emoji(emoji)
+        case let .monogram(text, color): .monogram(text, tone: ProjectIconTone(color))
+        }
+    }
+
+    /// The icon as conn-ffi writes it.
+    var ffi: FfiOrbitProjectIcon {
+        switch self {
+        case let .lucide(name, tone): .lucide(name: name, color: FfiOrbitProjectIconColor(tone))
+        case let .emoji(emoji): .emoji(emoji: emoji)
+        case let .monogram(text, tone): .monogram(text: text, color: FfiOrbitProjectIconColor(tone))
+        }
+    }
+}
+
+extension ProjectIconTarget {
+    init(_ project: FfiOrbitSyncProject) {
+        self.init(
+            slug: project.slug, name: project.name, icon: project.icon.map(ProjectIconChoice.init),
+            revision: project.iconRevision)
+    }
+
+    /// The face the Project falls back to with no icon: the shared monogram of its name.
+    var defaultIdentity: ProjectIdentity {
+        ProjectIdentity(
+            label: ProjectIconStyle.label(name, slug),
+            icon: ProjectIconGlyph(orbitProjectIconFace(name: name, slug: slug, icon: nil)))
+    }
+
+    /// How the editor's draft looks once saved, by the shared rules.
+    func identity(_ icon: ProjectIconChoice?) -> ProjectIdentity {
+        ProjectIdentity(
+            label: ProjectIconStyle.label(name, slug),
+            icon: ProjectIconGlyph(orbitProjectIconFace(name: name, slug: slug, icon: icon?.ffi)))
+    }
+}
+
+extension ProjectIconEditorModel {
+    /// An editor for `target` whose draft starts from the tone and letters the shared rules give
+    /// the Project's name, so a first edit starts from its default face.
+    convenience init(_ target: ProjectIconTarget, writer: any ProjectIconWriting) {
+        var tone = ProjectIconTone.blue
+        var letters = ""
+        if case let .monogram(text, color) = orbitProjectIconFace(name: target.name, slug: target.slug, icon: nil) {
+            tone = ProjectIconTone(color)
+            letters = text
+        }
+        self.init(target, writer: writer, fallbackTone: tone, fallbackMonogram: letters)
+    }
+}

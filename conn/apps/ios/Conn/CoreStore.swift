@@ -723,6 +723,73 @@ final class CoreStore {
         }
     }
 
+    // MARK: - Hub Project icon edits
+
+    /// Moves on at each sign-out and account or server switch, so an icon editor opened before
+    /// closes and its write's answer is dropped (`ProjectIconEditorModel`).
+    private(set) var projectIconScope: UInt64 = 0
+    @ObservationIgnored private var iconWriteScope = ProjectIconWriteScope()
+
+    private func endProjectIconEdits() {
+        iconWriteScope.invalidate()
+        projectIconScope = iconWriteScope.epoch
+    }
+
+    /// The Hub Project `slug` as an icon edit names it: its icon and the `icon_revision` the
+    /// session's live `project-sync` read confirmed. `nil` for a Station-only filing, while only
+    /// the cache is shown, or with no confirmed account: the edit action is then not offered,
+    /// never sent with a guessed revision.
+    func editableProjectIcon(slug: String) -> ProjectIconTarget? {
+        guard !slug.isEmpty, let session else { return nil }
+        _ = shell // a new projection reaches the shell: read again then
+        return session.editableProjectIcons().first { $0.slug == slug }.map(ProjectIconTarget.init)
+    }
+
+    /// Reads the Hub's Project identity now and returns once the read (and any queued after it)
+    /// finished.
+    private func refreshProjectIdentityAndWait() async {
+        refreshProjectIdentity()
+        while let task = projectIdentityTask { await task.value }
+    }
+
+    /// Hands a confirmed failure's text to the editor.
+    private static func iconWriteMessage(_ error: Error) -> String {
+        if case let FfiError.Orbit(_, reason) = error, reason == .unreachable {
+            return "Orbit can't be reached. Try again when you're back online."
+        }
+        return connectionMessage(error)
+    }
+
+    /// Sets or clears (`icon` `nil`, an explicit `null`) Project `slug`'s Hub icon through the
+    /// session's confirmed Hub and account (conn-ffi `ConnSession.writeProjectIcon`),
+    /// compare-and-set on `expectedRevision`. Every answer is followed by a read of the Hub's
+    /// Project identity, so each `ProjectFaviconView` shows what the Hub holds; nothing is applied
+    /// locally. A conflict is returned, never resent. An answer that lands after a sign-out or an
+    /// account or server switch is `.superseded`.
+    func writeProjectIcon(slug: String, icon: ProjectIconChoice?, expectedRevision: Int64) async -> ProjectIconSaveResult {
+        let scope = iconWriteScope.epoch
+        guard let session else { return .superseded }
+        let result: ProjectIconSaveResult
+        do {
+            switch try await session.writeProjectIcon(slug: slug, icon: icon?.ffi, expectedIconRevision: expectedRevision) {
+            case let .written(icon, revision):
+                result = .written(icon.map(ProjectIconChoice.init), revision: revision)
+            case let .conflict(currentRevision):
+                result = .conflict(currentRevision: currentRevision)
+            case .superseded:
+                result = .superseded
+            }
+        } catch {
+            result = .failed(Self.iconWriteMessage(error))
+        }
+        guard scope == iconWriteScope.epoch, result != .superseded else { return .superseded }
+        await refreshProjectIdentityAndWait()
+        guard scope == iconWriteScope.epoch else { return .superseded }
+        return result
+    }
+
+    // MARK: - Session
+
     func connectThroughOrbit() {
         lastError = nil
         session?.connectPrimaryAgent()
@@ -1268,6 +1335,7 @@ final class CoreStore {
         // answer confirms an account again.
         session?.signOut()
         projectIdentityConnection = nil
+        endProjectIconEdits()
         lastError = nil
     }
 
@@ -1397,6 +1465,7 @@ final class CoreStore {
             // draw. The next refresh confirms the new scope and shows only its cache.
             session?.resetProjectIdentity()
             projectIdentityConnection = nil
+            endProjectIconEdits()
             imageThumbnails.clear()
             discardComposerDrafts()
             coldLaunchSession = nil
@@ -1575,3 +1644,7 @@ private func connectionMessage(_ error: Error) -> String {
     case .Closed: return "Connection closed."
     }
 }
+
+// MARK: - ProjectIconWriting
+
+extension CoreStore: ProjectIconWriting {}

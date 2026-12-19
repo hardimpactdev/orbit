@@ -2204,6 +2204,15 @@ public protocol ConnSessionProtocol: AnyObject, Sendable {
      */
     func core()  -> ConnCore?
     
+    /**
+     * The Hub Projects whose icon this session may edit with [`Self::write_project_icon`]: the
+     * Projects of the live `project-sync` read it shows for the Hub and account it confirmed,
+     * each with its confirmed `icon_revision`. Empty before the first live read, while only the
+     * cache is shown, and after a sign-out, a reset or a withdrawal: an edit is then refused
+     * rather than sent with a guessed revision.
+     */
+    func editableProjectIcons()  -> [FfiOrbitSyncProject]
+    
     func followEnvironment(environmentId: String, saved: FfiSavedSession?) 
     
     func foreground() 
@@ -2484,6 +2493,22 @@ open func core() -> ConnCore?  {
     return try!  FfiConverterOptionTypeConnCore.lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_conn_ffi_fn_method_connsession_core(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * The Hub Projects whose icon this session may edit with [`Self::write_project_icon`]: the
+     * Projects of the live `project-sync` read it shows for the Hub and account it confirmed,
+     * each with its confirmed `icon_revision`. Empty before the first live read, while only the
+     * cache is shown, and after a sign-out, a reset or a withdrawal: an edit is then refused
+     * rather than sent with a guessed revision.
+     */
+open func editableProjectIcons() -> [FfiOrbitSyncProject]  {
+    return try!  FfiConverterSequenceTypeFfiOrbitSyncProject.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_method_connsession_editable_project_icons(
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
@@ -28712,6 +28737,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_connsession_core() != 31451) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_connsession_editable_project_icons() != 36057) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_connsession_follow_environment() != 25513) {

@@ -1692,6 +1692,16 @@ impl ConnSession {
         self.hub().status()
     }
 
+    /// The Hub Projects whose icon this session may edit with [`Self::write_project_icon`]: the
+    /// Projects of the live `project-sync` read it shows for the Hub and account it confirmed,
+    /// each with its confirmed `icon_revision`. Empty before the first live read, while only the
+    /// cache is shown, and after a sign-out, a reset or a withdrawal: an edit is then refused
+    /// rather than sent with a guessed revision.
+    #[must_use]
+    pub fn editable_project_icons(&self) -> Vec<crate::orbit::FfiOrbitSyncProject> {
+        self.hub().editable_projects()
+    }
+
     /// The account (the held session's subject) the Hub confirmed for this session, or `None`
     /// while none is confirmed: before the first live `GET /conn/me`, after a sign-out, a reset
     /// or a withdrawal. Hosts key local per-account state with it, such as pull request review

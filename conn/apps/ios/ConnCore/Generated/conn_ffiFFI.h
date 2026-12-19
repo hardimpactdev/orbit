@@ -1240,6 +1240,11 @@ void uniffi_conn_ffi_fn_method_connsession_connect_primary_agent(uint64_t ptr, R
 RustBuffer uniffi_conn_ffi_fn_method_connsession_core(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_EDITABLE_PROJECT_ICONS
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_EDITABLE_PROJECT_ICONS
+RustBuffer uniffi_conn_ffi_fn_method_connsession_editable_project_icons(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_FOLLOW_ENVIRONMENT
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_FOLLOW_ENVIRONMENT
 void uniffi_conn_ffi_fn_method_connsession_follow_environment(uint64_t ptr, RustBuffer environment_id, RustBuffer saved, RustCallStatus *_Nonnull out_status
@@ -2705,6 +2710,12 @@ uint16_t uniffi_conn_ffi_checksum_method_connsession_connect_primary_agent(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_CORE
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_CORE
 uint16_t uniffi_conn_ffi_checksum_method_connsession_core(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_EDITABLE_PROJECT_ICONS
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_EDITABLE_PROJECT_ICONS
+uint16_t uniffi_conn_ffi_checksum_method_connsession_editable_project_icons(void
     
 );
 #endif
