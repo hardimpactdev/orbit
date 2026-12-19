@@ -252,9 +252,20 @@ fn task_teardown_safety_published_commits_on_linux_and_macos_are_saved() {
     );
 }
 
+/// `n` of HEAD's unpushed commits, as Station lists them.
+fn listed_commits(n: usize) -> serde_json::Value {
+    json!(
+        (0..n)
+            .map(|i| json!({"sha": HEAD, "subject": format!("commit {i}")}))
+            .collect::<Vec<_>>()
+    )
+}
+
 #[test]
 fn task_teardown_safety_a_long_published_branch_is_saved_although_station_truncates_it() {
     let mut row = published_row(WORKSPACE, 27);
+    // Station lists HEAD's newest 20 commits.
+    row["work"]["unpushed"]["commits"] = listed_commits(20);
     row["work"]["unpushed"]["truncated"] = json!(true);
     let work = station_work("dirty", &[row]);
     assert_eq!(
@@ -341,6 +352,30 @@ fn task_teardown_safety_published_commits_never_hide_other_work() {
                 "dirty",
                 &[with(&|row| {
                     row["work"]["unpushed"]["branches"] = json!([{"name": "task-1", "count": 3}]);
+                })],
+            ),
+            "4 unpushed commit(s)",
+        ),
+        (
+            // The aggregate count fell back to HEAD's, but Station lists another branch with unpushed commits.
+            "a second branch listed although the counts agree",
+            station_work(
+                "dirty",
+                &[with(&|row| {
+                    row["work"]["unpushed"]["branches"] =
+                        json!([{"name": "task-1", "count": 4}, {"name": "wip", "count": 2}]);
+                })],
+            ),
+            "4 unpushed commit(s)",
+        ),
+        (
+            // Every one of HEAD's commits is listed, so the truncation hides branches, not HEAD's commits.
+            "a truncated branch list",
+            station_work(
+                "dirty",
+                &[with(&|row| {
+                    row["work"]["unpushed"]["commits"] = listed_commits(4);
+                    row["work"]["unpushed"]["truncated"] = json!(true);
                 })],
             ),
             "4 unpushed commit(s)",

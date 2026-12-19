@@ -124,7 +124,8 @@ pub(crate) fn expected(binding: &TaskInstance) -> Vec<Vec<&'static str>> {
 }
 
 /// Whether the unpushed commits of a task checkout are all in `saved`, the commit Orbit published: HEAD is `saved` on
-/// a checked-out branch whose unpushed commits Station lists, and no other local branch holds one HEAD does not.
+/// a checked-out branch that is the only one Station lists with unpushed commits, and no other local branch holds one
+/// HEAD does not. A truncated answer is forgiven only when HEAD's own commits passed Station's list.
 fn unpushed_saved(checkout: &CheckoutWork, saved: Option<&Commit>) -> bool {
     let (Some(saved), Some(head), Some(branch)) = (
         saved,
@@ -137,10 +138,9 @@ fn unpushed_saved(checkout: &CheckoutWork, saved: Option<&Commit>) -> bool {
     head.eq_ignore_ascii_case(saved.as_str())
         && unpushed.count > 0
         && unpushed.count == unpushed.head
-        && unpushed
-            .branches
-            .iter()
-            .any(|listed| listed.name == branch && listed.count == unpushed.head)
+        && matches!(unpushed.branches.as_slice(), [only] if only.name == branch && only.count == unpushed.head)
+        && (!unpushed.truncated
+            || u64::try_from(unpushed.commits.len()).is_ok_and(|listed| unpushed.head > listed))
 }
 
 /// Why `work` does not prove that removing the task instance loses nothing: one line per problem, empty when every
