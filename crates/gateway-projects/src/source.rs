@@ -300,9 +300,9 @@ pub async fn commits(
 }
 
 /// Whether commit `ancestor` is `descendant` or one of its ancestors in the Project's repository, by GitHub's compare
-/// of the two. `Some(false)` only when GitHub answers so: the compare is `behind` or `diverged`, or, read with the App's
-/// token, GitHub knows neither commit. `None` whenever it cannot tell: the Project is not read through the GitHub App, no
-/// token, or GitHub did not answer.
+/// of the two. `Some(false)` only when GitHub answers so: the compare is `behind` or `diverged`. `None` whenever it
+/// cannot tell: the Project is not read through the GitHub App, no token, GitHub did not answer, or it answered `404`,
+/// which also means a commit it has not indexed yet or a repository the token no longer reaches.
 pub async fn is_ancestor(
     gateway: &AppState,
     p: &Project,
@@ -331,7 +331,6 @@ pub async fn is_ancestor(
     .await
     {
         Ok((200, body)) => compare_contains(&body, ancestor),
-        Ok((404, _)) => Some(false),
         _ => None,
     }
 }
@@ -580,6 +579,20 @@ mod tests {
         // No App is stored: the Required check cannot be read.
         let err = checks(&gateway, &p, &sha(3), "ci").await.unwrap_err();
         assert_eq!(err, SourceError::GateUnreadable);
+    }
+
+    /// A compare GitHub answers `404` with the App's token cannot tell: never `Some(false)`, so a caller does not act
+    /// on a commit GitHub has not indexed yet.
+    #[laravel::test(app = crate::app::testing)]
+    async fn a_compare_answered_404_cannot_tell() {
+        let github = crate::github::token::cache_tests::FakeGitHub::start();
+        crate::github::token::cache_tests::store_app(crate::github::tests::TEST_KEY).await;
+        let mut gateway = AppState::offline().await;
+        gateway.github_api = github.api.as_str().into();
+        let p = project("github_app", "github.com/a/shop");
+        assert_eq!(is_ancestor(&gateway, &p, &sha(1), &sha(2)).await, None);
+        // The compare was read with a token, so the `404` is GitHub's answer to it.
+        assert_eq!(github.mints().len(), 1);
     }
 
     #[test]

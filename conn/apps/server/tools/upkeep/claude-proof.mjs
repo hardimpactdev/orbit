@@ -12,6 +12,7 @@ import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { McpSession } from "../../crates/conn-mcp/tools/mcp-client.mjs";
+import { projectIdFor } from "../project-id.mjs";
 import { sealedRunEnv } from "../sealed-env.mjs";
 
 const USAGE = `Run from conn/apps/server on Linux x86_64 with Node 24+, git, tar, curl and a real conn-server.
@@ -1068,8 +1069,6 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
     }, null, 2),
   );
 
-  runCmd(stationBin, ["project", "add", workspaceDir, "--title", "ProofWorkspace", "--state-dir", stateDir], { cwd: pairDir, env });
-
   const targetExes = [stationBin, cliPkg.path];
   const targetSubstrings = [sdkHostIndex, mcpServerScript];
 
@@ -1193,9 +1192,8 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
   try {
     // === SESSION 1: Turn 1 (deny+allow+MCP elicitation+streaming) -> Turn 2 (effort=low+history) -> Turn 3 (interrupt) ===
     station = await startStation();
-    const projects = (await station.mcp.callTool("conn_project_list", {})).result.structuredContent;
-    const project = projects.projects.find((p) => p.workspaceRoot === fs.realpathSync(workspaceDir));
-    assert.ok(project, "registered project not found in Station");
+    // The thread binds the workspace folder: no project row (7D-8d).
+    const folderPath = fs.realpathSync(workspaceDir);
 
     activeContext.scenario = "turn1";
     let t1Step = 0;
@@ -1237,13 +1235,13 @@ async function runPair(stationBin, stationHash, cliPkg, sdkPkg, otherCli, otherS
     };
 
     const launchRes = await station.mcp.callTool("conn_thread_launch", {
-      projectId: project.id,
+      projectId: projectIdFor(folderPath),
       title: "Station Claude Proof",
       message: "Run denied command, allowed command, MCP consent elicitation, and reply.",
       modelSelection: { instanceId: "claudeProof", model: MODEL, options: { effort: "high" } },
       runtimeMode: "approval-required",
       interactionMode: "default",
-      workspaceStrategy: { type: "root" },
+      workspaceStrategy: { type: "existing_folder", folderPath },
       clientRequestId: `claude-proof-launch-${cliPkg.version}-${sdkPkg.version}`,
     });
     assert.equal(launchRes.result?.isError, false, "conn_thread_launch failed");

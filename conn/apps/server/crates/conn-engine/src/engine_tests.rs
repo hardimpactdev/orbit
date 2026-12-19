@@ -771,6 +771,17 @@ async fn a_planned_project_refusal_is_replayed() {
     assert_eq!(project["projectIcon"]["text"], "किका");
     let long = cause(mutate(icon("i2", "abc")).await);
     assert_eq!(long["_tag"], "ProjectInvalidError", "{long}");
+    // A missing project is the caller's mistake, with no generic not-found tag (7D-8d).
+    for (id, kind) in [("u9", "project.update"), ("d9", "project.delete")] {
+        let gone = cause(
+            mutate(json!({"type": kind, "commandId": id, "projectId": "project:none"})).await,
+        );
+        assert_eq!(gone["_tag"], "ProjectInvalidError", "{gone}");
+        assert_eq!(
+            gone["message"], "Project project:none does not exist.",
+            "{gone}"
+        );
+    }
 }
 
 /// T3's `readCommitted`: a replay whose project row is gone is a typed read error, not null.

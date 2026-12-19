@@ -9,10 +9,83 @@ use conn_state::{BrowserTabId, PanelOwner};
 use gpui_kit::Context;
 use tokio::sync::mpsc;
 
+use conn_desktop::orbit::{OrbitTasksClient, TaskDetail};
+
 use super::ConnApp;
 use crate::preview_host::{DesiredTab, EnvConnection, UiRequest, is_panel_tab, panel_tab_id};
 
+/// Opening an Orbit task's live preview in a Browser tab. Each request reads the task again from
+/// Hub (`GET /tasks/{id}`) and opens only the preview that fresh read names; no earlier read and
+/// no page or annotation address is ever opened.
+#[derive(Default)]
+pub(super) struct TaskPreviews {
+    /// Bumped per request. Only the newest request opens anything.
+    generation: u64,
+    /// The Gateway client tests give the app in place of the live one.
+    #[cfg(test)]
+    client: Option<OrbitTasksClient>,
+    /// What the last request came to: the address it opened, or the refusal shown.
+    last: Option<Result<String, String>>,
+}
+
+impl TaskPreviews {
+    /// Starts a request, and makes every earlier one stale.
+    pub(super) fn begin(&mut self) -> u64 {
+        self.last = None;
+        self.generation += 1;
+        self.generation
+    }
+
+    pub(super) fn is_current(&self, generation: u64) -> bool {
+        self.generation == generation
+    }
+
+    pub(super) fn record(&mut self, outcome: Result<&str, &str>) {
+        self.last = Some(outcome.map(str::to_owned).map_err(str::to_owned));
+    }
+}
+
 impl ConnApp {
+    /// Reads task `task_id` from Hub on [`crate::live::RT`], for a preview about to open. The
+    /// read always goes to the Gateway: nothing cached answers it.
+    pub(super) fn read_task_for_preview(
+        &self,
+        task_id: i64,
+    ) -> impl std::future::Future<Output = Result<TaskDetail, String>> + use<> {
+        let client = self.task_preview_client();
+        let read = crate::live::RT.spawn(async move {
+            client?
+                .get_task(task_id)
+                .await
+                .map_err(|error| error.to_string())
+        });
+        async move { read.await.map_err(|error| error.to_string())? }
+    }
+
+    fn task_preview_client(&self) -> Result<OrbitTasksClient, String> {
+        #[cfg(test)]
+        if let Some(client) = &self.task_previews.client {
+            return Ok(client.clone());
+        }
+        if conn_ui::in_test() {
+            return Err("The Orbit Gateway is not available in tests.".to_owned());
+        }
+        OrbitTasksClient::live()
+            .map_err(|error| format!("The Orbit Gateway is unreachable: {error}"))
+    }
+
+    /// Reads tasks through `client` instead of the live Gateway.
+    #[cfg(test)]
+    pub(crate) fn set_task_preview_client_for_test(&mut self, client: OrbitTasksClient) {
+        self.task_previews.client = Some(client);
+    }
+
+    /// What the last task preview request came to: the address it opened, or the refusal.
+    #[cfg(test)]
+    pub(crate) fn last_task_preview_for_test(&self) -> Option<Result<String, String>> {
+        self.task_previews.last.clone()
+    }
+
     /// Brings the preview host in line with the tabs of every thread and the connections of
     /// every environment. Cheap when nothing changed.
     pub(super) fn sync_preview_host(&mut self, cx: &mut Context<'_, Self>) {

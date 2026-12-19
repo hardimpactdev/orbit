@@ -2176,6 +2176,7 @@ fn applied_report(
         wireguard_peer: None,
         wireguard: None,
         broker: None,
+        dns_resolution: None,
         instance_power: Default::default(),
         node: node.into(),
         observed_at: Utc::now(),

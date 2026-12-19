@@ -29,13 +29,24 @@ const OPEN: &str = "tasks.main_repair";
 const FINISH: &str = "tasks.main_repair_finish";
 /// The only App whose check runs count for red CI.
 const CHECK_APP: &str = "github-actions";
-/// Checks that summarize other jobs rather than run one of their own.
-const AGGREGATES: [&str; 4] = [
+/// Checks that summarize other jobs rather than run one of their own: Orbit CI's planner, verdicts and gates
+/// (`.github/workflows/`), each as its job names it. A job of a reusable workflow reports as `<caller> / <job>`.
+const AGGREGATES: [&str; 11] = [
     "Required checks",
     "Checks verdict",
     "checks-verdict",
     "Plan",
+    "Conn checks",
+    "Conn GPUI checks",
+    "Conn iOS checks",
+    "Conn Server checks",
+    "Require protected checks",
+    "Main deploy ready",
+    "Deployment gate inactive",
 ];
+/// The whole-workflow verdicts of Orbit CI: each finishes only once every job of the run did. A planner or a reusable
+/// workflow's own gate finishes while other jobs still run, so it never settles a check that did not run.
+const VERDICTS: [&str; 3] = ["Required checks", "Checks verdict", "checks-verdict"];
 /// The longest log tail in a repair brief, which leaves room for the rest under the Tasks brief limit.
 const LOG_TAIL_BYTES: usize = 4096;
 /// The longest repair task title, the Tasks limit.
@@ -47,7 +58,17 @@ const MAX_CONSECUTIVE_REPAIRS: i64 = 2;
 
 /// Whether a check summarizes other jobs, so it is never a failure of its own.
 pub(super) fn aggregate(name: &str) -> bool {
-    AGGREGATES.contains(&name)
+    AGGREGATES.contains(&job(name))
+}
+
+/// Whether a check is a whole-workflow verdict, which finishes only once every other job of its run did.
+fn verdict(name: &str) -> bool {
+    VERDICTS.contains(&name)
+}
+
+/// A check run's own job name, without the `<caller> / ` GitHub puts before a reusable workflow's jobs.
+fn job(name: &str) -> &str {
+    name.rsplit(" / ").next().unwrap_or(name)
 }
 
 /// The shared repairs a task's red CI waits for.
@@ -133,9 +154,8 @@ fn base(name: &str, runs: &[CheckRun], statuses: &[CommitStatus], active: Option
     if runs_of().next().is_some() {
         return Base::Settled;
     }
-    // Never run on this commit: settled once a summary job or every job finished.
-    let settled = actions(runs)
-        .any(|run| aggregate(&run.name) && run.name != "Plan" && run.status == "completed")
+    // Never run on this commit: settled once a whole-workflow verdict or every job finished.
+    let settled = actions(runs).any(|run| verdict(&run.name) && run.status == "completed")
         || (actions(runs).next().is_some() && actions(runs).all(|run| run.status == "completed"));
     if settled {
         Base::Settled
@@ -534,6 +554,39 @@ mod tests {
         }
     }
 
+    #[test]
+    fn aggregates_are_known_by_their_own_job_name_with_or_without_a_caller() {
+        for name in [
+            "Required checks",
+            "Checks verdict",
+            "checks-verdict",
+            "Plan",
+            "Conn checks",
+            "Require protected checks",
+            "Main deploy ready",
+            "Conn panels, API, contracts and docs / Conn checks",
+            "Conn core and GPUI / Conn GPUI checks",
+            "Conn iOS / Conn iOS checks",
+            "Conn Server checks / Conn Server checks",
+        ] {
+            assert!(aggregate(name), "{name}");
+        }
+        for name in [
+            "Rust tests (1)",
+            "Format and planner tests",
+            "Conn checks of the panels",
+            "Conn panels, API, contracts and docs / Panels",
+            "Conn panels, API, contracts and docs / Gateway API contract and decode-check",
+            "Conn iOS / iOS core and Swift (macos-arm64)",
+            "Conn Server checks / lint",
+            "Conn checks / lint",
+            "Linux Station archive / Linux Station archive",
+            "Linux Station archive / Linux Station reproducibility",
+        ] {
+            assert!(!aggregate(name), "{name}");
+        }
+    }
+
     fn status(context: &str, state: &str) -> CommitStatus {
         CommitStatus {
             context: context.into(),
@@ -597,9 +650,27 @@ mod tests {
             Base::Settled
         );
         assert_eq!(
-            base("lint", &[plan, building, verdict], &[], None),
+            base(
+                "lint",
+                &[plan.clone(), building.clone(), verdict],
+                &[],
+                None
+            ),
             Base::Settled
         );
+        // A planner or a reusable workflow's own gate finishes while other jobs still run: no verdict.
+        let gate = run(
+            "Conn Server checks / Conn Server checks",
+            "completed",
+            Some("skipped"),
+        );
+        let conn = run("Conn Server checks", "completed", Some("success"));
+        let required = run("Required checks", "completed", Some("success"));
+        let waiting = [plan, gate, conn, building];
+        assert_eq!(base("lint", &waiting, &[], None), Base::Pending);
+        let mut settled = waiting.to_vec();
+        settled.push(required);
+        assert_eq!(base("lint", &settled, &[], None), Base::Settled);
     }
 
     #[test]

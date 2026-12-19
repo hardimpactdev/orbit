@@ -7,10 +7,12 @@
 //! panel; Release and Complete act on any claim, so they also free a stuck one.
 
 use conn_client::Connection;
+use conn_desktop::orbit::tasks::{PreviewRequest, TaskPreview};
 use conn_state::{BrowserTabId, ClaimChange, PanelOwner, QueueRequest};
 use gpui_kit::Context;
 
 use super::ConnApp;
+use super::thread_links::LinkEnvironment;
 use crate::panels::annotations::{AnnotationAction, CreateReply};
 
 /// The project queue the app follows: the open thread's project on the environment that owns
@@ -161,6 +163,65 @@ impl ConnApp {
         }
     }
 
+    /// Opens Orbit task `task_id`'s live preview in the Browser panel of the thread holding
+    /// browser tab `browser` (else the panel on screen), as [`Self::open_task_preview`] does.
+    /// It takes no address: a pin's capture names the page it was made on, which is never a
+    /// destination, and the preview's address comes only from Hub's fresh read.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the Tasks panel's bridge action that calls it lands outside slice 8D-2"
+        )
+    )]
+    pub(crate) fn open_task_preview_from(
+        &mut self,
+        browser: Option<BrowserTabId>,
+        task_id: i64,
+        shown: Option<TaskPreview>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(owner) = self.annotation_owner(browser) else {
+            self.refuse_task_preview(None, "This panel belongs to no thread.", cx);
+            return;
+        };
+        self.open_task_preview(owner, task_id, shown, cx);
+    }
+
+    /// The request to open task `task_id`'s preview in `owner`'s panel: only a thread on its own
+    /// environment asks (a new-thread draft has no thread Orbit could name), and it counts as
+    /// the task's maker when it holds the task's receipt.
+    pub(super) fn task_preview_request(
+        &self,
+        owner: &PanelOwner,
+        task_id: i64,
+        shown: Option<TaskPreview>,
+    ) -> Result<PreviewRequest, &'static str> {
+        if self.draft_session(&owner.thread).is_some()
+            || self.panel_owner_of_thread(&owner.thread) != *owner
+        {
+            return Err("This panel belongs to no thread.");
+        }
+        let thread_made_task = self
+            .thread(&owner.thread)
+            .is_some_and(|thread| thread.task_links.links.contains_key(&task_id));
+        Ok(PreviewRequest {
+            task_id,
+            thread_id: owner.thread.clone(),
+            thread_made_task,
+            shown,
+        })
+    }
+
+    /// Whether environment id `id`, as an Orbit agent row names it, is `owner`'s environment.
+    pub(super) fn names_owner_environment(&self, id: &str, owner: &PanelOwner) -> bool {
+        match self.link_environment(id) {
+            LinkEnvironment::Primary => owner.environment == self.primary_panel_environment(),
+            LinkEnvironment::Target(target) => owner.environment == target,
+            LinkEnvironment::Unknown => false,
+        }
+    }
+
     /// Where an annotation action from `owner`'s panel goes. Only `owner`'s own environment
     /// counts: a thread with the same id elsewhere never gets it.
     fn pin_target(&self, owner: &PanelOwner) -> Result<PinTarget, String> {
@@ -208,7 +269,7 @@ impl ConnApp {
 
     /// Shows `error` in the chat when `owner`'s thread or draft is still on screen; the panel
     /// shows it next to the pin either way.
-    fn show_annotation_error(
+    pub(super) fn show_annotation_error(
         &mut self,
         owner: Option<&PanelOwner>,
         error: String,

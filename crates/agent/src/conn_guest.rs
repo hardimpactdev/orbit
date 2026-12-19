@@ -23,6 +23,7 @@ use zeroize::Zeroizing;
 use crate::conn_relay::{Access, Instances, Session};
 
 pub mod host;
+pub mod register;
 
 /// Runs the server's CLI in the guest with the given arguments and answers its standard output.
 pub type Cli<'a> = &'a dyn Fn(&[&str]) -> Result<Zeroizing<String>, String>;
@@ -41,6 +42,8 @@ pub struct Environment {
     pub id: String,
     /// The server's version, when the document names one.
     pub version: Option<String>,
+    /// The server's display label, when the document names one.
+    pub label: Option<String>,
 }
 
 /// Reads the server's environment document at `at`, once.
@@ -73,6 +76,7 @@ pub fn parse_environment(status: u16, body: &str) -> Result<Environment, String>
     Ok(Environment {
         id,
         version: short(&doc["version"]),
+        label: short(&doc["label"]),
     })
 }
 
@@ -1303,14 +1307,19 @@ mod tests {
             parse_environment(200, r#"{"environmentId":"env-1","a":true}"#),
             Ok(Environment {
                 id: "env-1".into(),
-                version: None
+                version: None,
+                label: None,
             })
         );
         assert_eq!(
-            parse_environment(200, r#"{"environmentId":"env-1","version":"0.9.1"}"#),
+            parse_environment(
+                200,
+                r#"{"environmentId":"env-1","version":"0.9.1","label":"nick"}"#
+            ),
             Ok(Environment {
                 id: "env-1".into(),
-                version: Some("0.9.1".into())
+                version: Some("0.9.1".into()),
+                label: Some("nick".into()),
             })
         );
         for (status, body) in [

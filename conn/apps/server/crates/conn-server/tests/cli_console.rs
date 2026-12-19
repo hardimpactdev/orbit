@@ -367,9 +367,10 @@ fn malformed_args_before_version_and_dangling_value_options_exit_2_without_initi
             "--label",
         ],
         vec![
-            "project",
-            "add",
-            "/tmp/p",
+            "thread",
+            "start",
+            "p",
+            "hi",
             "--state-dir",
             state_str,
             "--title",

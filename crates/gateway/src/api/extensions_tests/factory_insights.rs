@@ -953,6 +953,161 @@ async fn factory_insights_wait_for_automatic_deploys_and_count_each_conversation
     );
 }
 
+/// A person's touch on the pull request on GitHub keeps a merge from being touchless and leaves its first pass. An open
+/// task is stuck on its attention first, at once while it waits for review on a draft, and once its merge queue refusal
+/// stood an hour; a fresher refusal is the queue still at work.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn factory_insights_count_github_touches_and_stuck_refusals(app: Application) {
+    let s = state(&app).await;
+    enable_factory(&s).await;
+    let now = Utc::now();
+    let end = now - TimeDelta::hours(2);
+    let plain = project(&s, "plain").await;
+    let mut merges = Vec::new();
+    for _ in 0..2 {
+        let id = task(
+            plain,
+            None,
+            "completed",
+            Some(end - TimeDelta::seconds(90)),
+            Some(end),
+            Some(end),
+            None,
+        )
+        .await;
+        ready(id, end - TimeDelta::seconds(60)).await;
+        first_ci(id, plain, "passed").await;
+        merges.push(id);
+    }
+    db::sql("UPDATE tasks SET external_touch = 1 WHERE id = ?1")
+        .unwrap()
+        .bind(merges[0])
+        .statement()
+        .await
+        .unwrap();
+    let numbers = current(&s, plain).await;
+    assert_eq!(
+        (&numbers["touchless_share"], &numbers["pr_first_pass"]),
+        (&json!(0.5), &json!(1.0))
+    );
+
+    let stuck = project(&s, "stuck").await;
+    for (status, attention, refusal, minutes) in [
+        (
+            "waiting_for_review",
+            None,
+            Some("tasks.pr_merge.not_ready"),
+            0,
+        ),
+        (
+            "waiting_for_review",
+            None,
+            Some("tasks.pr_merge.ci_not_green"),
+            60,
+        ),
+        (
+            "waiting_for_review",
+            None,
+            Some("tasks.pr_merge.ci_not_green"),
+            5,
+        ),
+        (
+            "waiting_for_review",
+            Some("check_failed"),
+            Some("tasks.pr_merge.not_ready"),
+            0,
+        ),
+        ("running", None, None, 180),
+    ] {
+        let id = task(
+            stuck,
+            None,
+            status,
+            Some(now - TimeDelta::hours(3)),
+            None,
+            None,
+            attention,
+        )
+        .await;
+        db::sql("UPDATE tasks SET admission_refusal = ?2, updated_at = ?3 WHERE id = ?1")
+            .unwrap()
+            .bind(id)
+            .bind(refusal)
+            .bind(db::ts(now - TimeDelta::minutes(minutes)))
+            .statement()
+            .await
+            .unwrap();
+    }
+    let open = &report(&s, &format!("period=24h&project_id={stuck}")).await["open"];
+    assert_eq!(open["total"], 5);
+    assert_eq!(open["stuck_count"], 3);
+    assert_eq!(
+        open["stuck_by_reason"],
+        json!({"check_failed": 1, "pr_not_ready": 1, "tasks.pr_merge.ci_not_green": 1})
+    );
+}
+
+/// A refusal the merge queue records starts the hour it may stand before its task is stuck, however long ago the task
+/// last changed; recording the same refusal again keeps that clock.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn factory_insights_count_a_fresh_admission_refusal_as_stuck_only_after_an_hour(
+    app: Application,
+) {
+    let s = state(&app).await;
+    enable_factory(&s).await;
+    let reviews = app
+        .resolve::<dyn orbit_extension::task_merge::TaskReviews>()
+        .await;
+    let now = Utc::now();
+    let quiet = project(&s, "quiet").await;
+    let id = task(
+        quiet,
+        None,
+        "waiting_for_review",
+        Some(now - TimeDelta::hours(2)),
+        None,
+        None,
+        None,
+    )
+    .await;
+    let updated_at = async || -> String {
+        db::sql("SELECT updated_at FROM tasks WHERE id = ?1")
+            .unwrap()
+            .bind(id)
+            .scalar()
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let open = async || report(&s, &format!("period=24h&project_id={quiet}")).await["open"].clone();
+    let refusal = "tasks.pr_merge.ci_not_green";
+
+    reviews
+        .set_admission_refusal(id, Some(refusal.to_owned()))
+        .await
+        .unwrap();
+    assert_eq!(open().await["stuck_count"], 0);
+    let recorded = updated_at().await;
+    assert_ne!(recorded, db::ts(now - TimeDelta::hours(2)));
+    reviews
+        .set_admission_refusal(id, Some(refusal.to_owned()))
+        .await
+        .unwrap();
+    assert_eq!(updated_at().await, recorded);
+
+    // An hour on, with nothing else changing on the task.
+    db::sql("UPDATE tasks SET updated_at = ?2 WHERE id = ?1")
+        .unwrap()
+        .bind(id)
+        .bind(db::ts(Utc::now() - TimeDelta::minutes(60)))
+        .statement()
+        .await
+        .unwrap();
+    let open = open().await;
+    assert_eq!(open["stuck_count"], 1);
+    assert_eq!(open["stuck_by_reason"], json!({ (refusal): 1 }));
+}
+
 #[laravel::test(app = crate::app::testing_mcp)]
 async fn metrics_task_insights_scrapes_factory_history_and_handles_disabled_switches(
     app: Application,

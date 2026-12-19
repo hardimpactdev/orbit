@@ -13,7 +13,8 @@
 //!    `/srv/workspace` as the task branch. Skipped without a repository.
 //! 5. `conn`: the guest's Conn Server answers on its port inside the guest, which names its environment id, and then
 //!    once through the host forward, which must name the same id: the forward reaches this clone and no other service.
-//! 6. `project`: the workspace becomes Conn Server's project.
+//!
+//! Conn Server needs no project row for the workspace: the Conn relay launches task threads on the folder itself.
 //!
 //! All decisions live here against the [`Host`] trait, so Linux CI runs them with a fake host. VMPal addresses VMs by
 //! name, so the template and the clone are names here, never bundle paths.
@@ -31,9 +32,7 @@ use zeroize::Zeroizing;
 use super::cli::{DisplayPreset, GUEST_CONN_PORT, VmpalCommand};
 use super::done;
 use super::git::{FirstCheckout, Origin, apply_guest_bundle, prepare_host_bundle};
-use super::guest::{
-    GUEST_CONN_LAUNCH_AGENT, GUEST_CONN_STATE, GUEST_WORKSPACE, GuestFile, GuestVm, conn_cli,
-};
+use super::guest::{GUEST_CONN_LAUNCH_AGENT, GUEST_CONN_STATE, GuestFile, GuestVm};
 use super::names::{clone_name, orbit_clone_instance, validate_template_name};
 use super::parse::{VmEntry, is_vm_limit_error, orphans, parse_list, parse_status};
 use super::ports::MIN_PORT;
@@ -201,7 +200,7 @@ struct CreateParams {
     #[serde(default, deserialize_with = "null_to_default")]
     agent_home_files: Vec<AgentHomeFile>,
     /// The Instance's Conn Server, as the Gateway sends it for every node: its node port is the host port that
-    /// forwards to the guest's Conn Server, and its title names the workspace's project.
+    /// forwards to the guest's Conn Server. Its title is checked but not registered with Conn Server.
     conn: ConnParams,
 }
 
@@ -266,7 +265,7 @@ pub(super) fn describe(output: &CmdOutput) -> String {
     }
 }
 
-/// `instance.create`: the phases the module note lists, from the template clone to the Conn Server project.
+/// `instance.create`: the phases the module note lists, from the template clone to a ready Conn Server.
 ///
 /// A clone left by an earlier attempt of this Instance is removed first, so a redelivery after an interrupted run
 /// starts clean. Every failure removes the clone before it returns; Apple's VM limit returns
@@ -275,8 +274,7 @@ pub(super) fn describe(output: &CmdOutput) -> String {
 ///
 /// # Errors
 /// `validation.failed` for params the chart refuses, [`INSTANCE_VM_LIMIT_REACHED`] at the host's VM limit, and an
-/// uncoded failure with the phase (`clone`, `network`, `start`, `home`, `model`, `conn`, `checkout`, `project`,
-/// `cleanup`) for anything else.
+/// uncoded failure with the phase (`clone`, `network`, `start`, `home`, `model`, `conn`, `checkout`, `cleanup`) for anything else.
 pub(crate) fn create(
     host: &dyn Host,
     services: &Services<'_>,
@@ -354,7 +352,7 @@ pub(crate) fn create(
     checked(host, &clone).map_err(|e| rollback(failed("clone", e)))?;
     phases["clone"] = done(started.elapsed());
     let started = Instant::now();
-    // A task VM's display matches the Conn screen view's default size, so the streamed desktop needs no scaling.
+    // A task VM's display matches the Commander screen view's default size, so the streamed desktop needs no scaling.
     let configure = VmpalCommand::Configure {
         name: name.clone(),
         host_port,
@@ -406,22 +404,6 @@ pub(crate) fn create(
     })
     .map_err(rollback)?;
     let branch = checkout.as_ref().map(|source| source.branch);
-    if checkout.is_some() {
-        let started = Instant::now();
-        let add = conn_cli(
-            host,
-            params.instance_id,
-            &[
-                "project",
-                "add",
-                GUEST_WORKSPACE,
-                "--title",
-                &params.conn.title,
-            ],
-        );
-        add.map_err(|e| rollback(failed("project", format!("conn.project_failed: {e}"))))?;
-        phases["project"] = done(started.elapsed());
-    }
 
     let mut conn = json!({"environment_id": environment.id});
     if let Some(version) = environment.version {
@@ -924,6 +906,7 @@ pub(crate) mod fake {
         Ok(conn_guest::Environment {
             id: "env-1".into(),
             version: None,
+            label: None,
         })
     }
 
@@ -1138,6 +1121,7 @@ pub(crate) mod fake {
 
 #[cfg(test)]
 mod tests {
+    use super::super::guest::GUEST_WORKSPACE;
     use super::fake::{BASE_COMMIT, FakeHost, FakeOrigin, exit_error, list_of, ok, services};
     use super::*;
 
@@ -1240,7 +1224,7 @@ mod tests {
         // One list finds the template and no earlier clone, so nothing is deleted first.
         assert_eq!(host.words(), PLAIN_CREATE);
         assert!(position(&host, "kickstart") < position(&host, "/usr/bin/curl"));
-        assert_skipped(&host, &["checkout --quiet", "project add"]);
+        assert_skipped(&host, &["checkout --quiet"]);
         assert!(host.has_vm("orbit-task-7"));
         assert!(host.has_vm("mac-base"));
         let set = host.runs.borrow()[2].args();
@@ -1256,7 +1240,7 @@ mod tests {
         let origin = FakeOrigin::default();
         let out = create(&host, &services(&origin), &task_order()).unwrap();
         for phase in [
-            "prepare", "clone", "network", "start", "home", "model", "conn", "checkout", "project",
+            "prepare", "clone", "network", "start", "home", "model", "conn", "checkout",
         ] {
             let entry = &out["phases"][phase];
             assert_eq!(entry["state"], "done");
@@ -1267,6 +1251,9 @@ mod tests {
         assert_eq!(out["branch"], "orbit/task-7");
         assert_eq!(out["commit"], BASE_COMMIT);
         assert_eq!(out["conn"]["environment_id"], "env-1");
+        // Conn Server needs no project row: the Conn relay launches task threads on the workspace folder.
+        assert!(out["phases"].get("project").is_none());
+        assert_skipped(&host, &["project add"]);
 
         let order = [
             "start orbit-task-7",
@@ -1276,7 +1263,6 @@ mod tests {
             "/bin/mkdir -p /srv/workspace",
             "checkout --quiet -B",
             "/usr/bin/curl",
-            "project add /srv/workspace --title Shop --base-dir /opt/conn-server/state",
         ];
         let at: Vec<usize> = order.iter().map(|needle| position(&host, needle)).collect();
         assert!(at.windows(2).all(|w| w[0] < w[1]), "{order:?} at {at:?}");
@@ -1368,7 +1354,7 @@ mod tests {
         assert!(!host.has_vm("orbit-task-7"));
         assert!(!FakeOrigin::mirror_dir(state.path(), 7).exists());
         assert!(!origin.bundle_path.get().unwrap().parent().unwrap().exists());
-        assert_skipped(&host, &["/usr/bin/curl", "project add"]);
+        assert_skipped(&host, &["/usr/bin/curl"]);
         assert!(
             !guest_commands(&host)
                 .iter()
@@ -1647,7 +1633,6 @@ fi"#,
         assert_eq!(restart[2], CONN_RESTART_SCRIPT);
         // The server restarts before readiness is awaited and before the environment id is read.
         assert!(position(&host, "kickstart") < position(&host, "/usr/bin/curl"));
-        assert!(position(&host, "/usr/bin/curl") < position(&host, "project add"));
     }
 
     #[test]
@@ -1703,14 +1688,7 @@ fi"#,
         let error = create(&host, &services(&origin), &task_order()).unwrap_err();
         assert_eq!(error.phase(), Some("conn"));
         assert!(error.message().contains("restart failed"));
-        assert_skipped(
-            &host,
-            &[
-                "/bin/mkdir -p /srv/workspace",
-                "/usr/bin/curl",
-                "project add",
-            ],
-        );
+        assert_skipped(&host, &["/bin/mkdir -p /srv/workspace", "/usr/bin/curl"]);
         assert!(!host.has_vm("orbit-task-7"));
         assert!(!FakeOrigin::mirror_dir(state.path(), 7).exists());
     }
@@ -1736,12 +1714,11 @@ fi"#,
         assert!(!host.has_vm("orbit-task-7"));
         assert!(!origin.bundle_path.get().unwrap().parent().unwrap().exists());
         assert!(position(&host, "checkout --quiet") < position(&host, "/usr/bin/curl"));
-        assert_skipped(&host, &["project add"]);
         assert!(!FakeOrigin::mirror_dir(state.path(), 7).exists());
     }
 
     #[test]
-    fn a_failed_checkout_or_project_add_removes_the_clone() {
+    fn a_failed_checkout_removes_the_clone() {
         let host = FakeHost::with_template("mac-base");
         let origin = FakeOrigin {
             missing: true,
@@ -1763,18 +1740,9 @@ fi"#,
         };
         let error = create(&host, &services(&origin), &task_order()).unwrap_err();
         assert_eq!(error.phase(), Some("checkout"));
-        assert_skipped(&host, &["/usr/bin/curl", "project add"]);
+        assert_skipped(&host, &["/usr/bin/curl"]);
         assert!(!FakeOrigin::mirror_dir(state.path(), 7).exists());
         assert!(!origin.bundle_path.get().unwrap().parent().unwrap().exists());
-        assert!(!host.has_vm("orbit-task-7"));
-
-        let host = FakeHost::with_template("mac-base");
-        host.fail_when
-            .borrow_mut()
-            .push(("project add", exit_error("already registered")));
-        let error = run(&host, &task_order()).unwrap_err();
-        assert_eq!(error.phase(), Some("project"));
-        assert!(error.message().starts_with("conn.project_failed"));
         assert!(!host.has_vm("orbit-task-7"));
     }
 
@@ -1786,13 +1754,13 @@ fi"#,
             state: Some(state.path().to_path_buf()),
             ..FakeOrigin::default()
         };
-        // The checkout fetched into the mirror; the project phase after it fails.
+        // The checkout fetched into the mirror; the readiness probe after it fails.
         let host = FakeHost::with_template("mac-base");
         host.fail_when
             .borrow_mut()
-            .push(("project add", exit_error("already registered")));
+            .push(("/usr/bin/curl", exit_error("guest refused")));
         let error = create(&host, &services(&origin), &task_order()).unwrap_err();
-        assert_eq!(error.phase(), Some("project"));
+        assert_eq!(error.phase(), Some("conn"));
         assert!(!host.has_vm("orbit-task-7"));
         assert!(!mirror.exists(), "the failed create left its mirror");
     }

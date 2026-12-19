@@ -174,8 +174,8 @@ and keeps the bearer in memory only. A stored link still comes first while it wo
 silent or 401-refused link gives way to Orbit, and a 401 gets one fresh session, never more.
 Linked environments is on by default where Orbit serves the server (`ORBIT_GATEWAY_URL`, the
 `orbit-gateway-url` file, managed provisioning, or a live "Orbit Gateway" session), unless the
-settings turn it off. A session whose pairing Orbit minted with `orbitHeld` (subject
-`orbit-held-session`; only the Gateway's own CLI-issued "Orbit Gateway" session may ask for it),
+settings turn it off. A host's held session (subject `orbit-held-session`, CLI-issued by the
+Technician with `auth session issue`, or from a stored historical `orbitHeld` code),
 or an instance's CLI-issued `orbit-held-<UUID>`, names its sender thread and a launch's `delegatedFrom`, and still keeps to `T3-Mode-Limit`. Since 2026-12-17 incoming Orbit-held sessions do not wait on `linkedEnvironmentsEnabled` on `/mcp`, and `peers.rs` maps remote HTTP 403 responses to an allow-listed typed reason or neutral HTTP 403 without blaming Settings → Labs. Since 2B-4 an ordinary
 device session no longer enters at all. A held session in memory is reused only after its address answers
 as its environment again; concurrent callers share one Gateway read and its failure; a 401 gets
@@ -189,8 +189,15 @@ or fails, `conn_environment_links` probes the cached session address. OAuth peer
 uses the same Orbit default and explicit setting as peer calls. Completed session reads free
 the single-flight slot before waking waiters. Proven against a fake Gateway and loopback peers;
 host held sessions wait on the Orbit
-Gateway (`conn.environment_not_instance` until it serves them, and `orbitHeld` on its pairing
-call). Not yet proven on a lab fleet.
+Gateway (`conn.environment_not_instance` until it serves them). Not yet proven on a lab fleet.
+
+**Pairing-token route removed (7D-6b):** Station no longer serves `POST /api/auth/pairing-token`.
+PR #592 (7D-6a) moved Hub host held sessions to Technician `auth session issue`, and 2B-7
+retired peer-link pairing, so the route minted nothing anyone used. An ordinary, `orbitHeld` or
+`purpose: "peer-link"` request gets the empty 404 of an unknown route, even with the Gateway's
+admin bearer (`cargo test -p conn-server --lib pairing_token_route_absent`). CLI pairing
+(`pair`, `auth pairing create`), `/oauth/token`, and stored `orbitHeld` codes still work. Roll out only
+after every Hub runs PR #592.
 
 **Native CI (2026-11-28):** CI runs no TypeScript for the Conn Server. `tools/check.sh` keeps
 the checks that need nothing outside `apps/server` (`--group rust`, `--group flows`). The
@@ -447,6 +454,26 @@ idle, 5 probes 60 s apart, about Linux's 15 min write give-up). T3 sets no keepa
 because a silent dead socket would otherwise hold its session forever. Proof: session tests
 `a_suspended_client_stays_connected` (failed with 1001 before), `disconnect_stops_every_stream`,
 `a_dead_peer_is_cleaned_up_on_a_failed_write`, `accepted_sockets_get_keepalive`.
+
+## Station project registration removed (Phase 7D-8d part 2, 2026-12-19)
+
+Technician launches task threads on the bound folder with no project row (7D-8d part 1), so
+Station drops its own registration paths:
+
+- `conn-server project add`, `serve --project` and `projects.json` are gone. The command and
+  the flag answer as unknown (exit 2). An old `projects.json` stays on disk unread. The
+  short form (`conn-server <dir>`) and `--auto-bootstrap-project-from-cwd` still offer the
+  served folder.
+- `projects.mutate` no longer uses a generic `ProjectNotFoundError`: a missing project on
+  update or delete is a `ProjectInvalidError` ("Project <id> does not exist."). It stays a
+  caller error: HTTP answers 400, and `/mcp` answers `invalid_request` with that message.
+- Kept: `POST /api/projects/mutate` and its tests, `thread list --project`, typed annotation
+  and import errors, the project tables, and the contract types.
+- Callers moved: the Orbit, instances and memory flows, `claude-proof.mjs` and the Rust
+  live-server tests launch on the bound folder (`existing_folder` with the folder's derived
+  project id, `tools/project-id.mjs`, as Technician sends) or use the short form. The benches and Desktop
+  scripts register projects over `projects.mutate` or `--auto-bootstrap-project-from-cwd`.
+  `orbit-flow.mjs` checks that the workspace has no row before its launch.
 
 ## Station Files, VCS and the checkout guard without a project row (Phase 7D-8b part 1, 2026-12-19)
 
@@ -2057,7 +2084,8 @@ below describe the earlier design. Orbit authorizes every call.
   `conn_environment_unlink`, `conn_environment_preferences_update`. `conn_environment_read` now
   reports the settings (defaults generated from T3: `preference-defaults.json`).
 - **Being linked** (`src/oauth.rs`): `POST /oauth/mcp/register`, `/decision` (pairing code
-  only), `/token`; peer-link codes from `/api/auth/pairing-token` (`purpose: "peer-link"`).
+  only), `/token`. Station issues no peer-link codes: `POST /api/auth/pairing-token` is gone
+  (7D-6b) and answers 404.
   `/mcp` takes the MCP client session at its access, narrowed by `T3-Mode-Limit`, and refuses
   a link with 403 while links are off. Since 2B-4 `/mcp` refuses a stored peer link's session
   with 401 whatever the setting, and the link can no longer extend itself. The link fence: work a link starts carries its

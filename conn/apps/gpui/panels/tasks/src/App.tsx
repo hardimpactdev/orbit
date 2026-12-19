@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { bootstrapConnPanel, dispatchHostAction, orbitGatewaySend, subscribeConnEvents } from "@/bridge";
+import { bootstrapConnPanel, dispatchHostAction, orbitGatewaySend, sameHost, subscribeConnEvents } from "@/bridge";
 import { Board } from "@/components/Board";
 import { EmptyState, IconButton, LoadingState } from "@/components/chrome";
 import { type AgentOpen, type DetailNavigation, TaskDetailView } from "@/components/TaskDetailView";
@@ -47,7 +47,7 @@ import { hydrateTaskWorkspaces } from "@/lib/omega";
 import { buildTasksTools } from "@/lib/tools";
 import type {
   BoardSettings,
-  ConnPanelBridgeConfig,
+  ConnPanelHost,
   ConnPanelContext,
   InsightId,
   InsightsPeriod,
@@ -73,7 +73,7 @@ const LIST_READY_TIMEOUT_MS = 15_000;
 
 /** A Gateway request below `/api/v1`: a read, or one of Hub's offered task actions. */
 function gatewaySend(
-  bridge: ConnPanelBridgeConfig,
+  bridge: ConnPanelHost,
   method: Parameters<GatewaySend>[0],
   path: string,
   body: unknown = null,
@@ -82,12 +82,12 @@ function gatewaySend(
 }
 
 /** A Gateway read below `/api/v1`. */
-function gatewayAnswer(bridge: ConnPanelBridgeConfig, path: string): Promise<GatewayAnswer> {
+function gatewayAnswer(bridge: ConnPanelHost, path: string): Promise<GatewayAnswer> {
   return gatewaySend(bridge, "GET", path);
 }
 
 /** A Gateway read below `/api/v1` as JSON; throws when it fails, for best-effort callers. */
-async function gatewayJson(bridge: ConnPanelBridgeConfig, path: string): Promise<unknown> {
+async function gatewayJson(bridge: ConnPanelHost, path: string): Promise<unknown> {
   const res = await gatewayAnswer(bridge, path);
   if (res.error) throw new Error(res.error);
   return res.body;
@@ -105,6 +105,11 @@ interface HistoryViewerTarget {
   detail: string;
 }
 
+/** The layout a host gets: the iPhone's WebKit host is `mobile`; the Mac and dev hosts `desktop`. */
+export function panelPlatform(host: ConnPanelHost | null): "desktop" | "mobile" {
+  return host?.kind === "webkit" ? "mobile" : "desktop";
+}
+
 /** A promise that settles once, with its resolver. */
 function deferred(): { promise: Promise<void>; resolve: () => void } {
   let resolve: () => void = () => {};
@@ -115,7 +120,7 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
 }
 
 export function App() {
-  const [bridge, setBridge] = useState<ConnPanelBridgeConfig | null>(null);
+  const [bridge, setBridge] = useState<ConnPanelHost | null>(null);
   const [context, setContext] = useState<ConnPanelContext | null>(null);
   const [liveStatus, setLiveStatus] = useState<TasksLiveStatus>("connecting");
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
@@ -160,8 +165,8 @@ export function App() {
   const stateRef = useRef({ bridge, context, tasks, listLoaded, insights, settings, query, selectedTaskId, detail });
   stateRef.current = { bridge, context, tasks, listLoaded, insights, settings, query, selectedTaskId, detail };
 
-  const setBridgeIfChanged = useCallback((next: ConnPanelBridgeConfig) => {
-    setBridge((prev) => (prev && prev.url === next.url && prev.token === next.token ? prev : next));
+  const setBridgeIfChanged = useCallback((next: ConnPanelHost) => {
+    setBridge((prev) => (sameHost(prev, next) ? prev : next));
   }, []);
 
   /** Closes the history viewer: its content and any read in flight go at once. */
@@ -243,7 +248,7 @@ export function App() {
   }, [closeViewer]);
 
   const fetchInsights = useCallback(
-    async (activeBridge: ConnPanelBridgeConfig, period: InsightsPeriod): Promise<TaskInsights | null> => {
+    async (activeBridge: ConnPanelHost, period: InsightsPeriod): Promise<TaskInsights | null> => {
       try {
         const res = await orbitGatewaySend(activeBridge, "GET", `${ORBIT_BASE}/task-insights?period=${encodeURIComponent(period)}`);
         if (!res.error && res.body) return decodeTaskInsights(res.body, period);
@@ -564,10 +569,20 @@ export function App() {
       if (selected !== null) void loadTaskDetail(selected, true);
     }, LIST_POLL_MS);
     const insightsPoll = setInterval(() => void loadInsights(stateRef.current.settings.insightPeriod), INSIGHTS_POLL_MS);
+    // The iPhone host has no event stream: coming back to the foreground reads the board again.
+    const onVisible = () => {
+      if (document.visibilityState !== "visible") return;
+      void loadTasks(true);
+      const selected = stateRef.current.selectedTaskId;
+      if (selected !== null) void loadTaskDetail(selected, true);
+    };
+    const pollsOnForeground = bridge.kind === "webkit" && typeof document !== "undefined";
+    if (pollsOnForeground) document.addEventListener("visibilitychange", onVisible);
     return () => {
       stopSse();
       clearInterval(listPoll);
       clearInterval(insightsPoll);
+      if (pollsOnForeground) document.removeEventListener("visibilitychange", onVisible);
     };
   }, [bridge, invalidateViewer, loadInsights, loadTaskDetail, loadTasks]);
 
@@ -625,6 +640,7 @@ export function App() {
     [selectedTaskId, tasks],
   );
 
+  const platform = panelPlatform(bridge);
   let body: React.ReactNode;
   const viewerSession = viewerSessionRef.current;
   if (navigation && viewer && viewer.taskId === navigation.taskId && viewerSession && !viewerSession.isDisposed) {
@@ -711,6 +727,8 @@ export function App() {
           </div>
         ) : null}
         <Board
+          platform={platform}
+          onRefresh={platform === "mobile" ? () => void loadTasks(false) : undefined}
           tasks={tasks}
           insights={insightsShownFor(insights, settings.insightPeriod)}
           query={query}
@@ -749,6 +767,7 @@ export function App() {
   return (
     <main
       aria-label="Tasks"
+      data-platform={platform}
       className="flex h-full min-h-0 w-full flex-col overflow-hidden bg-background text-foreground"
       onMouseDown={() => {
         if (settingsOpen) setSettingsOpen(false);

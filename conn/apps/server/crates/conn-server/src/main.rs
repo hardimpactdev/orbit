@@ -94,7 +94,7 @@ fn main() -> ExitCode {
 }
 
 /// Conn's console subcommands handled by the embedded Laravel console kernel.
-const CONN_CONSOLE_COMMANDS: &[&str] = &["pair", "auth", "project", "thread"];
+const CONN_CONSOLE_COMMANDS: &[&str] = &["pair", "auth", "thread"];
 
 /// CLI flags that consume the immediately following argument as their value.
 fn takes_value(flag: &str) -> bool {
@@ -312,7 +312,7 @@ enum PrescanError {
 }
 
 /// Returns true ONLY when the command line targets one of Conn's known console subcommands
-/// (`pair`, `auth`, `project`, `thread`), while keeping `serve`/`start`,
+/// (`pair`, `auth`, `thread`), while keeping `serve`/`start`,
 /// `--help`/`-h`/`help`, `--version`, paths containing `:`, and unknown commands off Laravel.
 fn should_dispatch_laravel_console(raw: &[String]) -> bool {
     let (before_sep, _) = split_before_separator(raw);
@@ -621,7 +621,7 @@ mod tests {
 
     #[test]
     fn dispatch_only_allows_known_conn_console_commands() {
-        for cmd in ["pair", "auth", "project", "thread"] {
+        for cmd in ["pair", "auth", "thread"] {
             assert!(
                 should_dispatch_laravel_console(&s(&[cmd])),
                 "{cmd} must dispatch to Laravel console"
@@ -692,7 +692,7 @@ mod tests {
             &["--help", "-h"]
         ));
         assert!(!has_flag_before_separator(
-            &s(&["project", "add", "/tmp/p", "--title", "-V"]),
+            &s(&["thread", "start", "p", "hi", "--title", "-V"]),
             &["--version", "-V"]
         ));
         assert!(!has_flag_before_separator(

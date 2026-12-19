@@ -16,6 +16,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
+import { projectIdFor } from "../../../tools/project-id.mjs";
 import { sealedNodeEnv } from "../../../tools/sealed-env.mjs";
 
 const here = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
@@ -188,7 +189,6 @@ try {
     ["claudeAgent", "codex", "claudeLow", "codexWork", "grok"].every((id) => providersLine.includes(id)),
     providersLine,
   );
-  cli("project", "add", workspace, "--title", "Workspace");
   const token = cli("auth", "session", "issue", "--label", "instances-flow", "--token-only");
 
   // `server.updateSettings` and `server.refreshProviders` over the client socket.
@@ -274,18 +274,18 @@ try {
 
   const mcp = new McpSession(origin, `Bearer ${token}`);
   await mcp.initialize();
-  const projects = (await mcp.callTool("conn_project_list", {})).result.structuredContent;
-  const project = projects.projects.find((p) => p.workspaceRoot === NodeFS.realpathSync(workspace));
+  // A thread binds the workspace folder: no project row (7D-8d).
+  const folderPath = NodeFS.realpathSync(workspace);
   let request = 0;
   const launch = (instanceId, model) =>
     mcp.callTool("conn_thread_launch", {
-      projectId: project.id,
+      projectId: projectIdFor(folderPath),
       title: `instances ${instanceId}`,
       message: "Reply with exactly: ok",
       modelSelection: { instanceId, model },
       runtimeMode: "full-access",
       interactionMode: "default",
-      workspaceStrategy: { type: "root" },
+      workspaceStrategy: { type: "existing_folder", folderPath },
       clientRequestId: `instances-${++request}`,
     });
 

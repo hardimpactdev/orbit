@@ -662,7 +662,7 @@ function TaskTabs({
     { id: "evidence", label: "Evidence", count: evidenceCount === null ? null : String(evidenceCount) },
   ];
   return (
-    <div role="tablist" className="flex w-full shrink-0 items-center gap-5 border-b border-shell-divider" style={{ paddingInline: DETAIL_PAD_X_PX }}>
+    <div role="tablist" className="flex w-full shrink-0 items-center gap-5 overflow-x-auto border-b border-shell-divider" style={{ paddingInline: DETAIL_PAD_X_PX }}>
       {tabs.map((tab) => {
         const selected = tab.id === active;
         return (

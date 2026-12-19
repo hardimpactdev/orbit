@@ -2080,6 +2080,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                 action::INSTANCE_DESTROY
                 | action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS
                 | rpc::kind::TASK_WORK => json!({}),
+                rpc::kind::TASK_HISTORY => crate::api::tests::history_answer(params),
                 _ => panic!("unexpected task order {kind}"),
             })
         });
@@ -5675,6 +5676,7 @@ async fn a_promotion_or_rollback_resumes_starts_its_old_default_held(app: Applic
             wireguard_peer: None,
             wireguard: None,
             broker: None,
+            dns_resolution: None,
             instance_power: Default::default(),
             node: "dev".into(),
             observed_at: chrono::Utc::now(),

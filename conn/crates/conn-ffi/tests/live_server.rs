@@ -227,7 +227,7 @@ fn spawn_disposable_server(
         .arg("127.0.0.1:0")
         .arg("--state-dir")
         .arg(state_dir.path())
-        .arg("--project")
+        // The bare form offers its folder as the project.
         .arg(&project_canonical)
         .env("CONN_SERVER_INERT", "1")
         .stdin(Stdio::null())

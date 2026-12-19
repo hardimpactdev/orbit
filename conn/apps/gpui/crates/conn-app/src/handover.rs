@@ -4,10 +4,11 @@
 //! own window (`/usr/bin/open -n -g`). The new copy opens a concealed window at the same frame
 //! and loads as a quiet guest: no control socket, outbox, agent panel requests, preview hosting,
 //! state writes or Chromium. Once its restored thread has loaded it shows itself under the old
-//! window and says READY. The outgoing app writes its last state, then GO with the live delta
-//! (frame, activation, selected thread, reading positions, sidebar scroll, composer selection,
-//! focus). The new copy applies it and commits with DONE, takes over the window, and the outgoing
-//! app hides and quits. Only once the old process has exited does the new copy start what one
+//! window and says READY. The outgoing app writes its last state and, when it is the active app,
+//! hands activation to the new copy, then sends GO with the live delta (frame, activation,
+//! selected thread, reading positions, sidebar scroll, composer selection, focus). The new copy
+//! applies it, shows its window in front (active, when the old app was), commits with DONE and
+//! only then takes clicks; the outgoing app hides and quits. Only once the old process has exited does the new copy start what one
 //! process at a time may hold: the control socket, the outbox, agent panels and Chromium.
 //!
 //! The two processes talk through files in a private folder in the user's temporary directory:
@@ -31,6 +32,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::session_state::{FocusedSurface, SavedReadingPosition, SavedSelection};
 
+mod trace;
+pub(crate) use trace::note;
+
 /// How long the outgoing app waits for the new copy to say READY.
 pub(crate) const READY_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long the new copy waits for its restored thread before it says READY anyway.
@@ -39,6 +43,8 @@ pub(crate) const LOAD_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const SETTLE_TIME: Duration = Duration::from_millis(250);
 /// How long the outgoing app waits for DONE after GO (the new copy only applies the delta).
 pub(crate) const DONE_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long the new copy waits to become the active app before it commits.
+pub(crate) const ACTIVATION_WAIT: Duration = Duration::from_millis(300);
 /// How long a cancelled new copy gets to quit on its own before it is ended.
 pub(crate) const CANCEL_GRACE: Duration = Duration::from_millis(500);
 /// How long a web panel's placeholder may stay after Chromium is released.
@@ -377,9 +383,13 @@ pub(crate) fn try_hold_lock(dir: &Path, name: &str) -> io::Result<Option<std::fs
     }
 }
 
-/// Whether no process holds the lock `name` (or the channel is gone).
+/// Whether no process holds the lock `name`: it was taken here, or the channel (or the lock
+/// file) is gone. Any other error (`EMFILE`, `EACCES`, …) counts as held, never as an exit.
 pub(crate) fn lock_free(dir: &Path, name: &str) -> bool {
-    !matches!(try_hold_lock(dir, name), Ok(None))
+    match try_hold_lock(dir, name) {
+        Ok(held) => held.is_some(),
+        Err(err) => err.kind() == io::ErrorKind::NotFound,
+    }
 }
 
 /// Whether the outgoing app called the handover off.
@@ -387,13 +397,16 @@ pub(crate) fn cancelled(dir: &Path) -> bool {
     read_file(dir, CANCEL).is_some()
 }
 
-/// The new copy commits: under the commit lock, says DONE unless the outgoing app cancelled.
-/// Returns whether it committed.
+/// The new copy commits: under the commit lock, says DONE unless the outgoing app cancelled or
+/// took GO back (a cancel whose `cancel.json` could not be written still removes GO). Returns
+/// whether it committed.
 pub(crate) fn commit(dir: &Path, pid: u32) -> bool {
     let Ok(_lock) = hold_lock(dir, COMMIT_LOCK) else {
         return false;
     };
-    !cancelled(dir) && write_message(dir, DONE, &Pid { pid }).is_ok()
+    !cancelled(dir)
+        && read_file(dir, GO).is_some()
+        && write_message(dir, DONE, &Pid { pid }).is_ok()
 }
 
 /// Whether the new copy `started` committed.
@@ -737,12 +750,48 @@ pub(crate) fn show_under(window: &gpui_kit::Window, below: i64) {
     let _ = (window, below);
 }
 
-/// Makes the new window a normal window again, at `frame` when given, active when `activate`.
+/// Shows the new window as a normal one, at `frame` when given, active when `activate`. It stays
+/// click-through until [`take_clicks_again`].
 pub(crate) fn take_over(window: &gpui_kit::Window, frame: Option<Frame>, activate: bool) {
     #[cfg(target_os = "macos")]
     mac::take_over(window, frame, activate);
     #[cfg(not(target_os = "macos"))]
     let _ = (window, frame, activate);
+}
+
+/// Asks for this app to be active with `window` key and in front (`activateIgnoringOtherApps:`
+/// and `makeKeyAndOrderFront:`).
+pub(crate) fn activate(window: &gpui_kit::Window) {
+    #[cfg(target_os = "macos")]
+    mac::activate(window);
+    #[cfg(not(target_os = "macos"))]
+    let _ = window;
+}
+
+/// `isActive=… isKeyWindow=… isVisible=…` for the handover log.
+pub(crate) fn window_state(window: &gpui_kit::Window) -> String {
+    #[cfg(target_os = "macos")]
+    let (key, visible) = mac::window_flags(window);
+    #[cfg(not(target_os = "macos"))]
+    let (key, visible) = (false, false);
+    let _ = window;
+    format!(
+        "isActive={} isKeyWindow={key} isVisible={visible}",
+        app_active()
+    )
+}
+
+/// The outgoing app, still active, makes the new copy `pid` the active app.
+pub(crate) fn activate_app(pid: u32) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        mac::activate_app(pid)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        false
+    }
 }
 
 /// Whether this app is the active app.
@@ -796,14 +845,23 @@ fn process_start_time(pid: u32) -> Option<u64> {
     }
 }
 
-/// Ends the new copy `started` (`SIGTERM`), only while its process id still names that process:
-/// a process that reuses the id started at another time.
-pub(crate) fn terminate(started: Started) {
-    if started.start_time == 0 || process_start_time(started.pid) != Some(started.start_time) {
+/// Whether the new copy `started` still runs: its process id names a process that started at
+/// the same time (a process that reuses the id started at another). Unknown start times never
+/// match.
+pub(crate) fn process_matches(started: Started) -> bool {
+    started.start_time != 0 && process_start_time(started.pid) == Some(started.start_time)
+}
+
+/// Ends the new copy `started` (`SIGTERM`, or `SIGKILL` when `kill`), only while
+/// [`process_matches`], checked right before the signal.
+pub(crate) fn terminate(started: Started, kill: bool) {
+    if !process_matches(started) {
         return;
     }
     #[cfg(target_os = "macos")]
-    mac::terminate(started.pid);
+    mac::terminate(started.pid, kill);
+    #[cfg(not(target_os = "macos"))]
+    let _ = kill;
 }
 
 fn current_uid() -> Option<u32> {
@@ -1029,7 +1087,6 @@ mod mac {
             }
             let _: () = objc2::msg_send![&*ns_window, setAlphaValue: 1.0_f64];
             let _: () = objc2::msg_send![&*ns_window, setHasShadow: true];
-            let _: () = objc2::msg_send![&*ns_window, setIgnoresMouseEvents: false];
             let _: () = objc2::msg_send![&*ns_window, setAnimationBehavior: ANIMATION_DEFAULT];
             let visible: bool = objc2::msg_send![&*ns_window, isVisible];
             if !visible {
@@ -1037,30 +1094,85 @@ mod mac {
                     objc2::msg_send![&*ns_window, orderFront: std::ptr::null_mut::<AnyObject>()];
             }
         }
-        if !activate {
-            return;
+        if activate {
+            activate_window(&ns_window);
         }
+    }
+
+    pub(super) fn activate(window: &gpui_kit::Window) {
+        if let Some(ns_window) = ns_window(window) {
+            activate_window(&ns_window);
+        }
+    }
+
+    /// Activates this app, then makes `ns_window` key and front.
+    fn activate_window(ns_window: &AnyObject) {
         if let Some(app) = ns_app() {
-            // SAFETY: `respondsToSelector:` takes a selector and returns a `BOOL`. `activate`
-            // (macOS 14, takes nothing) is sent only when the app responds to it, else
-            // `activateIgnoringOtherApps:` takes a `BOOL`, as GPUI's own `activate` sends.
+            // SAFETY: `activateIgnoringOtherApps:` takes a `BOOL`, as GPUI's own `activate`
+            // sends, on the main thread.
             unsafe {
-                let cooperative: bool =
-                    objc2::msg_send![&*app, respondsToSelector: objc2::sel!(activate)];
-                if cooperative {
-                    let _: () = objc2::msg_send![&*app, activate];
-                } else {
-                    let _: () = objc2::msg_send![&*app, activateIgnoringOtherApps: true];
-                }
+                let _: () = objc2::msg_send![&*app, activateIgnoringOtherApps: true];
             }
         }
         // SAFETY: `-[NSWindow makeKeyAndOrderFront:]` takes a nullable sender, on a live window
         // on the main thread.
         unsafe {
             let _: () = objc2::msg_send![
-                &*ns_window,
+                ns_window,
                 makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()
             ];
+        }
+    }
+
+    /// The window's `isKeyWindow` and `isVisible`.
+    pub(super) fn window_flags(window: &gpui_kit::Window) -> (bool, bool) {
+        let Some(ns_window) = ns_window(window) else {
+            return (false, false);
+        };
+        // SAFETY: `isKeyWindow` and `isVisible` return a `BOOL`, on a live window on the main
+        // thread.
+        unsafe {
+            (
+                objc2::msg_send![&*ns_window, isKeyWindow],
+                objc2::msg_send![&*ns_window, isVisible],
+            )
+        }
+    }
+
+    /// `+[NSRunningApplication runningApplicationWithProcessIdentifier:]`.
+    fn running_app(pid: u32) -> Option<Retained<AnyObject>> {
+        let class = AnyClass::get(c"NSRunningApplication")?;
+        let pid = i32::try_from(pid).ok()?;
+        // SAFETY: takes a `pid_t` and returns the app or nil.
+        unsafe { objc2::msg_send![class, runningApplicationWithProcessIdentifier: pid] }
+    }
+
+    pub(super) fn activate_app(pid: u32) -> bool {
+        /// `NSApplicationActivateIgnoringOtherApps`, which has no effect since macOS 14.
+        const IGNORING_OTHER_APPS: usize = 1 << 1;
+        let (Some(target), Some(class)) =
+            (running_app(pid), AnyClass::get(c"NSRunningApplication"))
+        else {
+            return false;
+        };
+        // SAFETY: `+currentApplication` returns this app. `activateFromApplication:options:`
+        // (macOS 14) takes an `NSRunningApplication` and `NSApplicationActivationOptions`
+        // (`NSUInteger`) and is sent only when the target responds to it, else
+        // `activateWithOptions:` takes the options; both return a `BOOL`.
+        unsafe {
+            let from_app: bool = objc2::msg_send![
+                &*target,
+                respondsToSelector: objc2::sel!(activateFromApplication:options:)
+            ];
+            let current: Option<Retained<AnyObject>> = objc2::msg_send![class, currentApplication];
+            match current {
+                Some(current) if from_app => objc2::msg_send![
+                    &*target,
+                    activateFromApplication: &*current,
+                    options: 0_usize
+                ],
+                _ => objc2::msg_send![&*target, activateWithOptions: IGNORING_OTHER_APPS],
+            }
         }
     }
 
@@ -1073,29 +1185,17 @@ mod mac {
     }
 
     pub(super) fn yield_to(pid: u32) {
-        let (Some(app), Some(running_class), Ok(pid)) = (
-            ns_app(),
-            AnyClass::get(c"NSRunningApplication"),
-            i32::try_from(pid),
-        ) else {
+        let (Some(app), Some(target)) = (ns_app(), running_app(pid)) else {
             return;
         };
-        // SAFETY: `+[NSRunningApplication runningApplicationWithProcessIdentifier:]` takes a
-        // `pid_t` and returns the app or nil. `yieldActivationToApplication:` (macOS 14) takes an
-        // `NSRunningApplication` and is sent only when `NSApp` responds to it.
+        // SAFETY: `yieldActivationToApplication:` (macOS 14) takes an `NSRunningApplication` and
+        // is sent only when `NSApp` responds to it.
         unsafe {
             let can_yield: bool = objc2::msg_send![
                 &*app,
                 respondsToSelector: objc2::sel!(yieldActivationToApplication:)
             ];
-            if !can_yield {
-                return;
-            }
-            let target: Option<Retained<AnyObject>> = objc2::msg_send![
-                running_class,
-                runningApplicationWithProcessIdentifier: pid
-            ];
-            if let Some(target) = target {
+            if can_yield {
                 let _: () = objc2::msg_send![&*app, yieldActivationToApplication: &*target];
             }
         }
@@ -1149,16 +1249,17 @@ mod mac {
         Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
     }
 
-    pub(super) fn terminate(pid: u32) {
+    pub(super) fn terminate(pid: u32, kill: bool) {
         let Ok(pid) = libc::pid_t::try_from(pid) else {
             return;
         };
         if pid <= 0 || pid == libc::pid_t::try_from(std::process::id()).unwrap_or(0) {
             return;
         }
-        // SAFETY: `kill` sends `SIGTERM` to one process (`pid` is positive, never this one).
+        let signal = if kill { libc::SIGKILL } else { libc::SIGTERM };
+        // SAFETY: `kill` sends one signal to one process (`pid` is positive, never this one).
         unsafe {
-            libc::kill(pid, libc::SIGTERM);
+            libc::kill(pid, signal);
         }
     }
 
@@ -1440,6 +1541,15 @@ mod tests {
             lock_free(&dir, OUTGOING_LOCK),
             "closing it (or exiting) lets go"
         );
+        // An error other than a missing file (here `EACCES`) never reads as a free lock.
+        use std::os::unix::fs::PermissionsExt as _;
+        let locked = dir.join(INCOMING_LOCK);
+        std::fs::write(&locked, b"").expect("lock file");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        assert!(
+            !lock_free(&dir, INCOMING_LOCK),
+            "an unopenable lock is not free"
+        );
         std::fs::remove_dir_all(&dir).expect("remove");
         assert!(
             lock_free(&dir, INCOMING_LOCK),
@@ -1476,6 +1586,11 @@ mod tests {
         assert!(!committed(&dir, started));
         assert_eq!(cancel(&dir, Some(started)), CancelOutcome::Cancelled);
 
+        // GO taken back without `cancel.json` (its write failed): the commit still refuses.
+        let (_temp, dir) = channel();
+        assert!(!commit(&dir, 42), "no GO, no commit");
+        assert!(!committed(&dir, started));
+
         // A channel that went away cannot be cancelled, nor counts as committed.
         std::fs::remove_dir_all(&dir).expect("remove");
         assert_eq!(cancel(&dir, Some(started)), CancelOutcome::Failed);
@@ -1488,15 +1603,21 @@ mod tests {
         assert!(own > 0);
         assert_eq!(process_start_time(std::process::id()), Some(own));
         assert_eq!(process_start_time(0), None);
-        // A record whose start time does not match is never signalled (this process stays).
-        terminate(Started {
+        let own_record = Started {
             pid: std::process::id(),
-            start_time: own + 1,
-        });
-        terminate(Started {
-            pid: std::process::id(),
-            start_time: 0,
-        });
+            start_time: own,
+        };
+        assert!(process_matches(own_record));
+        // A record whose start time does not match (or is unknown) is never signalled, even
+        // with `SIGKILL` (this process stays).
+        for start_time in [own + 1, 0] {
+            let other = Started {
+                start_time,
+                ..own_record
+            };
+            assert!(!process_matches(other));
+            terminate(other, true);
+        }
     }
 
     #[test]

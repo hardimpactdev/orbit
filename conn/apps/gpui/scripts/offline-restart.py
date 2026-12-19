@@ -178,11 +178,11 @@ def prove(app, server_bin, directory, outline=False):
 
         title = "Offline reconnect proof"
         assert title not in opened["projects"]
-        project = directory / "reconnect-project"
+        # The restarted server offers the folder it serves; the folder's name is the title.
+        project = directory / title
         project.mkdir()
-        subprocess.run([server_bin, "project", "add", project, "--state-dir", state,
-                        "--title", title], check=True, env=env)
-        offline.enter_context(running(server, env, directory, "server.log"))
+        offline.enter_context(running(server + [project, "--auto-bootstrap-project-from-cwd"],
+                                      env, directory, "server.log"))
         wait_for_dump(client, lambda d: title in d["projects"] and shows_pinned(d, True),
                       "the new server project and synchronized pinned conversation")
         print(f"Reconnected: {pinned} stayed selected with its messages. "

@@ -166,11 +166,14 @@ async fn mcp(
     }
     let params = &input["params"];
     let result = match params["name"].as_str().unwrap() {
-        "conn_project_list" => {
-            json!({"projects": [{"id":"p","workspaceRoot":"/srv/workspace"}],"nextCursor":null})
-        }
         "conn_thread_launch" => {
-            assert_eq!(params["arguments"]["projectId"], "p");
+            // The relay launches on the task checkout itself, under Conn Server's id for its root and with no
+            // Station project row; an MCP client outside a Conn thread must name a project.
+            assert_eq!(params["arguments"]["projectId"], "project:697001a97dde0d09");
+            assert_eq!(
+                params["arguments"]["workspaceStrategy"],
+                json!({"type": "existing_folder", "folderPath": "/srv/workspace"})
+            );
             assert!(params["arguments"]["message"].is_null());
             let sent = &params["arguments"]["modelSelection"];
             let mut saved =

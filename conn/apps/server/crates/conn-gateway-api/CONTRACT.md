@@ -138,7 +138,7 @@ No route was added to Orbit's document for either release.
 | --- | --- | --- |
 | `crates/conn-orbit` (desktop and iPhone; `gateway.rs` allowlist) | `GET /conn/me`, `PUT /conn/me/profile`, `GET`/`POST /conn/profiles`, `GET`/`PATCH /conn/profiles/{id}/settings`, `GET /conn/environments/{id}/session`; below `/api/v1`: `GET /projects`, `/nodes`, `/instances`, `/tasks`, `/tasks/{id}`, `/task-insights`, `/realtime`, `/operations/{uuid}`; `POST /instances`, `/instances/{id}/wake`, `/realtime/auth` | all served (`node-list`, `instance-list`, `instance-create`, `task-list` and `task-show` are not in `operations.txt`; `conn-orbit` decodes them by hand) |
 | `apps/server/crates/conn-server/src/orbit_link.rs` | `GET /api/v1/nodes`, `/api/v1/instances`, `/api/v1/conn/environments/{id}/session`, `/api/v1/operations/{id}` | all served (it called the two pairing routes until 2B-7) |
-| `apps/server/orbit/t3-orbit-register` | `POST /api/v1/conn/environments` | served |
+| Orbit's Technician, `crates/agent/src/conn_guest/register.rs` at the repository root (Linux and Mac) | `POST /api/v1/conn/environments` (`conn-environment-register`) | served (7D-9a: registers the host Conn Server at start and before its admin session ends, from the Node's WireGuard address; 7D-9b removed the `t3-orbit-register` shell it replaced) |
 
 Orbit's `GET /conn/me` names the node and its profile only. `conn-orbit` decodes the node `id`,
 `wireguard_ip` and `profile_channel` it does not send as `0`, `""` and `None`. Profile events

@@ -282,8 +282,8 @@ def prove(app, server_bin, directory, phases, expect_baseline):
         env.pop(key, None)
     project_dir = directory / "project"
     project_dir.mkdir()
-    subprocess.run([server_bin, "project", "add", project_dir, "--state-dir", state, "--title",
-                    "History proof"], check=True, env=env, stdout=subprocess.DEVNULL)
+    # The server offers the folder it serves as the fixture's one project.
+    server += [project_dir, "--auto-bootstrap-project-from-cwd"]
     with token_file.open("wb") as out:
         subprocess.run([server_bin, "auth", "session", "issue", "--state-dir", state,
                         "--token-only"], env=env, stdout=out, check=True)

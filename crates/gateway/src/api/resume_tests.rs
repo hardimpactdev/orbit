@@ -419,6 +419,7 @@ async fn report(state: &TestState, installed: &[&str]) {
             wireguard_peer: None,
             wireguard: None,
             broker: None,
+            dns_resolution: None,
             instance_power: Default::default(),
             node: "n".into(),
             observed_at: Utc::now(),

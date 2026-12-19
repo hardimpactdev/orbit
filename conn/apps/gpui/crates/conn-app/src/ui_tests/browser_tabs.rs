@@ -428,3 +428,312 @@ fn parked_browsers_beyond_the_cap_close_least_recently_shown_first(cx: &mut Test
     );
     assert!(pages[2..].iter().all(|(_, page)| page.upgrade().is_some()));
 }
+
+// ---------------------------------------------------------------------------------------------
+// Orbit task previews: opened only from Hub's fresh `GET /tasks/{id}`.
+// ---------------------------------------------------------------------------------------------
+
+/// The interactive task the preview tests open.
+pub(super) const PREVIEW_TASK: i64 = 629;
+/// The preview Hub named when the user last looked: cached, so never opened as such.
+pub(super) const CACHED_PREVIEW: &str = "https://task-629.orbit.test";
+/// The primary environment every preview test learns, so agent rows can name it.
+pub(super) const PREVIEW_ENV: &str = "env-a";
+
+/// A Gateway that answers `GET /tasks/{id}` from a queue and records each read.
+pub(super) struct HubTasks {
+    replies: std::sync::Mutex<std::collections::VecDeque<(u16, serde_json::Value)>>,
+    reads: std::sync::Mutex<Vec<String>>,
+}
+
+impl HubTasks {
+    pub(super) fn new(replies: Vec<(u16, serde_json::Value)>) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            replies: std::sync::Mutex::new(replies.into()),
+            reads: std::sync::Mutex::default(),
+        })
+    }
+
+    pub(super) fn reads(&self) -> Vec<String> {
+        self.reads.lock().expect("reads").clone()
+    }
+}
+
+impl conn_desktop::orbit::GatewayTransport for HubTasks {
+    fn send(
+        &self,
+        request: conn_desktop::orbit::GatewayRequest,
+    ) -> futures::future::BoxFuture<
+        '_,
+        Result<conn_desktop::orbit::GatewayResponse, conn_desktop::orbit::GatewayError>,
+    > {
+        self.reads.lock().expect("reads").push(request.path);
+        let (status, body) = self
+            .replies
+            .lock()
+            .expect("replies")
+            .pop_front()
+            .unwrap_or((
+                404,
+                json!({ "error": { "code": "http.404", "message": "gone" } }),
+            ));
+        Box::pin(async move {
+            Ok(conn_desktop::orbit::GatewayResponse {
+                status,
+                body: body.to_string(),
+            })
+        })
+    }
+}
+
+/// `GET /tasks/{id}` of the interactive task, its agent running in `agent_thread` on
+/// [`PREVIEW_ENV`], with `preview` as Hub's `interactive.preview` (or none).
+pub(super) fn task_reply(
+    agent_thread: &str,
+    preview: Option<(&str, &str)>,
+) -> (u16, serde_json::Value) {
+    let mut task = json!({
+        "id": PREVIEW_TASK, "title": "Preview task", "status": "running",
+        "project": { "id": 7, "slug": "conn", "name": "Conn", "code": "CON" },
+        "agents": [{
+            "id": 1, "role": "implementer", "current": true,
+            "conn": { "environment_id": PREVIEW_ENV, "thread_id": agent_thread }
+        }]
+    });
+    if let Some((url, node)) = preview {
+        task["interactive"] = json!({ "preview": { "url": url, "node": node } });
+    }
+    (200, json!({ "data": task }))
+}
+
+/// Hub's refusal of a Node without access.
+pub(super) fn denied_reply() -> (u16, serde_json::Value) {
+    (
+        403,
+        json!({ "error": { "code": "node_access.required", "message": "No access to this task." } }),
+    )
+}
+
+/// The cached preview the user chose.
+pub(super) fn cached_preview() -> conn_desktop::orbit::tasks::TaskPreview {
+    conn_desktop::orbit::tasks::TaskPreview {
+        url: CACHED_PREVIEW.to_owned(),
+        node: "nick".to_owned(),
+    }
+}
+
+/// Mounts two threads on [`PREVIEW_ENV`], reading tasks from `hub`.
+pub(super) fn mount_preview_app(
+    cx: &mut TestAppContext,
+    hub: &std::sync::Arc<HubTasks>,
+) -> (
+    gpui_kit::AnyWindowHandle,
+    gpui_kit::Entity<crate::app::ConnApp>,
+) {
+    // The Gateway read runs on the shared runtime's threads.
+    cx.executor().allow_parking();
+    let (window, app) = mount_two_thread_app(cx);
+    let client = conn_desktop::orbit::OrbitTasksClient::new(hub.clone());
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.learn_primary_environment_for_test(PREVIEW_ENV, cx);
+            app.set_task_preview_client_for_test(client);
+        })
+    });
+    (window, app)
+}
+
+/// Pumps until the last preview request settled. One that never settles reads as an error no
+/// test expects.
+pub(super) fn settle_preview(
+    cx: &mut TestAppContext,
+    window: gpui_kit::AnyWindowHandle,
+    app: &gpui_kit::Entity<crate::app::ConnApp>,
+) -> Result<String, String> {
+    (0..200)
+        .find_map(|_| {
+            render_frames(cx, window);
+            let outcome = cx.update(|cx| app.read(cx).last_task_preview_for_test());
+            if outcome.is_none() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            outcome
+        })
+        .unwrap_or_else(|| Err("the task preview request never settled".to_owned()))
+}
+
+/// The address each browser tab of the shown thread loads.
+pub(super) fn shown_targets(
+    cx: &mut TestAppContext,
+    app: &gpui_kit::Entity<crate::app::ConnApp>,
+) -> Vec<Option<String>> {
+    cx.update(|cx| {
+        let app = app.read(cx);
+        app.right_panel_tabs()
+            .browser_ids()
+            .map(|id| app.browser_target_for_test(id, cx))
+            .collect()
+    })
+}
+
+/// The task's own thread opens Hub's preview in a new Browser tab, from a read made just then:
+/// each request reads the task again, nothing cached answers it.
+#[gpui_kit::test]
+fn browser_tabs_open_a_task_preview_only_from_a_fresh_hub_read(cx: &mut TestAppContext) {
+    const THREAD: &str = "thread-selected";
+    let preview = Some((CACHED_PREVIEW, "nick"));
+    let hub = HubTasks::new(vec![
+        task_reply(THREAD, preview),
+        task_reply(THREAD, preview),
+    ]);
+    let (window, app) = mount_preview_app(cx, &hub);
+    let (tab, _) = open_thread_browser(cx, window, &app, THREAD);
+
+    for round in 1..=2 {
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.open_task_preview_from(Some(tab), PREVIEW_TASK, Some(cached_preview()), cx);
+            })
+        });
+        assert_eq!(
+            settle_preview(cx, window, &app),
+            Ok(CACHED_PREVIEW.to_owned())
+        );
+        assert_eq!(
+            hub.reads(),
+            vec![format!("/tasks/{PREVIEW_TASK}"); round],
+            "every open reads the task from Hub again"
+        );
+    }
+    let targets = shown_targets(cx, &app);
+    assert_eq!(targets.len(), 3, "each open made its own tab");
+    let opened = targets
+        .iter()
+        .filter(|t| t.as_deref() == Some(CACHED_PREVIEW));
+    assert_eq!(opened.count(), 2);
+
+    // Without an earlier read the fresh preview still opens: it is the only address used.
+    let hub = HubTasks::new(vec![task_reply(
+        THREAD,
+        Some(("https://fresh.orbit.test", "nick")),
+    )]);
+    let client = conn_desktop::orbit::OrbitTasksClient::new(hub);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_task_preview_client_for_test(client);
+            app.open_task_preview_from(Some(tab), PREVIEW_TASK, None, cx);
+        })
+    });
+    assert_eq!(
+        settle_preview(cx, window, &app),
+        Ok("https://fresh.orbit.test".to_owned())
+    );
+}
+
+/// When the fresh read names another preview, none, or is refused, nothing opens: the cached
+/// preview is never loaded in any tab.
+#[gpui_kit::test]
+fn browser_tabs_refuse_a_changed_missing_or_denied_task_preview(cx: &mut TestAppContext) {
+    const THREAD: &str = "thread-selected";
+    let hub = HubTasks::new(vec![
+        task_reply(THREAD, Some(("https://task-630.orbit.test", "nick"))),
+        task_reply(THREAD, Some((CACHED_PREVIEW, "beast"))),
+        task_reply(THREAD, None),
+        task_reply(
+            THREAD,
+            Some(("https://task-629.orbit.test/admin?x=1", "nick")),
+        ),
+        denied_reply(),
+    ]);
+    let (window, app) = mount_preview_app(cx, &hub);
+    let (tab, _) = open_thread_browser(cx, window, &app, THREAD);
+    let before = shown_targets(cx, &app);
+
+    for expected in [
+        "changed",
+        "changed",
+        "no longer offers a preview",
+        "no longer offers a preview",
+        "No access to this task.",
+    ] {
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.open_task_preview_from(Some(tab), PREVIEW_TASK, Some(cached_preview()), cx);
+            })
+        });
+        let outcome = settle_preview(cx, window, &app);
+        let Err(error) = outcome else {
+            panic!("expected a refusal naming {expected:?}, got {outcome:?}");
+        };
+        assert!(error.contains(expected), "{error:?} names {expected:?}");
+        assert_eq!(shown_targets(cx, &app), before, "no tab opened or moved");
+    }
+    assert_eq!(hub.reads().len(), 5, "each attempt read the task afresh");
+    let chat_error = cx.update(|cx| app.read(cx).chat_for_test().read(cx).error_for_test());
+    assert!(
+        chat_error.is_some_and(|error| error.contains("No access")),
+        "the shown thread's chat says why"
+    );
+}
+
+/// A preview opens only in the panel of the thread Hub names as the task's (or the thread that
+/// made it), and stays in that thread: another thread's panel never gets it.
+#[gpui_kit::test]
+fn browser_tabs_keep_a_task_preview_in_its_own_thread(cx: &mut TestAppContext) {
+    use conn_state::PanelSurface;
+    let preview = Some((CACHED_PREVIEW, "nick"));
+    let hub = HubTasks::new(vec![
+        // Hub names thread-selected's agent, but thread-other asks.
+        task_reply("thread-selected", preview),
+        // thread-selected asks from its parked panel while thread-other shows.
+        task_reply("thread-selected", preview),
+    ]);
+    let (window, app) = mount_preview_app(cx, &hub);
+    let (parked, _) = open_thread_browser(cx, window, &app, "thread-selected");
+    let (shown, _) = open_thread_browser(cx, window, &app, "thread-other");
+    let shown_before = shown_targets(cx, &app);
+
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.open_task_preview_from(Some(shown), PREVIEW_TASK, Some(cached_preview()), cx);
+        })
+    });
+    let outcome = settle_preview(cx, window, &app);
+    assert!(
+        outcome
+            .as_ref()
+            .is_err_and(|error| error.contains("another thread")),
+        "{outcome:?}"
+    );
+    assert_eq!(shown_targets(cx, &app), shown_before);
+
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.open_task_preview_from(Some(parked), PREVIEW_TASK, Some(cached_preview()), cx);
+        })
+    });
+    assert_eq!(
+        settle_preview(cx, window, &app),
+        Ok(CACHED_PREVIEW.to_owned())
+    );
+    assert_eq!(
+        shown_targets(cx, &app),
+        shown_before,
+        "the shown thread's panel does not change"
+    );
+    cx.update(|cx| {
+        assert_eq!(
+            app.read(cx).right_panel_tabs().active(),
+            Some(&PanelSurface::Browser(shown))
+        );
+    });
+    cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-selected", cx)));
+    render_frames(cx, window);
+    let targets = shown_targets(cx, &app);
+    assert_eq!(
+        targets.len(),
+        2,
+        "the preview joined the task thread's panel"
+    );
+    assert_eq!(targets[1].as_deref(), Some(CACHED_PREVIEW));
+}

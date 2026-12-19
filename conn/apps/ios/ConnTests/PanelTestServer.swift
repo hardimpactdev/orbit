@@ -179,3 +179,40 @@ func waitUntil(_ what: String, timeout: TimeInterval = 15, _ condition: () -> Bo
         try await Task.sleep(for: .milliseconds(20))
     }
 }
+
+/// Stands in for Rust's host action authorization (`OrbitCore.panelBridgeAuthorizeHostAction`):
+/// records every action, can hold them until `release()`, and can refuse with `fail(with:)`.
+final class PanelHostActionRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [FfiPanelHostActionRequest] = []
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+    private var holding = false
+    private var refusal: FfiPanelBridgeError?
+
+    var requests: [FfiPanelHostActionRequest] { lock.withLock { recorded } }
+
+    func hold(_ on: Bool) { lock.withLock { holding = on } }
+
+    func fail(with error: FfiPanelBridgeError?) { lock.withLock { refusal = error } }
+
+    func release() {
+        let continuations = lock.withLock { () -> [CheckedContinuation<Void, Never>] in defer { waiting = [] }; return waiting }
+        continuations.forEach { $0.resume() }
+    }
+
+    var authorize: PanelHostActionAuthorize {
+        { [self] request in
+            let held = record(request)
+            if held { await withCheckedContinuation { park($0) } }
+            if let error = lock.withLock({ refusal }) { throw error }
+        }
+    }
+
+    private func record(_ request: FfiPanelHostActionRequest) -> Bool {
+        lock.withLock { recorded.append(request); return holding }
+    }
+
+    private func park(_ continuation: CheckedContinuation<Void, Never>) {
+        lock.withLock { waiting.append(continuation) }
+    }
+}

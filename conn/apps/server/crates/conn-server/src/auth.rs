@@ -100,7 +100,7 @@ pub const SESSION_TTL_MS: u64 = 30 * 24 * 60 * MINUTE_MS;
 pub const TICKET_TTL_MS: u64 = 5 * MINUTE_MS;
 /// The longest life a session or pairing link can get: ten years.
 pub const MAX_TTL_MS: u64 = 10 * 366 * 24 * 60 * MINUTE_MS;
-/// The label of the admin session `t3-orbit-register` issues for the Orbit Gateway.
+/// The label of the admin session Orbit's Technician issues for the Orbit Gateway when it registers this server.
 pub const ORBIT_GATEWAY_REGISTRATION_LABEL: &str = "Orbit Gateway";
 
 /// The session lifetime that ends only on revoke. Stored as [`MAX_TTL_MS`], so every reader
@@ -111,9 +111,11 @@ pub const UNTIL_REVOKED: &str = "until-revoked";
 pub const SUBJECT_ONE_TIME_TOKEN: &str = "one-time-token";
 pub const SUBJECT_CLI_SESSION: &str = "cli-issued-session";
 pub const SUBJECT_DESKTOP_BOOTSTRAP: &str = "desktop-bootstrap";
-/// Sessions the Orbit Gateway holds for another environment's Node (`orbitHeld` on
-/// `POST /api/auth/pairing-token`). Such a session acts for that environment's agents: it may
-/// name its sender thread, and on `/mcp` it does not require Linked environments to be on.
+/// Sessions the Orbit Gateway holds for another environment's Node on a host. The Technician
+/// issues them with this server's CLI (`auth session issue`); an older server also issued them
+/// from an `orbitHeld` pairing code, and a stored one still spends. Such a session acts for that
+/// environment's agents: it may name its sender thread, and on `/mcp` it does not require Linked
+/// environments to be on.
 pub const SUBJECT_ORBIT_HELD: &str = "orbit-held-session";
 /// The subject prefix of a session the Orbit Gateway holds on an Orbit instance's server:
 /// `orbit-held-<UUID, simple form>`, issued by the Node agent with this server's CLI
@@ -157,10 +159,10 @@ impl Principal {
 }
 
 /// Whether a session's subject says the Orbit Gateway issued it for another environment's
-/// Node. Only trusted issuance sets these subjects: a host's [`SUBJECT_ORBIT_HELD`] comes from
-/// a code only the Gateway's own admin session may mint (`orbitHeld`), and an instance's
-/// `orbit-held-<32 hex>` from the Node agent through this server's CLI. A pairing code a client
-/// spends never carries either, and a label is never read.
+/// Node. Only trusted issuance sets these subjects: a host's [`SUBJECT_ORBIT_HELD`] and an
+/// instance's `orbit-held-<32 hex>` both come through this server's CLI (or, for a host, from
+/// a held code an older server stored). An ordinary pairing code a client spends never carries
+/// either, and a label is never read.
 pub fn is_hub_held_subject(subject: &str) -> bool {
     subject == SUBJECT_ORBIT_HELD
         || subject
@@ -1055,9 +1057,11 @@ impl AuthStore {
         self.issue_pairing_as(request, SUBJECT_ONE_TIME_TOKEN)
     }
 
-    /// A one-time pairing link whose session the Orbit Gateway holds for another
-    /// environment's Node ([`SUBJECT_ORBIT_HELD`]). The caller has checked the scopes.
-    pub fn issue_orbit_held_pairing(
+    /// Stores an Orbit held pairing code ([`SUBJECT_ORBIT_HELD`]) as an older server issued it
+    /// over HTTP. This server no longer issues one, but a stored code still spends: tests use
+    /// this to keep that historical credential recognized.
+    #[cfg(test)]
+    pub(crate) fn seed_orbit_held_pairing_for_test(
         &self,
         request: PairingRequest,
     ) -> io::Result<IssuedPairingCode> {
@@ -1591,7 +1595,7 @@ impl AuthStore {
             .is_some_and(|(_, s)| s.expires_at_ms > now))
     }
 
-    /// Whether a live session carries `label`. `t3-orbit-register` issues one labeled
+    /// Whether a live session carries `label`. Orbit's Technician issues one labeled
     /// "Orbit Gateway", so this says whether Orbit has registered this server.
     /// Fails closed with [`AuthError`] when the backing store cannot be refreshed.
     pub fn has_session_labeled(&self, label: &str) -> Result<bool, AuthError> {
@@ -1601,20 +1605,6 @@ impl AuthStore {
             .sessions
             .values()
             .any(|s| s.expires_at_ms > now && s.client.label.as_deref() == Some(label)))
-    }
-
-    /// Whether `session_id` is a live session `t3-orbit-register` (or a container's
-    /// `clone-register`) issued for the Orbit Gateway: a CLI-issued session labeled
-    /// "Orbit Gateway". Only it may mint codes for Orbit held sessions ([`SUBJECT_ORBIT_HELD`]).
-    /// Fails closed with [`AuthError`] when the backing store cannot be refreshed.
-    pub fn is_orbit_gateway_session(&self, session_id: &str) -> Result<bool, AuthError> {
-        let now = now_ms();
-        let state = self.try_refresh_read()?;
-        Ok(state.session_by_id(session_id).is_some_and(|(_, s)| {
-            s.expires_at_ms > now
-                && s.subject == SUBJECT_CLI_SESSION
-                && s.client.label.as_deref() == Some(ORBIT_GATEWAY_REGISTRATION_LABEL)
-        }))
     }
 
     /// Unspent, unexpired pairing links, oldest first. Purpose-bound codes are not listed
@@ -3329,11 +3319,12 @@ mod tests {
         );
     }
 
-    /// A code for a session the Orbit Gateway holds ([`SUBJECT_ORBIT_HELD`]), with the standard
-    /// scopes: the pairing that still grants a session that may enter (plan 227).
+    /// A stored, historical code for a session the Orbit Gateway holds ([`SUBJECT_ORBIT_HELD`]),
+    /// with the standard scopes: the pairing that still grants a session that may enter
+    /// (plan 227).
     fn held_code(store: &AuthStore, ttl_ms: u64) -> IssuedPairingCode {
         store
-            .issue_orbit_held_pairing(PairingRequest::standard(None, ttl_ms))
+            .seed_orbit_held_pairing_for_test(PairingRequest::standard(None, ttl_ms))
             .unwrap()
     }
 

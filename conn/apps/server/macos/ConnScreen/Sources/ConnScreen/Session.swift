@@ -57,7 +57,7 @@ final class Session: VideoSink, @unchecked Sendable {
                 connLog("connection #\(id): Screen Recording is not granted; serving input and clipboard only")
                 send(.error(
                     code: "screen_capture_denied",
-                    message: "Screen Recording is not granted to ConnScreen"
+                    message: "Screen Recording is not granted to Agent Station Screen"
                 ))
             }
         }
@@ -177,7 +177,7 @@ final class Session: VideoSink, @unchecked Sendable {
             if !CGPreflightPostEventAccess() {
                 send(.error(
                     code: "post_events_denied",
-                    message: "ConnScreen may not post events; grant Accessibility in System Settings"
+                    message: "Agent Station Screen may not post events; grant Accessibility in System Settings"
                 ))
             }
         }

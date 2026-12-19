@@ -7,9 +7,9 @@
 use schemars::SchemaGenerator;
 
 use crate::{
-    BrokerHealth, ConnMe, DnsObservation, ErrorBody, HeldSession, InstanceResolution,
-    KernelObservation, OperationRecord, ProjectDestination, TimeObservation, WireGuardHealth,
-    wire::Data,
+    BrokerHealth, ConnMe, DnsObservation, DnsResolutionHealth, ErrorBody, HeldSession,
+    InstanceResolution, KernelObservation, OperationRecord, PrivateRouteHealth, ProjectDestination,
+    TimeObservation, WireGuardHealth, wire::Data,
 };
 
 /// Register the operations' answer schemas and the shared Node observation components.
@@ -25,4 +25,6 @@ pub fn register(generator: &mut SchemaGenerator) {
     generator.subschema_for::<DnsObservation>();
     generator.subschema_for::<WireGuardHealth>();
     generator.subschema_for::<BrokerHealth>();
+    generator.subschema_for::<DnsResolutionHealth>();
+    generator.subschema_for::<PrivateRouteHealth>();
 }

@@ -18,11 +18,11 @@ use crate::SLUG;
 use crate::store::{sql, ts};
 use crate::tasks;
 
-/// The temporary history writes. Station's teardown capture is their production caller (`4C-6`).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Station's teardown capture writes exports here")
-)]
+/// The temporary history writes. The teardown capture ([`crate::capture`]) is their production caller.
+///
+/// Every write is insert-once or a conditional update: a stored `complete` capture is never replaced, and an
+/// `incomplete` one only by a `complete` capture or by an `incomplete` one that holds at least as much message content,
+/// so a teardown retry that reads less, fails or times out never erases what an earlier attempt kept.
 pub(crate) mod history {
     use chrono::Utc;
     use orbit_extension::{HostResult, Refusal};
@@ -92,17 +92,31 @@ pub(crate) mod history {
         }
     }
 
-    /// Stores the temporary export of a recorded conversation (`task_agent_conversations.id`), replacing an earlier one.
-    /// Refuses with `tasks.archived` once the conversation's task is archived.
-    pub(crate) async fn store_export(conversation: i64, export: Export<'_>) -> HostResult<()> {
+    /// The condition under which a new capture replaces a stored one; see [`self`].
+    macro_rules! replaces {
+        ($table:literal) => {
+            concat!(
+                " WHERE ", $table, ".status <> 'complete'
+                   AND (excluded.status = 'complete' OR length(excluded.messages) >= length(", $table, ".messages))"
+            )
+        };
+    }
+
+    /// Stores the temporary export of a recorded conversation (`task_agent_conversations.id`), unless a stored one is
+    /// kept ([`self`]). Answers whether this capture is stored now. Refuses with `tasks.archived` once the
+    /// conversation's task is archived.
+    pub(crate) async fn store_export(conversation: i64, export: Export<'_>) -> HostResult<bool> {
         let capture = export.capture;
-        sql("INSERT INTO task_conversation_exports
+        let stored = sql(concat!(
+            "INSERT INTO task_conversation_exports
                 (conversation_id, messages, tool_activity, exported_at, envelope_version, status, reason, omitted)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT (conversation_id) DO UPDATE SET
                  messages = excluded.messages, tool_activity = excluded.tool_activity, exported_at = excluded.exported_at,
                  envelope_version = excluded.envelope_version, status = excluded.status, reason = excluded.reason,
-                 omitted = excluded.omitted")?
+                 omitted = excluded.omitted",
+            replaces!("task_conversation_exports")
+        ))?
         .bind(conversation)
         .bind(export.messages)
         .bind(export.tool_activity)
@@ -111,29 +125,33 @@ pub(crate) mod history {
         .bind(capture.status())
         .bind(capture.reason)
         .bind(capture.omitted())
-        .statement()
+        .update()
         .await
         .map_err(export_error)?;
-        Ok(())
+        Ok(stored > 0)
     }
 
-    /// Stores the temporary export of a child thread captured under a recorded conversation, replacing an earlier one.
-    /// Refuses with `tasks.archived` once the conversation's task is archived.
+    /// Stores the temporary export of a child thread captured under a recorded conversation, unless a stored one is
+    /// kept ([`self`]). Answers whether this capture is stored now. Refuses with `tasks.archived` once the
+    /// conversation's task is archived.
     pub(crate) async fn store_child_export(
         conversation: i64,
         environment: &str,
         child_thread: &str,
         export: Export<'_>,
-    ) -> HostResult<()> {
+    ) -> HostResult<bool> {
         let capture = export.capture;
-        sql("INSERT INTO task_conversation_child_exports
+        let stored = sql(concat!(
+            "INSERT INTO task_conversation_child_exports
                 (conversation_id, environment_id, child_thread_id, messages, tool_activity, exported_at,
                  envelope_version, status, reason, omitted)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT (conversation_id, environment_id, child_thread_id) DO UPDATE SET
                  messages = excluded.messages, tool_activity = excluded.tool_activity, exported_at = excluded.exported_at,
                  envelope_version = excluded.envelope_version, status = excluded.status, reason = excluded.reason,
-                 omitted = excluded.omitted")?
+                 omitted = excluded.omitted",
+            replaces!("task_conversation_child_exports")
+        ))?
         .bind(conversation)
         .bind(environment)
         .bind(child_thread)
@@ -144,10 +162,10 @@ pub(crate) mod history {
         .bind(capture.status())
         .bind(capture.reason)
         .bind(capture.omitted())
-        .statement()
+        .update()
         .await
         .map_err(export_error)?;
-        Ok(())
+        Ok(stored > 0)
     }
 }
 

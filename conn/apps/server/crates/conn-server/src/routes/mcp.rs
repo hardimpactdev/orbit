@@ -547,8 +547,8 @@ mod tests {
     }
 
     /// A session the Orbit Gateway holds for another environment's Node names its sender: a
-    /// host's (its pairing minted with `orbitHeld`) and an instance's (CLI-issued under
-    /// `orbit-held-<UUID>`). Another CLI session does not, whatever its label, and an ordinary
+    /// host's (CLI-issued as `orbit-held-session`, or from a stored historical held code) and an
+    /// instance's (CLI-issued under `orbit-held-<UUID>`). Another CLI session does not, whatever its label, and an ordinary
     /// device session no longer enters (plan 227).
     #[test]
     fn only_an_orbit_held_native_session_names_a_sender() {
@@ -572,7 +572,7 @@ mod tests {
             ttl_ms: 60_000,
             session_ttl_ms: None,
         };
-        let held = auth.issue_orbit_held_pairing(pairing()).unwrap();
+        let held = auth.seed_orbit_held_pairing_for_test(pairing()).unwrap();
         let device = auth.issue_pairing(pairing()).unwrap();
         let cli = |subject: Option<String>, label: &str| {
             auth.issue_session(crate::auth::SessionRequest {
@@ -589,6 +589,13 @@ mod tests {
         let instance = format!("orbit-held-{}", conn_support::uuid_v4().replace('-', ""));
         for (token, names) in [
             (exchange(&held.code), true),
+            (
+                cli(
+                    Some(crate::auth::SUBJECT_ORBIT_HELD.into()),
+                    "nick via Orbit",
+                ),
+                true,
+            ),
             (cli(Some(instance), "nick via Orbit"), true),
             (cli(None, "nick via Orbit"), false),
             (cli(Some("orbit-held-x".into()), "Orbit Gateway"), false),
