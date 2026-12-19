@@ -773,6 +773,88 @@ async fn tool(s: &TestState, name: &str, arguments: Value) -> (Value, bool) {
     )
 }
 
+/// A Backlog draft over HTTP and MCP: its provenance round-trips, an incomplete draft is saved in backlog, concurrent
+/// and sequential retries of one `submission_id` answer one task, a changed request conflicts, and a foreign repository
+/// or a caller without Gateway access is refused with nothing recorded.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn a_backlog_draft_keeps_its_provenance_and_answers_its_retries_once(app: Application) {
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+    let (s, project) = ready(&app).await;
+    let tasks = async || -> i64 {
+        db::sql("SELECT COUNT(*) FROM tasks")
+            .unwrap()
+            .scalar::<i64>()
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let draft = |submission: uuid::Uuid| {
+        json!({
+            "project_id": project, "title": "Save drafts", "brief": "Draft.",
+            "submission_id": submission, "repo": "acme/shop", "base_ref": "main", "base_commit": SHA,
+            "excluded_changes": ["Leave the checkout pin alone."], "source_link": "conn:thread/0193f6d2",
+        })
+    };
+    let submission = uuid::Uuid::new_v4();
+    let ((first, created), (second, retried)) = tokio::join!(
+        call(&s, Method::POST, T, Some(draft(submission))),
+        call(&s, Method::POST, T, Some(draft(submission))),
+    );
+    assert_eq!(
+        (first, second),
+        (StatusCode::CREATED, StatusCode::CREATED),
+        "{created} {retried}"
+    );
+    let id = created["data"]["id"].clone();
+    assert_eq!(retried["data"]["id"], id);
+    assert_eq!(tasks().await, 1);
+    let task = show(&s, &id).await;
+    assert_eq!(task["status"], "backlog");
+    assert_eq!(task["todo_readiness"]["ready"], false);
+    assert_eq!(task["hub"]["available_actions"], json!(["cancel"]));
+    assert_eq!(
+        task["provenance"],
+        json!({"repo": "acme/shop", "base_ref": "main", "base_commit": SHA,
+            "excluded_changes": ["Leave the checkout pin alone."], "source_link": "conn:thread/0193f6d2"})
+    );
+    // MCP takes the same arguments and the same submission.
+    let (replayed, error) = tool(&s, "task-create", draft(submission)).await;
+    assert!(!error, "{replayed}");
+    assert_eq!(replayed["data"]["id"], id);
+
+    let mut changed = draft(submission);
+    changed["title"] = json!("Another draft");
+    let (status, body) = call(&s, Method::POST, T, Some(changed)).await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "tasks.submission_conflict")
+    );
+    let mut foreign = draft(uuid::Uuid::new_v4());
+    foreign["repo"] = json!("acme/other");
+    let (status, body) = call(&s, Method::POST, T, Some(foreign)).await;
+    assert_eq!(
+        (status, code(&body)),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "tasks.repository_mismatch"
+        )
+    );
+    db::insert_node("guest", "10.44.0.82", &[], chrono::Utc::now())
+        .await
+        .unwrap();
+    db::access::set_address("guest", Some("10.44.0.82"))
+        .await
+        .unwrap();
+    let response = s
+        .app
+        .request(Method::POST, T)
+        .with_ip(std::net::Ipv4Addr::new(10, 44, 0, 82))
+        .json(draft(uuid::Uuid::new_v4()))
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(tasks().await, 1);
+}
+
 async fn assert_recovery(s: &TestState, task: &Value) {
     let (shown, error) = tool(s, "task-show", json!({"task": task})).await;
     assert!(!error, "{shown}");

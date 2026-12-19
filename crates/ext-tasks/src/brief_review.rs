@@ -462,7 +462,9 @@ mod tests {
     }
 
     async fn create(body: Value) -> i64 {
-        tasks::create(&body).await.unwrap()["id"].as_i64().unwrap()
+        tasks::create(None, &body).await.unwrap()["id"]
+            .as_i64()
+            .unwrap()
     }
 
     fn submission(version: i64, verdict: BriefVerdict) -> VerdictSubmission {
@@ -729,7 +731,7 @@ mod tests {
         let brief = "**Problem:**\n- It is broken.\n\n**Expected outcome:**\n- It works.\n\n**Guardrails:**\n- Must hold: nothing else changes.";
         let commands = json!([{"id": "tests", "type": "command", "description": "Tests pass.", "command": "cargo test"}]);
         // Created in todo: version 1 has no verdict, so nothing is created.
-        let refused = tasks::create(&json!({"project_id": 1, "title": "t", "brief": brief, "deliverables": commands, "status": "todo"}))
+        let refused = tasks::create(None, &json!({"project_id": 1, "title": "t", "brief": brief, "deliverables": commands, "status": "todo"}))
             .await
             .unwrap_err();
         assert_eq!((refused.status, refused.code), (409, REQUIRED));

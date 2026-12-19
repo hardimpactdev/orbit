@@ -15,7 +15,7 @@ use orbit_gateway_operations::task::{HubTaskState, TaskAction, TaskPower, TaskSe
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use crate::brief::{self, SubtaskBrief};
+use crate::brief::{self, SubtaskBrief, draft};
 use crate::brief_review;
 use crate::deliverable::{Deliverable, Errors};
 use crate::lifecycle::{self, End};
@@ -169,6 +169,13 @@ async fn task_view(r: &Row, reader: Option<Reader<'_>>) -> Result<Value, Refusal
     };
     let runner = runner::effective(r).await?;
     let interactive = crate::workflow::interactive_view(r).await?;
+    // The private source link is shown only to a caller with Gateway access, never on a broadcast or an unread view.
+    let source = match reader {
+        Some(reader) if matches!(reader.host.gateway_access(reader.caller).await, Ok(true)) => {
+            draft::SourceLink::Shown
+        }
+        _ => draft::SourceLink::Hidden,
+    };
     let mut view = json!({
         "id": r.id,
         "parent_id": null,
@@ -201,6 +208,7 @@ async fn task_view(r: &Row, reader: Option<Reader<'_>>) -> Result<Value, Refusal
         "subtasks": subtasks.iter().map(subtask_view).collect::<Vec<_>>(),
         "todo_readiness": readiness,
         "brief_review": brief_review::view(&review),
+        "provenance": draft::view(r.id, source).await?,
         "ready_at": time(r.ready_at),
         "started_at": time(r.started_at),
         "ended_at": time(r.ended_at),
@@ -579,7 +587,10 @@ struct NewSubtask {
 
 /// `task:create`. With `parent_id` it appends a subtask to a task; otherwise it creates a task, with its own
 /// deliverables or its subtasks. Answers the new record.
-pub(crate) async fn create(body: &Value) -> Result<Value, Refusal> {
+///
+/// A top-level task may come as a Backlog draft with a submission ID and provenance ([`draft`]); that needs `by`, the
+/// caller, which the HTTP route and MCP always give.
+pub(crate) async fn create(by: Option<Reader<'_>>, body: &Value) -> Result<Value, Refusal> {
     let map = object(body)?;
     if map.contains_key("parent_id") {
         return create_subtask(map).await;
@@ -613,6 +624,12 @@ pub(crate) async fn create(body: &Value) -> Result<Value, Refusal> {
             "runner",
             "deliverables",
             "subtasks",
+            "submission_id",
+            "repo",
+            "base_ref",
+            "base_commit",
+            "excluded_changes",
+            "source_link",
         ],
         "task:create",
     );
@@ -676,6 +693,7 @@ pub(crate) async fn create(body: &Value) -> Result<Value, Refusal> {
     let runner = runner::field(map)?.and_then(runner::Change::runner);
     let own = optional_deliverables(&mut e, "deliverables", map.get("deliverables"));
     let subtasks = parse_subtasks(&mut e, map.get("subtasks"));
+    let draft = draft::parse(&mut e, map);
     e.finish()?;
     if let Some(runner) = &runner {
         runner::check_set("runner", runner).await?;
@@ -685,7 +703,24 @@ pub(crate) async fn create(body: &Value) -> Result<Value, Refusal> {
     else {
         unreachable!("every missing field added an error");
     };
+    let scope = match (&draft, by) {
+        (None, _) => None,
+        (Some(draft), Some(by)) => {
+            Some(draft::authorize(by.host, by.caller, project_id, draft).await?)
+        }
+        (Some(_), None) => {
+            return Err(crate::database_error(laravel::Error::msg(
+                "a task:create draft needs its caller",
+            )));
+        }
+    };
     transaction(async {
+        if let (Some(draft), Some(scope)) = (&draft, &scope)
+            && let Some(submission) = draft.submission
+            && let Some(task) = draft::replay(scope, submission, &draft.fingerprint).await?
+        {
+            return created(task).await;
+        }
         let id = create_group(NewTaskGroup {
             project_id,
             title,
@@ -700,9 +735,21 @@ pub(crate) async fn create(body: &Value) -> Result<Value, Refusal> {
             approved_by: None,
         })
         .await?;
-        show(id).await
+        let Some(draft) = &draft else {
+            return show(id).await;
+        };
+        draft::record(id, scope.as_deref().unwrap_or_default(), draft, Utc::now()).await?;
+        created(id).await
     })
     .await
+}
+
+/// The created (or replayed) draft as `task:create` answers it. Only a caller with Gateway access records a source link,
+/// and the same caller retries, so it reads the link back.
+async fn created(id: i64) -> Result<Value, Refusal> {
+    let mut shown = show(id).await?;
+    shown["provenance"] = draft::view(id, draft::SourceLink::Shown).await?;
+    Ok(shown)
 }
 
 struct NewTaskGroup {
