@@ -40,6 +40,7 @@
 mod published;
 mod runtime;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -75,8 +76,8 @@ const HEALTH_PAUSE: Duration = Duration::from_secs(5);
 const GATEWAY_WAIT: Duration = Duration::from_secs(60);
 const HEALTH_WAIT: Duration = Duration::from_secs(175);
 /// How often, and how many times, a node is read again after its agent switched (it reports every 5 s).
-const SWITCH_PAUSE: Duration = Duration::from_secs(1);
-const SWITCH_READS: u32 = 90;
+const SWITCH_PAUSE: Duration = Duration::from_millis(250);
+const SWITCH_READS: u32 = 240;
 /// How often, and how many times, a guest that is still starting its units is read again before it is judged.
 const READY_PAUSE: Duration = Duration::from_secs(1);
 const READY_READS: u32 = 90;
@@ -104,6 +105,17 @@ pub trait Inside {
     fn guests(&mut self, names: &[&str]) -> Result<Vec<Option<String>>, String>;
     /// Starts (`true`) or stops one inner guest and waits for it.
     fn set_running(&mut self, guest: &str, running: bool) -> Result<(), String>;
+    /// Change independent guests together, returning every result in input order.
+    fn set_running_many(
+        &mut self,
+        guests: &[&str],
+        running: bool,
+    ) -> Vec<(String, Result<(), String>)> {
+        guests
+            .iter()
+            .map(|&g| (g.to_owned(), self.set_running(g, running)))
+            .collect()
+    }
     /// Runs `argv` in an inner guest within `secs`; answers its output, or why it failed or exited non-zero.
     fn in_guest(&mut self, guest: &str, secs: u64, argv: &[&str]) -> Result<String, String>;
     /// Runs `argv` as root in the Instance container itself.
@@ -163,6 +175,42 @@ impl Session<'_> {
     }
 }
 
+fn change_guest(root: &str, guest: &str, running: bool) -> Result<(), String> {
+    let state = if running {
+        orbit_incus::InstanceState::Running
+    } else {
+        orbit_incus::InstanceState::Stopped
+    };
+    let mut order = orbit_incus::InstanceRequest::new(INNER_PROJECT, guest, 180, state)
+        .map_err(incus::incus_error)?;
+    order.socket = orbit_incus::Socket::Path(INNER_SOCKET.into());
+    order.socket_root = Some(root.to_owned());
+    orbit_incus::instance_ensure(&order)
+        .map(drop)
+        .map_err(incus::incus_error)
+}
+
+fn parallel_guests(
+    guests: &[&str],
+    change: impl Fn(&str) -> Result<(), String> + Sync,
+) -> Vec<(String, Result<(), String>)> {
+    std::thread::scope(|scope| {
+        let change = &change;
+        let jobs: Vec<_> = guests
+            .iter()
+            .map(|&g| (g, scope.spawn(move || change(g))))
+            .collect();
+        jobs.into_iter()
+            .map(|(g, job)| {
+                let result = job
+                    .join()
+                    .unwrap_or_else(|_| Err("guest worker panicked".into()));
+                (g.to_owned(), result)
+            })
+            .collect()
+    })
+}
+
 impl Inside for Session<'_> {
     fn guests(&mut self, names: &[&str]) -> Result<Vec<Option<String>>, String> {
         let root = self.root()?;
@@ -190,18 +238,22 @@ impl Inside for Session<'_> {
     }
 
     fn set_running(&mut self, guest: &str, running: bool) -> Result<(), String> {
-        let state = if running {
-            orbit_incus::InstanceState::Running
-        } else {
-            orbit_incus::InstanceState::Stopped
-        };
-        let mut order = orbit_incus::InstanceRequest::new(INNER_PROJECT, guest, 180, state)
-            .map_err(incus::incus_error)?;
-        order.socket = orbit_incus::Socket::Path(INNER_SOCKET.into());
-        order.socket_root = Some(self.root()?.to_owned());
-        orbit_incus::instance_ensure(&order)
-            .map(drop)
-            .map_err(incus::incus_error)
+        change_guest(self.root()?, guest, running)
+    }
+
+    fn set_running_many(
+        &mut self,
+        guests: &[&str],
+        running: bool,
+    ) -> Vec<(String, Result<(), String>)> {
+        if let [guest] = guests {
+            return vec![(guest.to_string(), self.set_running(guest, running))];
+        }
+        if guests.is_empty() {
+            return Vec::new();
+        }
+        let root = self.root();
+        parallel_guests(guests, |guest| change_guest(root.clone()?, guest, running))
     }
 
     fn in_guest(&mut self, guest: &str, secs: u64, argv: &[&str]) -> Result<String, String> {
@@ -553,13 +605,20 @@ incus file pull "$gw$A/current/bin/orbit-agent" "$tmp/orbit-agent" </dev/null
 [ "$(sha256sum "$tmp/orbit-agent" | cut -d' ' -f1)" = "$want" ] || { echo "the Gateway's agent changed while it was read" >&2; exit 1; }
 for n in "$@"; do
   { incus file push --create-dirs --uid 0 --gid 0 --mode 0755 "$tmp/orbit-agent" "$n$A/$v/bin/orbit-agent" </dev/null &&
-    incus exec "$n" -- sh -c "cd $A && ln -sfn $v .current.new && mv -T .current.new current && if systemctl is-enabled -q orbit-agent.service 2>/dev/null || systemctl is-active -q orbit-agent.service 2>/dev/null; then systemctl restart orbit-agent.service; fi" </dev/null
+    incus exec "$n" -- sh -c "cd $A && ln -sfn $v .current.new && mv -T .current.new current && if systemctl is-enabled -q orbit-agent.service 2>/dev/null || systemctl is-active -q orbit-agent.service 2>/dev/null; then
+      systemctl stop orbit-agent.service >&2 &&
+      { date -u +%Y-%m-%dT%H:%M:%S.%NZ || :; } &&
+      systemctl start orbit-agent.service >&2
+    fi" </dev/null >"$tmp/$n.ts"
   } >"$tmp/$n.log" 2>&1 &
   echo "$! $n" >>"$tmp/pids"
 done
 failed=
 while read -r pid n; do wait "$pid" || failed="$failed $n: $(tail -n 3 "$tmp/$n.log" | tr '\n' ' ')"; done <"$tmp/pids"
 [ -z "$failed" ] || { echo "the switch failed on$failed" >&2; exit 1; }
+for n in "$@"; do
+  if [ -s "$tmp/$n.ts" ]; then echo "switched $n $(cat "$tmp/$n.ts")"; fi
+done
 "#;
 
 /// Whether the inner Gateway shows `node` online and heard from it after `since`; a node it does not know (404) counts,
@@ -594,8 +653,16 @@ fn switch_agents(
     let secs = budget.secs(sh, budget::AGENTS, "agent")?;
     let mut argv = vec!["sh", "-c", SWITCH, "sh", fleet.gateway.as_str(), wanted];
     argv.extend(behind.iter().map(|(n, _)| *n));
-    sh.outer(secs, &argv).map_err(|e| unhealthy("agent", e))?;
-    let since = sh.wall();
+    let output = sh.outer(secs, &argv).map_err(|e| unhealthy("agent", e))?;
+    let fallback = sh.wall();
+    // The guests share CLOCK_REALTIME. The old process was gone before this stamp.
+    let stopped: BTreeMap<&str, DateTime<Utc>> = output
+        .lines()
+        .filter_map(|line| {
+            let (node, stamp) = line.strip_prefix("switched ")?.split_once(' ')?;
+            Some((node, stamp.parse().ok()?))
+        })
+        .collect();
     let mut pending: Vec<&str> = behind.iter().map(|(n, _)| *n).collect();
     for read in 0..SWITCH_READS {
         pending.retain(|node| {
@@ -603,6 +670,7 @@ fn switch_agents(
                 .iter()
                 .any(|(n, before)| n == node && before.is_some());
             let runs = !ran || running_agent(sh, node).as_deref() == Some(wanted);
+            let since = stopped.get(node).copied().unwrap_or(fallback);
             !(runs && heard_since(sh, fleet, node, since))
         });
         if pending.is_empty() || read + 1 == SWITCH_READS {
@@ -641,14 +709,11 @@ pub fn converge(
         elapsed
     };
     // 1. The inner Incus and its guests.
-    let mut started = Vec::new();
-    for (guest, state) in states(sh, fleet)? {
-        if state != "Running" {
-            sh.set_running(guest, true)
-                .map_err(|e| unhealthy("start", format_args!("{guest}: {e}")))?;
-            started.push(guest);
-        }
-    }
+    let started: Vec<_> = states(sh, fleet)?
+        .into_iter()
+        .filter_map(|(g, state)| (state != "Running").then_some(g))
+        .collect();
+    start(sh, &fleet.gateway, &started)?;
 
     let start_ms = lap(sh.now());
     // 2. The runtime for the commit, kept or published, and the Gateway's guest then holding and running it.
@@ -896,24 +961,12 @@ pub fn stop(sh: &mut impl Inside, fleet: &NestedFleet) -> Result<Vec<String>, Ac
         .filter(|(_, s)| s == "Running")
         .map(|(g, _)| g)
         .collect();
-    let mut stopped = Vec::new();
-    for guest in running.iter().rev() {
-        if let Err(e) = sh.set_running(guest, false) {
-            let restored = start(sh, &stopped);
-            return Err(ActionError::coded(
-                "instance.container_seed_failed",
-                match restored {
-                    Ok(()) => format!("stop the inner fleet: {guest}: {e}"),
-                    Err(r) => format!(
-                        "stop the inner fleet: {guest}: {e}. Starting the others again failed too: {r}"
-                    ),
-                },
-            ));
-        }
-        stopped.push((*guest).to_owned());
-    }
-    stopped.reverse();
-    Ok(stopped)
+    stop_running(sh, &fleet.gateway, running).map_err(|e| {
+        ActionError::coded(
+            "instance.container_seed_failed",
+            format!("stop the inner fleet: {e}"),
+        )
+    })
 }
 
 /// Stops the inner guests before the container goes (a destroy, or a failed create's cleanup); unlike [`stop`] it
@@ -946,33 +999,58 @@ fn stop_present(sh: &mut impl Inside, fleet: &NestedFleet) -> Result<Vec<String>
             }
         }
     }
-    let mut stopped = Vec::new();
-    for guest in running.iter().rev() {
-        if let Err(e) = sh.set_running(guest, false) {
-            stopped.reverse();
-            let restored = start(sh, &stopped);
-            return Err(unhealthy(
-                "guests",
-                match restored {
-                    Ok(()) => format!("stop {guest}: {e}"),
-                    Err(r) => {
-                        format!("stop {guest}: {e}. Starting the others again failed too: {r}")
-                    }
-                },
-            ));
-        }
-        stopped.push((*guest).to_owned());
-    }
-    stopped.reverse();
-    Ok(stopped)
+    stop_running(sh, &fleet.gateway, running).map_err(|e| unhealthy("guests", format!("stop {e}")))
 }
 
-/// Starts the guests [`stop`] stopped, the Gateway first. Every guest is tried; the failures are answered together.
-pub fn start(sh: &mut impl Inside, guests: &[String]) -> Result<(), ActionError> {
-    let failed: Vec<String> = guests
-        .iter()
-        .filter_map(|g| sh.set_running(g, true).err().map(|e| format!("{g}: {e}")))
-        .collect();
+fn stop_running(
+    sh: &mut impl Inside,
+    gateway: &str,
+    mut running: Vec<&str>,
+) -> Result<Vec<String>, String> {
+    let has_gateway = running.contains(&gateway);
+    running.retain(|&g| g != gateway);
+    let mut stopped = Vec::new();
+    let mut failed = Vec::new();
+    for (guest, result) in sh.set_running_many(&running, false) {
+        match result {
+            Ok(()) => stopped.push(guest),
+            Err(e) => failed.push(format!("{guest}: {e}")),
+        }
+    }
+    if failed.is_empty() && has_gateway {
+        match sh.set_running(gateway, false) {
+            Ok(()) => stopped.insert(0, gateway.to_owned()),
+            Err(e) => failed.push(format!("{gateway}: {e}")),
+        }
+    }
+    if failed.is_empty() {
+        return Ok(stopped);
+    }
+    let mut error = failed.join("; ");
+    if let Err(e) = start(
+        sh,
+        gateway,
+        &stopped.iter().map(String::as_str).collect::<Vec<_>>(),
+    ) {
+        error.push_str(&format!(". Starting the others again failed too: {e}"));
+    }
+    Err(error)
+}
+
+/// Both inventories put the Gateway first when present. Try every guest even after a failure.
+pub fn start(sh: &mut impl Inside, gateway: &str, mut guests: &[&str]) -> Result<(), ActionError> {
+    let mut failed = Vec::new();
+    if guests.first() == Some(&gateway) {
+        if let Err(e) = sh.set_running(gateway, true) {
+            failed.push(format!("{gateway}: {e}"));
+        }
+        guests = &guests[1..];
+    }
+    for (g, result) in sh.set_running_many(guests, true) {
+        if let Err(e) = result {
+            failed.push(format!("{g}: {e}"));
+        }
+    }
     if failed.is_empty() {
         Ok(())
     } else {
@@ -1148,6 +1226,9 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         bad_staged: Vec<Binary>,
         /// Nodes whose agent never reports after a switch.
         silent: Vec<String>,
+        switch_output: String,
+        seen: BTreeMap<String, DateTime<Utc>>,
+        batches: Vec<(bool, Vec<String>)>,
         /// Health reads move on only after a converge.
         converged: bool,
         /// The runtime's `orbit-gateway` (empty: [`G0`]) and what its unit runs (none: the same).
@@ -1258,6 +1339,19 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
             Ok(())
         }
 
+        fn set_running_many(
+            &mut self,
+            guests: &[&str],
+            running: bool,
+        ) -> Vec<(String, Result<(), String>)> {
+            self.batches
+                .push((running, guests.iter().map(|g| g.to_string()).collect()));
+            guests
+                .iter()
+                .map(|&g| (g.into(), self.set_running(g, running)))
+                .collect()
+        }
+
         fn in_guest(&mut self, guest: &str, _secs: u64, argv: &[&str]) -> Result<String, String> {
             self.ran.push(format!("{guest}: {}", argv.join(" ")));
             match argv {
@@ -1306,7 +1400,9 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
                         );
                     }
                     let node = url.rsplit('/').next().unwrap().to_owned();
-                    let seen = if self.silent.contains(&node) {
+                    let seen = if let Some(seen) = self.seen.get(&node) {
+                        *seen
+                    } else if self.silent.contains(&node) {
                         DateTime::<Utc>::from_timestamp(1_799_999_000, 0).unwrap()
                     } else {
                         self.wall_now() + chrono::Duration::seconds(1)
@@ -1446,7 +1542,7 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
                         self.node_agents
                             .insert((*node).to_owned(), (*want).to_owned());
                     }
-                    Ok(String::new())
+                    Ok(self.switch_output.clone())
                 }
                 [FLEET_TOOL, "converge"] => {
                     self.converged = true;
@@ -2423,6 +2519,52 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         }
     }
 
+    #[test]
+    fn switch_accepts_only_heartbeats_after_each_nodes_stop() {
+        let mut sh = Fleet {
+            health: healthy(),
+            ..Fleet::default()
+        };
+        let dev = sh.wall() - chrono::Duration::seconds(3);
+        let prod = dev + chrono::Duration::seconds(1);
+        let behind = [("app-dev", None), ("app-prod", None)];
+        let budget = Budget(sh.now() + Duration::from_secs(PHASE_SECONDS));
+        sh.switch_output = format!(
+            "switched app-prod {}\nswitched app-dev {}\n",
+            prod.to_rfc3339(),
+            dev.to_rfc3339()
+        );
+        sh.seen
+            .insert("app-dev".into(), dev + chrono::Duration::milliseconds(100));
+        sh.seen.insert(
+            "app-prod".into(),
+            prod + chrono::Duration::milliseconds(100),
+        );
+        switch_agents(&mut sh, &fleet(), &behind, NEW, &budget).unwrap();
+        assert_eq!(sh.pauses, 0);
+        sh.seen.insert("app-prod".into(), prod);
+        sh.seen
+            .insert("app-dev".into(), dev - chrono::Duration::milliseconds(1));
+        let err = switch_agents(&mut sh, &fleet(), &behind, NEW, &budget).unwrap_err();
+        assert!(err.message().contains("app-dev, app-prod"));
+        sh.switch_output.clear();
+        sh.seen.insert("app-dev".into(), prod);
+        assert!(switch_agents(&mut sh, &fleet(), &behind[..1], NEW, &budget).is_err());
+    }
+
+    #[test]
+    fn sibling_workers_overlap_and_return_in_input_order() {
+        let barrier = std::sync::Barrier::new(2);
+        let results = parallel_guests(&["a", "b"], |g| {
+            barrier.wait();
+            Err(g.to_owned())
+        });
+        assert_eq!(
+            results,
+            [("a".into(), Err("a".into())), ("b".into(), Err("b".into()))]
+        );
+    }
+
     /// Agents alone behind (no new runtime): they switch at once with no fixed pause, and no join runs.
     #[test]
     fn stale_agents_switch_together_and_a_silent_one_fails_the_phase() {
@@ -2562,6 +2704,18 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         );
     }
 
+    #[test]
+    fn failed_sibling_stop_restores_later_success_without_stopping_gateway() {
+        let mut sh = Fleet {
+            stuck: vec!["app-dev".into()],
+            ..Fleet::default()
+        };
+        let err = stop(&mut sh, &fleet()).unwrap_err();
+        assert!(err.message().contains("app-dev"));
+        assert_eq!(sh.ran, ["stop app-dev", "stop app-prod", "start app-prod"]);
+        assert!(sh.stopped.is_empty());
+    }
+
     /// A stop that fails part-way starts every guest it stopped again; a start tries every guest.
     #[test]
     fn a_partial_stop_restores_the_guests_it_stopped() {
@@ -2579,11 +2733,11 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
         assert_eq!(
             sh.ran,
             [
-                "stop app-prod",
                 "stop app-dev",
+                "stop app-prod",
                 "stop gateway",
-                "start app-prod",
-                "start app-dev"
+                "start app-dev",
+                "start app-prod"
             ]
         );
 
@@ -2594,14 +2748,20 @@ sha256sum() {{ echo "$1" >> calls; command sha256sum "$@"; }}
             ["gateway", "app-dev", "app-prod"],
             "the Gateway starts first"
         );
-        sh.stuck = vec!["app-dev".into()];
-        let err = start(&mut sh, &stopped).unwrap_err();
-        assert!(err.message().contains("app-dev"), "{err}");
-        assert_eq!(
-            sh.stopped,
-            ["app-dev"],
-            "the others started although app-dev did not"
+        sh.stuck = vec!["gateway".into(), "app-dev".into(), "app-prod".into()];
+        let guests: Vec<_> = stopped.iter().map(String::as_str).collect();
+        let err = start(&mut sh, "gateway", &guests).unwrap_err();
+        assert!(
+            err.message()
+                .contains("gateway: stuck; app-dev: stuck; app-prod: stuck"),
+            "{err}"
         );
+        assert_eq!(
+            &sh.ran[3..],
+            ["start gateway", "start app-dev", "start app-prod"]
+        );
+        let siblings = vec!["app-dev".to_owned(), "app-prod".to_owned()];
+        assert_eq!(sh.batches, [(false, siblings.clone()), (true, siblings)]);
     }
 
     #[test]
