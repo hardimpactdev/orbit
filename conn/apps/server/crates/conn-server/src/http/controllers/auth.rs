@@ -1,4 +1,4 @@
-//! Auth, token exchange, pairing, client session, and WebSocket ticket endpoints.
+//! Auth, token exchange, client session, and WebSocket ticket endpoints.
 
 use std::net::SocketAddr;
 
@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::{
     AppState,
-    auth::{self, ClientInfo, ExchangeError, PairingRequest, Principal, scope_response},
+    auth::{self, ClientInfo, ExchangeError, Principal, scope_response},
     http::{
         auth_invalid, bearer, error, internal, internal_reason, require_scope_blocking,
         scope_required, trace_id,
@@ -223,28 +223,6 @@ async fn issue_ticket(state: &AppState, headers: &HeaderMap, route: Option<&str>
     }
 }
 
-/// `AuthCreatePairingCredentialInput`, plus Conn's `sessionTtl` for the session the code grants.
-#[derive(Debug, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct PairingTokenRequest {
-    label: Option<String>,
-    scopes: Option<Vec<String>>,
-    access: Option<String>,
-    purpose: Option<String>,
-    /// Any JSON value, so `null` and numbers reach [`session_ttl`] and get its 400.
-    #[serde(default, deserialize_with = "present")]
-    session_ttl: Option<Value>,
-    /// The Orbit Gateway holds the session this code grants for another environment's Node
-    /// (`auth::SUBJECT_ORBIT_HELD`). Older servers ignore the field.
-    #[serde(default)]
-    orbit_held: bool,
-}
-
-/// A field that is present, `null` included; a missing one stays `None` (`serde(default)`).
-fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
-    Value::deserialize(deserializer).map(Some)
-}
-
 /// A request's `sessionTtl`: only the string `until-revoked` is taken.
 fn session_ttl(value: &Value) -> Option<u64> {
     value.as_str().and_then(auth::parse_session_ttl)
@@ -258,114 +236,6 @@ fn invalid_session_ttl() -> Response {
         "invalid_session_ttl",
         "session_ttl_must_be_until_revoked",
     )
-}
-
-/// `POST /api/auth/pairing-token`: a one-time link with the standard scopes or the ones named,
-/// each of which the caller must hold. Orbit's Gateway creates its device links here. A
-/// request with `access` or `purpose` (peer-link codes included) is refused.
-pub async fn pairing_token(
-    Extension(principal): Extension<Principal>,
-    body: Option<Json<PairingTokenRequest>>,
-) -> Response {
-    let state = match app_state().await {
-        Ok(state) => state,
-        Err(response) => return response,
-    };
-    let request = body.map(|Json(b)| b).unwrap_or_default();
-    tokio::task::spawn_blocking(move || pairing_token_blocking(&state, &principal, request))
-        .await
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-}
-
-fn pairing_token_blocking(
-    state: &AppState,
-    principal: &Principal,
-    request: PairingTokenRequest,
-) -> Response {
-    let session_ttl_ms = match &request.session_ttl {
-        None => None,
-        Some(ttl) => match session_ttl(ttl) {
-            Some(ms) => Some(ms),
-            None => return invalid_session_ttl(),
-        },
-    };
-    // No purpose-bound code is served: not an MCP approval code (`access` alone), and not a
-    // peer-link code (`purpose: "peer-link"`; Station offers no peer-link pairing). Any
-    // `access` or `purpose` is refused, never issued as an ordinary pairing code.
-    if request.access.is_some() || request.purpose.is_some() {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "EnvironmentRequestInvalidError",
-            "invalid_request",
-            "invalid_scope",
-        );
-    }
-    let scopes: Vec<String> = request.scopes.unwrap_or_else(|| {
-        auth::STANDARD_SCOPES
-            .iter()
-            .map(|s| s.to_string())
-            .collect()
-    });
-    let mut unique = scopes.clone();
-    unique.sort();
-    unique.dedup();
-    if scopes.is_empty()
-        || unique.len() != scopes.len()
-        || !scopes.iter().all(|s| auth::is_grant_scope(s))
-    {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "EnvironmentRequestInvalidError",
-            "invalid_request",
-            "invalid_scope",
-        );
-    }
-    if let Some(missing) = scopes.iter().find(|s| !principal.has_scope(s)) {
-        return scope_required(missing);
-    }
-    // Only the Orbit Gateway's own admin session may mint a code for a session it holds.
-    if request.orbit_held {
-        match state.auth.is_orbit_gateway_session(&principal.session_id) {
-            Ok(true) => {}
-            Ok(false) => {
-                return error(
-                    StatusCode::FORBIDDEN,
-                    "EnvironmentOperationForbiddenError",
-                    "operation_forbidden",
-                    "orbit_gateway_session_required",
-                );
-            }
-            Err(e) => {
-                eprintln!("conn-server: pairing_credential_issuance_failed: {e}");
-                return internal_reason("pairing_credential_issuance_failed");
-            }
-        }
-    }
-    let label = request.label.filter(|l| !l.trim().is_empty());
-    let pairing = PairingRequest {
-        scopes,
-        label,
-        ttl_ms: auth::PAIRING_CODE_TTL_MS,
-        session_ttl_ms,
-    };
-    let issued = match if request.orbit_held {
-        state.auth.issue_orbit_held_pairing(pairing)
-    } else {
-        state.auth.issue_pairing(pairing)
-    } {
-        Ok(issued) => issued,
-        Err(e) => return internal("pairing_credential_issuance_failed", e),
-    };
-    let mut body = json!({
-        "id": issued.id,
-        "credential": issued.code,
-        "expiresAt": iso_from_ms(issued.expires_at_ms),
-    });
-    if let Some(label) = issued.label {
-        body["label"] = json!(label);
-    }
-    // The T3 server sends no cache headers here; the body is a credential all the same.
-    no_store(Json(body).into_response())
 }
 
 #[derive(Debug, Deserialize)]

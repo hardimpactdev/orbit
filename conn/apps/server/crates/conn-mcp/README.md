@@ -61,7 +61,7 @@ Measured on a live T3 server at the pinned commit (`tools/mcp-client.mjs` drives
 | Agent in a thread | `Authorization: Bearer <token>` from `McpService::issue_thread_credential`                       | Acts as its thread: default target, modes capped at the thread's |
 | MCP OAuth client  | A session from `/oauth/mcp/*` of an outside agent. A stored peer link's session is refused (plan 227) | Its approved access, narrowed by `T3-Mode-Limit` |
 | Outside client    | An environment bearer session (the desktop's bootstrap session, `t3 auth session issue`) with `orchestration:read`. A session an ordinary pairing code granted is refused (plan 227) | `orchestration:operate`: any runtime mode, narrowed by `T3-Mode-Limit`; else read-only |
-| Orbit held session | An environment bearer session the Orbit Gateway holds: a host's, whose pairing it minted with `orbitHeld` (subject `orbit-held-session`), or an instance's, issued by the Node agent through the CLI (subject `orbit-held-<UUID>`). Never decided by a label | As an outside client. It also names its sender thread and a launch's `delegatedFrom`, and does not require Linked environments to be on |
+| Orbit held session | An environment bearer session the Orbit Gateway holds: a host's, issued by the Technician through the CLI (subject `orbit-held-session`; a stored historical `orbitHeld` code grants the same), or an instance's, issued by the Node agent through the CLI (subject `orbit-held-<UUID>`). Never decided by a label | As an outside client. It also names its sender thread and a launch's `delegatedFrom`, and does not require Linked environments to be on |
 
 - Agent tokens: 32 random bytes, hex, stored as SHA-256 per provider session; valid while used
   at least once in 24 h (`touch_thread` renews); revoked per thread or provider session; at
@@ -353,7 +353,6 @@ From Orbit `origin/main` at `77f6bf5c22` (read by ref; the local checkout is old
   `orchestration.forceStopThread`.
 - **HTTP** — `GET /.well-known/t3/environment` (readiness, 30 × 1 s, `instance-container-phase.yml:866`;
   `HttpT3ServerClient.php:56`); `GET /api/auth/session` (`:72`, `instance-container-phase.yml:922`);
-  `POST /api/auth/pairing-token` with `{label, scopes}` (`workflow-operation-conn-pairing-create.yaml:86`);
   `POST /api/auth/clients/revoke` and `/api/auth/pairing-links/revoke` (`workflow-operation-conn-pairing-revoke.yaml:148,197`).
 - **CLI** — `t3 project add /srv/workspace --title <t>` (stdout: the project id only,
   `instance-container-phase.yml:893`); `t3 auth session issue --label "Orbit Gateway"|"Orbit Swamp"
