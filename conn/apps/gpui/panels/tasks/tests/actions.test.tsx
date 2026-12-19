@@ -2,20 +2,26 @@
 // the exact request each sends, retry-stable request IDs, destructive confirmation, refusal and
 // stale feedback, and the authoritative re-read through lib/loading.ts.
 import { afterEach, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { renderToStaticMarkup } from "react-dom/server";
 import { orbitGatewaySend } from "../src/bridge";
 import { type TaskActionsProps, TaskDetailView, type TaskDetailViewProps } from "../src/components/TaskDetailView";
 import {
+  ARCHIVE_CONFIRM,
+  type HubActionName,
   type TaskActionName,
   type TaskActionRequest,
   actionOutcome,
+  archiveEligible,
   attemptFor,
   attemptKey,
   buildActionRequest,
+  buildArchiveRequest,
   keepsAttempt,
   newRequestId,
   offeredActions,
   promptFor,
+  taskActions,
 } from "../src/lib/actions";
 import { normalizeTaskDetail } from "../src/lib/detail";
 import { type GatewayAnswer, type GatewaySend, runTaskAction, sendTaskAction } from "../src/lib/loading";
@@ -23,7 +29,7 @@ import type { HubTaskState, TaskDetail } from "../src/types";
 import { hubTaskFixture } from "./hubFixtures";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const ALL: TaskActionName[] = ["move_to_todo", "start", "complete", "cancel", "request_changes", "wake"];
+const ALL: HubActionName[] = ["move_to_todo", "start", "complete", "cancel", "request_changes", "wake"];
 
 function hub(extra: Partial<HubTaskState> = {}): HubTaskState {
   return {
@@ -66,7 +72,7 @@ function refusal(status: number, message: string, code = "tasks.conflict"): Gate
   return { status, body: { error: { code, message } }, error: message, code };
 }
 
-function request(action: TaskActionName, state: HubTaskState = hub(), feedback = "Rename the flag"): TaskActionRequest {
+function request(action: HubActionName, state: HubTaskState = hub(), feedback = "Rename the flag"): TaskActionRequest {
   const attempt =
     action === "wake" || action === "request_changes"
       ? attemptFor(null, 508, action, attemptKey(action, state, feedback))
@@ -422,5 +428,176 @@ describe("the detail view's actions", () => {
       },
     };
     expect(renderToStaticMarkup(<TaskDetailView {...props} />)).not.toContain("data-action=");
+  });
+});
+
+describe("Archive task (4E-2)", () => {
+  /** An ended top-level task as Hub's `task:show` sends it; Hub never offers `archive`. */
+  function ended(extra: Record<string, unknown> = {}): TaskDetail {
+    return normalizeTaskDetail({
+      data: {
+        ...hubTaskFixture,
+        status: "completed",
+        archived_at: null,
+        hub: { ...hubTaskFixture.hub, available_actions: [] },
+        ...extra,
+      },
+    })!;
+  }
+  const ARCHIVED_AT = "2026-12-19T10:00:00Z";
+
+  function view(d: TaskDetail, actions: Partial<TaskActionsProps> = {}): string {
+    return renderToStaticMarkup(
+      <TaskDetailView
+        navigation={{ taskId: d.id, subtaskId: null, tab: "brief" }}
+        detail={d}
+        error={null}
+        listTitle={null}
+        liveStatus="live"
+        notice={null}
+        expandedSubtasks={new Set()}
+        onBack={() => {}}
+        onRetry={() => {}}
+        onOpenSubtask={() => {}}
+        onSetTab={() => {}}
+        onToggleSubtask={() => {}}
+        onOpenPullRequest={() => {}}
+        onOpenAgent={() => {}}
+        actions={{
+          offered: taskActions(d),
+          pending: null,
+          prompt: null,
+          result: null,
+          onPress: () => {},
+          onConfirm: () => {},
+          onDismissPrompt: () => {},
+          onDismissResult: () => {},
+          ...actions,
+        }}
+      />,
+    );
+  }
+
+  test("only an ended, unarchived top-level task is eligible", () => {
+    for (const status of ["completed", "failed", "cancelled"]) {
+      expect(archiveEligible(ended({ status }))).toBe(true);
+      expect(taskActions(ended({ status }))).toEqual(["archive"]);
+    }
+    for (const status of ["backlog", "todo", "reserved", "running", "waiting", "blocked"]) {
+      expect(archiveEligible(ended({ status }))).toBe(false);
+    }
+    // Already archived.
+    expect(archiveEligible(ended({ archived_at: ARCHIVED_AT }))).toBe(false);
+    // A subtask is archived with its task; a read that names no parent proves nothing.
+    expect(archiveEligible(ended({ parent_id: 508 }))).toBe(false);
+    const { parent_id: _dropped, ...noParent } = { ...hubTaskFixture, status: "completed" };
+    expect(archiveEligible(normalizeTaskDetail({ data: noParent })!)).toBe(false);
+    expect(archiveEligible(null)).toBe(false);
+    // Hub's own offer never adds it, and Hub's offers keep their order before it.
+    expect(offeredActions(hub({ available_actions: ["archive"] }))).toEqual([]);
+    expect(taskActions(ended({ hub: hub({ available_actions: ["cancel", "archive"] }) }))).toEqual(["cancel", "archive"]);
+    expect(taskActions(ended({ status: "running", hub: hub({ available_actions: ["archive"] }) }))).toEqual([]);
+  });
+
+  test("the button shows only when eligible, and pressing it asks to confirm first", () => {
+    const html = view(ended());
+    expect([...html.matchAll(/data-action="([a-z_]+)"/g)].map((m) => m[1])).toEqual(["archive"]);
+    expect(html).toContain(">Archive task</button>");
+    for (const d of [ended({ status: "running" }), ended({ archived_at: ARCHIVED_AT }), ended({ parent_id: 508 })]) {
+      expect(view(d)).not.toContain('data-action="archive"');
+    }
+    expect(promptFor("archive")).toEqual({ action: "archive", kind: "confirm" });
+  });
+
+  test("the confirmation warns of the permanent deletion and what remains, with a Cancel", () => {
+    expect(ARCHIVE_CONFIRM).toContain("conversations and tool activity are permanently deleted");
+    expect(ARCHIVE_CONFIRM).toContain("results, findings and usage remain");
+    const html = view(ended(), { prompt: { action: "archive", kind: "confirm" } });
+    expect(html).toContain('role="alertdialog"');
+    expect(html).toContain('aria-label="Archive task"');
+    expect(html).toContain("permanently deleted and cannot be restored");
+    expect(html).toMatch(/<button[^>]*data-confirm="archive"[^>]*>Archive task<\/button>/);
+    expect(html).toMatch(/<button[^>]*data-dismiss="archive"[^>]*>Cancel<\/button>/);
+    // Other prompts keep their own dismiss label.
+    const cancel = view(ended({ status: "running", hub: hub({ available_actions: ["cancel"] }) }), {
+      prompt: { action: "cancel", kind: "confirm" },
+    });
+    expect(cancel).toMatch(/data-dismiss="cancel"[^>]*>Not now<\/button>/);
+    // A prompt for a task that stopped being eligible is not shown.
+    expect(view(ended({ archived_at: ARCHIVED_AT }), { prompt: { action: "archive", kind: "confirm" } })).not.toContain("alertdialog");
+  });
+
+  test("Cancel sends nothing: pressing and dismissing never reaches the Gateway", () => {
+    const { sent } = recorder();
+    // Pressing opens the prompt and sends nothing (App.tsx pressAction); Cancel only closes it.
+    expect(promptFor("archive")).not.toBeNull();
+    const html = view(ended(), { prompt: { action: "archive", kind: "confirm" } });
+    expect(html).toContain('data-dismiss="archive"');
+    expect(sent).toEqual([]);
+    const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+    // Cancel only closes the prompt: no send, no read, no change to the task or the viewer.
+    expect(app).toContain("onDismissPrompt: () => setActionPrompt(null),");
+    const press = app.slice(app.indexOf("const pressAction = useCallback("), app.indexOf("const openPullRequest"));
+    expect(press).toContain("setActionPrompt(prompt);");
+  });
+
+  test("confirming sends one bodyless POST /tasks/{id}/archive, then reads the task again", async () => {
+    const built = buildArchiveRequest(508, ended());
+    expect(built).toEqual({ ok: true, request: { action: "archive", taskId: 508 } });
+    const archivedTask = { ...hubTaskFixture, status: "completed", archived_at: ARCHIVED_AT, hub: { ...hubTaskFixture.hub, available_actions: [] } };
+    const { sent, send } = recorder((method, path) =>
+      method === "POST" ? ok({ data: archivedTask }) : path === "/tasks/508" ? ok({ data: archivedTask }) : ok({ data: [] }),
+    );
+    const run = await runTaskAction(send, (built as { ok: true; request: TaskActionRequest }).request, ended());
+    const posts = sent.filter((s) => s.method !== "GET");
+    expect(posts).toEqual([{ method: "POST", path: "/tasks/508/archive", args: 2, body: undefined }]);
+    expect(sent.filter((s) => s.method === "GET").map((s) => s.path)).toContain("/tasks/508");
+    expect(run.outcome.kind).toBe("done");
+    expect(run.outcome.message).toContain("Task archived");
+    expect(run.refreshed.ok && run.refreshed.detail.archived_at).toBe(ARCHIVED_AT);
+    if (run.refreshed.ok) expect(taskActions(run.refreshed.detail)).toEqual([]);
+  });
+
+  test("an ineligible or other task's archive is not sent", () => {
+    expect(buildArchiveRequest(508, ended({ status: "running" }))).toEqual({
+      ok: false,
+      message: "Archive task is no longer offered for this task.",
+    });
+    expect(buildArchiveRequest(508, ended({ archived_at: ARCHIVED_AT })).ok).toBe(false);
+    expect(buildArchiveRequest(999, ended()).ok).toBe(false);
+    expect(buildArchiveRequest(508, null).ok).toBe(false);
+  });
+
+  test("a failed archive shows an error, and the task is not marked archived", async () => {
+    for (const answer of [refusal(409, "Archive a task once it has ended", "tasks.not_archivable"), refusal(502, "Bad gateway")]) {
+      const still = { ...hubTaskFixture, status: "completed", archived_at: null, hub: { ...hubTaskFixture.hub, available_actions: [] } };
+      const { sent, send } = recorder((method, path) =>
+        method === "POST" ? answer : path === "/tasks/508" ? ok({ data: still }) : ok({ data: [] }),
+      );
+      const run = await runTaskAction(send, { action: "archive", taskId: 508 }, ended());
+      expect(sent.filter((s) => s.method === "POST")).toHaveLength(1);
+      expect(run.outcome.kind).not.toBe("done");
+      expect(run.outcome.message).toContain("Archive task");
+      expect(run.refreshed.ok && run.refreshed.detail.archived_at).toBeNull();
+      if (run.refreshed.ok) expect(taskActions(run.refreshed.detail)).toEqual(["archive"]);
+      const html = view(ended(), { result: run.outcome });
+      expect(html).toContain('role="alert"');
+      expect(html).not.toContain("Task archived");
+    }
+    // A thrown send is a failure too; the read still runs.
+    const thrown: GatewaySend = async (method) => {
+      if (method === "POST") throw new Error("socket closed");
+      return ok({ data: { ...hubTaskFixture, status: "completed" } });
+    };
+    expect((await runTaskAction(thrown, { action: "archive", taskId: 508 })).outcome.kind).toBe("failed");
+  });
+
+  test("the panel only closes the viewer for a successful archive or a newly read archived_at", () => {
+    const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+    const run = app.slice(app.indexOf("const runAction = useCallback("), app.indexOf("const pressAction = useCallback("));
+    expect(run).toContain('action === "archive" ? buildArchiveRequest(taskId, shown)');
+    expect(run).toContain('if (action === "archive" && run.outcome.kind === "done") {');
+    expect(run).toContain("if (archivedAt) applyArchived(taskId, archivedAt);");
+    expect(app).toContain("offered: detail?.id === navigation.taskId ? taskActions(detail) : [],");
   });
 });

@@ -17,8 +17,9 @@
 //! 1. `role.add dns` on the target with its `orbit-dns` pin: the build is staged.
 //! 2. `dns.converge` on the target with its own WireGuard and LAN addresses and the whole canonical zone; the digest it
 //!    answers must be the zone's.
-//! 3. `role.add dns` again: the target's Technician hands port 53 to `orbit-dns.service` and answers `handed_over`, or
-//!    `serving` when the service already owned it (both count until `3B-3b-2` removes `handed_over`).
+//! 3. `role.add dns` again: the target's Technician starts `orbit-dns.service` on the saved zone, or finds it already
+//!    serving, and answers `serving`. A Technician from before `3B-3b-2` may still answer `handed_over`, which counts
+//!    too until every Technician is upgraded.
 //! 4. `dns.converge` again: the service, not the agent's fallback, must answer the zone over UDP and TCP on every
 //!    address, and the digest must still be the whole zone's, its requester-specific Cluster answers among it.
 //!

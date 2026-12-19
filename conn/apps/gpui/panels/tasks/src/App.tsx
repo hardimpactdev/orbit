@@ -13,9 +13,10 @@ import {
   attemptFor,
   attemptKey,
   buildActionRequest,
+  buildArchiveRequest,
   keepsAttempt,
-  offeredActions,
   promptFor,
+  taskActions,
 } from "@/lib/actions";
 import {
   type TasksError,
@@ -32,6 +33,7 @@ import {
   failedListReadEffect,
   failedReadEffect,
   isCurrentReply,
+  newlyArchived,
   projectKeyOf,
   publishListRead,
   readTaskDetail,
@@ -177,6 +179,20 @@ export function App() {
     setViewerEpoch((n) => n + 1);
   }, []);
 
+  /**
+   * The open task is archived (`archived_at` newly read, here or by someone else): its history is
+   * gone from Hub, so the viewer closes, every history read in flight is dropped and the history
+   * shows as archived. A late answer can no longer bring purged content back.
+   */
+  const applyArchived = useCallback(
+    (taskId: number, archivedAt: string) => {
+      closeViewer();
+      historyReqIdRef.current += 1;
+      setHistory({ taskId, status: "archived", archived_at: archivedAt });
+    },
+    [closeViewer],
+  );
+
   const updateSettings = useCallback((updater: (prev: BoardSettings) => BoardSettings) => {
     setSettings((prev) => {
       const next = updater(prev);
@@ -280,9 +296,12 @@ export function App() {
       fail(result.error);
       return;
     }
+    const archivedAt = newlyArchived(stateRef.current.detail, result.detail);
     setDetail(result.detail);
+    stateRef.current.detail = result.detail;
     setDetailError(null);
-  }, [closeViewer]);
+    if (archivedAt) applyArchived(taskId, archivedAt);
+  }, [applyArchived, closeViewer]);
 
   /**
    * Reads the open task's history availability. Non-blocking: the detail and its retained
@@ -356,7 +375,9 @@ export function App() {
       const hub = shown.hub ?? null;
       const needsId = action === "wake" || action === "request_changes";
       const attempt = needsId && hub ? attemptFor(actionAttemptRef.current, taskId, action, attemptKey(action, hub, feedback)) : null;
-      const built = buildActionRequest(taskId, hub, action, attempt, feedback);
+      // `archive` is offered from the task's own detail, never from Hub's `available_actions`.
+      const built =
+        action === "archive" ? buildArchiveRequest(taskId, shown) : buildActionRequest(taskId, hub, action, attempt, feedback);
       setActionPrompt(null);
       if (!built.ok) {
         setActionResult({ kind: "refused", message: built.message });
@@ -378,10 +399,17 @@ export function App() {
       if (stateRef.current.selectedTaskId !== taskId) return;
       // This read is newer than any still in flight.
       detailReqIdRef.current += 1;
+      if (action === "archive" && run.outcome.kind === "done") {
+        // Hub purged the history: nothing read before the archive may still show or arrive.
+        closeViewer();
+        historyReqIdRef.current += 1;
+      }
       if (run.refreshed.ok) {
+        const archivedAt = newlyArchived(stateRef.current.detail, run.refreshed.detail);
         setDetail(run.refreshed.detail);
         stateRef.current.detail = run.refreshed.detail;
         setDetailError(null);
+        if (archivedAt) applyArchived(taskId, archivedAt);
       } else {
         const effect = failedReadEffect(run.refreshed.error, { quiet: true, hasData: true });
         if (effect.clearData) {
@@ -394,7 +422,7 @@ export function App() {
       }
       setActionResult(run.outcome);
     },
-    [closeViewer, loadTasks],
+    [applyArchived, closeViewer, loadTasks],
   );
 
   const pressAction = useCallback(
@@ -648,7 +676,7 @@ export function App() {
         onOpenFleetInstance={(instanceId) => void openFleet(instanceId)}
         history={history}
         actions={{
-          offered: detail?.id === navigation.taskId ? offeredActions(detail.hub) : [],
+          offered: detail?.id === navigation.taskId ? taskActions(detail) : [],
           pending: pendingAction,
           prompt: actionPrompt,
           result: actionResult,

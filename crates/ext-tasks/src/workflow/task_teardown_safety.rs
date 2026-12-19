@@ -2,7 +2,7 @@
 //! `task:complete` and the end of a merged pull request read Station's `/api/orbit/work` first, against the wake tests'
 //! fake Host. Dirty, untracked, unpushed, unreadable, truncated or missing work holds the end and flags `unsaved_work`;
 //! `force: true` skips the read with a recorded warning; a parked task instance is woken once, within its own deadline,
-//! and never again for the same end.
+//! and never again for the same end. Unpushed commits that are exactly the published HEAD's count as saved.
 
 use super::*;
 use crate::teardown::{self, EndInput};
@@ -69,7 +69,7 @@ fn expected() -> Vec<Vec<&'static str>> {
 #[test]
 fn task_teardown_safety_a_clean_task_checkout_is_safe() {
     assert_eq!(
-        teardown::problems(&clean_work(), &expected()),
+        teardown::problems(&clean_work(), &expected(), None),
         Vec::<String>::new()
     );
 }
@@ -181,7 +181,7 @@ fn task_teardown_safety_every_kind_of_unsaved_or_unknown_work_is_a_problem() {
         ),
     ];
     for (case, work, needle) in cases {
-        let problems = teardown::problems(&work, &expected());
+        let problems = teardown::problems(&work, &expected(), None);
         assert!(
             problems.iter().any(|problem| problem.contains(needle)),
             "{case}: {needle:?} in {problems:?}"
@@ -196,8 +196,232 @@ fn task_teardown_safety_a_macos_checkout_may_be_named_by_its_canonical_path() {
         &[checkout_row("/Users/Shared/srv/workspace", &[], 0, 0)],
     );
     let macos = vec![vec![WORKSPACE, "/Users/Shared/srv/workspace"]];
-    assert_eq!(teardown::problems(&work, &macos), Vec::<String>::new());
-    assert_ne!(teardown::problems(&work, &expected()), Vec::<String>::new());
+    assert_eq!(
+        teardown::problems(&work, &macos, None),
+        Vec::<String>::new()
+    );
+    assert_ne!(
+        teardown::problems(&work, &expected(), None),
+        Vec::<String>::new()
+    );
+}
+
+// ---- published commits ----
+
+const MACOS_WORKSPACE: &str = "/Users/Shared/srv/workspace";
+
+/// The commit Orbit recorded as published for the task.
+fn saved() -> Commit {
+    Commit::parse(HEAD).unwrap()
+}
+
+/// A checkout at `path` on branch `task-1` at [`HEAD`] whose `unpushed` commits are all HEAD's, as Station reads a task
+/// branch Orbit pushed from Gateway: dirty, as the guest has no remote-tracking ref for it.
+fn published_row(path: &str, unpushed: u64) -> serde_json::Value {
+    let mut row = checkout_row(path, &[], unpushed, 0);
+    row["work"]["unpushed"]["branches"] = json!([{"name": "task-1", "count": unpushed}]);
+    row
+}
+
+#[test]
+fn task_teardown_safety_published_commits_on_linux_and_macos_are_saved() {
+    for (path, expected) in [
+        (WORKSPACE, expected()),
+        (MACOS_WORKSPACE, vec![vec![WORKSPACE, MACOS_WORKSPACE]]),
+    ] {
+        let work = station_work("dirty", &[published_row(path, 4)]);
+        assert_eq!(
+            teardown::problems(&work, &expected, Some(&saved())),
+            Vec::<String>::new(),
+            "{path}"
+        );
+        // The same commits are not known to be saved when Orbit recorded no publication.
+        let problems = teardown::problems(&work, &expected, None);
+        assert!(
+            problems.iter().any(|p| p.contains("4 unpushed commit(s)")),
+            "{path}: {problems:?}"
+        );
+    }
+    // Station may name the commit in upper case.
+    let mut row = published_row(WORKSPACE, 2);
+    row["work"]["headCommit"] = json!(HEAD.to_ascii_uppercase());
+    let work = station_work("dirty", &[row]);
+    assert_eq!(
+        teardown::problems(&work, &expected(), Some(&saved())),
+        Vec::<String>::new()
+    );
+}
+
+/// `n` of HEAD's unpushed commits, as Station lists them.
+fn listed_commits(n: usize) -> serde_json::Value {
+    json!(
+        (0..n)
+            .map(|i| json!({"sha": HEAD, "subject": format!("commit {i}")}))
+            .collect::<Vec<_>>()
+    )
+}
+
+#[test]
+fn task_teardown_safety_a_long_published_branch_is_saved_although_station_truncates_it() {
+    let mut row = published_row(WORKSPACE, 27);
+    // Station lists HEAD's newest 20 commits.
+    row["work"]["unpushed"]["commits"] = listed_commits(20);
+    row["work"]["unpushed"]["truncated"] = json!(true);
+    let work = station_work("dirty", &[row]);
+    assert_eq!(
+        teardown::problems(&work, &expected(), Some(&saved())),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn task_teardown_safety_published_commits_never_hide_other_work() {
+    let with = |change: &dyn Fn(&mut serde_json::Value)| {
+        let mut row = published_row(WORKSPACE, 4);
+        change(&mut row);
+        row
+    };
+    let cases: Vec<(&str, orbit_proto::conn::Work, &str)> = vec![
+        (
+            "a commit after the publication",
+            station_work(
+                "dirty",
+                &[with(&|row| {
+                    row["work"]["headCommit"] = json!("89abcdef0123456789abcdef0123456789abcdef");
+                })],
+            ),
+            "4 unpushed commit(s)",
+        ),
+        (
+            "uncommitted files",
+            station_work(
+                "dirty",
+                &[with(&|row| {
+                    row["work"]["uncommitted"]["files"] = json!(1);
+                    row["work"]["uncommitted"]["paths"] = json!(["wip.rs"]);
+                })],
+            ),
+            "1 uncommitted or untracked file(s) (wip.rs)",
+        ),
+        (
+            "uncommitted files beyond the list",
+            station_work(
+                "dirty",
+                &[with(&|row| {
+                    row["work"]["uncommitted"]["truncated"] = json!(true);
+                })],
+            ),
+            "truncated",
+        ),
+        (
+            "a stash",
+            station_work("dirty", &[with(&|row| row["work"]["stashes"] = json!(1))]),
+            "1 stash(es)",
+        ),
+        (
+            "another branch with an unpushed commit",
+            station_work(
+                "dirty",
+                &[with(&|row| {
+                    row["work"]["unpushed"]["count"] = json!(5);
+                    row["work"]["unpushed"]["branches"] =
+                        json!([{"name": "task-1", "count": 4}, {"name": "spike", "count": 1}]);
+                })],
+            ),
+            "5 unpushed commit(s)",
+        ),
+        (
+            "a detached HEAD",
+            station_work("dirty", &[with(&|row| row["work"]["branch"] = json!(null))]),
+            "4 unpushed commit(s)",
+        ),
+        (
+            "a branch Station does not list",
+            station_work(
+                "dirty",
+                &[with(&|row| {
+                    row["work"]["unpushed"]["branches"] = json!([]);
+                    row["work"]["unpushed"]["truncated"] = json!(true);
+                })],
+            ),
+            "4 unpushed commit(s)",
+        ),
+        (
+            "a branch listed with another count",
+            station_work(
+                "dirty",
+                &[with(&|row| {
+                    row["work"]["unpushed"]["branches"] = json!([{"name": "task-1", "count": 3}]);
+                })],
+            ),
+            "4 unpushed commit(s)",
+        ),
+        (
+            // The aggregate count fell back to HEAD's, but Station lists another branch with unpushed commits.
+            "a second branch listed although the counts agree",
+            station_work(
+                "dirty",
+                &[with(&|row| {
+                    row["work"]["unpushed"]["branches"] =
+                        json!([{"name": "task-1", "count": 4}, {"name": "wip", "count": 2}]);
+                })],
+            ),
+            "4 unpushed commit(s)",
+        ),
+        (
+            // Every one of HEAD's commits is listed, so the truncation hides branches, not HEAD's commits.
+            "a truncated branch list",
+            station_work(
+                "dirty",
+                &[with(&|row| {
+                    row["work"]["unpushed"]["commits"] = listed_commits(4);
+                    row["work"]["unpushed"]["truncated"] = json!(true);
+                })],
+            ),
+            "4 unpushed commit(s)",
+        ),
+        (
+            "a thread worktree with unpushed commits",
+            station_work(
+                "dirty",
+                &[
+                    published_row(WORKSPACE, 4),
+                    published_row("/srv/workspace/.worktrees/t1", 2),
+                ],
+            ),
+            "/srv/workspace/.worktrees/t1 holds 2 unpushed commit(s)",
+        ),
+        (
+            "an unknown checkout state",
+            station_work(
+                "dirty",
+                &[with(&|row| row["work"]["state"] = json!("conflicted"))],
+            ),
+            "an unknown work state",
+        ),
+        (
+            "an unknown summary",
+            station_work("something_new", &[published_row(WORKSPACE, 4)]),
+            "Station reported the work as unknown",
+        ),
+        (
+            "unread checkouts",
+            truncated_work("dirty", &[published_row(WORKSPACE, 4)]),
+            "truncated",
+        ),
+        (
+            "a missing task checkout",
+            station_work("dirty", &[published_row("/srv/other", 4)]),
+            "did not report the task checkout",
+        ),
+    ];
+    for (case, work, needle) in cases {
+        let problems = teardown::problems(&work, &expected(), Some(&saved()));
+        assert!(
+            problems.iter().any(|problem| problem.contains(needle)),
+            "{case}: {needle:?} in {problems:?}"
+        );
+    }
 }
 
 #[test]
@@ -340,6 +564,72 @@ async fn task_teardown_safety_unsaved_or_unknown_work_keeps_the_task_instance(_a
     .unwrap();
     assert_eq!(calls_of(&fake, "instance_destroy"), 1);
     ended(group.id, TaskStatus::Cancelled).await;
+}
+
+#[laravel::test(app = app)]
+async fn task_teardown_safety_a_merged_task_at_its_published_commit_is_removed(_app: Application) {
+    let (group, fake) = waiting("awake").await;
+    merge(group.id).await;
+    // Orbit pushed the task branch from Gateway: Station counts its four commits as unpushed and the checkout as dirty.
+    *fake.work_reply.lock().unwrap() =
+        Some(Ok(station_work("dirty", &[published_row(WORKSPACE, 4)])));
+    lifecycle::close(
+        &fake.host(),
+        group.id,
+        lifecycle::End::Complete,
+        teardown::Check::Work,
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls_of(&fake, "task_work"), 1);
+    assert_eq!(calls_of(&fake, "instance_destroy"), 1);
+    ended(group.id, TaskStatus::Completed).await;
+}
+
+#[laravel::test(app = app)]
+async fn task_teardown_safety_a_commit_after_the_publication_keeps_the_task_instance(
+    _app: Application,
+) {
+    let (group, fake) = waiting("awake").await;
+    merge(group.id).await;
+    let mut row = published_row(WORKSPACE, 5);
+    row["work"]["headCommit"] = json!("89abcdef0123456789abcdef0123456789abcdef");
+    *fake.work_reply.lock().unwrap() = Some(Ok(station_work("dirty", &[row])));
+    let refused = lifecycle::close(
+        &fake.host(),
+        group.id,
+        lifecycle::End::Complete,
+        teardown::Check::Work,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, teardown::HELD);
+    held(&fake, group.id, "5 unpushed commit(s)").await;
+}
+
+#[laravel::test(app = app)]
+async fn task_teardown_safety_unpushed_commits_of_an_unpublished_task_keep_the_task_instance(
+    _app: Application,
+) {
+    let (group, fake) = waiting("awake").await;
+    tasks_store::sql("DELETE FROM task_publications WHERE task_id = ?1")
+        .unwrap()
+        .bind(group.id)
+        .statement()
+        .await
+        .unwrap();
+    *fake.work_reply.lock().unwrap() =
+        Some(Ok(station_work("dirty", &[published_row(WORKSPACE, 4)])));
+    let refused = lifecycle::close(
+        &fake.host(),
+        group.id,
+        lifecycle::End::Cancel,
+        teardown::Check::Work,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, teardown::HELD);
+    held(&fake, group.id, "4 unpushed commit(s)").await;
 }
 
 #[laravel::test(app = app)]

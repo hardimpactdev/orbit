@@ -20,9 +20,12 @@ import {
   type GatewayAnswer,
   HISTORY_PAGE_LIMIT,
   historyFailure,
+  newlyArchived,
   readTaskHistory,
+  runTaskAction,
   settleHistory,
 } from "../src/lib/loading";
+import { taskActions } from "../src/lib/actions";
 import { decodeTaskDetail, decodeTaskEvidence, decodeTaskHistoryPage } from "../src/lib/omega";
 import type { TaskAgent, TaskDetail, TaskHistoryState } from "../src/types";
 import { hubProject } from "./hubFixtures";
@@ -558,5 +561,56 @@ describe("history matches agents by identity, not by ordinals or row IDs", () =>
     expect(agentHistoryText(agent(41, 1, "x"), state)).toBe("History 1 complete, 1 incomplete");
     expect(agentHistoryText(agent(42, 1, "x"), state)).toBeNull();
     expect(agentHistoryText(agent(42, 1, "x"), { taskId: 600, status: "archived", archived_at: "t" })).toBe("History archived");
+  });
+});
+
+describe("archiving keeps retained results and usage (4E-2)", () => {
+  const ARCHIVED_AT = "2026-12-19T10:00:00Z";
+
+  test("the re-read after archiving still shows checks, reviews, findings and usage", async () => {
+    const before = decoded({ archived_at: null });
+    expect(taskActions(before)).toContain("archive");
+    const sent: string[] = [];
+    const run = await runTaskAction(async (method, path) => {
+      sent.push(`${method} ${path}`);
+      if (method === "POST") return ok(endedTask({ archived_at: ARCHIVED_AT }));
+      if (path === "/tasks/600") return ok(endedTask({ archived_at: ARCHIVED_AT }));
+      return ok({ data: [] });
+    }, { action: "archive", taskId: 600 }, before);
+    expect(sent.filter((s) => !s.startsWith("GET "))).toEqual(["POST /tasks/600/archive"]);
+    expect(run.refreshed.ok).toBe(true);
+    if (!run.refreshed.ok) return;
+    const after = run.refreshed.detail;
+    expect(newlyArchived(before, after)).toBe(ARCHIVED_AT);
+    expect(taskActions(after)).not.toContain("archive");
+    expect(taskRecordedUsage(after)).toEqual(taskRecordedUsage(before));
+    expect(after.evidence).toEqual(before.evidence);
+    const html = renderToStaticMarkup(
+      <TaskDetailView {...props(after, { history: { taskId: 600, status: "archived", archived_at: ARCHIVED_AT } })} />,
+    );
+    expect(html).toContain('data-check="passed"');
+    expect(html).toContain('data-review="approved"');
+    expect(html).toContain("The total is wrong.");
+    expect(html).toContain('data-history="archived"');
+    expect(html).not.toContain("SECRET");
+    const keys = renderToStaticMarkup(
+      <TaskDetailView {...props(after, { navigation: { taskId: 600, subtaskId: null, tab: "brief" } })} />,
+    );
+    expect(keys).toContain("data-recorded-usage");
+    expect(keys).toContain('data-revision="archived"');
+  });
+
+  test("a failed archive leaves the evidence and the history availability as they were", async () => {
+    const before = decoded({ archived_at: null });
+    const run = await runTaskAction(async (method, path) => {
+      if (method === "POST") return { status: 503, body: null, error: "Hub unavailable", code: null };
+      return path === "/tasks/600" ? ok(endedTask({ archived_at: null })) : ok({ data: [] });
+    }, { action: "archive", taskId: 600 }, before);
+    expect(run.outcome.kind).toBe("failed");
+    expect(run.refreshed.ok).toBe(true);
+    if (!run.refreshed.ok) return;
+    expect(newlyArchived(before, run.refreshed.detail)).toBeNull();
+    expect(run.refreshed.detail.evidence).toEqual(before.evidence);
+    expect(taskActions(run.refreshed.detail)).toContain("archive");
   });
 });

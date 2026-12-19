@@ -32,7 +32,7 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
         firewall::sync(&ctx.roles, Some(ports))
     })?;
     let mut out = json!({"wireguard": wireguard});
-    if let Some(dns) = input.publish_dns(&ctx.dns)? {
+    if let Some(dns) = input.publish_dns(&orbit_agent_vpn::dns::ZoneFile::new(&ctx.roles.state))? {
         out["dns"] = dns;
     }
     Ok(out)

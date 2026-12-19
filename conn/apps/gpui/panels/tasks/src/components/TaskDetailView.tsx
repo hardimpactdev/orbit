@@ -91,7 +91,8 @@ export interface AgentOpen {
 
 /**
  * Hub's offered lifecycle actions for the open task. `offered` comes only from
- * `hub.available_actions` (`offeredActions`); without `actions` the view is read-only.
+ * `hub.available_actions` (`offeredActions`), plus `archive` when the task's detail makes it
+ * eligible (`taskActions`); without `actions` the view is read-only.
  */
 export interface TaskActionsProps {
   offered: TaskActionName[];
@@ -434,8 +435,8 @@ function ActionPromptView({
         >
           {spec.label}
         </button>
-        <button type="button" onClick={onDismiss} className={ACTION_BUTTON}>
-          Not now
+        <button type="button" data-dismiss={prompt.action} onClick={onDismiss} className={ACTION_BUTTON}>
+          {spec.dismiss ?? "Not now"}
         </button>
       </div>
     </div>

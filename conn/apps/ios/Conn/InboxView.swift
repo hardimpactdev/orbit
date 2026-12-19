@@ -14,6 +14,7 @@ struct InboxView: View {
     @State private var renameOwner: CoreStore?
     @State private var renamingThread: FfiThreadSummary?
     @State private var renameDraft = ""
+    @State private var iconEdit: ProjectIconEditRequest?
 
     var body: some View {
         inboxList()
@@ -40,6 +41,16 @@ struct InboxView: View {
                 }
             }
         }
+        .sheet(item: $iconEdit) { edit in
+            ProjectIconEditorSheet(store: edit.store, target: edit.target)
+        }
+    }
+
+    /// The Hub Project a row's icon edit writes: only a Hub-covered filing whose revision a live
+    /// read confirmed, never a cached-only or Station-only one.
+    static func iconEditTarget(_ thread: FfiThreadSummary, owner: CoreStore) -> ProjectIconTarget? {
+        guard thread.orbitProjectLabel != nil, let slug = thread.orbitProjectSlug else { return nil }
+        return owner.editableProjectIcon(slug: slug)
     }
 
     struct ScopedRow: Identifiable {
@@ -285,6 +296,15 @@ struct InboxView: View {
                 renamingThread = thread
             } label: {
                 Label("Rename", systemImage: "pencil")
+            }
+
+            if let target = Self.iconEditTarget(thread, owner: owner) {
+                Button {
+                    iconEdit = ProjectIconEditRequest(store: owner, target: target)
+                } label: {
+                    Label("Edit Project Icon", systemImage: "paintbrush")
+                }
+                .accessibilityIdentifier("inbox.editProjectIcon")
             }
 
             Divider()

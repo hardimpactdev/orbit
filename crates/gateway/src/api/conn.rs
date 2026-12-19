@@ -7,7 +7,8 @@
 //!   revocation, the record and the unrevoked sessions stay (`502 conn.revoke_failed`) and a repeat finishes it.
 //! - `GET /conn/environments/{environment}/session` (`conn:environment:session`): reads or mints the calling node's
 //!   held bearer session for either an Instance's Conn Server or a host Node's Conn Server. The caller needs a direct
-//!   access grant to the serving node (or is the serving node itself).
+//!   access grant to the serving node (or is the serving node itself). A host Node's session is issued during the
+//!   request by that node's Technician (`conn.host_session_issue`), never over the server's pairing API.
 //! - `/conn/environments/{environment}/thread-filings`: the environment's General-thread filings
 //!   ([`super::conn_thread_filings`]). Unregistering a host Node's Conn Server drops its filings.
 
@@ -485,25 +486,52 @@ async fn node_session(
             {
                 return Err(access_required(consumer, &env.node));
             }
-            if let Some(held) = cdb::open_node_held(&env.node, consumer).await? {
-                if held.status == cdb::status::HELD
-                    && let Some(token) = held.token
-                {
-                    return Ok(NodeSessionStep::Held {
-                        environment_id: env.environment_id,
-                        url: env.url,
-                        token,
+            let open = cdb::open_node_held(&env.node, consumer).await?;
+            if let Some(held) = &open
+                && held.status == cdb::status::HELD
+                && let Some(token) = &held.token
+            {
+                return Ok(NodeSessionStep::Held {
+                    environment_id: env.environment_id,
+                    url: env.url,
+                    token: token.clone(),
+                });
+            }
+            // Only the serving node's Technician issues; an offline one refuses before anything is recorded or sent.
+            if !state.presence.is_online(&env.node) {
+                return Err(ApiError::refusal(
+                    &ENVIRONMENT_UNAVAILABLE,
+                    format!("the Technician on {} is offline", env.node),
+                ));
+            }
+            if let Some(held) = open {
+                // An issue whose order got no receipt: issue again under its subject, which drops whatever it issued.
+                if held.status == cdb::status::ISSUING && held.subject.is_some() {
+                    return Ok(NodeSessionStep::Issue {
+                        env: Box::new(env),
+                        row: held,
                     });
                 }
-                // Interrupted earlier issue: mark revoking and replace below.
+                // A row issued before subjects were recorded, or one that lost its token: revoke it and replace it.
                 cdb::mark_node_held_revoking(held.id, Utc::now()).await?;
             }
             let label = ops::node_held_label(consumer);
-            let held_id = cdb::insert_node_issuing(&env.node, consumer, &label, Utc::now()).await?;
-            Ok(NodeSessionStep::Issue {
-                env,
-                held_id,
+            let subject = ops::subject();
+            let id =
+                cdb::insert_node_issuing(&env.node, consumer, &label, &subject, Utc::now()).await?;
+            let row = cdb::NodeHeld {
+                id,
+                node: env.node.clone(),
+                consumer: consumer.clone(),
                 label,
+                status: cdb::status::ISSUING.to_owned(),
+                session_id: None,
+                token: None,
+                subject: Some(subject),
+            };
+            Ok(NodeSessionStep::Issue {
+                env: Box::new(env),
+                row,
             })
         })
         .await?
@@ -515,32 +543,27 @@ async fn node_session(
             url,
             token,
         } => Ok(held_session_response(&environment_id, &url, &token)),
-        NodeSessionStep::Issue {
-            env,
-            held_id,
-            label,
-        } => {
-            // Drain any previously failed holds for this consumer before minting a new one.
+        NodeSessionStep::Issue { env, row } => {
+            // Drain any previously failed holds for this consumer before issuing a new one.
             let stale: Vec<cdb::NodeHeld> = cdb::revoking_node_sessions(consumer, &env.node)
                 .await?
                 .into_iter()
-                .filter(|r| r.id != held_id)
+                .filter(|r| r.id != row.id)
                 .collect();
             if !stale.is_empty() {
                 let _ = ops::revoke_node_sessions_locked(&env, &stale).await;
             }
-            match ops::issue_host_held_session(&env, &label).await {
+            match ops::issue_host_held_session(state, &env, &row).await {
                 Ok((session_id, token)) => {
                     let stored =
-                        cdb::set_node_held(held_id, session_id.as_deref(), &token, Utc::now())
-                            .await?;
+                        cdb::set_node_held(row.id, &session_id, &token, Utc::now()).await?;
                     if !stored {
                         // Access ended while the session was issued. The new session never reaches the caller, and
                         // its row may already be gone, so revoke it on the server directly: an `until-revoked`
                         // bearer must not outlive this request.
+                        let subject = row.subject.as_deref().unwrap_or_default();
                         if let Err(error) =
-                            ops::revoke_minted_host_session(&env, session_id.as_deref(), &label)
-                                .await
+                            ops::revoke_minted_host_session(&env, &session_id, subject).await
                         {
                             tracing::warn!(node = %env.node, consumer, %error, "conn: revoking a refused session failed");
                         }
@@ -550,12 +573,15 @@ async fn node_session(
                     }
                     Ok(held_session_response(&env.environment_id, &env.url, &token))
                 }
-                Err(err) => {
-                    cdb::mark_node_held_revoking(held_id, Utc::now()).await?;
-                    let revoking = cdb::revoking_node_sessions(consumer, &env.node).await?;
-                    let _ = ops::revoke_node_sessions_locked(&env, &revoking).await;
-                    // Only the two codes the host path names refuse with their own code; any other failure,
-                    // a code this request does not know included, is `conn.session_failed`.
+                Err(failure) => {
+                    if failure.settled {
+                        cdb::mark_node_held_revoking(row.id, Utc::now()).await?;
+                        let revoking = cdb::revoking_node_sessions(consumer, &env.node).await?;
+                        let _ = ops::revoke_node_sessions_locked(&env, &revoking).await;
+                    }
+                    // Only the codes the host path names refuse with their own code; any other failure, a code this
+                    // request does not know included, is `conn.session_failed`.
+                    let err = failure.error;
                     let refusal = [&ENVIRONMENT_UNAVAILABLE, &ADMIN_SESSION_EXPIRED]
                         .into_iter()
                         .find(|known| known.code == err.code())
@@ -574,9 +600,8 @@ enum NodeSessionStep {
         token: String,
     },
     Issue {
-        env: cdb::NodeEnvironment,
-        held_id: i64,
-        label: String,
+        env: Box<cdb::NodeEnvironment>,
+        row: cdb::NodeHeld,
     },
 }
 

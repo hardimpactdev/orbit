@@ -40,8 +40,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    OrbitProjectSync, ProjectSyncChanges, ProjectSyncSnapshot, reconcile_project_sync,
-    validate_project_sync,
+    OrbitProjectIcon, OrbitProjectSync, ProjectIconWriteError, ProjectIconWritten,
+    ProjectSyncChanges, ProjectSyncSnapshot, reconcile_project_sync, validate_project_sync,
 };
 use crate::gateway::GatewayTransport;
 use crate::profile::ProfileError;
@@ -504,11 +504,7 @@ impl CachedProjectSync {
     pub async fn sync(&self) -> Result<CachedSyncOutcome, CachedSyncError> {
         let (reader, epoch, ticket, baseline) = {
             let mut state = self.lock();
-            let epoch = state.cache.epoch();
-            if state.reader_epoch != epoch {
-                state.reader = OrbitProjectSync::new(Arc::clone(&self.transport));
-                state.reader_epoch = epoch;
-            }
+            let epoch = Self::current_reader(&mut state, &self.transport);
             let baseline = match state.reader.last_snapshot() {
                 Some(_) => None,
                 None => state.cache.active().map(|a| Arc::clone(&a.snapshot)),
@@ -553,6 +549,59 @@ impl CachedProjectSync {
             persisted,
         })
     }
+
+    /// The current epoch's reader, rebuilt when the identity switched since the last read.
+    fn current_reader(state: &mut SyncState, transport: &Arc<dyn GatewayTransport>) -> u64 {
+        let epoch = state.cache.epoch();
+        if state.reader_epoch != epoch {
+            state.reader = OrbitProjectSync::new(Arc::clone(transport));
+            state.reader_epoch = epoch;
+        }
+        epoch
+    }
+
+    /// Sets (`Some`) or clears (`None`, sent as `"icon": null`) the icon of Project `slug` with a
+    /// compare-and-set on `expected_icon_revision`, in turn with this scope's syncs
+    /// ([`OrbitProjectSync::write_project_icon`]).
+    ///
+    /// The cache is not written: the next [`Self::sync`] reads the Hub's answer and records it.
+    /// A `401` or `403` here is the Hub refusing the write, not the scope's read access, so the
+    /// cached entry stays.
+    ///
+    /// # Errors
+    /// [`CachedIconWriteError::Write`] with the writer's error (a conflict is never resent), or
+    /// [`CachedIconWriteError::Superseded`] when the Hub or account changed (sign-out included)
+    /// while the write ran: its answer belongs to the scope before and is dropped.
+    pub async fn write_project_icon(
+        &self,
+        slug: &str,
+        icon: Option<&OrbitProjectIcon>,
+        expected_icon_revision: Option<i64>,
+    ) -> Result<ProjectIconWritten, CachedIconWriteError> {
+        let (reader, epoch) = {
+            let mut state = self.lock();
+            let epoch = Self::current_reader(&mut state, &self.transport);
+            (state.reader.clone(), epoch)
+        };
+        let result = reader
+            .write_project_icon(slug, icon, expected_icon_revision)
+            .await;
+        if self.lock().cache.epoch() != epoch {
+            return Err(CachedIconWriteError::Superseded);
+        }
+        result.map_err(CachedIconWriteError::Write)
+    }
+}
+
+/// Why a [`CachedProjectSync::write_project_icon`] answer is not the current scope's.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CachedIconWriteError {
+    /// The write was refused or failed.
+    #[error(transparent)]
+    Write(#[from] ProjectIconWriteError),
+    /// The Hub or account changed while the write ran; its answer was dropped.
+    #[error("the Hub or account changed while the Project icon was written")]
+    Superseded,
 }
 
 #[cfg(test)]
@@ -937,6 +986,8 @@ mod tests {
     struct Scripted {
         replies: Mutex<VecDeque<Reply>>,
         gate: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        /// `(path, body)` of each request, in the order sent.
+        sent: Mutex<Vec<(String, Option<String>)>>,
     }
 
     impl Scripted {
@@ -944,7 +995,12 @@ mod tests {
             Arc::new(Self {
                 replies: Mutex::new(replies.into()),
                 gate: Mutex::new(None),
+                sent: Mutex::default(),
             })
+        }
+
+        fn sent(&self) -> Vec<(String, Option<String>)> {
+            self.sent.lock().expect("sent").clone()
         }
 
         fn hold(&self) -> tokio::sync::oneshot::Sender<()> {
@@ -959,7 +1015,15 @@ mod tests {
             &self,
             request: GatewayRequest,
         ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
-            assert_eq!(request.path, "/project-sync");
+            assert!(
+                matches!(request.path.as_str(), "/project-sync" | "/projects/acme"),
+                "unexpected path {}",
+                request.path
+            );
+            self.sent
+                .lock()
+                .expect("sent")
+                .push((request.path, request.body));
             let reply = self
                 .replies
                 .lock()
@@ -1101,5 +1165,175 @@ mod tests {
         assert!(cache_files(dir.path()).is_empty());
         let mut cold = confirmed(dir.path(), "hub-1", "user-1");
         assert_eq!(cold.hydrate(), Ok(None));
+    }
+
+    fn acme_at(icon: Value, revision: i64) -> Value {
+        json!({"id": 7, "slug": "acme", "name": "Acme", "icon": icon, "icon_revision": revision})
+    }
+
+    fn written(icon: Value, revision: i64) -> Reply {
+        ok(&json!({"data": {"id": 7, "slug": "acme", "icon": icon, "icon_revision": revision}}))
+    }
+
+    /// Lets every task spawned so far run until it waits.
+    async fn settle() {
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_icon_write_waits_for_a_sync_in_flight_so_it_cannot_land_after_a_clear() {
+        let dir = scratch();
+        let rocket = json!({"kind": "lucide", "name": "rocket", "color": "blue"});
+        let transport = Scripted::new(vec![
+            ok(&body(json!([acme_at(rocket.clone(), 3)]), json!([]))),
+            written(Value::Null, 4),
+            ok(&body(json!([acme_at(Value::Null, 4)]), json!([]))),
+        ]);
+        let release = transport.hold();
+        let sync = CachedProjectSync::new(
+            Arc::clone(&transport) as Arc<dyn GatewayTransport>,
+            confirmed(dir.path(), "hub-1", "user-1"),
+        );
+
+        // A sync that read the Hub before the clear is still in flight when the clear starts.
+        let delayed = tokio::spawn({
+            let sync = sync.clone();
+            async move { sync.sync().await }
+        });
+        settle().await;
+        let clear = tokio::spawn({
+            let sync = sync.clone();
+            async move { sync.write_project_icon("acme", None, Some(3)).await }
+        });
+        settle().await;
+        assert_eq!(
+            transport.sent().len(),
+            1,
+            "the clear waits for the sync's turn"
+        );
+
+        release.send(()).expect("release");
+        let before = delayed.await.expect("join").expect("sync");
+        assert_eq!(before.snapshot.project(7).map(|p| p.icon_revision), Some(3));
+        let cleared = clear.await.expect("join").expect("clear");
+        assert_eq!(
+            cleared,
+            ProjectIconWritten {
+                icon: None,
+                icon_revision: 4
+            }
+        );
+        let sent = transport.sent();
+        assert_eq!(sent[1].0, "/projects/acme");
+        let patch: Value = serde_json::from_str(sent[1].1.as_deref().expect("body")).expect("json");
+        assert_eq!(patch, json!({"icon": null, "expected_icon_revision": 3}));
+
+        // Nothing older than the clear can be applied after it: the next read is the Hub's.
+        let after = sync.sync().await.expect("sync");
+        let acme = after.snapshot.project(7).expect("acme");
+        assert_eq!((acme.icon.clone(), acme.icon_revision), (None, 4));
+        assert_eq!(after.changes.icons.len(), 1, "the clear is reported once");
+        let cached = sync.with_cache(|c| c.active()).expect("recorded");
+        assert_eq!(cached.snapshot.project(7).map(|p| p.icon_revision), Some(4));
+    }
+
+    #[tokio::test]
+    async fn cached_icon_write_answer_after_sign_out_or_switch_is_dropped() {
+        let dir = scratch();
+        let transport = Scripted::new(vec![
+            written(Value::Null, 4),
+            written(json!({"kind": "emoji", "emoji": "🚀"}), 5),
+        ]);
+        let sync = CachedProjectSync::new(
+            Arc::clone(&transport) as Arc<dyn GatewayTransport>,
+            confirmed(dir.path(), "hub-1", "user-1"),
+        );
+
+        let release = transport.hold();
+        let write = tokio::spawn({
+            let sync = sync.clone();
+            async move { sync.write_project_icon("acme", None, Some(3)).await }
+        });
+        settle().await;
+        sync.with_cache(ProjectIdentityCache::sign_out);
+        release.send(()).expect("release");
+        assert_eq!(
+            write.await.expect("join"),
+            Err(CachedIconWriteError::Superseded)
+        );
+
+        let release = transport.hold();
+        let icon = OrbitProjectIcon::Emoji {
+            emoji: "🚀".to_owned(),
+        };
+        sync.with_cache(|c| c.confirm_account("user-1"));
+        let write = tokio::spawn({
+            let sync = sync.clone();
+            async move { sync.write_project_icon("acme", Some(&icon), Some(4)).await }
+        });
+        settle().await;
+        sync.with_cache(|c| c.confirm_account("user-2"));
+        release.send(()).expect("release");
+        assert_eq!(
+            write.await.expect("join"),
+            Err(CachedIconWriteError::Superseded)
+        );
+        assert!(sync.with_cache(|c| c.active()).is_none());
+    }
+
+    #[tokio::test]
+    async fn cached_icon_write_refusals_keep_the_cached_entry_and_never_resend() {
+        let dir = scratch();
+        let transport = Scripted::new(vec![
+            ok(&body(json!([acme_at(Value::Null, 3)]), json!([]))),
+            status(403, "project.forbidden"),
+            Ok(GatewayResponse {
+                status: 409,
+                body:
+                    json!({"error": {"code": "project.icon_revision_conflict", "message": "stale",
+                    "details": {"icon_revision": 6}}})
+                    .to_string(),
+            }),
+        ]);
+        let sync = CachedProjectSync::new(
+            Arc::clone(&transport) as Arc<dyn GatewayTransport>,
+            confirmed(dir.path(), "hub-1", "user-1"),
+        );
+        sync.sync().await.expect("sync");
+
+        let denied = sync.write_project_icon("acme", None, Some(3)).await;
+        assert!(matches!(
+            denied,
+            Err(CachedIconWriteError::Write(ProjectIconWriteError::Gateway(
+                ProfileError::Gateway { status: 403, .. }
+            )))
+        ));
+        assert!(
+            sync.with_cache(|c| c.active()).is_some(),
+            "a refused write is not lost read access"
+        );
+
+        let conflict = sync.write_project_icon("acme", None, Some(3)).await;
+        assert_eq!(
+            conflict,
+            Err(CachedIconWriteError::Write(
+                ProjectIconWriteError::Conflict {
+                    current_revision: Some(6)
+                }
+            ))
+        );
+        assert_eq!(
+            sync.write_project_icon("acme", None, None).await,
+            Err(CachedIconWriteError::Write(
+                ProjectIconWriteError::MissingRevision
+            ))
+        );
+        assert_eq!(
+            transport.sent().len(),
+            3,
+            "no retry, nothing sent unrevisioned"
+        );
     }
 }

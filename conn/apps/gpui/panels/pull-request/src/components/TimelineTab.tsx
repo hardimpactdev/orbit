@@ -33,7 +33,7 @@ interface TimelineTabProps {
     content: IssueReactionContent,
     reacted: boolean,
   ) => void;
-  onFixReviewThreads: (threads: PullRequestReviewThread[]) => void;
+  onFixReviewThreads?: (threads: PullRequestReviewThread[]) => void;
   onOpenExternal: (url: string) => void;
   onJumpToFile: (path: string) => void;
 }
@@ -270,7 +270,7 @@ export function TimelineTab({
             <strong>Timeline</strong>
             <small>{summaryParts.join(" · ")}</small>
           </div>
-          {unresolvedThreads.length > 0 && (
+          {unresolvedThreads.length > 0 && onFixReviewThreads && (
             <button type="button" onClick={() => onFixReviewThreads(unresolvedThreads)}>
               <Icon name="ai" />
               Fix comments

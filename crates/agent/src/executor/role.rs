@@ -238,8 +238,8 @@ pub fn seed_role_settings_if_missing(
 /// Installs and starts what the role needs. The PKI replaces the node's as the settings do: a node the Gateway sends none serves no
 /// sites and keeps none. The runtime set replaces the node's when sent.
 ///
-/// `dns` goes through its port 53 handover ([`roles::dns::apply`]), never the step runner: with no `"dns"` pin (the
-/// Gateway's enrollment sends none) it starts nothing, the agent's listener keeps serving and the role is recorded.
+/// `dns` goes through its orbit-dns install ([`roles::dns::apply`]), never the step runner: with no `"dns"` pin (the
+/// Gateway's enrollment sends none) it starts nothing and the role is recorded; the Technician never serves port 53.
 pub fn add(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     add_with(ctx, params, super::firewall::sync)
 }
@@ -278,8 +278,7 @@ fn add_with(
     };
     let plan = roles::install(role, &plan_settings);
     let steps = if role == "dns" {
-        let (mut report, problems) =
-            roles::dns::apply(&plan_settings, &ctx.dns, dns_pin.as_ref(), &plan)?;
+        let (mut report, problems) = roles::dns::apply(&plan_settings, dns_pin.as_ref(), &plan)?;
         if let (Some(first), false) = (report.first_mut(), problems.is_empty()) {
             first["problems"] = json!(problems);
         }
@@ -307,9 +306,9 @@ pub fn apply(
     run: &mut roles::Run,
 ) -> Result<Vec<Value>, ActionError> {
     if role == "dns" {
-        // Its steps would start `<prefix>-dns.service` beside the agent's listener, outside the handover.
+        // Its steps would start `<prefix>-dns.service` before a zone is saved and without verifying its answers.
         return Err(ActionError::from(
-            "dns.handover_required: the dns role is applied by its port 53 handover, not the step runner".to_owned(),
+            "dns.handover_required: the dns role is applied by its orbit-dns install, not the step runner".to_owned(),
         ));
     }
     let marks = s.role_marks();
@@ -386,9 +385,11 @@ pub fn remove(ctx: &Context, params: &Value) -> Result<Value, String> {
     let steps = if role == "dns" {
         // The service stops and its process exits before the zone file goes: `orbit-dns` keeps serving its last zone
         // when only the file is deleted.
-        let retired = roles::dns::retire(&mut roles::dns::SystemService::new(s), &ctx.dns, || {
-            roles::run(&roles::uninstall(role, &remaining, purge, s))
-        })?;
+        let retired = roles::dns::retire(
+            &mut roles::dns::SystemService::new(s),
+            &orbit_agent_vpn::dns::ZoneFile::new(&s.state),
+            || roles::run(&roles::uninstall(role, &remaining, purge, s)),
+        )?;
         vec![retired]
     } else {
         roles::run(&roles::uninstall(role, &remaining, purge, s))?
@@ -523,30 +524,19 @@ mod tests {
         fs::remove_dir_all(&settings.state).unwrap();
     }
 
-    /// `role.add dns` from a fresh hub enrollment, which carries no `orbit-dns` pin, with the agent serving a zone on
-    /// loopback.
+    /// `role.add dns` from a fresh hub enrollment, which carries no `orbit-dns` pin, with a zone saved: nothing starts,
+    /// the zone file stays as it was, and the Technician binds nothing on the zone's address.
     #[test]
-    fn role_add_dns_without_a_pin_keeps_the_agent_serving_and_starts_no_unit() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let mut ctx = crate::executor::tests::ctx();
+    fn role_add_dns_without_a_pin_starts_no_unit_and_binds_nothing() {
+        let ctx = crate::executor::tests::ctx();
         let zone: orbit_agent_vpn::dns::Published = serde_json::from_value(json!({
             "listen": "127.0.0.1",
             "zone": {"records": {"gateway.orbit": "10.6.0.2"}}
         }))
         .unwrap();
-        orbit_agent_vpn::dns::Dns::detached(&ctx.roles.state)
-            .apply(zone.clone())
-            .unwrap();
-        let port = loop {
-            let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-            let port = udp.local_addr().unwrap().port();
-            if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
-                break port;
-            }
-        };
-        ctx.dns =
-            orbit_agent_vpn::dns::Dns::start(runtime.handle().clone(), &ctx.roles.state, port);
-        assert!(ctx.dns.is_listening());
+        let file = orbit_agent_vpn::dns::ZoneFile::new(&ctx.roles.state);
+        file.apply(zone.clone()).unwrap();
+        let saved = fs::read(file.path()).unwrap();
 
         let mut synced = false;
         let out = add_with(&ctx, &json!({"role": "dns"}), |_, _| {
@@ -567,15 +557,10 @@ mod tests {
             "nothing was started: {text}"
         );
 
-        // The listener never let go of the port and still answers the zone; the role is recorded installed but
-        // deferred: no applied plan, so it stays out of sync until a pin verifies it.
-        assert!(ctx.dns.is_listening() && !ctx.dns.is_handed_over());
-        orbit_agent_vpn::dns::probe(
-            std::net::SocketAddr::new(zone.listen, port),
-            &zone.zone,
-            std::time::Duration::from_secs(5),
-        )
-        .unwrap();
+        // The zone file is untouched for the service; the role is recorded installed but deferred: no applied plan,
+        // so it stays out of sync until a pin verifies it.
+        assert_eq!(fs::read(file.path()).unwrap(), saved);
+        assert_eq!(file.saved().unwrap(), Some(zone));
         let s = ctx.roles.effective();
         assert_eq!(applied(&s, "dns"), None);
         assert!(installed_roles(&s.role_marks()).contains(&"dns".to_owned()));
@@ -591,7 +576,7 @@ mod tests {
             "{}",
             err.message()
         );
-        assert!(ctx.dns.is_listening());
+        assert_eq!(fs::read(file.path()).unwrap(), saved);
         let _ = fs::remove_dir_all(&ctx.roles.state);
     }
 

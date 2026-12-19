@@ -81,7 +81,7 @@
   },
   "session_failed": {
     "status": 502,
-    "answer": {"error": {"code": "conn.session_failed", "message": "host Conn Server dev failed to issue pairing token (HTTP 500 Internal Server Error)"}}
+    "answer": {"error": {"code": "conn.session_failed", "message": "conn.session_failed: the host Conn Server on dev failed to issue the session"}}
   },
   "unregister_session_pending": {
     "status": 409,

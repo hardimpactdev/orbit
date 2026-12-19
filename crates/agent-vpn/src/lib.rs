@@ -85,8 +85,9 @@ impl HubInput {
         self.dns.as_ref().map_or(Ok(()), Zone::validate)
     }
 
-    /// Publishes the private DNS zone, when one came, on the hub address. `None` when the order carried none.
-    pub fn publish_dns(self, dns: &dns::Dns) -> Result<Option<Value>, String> {
+    /// Publishes the private DNS zone, when one came, for the hub address in `<state>/vpn/dns.json`, which
+    /// `orbit-dns.service` answers from; the agent never binds port 53. `None` when the order carried none.
+    pub fn publish_dns(self, dns: &dns::ZoneFile) -> Result<Option<Value>, String> {
         self.dns
             .map(|zone| {
                 dns.apply(dns::Published {
