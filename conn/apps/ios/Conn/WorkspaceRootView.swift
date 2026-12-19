@@ -348,13 +348,13 @@ struct WorkspaceRootView: View {
         if let owner = scope.isEmpty ? store : store.linked[scope] {
             let summary = owner.shell?.threads.first(where: { $0.id == threadId })
             let projectTitle = summary.flatMap { s in
-                owner.shell?.projects.first(where: { $0.id == s.projectId })?.title
+                ProjectIdentity.thread(s, project: owner.shell?.projects.first(where: { $0.id == s.projectId })).label
             }
             ThreadView(
                 store: owner,
                 threadId: threadId,
                 initialTitle: summary?.title ?? "Thread",
-                initialProjectTitle: summary?.orbitProjectSlug ?? projectTitle,
+                initialProjectTitle: projectTitle,
                 initialBranch: summary?.branch,
                 initialSettled: summary?.settled ?? false,
                 onOpenThread: { childId, environment in

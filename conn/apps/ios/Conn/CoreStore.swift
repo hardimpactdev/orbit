@@ -44,11 +44,12 @@ final class CoreStore {
     private(set) var state: FfiSessionState?
     private(set) var shell: FfiShellSnapshot?
     private(set) var linkDirectoryVersion: Int = 0
-    @ObservationIgnored private var linkTitles: [String: String] = [:]
+    @ObservationIgnored private var linkIdentities: [String: ProjectIdentity] = [:]
 
-    /// A thread's project title as the thread list shows it, or nil when this store doesn't list it.
-    func linkProjectTitle(threadId: String) -> String? {
-        linkTitles[threadId]
+    /// The Project a thread link to `threadId` shows: the Hub's identity where it covers the
+    /// thread, else Station's filing or project.
+    func linkProject(threadId: String) -> ProjectIdentity? {
+        linkIdentities[threadId]
     }
 
     private func setShell(_ snapshot: FfiShellSnapshot?) {
@@ -59,21 +60,20 @@ final class CoreStore {
 
     private func updateLinkDirectory(from snapshot: FfiShellSnapshot?) {
         guard let snapshot else {
-            if !linkTitles.isEmpty {
-                linkTitles.removeAll(keepingCapacity: true)
+            if !linkIdentities.isEmpty {
+                linkIdentities.removeAll(keepingCapacity: true)
                 linkDirectoryVersion &+= 1
             }
             return
         }
-        let projects = Dictionary(uniqueKeysWithValues: snapshot.projects.map { ($0.id, $0.title) })
-        var next: [String: String] = Dictionary(minimumCapacity: snapshot.threads.count)
+        let projects = Dictionary(uniqueKeysWithValues: snapshot.projects.map { ($0.id, $0) })
+        var next: [String: ProjectIdentity] = Dictionary(minimumCapacity: snapshot.threads.count)
         for thread in snapshot.threads {
-            if let title = thread.orbitProjectSlug ?? projects[thread.projectId] {
-                next[thread.id] = title
-            }
+            let identity = ProjectIdentity.thread(thread, project: projects[thread.projectId])
+            if identity.label != nil { next[thread.id] = identity }
         }
-        if next != linkTitles {
-            linkTitles = next
+        if next != linkIdentities {
+            linkIdentities = next
             linkDirectoryVersion &+= 1
         }
     }
@@ -157,6 +157,10 @@ final class CoreStore {
     }
 
     @ObservationIgnored private var session: ConnSession?
+    @ObservationIgnored private var projectIdentityTask: Task<Void, Never>?
+    @ObservationIgnored private var projectIdentityAgain = false
+    /// The live connection the Hub Project identity was last refreshed for.
+    @ObservationIgnored private var projectIdentityConnection: UInt64?
     @ObservationIgnored private var hubOrbit: OrbitCore?
     private var core: ConnCore? { session?.core() }
 
@@ -435,6 +439,7 @@ final class CoreStore {
             clearLinkedSessions()
             KeychainStore.clearSession(scope: scope)
             try? FileManager.default.removeItem(at: Self.cacheDirectory(scope))
+            try? FileManager.default.removeItem(at: Self.projectCacheDirectory(scope))
         }
         var gatewayURL: String?
         #if DEBUG && targetEnvironment(simulator)
@@ -448,6 +453,7 @@ final class CoreStore {
                 cacheDirectory: Self.cacheDirectory(scope).path,
                 listener: SessionBridge(store: self, scope: scope)
             )
+            try session?.setProjectCacheDirectory(directory: Self.projectCacheDirectory(scope).path)
         } catch {
             lastError = error.localizedDescription
         }
@@ -678,6 +684,40 @@ final class CoreStore {
 
     private static func cacheDirectory(_ scope: String) -> URL {
         URL.applicationSupportDirectory.appending(path: scope.isEmpty ? "thread-cache" : "thread-cache-" + scope)
+    }
+
+    /// The confirmed Hub Project identity cache (conn-ffi `CachedProjectSync`) of one scope.
+    private static func projectCacheDirectory(_ scope: String) -> URL {
+        URL.applicationSupportDirectory.appending(path: scope.isEmpty ? "project-identity" : "project-identity-" + scope)
+    }
+
+    // MARK: - Hub Project identity
+
+    /// Projects the Hub's Project names and icons into this store's thread list through the
+    /// shared cache lifecycle (conn-ffi `ConnSession.refreshProjectIdentity`): a live
+    /// `GET /conn/me` confirms the Hub and account, that scope's cached identity shows until a
+    /// live `project-sync` read replaces it, and a 401/403 withdraws it. Runs at each new live
+    /// connection and on foreground, one read at a time; a request during a read runs once more
+    /// after it. Rust drops answers that a sign-out or an account or Hub switch superseded.
+    private func refreshProjectIdentity() {
+        guard let session else { return }
+        guard projectIdentityTask == nil else {
+            projectIdentityAgain = true
+            return
+        }
+        projectIdentityTask = Task { [weak self] in
+            do {
+                _ = try await session.refreshProjectIdentity()
+            } catch {
+                Self.sessionLog.info("project identity: \(error.localizedDescription, privacy: .public)")
+            }
+            guard let self else { return }
+            projectIdentityTask = nil
+            if projectIdentityAgain {
+                projectIdentityAgain = false
+                if status == .connected { refreshProjectIdentity() }
+            }
+        }
     }
 
     func connectThroughOrbit() {
@@ -1186,6 +1226,7 @@ final class CoreStore {
             KeychainStore.clearSession(scope: id)
             try? FileManager.default.removeItem(at: Self.cacheDirectory(id))
         }
+        try? FileManager.default.removeItem(at: Self.projectCacheDirectory(id))
         linkedOrder.removeAll { $0 == id }
         UserDefaults.standard.set(linkedOrder, forKey: "linkedSessions")
         publications.invalidate()
@@ -1199,6 +1240,7 @@ final class CoreStore {
                 KeychainStore.clearSession(scope: id)
                 try? FileManager.default.removeItem(at: Self.cacheDirectory(id))
             }
+            try? FileManager.default.removeItem(at: Self.projectCacheDirectory(id))
         }
         linked.removeAll()
         linkedOrder.removeAll()
@@ -1219,14 +1261,19 @@ final class CoreStore {
             UserDefaults.standard.removeObject(forKey: Self.bookmarkKey)
             clearLinkedSessions()
         }
+        // Signing out withdraws the Hub Project identity shown and stops the cache until a Hub
+        // answer confirms an account again.
         session?.signOut()
+        projectIdentityConnection = nil
         lastError = nil
     }
 
     func handleScenePhase(_ phase: ScenePhase) {
         perfMark(stage: "swift.scene_\(phase)")
         switch phase {
-        case .active: session?.foreground()
+        case .active:
+            session?.foreground()
+            if status == .connected { refreshProjectIdentity() }
         case .background:
             if let openThreadId { persist(position, for: openThreadId) }
             session?.background()
@@ -1343,6 +1390,10 @@ final class CoreStore {
         let savedIdentity = coldLaunchSession?.environmentId ?? coldLaunchSession?.orbitServerId
         let differentPrimary = savedIdentity != nil && newState.environmentId != nil && newState.environmentId != savedIdentity
         if newState.identityEpoch != state?.identityEpoch ?? 0 || differentPrimary {
+            // Another account or server: what the old one's Hub showed goes before its threads
+            // draw. The next refresh confirms the new scope and shows only its cache.
+            session?.resetProjectIdentity()
+            projectIdentityConnection = nil
             imageThumbnails.clear()
             discardComposerDrafts()
             coldLaunchSession = nil
@@ -1369,7 +1420,13 @@ final class CoreStore {
                 discoveredPrimary = nil
             }
         case let .live(status):
-            if status == .connected { lastError = nil }
+            if status == .connected {
+                lastError = nil
+                if projectIdentityConnection != newState.connectionId {
+                    projectIdentityConnection = newState.connectionId
+                    refreshProjectIdentity()
+                }
+            }
         default:
             break
         }

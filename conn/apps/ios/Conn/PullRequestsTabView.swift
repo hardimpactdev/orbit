@@ -69,7 +69,7 @@ struct PullRequestsTabView: View {
                 }
                 ForEach(selected) { row in
                     NavigationLink(value: WorkspaceRoute.pullRequest(row)) {
-                        ProjectListRow(project: row.projectTitle, status: .dot(statusDot(row)), title: row.title) {
+                        ProjectListRow(project: .title(row.projectTitle), status: .dot(statusDot(row)), title: row.title) {
                             if let additions = row.additions, let deletions = row.deletions, additions > 0 || deletions > 0 {
                                 HStack(spacing: 4) {
                                     Text("+\(additions)").foregroundStyle(AdaptiveColor.emerald700300.color(colorScheme))

@@ -25,13 +25,26 @@ under `conn/apps/ios/`, to the shared core that `conn-ffi` builds from, and to t
 - on Linux, `scripts/ios-bindings.sh --check` regenerates the UniFFI bindings from `conn-ffi` into a
   temporary folder and fails when `ConnCore/Generated/` differs;
 - on a GitHub-hosted macOS runner, without secrets: the project file references
-  (`scripts/check_project.py`), a Swift parse of every app and test file, `scripts/build-core.sh`
+  (`scripts/check_project.py`), a Swift parse of every app and test file, the Foundation-only
+  thread link parser and Project icon style (`scripts/test_project_identity.py`), `scripts/build-core.sh`
   (the iOS device and simulator `conn-ffi` builds and `ConnCore.xcframework`), and an iOS SDK
   typecheck of the generated bindings with the files `scripts/designkit_free.py` selects.
 
 DesignKit is private and never reaches pull request CI, so CI does not build the full app, link
 it, or run `ConnTests` and `ConnUITests`. Before an iPhone release, build and test the `Conn`
 scheme on the maintainer's Mac with DesignKit checked out, and keep that result with the release.
+
+### Hub Project identity
+
+Thread rows, thread links, Tasks and the project picker draw a Project's name and icon from
+`conn-ffi`. `CoreStore` gives each scope's `ConnSession` a Project identity cache directory and
+calls `refreshProjectIdentity` at each new live connection and on foreground. A live
+`GET /conn/me` confirms the Hub and account, that scope's cached identity shows until a live
+`project-sync` read replaces it, and sign-out, an account or server switch, a replaced Hub and a
+401/403 withdraw it. `FfiThreadSummary.orbitProjectLabel` and `orbitProjectIcon` carry the result.
+`ProjectIdentity.swift` draws all three faces (Lucide, emoji, monogram). Monogram text and colors
+always come from Rust (`orbitProjectIconFace`), never from Swift. `ProjectIconStyle.swift` holds
+the palette and the Lucide-to-symbol map that mirrors Desktop's `project_lucide_concept`.
 
 ### Panels
 

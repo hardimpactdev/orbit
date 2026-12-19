@@ -793,6 +793,17 @@ export function workspaceFromInstance(id: number, row: Json): TaskWorkspace {
 }
 
 /**
+ * Whether an Instance row may describe the task: a row that names another Project (a reply read
+ * for a Project the view has since left, or a reused ID) never becomes the task's workspace.
+ */
+export function rowBelongsTo(row: Json, task: TaskSummary): boolean {
+  const project = task.project;
+  if (isInteger(row.project_id) && isInteger(project?.id) && row.project_id !== project.id) return false;
+  if (typeof row.project === "string" && row.project && project?.slug && row.project !== project.slug) return false;
+  return true;
+}
+
+/**
  * The tasks view links an Instance by ID; its name, machine and branch live in the core
  * inventory. Gives each task without a workspace the descriptive workspace of its listed Instance.
  */
@@ -805,7 +816,7 @@ export function hydrateWorkspaces<T extends TaskSummary>(tasks: readonly T[], in
     if (!needsInstance(task)) return task;
     const id = linkedInstance(task) as number;
     const row = instances.get(id);
-    return row ? { ...task, workspace: workspaceFromInstance(id, row) } : task;
+    return row && rowBelongsTo(row, task) ? { ...task, workspace: workspaceFromInstance(id, row) } : task;
   });
 }
 
