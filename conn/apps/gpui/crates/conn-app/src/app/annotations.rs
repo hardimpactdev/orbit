@@ -5,10 +5,16 @@
 //! made in. It queues nowhere: a thread claims it (`annotations.claim`), and the record names that
 //! thread in `claimedByThreadId`. The popover's Claim claims it for the thread that owns the
 //! panel; Release and Complete act on any claim, so they also free a stuck one.
+//!
+//! Each pin names who made it: the live thread (`sourceThreadId`) or the new-thread draft
+//! (`sourceDraftId`, which that draft's launch repeats so Station moves the pin onto the new
+//! thread). A thread or draft sees only its own pins and the project's legacy, ownerless ones.
 
 use conn_client::Connection;
 use conn_desktop::orbit::tasks::{PreviewRequest, TaskPreview};
-use conn_state::{BrowserTabId, ClaimChange, PanelOwner, QueueRequest};
+use conn_state::{
+    AnnotationRecord, AnnotationSource, BrowserTabId, ClaimChange, PanelOwner, QueueRequest,
+};
 use gpui_kit::Context;
 
 use super::ConnApp;
@@ -48,6 +54,20 @@ struct PinTarget {
     project_id: String,
     /// The thread a Claim claims for. `None` for a new-thread draft: it has no thread yet.
     thread: Option<String>,
+    /// Who a new pin belongs to: the live thread, or the draft whose launch takes it over.
+    source: AnnotationSource,
+}
+
+/// Whether `record` shows to `viewer`, as Station lists it: a pin shows only in the thread or
+/// draft that made it, and a legacy pin naming neither shows in every thread of its project.
+/// With no viewer only legacy pins show.
+fn shows_to(record: &AnnotationRecord, viewer: Option<&AnnotationSource>) -> bool {
+    match (&record.source_thread_id, &record.source_draft_id, viewer) {
+        (None, None, _) => true,
+        (Some(thread), _, Some(AnnotationSource::Thread(viewer))) => thread == viewer,
+        (_, Some(draft), Some(AnnotationSource::Draft(viewer))) => draft == viewer,
+        _ => false,
+    }
 }
 
 /// What the app says when a pin cannot be saved because no server is reachable.
@@ -106,23 +126,49 @@ impl ConnApp {
             .annotation_subscription
             .as_ref()
             .is_some_and(|subscription| subscription.connection.is_some());
-        let claimers = conn_state::claimer_titles(&self.annotations, |thread_id| {
+        let shown = self.shown_annotations();
+        let claimers = conn_state::claimer_titles(&shown, |thread_id| {
             self.shell
                 .find_thread(thread_id)
                 .map(|thread| thread.title.clone())
         });
 
         self.right_panel.update(cx, |panel, cx| {
-            panel.set_annotations(self.annotations.clone(), claimers, project_ready, cx);
+            panel.set_annotations(shown, claimers, project_ready, cx);
         });
+    }
+
+    /// Who the followed list is shown to: the open thread, else the open new-thread draft.
+    /// Both sit on the followed environment, since that is the one [`Self::context_environment`]
+    /// picks for them.
+    fn annotation_viewer(&self) -> Option<AnnotationSource> {
+        if let Some(thread_id) = self.layout.selected_thread_id.as_deref() {
+            return Some(AnnotationSource::Thread(thread_id.to_owned()));
+        }
+        self.draft
+            .as_ref()
+            .map(|draft| AnnotationSource::Draft(draft.draft_id.clone()))
+    }
+
+    /// The pins of the followed project the open thread or draft sees: its own, and legacy
+    /// ones with no owner. A sibling thread's or draft's pins never show.
+    fn shown_annotations(&self) -> Vec<AnnotationRecord> {
+        let viewer = self.annotation_viewer();
+        self.annotations
+            .iter()
+            .filter(|record| shows_to(record, viewer.as_ref()))
+            .cloned()
+            .collect()
     }
 
     /// Whether thread `id` holds a claim on an annotation the panels show, so its title is
     /// drawn as that annotation's claimer.
     pub(super) fn holds_shown_claim(&self, id: &str) -> bool {
+        let viewer = self.annotation_viewer();
         self.annotations.iter().any(|record| {
             record.status == conn_contract::AnnotationStatus::InProgress
                 && record.claimed_by_thread_id.as_deref() == Some(id)
+                && shows_to(record, viewer.as_ref())
         })
     }
 
@@ -236,6 +282,7 @@ impl ConnApp {
                 connection,
                 project_id: draft.project_id.clone(),
                 thread: None,
+                source: AnnotationSource::Draft(draft.draft_id.clone()),
             });
         }
         if self.panel_owner_of_thread(&owner.thread) != *owner {
@@ -264,6 +311,7 @@ impl ConnApp {
             connection,
             project_id,
             thread: Some(owner.thread.clone()),
+            source: AnnotationSource::Thread(owner.thread.clone()),
         })
     }
 
@@ -353,7 +401,8 @@ impl ConnApp {
         self.send_annotation_request(target.connection, request, Some(failed), cx);
     }
 
-    /// Saves a pin made in `owner`'s panel in that thread's project.
+    /// Saves a pin made in `owner`'s panel in that thread's project, owned by that thread or
+    /// draft. Without an owner nothing is sent: an ownerless pin would show in every sibling.
     fn create_annotation(
         &mut self,
         capture: conn_contract::AnnotationCapture,
@@ -375,7 +424,8 @@ impl ConnApp {
                 return;
             }
         };
-        let request = conn_state::create_annotation(&target.project_id, capture);
+        let request =
+            conn_state::create_owned_annotation(&target.project_id, capture, target.source);
         let Some((method, payload)) = request.rpc() else {
             return;
         };
