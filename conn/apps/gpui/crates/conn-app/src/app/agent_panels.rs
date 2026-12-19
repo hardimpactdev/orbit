@@ -129,7 +129,8 @@ impl ConnApp {
                         })
                         .map_err(|e| e.to_string())??;
                     result.await.map_err(|_| {
-                        "The file or window changed before Commander could reveal the range.".to_string()
+                        "The file or window changed before Commander could reveal the range."
+                            .to_string()
                     })??;
                 }
             }

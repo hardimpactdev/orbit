@@ -446,7 +446,9 @@ for profile in debug release; do
   want_name="Commander Dev"
   [[ "$profile" == "release" ]] && want_name="Commander"
   for key in CFBundleName CFBundleDisplayName; do
-    got_name="$(/usr/libexec/PlistBuddy -c "Print :$key" "$repo/apps/gpui/target/$profile/Conn GPUI.app/Contents/Info.plist" 2>/dev/null || true)"
+    # plistlib rather than PlistBuddy so the check also runs on Linux CI.
+    got_name="$(python3 -c 'import pathlib, plistlib, sys; print(plistlib.loads(pathlib.Path(sys.argv[1]).read_bytes()).get(sys.argv[2], ""))' \
+      "$repo/apps/gpui/target/$profile/Conn GPUI.app/Contents/Info.plist" "$key" 2>/dev/null || true)"
     [[ "$got_name" == "$want_name" ]] || fail "$profile: $key is '$got_name', expected '$want_name'"
   done
   # Even if caller env had CONN_WEB_OFFICIAL_RELEASE=1, dev/default mode must explicitly unset it.
