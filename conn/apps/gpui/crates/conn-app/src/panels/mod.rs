@@ -4501,6 +4501,9 @@ impl RightPanel {
                 if let Some(id) = task_id {
                     self.selected_task_id = Some(*id);
                 }
+                // The overlay holds while Hub is asked. When Hub reports an active agent (asking,
+                // awaiting approval, failed), the app closes it and opens the thread in the
+                // editable Commander chat instead (`ConnApp::open_task_agent`).
                 self.task_agent_overlay = Some(TaskAgentOverlayState {
                     task_id: *task_id,
                     title: agent_label

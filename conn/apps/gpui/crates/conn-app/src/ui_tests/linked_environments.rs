@@ -2247,6 +2247,38 @@ pub(super) mod agent_link_hub {
             ))
         }
 
+        /// [`Self::live`], with Hub reporting the agent in `state` (`asking_for_input`, …).
+        pub(crate) fn live_in(
+            task_id: i64,
+            environment: &str,
+            thread: &str,
+            state: &str,
+        ) -> Arc<Self> {
+            let conn = json!({
+                "environment_id": environment,
+                "thread_id": thread,
+                "link": format!("orbit://thread/{environment}/{thread}"),
+            });
+            Arc::new(
+                Self::task(
+                    task_id,
+                    environment,
+                    thread,
+                    ("awake", "ready", "usable"),
+                    Some(("active", "awake")),
+                    ("complete", false),
+                )
+                .route(
+                    format!("/tasks/{task_id}/agents"),
+                    200,
+                    json!({ "data": [{
+                        "id": AGENT_ID, "role": "implementer", "state": state, "conn": conn,
+                        "conversations": [{ "conn": conn }]
+                    }]}),
+                ),
+            )
+        }
+
         /// The task's Instance is asleep; Hub kept an incomplete capture.
         pub(crate) fn asleep(task_id: i64, environment: &str, thread: &str) -> Arc<Self> {
             Arc::new(Self::task(
@@ -2734,6 +2766,150 @@ mod task_agent_hub_first {
         });
         hub.assert_passive();
         other.assert_passive();
+    }
+
+    /// Hub reports the agent asking, awaiting approval or failed: the read-only page closes and
+    /// the thread opens in the editable Commander chat on the task's machine, which is held and
+    /// paired without a wake. Only passive Hub reads ran.
+    #[gpui_kit::test]
+    fn task_agent_hub_live_active_agent_opens_editable_commander_chat(cx: &mut TestAppContext) {
+        for (index, state) in ["asking_for_input", "awaiting_approval", "failed"]
+            .into_iter()
+            .enumerate()
+        {
+            let environment = format!("env-5c5-active-{index}");
+            let task = 95_501 + i64::try_from(index).unwrap_or_default();
+            let (window, app) = mount(cx, &environment, Some(PowerState::Running));
+            let hub = ScriptedHub::live_in(task, &environment, THREAD, state);
+            let _hub = Installed::new(task, &hub);
+
+            open_from_panel(cx, window, &app, &environment, task);
+
+            let right_panel = cx.read(|cx| app.read(cx).right_panel_for_test().clone());
+            cx.read(|cx| {
+                let app = app.read(cx);
+                assert_eq!(app.task_agent_for_test(), None, "{state}: the page closed");
+                assert!(
+                    !right_panel.read(cx).task_agent_overlay_open_for_test(),
+                    "{state}: no read-only overlay"
+                );
+                assert_eq!(app.selected_thread_for_test(), Some(THREAD), "{state}");
+                assert_eq!(
+                    app.linked_environment_of_thread(THREAD),
+                    Some(environment.as_str()),
+                    "{state}: the thread opens on the task's machine"
+                );
+                assert!(
+                    !app.chat_for_test().read(cx).is_read_only(),
+                    "{state}: the Commander chat is editable"
+                );
+                assert!(
+                    app.linked_demand_for_test().contains(&environment),
+                    "{state}: the open thread holds its machine"
+                );
+                assert_eq!(app.waking_instance_for_test(), None, "{state}: no wake");
+            });
+            hub.assert_passive();
+        }
+    }
+
+    /// A working agent is live but not waiting on anyone: it stays on the read-only page.
+    #[gpui_kit::test]
+    fn task_agent_hub_live_working_agent_stays_read_only(cx: &mut TestAppContext) {
+        const ENV: &str = "env-5c5-working";
+        const TASK: i64 = 95_511;
+        let (window, app) = mount(cx, ENV, Some(PowerState::Running));
+        let hub = ScriptedHub::live_in(TASK, ENV, THREAD, "working");
+        let _hub = Installed::new(TASK, &hub);
+
+        open_from_panel(cx, window, &app, ENV, TASK);
+
+        let page = page(cx, &app);
+        assert!(page.read_only);
+        assert_eq!(page.error, None);
+        assert_eq!(
+            (page.environment.as_str(), page.thread.as_str()),
+            (ENV, THREAD)
+        );
+        cx.read(|cx| {
+            let app = app.read(cx);
+            assert_eq!(app.selected_thread_for_test(), Some("thread-selected"));
+            assert!(app.linked_demand_for_test().contains(ENV));
+            assert_eq!(app.waking_instance_for_test(), None);
+        });
+        hub.assert_passive();
+    }
+
+    /// An active agent whose thread id is also a thread of the primary environment never takes
+    /// the main chat (it goes by thread id alone): it stays on the read-only page, keyed by
+    /// `(environment, thread)`, and the primary's thread stays where it was.
+    #[gpui_kit::test]
+    fn task_agent_hub_live_active_agent_with_a_shared_thread_id_stays_isolated(
+        cx: &mut TestAppContext,
+    ) {
+        const ENV: &str = "env-5c5-shared";
+        const TASK: i64 = 95_521;
+        const SHARED: &str = "thread-selected";
+        let (window, app) = mount(cx, ENV, Some(PowerState::Running));
+        let hub = ScriptedHub::live_in(TASK, ENV, SHARED, "awaiting_approval");
+        let _hub = Installed::new(TASK, &hub);
+
+        cx.update_window(window, |_, window, cx| {
+            app.update(cx, |app, cx| {
+                app.open_task_agent(ENV, SHARED, Some(TASK), window, cx);
+            });
+        })
+        .unwrap_or_else(|e| panic!("window: {e}"));
+        cx.run_until_parked();
+
+        let page = page(cx, &app);
+        assert!(page.read_only);
+        assert_eq!(page.error, None);
+        assert_eq!(
+            (page.environment.as_str(), page.thread.as_str()),
+            (ENV, SHARED)
+        );
+        cx.read(|cx| {
+            let app = app.read(cx);
+            assert_eq!(app.selected_thread_for_test(), Some(SHARED));
+            assert_eq!(
+                app.linked_environment_of_thread(SHARED),
+                None,
+                "the main chat keeps the primary's thread"
+            );
+            assert_eq!(app.waking_instance_for_test(), None);
+        });
+        hub.assert_passive();
+    }
+
+    /// An active agent on a machine Orbit's cached fleet lists asleep (Hub just said live) never
+    /// wakes it through the Commander chat: it stays on the read-only page, which re-reads the
+    /// fleet passively.
+    #[gpui_kit::test]
+    fn task_agent_hub_live_active_agent_on_a_cached_asleep_machine_never_wakes_it(
+        cx: &mut TestAppContext,
+    ) {
+        const ENV: &str = "env-5c5-stale";
+        const TASK: i64 = 95_531;
+        let (window, app) = mount(cx, ENV, Some(PowerState::Stopped));
+        let hub = ScriptedHub::live_in(TASK, ENV, THREAD, "asking_for_input");
+        let _hub = Installed::new(TASK, &hub);
+
+        open(cx, window, &app, ENV, Some(TASK));
+
+        let page = page(cx, &app);
+        assert!(page.read_only);
+        cx.read(|cx| {
+            let app = app.read(cx);
+            assert_eq!(app.selected_thread_for_test(), Some("thread-selected"));
+            assert_eq!(app.waking_instance_for_test(), None, "no wake");
+            assert_eq!(
+                app.fleet_refreshes_for_test(),
+                1,
+                "one passive fleet re-read"
+            );
+        });
+        hub.assert_passive();
     }
 
     /// An agent row without a task never guesses one: an asleep machine is refused without a

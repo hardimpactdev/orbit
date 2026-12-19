@@ -481,6 +481,10 @@ pub(crate) struct OrbitSyncState {
     pub(crate) dark_theme_id: String,
     /// The Hub's projects, icons and thread filings for the sidebar.
     pub(crate) project_sync: HubProjectSync,
+    /// Fleet re-reads requested in tests, which never reach the Gateway (an `RT` spawn inside a
+    /// `#[gpui::test]` breaks its `TestScheduler`).
+    #[cfg(test)]
+    pub(crate) fleet_refreshes_for_test: usize,
 }
 
 impl Default for OrbitSyncState {
@@ -531,6 +535,8 @@ impl Default for OrbitSyncState {
             light_theme_id,
             dark_theme_id,
             project_sync: HubProjectSync::default(),
+            #[cfg(test)]
+            fleet_refreshes_for_test: 0,
         }
     }
 }
