@@ -445,7 +445,7 @@ class RealTree(unittest.TestCase):
         self.assertEqual(problems, [])
         k = inventory["counts"]["callers"]
         self.assertEqual((k["shipped_ids"], k["conn_ids"], k["orbit_ids"], k["orbit_local_ids"], k["test_only_ids"],
-                          k["allowlist_arms"]), (64, 59, 5, 2, 0, 47))
+                          k["allowlist_arms"]), (64, 59, 5, 2, 0, 49))
         self.assertEqual(k["unserved"], {"retirement-candidate": 0, "deferred": 0, "repair": 0, "test-only": 0})
         self.assertEqual(k["unserved_historical_gap"], 0)
         self.assertIsNone(k["non_calls"].get("inactive"))
@@ -455,7 +455,7 @@ class RealTree(unittest.TestCase):
         self.assertEqual(sorted(i for i, o in ops.items() if "local" in o["use"]["scopes"]), ["gateway-status", "node-show"])
         # Every allowlist arm's id also has a shipped call: no id counts as called on an arm alone.
         armed = {i for i, o in ops.items() if any(c["use"] == "declared" for c in o["callers"])}
-        self.assertEqual(len(armed), 47)
+        self.assertEqual(len(armed), 49)
         self.assertTrue(all(ops[i]["use"]["in_tree"] == "shipped" for i in armed))
         self.assertEqual(sorted(i for i, o in ops.items() if o["use"]["in_tree"] == "declared"),
                          ["conn-environment-unregister", "operation-cancel"])

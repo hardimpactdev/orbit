@@ -3836,6 +3836,30 @@ fn tasks_panel_open_task_and_close_surface_clean_up_overlay_and_host(cx: &mut Te
         });
     });
     cx.read(|cx| assert!(right_panel.read(cx).task_agent_overlay_open_for_test()));
+    // The shell asks Hub about task 42's agent first, inside the GPUI task (no `conn-client`
+    // Tokio thread). This test scripts no Gateway, so the lookup fails closed: the page ends
+    // with an error, wakes nothing and holds no machine.
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let app = app.read(cx);
+        let page = app
+            .task_agent_snapshot(cx)
+            .unwrap_or_else(|| panic!("the agent page is open"));
+        assert_eq!(
+            page.task_id,
+            Some(42),
+            "the panel's task id reaches the shell"
+        );
+        assert!(!page.resolving);
+        assert!(
+            page.error
+                .as_deref()
+                .is_some_and(|error| error.contains("Couldn’t reach Orbit")),
+            "{page:?}"
+        );
+        assert_eq!(app.waking_instance_for_test(), None);
+        assert!(!app.linked_demand_for_test().contains("env-a"));
+    });
 
     cx.update(|cx| {
         right_panel.update(cx, |panel, cx| {
@@ -3876,6 +3900,16 @@ fn tasks_panel_open_task_and_close_surface_clean_up_overlay_and_host(cx: &mut Te
         2,
         "closing Tasks surface must emit CloseTaskAgent when an overlay was active"
     );
+    cx.run_until_parked();
+    cx.read(|cx| {
+        let app = app.read(cx);
+        assert_eq!(
+            app.task_agent_for_test(),
+            None,
+            "the page and its lookup are gone"
+        );
+        assert_eq!(app.waking_instance_for_test(), None);
+    });
 }
 
 #[gpui_kit::test]

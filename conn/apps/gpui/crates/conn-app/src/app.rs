@@ -75,6 +75,8 @@ mod shell_event_tests;
 mod sidebar_keys;
 mod sidebar_more;
 mod task_agent;
+#[cfg(test)]
+pub(crate) use task_agent::TaskAgentSnapshot;
 mod terminal_drawer;
 #[cfg(test)]
 mod test_hooks;
@@ -1041,9 +1043,10 @@ impl ConnApp {
                 crate::panels::RightPanelEvent::OpenTaskAgent {
                     environment_id,
                     thread_id,
+                    task_id,
                 } => {
                     let (environment, thread) = (environment_id.clone(), thread_id.clone());
-                    app.open_task_agent(&environment, &thread, window, cx);
+                    app.open_task_agent(&environment, &thread, *task_id, window, cx);
                 }
                 crate::panels::RightPanelEvent::CloseTaskAgent => app.close_task_agent(cx),
                 // Navigation only: the Mission Control tab, never a connect or wake.

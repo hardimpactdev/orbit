@@ -246,6 +246,9 @@ pub(crate) enum RightPanelEvent {
     OpenTaskAgent {
         environment_id: String,
         thread_id: String,
+        /// The task the agent row belongs to, as the panel named it. The shell asks Hub about
+        /// the link with it before anything is read, woken or contacted.
+        task_id: Option<i64>,
     },
     /// The Tasks panel's agent page closed.
     CloseTaskAgent,
@@ -590,6 +593,7 @@ impl RightPanel {
                         detail: String::new(),
                         chat: Some(chat),
                         error: None,
+                        history: None,
                     });
                 }
             }
@@ -614,6 +618,30 @@ impl RightPanel {
             overlay.error = error;
             cx.notify();
         }
+    }
+
+    /// Ends the Tasks surface's agent overlay with Hub's history `notice` in place of its
+    /// conversation (`None` clears it): the link is not live and the task's history viewer
+    /// holds what Hub kept. Nothing happens when no overlay is open.
+    pub(crate) fn set_task_agent_history(
+        &mut self,
+        notice: Option<String>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(overlay) = &mut self.task_agent_overlay
+            && overlay.history != notice
+        {
+            overlay.history = notice;
+            cx.notify();
+        }
+    }
+
+    /// The history notice the Tasks surface's agent overlay draws, for tests.
+    #[cfg(test)]
+    pub(crate) fn task_agent_overlay_history(&self) -> Option<String> {
+        self.task_agent_overlay
+            .as_ref()
+            .and_then(|overlay| overlay.history.clone())
     }
 
     /// The Tasks surface's agent overlay as drawn now: its terminal error, and whether it
@@ -4346,11 +4374,13 @@ impl RightPanel {
                     detail: agent_role.clone().unwrap_or_default(),
                     chat: None,
                     error: None,
+                    history: None,
                 });
                 self.sync_surface_visibility(cx);
                 cx.emit(RightPanelEvent::OpenTaskAgent {
                     environment_id: environment_id.clone(),
                     thread_id: thread_id.clone(),
+                    task_id: *task_id,
                 });
                 cx.notify();
             }
