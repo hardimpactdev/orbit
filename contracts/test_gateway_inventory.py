@@ -421,8 +421,8 @@ class RealTree(unittest.TestCase):
         self.assertEqual([p for p in problems if not p.startswith("caller")], [])
         c = inventory["counts"]
         self.assertEqual((c["documented"], c["paths"], c["extension"], c["defined_in_rust"], c["historical"]),
-                         (345, 257, 86, 6, 46))
-        self.assertEqual(c["swamp_exercised"], 345)
+                         (347, 258, 86, 6, 46))
+        self.assertEqual(c["swamp_exercised"], 347)
         gaps = sorted(h["id"] for h in inventory["historical"] if h["gap"])
         # 2D-7 removed Station's thread title upload, the last caller of an unserved id.
         self.assertEqual(gaps, [])
@@ -465,11 +465,14 @@ class RealTree(unittest.TestCase):
         for served in ("annotation-create", "annotation-list", "annotation-claim", "annotation-reassign",
                        "annotation-delete"):
             self.assertEqual(ops[served]["use"]["in_tree"], "none", served)
+        # 8B-2b: the annotation screenshot upload and download have no in-tree client until Station (8D-1a) calls them.
+        for served in ("annotation-screenshot-upload", "annotation-screenshot-download"):
+            self.assertEqual(ops[served]["use"]["in_tree"], "none", served)
         # 6A-4: project:update gained its first in-tree client, conn-orbit's Project icon edit; 4E-2: task:archive,
         # the Desktop tasks panel's Archive task. 5B: task:brief-review has no in-tree client until the brief-review agent
         # (5B-1b) calls it.
         self.assertEqual(ops["task-brief-review"]["use"]["in_tree"], "none")
-        self.assertEqual(k["no_in_tree_client_ids"], 279)
+        self.assertEqual(k["no_in_tree_client_ids"], 281)
         # Every served id without an in-tree client is still reachable outside the tree, and says so.
         for o in ops.values():
             if o["use"]["in_tree"] == "none":

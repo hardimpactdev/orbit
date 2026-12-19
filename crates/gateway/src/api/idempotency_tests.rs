@@ -1040,7 +1040,11 @@ fn openapi_and_middleware_cover_every_operation_starting_endpoint() {
             "api::idempotency::ENDPOINTS is missing {method} {path}"
         );
     }
-    for e in ENDPOINTS {
+    // A stored-digest upload starts no Operation: it is a row only so its body streams past the buffered path.
+    for e in ENDPOINTS
+        .iter()
+        .filter(|e| e.scope != super::idempotency::Scope::StoredDigest)
+    {
         assert!(
             openapi_endpoints
                 .iter()

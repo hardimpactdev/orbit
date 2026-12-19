@@ -1,0 +1,35 @@
+---
+title: "annotation:screenshot:download"
+sidebarTitle: "annotation:screenshot:download"
+openapi: "/openapi.json GET /api/v1/annotations/{annotation}/screenshot"
+description: "Download a Hub annotation's screenshot, so a consuming Station can keep a local copy."
+---
+
+Answers the owner thread's annotation's screenshot as its bytes, in its stored type.
+
+```bash
+curl -s -o capture.png "$GATEWAY/api/v1/annotations/12/screenshot?environment_id=env-acme-dev&thread_id=thread-1"
+```
+
+## Behavior
+
+- **Headers**: `Content-Type` is the stored type, `ETag` is the quoted SHA-256 of the bytes, and `Cache-Control` is `private, no-cache`.
+- **Access**: The owner thread must hold the annotation, and the caller must reach its environment and its Project. A removed annotation serves nothing.
+- **Backups**: Hub backups hold the database, not screenshot files. A screenshot whose file is gone, such as after a database-only restore, answers `404 annotation_asset.unavailable`. Its metadata stays as it is.
+- **Owner thread**: Every request names its owner thread with `environment_id` and `thread_id`. An annotation another thread owns answers exactly as one that does not exist.
+
+This operation is HTTP only. No MCP tool offers it.
+
+## Flow
+
+<div className="flow-at" data-chart="annotations/screenshot"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, no node access at all, no direct access edge to the environment's serving node, or no access to the annotation's Project. |
+| `404` | `not_found` | No Instance or host Node registers the environment, the owner thread holds no such annotation, or it has no screenshot. Another thread's annotation answers the same. |
+| `404` | `annotation_asset.unavailable` | The screenshot is recorded, but its file is not on this Hub. |
+| `409` | `annotation.removed` | The owner thread removed the annotation. |
+| `422` | `validation.failed` | The owner query is malformed. |

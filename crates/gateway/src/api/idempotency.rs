@@ -67,6 +67,9 @@ pub(crate) enum Scope {
     DatabaseQuery,
     /// `POST /api/v1/nodes/{}/firewall-rules`: `action == "deny"` -> `firewall.deny`, else `firewall.allow`.
     FirewallRule,
+    /// A streaming upload whose handler replays by the upload's SHA-256 against what it stored
+    /// (`annotation:screenshot:upload`): a valid key is accepted and never stored, and the body passes unbuffered.
+    StoredDigest,
 }
 
 impl Scope {
@@ -88,6 +91,7 @@ impl Scope {
                 }
                 "database.write"
             }
+            Self::StoredDigest => return None,
             Self::FirewallRule => {
                 let deny = parsed_body
                     .and_then(|v| v.as_object())
@@ -460,6 +464,14 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
         method: "POST",
         path: "/api/v1/database-connections/{}/import",
         scope: Scope::Fixed("database.import"),
+        secret_inputs: &[],
+        streaming: true,
+    },
+    // Annotations
+    Endpoint {
+        method: "PUT",
+        path: "/api/v1/annotations/{}/screenshot",
+        scope: Scope::StoredDigest,
         secret_inputs: &[],
         streaming: true,
     },

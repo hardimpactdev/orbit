@@ -13,6 +13,7 @@ use crate::realtime::{self, Record};
 pub mod access;
 pub mod actions;
 pub mod activities;
+pub mod annotation_assets;
 pub mod annotations;
 pub mod broker;
 pub mod capacity;

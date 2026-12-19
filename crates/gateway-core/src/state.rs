@@ -416,6 +416,8 @@ pub struct AppState {
     pub macos_scaleset_slot_wake: Arc<tokio::sync::watch::Sender<u64>>,
     /// Admission signals this Gateway spawned that its enabled extensions have not handled yet.
     pub admission_signals: crate::extensions::AdmissionSignals,
+    /// Hub annotation screenshots, under `<data_dir>/annotation-assets/` beside the database.
+    pub screenshots: crate::objects::screenshots::Store,
 }
 
 impl AppState {
@@ -477,6 +479,9 @@ impl AppState {
             macos_scaleset_policy: config.macos_scaleset_policy.clone(),
             macos_scaleset_slot_wake: Arc::new(tokio::sync::watch::Sender::new(0)),
             admission_signals: Default::default(),
+            screenshots: crate::objects::screenshots::Store::beside(std::path::Path::new(
+                &config.db_path,
+            )),
         })
     }
 }
@@ -533,6 +538,13 @@ impl AppState {
             macos_scaleset_policy: scaleset_macos::MacosNativePolicy::disabled(),
             macos_scaleset_slot_wake: Arc::new(tokio::sync::watch::Sender::new(0)),
             admission_signals: Default::default(),
+            // Each test Gateway gets its own directory, so tests never see each other's files.
+            screenshots: crate::objects::screenshots::Store::new(std::env::temp_dir().join(
+                format!(
+                    "orbit-test-annotation-assets-{}",
+                    uuid::Uuid::new_v4().simple()
+                ),
+            )),
         }
     }
 }

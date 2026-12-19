@@ -23,7 +23,7 @@ curl -s -X POST "$GATEWAY/api/v1/annotations" \
   "capture":{"environment_id":"env-acme-dev","capture_id":"cap-7f3a","surface":"chrome","origin":"https://ludix.test",
              "details":{"url":"https://ludix.test/cart","selector":"#pay"}},
   "created_by":"mac","owner":{"environment_id":"env-acme-dev","thread_id":"thread-1"},
-  "binding":{"task_id":null,"attempt_id":null},"claim":null,"completed_at":null,
+  "binding":{"task_id":null,"attempt_id":null},"claim":null,"screenshot":null,"completed_at":null,
   "created_at":"2026-12-19T12:00:00Z","updated_at":"2026-12-19T12:00:00Z"}}
 ```
 
@@ -34,6 +34,7 @@ curl -s -X POST "$GATEWAY/api/v1/annotations" \
 - **Request key**: An optional `Idempotency-Key`, scoped to the calling node, replays the same request with `200` and `meta.replayed: true`. The same key with another request is `409 annotation.idempotency_conflict`. The key is kept with the annotation store, not as an Operation key.
 - **Capture identity**: The capture's `(environment_id, capture_id)` replays the same capture under any key. The same capture ID with other content is `409 annotation.capture_conflict`. A capture another thread holds now is `409 annotation.capture_moved`, which names nothing else. A removed capture is never accepted again: `409 annotation.capture_removed`.
 - **Replays read the present**: A replay answers the annotation as it is now, as the owner thread sees it.
+- **Screenshot**: `screenshot` is `null` until [`annotation:screenshot:upload`](/api/annotations/screenshot-upload) stores one, then its metadata. An annotation never carries image bytes.
 - **Capture environment**: When `capture.environment_id` differs from the owner's, the caller needs the direct access edge to it too.
 - **Display binding**: `task_id` and `attempt_id` say where the annotation is shown. `attempt_id` names a Tasks conversation row and needs `task_id`. It binds only while that row exists and Tasks is enabled. A missing row is no binding, and the annotation is still accepted.
 - **Owner thread**: Every request names its owner thread with `environment_id` and `thread_id`. A thread ID is unique only within its environment. The environment must be registered by an Instance or a host Node, or the answer is `404 not_found` for every caller. The caller must be the environment's serving node or hold a direct grant to it, or the answer is `403 node_access.required`. Gateway authority alone does not reach another node's threads.

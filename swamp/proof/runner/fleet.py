@@ -37,7 +37,7 @@ MUTATING_GETS = (
 
 # Run inside the selected guest so the Gateway sees that guest's source address.
 GUEST_HTTP_HELPER = r"""
-import http.client, json, sys, time, urllib.parse
+import base64, http.client, json, sys, time, urllib.parse
 req = json.load(sys.stdin)
 parsed = urllib.parse.urlsplit(req['url'])
 conn_cls = http.client.HTTPSConnection if parsed.scheme == 'https' else http.client.HTTPConnection
@@ -47,6 +47,8 @@ if parsed.query:
     target += '?' + parsed.query
 headers = dict(req.get('headers') or {})
 body = req.get('raw_body')
+if req.get('raw_body_base64') is not None:
+    body = base64.b64decode(req['raw_body_base64'], validate=True)
 if body is None and req.get('body') is not None:
     body = json.dumps(req['body'])
     headers.setdefault('Content-Type', 'application/json')
@@ -223,13 +225,15 @@ class Fleet:
         if done.returncode != 0:
             raise FleetError(f'copy to {node}:{remote_path}: {done.stderr.decode("utf-8", "replace").strip()[-300:]}')
 
-    def _raw_http(self, source_node, method, url, headers, body=None, raw_body=None, timeout=60):
+    def _raw_http(self, source_node, method, url, headers, body=None, raw_body=None, timeout=60,
+                  raw_body_base64=None):
         payload = {
             'method': method,
             'url': url,
             'headers': headers,
             'body': body,
             'raw_body': raw_body,
+            'raw_body_base64': raw_body_base64,
             'timeout': timeout,
         }
         # `api` refused a write before this transport runs.
@@ -262,6 +266,7 @@ class Fleet:
             request.get('as') or 'gateway', method, url, headers,
             body=request.get('body'),
             raw_body=request.get('raw_body'),
+            raw_body_base64=request.get('raw_body_base64'),
             timeout=timeout,
         )
         body = parse_response_body(raw['text'])

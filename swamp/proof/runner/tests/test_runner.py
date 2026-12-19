@@ -234,6 +234,52 @@ class CasesValidationTest(unittest.TestCase):
         finally:
             steps.API_UNTIL_INTERVAL = original
 
+    def test_api_sends_a_base64_body_as_its_bytes(self):
+        png = b'\x89PNG\r\n\x1a\n\x00\xff'
+        encoded = 'iVBORw0KGgoA/w=='
+        ok = {'status': 201, 'headers': {}, 'request_id': None, 'body': {'data': {}}, 'text': None, 'secs': 0.01,
+              'operation': None, 'operation_error': None}
+        step = {'method': 'PUT', 'path': 'annotations/1/screenshot', 'raw_body_base64': encoded,
+                'headers': {'Content-Type': 'image/png'}, 'expect': {'status': 201}}
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = FakeFleet(responses=[ok])
+            self.assertEqual(steps.api(runner.Run(fake, None, tmp, target='gateway'), step), [])
+            self.assertEqual(fake.api_calls[0]['raw_body_base64'], encoded)
+            for bad in (dict(step, raw_body_base64='not base64!'), dict(step, raw_body='x')):
+                with self.assertRaises(steps.Infra):
+                    steps.api(runner.Run(FakeFleet(), None, tmp, target='gateway'), bad)
+        # The guest helper sends the decoded bytes, not their text.
+        received = []
+
+        class Connection:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def request(self, method, target, body=None, headers=None):
+                received.append(body)
+
+            def getresponse(self):
+                class Response:
+                    status = 201
+
+                    def read(self):
+                        return b'{}'
+
+                    def getheaders(self):
+                        return []
+                return Response()
+
+            def close(self):
+                pass
+
+        request = {'method': 'PUT', 'url': 'http://gateway.test/api/v1/annotations/1/screenshot', 'headers': {},
+                   'raw_body_base64': encoded}
+        with patch('http.client.HTTPConnection', Connection), patch('sys.stdin') as stdin, \
+                patch('builtins.print'):
+            stdin.read.return_value = json.dumps(request)
+            exec(fleet_module.GUEST_HTTP_HELPER, {'__name__': 'helper'})
+        self.assertEqual(received, [png])
+
     def test_a_failed_act_after_an_agent_pause_still_resumes_it_and_cancels_the_tasks(self):
         calls = []
 
