@@ -105,3 +105,70 @@ cases:
       - sqlite_facts:
           query: "SELECT id FROM conn_held_sessions WHERE instance_id = ${inst.id}"
           expect: [{path: count, equals: 0}]
+
+  - id: host-session-issues-only-through-the-technician
+    batch: fresh-fleet
+    exclusive: true
+    covers: [host, refused]
+    summary: >-
+      A host Node's held session is issued only by that node's Technician. The gateway node's registered stub server
+      has no installed Conn Server serving its environment, so the read refuses 409 conn.environment_unavailable,
+      records no held session, and asks the server for no pairing link or token exchange.
+    setup:
+      - http_stub:
+          as: host_stub
+          on: gateway
+          routes:
+            "GET /.well-known/t3/environment":
+              status: 200
+              body: {environmentId: env-proof-host-session, label: Proof Host Session}
+            "GET /api/auth/session":
+              status: 200
+              body: {authenticated: true, expiresAt: "2027-01-01T00:00:00Z"}
+            "GET /api/auth/clients":
+              status: 200
+              body:
+                - sessionId: admin-current
+                  subject: cli-session
+                  current: true
+                  client: {label: Orbit Gateway}
+            "POST /api/auth/clients/revoke":
+              status: 200
+              body: {ok: true}
+            "POST /api/auth/logout":
+              status: 200
+              body: {ok: true}
+      - api:
+          method: POST
+          path: conn/environments
+          body:
+            environment_id: env-proof-host-session
+            label: Proof Host Session
+            url: "http://${gateway.ip}:${host_stub.port}"
+            admin_session: proof-admin-session-2
+          expect: {status: 200, request: none}
+    act:
+      - api:
+          method: GET
+          path: conn/environments/env-proof-host-session/session
+          expect:
+            status: 409
+            code: conn.environment_unavailable
+            request: none
+    expect:
+      - node_sh:
+          on: gateway
+          cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${host_stub.port}/__stub/requests'
+          contains: ['"path": "/api/auth/clients"']
+          lacks: [pairing-token, oauth]
+      - sqlite_facts:
+          query: "SELECT id FROM conn_node_held_sessions WHERE node = 'gateway'"
+          expect: [{path: count, equals: 0}]
+      - api:
+          method: DELETE
+          path: conn/environments/env-proof-host-session
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.removed, equals: true}

@@ -9,8 +9,9 @@ use orbit_proto::action;
 use serde_json::{Value, json};
 
 use super::super::{
-    Change, change, macos_auto, polar_auto, records, tick, tick_with_signing,
-    tick_with_signing_gates,
+    Change, change, macos_auto, polar_auto,
+    promoted::{self, tests as promoted_tests},
+    records, tick, tick_with_signing, tick_with_signing_gates,
 };
 use super::*;
 use crate::{
@@ -75,7 +76,7 @@ fn testing_with_darwin_origin() -> Application {
             Box::pin(async move {
                 let origin = orbit_gateway_core::release_assets::AssetOrigin::configured()
                     .expect("configured test origin");
-                let (tarball, binary) = if version == AGENT {
+                let (tarball, binary) = if version == AGENT || version == promoted_tests::OLDER {
                     (DIGEST, DARWIN_BINARY_DIGEST)
                 } else if version == NEXT {
                     (DARWIN_NEXT_TARBALL_DIGEST, DARWIN_NEXT_BINARY_DIGEST)
@@ -90,8 +91,14 @@ fn testing_with_darwin_origin() -> Application {
                         "retryable": true,
                     })));
                 };
-                let expected = origin.pin(&version, Platform::DarwinArm64, tarball.into());
-                if release != expected {
+                let mut expected = origin.pin(&version, Platform::DarwinArm64, tarball.into());
+                // A promoted pin's manifest identity must name this retained executable.
+                let identity = release.manifest.as_deref().is_none_or(|manifest| {
+                    manifest.platform == "darwin-arm64"
+                        && manifest.binary_sha256.as_deref() == Some(binary)
+                });
+                expected.manifest.clone_from(&release.manifest);
+                if release != expected || !identity {
                     return Err(crate::api::ApiError::new(
                         StatusCode::UNPROCESSABLE_ENTITY,
                         "tool.release_invalid",
@@ -146,6 +153,7 @@ fn pin(sha: &str, digest: &str) -> Release {
         sha256: digest.into(),
         source: "orbit-agent".into(),
         unit: None,
+        manifest: None,
     }
 }
 
@@ -373,7 +381,9 @@ async fn batch_uses_highest_role_risk_and_breaks_ties_by_node_name(app: Applicat
     ] {
         node(&gateway, name, roles, true).await;
     }
-    let batch = Batch::select(&gateway, Some(AGENT)).await.unwrap();
+    let batch = Batch::select(&gateway, Some(AGENT), Some(AGENT))
+        .await
+        .unwrap();
     assert_eq!(
         batch.nodes,
         [
@@ -607,7 +617,9 @@ async fn online_macos_agents_update_outside_the_linux_converge(app: Application)
     db::node_settings::set_platform("ipad", "ipados")
         .await
         .unwrap();
-    let batch = Batch::select(&gateway, Some(AGENT)).await.unwrap();
+    let batch = Batch::select(&gateway, Some(AGENT), Some(AGENT))
+        .await
+        .unwrap();
     assert_eq!(batch.nodes, ["prod1"]);
     let names = |tools: &[Tool]| tools.iter().map(|t| t.node.clone()).collect::<Vec<_>>();
     assert_eq!(names(&batch.repin), ["prod1"]);
@@ -658,8 +670,12 @@ async fn rollout_resolves_each_platform_once_and_pins_its_nodes(app: Application
     );
 }
 
+/// Before the first promotion there is no promoted macOS entry to require, so the latest green
+/// commit still reaches Linux when it has no macOS build.
 #[laravel::test(app = testing)]
-async fn a_commit_without_a_macos_build_rolls_out_to_linux_and_skips_macos(app: Application) {
+async fn before_the_first_promotion_a_commit_without_a_macos_build_rolls_out_to_linux_only(
+    app: Application,
+) {
     record_serving().await;
     let gateway = gateway_state(&app).await;
     change(Change::Enable).await.unwrap();
@@ -692,6 +708,357 @@ async fn a_commit_without_a_macos_build_rolls_out_to_linux_and_skips_macos(app: 
         state().await.unwrap().last_rolled_out_agent_sha.as_deref(),
         Some(AGENT)
     );
+}
+
+/// The promoted Technician entries: Linux rebuilt at `SOURCE`, macOS carried from `OLDER`.
+async fn promote() -> promoted::Technicians {
+    promoted_tests::store(&promoted_tests::promoted_manifest()).await;
+    promoted::Technicians::active().await.unwrap().unwrap()
+}
+
+/// What a resolver returns for the promoted entries: the Linux archive with the entry digest and the
+/// retained signed macOS archive whose signing provenance names the entry's unsigned input.
+fn promoted_pin(technicians: &promoted::Technicians, sha: &str, platform: Platform) -> ResolvedPin {
+    match platform {
+        Platform::LinuxX86_64 => {
+            ResolvedPin::linux(test_origin().pin(sha, platform, technicians.linux.sha256.clone()))
+        }
+        Platform::DarwinArm64 => platform_resolved_pin(sha, platform)
+            .with_signing_input(technicians.darwin.sha256.clone()),
+    }
+}
+
+/// One agent-only automation pass with a promotion: the selected agent target is the promoted Linux
+/// entry, and `resolve` answers each platform's pin. Every resolution is recorded.
+async fn promoted_pass(
+    gateway: &TestState,
+    resolved: &Mutex<Vec<(String, Platform)>>,
+    signing_target: &Mutex<Option<Option<String>>>,
+    resolve: impl Fn(&str, Platform) -> ApiResult<ResolvedPin> + Send + Sync,
+) -> Work {
+    tick_with_signing(
+        gateway,
+        || Some(GATEWAY.to_owned()),
+        async |_, _| {
+            Ok(Inspection {
+                head: promoted_tests::SOURCE.into(),
+                green: None,
+            })
+        },
+        async |_| Ok(Some(promoted_tests::SOURCE.into())),
+        async |sha, platform| {
+            resolved.lock().unwrap().push((sha.clone(), platform));
+            resolve(&sha, platform)
+        },
+        async |_| Ok(MigrationEligibility::Eligible),
+        async |target, _| {
+            *signing_target.lock().unwrap() = Some(target);
+            Ok(macos_auto::ReconcileOutcome::Idle)
+        },
+        async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+    )
+    .await
+    .unwrap()
+}
+
+/// A Linux and a macOS agent that both already run and pin `ORIGINAL`.
+async fn pinned_fleet(gateway: &AppState) -> (Tool, Tool) {
+    node(gateway, "prod1", &[], true).await;
+    mac(gateway, "mac1", true).await;
+    for (name, platform) in [
+        ("prod1", Platform::LinuxX86_64),
+        ("mac1", Platform::DarwinArm64),
+    ] {
+        let t = tool(name).await;
+        tools::set_intent(
+            t.id,
+            Some(ORIGINAL),
+            None,
+            Some(&platform_pin(ORIGINAL, platform)),
+            "installed",
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    }
+    (tool("prod1").await, tool("mac1").await)
+}
+
+/// Asserts that a pass moved no pin on either platform, admitted nothing, recorded no rollout
+/// attempt, and reported the block.
+async fn assert_blocked(before: &(Tool, Tool), needle: &str) {
+    let (linux, mac) = before;
+    for before in [linux, mac] {
+        let after = tool(&before.node).await;
+        assert_eq!(
+            after.desired_version, before.desired_version,
+            "{}",
+            before.node
+        );
+        assert_eq!(after.release, before.release, "{}", before.node);
+    }
+    assert!(db::running_operations().await.unwrap().is_empty());
+    assert_eq!(count_tool_updates("mac1", promoted_tests::OLDER).await, 0);
+    let fleet = state().await.unwrap();
+    assert!(fleet.latest.is_none(), "{:?}", fleet.latest);
+    assert_eq!(fleet.last_rolled_out_agent_sha, None);
+    let tick = super::super::state().await.unwrap().last_tick.unwrap();
+    assert_eq!(tick.result, super::super::TickResult::Failed);
+    assert_eq!(
+        tick.error_code.as_deref(),
+        Some(promoted::TECHNICIAN_BLOCKED)
+    );
+    let message = tick.message.unwrap_or_default();
+    assert!(message.contains(needle), "{message}");
+}
+
+#[laravel::test(app = testing_with_darwin_origin)]
+async fn a_promoted_rollout_pins_each_platform_from_its_own_entry(app: Application) {
+    record_serving().await;
+    let gateway = gateway_state(&app).await;
+    change(Change::Enable).await.unwrap();
+    let technicians = promote().await;
+    assert_eq!(technicians.linux.built_at, promoted_tests::SOURCE);
+    assert_eq!(technicians.darwin.built_at, promoted_tests::OLDER);
+    node(&gateway, "prod1", &[], true).await;
+    mac(&gateway, "mac1", true).await;
+    gateway.bus.agent().unwrap().hold_kind(action::TOOL_UPDATE);
+    let resolved = Mutex::new(Vec::new());
+    let signing = Mutex::new(None);
+    let Work::Fleet(rollout) = promoted_pass(&gateway, &resolved, &signing, |sha, platform| {
+        Ok(promoted_pin(&technicians, sha, platform))
+    })
+    .await
+    else {
+        panic!("the promoted Technicians need a fleet rollout");
+    };
+    // Each platform resolves its own entry's commit once, macOS first.
+    assert_eq!(
+        resolved.into_inner().unwrap(),
+        [
+            (promoted_tests::OLDER.to_owned(), Platform::DarwinArm64),
+            (promoted_tests::SOURCE.to_owned(), Platform::LinuxX86_64),
+        ]
+    );
+    assert_eq!(rollout.operation.input["nodes"], json!(["prod1"]));
+
+    let linux = tool("prod1").await;
+    assert_eq!(
+        linux.desired_version.as_deref(),
+        Some(promoted_tests::SOURCE)
+    );
+    let release = linux.release.unwrap();
+    assert_eq!(release.sha256, technicians.linux.sha256);
+    assert_eq!(
+        release.manifest.as_deref(),
+        Some(&tools::ReleaseManifest {
+            component: "technician".into(),
+            platform: "linux-x86_64".into(),
+            binary_sha256: None,
+        })
+    );
+
+    let updates = macos_updates().await;
+    assert_eq!(updates.len(), 1);
+    let (node, input) = &updates[0];
+    assert_eq!(node, "mac1");
+    assert_eq!(input["desired_version"], promoted_tests::OLDER);
+    // The signed archive and signed executable digests stay separate; the unsigned signing input
+    // is neither.
+    let mac = tool("mac1").await;
+    assert_eq!(mac.desired_version.as_deref(), Some(promoted_tests::OLDER));
+    let release = mac.release.unwrap();
+    assert_eq!(release, {
+        let mut expected = platform_pin(promoted_tests::OLDER, Platform::DarwinArm64);
+        expected.manifest = Some(Box::new(tools::ReleaseManifest {
+            component: "technician".into(),
+            platform: "darwin-arm64".into(),
+            binary_sha256: Some(DARWIN_BINARY_DIGEST.into()),
+        }));
+        expected
+    });
+    assert_ne!(technicians.darwin.sha256, DIGEST);
+    assert_ne!(technicians.darwin.sha256, DARWIN_BINARY_DIGEST);
+}
+
+#[laravel::test(app = testing_with_darwin_origin)]
+async fn macos_signing_targets_the_promoted_darwin_entry_not_the_linux_one(app: Application) {
+    record_serving().await;
+    let gateway = gateway_state(&app).await;
+    change(Change::Enable).await.unwrap();
+    let technicians = promote().await;
+    let signing = Mutex::new(None);
+    // No agents yet: nothing rolls out, and signing reconciles for the promoted macOS commit.
+    assert!(matches!(
+        promoted_pass(
+            &gateway,
+            &Mutex::new(Vec::new()),
+            &signing,
+            |sha, platform| { Ok(promoted_pin(&technicians, sha, platform)) }
+        )
+        .await,
+        Work::Idle
+    ));
+    assert_eq!(
+        signing.into_inner().unwrap(),
+        Some(Some(promoted_tests::OLDER.to_owned()))
+    );
+}
+
+#[laravel::test(app = testing_with_darwin_origin)]
+async fn a_missing_promoted_macos_artifact_blocks_both_platforms_without_moving_a_pin(
+    app: Application,
+) {
+    record_serving().await;
+    let gateway = gateway_state(&app).await;
+    change(Change::Enable).await.unwrap();
+    let technicians = promote().await;
+    let before = pinned_fleet(&gateway).await;
+    let resolved = Mutex::new(Vec::new());
+    let work = promoted_pass(
+        &gateway,
+        &resolved,
+        &Mutex::new(None),
+        |sha, platform| match platform {
+            Platform::DarwinArm64 => Err(crate::api::ApiError::new(
+                StatusCode::NOT_FOUND,
+                "gateway.agent_asset_missing",
+                "No agent build exists for this commit.",
+            )),
+            Platform::LinuxX86_64 => Ok(promoted_pin(&technicians, sha, platform)),
+        },
+    )
+    .await;
+    assert!(matches!(work, Work::Idle), "{work:?}");
+    // The macOS artifact is checked first; Linux is never even resolved, let alone pinned.
+    assert_eq!(
+        resolved.into_inner().unwrap(),
+        [(promoted_tests::OLDER.to_owned(), Platform::DarwinArm64)]
+    );
+    assert_blocked(&before, "gateway.agent_asset_missing").await;
+
+    // A retained build that is not ready yet blocks too, and signing still runs for it.
+    let signing = Mutex::new(None);
+    let work = promoted_pass(
+        &gateway,
+        &Mutex::new(Vec::new()),
+        &signing,
+        |sha, platform| match platform {
+            Platform::DarwinArm64 => Err(darwin_not_ready_err("missing", true)),
+            Platform::LinuxX86_64 => Ok(promoted_pin(&technicians, sha, platform)),
+        },
+    )
+    .await;
+    assert!(matches!(work, Work::Idle), "{work:?}");
+    assert_blocked(&before, DARWIN_ASSET_NOT_READY).await;
+    assert_eq!(
+        signing.into_inner().unwrap(),
+        Some(Some(promoted_tests::OLDER.to_owned()))
+    );
+
+    // Once the signed build is retained, both platforms take their promoted entries.
+    let Work::Fleet(_) = promoted_pass(
+        &gateway,
+        &Mutex::new(Vec::new()),
+        &Mutex::new(None),
+        |sha, platform| Ok(promoted_pin(&technicians, sha, platform)),
+    )
+    .await
+    else {
+        panic!("the retained macOS build unblocks the rollout");
+    };
+    assert_eq!(
+        tool("prod1").await.desired_version.as_deref(),
+        Some(promoted_tests::SOURCE)
+    );
+    assert_eq!(count_tool_updates("mac1", promoted_tests::OLDER).await, 1);
+}
+
+#[laravel::test(app = testing_with_darwin_origin)]
+async fn a_retained_macos_build_signed_from_another_input_blocks_both_platforms(app: Application) {
+    record_serving().await;
+    let gateway = gateway_state(&app).await;
+    change(Change::Enable).await.unwrap();
+    let technicians = promote().await;
+    let before = pinned_fleet(&gateway).await;
+    let work = promoted_pass(
+        &gateway,
+        &Mutex::new(Vec::new()),
+        &Mutex::new(None),
+        |sha, platform| {
+            Ok(match platform {
+                Platform::DarwinArm64 => {
+                    platform_resolved_pin(sha, platform).with_signing_input(BAD_DIGEST.into())
+                }
+                Platform::LinuxX86_64 => promoted_pin(&technicians, sha, platform),
+            })
+        },
+    )
+    .await;
+    assert!(matches!(work, Work::Idle), "{work:?}");
+    assert_blocked(&before, BAD_DIGEST).await;
+
+    // No signing provenance at all is refused the same way; the signed archive digest is never
+    // taken as the unsigned input.
+    let work = promoted_pass(
+        &gateway,
+        &Mutex::new(Vec::new()),
+        &Mutex::new(None),
+        |sha, platform| {
+            Ok(match platform {
+                Platform::DarwinArm64 => platform_resolved_pin(sha, platform),
+                Platform::LinuxX86_64 => promoted_pin(&technicians, sha, platform),
+            })
+        },
+    )
+    .await;
+    assert!(matches!(work, Work::Idle), "{work:?}");
+    assert_blocked(&before, "(none)").await;
+}
+
+#[laravel::test(app = testing_with_darwin_origin)]
+async fn a_pin_for_the_wrong_platform_blocks_both_platforms(app: Application) {
+    record_serving().await;
+    let gateway = gateway_state(&app).await;
+    change(Change::Enable).await.unwrap();
+    let technicians = promote().await;
+    let before = pinned_fleet(&gateway).await;
+    let work = promoted_pass(
+        &gateway,
+        &Mutex::new(Vec::new()),
+        &Mutex::new(None),
+        |sha, _platform| {
+            // Both answers are Linux archives.
+            Ok(promoted_pin(&technicians, sha, Platform::LinuxX86_64))
+        },
+    )
+    .await;
+    assert!(matches!(work, Work::Idle), "{work:?}");
+    assert_blocked(&before, "is for linux-x86_64").await;
+}
+
+#[laravel::test(app = testing_with_darwin_origin)]
+async fn a_linux_archive_that_is_not_the_promoted_digest_blocks_macos_too(app: Application) {
+    record_serving().await;
+    let gateway = gateway_state(&app).await;
+    change(Change::Enable).await.unwrap();
+    let technicians = promote().await;
+    let before = pinned_fleet(&gateway).await;
+    let work = promoted_pass(
+        &gateway,
+        &Mutex::new(Vec::new()),
+        &Mutex::new(None),
+        |sha, platform| {
+            Ok(match platform {
+                Platform::LinuxX86_64 => ResolvedPin::linux(pin(sha, BAD_DIGEST)),
+                Platform::DarwinArm64 => promoted_pin(&technicians, sha, platform),
+            })
+        },
+    )
+    .await;
+    assert!(matches!(work, Work::Idle), "{work:?}");
+    // The macOS artifact verified, but its pin did not move before Linux was checked.
+    assert_blocked(&before, promoted::DIGEST_MISMATCH).await;
 }
 
 #[laravel::test(app = testing)]
@@ -2900,7 +3267,9 @@ async fn active_replica_source_is_deprioritized_behind_idle_same_tier_canary(app
     node(&gateway, "prod1", &["app-prod"], true).await;
 
     // Without an active replica transfer, alphabetical order puts `beast` first.
-    let idle_batch = Batch::select(&gateway, Some(AGENT)).await.unwrap();
+    let idle_batch = Batch::select(&gateway, Some(AGENT), Some(AGENT))
+        .await
+        .unwrap();
     assert_eq!(idle_batch.nodes, vec!["beast", "sabre", "prod1"]);
 
     // With an open outgoing `instance.replica` transfer from `beast` -> `sabre`, `sabre` moves
@@ -2918,7 +3287,9 @@ async fn active_replica_source_is_deprioritized_behind_idle_same_tier_canary(app
     )
     .await
     .unwrap();
-    let busy_batch = Batch::select(&gateway, Some(AGENT)).await.unwrap();
+    let busy_batch = Batch::select(&gateway, Some(AGENT), Some(AGENT))
+        .await
+        .unwrap();
     assert_eq!(busy_batch.nodes, vec!["sabre", "beast", "prod1"]);
 
     // Attempt 1 admits into Hub FIFO (`status: "queued"`) while `replica_op` holds Shared on

@@ -231,6 +231,7 @@ async fn bootstrap_node(
                     sha256: sha256.clone(),
                     source: db::tools::AGENT_PACKAGE.into(),
                     unit: None,
+                    manifest: None,
                 });
             }
             output["tarball_sha256"] = json!(sha256);

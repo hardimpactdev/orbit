@@ -114,6 +114,7 @@ impl MacContext {
             wireguard_peer: None,
             wireguard: None,
             broker: None,
+            dns_resolution: None,
             instance_power: BTreeMap::new(),
         }
     }
@@ -721,6 +722,12 @@ fn dispatch_order_with(
             Ok(output) => ActionResult::success(run_id, output),
             Err(err) => ActionResult::failure(run_id, ActionError::from(err)),
         },
+        action::CONN_HOST_SESSION_ISSUE => match conn_host_session_issue(ctx, params) {
+            Ok(output) => ActionResult::success(run_id, output),
+            Err(err) => {
+                ActionResult::failure(run_id, orbit_agent::conn_guest::host::action_error(err))
+            }
+        },
         action::CONN_SESSION_REVOKE => match vmpal::session_revoke(&conn_guest(ctx), params) {
             Ok(output) => ActionResult::success(run_id, output),
             Err(err) => ActionResult::failure(run_id, ActionError::from(err)),
@@ -955,6 +962,15 @@ fn conn_session_issue(ctx: &MacContext, params: &Value) -> Result<Value, String>
     p.check()?;
     let guest = conn_guest(ctx);
     orbit_agent::conn_guest::session_issue(&|args| guest.cli(p.instance_id, args), &p)
+}
+
+/// `conn.host_session_issue`: a session of the Mac's own Conn Server, the launchd job of the `primary_user` (or a
+/// daemon), sealed to the key the order names.
+fn conn_host_session_issue(ctx: &MacContext, params: &Value) -> Result<Value, String> {
+    let host = orbit_agent::conn_guest::host::LiveHost {
+        user: ctx.primary_user.clone(),
+    };
+    orbit_agent::conn_guest::host::session_issue_action(&host, params)
 }
 
 /// Runs a VMPal lifecycle order as the `primary_user` and turns its outcome into the order's result. The clone's AI
@@ -1828,7 +1844,7 @@ mod tests {
         );
     }
 
-    /// A Conn whose one project is stored at the real path macOS gives `/srv/workspace` (`/etc/synthetic.conf`).
+    /// A Conn that launches the task thread only on the real path macOS gives `/srv/workspace` (`/etc/synthetic.conf`).
     async fn mock_conn(
         headers: axum::http::HeaderMap,
         axum::Json(request): axum::Json<Value>,
@@ -1850,12 +1866,13 @@ mod tests {
                     "models": [{"id": "gpt"}]
                 }]
             }),
-            Some("conn_project_list") => json!({
-                "projects": [{"id": "project-1", "workspaceRoot": "/Users/Shared/srv/workspace"}],
-                "nextCursor": null
-            }),
             Some("conn_thread_launch") => {
-                assert_eq!(request["params"]["arguments"]["projectId"], "project-1");
+                let arguments = &request["params"]["arguments"];
+                assert_eq!(arguments["projectId"], "project:50f7c518676ca542");
+                assert_eq!(
+                    arguments["workspaceStrategy"],
+                    json!({"type": "existing_folder", "folderPath": "/Users/Shared/srv/workspace"})
+                );
                 // A current Conn Server: it checked the selection and saved it without `exact`.
                 json!({
                     "threadId": "thread-1",
@@ -1895,7 +1912,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_mac_relay_finds_the_project_conn_stores_at_the_canonical_workspace() {
+    async fn the_mac_relay_launches_on_the_canonical_workspace_conn_sees() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let conn = ConnAt(format!("http://{}", listener.local_addr().unwrap()));
         let server = tokio::spawn(async move {
@@ -1920,12 +1937,8 @@ mod tests {
             prompt: "Do it".into(),
         };
 
-        let mac = Relay::new(ConnAt(conn.0.clone()), vmpal::GUEST_CONN_WORKSPACE_ROOT).unwrap();
+        let mac = Relay::new(conn, vmpal::GUEST_CONN_WORKSPACE_ROOT).unwrap();
         assert_eq!(mac.task_turn(turn()).await.unwrap().thread_id, "thread-1");
-        // The guest path the commands use is not what Conn stores.
-        let linux = Relay::new(conn, vmpal::GUEST_WORKSPACE).unwrap();
-        let error = linux.task_turn(turn()).await.unwrap_err();
-        assert!(error.starts_with("conn.project_missing"), "{error}");
         server.abort();
     }
 

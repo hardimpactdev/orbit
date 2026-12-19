@@ -39,8 +39,8 @@ pub fn stored_grok_settings(state_dir: &std::path::Path) -> conn_provider_acp::G
 pub struct ServeOptions {
     pub listen: SocketAddr,
     pub state_dir: PathBuf,
-    /// Canonical folders with an optional title. The server's `cwd` is its own.
-    pub projects: Vec<(PathBuf, Option<String>)>,
+    /// Canonical folders offered as projects: the served folder in the bare form.
+    pub projects: Vec<PathBuf>,
     pub label: Option<String>,
     pub cwd: PathBuf,
     /// Started by Conn desktop with its bootstrap credential.
@@ -107,8 +107,7 @@ impl ServeOptions {
         if args.desktop {
             // Desktop mode offers no folder of its own (`autoBootstrapProjectFromCwd` is web only).
             let cwd = args.cwd.clone();
-            args.projects
-                .retain(|(root, title)| !(root == &cwd && title.is_none()));
+            args.projects.retain(|root| root != &cwd);
         }
         // Adopt systemd socket activation (if any) before `login_env::hydrate()` or any provider
         // spawns a subprocess, ensuring original raw fd 3 is closed and the adopted fd has
@@ -163,7 +162,7 @@ pub async fn serve_with_instances(
     let ServeOptions {
         listen,
         state_dir,
-        mut projects,
+        projects,
         label,
         cwd,
         desktop,
@@ -218,18 +217,12 @@ pub async fn serve_with_instances(
             conn_provider_support::agent_scope::AgentScope::start(&state_dir).await,
         );
     }
-    for (root, title) in home::read_projects(&state_dir) {
-        if !projects.iter().any(|(r, _)| *r == root) {
-            projects.push((root, Some(title)));
-        }
-    }
     let projects: Vec<ProjectConfig> = projects
         .iter()
-        .map(|(root, title)| ProjectConfig {
-            title: title.clone().unwrap_or_else(|| {
-                root.file_name()
-                    .map_or_else(|| "project".into(), |n| n.to_string_lossy().into_owned())
-            }),
+        .map(|root| ProjectConfig {
+            title: root
+                .file_name()
+                .map_or_else(|| "project".into(), |n| n.to_string_lossy().into_owned()),
             workspace_root: root.to_string_lossy().into_owned(),
         })
         .collect();

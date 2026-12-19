@@ -533,20 +533,6 @@ async fn serve() -> anyhow::Result<()> {
         enable,
         registry_ready,
     ));
-    // The vpn node's private DNS; it serves the saved zone again after a restart, unless the dns role's
-    // `<prefix>-dns.service` is active and owns port 53. Then the agent only saves the zones it receives.
-    let dns_owned = {
-        let prefix = config.roles.prefix.clone();
-        tokio::task::spawn_blocking(move || executor::roles::dns::service_owns_port(&prefix))
-            .await
-            .unwrap_or(false)
-    };
-    let dns = executor::roles::dns::start_in_process(
-        tokio::runtime::Handle::current(),
-        &config.roles.state,
-        orbit_agent_vpn::dns::PORT,
-        || dns_owned,
-    );
     // Ended Schedule runs, as each Instance container reports them, for the Gateway's run records. The socket is made
     // anew at every start, which tells each container's reporter to send what it still holds.
     let runs_queued = std::sync::Arc::new(tokio::sync::Notify::new());
@@ -618,7 +604,6 @@ async fn serve() -> anyhow::Result<()> {
         websocket_ready,
         schedule_runs_queued: runs_queued,
         logs,
-        dns,
         running: running.clone(),
         hibernation: config.hibernation.clone(),
         recent_use: std::sync::Arc::new(wake::idle::RecentUse::default()),
@@ -667,6 +652,23 @@ async fn serve() -> anyhow::Result<()> {
         })
     };
     let site_metrics = tokio::spawn(site_metrics::run(ctx.roles.clone()));
+    // The host's own Conn Server, when installed, is registered with Hub at start and renewed before its session ends.
+    let host_station_registration = {
+        use orbit_agent::conn_guest::register;
+        let roles = ctx.roles.clone();
+        tokio::spawn(register::run(register::Daemon {
+            state_path: register::state_path(std::path::Path::new(&roles.state)),
+            host: orbit_agent::conn_guest::host::LiveHost::default(),
+            fleet_root_ca: Some(register::linux_fleet_root_ca(&roles.prefix)),
+            wireguard_ip: Box::new(move || {
+                orbit_agent_vpn::Host::system(roles.wireguard_interface(), &roles.prefix)
+                    .address()
+                    .ok()
+                    .flatten()
+                    .map(|cidr| cidr.ip)
+            }),
+        }))
+    };
     let (deferred_shutdown_tx, deferred_shutdown_rx) = tokio::sync::watch::channel(false);
     let deferred_station_sweep =
         tokio::spawn(executor::instance::conn::run_deferred_station_sweep(
@@ -714,6 +716,8 @@ async fn serve() -> anyhow::Result<()> {
     let _ = deferred_shutdown_tx.send(true);
     deferred_station_sweep.abort();
     let _ = deferred_station_sweep.await;
+    host_station_registration.abort();
+    let _ = host_station_registration.await;
     site_metrics.abort();
     let _ = site_metrics.await;
     site_metrics::withdraw(&shutdown_roles);

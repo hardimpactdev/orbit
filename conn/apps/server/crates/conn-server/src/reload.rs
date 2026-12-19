@@ -305,18 +305,17 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, crate::router(state)).await });
         start_with(env.clone(), Duration::from_secs(3600), hangup().unwrap());
 
+        // A host's Orbit held session, CLI-issued as the Technician issues it.
         let session = auth
-            .exchange(
-                &auth
-                    .issue_orbit_held_pairing(crate::auth::PairingRequest::standard(
-                        None,
-                        crate::auth::PAIRING_CODE_TTL_MS,
-                    ))
-                    .unwrap()
-                    .code,
-                None,
-                crate::auth::ClientInfo::default(),
-            )
+            .issue_session(crate::auth::SessionRequest {
+                scopes: crate::auth::STANDARD_SCOPES
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect(),
+                label: Some("nick via Orbit".into()),
+                subject: Some(crate::auth::SUBJECT_ORBIT_HELD.into()),
+                ttl_ms: crate::auth::SESSION_TTL_MS,
+            })
             .unwrap();
         let (ticket, _) = auth
             .issue_ticket(&session.token, Some("rpc"))

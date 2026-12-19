@@ -1,10 +1,17 @@
 //! Hardware H.264 decoding via macOS VideoToolbox (`VideoToolbox.framework`,
 //! `CoreMedia.framework`, `CoreVideo.framework`, `CoreFoundation.framework`).
 //!
-//! Decodes 4-byte length-prefixed AVCC H.264 access units directly into 32-bit BGRA
-//! [`DecodedFrame`] buffers ready for `gpui_kit::RenderImage`, with zero extra crate
-//! dependencies. On non-macOS targets, provides a safe unavailable stub so callers fall back to
-//! MJPEG cleanly.
+//! Decodes 4-byte length-prefixed AVCC H.264 access units in one of two ways, chosen when the
+//! decoder is made:
+//!
+//! - [`VideoToolboxDecoder::new`]: into 32-bit BGRA [`DecodedFrame`] buffers, copied out for
+//!   `gpui_kit::RenderImage` (the mobile streams, which rotate them with [`rotate_bgra`]).
+//! - [`VideoToolboxDecoder::new_surface`]: into VideoToolbox's own `420f` `CVPixelBuffer`s,
+//!   `IOSurface` backed and Metal compatible, as [`SurfaceFrame`]s for GPUI's
+//!   `Window::paint_surface`. No pixel is copied or converted on the CPU.
+//!
+//! On non-macOS targets, provides a safe unavailable stub so callers fall back to MJPEG
+//! cleanly.
 //!
 //! A failed decode is a [`DecodeError`]. Most are not the end of the stream: after the host
 //! sleeps and wakes, VideoToolbox answers `kVTInvalidSessionErr` for a session that was fine
@@ -147,6 +154,7 @@ mod macos {
 
     use super::DecodeError;
     use crate::frame::DecodedFrame;
+    use crate::surface::{PIXEL_FORMAT_420F, SurfaceFrame};
 
     type OSStatus = i32;
     type CVReturn = i32;
@@ -197,6 +205,7 @@ mod macos {
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         static kCFAllocatorNull: CFAllocatorRef;
+        static kCFBooleanTrue: CFTypeRef;
         static kCFTypeDictionaryKeyCallBacks: c_void;
         static kCFTypeDictionaryValueCallBacks: c_void;
 
@@ -219,6 +228,8 @@ mod macos {
     #[link(name = "CoreVideo", kind = "framework")]
     unsafe extern "C" {
         static kCVPixelBufferPixelFormatTypeKey: CFStringRef;
+        static kCVPixelBufferIOSurfacePropertiesKey: CFStringRef;
+        static kCVPixelBufferMetalCompatibilityKey: CFStringRef;
 
         fn CVPixelBufferLockBaseAddress(
             pixel_buffer: CVImageBufferRef,
@@ -305,9 +316,20 @@ mod macos {
         }
     }
 
+    /// What a decoder hands back.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Output {
+        /// BGRA bytes, copied out of the pixel buffer.
+        Bgra,
+        /// The `420f` pixel buffer itself, retained.
+        Surface,
+    }
+
     /// Output slot passed via `source_frame_ref_con` for a single synchronous decode call.
     struct DecodeOutputSlot {
+        output: Output,
         frame: Option<DecodedFrame>,
+        surface: Option<SurfaceFrame>,
         /// A non-zero status the callback reported for this frame.
         status: OSStatus,
     }
@@ -336,8 +358,11 @@ mod macos {
             if image_buffer.is_null() || (info_flags & K_VT_DECODE_INFO_FRAME_DROPPED) != 0 {
                 return;
             }
-            if let Some(frame) = copy_bgra_pixel_buffer(image_buffer) {
-                slot.frame = Some(frame);
+            match slot.output {
+                Output::Bgra => slot.frame = copy_bgra_pixel_buffer(image_buffer),
+                // SAFETY: `image_buffer` is a non-null `CVPixelBufferRef` VideoToolbox passed to
+                // this callback; `retain` takes its own reference before the callback returns.
+                Output::Surface => slot.surface = unsafe { SurfaceFrame::retain(image_buffer) },
             }
         });
     }
@@ -397,10 +422,12 @@ mod macos {
         })
     }
 
-    /// Synchronous macOS VideoToolbox H.264 decoder producing 32-bit BGRA frames.
+    /// Synchronous macOS VideoToolbox H.264 decoder producing 32-bit BGRA frames
+    /// ([`Self::new`]) or `420f` surface frames ([`Self::new_surface`]).
     pub struct VideoToolboxDecoder {
         format_desc: CMFormatDescriptionRef,
         session: VTDecompressionSessionRef,
+        output: Output,
     }
 
     // SAFETY: `VideoToolboxDecoder` exclusively owns its `CMFormatDescriptionRef` and
@@ -442,8 +469,26 @@ mod macos {
         }
 
         /// Creates a VideoToolbox decompression session from H.264 SPS and PPS NAL units
-        /// (without Annex-B start codes or length prefixes) configured for 4-byte AVCC samples.
+        /// (without Annex-B start codes or length prefixes) configured for 4-byte AVCC samples,
+        /// decoding into BGRA for [`Self::decode_avcc`].
         pub fn new(sps_list: &[Vec<u8>], pps_list: &[Vec<u8>]) -> Result<Self, DecodeError> {
+            Self::create(sps_list, pps_list, Output::Bgra)
+        }
+
+        /// Like [`Self::new`], but decoding into `420f` (full-range 4:2:0) pixel buffers that
+        /// are `IOSurface` backed and Metal compatible, for [`Self::decode_avcc_surface`].
+        pub fn new_surface(
+            sps_list: &[Vec<u8>],
+            pps_list: &[Vec<u8>],
+        ) -> Result<Self, DecodeError> {
+            Self::create(sps_list, pps_list, Output::Surface)
+        }
+
+        fn create(
+            sps_list: &[Vec<u8>],
+            pps_list: &[Vec<u8>],
+            output: Output,
+        ) -> Result<Self, DecodeError> {
             if sps_list.is_empty() || pps_list.is_empty() {
                 return Err(DecodeError::new("missing H.264 SPS or PPS", None));
             }
@@ -480,37 +525,7 @@ mod macos {
             }
             let fmt_guard = CfGuard(format_desc);
 
-            let pixel_format = K_CV_PIXEL_FORMAT_TYPE_32BGRA;
-            // SAFETY: `&pixel_format` points to a valid `i32` matching `kCFNumberSInt32Type`.
-            let pixel_format_num = unsafe {
-                CFNumberCreate(
-                    ptr::null(),
-                    K_CF_NUMBER_SINT32_TYPE,
-                    ptr::from_ref(&pixel_format).cast::<c_void>(),
-                )
-            };
-            if pixel_format_num.is_null() {
-                return Err(DecodeError::new("CFNumberCreate", None));
-            }
-            let _num_guard = CfGuard(pixel_format_num);
-
-            // SAFETY: `kCVPixelBufferPixelFormatTypeKey` and `pixel_format_num` are valid CF
-            // objects; callbacks are standard CFType callbacks provided by CoreFoundation.
-            let dest_attrs = unsafe {
-                let key = kCVPixelBufferPixelFormatTypeKey;
-                let val = pixel_format_num;
-                CFDictionaryCreate(
-                    ptr::null(),
-                    &key,
-                    &val,
-                    1,
-                    ptr::addr_of!(kCFTypeDictionaryKeyCallBacks),
-                    ptr::addr_of!(kCFTypeDictionaryValueCallBacks),
-                )
-            };
-            if dest_attrs.is_null() {
-                return Err(DecodeError::new("CFDictionaryCreate", None));
-            }
+            let dest_attrs = destination_attributes(output)?;
             let _attrs_guard = CfGuard(dest_attrs);
 
             let callback = VTDecompressionOutputCallbackRecord {
@@ -542,16 +557,46 @@ mod macos {
             Ok(Self {
                 format_desc,
                 session,
+                output,
             })
         }
 
         /// Synchronously decodes a 4-byte length-prefixed AVCC H.264 access unit into BGRA.
+        /// A decoder from [`Self::new_surface`] refuses it.
         pub fn decode_avcc(
             &mut self,
             avcc_sample: &[u8],
         ) -> Result<Option<DecodedFrame>, DecodeError> {
+            if self.output != Output::Bgra {
+                return Err(DecodeError::new("decode_avcc on a surface decoder", None));
+            }
+            Ok(self.decode(avcc_sample)?.frame)
+        }
+
+        /// Synchronously decodes a 4-byte length-prefixed AVCC H.264 access unit into a
+        /// retained `420f` pixel buffer. A decoder from [`Self::new`] refuses it.
+        pub fn decode_avcc_surface(
+            &mut self,
+            avcc_sample: &[u8],
+        ) -> Result<Option<SurfaceFrame>, DecodeError> {
+            if self.output != Output::Surface {
+                return Err(DecodeError::new(
+                    "decode_avcc_surface on a BGRA decoder",
+                    None,
+                ));
+            }
+            Ok(self.decode(avcc_sample)?.surface)
+        }
+
+        fn decode(&mut self, avcc_sample: &[u8]) -> Result<DecodeOutputSlot, DecodeError> {
+            let mut slot = DecodeOutputSlot {
+                output: self.output,
+                frame: None,
+                surface: None,
+                status: 0,
+            };
             if avcc_sample.is_empty() {
-                return Ok(None);
+                return Ok(slot);
             }
 
             let mut block_buf: CMBlockBufferRef = ptr::null_mut();
@@ -603,10 +648,6 @@ mod macos {
             }
             let _sample_guard = CfGuard(sample_buf.cast::<c_void>());
 
-            let mut slot = DecodeOutputSlot {
-                frame: None,
-                status: 0,
-            };
             let mut info_flags: u32 = 0;
             // SAFETY: `self.session` and `sample_buf` are valid, `decode_flags = 0` forces
             // synchronous completion before returning, so `&mut slot` remains valid for the
@@ -632,7 +673,81 @@ mod macos {
                     Some(slot.status),
                 ));
             }
-            Ok(slot.frame)
+            Ok(slot)
+        }
+    }
+
+    /// A retained `CFNumber` holding `value` (`kCFNumberSInt32Type`), owned by the guard.
+    fn sint32(value: i32) -> Result<CfGuard, DecodeError> {
+        // SAFETY: `&value` points to a valid `i32` matching `kCFNumberSInt32Type`.
+        let number = unsafe {
+            CFNumberCreate(
+                ptr::null(),
+                K_CF_NUMBER_SINT32_TYPE,
+                ptr::from_ref(&value).cast::<c_void>(),
+            )
+        };
+        if number.is_null() {
+            return Err(DecodeError::new("CFNumberCreate", None));
+        }
+        Ok(CfGuard(number))
+    }
+
+    /// A retained `CFDictionary` of CF keys and values, with CFType callbacks.
+    fn dictionary(
+        keys: &[CFTypeRef],
+        values: &[CFTypeRef],
+    ) -> Result<CFDictionaryRef, DecodeError> {
+        debug_assert_eq!(keys.len(), values.len(), "one value per key");
+        let count = CFIndex::try_from(keys.len().min(values.len()))
+            .map_err(|_| DecodeError::new("CFDictionaryCreate", None))?;
+        // SAFETY: `keys` and `values` hold `count` valid CF objects each; the CFType callbacks
+        // retain them into the dictionary.
+        let dict = unsafe {
+            CFDictionaryCreate(
+                ptr::null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                count,
+                ptr::addr_of!(kCFTypeDictionaryKeyCallBacks),
+                ptr::addr_of!(kCFTypeDictionaryValueCallBacks),
+            )
+        };
+        if dict.is_null() {
+            return Err(DecodeError::new("CFDictionaryCreate", None));
+        }
+        Ok(dict)
+    }
+
+    /// The decoder's destination pixel buffer attributes: BGRA, or `420f` in an `IOSurface`
+    /// that Metal may read. Retained; the caller releases it.
+    fn destination_attributes(output: Output) -> Result<CFDictionaryRef, DecodeError> {
+        match output {
+            Output::Bgra => {
+                let format = sint32(K_CV_PIXEL_FORMAT_TYPE_32BGRA)?;
+                // SAFETY: Reading an immutable CoreVideo constant.
+                let key = unsafe { kCVPixelBufferPixelFormatTypeKey };
+                dictionary(&[key], &[format.0])
+            }
+            Output::Surface => {
+                // Four-character codes are positive, so the bits fit an i32 unchanged.
+                let format = sint32(PIXEL_FORMAT_420F.cast_signed())?;
+                // An empty dictionary asks for an IOSurface with default properties.
+                let surface_props = CfGuard(dictionary(&[], &[])?);
+                // SAFETY: Reading immutable CoreFoundation and CoreVideo constants.
+                let (format_key, surface_key, metal_key, yes) = unsafe {
+                    (
+                        kCVPixelBufferPixelFormatTypeKey,
+                        kCVPixelBufferIOSurfacePropertiesKey,
+                        kCVPixelBufferMetalCompatibilityKey,
+                        kCFBooleanTrue,
+                    )
+                };
+                dictionary(
+                    &[format_key, surface_key, metal_key],
+                    &[format.0, surface_props.0, yes],
+                )
+            }
         }
     }
 }
@@ -641,6 +756,7 @@ mod macos {
 mod fallback {
     use super::DecodeError;
     use crate::frame::DecodedFrame;
+    use crate::surface::SurfaceFrame;
 
     const UNSUPPORTED: DecodeError = DecodeError::new("VideoToolbox (macOS only)", None);
 
@@ -657,10 +773,24 @@ mod fallback {
             Err(UNSUPPORTED)
         }
 
+        pub fn new_surface(
+            _sps_list: &[Vec<u8>],
+            _pps_list: &[Vec<u8>],
+        ) -> Result<Self, DecodeError> {
+            Err(UNSUPPORTED)
+        }
+
         pub fn decode_avcc(
             &mut self,
             _avcc_sample: &[u8],
         ) -> Result<Option<DecodedFrame>, DecodeError> {
+            Err(UNSUPPORTED)
+        }
+
+        pub fn decode_avcc_surface(
+            &mut self,
+            _avcc_sample: &[u8],
+        ) -> Result<Option<SurfaceFrame>, DecodeError> {
             Err(UNSUPPORTED)
         }
     }
@@ -763,10 +893,9 @@ mod tests {
         );
     }
 
+    /// Real 16x16 solid-blue H.264 Baseline Profile SPS, PPS and IDR (AVCC, 4-byte length).
     #[cfg(target_os = "macos")]
-    #[test]
-    fn videotoolbox_decodes_real_h264_idr_frame_to_bgra() {
-        // Real 16x16 solid-blue H.264 Baseline Profile SPS + PPS + IDR NAL units.
+    fn blue_idr_fixture() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         let sps = vec![
             0x67, 0x42, 0xc0, 0x0a, 0xd9, 0x1e, 0xc0, 0x44, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00,
             0x00, 0x03, 0x00, 0xc8, 0x3c, 0x48, 0x99, 0x20,
@@ -779,7 +908,74 @@ mod tests {
         let mut avcc_sample = Vec::with_capacity(4 + idr.len());
         avcc_sample.extend_from_slice(&(idr.len() as u32).to_be_bytes());
         avcc_sample.extend_from_slice(&idr);
+        (sps, pps, avcc_sample)
+    }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn videotoolbox_decodes_real_h264_idr_frame_to_a_420f_iosurface() {
+        let (sps, pps, avcc_sample) = blue_idr_fixture();
+        let mut decoder = VideoToolboxDecoder::new_surface(&[sps], &[pps])
+            .expect("VideoToolbox must create a surface session from valid H.264 SPS/PPS");
+        let frame = decoder
+            .decode_avcc_surface(&avcc_sample)
+            .expect("VideoToolbox must decode a valid IDR keyframe")
+            .expect("synchronous decode must produce a SurfaceFrame");
+        assert_eq!(
+            (frame.width(), frame.height()),
+            (16, 16),
+            "the surface keeps the stream's size"
+        );
+        assert_eq!(
+            frame.pixel_format(),
+            crate::PIXEL_FORMAT_420F,
+            "the decoder outputs full-range 420f, the only format GPUI's surface renderer takes"
+        );
+        assert!(
+            frame.is_iosurface_backed(),
+            "the pixel buffer lives in an IOSurface, so Metal reads it without a copy"
+        );
+        let [r, g, b] = frame.rgb_at(8, 8).expect("the planes are readable");
+        assert!(
+            b > 200 && r < 40 && g < 40,
+            "BT.601 full-range conversion gives the fixture's solid blue, got {:?}",
+            [r, g, b]
+        );
+        assert!(
+            frame.rgb_at(16, 0).is_none(),
+            "a pixel outside the frame has no colour"
+        );
+        assert!(
+            decoder.decode_avcc(&avcc_sample).is_err(),
+            "a surface decoder does not copy BGRA"
+        );
+
+        // The frame outlives its decoder and moves to another thread, as it does to the UI.
+        drop(decoder);
+        let slot = std::sync::Arc::new(crate::SurfaceFrameSlot::default());
+        let producer = std::sync::Arc::clone(&slot);
+        std::thread::spawn(move || producer.store(frame))
+            .join()
+            .expect("thread");
+        let moved = slot.take().expect("the slot holds the frame");
+        let painted = moved.pixel_buffer();
+        assert_eq!(
+            objc2_core_video::CVPixelBufferGetWidth(&painted),
+            16,
+            "the buffer GPUI paints is the decoded one, still valid after the decoder is gone"
+        );
+        assert!(
+            moved
+                .rgb_at(0, 0)
+                .is_some_and(|[r, g, b]| b > 200 && r < 40 && g < 40),
+            "and its pixels are unchanged"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn videotoolbox_decodes_real_h264_idr_frame_to_bgra() {
+        let (sps, pps, avcc_sample) = blue_idr_fixture();
         let mut decoder = VideoToolboxDecoder::new(&[sps], &[pps])
             .expect("VideoToolbox must create a decompression session from valid H.264 SPS/PPS");
         let decoded = decoder

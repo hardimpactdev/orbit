@@ -15,7 +15,7 @@ pub(crate) const GUEST_CONN_PORT: u16 = 3773;
 /// A guest display that VMPal's `set --display <width>x<height>@<scale>` configures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DisplayPreset {
-    /// 1440x900 points at 2x (2880x1800 pixels): the Conn screen view's default, so the guest desktop and the
+    /// 1440x900 points at 2x (2880x1800 pixels): the Commander screen view's default, so the guest desktop and the
     /// streamed frames have the same logical size.
     Retina1440x900,
 }

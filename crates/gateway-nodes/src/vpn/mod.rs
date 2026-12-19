@@ -172,16 +172,22 @@ struct Desired {
 
 /// The Gateway's serving host (`ORBIT_SERVING_NODE` at `ORBIT_SERVING_ADDRESS`), independent of the VPN hub.
 pub fn serving(state: &AppState) -> Option<zone::Serving> {
-    let node = state.serving_node.as_deref()?;
-    Some(zone::Serving {
-        node: node.to_owned(),
-        address: state
-            .node_http_address
-            .and_then(|address| match address.ip().to_canonical() {
-                IpAddr::V4(address) => Some(address),
-                IpAddr::V6(_) => None,
-            }),
-    })
+    zone::serving(state.serving_node.as_deref(), state.node_http_address)
+}
+
+/// The private destination the zone answers `gateway.orbit` with ([`zone::gateway_answer`]): what a Node's private
+/// route should resolve to.
+pub async fn gateway_destination(state: &AppState) -> db::Result<Option<Ipv4Addr>> {
+    let Some(serving) = serving(state) else {
+        return Ok(None);
+    };
+    if let Some(address) = serving.address {
+        return Ok(Some(address));
+    }
+    let node = db::get_node(&serving.node).await?;
+    Ok(zone::gateway_answer(Some(&serving), |_| {
+        node.and_then(|n| n.wireguard_ip?.parse().ok())
+    }))
 }
 
 /// The canonical zone and the records it came from, read in one snapshot.

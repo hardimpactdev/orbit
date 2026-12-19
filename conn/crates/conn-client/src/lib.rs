@@ -92,6 +92,40 @@ pub fn is_full_commit_sha(sha: &str) -> bool {
     matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// A request refused before it leaves the client, shaped like a Station failure exit so
+/// callers decode one form.
+fn pull_request_refusal(operation: &str, detail: &str) -> ClientError {
+    ClientError::Rpc(serde_json::json!([{
+        "_tag": "Fail",
+        "error": {
+            "_tag": "PullRequestOperationError",
+            "operation": operation,
+            "detail": detail,
+        },
+    }]))
+}
+
+/// A thread write names the provider account the caller saw and the thread it acts on.
+fn check_thread_write(
+    operation: &str,
+    expected_account_id: Option<&str>,
+    thread_id: &str,
+) -> Result<(), ClientError> {
+    if expected_account_id.is_none_or(|id| id.trim().is_empty()) {
+        return Err(pull_request_refusal(
+            operation,
+            "A review thread change needs the provider account the pull request was read with.",
+        ));
+    }
+    if thread_id.trim().is_empty() {
+        return Err(pull_request_refusal(
+            operation,
+            "A review thread change needs the thread.",
+        ));
+    }
+    Ok(())
+}
+
 /// `fut`, or a [`ClientError::Connection`] timeout once `deadline` passes. Needs a Tokio
 /// runtime.
 async fn within<T>(
@@ -562,16 +596,110 @@ impl Connection {
         let pinned = input.base_sha.as_deref().is_some_and(is_full_commit_sha)
             && input.head_sha.as_deref().is_some_and(is_full_commit_sha);
         if !pinned {
-            // Shaped like a server failure exit, so callers decode one form.
-            return Err(ClientError::Rpc(serde_json::json!([{
-                "_tag": "Fail",
-                "error": {
-                    "_tag": "PullRequestOperationError",
-                    "operation": TAG,
-                    "detail": "A pull request diff needs the full 40- or 64-character baseSha and headSha.",
-                },
-            }])));
+            return Err(pull_request_refusal(
+                TAG,
+                "A pull request diff needs the full 40- or 64-character baseSha and headSha.",
+            ));
         }
+        self.call(TAG, &input).await
+    }
+
+    /// Reads a pull request's header, including the `baseSha`/`headSha` it compares now
+    /// (`pullRequests.detail`, `orchestration:read`).
+    ///
+    /// Activity and thread writes are not bound to a revision on the wire, so callers compare
+    /// this pair with the revision they show before and after each of them.
+    ///
+    /// # Errors
+    ///
+    /// Returns any transport, codec or typed RPC error (`PullRequestsActivityError`) from
+    /// [`Self::call`].
+    pub async fn pull_request_detail(
+        &self,
+        input: conn_contract::PullRequestRef,
+    ) -> Result<conn_contract::PullRequestDetail, ClientError> {
+        self.call("pullRequests.detail", &input).await
+    }
+
+    /// Reads a pull request's conversation and inline review threads
+    /// (`pullRequests.activity`, `orchestration:read`).
+    ///
+    /// Each [`conn_contract::PullRequestReviewThread`] carries its first page of comments and,
+    /// when more exist, a `nextCommentsCursor` for [`Self::pull_request_thread_comments`]. A
+    /// thread names no commit: whether its `line` still applies to a pinned diff is for the
+    /// caller to decide from `isOutdated` and the diff it holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns any transport, codec or typed RPC error (`PullRequestsActivityError`) from
+    /// [`Self::call`].
+    pub async fn pull_request_activity(
+        &self,
+        input: conn_contract::PullRequestRef,
+    ) -> Result<conn_contract::PullRequestActivity, ClientError> {
+        self.call("pullRequests.activity", &input).await
+    }
+
+    /// Reads the next page of one review thread's comments (`pullRequests.threadComments`,
+    /// `orchestration:read`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Rpc`] with a `PullRequestOperationError` before any request when
+    /// the thread ID or cursor is blank, and otherwise any error from [`Self::call`].
+    pub async fn pull_request_thread_comments(
+        &self,
+        input: conn_contract::PullRequestThreadCommentsInput,
+    ) -> Result<conn_contract::PullRequestThreadCommentsResult, ClientError> {
+        const TAG: &str = "pullRequests.threadComments";
+        if input.thread_id.trim().is_empty() || input.cursor.trim().is_empty() {
+            return Err(pull_request_refusal(
+                TAG,
+                "A thread comments page needs the thread and the cursor of the previous page.",
+            ));
+        }
+        self.call(TAG, &input).await
+    }
+
+    /// Replies to one review thread (`pullRequests.replyToThread`, `source-control:write`).
+    ///
+    /// The write is bound to the provider account the caller saw and never answered from a
+    /// stale cache: `allowStale` is always sent as `false`, whatever the input holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Rpc`] with a `PullRequestOperationError` before any request when
+    /// the account, thread or body is blank, and otherwise any error from [`Self::call`].
+    pub async fn pull_request_reply_to_thread(
+        &self,
+        mut input: conn_contract::PullRequestThreadReplyInput,
+    ) -> Result<(), ClientError> {
+        const TAG: &str = "pullRequests.replyToThread";
+        check_thread_write(TAG, input.expected_account_id.as_deref(), &input.thread_id)?;
+        if input.body.trim().is_empty() {
+            return Err(pull_request_refusal(TAG, "A reply needs a body."));
+        }
+        input.allow_stale = Some(false);
+        self.call(TAG, &input).await
+    }
+
+    /// Resolves or reopens one review thread (`pullRequests.setThreadResolution`,
+    /// `source-control:write`).
+    ///
+    /// Like [`Self::pull_request_reply_to_thread`], the write is bound to the expected provider
+    /// account and always sends `allowStale: false`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Rpc`] with a `PullRequestOperationError` before any request when
+    /// the account or thread is blank, and otherwise any error from [`Self::call`].
+    pub async fn pull_request_set_thread_resolution(
+        &self,
+        mut input: conn_contract::PullRequestThreadResolutionInput,
+    ) -> Result<(), ClientError> {
+        const TAG: &str = "pullRequests.setThreadResolution";
+        check_thread_write(TAG, input.expected_account_id.as_deref(), &input.thread_id)?;
+        input.allow_stale = Some(false);
         self.call(TAG, &input).await
     }
 
@@ -2656,5 +2784,340 @@ mod redirect_tests {
             "dead-socket probe should reconnect near 1.5s deadline, took {probe_elapsed:?}"
         );
         conn.close();
+    }
+}
+
+#[cfg(test)]
+mod pull_request_thread_tests {
+    use std::time::Duration;
+
+    use conn_ws::{Exit, FromClient, FromServer, encode_server_frame};
+    use futures::{SinkExt, StreamExt};
+    use serde_json::json;
+    use tokio::net::TcpListener;
+    use tokio::sync::mpsc;
+    use tokio_tungstenite::tungstenite::Message;
+
+    use super::*;
+
+    /// A connected client against a socket that answers each request with `answer` and
+    /// reports every `(tag, payload)` it saw.
+    async fn pull_request_station(
+        answer: impl Fn(&str, &Value) -> Exit + Send + 'static,
+    ) -> Result<
+        (
+            Connection,
+            mpsc::UnboundedReceiver<(String, Value)>,
+            tokio::task::JoinHandle<()>,
+        ),
+        Box<dyn std::error::Error>,
+    > {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (seen_tx, seen_rx) = mpsc::unbounded_channel::<(String, Value)>();
+        let server_task = tokio::spawn(async move {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
+                return;
+            };
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let Ok(frames) = conn_ws::decode_client_message(&text) else {
+                    continue;
+                };
+                for frame in frames {
+                    let FromClient::Request(req) = frame else {
+                        continue;
+                    };
+                    let _ = seen_tx.send((req.tag.clone(), req.payload.clone()));
+                    let reply = FromServer::Exit {
+                        request_id: req.id,
+                        exit: answer(&req.tag, &req.payload),
+                    };
+                    let _ = ws
+                        .send(Message::Text(encode_server_frame(&reply).into()))
+                        .await;
+                }
+            }
+        });
+        let config = ServerConfig {
+            http_base_url: url::Url::parse(&format!("http://{addr}"))?,
+            credential: Credential::Bearer("test-bearer".to_owned()),
+        };
+        let (conn, mut events) = Connection::start_with_options(
+            config,
+            &tokio::runtime::Handle::current(),
+            StartOptions {
+                protocol: ProtocolPreference::JsonWsV2,
+                ..StartOptions::default()
+            },
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(ClientEvent::Status(ConnectionStatus::Connected))) =
+                tokio::time::timeout(Duration::from_secs(1), events.recv()).await
+            {
+                break;
+            }
+        }
+        Ok((conn, seen_rx, server_task))
+    }
+
+    async fn next_seen(
+        seen: &mut mpsc::UnboundedReceiver<(String, Value)>,
+    ) -> Result<(String, Value), Box<dyn std::error::Error>> {
+        Ok(tokio::time::timeout(Duration::from_secs(5), seen.recv())
+            .await?
+            .ok_or("no request")?)
+    }
+
+    fn is_refusal(error: &ClientError) -> bool {
+        matches!(error, ClientError::Rpc(v) if v[0]["error"]["_tag"] == "PullRequestOperationError")
+    }
+
+    fn pr_ref() -> conn_contract::PullRequestRef {
+        conn_contract::PullRequestRef {
+            project_id: "p1".to_owned(),
+            host: Some("github.com".to_owned()),
+            expected_account_id: Some("acct-1".to_owned()),
+            allow_stale: Some(false),
+            repository: "nckrtl/conn".to_owned(),
+            number: 715,
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "test uses assert! for diffs while propagating setup errors with ?"
+    )]
+    async fn pull_request_activity_decodes_threads() -> Result<(), Box<dyn std::error::Error>> {
+        let (conn, mut seen, server) = pull_request_station(|_, _| {
+            Exit::success(json!({
+                "comments": [],
+                "commentCount": 0,
+                "commentsTruncated": false,
+                "reviewThreadsTruncated": false,
+                "reviewThreads": [{
+                    "id": "PRRT_1",
+                    "path": "src/lib.rs",
+                    "line": 12,
+                    "side": "right",
+                    "isResolved": false,
+                    "isOutdated": false,
+                    "comments": [{
+                        "id": "c1",
+                        "author": null,
+                        "body": "Why?",
+                        "createdAt": "2026-12-01T00:00:00Z",
+                        "url": null,
+                    }],
+                    "commentCount": 3,
+                    "nextCommentsCursor": "cur-1",
+                    "canResolve": true,
+                }, {
+                    "id": "PRRT_2",
+                    "path": "src/old.rs",
+                    "line": null,
+                    "side": "left",
+                    "isResolved": true,
+                    "isOutdated": true,
+                    "comments": [],
+                }],
+                "commits": [],
+            }))
+        })
+        .await?;
+
+        let activity = conn.pull_request_activity(pr_ref()).await?;
+        let (tag, payload) = next_seen(&mut seen).await?;
+        assert_eq!(tag, "pullRequests.activity");
+        assert_eq!(payload["expectedAccountId"], json!("acct-1"));
+        assert_eq!(payload["number"], json!(715));
+        assert_eq!(payload["allowStale"], json!(false));
+        assert_eq!(activity.review_threads.len(), 2);
+        let first = &activity.review_threads[0];
+        assert_eq!(
+            (first.id.as_str(), first.path.as_str(), first.line),
+            ("PRRT_1", "src/lib.rs", Some(12))
+        );
+        assert_eq!(first.side, conn_contract::PullRequestDiffSide::Right);
+        assert_eq!(first.comment_count, Some(3));
+        assert_eq!(first.next_comments_cursor.as_deref(), Some("cur-1"));
+        assert_eq!(first.can_resolve, Some(true));
+        assert_eq!(first.comments[0].body, "Why?");
+        let second = &activity.review_threads[1];
+        assert!(second.is_outdated && second.is_resolved && second.line.is_none());
+        assert_eq!(second.can_resolve, None);
+
+        conn.close();
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "test uses assert! for diffs while propagating setup errors with ?"
+    )]
+    async fn pull_request_thread_comments_sends_cursor() -> Result<(), Box<dyn std::error::Error>> {
+        let (conn, mut seen, server) = pull_request_station(|_, _| {
+            Exit::success(json!({
+                "comments": [{
+                    "id": "c4",
+                    "author": null,
+                    "body": "Later",
+                    "createdAt": "2026-12-02T00:00:00Z",
+                    "url": null,
+                }],
+                "nextCursor": null,
+            }))
+        })
+        .await?;
+        let input = |cursor: &str| conn_contract::PullRequestThreadCommentsInput {
+            project_id: "p1".to_owned(),
+            host: Some("github.com".to_owned()),
+            expected_account_id: Some("acct-1".to_owned()),
+            allow_stale: Some(false),
+            repository: "nckrtl/conn".to_owned(),
+            number: 715,
+            thread_id: "PRRT_1".to_owned(),
+            cursor: cursor.to_owned(),
+        };
+
+        let error = conn
+            .pull_request_thread_comments(input(" "))
+            .await
+            .expect_err("a blank cursor is refused");
+        assert!(is_refusal(&error), "{error:?}");
+
+        let page = conn.pull_request_thread_comments(input("cur-1")).await?;
+        let (tag, payload) = next_seen(&mut seen).await?;
+        assert_eq!(tag, "pullRequests.threadComments");
+        assert_eq!(payload["cursor"], json!("cur-1"));
+        assert_eq!(payload["threadId"], json!("PRRT_1"));
+        assert_eq!(payload["expectedAccountId"], json!("acct-1"));
+        assert_eq!(page.comments.len(), 1);
+        assert_eq!(page.next_cursor, None);
+        assert!(seen.try_recv().is_err(), "the refused page sent nothing");
+
+        conn.close();
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "test uses assert! for diffs while propagating setup errors with ?"
+    )]
+    async fn pull_request_reply_to_thread_disallows_stale_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (conn, mut seen, server) = pull_request_station(|_, payload| {
+            if payload["body"] == json!("denied") {
+                Exit::fail(json!({
+                    "_tag": "EnvironmentAuthorizationError",
+                    "message": "This connection may not change source control.",
+                    "requiredScope": "source-control:write",
+                }))
+            } else {
+                Exit::success(Value::Null)
+            }
+        })
+        .await?;
+        let input =
+            |account: Option<&str>, body: &str| conn_contract::PullRequestThreadReplyInput {
+                project_id: "p1".to_owned(),
+                host: Some("github.com".to_owned()),
+                expected_account_id: account.map(str::to_owned),
+                // The caller's value is never trusted: the write always goes out fresh.
+                allow_stale: Some(true),
+                repository: "nckrtl/conn".to_owned(),
+                number: 715,
+                thread_id: "PRRT_1".to_owned(),
+                body: body.to_owned(),
+            };
+
+        for refused in [
+            input(None, "Fixed."),
+            input(Some(""), "Fixed."),
+            input(Some("acct-1"), "  "),
+        ] {
+            let error = conn
+                .pull_request_reply_to_thread(refused)
+                .await
+                .expect_err("an unbound or empty reply is refused");
+            assert!(is_refusal(&error), "{error:?}");
+        }
+
+        conn.pull_request_reply_to_thread(input(Some("acct-1"), "Fixed."))
+            .await?;
+        let (tag, payload) = next_seen(&mut seen).await?;
+        assert_eq!(tag, "pullRequests.replyToThread");
+        assert_eq!(payload["allowStale"], json!(false));
+        assert_eq!(payload["expectedAccountId"], json!("acct-1"));
+        assert_eq!(payload["threadId"], json!("PRRT_1"));
+        assert_eq!(payload["body"], json!("Fixed."));
+        assert!(seen.try_recv().is_err(), "the refused replies sent nothing");
+
+        let denied = conn
+            .pull_request_reply_to_thread(input(Some("acct-1"), "denied"))
+            .await
+            .expect_err("a missing scope fails");
+        assert!(
+            matches!(&denied, ClientError::Rpc(v) if v[0]["error"]["requiredScope"] == "source-control:write"),
+            "{denied:?}"
+        );
+
+        conn.close();
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "test uses assert! for diffs while propagating setup errors with ?"
+    )]
+    async fn pull_request_set_thread_resolution_disallows_stale_cache()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (conn, mut seen, server) =
+            pull_request_station(|_, _| Exit::success(Value::Null)).await?;
+        let input = |account: Option<&str>, thread: &str, resolved: bool| {
+            conn_contract::PullRequestThreadResolutionInput {
+                project_id: "p1".to_owned(),
+                host: Some("github.com".to_owned()),
+                expected_account_id: account.map(str::to_owned),
+                allow_stale: None,
+                repository: "nckrtl/conn".to_owned(),
+                number: 715,
+                thread_id: thread.to_owned(),
+                resolved,
+            }
+        };
+
+        for refused in [input(None, "PRRT_1", true), input(Some("acct-1"), "", true)] {
+            let error = conn
+                .pull_request_set_thread_resolution(refused)
+                .await
+                .expect_err("an unbound change is refused");
+            assert!(is_refusal(&error), "{error:?}");
+        }
+
+        for resolved in [true, false] {
+            conn.pull_request_set_thread_resolution(input(Some("acct-1"), "PRRT_1", resolved))
+                .await?;
+            let (tag, payload) = next_seen(&mut seen).await?;
+            assert_eq!(tag, "pullRequests.setThreadResolution");
+            assert_eq!(payload["allowStale"], json!(false));
+            assert_eq!(payload["expectedAccountId"], json!("acct-1"));
+            assert_eq!(payload["resolved"], json!(resolved));
+        }
+        assert!(seen.try_recv().is_err());
+
+        conn.close();
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+        Ok(())
     }
 }

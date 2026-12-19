@@ -1,4 +1,5 @@
-//! Private network health a Node's agent observes: its WireGuard tunnel and its NATS broker connection.
+//! Private network health a Node's agent observes: its WireGuard tunnel, its NATS broker connection, and whether its
+//! private and public DNS names resolve.
 //!
 //! These are observations, never configuration evidence: a value here never marks a Node out of sync and never
 //! triggers a repair. Null means unknown (unreadable, or an agent that does not report it), never failure.
@@ -110,6 +111,105 @@ impl BrokerObservation {
     }
 }
 
+/// Where the agent found the resolver a DNS probe asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum DnsResolverSource {
+    /// The private DNS server of the Node's split DNS link (`/etc/wireguard/<interface>.dns-link`).
+    PeerLink,
+    /// The private DNS server this Node runs itself, at its saved listen address.
+    HubListener,
+    /// The first nameserver in the host's `/etc/resolv.conf`, as applications resolve through it.
+    HostResolver,
+}
+
+/// What one bounded DNS query got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum DnsProbeOutcome {
+    /// The resolver answered with at least one address.
+    Resolved,
+    /// The resolver answered that the name exists but has no address of the asked type.
+    NoAnswer,
+    /// The resolver answered that the name does not exist.
+    NxDomain,
+    /// The resolver answered with a server failure.
+    ServFail,
+    /// The resolver refused the query.
+    Refused,
+    /// No answer arrived within the probe's timeout.
+    Timeout,
+    /// The query could not be sent, or the resolver's host or port refused it.
+    Unreachable,
+    /// The reply was not a valid answer to the query.
+    Malformed,
+}
+
+/// One read-only DNS query the agent sent on its probe cadence. Null fields mean unknown.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DnsProbeObservation {
+    /// Where the asked resolver came from, or null when the agent found none to ask.
+    #[serde(default)]
+    pub source: Option<DnsResolverSource>,
+    /// The resolver asked, as `address:port` (IPv6 in brackets), or null when none was found.
+    #[serde(default)]
+    pub resolver: Option<String>,
+    /// The name asked for, such as `gateway.orbit` or `example.com`.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// What the query got, or null when no query was sent.
+    #[serde(default)]
+    pub outcome: Option<DnsProbeOutcome>,
+    /// The answered IPv4 addresses, sorted; null unless `outcome` is `resolved`. For the private probe this is the
+    /// Node's active private destination for its Gateway.
+    #[serde(default)]
+    pub addresses: Option<Vec<String>>,
+    /// UTC time the query was sent (RFC 3339).
+    #[serde(default)]
+    #[cfg_attr(feature = "schema", schemars(extend("format" = "date-time")))]
+    pub observed_at: Option<String>,
+}
+
+impl DnsProbeObservation {
+    /// The observed facts without the sampling time, for state digests.
+    pub fn facts(&self) -> impl Serialize + Eq + std::fmt::Debug + '_ {
+        (
+            self.source,
+            &self.resolver,
+            &self.name,
+            self.outcome,
+            &self.addresses,
+        )
+    }
+}
+
+/// The Node's continuous DNS resolution probes: a private name through its private resolver and a public name
+/// through its host resolver, asked independently so a private DNS outage, a public DNS outage and a broker outage
+/// read apart. Read-only: the probes never change resolver configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DnsResolutionObservation {
+    /// The private name (`gateway.orbit`) asked of the private resolver, or null before the first probe.
+    #[serde(default)]
+    pub private: Option<DnsProbeObservation>,
+    /// The public name asked of the host resolver, or null before the first probe.
+    #[serde(default)]
+    pub public: Option<DnsProbeObservation>,
+}
+
+impl DnsResolutionObservation {
+    /// The observed facts without sampling times, for state digests.
+    pub fn facts(&self) -> impl Serialize + Eq + std::fmt::Debug + '_ {
+        (
+            self.private.as_ref().map(DnsProbeObservation::facts),
+            self.public.as_ref().map(DnsProbeObservation::facts),
+        )
+    }
+}
+
 /// How a Node's health signal reads from the Hub. Shared by every observed health signal, so each one reads the same
 /// way: `unknown` is never a failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,6 +252,17 @@ pub enum HealthReason {
     Disconnected,
     /// Failing: the agent's NATS client has not connected yet.
     Pending,
+    /// Unknown: the agent found no resolver to ask, so it sent no query.
+    NoResolver,
+    /// Failing: the DNS query got no address: an error answer, no answer in time, or an unreachable resolver.
+    /// `outcome` names which.
+    ResolutionFailed,
+    /// Unknown: the private DNS probe got no address for `gateway.orbit`, so no private route was observed.
+    RouteUnobserved,
+    /// Unknown: the Hub has no intended private destination for `gateway.orbit` to compare with.
+    NoIntendedRoute,
+    /// Failing: the private destination the Node resolved differs from the one the Hub intends.
+    RouteMismatch,
 }
 
 /// One WireGuard peer and how its handshake reads.
@@ -219,6 +330,65 @@ pub struct BrokerHealth {
     pub target_matches: Option<bool>,
 }
 
+/// One DNS resolution probe as the Hub reads the agent's latest report. An observation only: it never marks the Node
+/// out of sync and never triggers a repair.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DnsProbeHealth {
+    /// `ok` when the query resolved, `failing` when a fresh probe got no address, else `unknown`.
+    pub status: HealthStatus,
+    /// Why the probe is not `ok`; null when it is.
+    pub reason: Option<HealthReason>,
+    /// UTC time the agent sent the query (RFC 3339), or null without a usable observation.
+    #[cfg_attr(feature = "schema", schemars(extend("format" = "date-time")))]
+    pub observed_at: Option<String>,
+    /// Where the agent found the resolver it asked: the resolver it selected.
+    pub source: Option<DnsResolverSource>,
+    /// The resolver asked, as `address:port`.
+    pub resolver: Option<String>,
+    /// The name asked for.
+    pub name: Option<String>,
+    /// What the query got.
+    pub outcome: Option<DnsProbeOutcome>,
+    /// The answered IPv4 addresses, sorted; null unless `outcome` is `resolved`.
+    pub addresses: Option<Vec<String>>,
+}
+
+/// The Node's private and public DNS resolution as the Hub reads them, each on its own: a private DNS outage, a
+/// public DNS outage and a broker outage (`broker`) read apart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DnsResolutionHealth {
+    /// `gateway.orbit` asked of the Node's private resolver.
+    pub private: DnsProbeHealth,
+    /// A fixed public name asked of the Node's host resolver.
+    pub public: DnsProbeHealth,
+}
+
+/// The private destination the Node's resolver gives `gateway.orbit`, compared with the one the Hub intends. Read
+/// from the private DNS probe; never claimed verified without fresh evidence of the intended destination alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PrivateRouteHealth {
+    /// `ok` when the observed destination is the intended one, `failing` when it differs, else `unknown`.
+    pub status: HealthStatus,
+    /// Why the route is not `ok`; null when it is.
+    pub reason: Option<HealthReason>,
+    /// UTC time of the private DNS probe (RFC 3339), or null without a usable observation.
+    #[cfg_attr(feature = "schema", schemars(extend("format" = "date-time")))]
+    pub observed_at: Option<String>,
+    /// The private name the route is read for, `gateway.orbit`.
+    pub name: String,
+    /// The private resolver the Node selected and asked, as `address:port`, or null when unknown.
+    pub resolver: Option<String>,
+    /// The IPv4 addresses the Node's resolver answered, sorted: the active private destination. Null when unknown.
+    pub observed: Option<Vec<String>>,
+    /// The IPv4 address the Hub's private zone answers for the name, or null when it has none.
+    pub intended: Option<String>,
+    /// Whether fresh evidence shows the intended destination and nothing else. True exactly when `status` is `ok`.
+    pub verified: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,5 +431,43 @@ mod tests {
         let broker: BrokerObservation = serde_json::from_str(r#"{"state":"connected"}"#).unwrap();
         assert_eq!(broker.state, Some(BrokerConnectionState::Connected));
         assert_eq!(broker.target, None);
+        let dns: DnsResolutionObservation = serde_json::from_str("{}").unwrap();
+        assert_eq!(dns, DnsResolutionObservation::default());
+        let dns: DnsResolutionObservation =
+            serde_json::from_str(r#"{"private":{"outcome":"timeout"}}"#).unwrap();
+        let private = dns.private.unwrap();
+        assert_eq!(private.outcome, Some(DnsProbeOutcome::Timeout));
+        assert_eq!((private.source, private.addresses), (None, None));
+        assert_eq!(dns.public, None);
+    }
+
+    fn probe(outcome: DnsProbeOutcome, at: &str) -> DnsProbeObservation {
+        DnsProbeObservation {
+            source: Some(DnsResolverSource::PeerLink),
+            resolver: Some("10.6.0.1:53".into()),
+            name: Some("gateway.orbit".into()),
+            outcome: Some(outcome),
+            addresses: (outcome == DnsProbeOutcome::Resolved).then(|| vec!["10.6.0.2".into()]),
+            observed_at: Some(at.into()),
+        }
+    }
+
+    #[test]
+    fn dns_resolution_facts_ignore_sampling_times() {
+        let before = DnsResolutionObservation {
+            private: Some(probe(DnsProbeOutcome::Resolved, "2026-12-18T00:00:00Z")),
+            public: None,
+        };
+        let after = DnsResolutionObservation {
+            private: Some(probe(DnsProbeOutcome::Resolved, "2026-12-18T00:00:30Z")),
+            public: None,
+        };
+        let facts = |v: &DnsResolutionObservation| serde_json::to_value(v.facts()).unwrap();
+        assert_eq!(facts(&before), facts(&after));
+        let failed = DnsResolutionObservation {
+            private: Some(probe(DnsProbeOutcome::Timeout, "2026-12-18T00:00:30Z")),
+            public: None,
+        };
+        assert_ne!(facts(&before), facts(&failed));
     }
 }

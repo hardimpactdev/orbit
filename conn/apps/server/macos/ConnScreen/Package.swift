@@ -1,7 +1,7 @@
 // swift-tools-version: 6.0
 import PackageDescription
 
-// ConnScreen: the macOS screen helper of Conn Server. See README.md.
+// ConnScreen (Agent Station Screen): the macOS screen helper of Agent Station. See README.md.
 //
 // Language mode: Swift 5. The code keeps its mutable state on serial dispatch queues
 // (`@unchecked Sendable` classes), which Swift 6 strict concurrency cannot prove, and the
@@ -13,8 +13,18 @@ let package = Package(
         .executable(name: "ConnScreen", targets: ["ConnScreen"]),
     ],
     targets: [
+        // Declarations of CoreGraphics' private virtual display classes (no code of its own).
+        .target(
+            name: "CGVirtualDisplayPrivate",
+            path: "Sources/CGVirtualDisplayPrivate",
+            linkerSettings: [
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("Foundation"),
+            ]
+        ),
         .executableTarget(
             name: "ConnScreen",
+            dependencies: ["CGVirtualDisplayPrivate"],
             path: "Sources/ConnScreen",
             linkerSettings: [
                 .linkedFramework("AppKit"),

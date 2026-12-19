@@ -33,9 +33,10 @@ mod wire;
 
 pub use kernel::KernelObservation;
 pub use network::{
-    BrokerConnectionState, BrokerHealth, BrokerObservation, HealthReason, HealthStatus,
-    WireGuardHealth, WireGuardInterfaceState, WireGuardObservation, WireGuardPeerHealth,
-    WireGuardPeerObservation,
+    BrokerConnectionState, BrokerHealth, BrokerObservation, DnsProbeHealth, DnsProbeObservation,
+    DnsProbeOutcome, DnsResolutionHealth, DnsResolutionObservation, DnsResolverSource,
+    HealthReason, HealthStatus, PrivateRouteHealth, WireGuardHealth, WireGuardInterfaceState,
+    WireGuardObservation, WireGuardPeerHealth, WireGuardPeerObservation,
 };
 pub use time::{
     DnsObservation, MAX_HEALTHY_OFFSET_MICROS, ObservedUdpEndpoint, TimeObservation, TimeSourceKind,

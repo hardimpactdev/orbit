@@ -15,7 +15,6 @@
     {"group":"auth","method":"POST","path":"/api/auth/connect-devices/approve"},
     {"group":"auth","method":"POST","path":"/api/auth/connect-devices/revoke"},
     {"group":"auth","method":"POST","path":"/api/auth/pairing-links/revoke"},
-    {"group":"auth","method":"POST","path":"/api/auth/pairing-token"},
     {"group":"auth","method":"GET","path":"/api/auth/session"},
     {"group":"auth","method":"POST","path":"/api/auth/websocket-ticket"},
     {"group":"auth","method":"POST","path":"/api/auth/websocket-ticket/:use"},

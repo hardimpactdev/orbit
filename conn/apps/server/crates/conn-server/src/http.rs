@@ -524,10 +524,11 @@ mod tests {
         assert_eq!(status, 200);
     }
 
-    /// A code for a session the Orbit Gateway holds, with the standard scopes: the pairing
-    /// that still grants a session that may enter (plan 227).
+    /// A stored, historical code for a session the Orbit Gateway holds, with the standard
+    /// scopes: the pairing that still grants a session that may enter (plan 227). No route
+    /// issues one any more.
     fn held_code(auth: &AuthStore, ttl_ms: u64) -> auth::IssuedPairingCode {
-        auth.issue_orbit_held_pairing(auth::PairingRequest::standard(None, ttl_ms))
+        auth.seed_orbit_held_pairing_for_test(auth::PairingRequest::standard(None, ttl_ms))
             .unwrap()
     }
 
@@ -617,10 +618,10 @@ mod tests {
         slept
     }
 
-    /// Minting a pairing code writes `auth.json` under its file lock. While another process
-    /// holds the lock, the runtime thread must stay free.
+    /// Logging out writes `auth.json` under its file lock. While another process holds the
+    /// lock, the runtime thread must stay free.
     #[tokio::test(flavor = "current_thread")]
-    async fn a_pairing_code_write_waits_off_the_runtime_thread() {
+    async fn an_auth_write_waits_off_the_runtime_thread() {
         let dir = std::env::temp_dir().join(format!("conn-http-lock-{}", conn_support::uuid_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let (addr, auth) = serve_on_disk(&dir).await;
@@ -651,10 +652,11 @@ mod tests {
         });
         held.1.recv().unwrap();
         let head: &'static str = Box::leak(
-            format!("POST /api/auth/pairing-token HTTP/1.1\r\nauthorization: Bearer {token}\r\ncontent-type: application/json").into_boxed_str(),
+            format!("POST /api/auth/logout HTTP/1.1\r\nauthorization: Bearer {token}")
+                .into_boxed_str(),
         );
-        // A plain device code: it writes `auth.json` under the same lock.
-        let request = tokio::spawn(async move { call(addr, head, "{}").await });
+        // Ending the session writes `auth.json` under the same lock.
+        let request = tokio::spawn(async move { call(addr, head, "").await });
         let started = std::time::Instant::now();
         tokio::time::sleep(Duration::from_millis(100)).await;
         let slept = started.elapsed();
@@ -824,10 +826,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// `orbitHeld` on `POST /api/auth/pairing-token` marks the session its code grants as one
-    /// the Orbit Gateway holds for another environment. Such a session enters `/mcp` whatever
-    /// the retired `linkedEnvironmentsEnabled` setting says; an ordinary device session is
-    /// still refused with 401.
+    /// A session the Orbit Gateway holds for another environment (CLI-issued under the held
+    /// subject) enters `/mcp` whatever the retired `linkedEnvironmentsEnabled` setting says; an
+    /// ordinary device session is still refused with 401.
     #[tokio::test(flavor = "current_thread")]
     async fn an_orbit_held_session_enters_mcp_while_links_are_off() {
         let dir =
@@ -839,36 +840,31 @@ mod tests {
         )
         .unwrap();
         let (addr, auth) = serve_on_disk_with(&dir, true).await;
-        let admin = auth
-            .issue_session(auth::SessionRequest {
+        let cli = |label: &str, subject: Option<&str>| {
+            auth.issue_session(auth::SessionRequest {
                 scopes: auth::STANDARD_SCOPES
                     .iter()
                     .map(|s| (*s).to_owned())
                     .collect(),
-                label: Some("Orbit Gateway".into()),
-                subject: None,
+                label: Some(label.into()),
+                subject: subject.map(str::to_owned),
                 ttl_ms: auth::SESSION_TTL_MS,
             })
             .unwrap()
-            .token;
-        let mint = |body: &'static str| {
-            let head = format!(
-                "POST /api/auth/pairing-token HTTP/1.1\r\nauthorization: Bearer {admin}\r\ncontent-type: application/json"
-            );
-            let auth = auth.clone();
-            async move {
-                let (status, reply) = call(addr, &head, body).await;
-                assert_eq!(status, 200, "{reply}");
-                let code = serde_json::from_str::<Value>(&reply).unwrap()["credential"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned();
-                auth.exchange(&code, None, ClientInfo::default()).unwrap()
-            }
         };
-        let held = mint(r#"{"orbitHeld":true}"#).await;
+        let admin = cli("Orbit Gateway", None).token;
+        let held = cli("nick via Orbit", Some(auth::SUBJECT_ORBIT_HELD));
         assert_eq!(held.principal.subject, auth::SUBJECT_ORBIT_HELD);
-        let device = mint("{}").await;
+        let device = auth
+            .exchange(
+                &auth
+                    .issue_pairing_code(None, auth::PAIRING_CODE_TTL_MS)
+                    .unwrap()
+                    .code,
+                None,
+                ClientInfo::default(),
+            )
+            .unwrap();
         assert_eq!(device.principal.subject, auth::SUBJECT_ONE_TIME_TOKEN);
         let init = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"peer","version":"1"}}}"#;
         let open = |token: String| async move {
@@ -886,72 +882,6 @@ mod tests {
         );
         let (status, reply) = open(admin.clone()).await;
         assert_eq!(status, 200, "the Gateway's own session is no link: {reply}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Only the Orbit Gateway's own admin session (CLI-issued, labeled "Orbit Gateway") may
-    /// mint a code for an Orbit held session. A paired device or another CLI session with
-    /// `access:write` is refused, and may still mint an ordinary code.
-    #[tokio::test(flavor = "current_thread")]
-    async fn only_the_orbit_gateway_session_mints_held_sessions() {
-        let dir =
-            std::env::temp_dir().join(format!("conn-http-held-mint-{}", conn_support::uuid_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (addr, auth) = serve_on_disk(&dir).await;
-        let standard: Vec<String> = auth::STANDARD_SCOPES
-            .iter()
-            .map(|s| (*s).to_owned())
-            .collect();
-        let cli = |label: &str| {
-            auth.issue_session(auth::SessionRequest {
-                scopes: standard.clone(),
-                label: Some(label.into()),
-                subject: None,
-                ttl_ms: auth::SESSION_TTL_MS,
-            })
-            .unwrap()
-            .token
-        };
-        let gateway = cli("Orbit Gateway");
-        let other_cli = cli("Orbit Swamp");
-        let device = auth
-            .exchange(
-                &auth.issue_pairing_code(None, 60_000).unwrap().code,
-                None,
-                ClientInfo {
-                    label: Some("Orbit Gateway".into()),
-                    ..ClientInfo::default()
-                },
-            )
-            .unwrap()
-            .token;
-        let mint = |token: String, body: &'static str| async move {
-            let head = format!(
-                "POST /api/auth/pairing-token HTTP/1.1\r\nauthorization: Bearer {token}\r\ncontent-type: application/json"
-            );
-            call(addr, &head, body).await
-        };
-        let (status, reply) = mint(gateway, r#"{"orbitHeld":true}"#).await;
-        assert_eq!(status, 200, "{reply}");
-        let code = serde_json::from_str::<Value>(&reply).unwrap()["credential"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let held = auth.exchange(&code, None, ClientInfo::default()).unwrap();
-        assert_eq!(held.principal.subject, auth::SUBJECT_ORBIT_HELD);
-        let (status, reply) = mint(other_cli.clone(), r#"{"orbitHeld":true}"#).await;
-        assert_eq!(status, 403, "{reply}");
-        assert!(reply.contains("operation_forbidden"), "{reply}");
-        let (status, reply) = mint(other_cli, "{}").await;
-        assert_eq!(status, 200, "an ordinary code: {reply}");
-        // A paired device that calls itself "Orbit Gateway" enters nowhere (plan 227), so it
-        // mints nothing.
-        let links = auth.pairing_links().len();
-        for body in [r#"{"orbitHeld":true}"#, "{}"] {
-            let (status, reply) = mint(device.clone(), body).await;
-            assert_eq!(status, 401, "{body}: {reply}");
-        }
-        assert_eq!(auth.pairing_links().len(), links);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1093,18 +1023,6 @@ mod tests {
             self.cli(None, "Orbit Gateway", Self::standard())
         }
 
-        /// A pairing code minted over HTTP with `token`: (status, body).
-        async fn mint(&self, token: &str, body: &str) -> (u16, String) {
-            call(
-                self.addr,
-                &format!(
-                    "POST /api/auth/pairing-token HTTP/1.1\r\nauthorization: Bearer {token}\r\ncontent-type: application/json"
-                ),
-                body,
-            )
-            .await
-        }
-
         /// Spends `credential` at `/oauth/token`, as the Gateway and the desktop do: (status, body).
         async fn exchange(&self, credential: &str, label: &str) -> (u16, String) {
             let enc = conn_support::ids::encode_component;
@@ -1119,21 +1037,10 @@ mod tests {
             call(self.addr, INCOMING_EXCHANGE, &form).await
         }
 
-        /// The Gateway's host held session, as `issue_host_held_session` makes it: an
-        /// `orbitHeld` code minted by the admin session, spent at `/oauth/token`.
-        async fn host_held(&self, admin: &str, body: &str, label: &str) -> String {
-            let (status, reply) = self.mint(admin, body).await;
-            assert_eq!(status, 200, "held mint: {reply}");
-            let code = serde_json::from_str::<Value>(&reply).unwrap()["credential"]
-                .as_str()
-                .unwrap()
-                .to_owned();
-            let (status, reply) = self.exchange(&code, label).await;
-            assert_eq!(status, 200, "held exchange: {reply}");
-            serde_json::from_str::<Value>(&reply).unwrap()["access_token"]
-                .as_str()
-                .unwrap()
-                .to_owned()
+        /// The Gateway's host held session, as the Technician issues it with this server's CLI
+        /// (`auth session issue`, under the host held subject).
+        fn host_held(&self, label: &str, scopes: Vec<String>) -> String {
+            self.cli(Some(auth::SUBJECT_ORBIT_HELD), label, scopes)
         }
 
         /// The Gateway's instance held session, as the Node agent issues it
@@ -1382,8 +1289,6 @@ mod tests {
         let (status, reply) = server.http("GET /api/auth/clients", Some(token), "").await;
         want_status(&mut entered, "GET /api/auth/clients", status, 401, &reply);
         for (line, body) in [
-            ("POST /api/auth/pairing-token", "{}"),
-            ("POST /api/auth/pairing-token", r#"{"orbitHeld":true}"#),
             ("POST /api/auth/clients/revoke-others", ""),
             (
                 "POST /api/auth/clients/extend",
@@ -1420,21 +1325,9 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn incoming_access_refuses_ordinary_pairing_sessions() {
         let server = Incoming::start("pairing", true).await;
-        let admin = server.gateway();
-        // A code an access:write session mints, as an ordinary device link.
-        let (status, reply) = server.mint(&admin, "{}").await;
-        assert_eq!(status, 200, "{reply}");
-        let minted = serde_json::from_str::<Value>(&reply).unwrap()["credential"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let (status, reply) = server.exchange(&minted, "Phone").await;
-        assert_eq!(status, 200, "{reply}");
-        let device = serde_json::from_str::<Value>(&reply).unwrap()["access_token"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        assert_refused_everywhere(&server, &device, "minted device").await;
+        // An ordinary device link, as the CLI (`pair`) issues it.
+        let device = server.paired("Phone").await;
+        assert_refused_everywhere(&server, &device, "paired device").await;
         for label in ["Orbit Gateway", "nick via Orbit", "nick via Orbit 1a2b3c4d"] {
             let spoof = server.paired(label).await;
             assert_refused_everywhere(&server, &spoof, &format!("labeled {label}")).await;
@@ -1503,68 +1396,91 @@ mod tests {
         assert_eq!(status, 200, "outside agent: {reply}");
     }
 
-    /// Station issues no peer-link pairing code. `purpose: "peer-link"` gets the answer any other
-    /// unknown purpose gets, in every form: with each access level, a label, a `sessionTtl`
-    /// and scopes. The Gateway's own device code still mints, so the route works.
+    /// `POST /api/auth/pairing-token` is gone: Station mints no pairing code over HTTP. Hub held
+    /// sessions come from the CLI (`auth session issue`), and Station offers no peer-link
+    /// pairing. An ordinary, an `orbitHeld` and a `purpose: "peer-link"` request all get the
+    /// empty 404 of an unknown route, from any caller, the Gateway's own admin session with
+    /// every scope included. None issues a code or changes any grant.
     #[tokio::test(flavor = "current_thread")]
-    async fn peer_link_purpose_cannot_issue_a_code() {
-        let server = Incoming::start("peer-link-purpose", true).await;
+    async fn pairing_token_route_absent_for_every_request_and_caller() {
+        let server = Incoming::start("pairing-token-absent", true).await;
         let admin = server.gateway();
-        let answer = |reply: &str| {
-            let reply: Value = serde_json::from_str(reply).unwrap();
-            (
-                reply["_tag"].clone(),
-                reply["code"].clone(),
-                reply["reason"].clone(),
-            )
-        };
-        let (status, other) = server
-            .mint(&admin, r#"{"access":"auto","purpose":"startup"}"#)
-            .await;
-        assert_eq!(status, 400, "{other}");
-        let standard = answer(&other);
-        assert_eq!(standard.1, "invalid_request", "{other}");
-        let mut bodies: Vec<String> = ["read-only", "approval-required", "auto", "full-access"]
-            .iter()
-            .map(|access| format!(r#"{{"access":"{access}","purpose":"peer-link"}}"#))
-            .collect();
-        bodies.extend(
-            [
-                r#"{"purpose":"peer-link"}"#,
-                r#"{"purpose":"peer-link","scopes":["access:read"]}"#,
-                r#"{"access":"auto","purpose":"peer-link","label":"nick via Orbit"}"#,
-                r#"{"access":"auto","purpose":"peer-link","sessionTtl":"until-revoked"}"#,
-                r#"{"access":"auto","purpose":"peer-link","orbitHeld":true}"#,
-            ]
-            .map(str::to_owned),
-        );
-        for body in &bodies {
-            let (status, reply) = server.mint(&admin, body).await;
-            assert_eq!(status, 400, "{body}: {reply}");
-            assert!(!reply.contains("credential"), "{body}: {reply}");
-            assert_eq!(answer(&reply), standard, "{body}: {reply}");
+        let held = server.host_held("nick via Orbit 1a2b3c4d", Incoming::standard());
+        let instance = server.instance_held();
+        let bodies = [
+            "",
+            "{}",
+            r#"{"label":"node via Orbit","scopes":["relay:read","access:read"]}"#,
+            r#"{"sessionTtl":"until-revoked"}"#,
+            r#"{"orbitHeld":true}"#,
+            r#"{"orbitHeld":true,"label":"nick via Orbit","sessionTtl":"until-revoked"}"#,
+            r#"{"orbitHeld":true,"scopes":["orchestration:read"]}"#,
+            r#"{"purpose":"peer-link"}"#,
+            r#"{"access":"auto","purpose":"peer-link"}"#,
+            r#"{"access":"full-access","purpose":"peer-link","label":"nick via Orbit"}"#,
+            r#"{"access":"auto","purpose":"peer-link","sessionTtl":"until-revoked"}"#,
+            r#"{"access":"auto","purpose":"peer-link","orbitHeld":true}"#,
+        ];
+        let callers = [
+            ("gateway admin", Some(admin.as_str())),
+            ("host held", Some(held.as_str())),
+            ("instance held", Some(instance.as_str())),
+            ("anonymous", None),
+        ];
+        let before = server.grants();
+        for (who, token) in callers {
+            for body in bodies {
+                let (status, reply) = server
+                    .http("POST /api/auth/pairing-token", token, body)
+                    .await;
+                assert_eq!(status, 404, "{who} {body}: {reply}");
+                assert!(reply.is_empty(), "{who} {body}: {reply}");
+            }
         }
-        // The route still mints the Gateway's ordinary device code.
-        let (status, reply) = server.mint(&admin, "{}").await;
-        assert_eq!(status, 200, "{reply}");
+        assert_eq!(server.grants(), before, "a refused request changed a grant");
+        assert!(server.auth.pairing_links().is_empty(), "a code was issued");
+    }
+
+    /// The Gateway's admin bearer (`access:write`, as `t3-orbit-register` issues it) cannot mint
+    /// a credential at `/api/auth/pairing-token` in any form: the route is not registered, so
+    /// the path is not served at all.
+    #[tokio::test]
+    async fn pairing_token_route_absent_with_a_gateway_admin_bearer() {
+        assert!(!controllers::is_registered_path("/api/auth/pairing-token"));
+        let (addr, auth) = serve().await;
+        let admin = auth
+            .issue_session(auth::SessionRequest {
+                scopes: auth::STANDARD_SCOPES
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect(),
+                label: Some(auth::ORBIT_GATEWAY_REGISTRATION_LABEL.into()),
+                subject: None,
+                ttl_ms: auth::SESSION_TTL_MS,
+            })
+            .unwrap();
+        assert!(admin.principal.has_scope("access:write"));
+        let head = format!(
+            "POST /api/auth/pairing-token HTTP/1.1\r\nauthorization: Bearer {}\r\ncontent-type: application/json",
+            admin.token
+        );
+        for body in ["{}", r#"{"orbitHeld":true}"#, r#"{"purpose":"peer-link"}"#] {
+            let (status, reply) = call(addr, &head, body).await;
+            assert_eq!(status, 404, "{body}: {reply}");
+            assert!(!reply.contains("credential"), "{body}: {reply}");
+        }
+        assert!(auth.pairing_links().is_empty());
     }
 
     /// Both kinds of session the Orbit Gateway holds enter every route: a host's
-    /// (`orbit-held-session`, from a code only the Gateway's admin session mints) and an
+    /// (`orbit-held-session`, CLI-issued by the Technician) and an
     /// instance's (`orbit-held-<UUID>`, CLI-issued by the Node agent). Both enter `/mcp` whether
     /// the retired Linked environments setting is on or off. An MCP session stays with the
     /// principal that opened it.
     #[tokio::test(flavor = "current_thread")]
     async fn incoming_access_admits_host_and_instance_hub_sessions() {
         let server = Incoming::start("hub-on", true).await;
-        let admin = server.gateway();
-        let host = server
-            .host_held(
-                &admin,
-                r#"{"orbitHeld":true,"label":"nick via Orbit 1a2b3c4d","sessionTtl":"until-revoked"}"#,
-                "nick via Orbit 1a2b3c4d",
-            )
-            .await;
+        let host = server.host_held("nick via Orbit 1a2b3c4d", Incoming::standard());
         let instance = server.instance_held();
         let mut sessions = Vec::new();
         for (what, token) in [("host", &host), ("instance", &instance)] {
@@ -1610,9 +1526,7 @@ mod tests {
         // enter `/mcp`, each isolated to its own MCP session.
         let off = Incoming::start("hub-off", false).await;
         let admin = off.gateway();
-        let host = off
-            .host_held(&admin, r#"{"orbitHeld":true}"#, "nick via Orbit 1a2b3c4d")
-            .await;
+        let host = off.host_held("nick via Orbit 1a2b3c4d", Incoming::standard());
         let instance = off.instance_held();
         let mut off_sessions = Vec::new();
         for (what, token) in [("host", &host), ("instance", &instance)] {
@@ -1636,8 +1550,8 @@ mod tests {
         assert_eq!(status, 200, "the Gateway's session: {reply}");
     }
 
-    /// The supported Gateway lifecycle, and the refusals around it: only the Gateway mints a
-    /// held code; a held session needs the scopes a route asks; an absent or unknown identity
+    /// The supported Gateway lifecycle, and the refusals around it: a held session needs the
+    /// scopes a route asks; an absent or unknown identity
     /// is refused; a revoked held session loses its routes, its tickets and its open socket;
     /// the Gateway logs out last.
     #[tokio::test(flavor = "current_thread")]
@@ -1646,40 +1560,15 @@ mod tests {
         let admin = server.gateway();
         assert!(server.auth.has_session_labeled("Orbit Gateway").unwrap());
 
-        // No caller but the Gateway mints a held code, and a refusal leaves no link.
-        let swamp = server.cli(None, "Orbit Swamp", Incoming::standard());
-        let held = server
-            .host_held(&admin, r#"{"orbitHeld":true}"#, "nick via Orbit 1a2b3c4d")
-            .await;
+        let held = server.host_held("nick via Orbit 1a2b3c4d", Incoming::standard());
         let instance = server.instance_held();
-        for (what, token) in [
-            ("other CLI", &swamp),
-            ("host held", &held),
-            ("instance held", &instance),
-        ] {
-            let before = server.grants();
-            let (status, reply) = server.mint(token, r#"{"orbitHeld":true}"#).await;
-            assert_eq!(status, 403, "{what}: {reply}");
-            assert!(
-                reply.contains("orbit_gateway_session_required"),
-                "{what}: {reply}"
-            );
-            assert_eq!(server.grants(), before, "{what}");
-        }
 
         // Wrong scope: a read-only held session reads but manages nothing.
-        let reader = server
-            .host_held(
-                &admin,
-                r#"{"orbitHeld":true,"scopes":["orchestration:read"]}"#,
-                "mini via Orbit 5e6f7a8b",
-            )
-            .await;
+        let reader = server.host_held("mini via Orbit 5e6f7a8b", vec!["orchestration:read".into()]);
         let (status, _, reply) = server.mcp(Some(&reader), None, INCOMING_INIT).await;
         assert_eq!(status, 200, "{reply}");
         for (line, body) in [
             ("GET /api/auth/clients", ""),
-            ("POST /api/auth/pairing-token", "{}"),
             ("POST /api/auth/clients/revoke-others", ""),
         ] {
             let before = server.grants();
@@ -1700,9 +1589,7 @@ mod tests {
 
         // Revocation: two Hub sessions, A (`held`) and B, each hold an open socket that
         // completes authenticated requests. The Gateway lists A and revokes it.
-        let held_b = server
-            .host_held(&admin, r#"{"orbitHeld":true}"#, "mini via Orbit 9c0d1e2f")
-            .await;
+        let held_b = server.host_held("mini via Orbit 9c0d1e2f", Incoming::standard());
         let (_, ticket) = server.ticket(Some(&held)).await;
         let ticket = ticket.unwrap();
         let (status, session, _) = server.mcp(Some(&held), None, INCOMING_INIT).await;
@@ -1854,16 +1741,10 @@ mod tests {
                 200,
                 "{subject}"
             );
-            for (line, body) in [
-                ("GET /api/auth/clients", ""),
-                ("POST /api/auth/pairing-token", "{}"),
-                ("POST /api/auth/pairing-token", r#"{"orbitHeld":true}"#),
-            ] {
-                let before = server.grants();
-                let (status, reply) = server.http(line, Some(&relay), body).await;
-                assert_eq!(status, 403, "{subject}: {line}: {reply}");
-                assert_eq!(server.grants(), before, "{subject}: {line}");
-            }
+            let before = server.grants();
+            let (status, reply) = server.http("GET /api/auth/clients", Some(&relay), "").await;
+            assert_eq!(status, 403, "{subject}: {reply}");
+            assert_eq!(server.grants(), before, "{subject}");
         }
 
         // Thread MCP: each token on `/mcp` only, in its own MCP session.
@@ -1997,10 +1878,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn incoming_access_gives_refused_callers_no_mcp_session_and_no_hold_on_anothers() {
         let server = Incoming::start("mcp-refused", true).await;
-        let admin = server.gateway();
-        let host = server
-            .host_held(&admin, r#"{"orbitHeld":true}"#, "nick via Orbit 1a2b3c4d")
-            .await;
+        let host = server.host_held("nick via Orbit 1a2b3c4d", Incoming::standard());
         let (status, hub_session, reply) = server.mcp(Some(&host), None, INCOMING_INIT).await;
         assert_eq!(status, 200, "{reply}");
         let hub_session = hub_session.unwrap();
@@ -2037,7 +1915,7 @@ mod tests {
 
     /// The desktop's route opens only for its validated bootstrap credential: loopback proves
     /// nothing, a wrong, absent, expired or unexchanged credential gets nothing, and a desktop
-    /// session that names itself the Gateway still mints no held code.
+    /// session that names itself the Gateway finds no route that mints a held code.
     #[tokio::test(flavor = "current_thread")]
     async fn incoming_access_gives_the_desktop_route_only_to_its_credential() {
         let server = Incoming::start("desktop", true).await;
@@ -2086,9 +1964,14 @@ mod tests {
             .to_owned();
         assert!(server.signed_in(&desktop).await);
         let after_exchange = server.grants();
-        let (status, reply) = server.mint(&desktop, r#"{"orbitHeld":true}"#).await;
-        assert_eq!(status, 403, "a desktop session minted a held code: {reply}");
-        assert!(reply.contains("orbit_gateway_session_required"), "{reply}");
+        let (status, reply) = server
+            .http(
+                "POST /api/auth/pairing-token",
+                Some(&desktop),
+                r#"{"orbitHeld":true}"#,
+            )
+            .await;
+        assert_eq!(status, 404, "a desktop session minted a held code: {reply}");
         assert_eq!(server.grants(), after_exchange);
     }
 
@@ -2131,8 +2014,14 @@ mod tests {
             "held session without T3-Sender-Thread is not offered accept_attachment: {without_sender}"
         );
         let before = server.grants();
-        let (status, reply) = server.mint(&held, r#"{"orbitHeld":true}"#).await;
-        assert_eq!(status, 403, "instance held minted held code: {reply}");
+        let (status, reply) = server
+            .http(
+                "POST /api/auth/pairing-token",
+                Some(&held),
+                r#"{"orbitHeld":true}"#,
+            )
+            .await;
+        assert_eq!(status, 404, "instance held minted held code: {reply}");
         assert_eq!(server.grants(), before, "refused mint mutated grants");
         let lookalikes = [
             "orbit-held-".to_owned(),
@@ -2161,14 +2050,15 @@ mod tests {
                     "{subject:?} {label:?} was treated as held: {probe}"
                 );
                 let before = server.grants();
-                let (status, reply) = server.mint(&token, r#"{"orbitHeld":true}"#).await;
-                assert_eq!(status, 403, "{subject:?} {label:?} minted: {reply}");
-                assert!(
-                    serde_json::from_str::<Value>(&reply)
-                        .ok()
-                        .is_none_or(|body| body["credential"].is_null()),
-                    "{subject:?} {label:?}: a code came back"
-                );
+                let (status, reply) = server
+                    .http(
+                        "POST /api/auth/pairing-token",
+                        Some(&token),
+                        r#"{"orbitHeld":true}"#,
+                    )
+                    .await;
+                assert_eq!(status, 404, "{subject:?} {label:?} minted: {reply}");
+                assert!(reply.is_empty(), "{subject:?} {label:?}: a code came back");
                 assert_eq!(server.grants(), before, "{subject:?} {label:?}");
             }
         }
@@ -2191,9 +2081,7 @@ mod tests {
         ] {
             let server = Incoming::start_with(&format!("orbit-{mode}"), links_on, with_peers).await;
             let admin = server.gateway();
-            let host = server
-                .host_held(&admin, r#"{"orbitHeld":true}"#, "nick via Orbit 1a2b3c4d")
-                .await;
+            let host = server.host_held("nick via Orbit 1a2b3c4d", Incoming::standard());
             let instance = server.instance_held();
 
             // Positive: both host-held and instance-held sessions initialize, list tools (with
@@ -2283,13 +2171,7 @@ mod tests {
             }
 
             // Read-only held sessions (host and instance) may initialize but not write.
-            let ro_host = server
-                .host_held(
-                    &admin,
-                    r#"{"orbitHeld":true,"scopes":["orchestration:read"]}"#,
-                    "ro via Orbit",
-                )
-                .await;
+            let ro_host = server.host_held("ro via Orbit", vec!["orchestration:read".into()]);
             let ro_subject = format!("orbit-held-{}", conn_support::uuid_v4().replace('-', ""));
             let ro_instance = server.cli(
                 Some(&ro_subject),
@@ -2341,19 +2223,14 @@ mod tests {
                 })
                 .unwrap()
                 .token;
-            let expired_host_code = server
-                .auth
-                .issue_orbit_held_pairing(auth::PairingRequest {
-                    scopes: Incoming::standard(),
-                    label: Some("nick via Orbit".into()),
-                    ttl_ms: auth::PAIRING_CODE_TTL_MS,
-                    session_ttl_ms: Some(0),
-                })
-                .unwrap()
-                .code;
             let expired_host = server
                 .auth
-                .exchange(&expired_host_code, None, ClientInfo::default())
+                .issue_session(auth::SessionRequest {
+                    scopes: Incoming::standard(),
+                    label: Some("nick via Orbit".into()),
+                    subject: Some(auth::SUBJECT_ORBIT_HELD.into()),
+                    ttl_ms: 0,
+                })
                 .unwrap()
                 .token;
             let ordinary = server.paired("Orbit Gateway").await;
@@ -2770,7 +2647,7 @@ mod tests {
             assert!(!page.has_more_history);
         }
 
-        // `project add` on a running server: an operate-scoped bearer adds the project now.
+        // `POST /api/projects/mutate` on a running server: an operate-scoped bearer adds it now.
         let root = dir.to_string_lossy().into_owned();
         let add = json!({"type": "project.create", "commandId": "add-1",
             "projectId": conn_engine::SqliteEngine::project_id_for(&root),
@@ -4359,7 +4236,7 @@ done
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn access_routes_issue_scoped_links_list_and_revoke_clients() {
+    async fn access_routes_list_extend_and_revoke_clients() {
         let (addr, auth) = serve().await;
         let admin = auth
             .issue_session(auth::SessionRequest {
@@ -4381,93 +4258,22 @@ done
             async move { call(addr, &head, &body).await }
         };
 
-        let (status, body) = post(
-            "/api/auth/pairing-token",
-            r#"{"label":"node via Orbit","scopes":["relay:read","access:read"],"orbitHeld":true}"#,
-        )
-        .await;
-        assert_eq!(status, 200, "{body}");
-        let link: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(link["label"], "node via Orbit");
-        // A scope the caller lacks is refused with the exact permission.
-        let (status, body) = post(
-            "/api/auth/pairing-token",
-            r#"{"scopes":["settings:write"]}"#,
-        )
-        .await;
-        assert_eq!(status, 403);
-        assert_eq!(
-            serde_json::from_str::<Value>(&body).unwrap()["requiredPermission"],
-            "settings:write"
-        );
-        let (status, _) = post(
-            "/api/auth/pairing-token",
-            r#"{"scopes":["access:read","access:read"]}"#,
-        )
-        .await;
-        assert_eq!(status, 400);
-        // Station issues no peer-link code: `purpose: "peer-link"`, alone, with its `access`, or
-        // with any other purpose, is refused and no code is issued
-        // (`AuthCreatePairingCredentialInput`). Another purpose gets the same answer.
-        let links_before = auth.pairing_links().len();
-        for body in [
-            r#"{"purpose":"peer-link"}"#,
-            r#"{"purpose":"peer-link","scopes":["access:read"]}"#,
-            r#"{"access":"auto","purpose":"peer-link"}"#,
-            r#"{"access":"read-only","purpose":"peer-link","label":"x"}"#,
-            r#"{"access":"auto","purpose":"peer-link","sessionTtl":"until-revoked"}"#,
-            r#"{"purpose":"startup"}"#,
-        ] {
-            let (status, reply) = post("/api/auth/pairing-token", body).await;
-            assert_eq!(status, 400, "{body}: {reply}");
-            assert!(!reply.contains(r#""credential""#), "{body}: {reply}");
-        }
-        assert_eq!(auth.pairing_links().len(), links_before);
-        // `sessionTtl` takes only `until-revoked`. Any other explicit value, `null` and
-        // numbers too, is 400, whatever else the request holds; only an omitted field keeps
-        // the default.
-        for body in [
-            r#"{"sessionTtl":"30d"}"#,
-            r#"{"sessionTtl":null}"#,
-            r#"{"sessionTtl":3600}"#,
-            r#"{"sessionTtl":0}"#,
-            r#"{"access":"auto","purpose":"peer-link","sessionTtl":"forever"}"#,
-            r#"{"access":"auto","purpose":"peer-link","sessionTtl":null}"#,
-            r#"{"access":"auto","purpose":"peer-link","sessionTtl":3600}"#,
-        ] {
-            let (status, reply) = post("/api/auth/pairing-token", body).await;
-            assert_eq!(status, 400, "{body}: {reply}");
-            assert_eq!(
-                serde_json::from_str::<Value>(&reply).unwrap()["code"],
-                "invalid_session_ttl",
-                "{body}: {reply}"
-            );
-        }
-        let (status, body) = post(
-            "/api/auth/pairing-token",
-            r#"{"scopes":["access:read"],"sessionTtl":"until-revoked","orbitHeld":true}"#,
-        )
-        .await;
-        assert_eq!(status, 200, "{body}");
-        let long: Value = serde_json::from_str(&body).unwrap();
-        let held = auth
-            .exchange(
-                long["credential"].as_str().unwrap(),
-                None,
-                ClientInfo::default(),
-            )
-            .unwrap();
+        // Two host held sessions the Technician issued with the CLI: one until revoked, and a
+        // 30-day one with a narrower grant.
+        let held_session = |scopes: &[&str], ttl_ms| {
+            auth.issue_session(auth::SessionRequest {
+                scopes: scopes.iter().map(|s| (*s).to_owned()).collect(),
+                label: Some("node via Orbit".into()),
+                subject: Some(auth::SUBJECT_ORBIT_HELD.into()),
+                ttl_ms,
+            })
+            .unwrap()
+        };
+        let held = held_session(&["access:read"], auth::MAX_TTL_MS);
         assert!(
             held.principal.expires_at_ms > admin.principal.expires_at_ms + auth::SESSION_TTL_MS
         );
-
-        let device = auth
-            .exchange(
-                link["credential"].as_str().unwrap(),
-                None,
-                ClientInfo::default(),
-            )
-            .unwrap();
+        let device = held_session(&["relay:read", "access:read"], auth::SESSION_TTL_MS);
         let (status, body) = call(
             addr,
             &format!("GET /api/auth/clients HTTP/1.1\r\n{bearer}"),
@@ -4492,7 +4298,7 @@ done
         assert_eq!(status, 200, "{body}");
         let extended: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(extended["sessionId"], admin.principal.session_id.as_str());
-        // The 30-day device session lacks access:write: it may not extend, not even itself.
+        // The 30-day held session lacks access:write: it may not extend, not even itself.
         let before = auth
             .authenticate_bearer(&device.token)
             .unwrap()
@@ -5096,14 +4902,6 @@ done
             assert_eq!(status, 200);
             heads.push(head);
         }
-        let (status, head, _) = call_full(
-            addr,
-            &format!("POST /api/auth/pairing-token HTTP/1.1\r\n{bearer}\r\ncontent-type: application/json"),
-            "{}",
-        )
-        .await;
-        assert_eq!(status, 200);
-        heads.push(head);
         for head in heads {
             assert!(head.contains("\r\ncache-control: no-store"), "{head}");
             assert!(head.contains("\r\npragma: no-cache"), "{head}");
@@ -6060,8 +5858,8 @@ done
             .collect();
         assert_eq!(
             controller_routes.len(),
-            29,
-            "expected all 29 migrated REST routes"
+            28,
+            "expected all 28 migrated REST routes"
         );
         for route in controller_routes {
             assert!(

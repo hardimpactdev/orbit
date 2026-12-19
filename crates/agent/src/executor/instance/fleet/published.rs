@@ -7,7 +7,7 @@
 //! and through the node's egress proxy, so the token never enters the Instance container. A download is kept only when
 //! its bytes match both the checksum asset and the digest GitHub recorded for the upload.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -80,6 +80,14 @@ pub trait Releases {
     ///
     /// Why the asset is missing, unreadable or does not verify.
     fn fetch(&mut self, binary: Binary, commit: &str) -> Result<Fetched, String>;
+
+    /// One independent result per request, in request order.
+    fn fetch_many(&mut self, requests: &[(Binary, &str)]) -> Vec<Result<Fetched, String>> {
+        requests
+            .iter()
+            .map(|&(binary, commit)| self.fetch(binary, commit))
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -257,19 +265,10 @@ impl GitHub {
         }
         Ok(format!("{:x}", digest.finalize()))
     }
-}
 
-impl Releases for GitHub {
-    fn has(&mut self, binary: Binary, commit: &str) -> Result<bool, String> {
-        Ok(self.pair(binary, commit)?.is_some())
-    }
-
-    fn fetch(&mut self, binary: Binary, commit: &str) -> Result<Fetched, String> {
-        let (asset, checksum) = self
-            .pair(binary, commit)?
-            .ok_or_else(|| format!("{TAG} has no {} pair", binary.asset(commit)))?;
+    async fn fetch_pair(&self, (asset, checksum): (Asset, Asset)) -> Result<Fetched, String> {
         let mut text = Vec::new();
-        block_on(self.download(&checksum, MAX_CHECKSUM, &mut text))??;
+        self.download(&checksum, MAX_CHECKSUM, &mut text).await?;
         let wanted = parse_checksum(&text, &asset.name)?;
         if let Some(recorded) = asset.digest.as_deref()
             && recorded != format!("sha256:{wanted}")
@@ -281,13 +280,50 @@ impl Releases for GitHub {
         }
         let path = self.folder.path().join(&asset.name);
         let mut file = std::fs::File::create(&path).map_err(|e| format!("{}: {e}", asset.name))?;
-        let found = block_on(self.download(&asset, MAX_ASSET, &mut file))??;
+        let found = self.download(&asset, MAX_ASSET, &mut file).await?;
         file.flush().map_err(|e| format!("{}: {e}", asset.name))?;
         verified(&asset.name, &found, &wanted)?;
         Ok(Fetched {
             path,
             sha256: found,
         })
+    }
+}
+
+impl Releases for GitHub {
+    fn has(&mut self, binary: Binary, commit: &str) -> Result<bool, String> {
+        Ok(self.pair(binary, commit)?.is_some())
+    }
+
+    fn fetch(&mut self, binary: Binary, commit: &str) -> Result<Fetched, String> {
+        self.fetch_many(&[(binary, commit)])
+            .pop()
+            .expect("one request")
+    }
+
+    fn fetch_many(&mut self, requests: &[(Binary, &str)]) -> Vec<Result<Fetched, String>> {
+        let mut names = HashSet::new();
+        let pairs: Vec<_> = requests
+            .iter()
+            .map(|&(binary, commit)| {
+                let pair = self
+                    .pair(binary, commit)?
+                    .ok_or_else(|| format!("{TAG} has no {} pair", binary.asset(commit)))?;
+                if !names.insert(pair.0.name.clone()) {
+                    return Err(format!("duplicate download of {}", pair.0.name));
+                }
+                Ok(pair)
+            })
+            .collect();
+        block_on(async {
+            futures::future::join_all(
+                pairs
+                    .into_iter()
+                    .map(|pair| async { self.fetch_pair(pair?).await }),
+            )
+            .await
+        })
+        .unwrap_or_else(|e| requests.iter().map(|_| Err(e.clone())).collect())
     }
 }
 
@@ -469,6 +505,91 @@ mod tests {
         }
         assert!(verified("a", &d, &d).is_ok());
         assert!(verified("a", &"c".repeat(64), &d).is_err());
+    }
+
+    #[tokio::test]
+    async fn concurrent_downloads_verify_independently() {
+        use axum::{Router, extract::Path, routing::get};
+        use std::sync::Arc;
+        use tokio::sync::Barrier;
+
+        for corrupt in [false, true] {
+            let mut github = GitHub::new("owner/repo", None).unwrap();
+            let mut assets = HashMap::new();
+            let mut bodies = Vec::new();
+            for binary in Binary::ALL {
+                let name = binary.asset("main");
+                let bytes = binary.package();
+                let digest = format!("{:x}", Sha256::digest(bytes));
+                let checksum = format!("{digest}  {name}");
+                for (key, body) in [
+                    (name.clone(), bytes.to_owned()),
+                    (format!("{name}.sha256"), checksum),
+                ] {
+                    let (_, mut row) = asset(&key, body.len() as u64);
+                    row.id = bodies.len() as u64;
+                    if key == name {
+                        row.digest = Some(format!("sha256:{digest}"));
+                    }
+                    assets.insert(key, row);
+                    bodies.push(body);
+                }
+            }
+            if corrupt {
+                bodies[0].replace_range(..1, "X");
+            }
+            github.assets = Some(assets);
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            github.repository = format!("http://{}", listener.local_addr().unwrap());
+            let timeout = Duration::from_secs(10);
+            github.client = orbit_http::hardened_client(timeout, timeout)
+                .no_proxy()
+                .timeout(timeout)
+                .build()
+                .unwrap();
+            // Only binary requests rendezvous. A sequential client cannot get its first binary.
+            let barrier = Arc::new(Barrier::new(2));
+            let app = Router::new().route(
+                "/releases/assets/{id}",
+                get(move |Path(id): Path<usize>| {
+                    let body = bodies[id].clone();
+                    let barrier = barrier.clone();
+                    async move {
+                        if id == 0 || id == 2 {
+                            barrier.wait().await;
+                        }
+                        body
+                    }
+                }),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            tokio::task::spawn_blocking(move || {
+                let mut results = github.fetch_many(&[
+                    (Binary::Gateway, "main"),
+                    (Binary::Agent, "main"),
+                    (Binary::Gateway, "main"),
+                ]);
+                assert!(results.pop().unwrap().unwrap_err().contains("duplicate"));
+                for (binary, result) in Binary::ALL.into_iter().zip(results) {
+                    if corrupt && binary == Binary::Gateway {
+                        assert!(result.unwrap_err().contains("SHA-256"));
+                    } else {
+                        let fetched = result.unwrap();
+                        assert_eq!(
+                            std::fs::read_to_string(fetched.path).unwrap(),
+                            binary.package()
+                        );
+                        assert_eq!(
+                            fetched.sha256,
+                            format!("{:x}", Sha256::digest(binary.package()))
+                        );
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            server.abort();
+        }
     }
 
     /// Opt-in, against GitHub: `ORBIT_TEST_BUILDS_MAIN=<owner/name>@<commit>` reads that commit's pairs from the

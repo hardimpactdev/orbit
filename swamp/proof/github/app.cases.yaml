@@ -151,7 +151,8 @@ cases:
                   - {path: data.webhook_configured, equals: false}
                   - {path: data.events, equals: null}
                   - {path: data.webhook_events_ok, equals: false}
-                  - {path: data.missing_events, equals: [push, check_suite, check_run, status, release, pull_request]}
+                  - path: data.missing_events
+                    equals: [push, check_suite, check_run, status, release, pull_request, merge_group, pull_request_review, pull_request_review_comment, pull_request_review_thread, issue_comment]
       - act:
           - api:
               method: GET

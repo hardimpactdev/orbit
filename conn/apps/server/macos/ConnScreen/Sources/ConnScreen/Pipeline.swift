@@ -1,15 +1,18 @@
 import CoreMedia
 import CoreVideo
 import Foundation
+import VideoToolbox
 
 /// Where the pipeline's messages and frames go. Called on the pipeline's queue.
 protocol VideoSink: AnyObject {
     func pipelineSend(_ message: HelperMessage)
     /// A complete frame, length prefix included.
     func pipelineSend(_ kind: Connection.Kind, frame: Data)
+    /// A display change starts: input held for the old layout must be released now.
+    func pipelineDisplayWillChange()
 }
 
-/// Captures the main display and encodes it, for one session.
+/// Captures a display and encodes it, for one session.
 ///
 /// Everything runs on `queue`, which is also the SCStream's sample queue. Each configuration
 /// has an epoch and its own encoder. After a (re)configuration the sink gets `config`, then
@@ -17,20 +20,46 @@ protocol VideoSink: AnyObject {
 /// also one forced by `request_keyframe`, comes right after its `avcC`, so a client that lost
 /// the first one can still decode it.
 ///
-/// Capture updates run one at a time. A `configure` that arrives during one waits and only the
-/// newest is applied, so the stream never ends at a size the encoder does not have. If an update
-/// fails, the encoder follows the size the stream still has.
+/// The display is the main one (`fixed`) or the shared virtual display sized to the client's
+/// view (`dynamic`). Display changes and capture updates each run one at a time. A `configure`
+/// that arrives during one only records the request, and the newest is applied when it ends,
+/// so a panel dragged through many sizes ends at the last one without a `config` for each.
+/// Resizing the virtual display keeps its id, so the running stream is only reconfigured;
+/// switching between the main and the virtual display starts a fresh stream on the other one.
+/// If a capture update fails, the encoder follows the size the stream still has.
+///
+/// Input is refused (`acceptsInput`) from the start of a display change until the `config` of
+/// the display in place is out, and the sink releases held input when a change starts. When
+/// video fails for good (no encoder, encoding keeps failing, capture cannot start, restarts
+/// used up), the virtual display is released, so the Mac gets its own display back instead of
+/// mirroring one that nobody sees.
 final class VideoPipeline: @unchecked Sendable {
     static let minForcedKeyFrameGapNanos: UInt64 = 250_000_000
     static let maxCaptureRestarts = 3
+    /// Runtime encode failures in a row after which video counts as failed for good.
+    static let maxConsecutiveEncodeFailures = 5
 
     let queue: DispatchQueue
+    /// Names this pipeline's session to the virtual display controller.
+    let owner: Int
     weak var sink: VideoSink?
 
     // Guarded by `queue`.
     private(set) var epoch: UInt64 = 0
     private var request = StreamRequest.default
-    private var display: MainDisplay?
+    private var display: DisplayGeometry?
+    /// The display in place: the main one, or the virtual one at its size.
+    private var displayApplied: DisplayTarget = .main
+    private var displayID: CGDirectDisplayID = CGMainDisplayID()
+    /// A display change is running on the virtual display controller.
+    private var displayBusy = false
+    /// Whether epoch-bound input may reach the Mac: false from the start of a display change
+    /// until `applyConfiguration` sends the `config` of the display in place.
+    private(set) var acceptsInput = true
+    /// Bumped by each display change, each capture start and `stop`, so a capture restart
+    /// scheduled before any of them does not start a second stream or one on a display that
+    /// is going away.
+    private var restartGeneration = 0
     private var encodedWidth = 0
     private var encodedHeight = 0
     private var active = false
@@ -52,26 +81,43 @@ final class VideoPipeline: @unchecked Sendable {
     private var keyFrameDeferred = false
     private var encodeFailures = 0
 
-    init(queue: DispatchQueue) {
+    init(queue: DispatchQueue, owner: Int) {
         self.queue = queue
+        self.owner = owner
     }
 
     /// Sends the first `config` and starts capture when it is allowed. Without capture the
-    /// `config` still gives the geometry and epoch that input needs.
+    /// `config` still gives the geometry and epoch that input needs. Starts once a virtual
+    /// display that an ended session is releasing is gone, so it never captures that one.
     func start(captureAllowed: Bool) {
         guard !active else { return }
         active = true
         self.captureAllowed = captureAllowed
-        applyConfiguration()
-        if captureAllowed { startCapture() }
+        VirtualDisplayController.shared.whenIdle { [weak self] in
+            guard let self else { return }
+            self.queue.async {
+                guard self.active else { return }
+                self.displayID = CGMainDisplayID()
+                self.applyConfiguration()
+                // A `configure` for the virtual display may have come while waiting: then the
+                // stream starts there, not on the main display first.
+                if captureAllowed, self.request.target == .main { self.startCapture() }
+                self.advanceDisplay()
+            }
+        }
     }
 
-    /// Applies a `configure`: a new epoch, encoder and `config`, then an `avcC` and an IDR.
-    func reconfigure(maxWidth: UInt32?, maxHeight: UInt32?, fps: UInt32?) {
+    /// Applies a `configure`: once its display is in place, a new epoch, encoder and `config`,
+    /// then an `avcC` and an IDR.
+    func reconfigure(_ configure: ConfigureRequest) {
         guard active else { return }
-        request = request.applying(maxWidth: maxWidth, maxHeight: maxHeight, fps: fps)
-        applyConfiguration()
-        pushCaptureConfiguration()
+        request = request.applying(configure)
+        guard display != nil || displayBusy else { return } // `start` applies it.
+        if request.target == displayApplied {
+            settle()
+        } else {
+            advanceDisplay()
+        }
     }
 
     /// Asks for an IDR, at most one each 250 ms; a request inside that gap runs at its end.
@@ -94,10 +140,22 @@ final class VideoPipeline: @unchecked Sendable {
         if let latest { encode(latest) }
     }
 
-    /// Stops capture and drops the encoder, so an idle helper uses no CPU.
+    /// Stops capture, drops the encoder and releases the virtual display, so an idle helper
+    /// uses no CPU and the Mac has its own main display back.
     func stop() {
         guard active else { return }
         active = false
+        restartGeneration += 1
+        stopCapture()
+        encoder?.invalidate()
+        encoder = nil
+        latest = nil
+        // Queued at once, so a session that starts next waits for it (`start`).
+        VirtualDisplayController.shared.release(owner: owner)
+    }
+
+    /// Ends the running stream; its late frames and errors are ignored.
+    private func stopCapture() {
         captureGeneration += 1
         captureRunning = false
         captureUpdating = false
@@ -106,9 +164,86 @@ final class VideoPipeline: @unchecked Sendable {
             Task { await capture.stop() }
         }
         capture = nil
-        encoder?.invalidate()
-        encoder = nil
+    }
+
+    // MARK: Display
+
+    /// Moves to the requested display, one change at a time. When the change ends, a newer
+    /// request runs next; otherwise the stream settles on the display now in place.
+    private func advanceDisplay() {
+        guard active, !displayBusy, display != nil else { return }
+        let target = captureAllowed ? request.target : .main
+        guard target != displayApplied else { return }
+        displayBusy = true
+        restartGeneration += 1
+        // The old display's pixels must never be re-encoded under the new display's epoch,
+        // even when both have the same encoded size.
         latest = nil
+        // Input aimed at the old layout must not land on the new one: release what is held
+        // and refuse more until the new `config` is out.
+        acceptsInput = false
+        sink?.pipelineDisplayWillChange()
+        // Another display needs another stream. A resize of the virtual display keeps its id,
+        // and the running stream follows it with a configuration update.
+        if target.mode != displayApplied.mode { stopCapture() }
+        let started = DispatchTime.now().uptimeNanoseconds
+        switch target {
+        case let .virtual(width, height):
+            VirtualDisplayController.shared.acquire(owner: owner, width: width, height: height) { [weak self] result in
+                guard let self else { return }
+                self.queue.async {
+                    self.displayChanged(to: target, result: result.map(\.displayID), started: started)
+                }
+            }
+        case .main:
+            VirtualDisplayController.shared.release(owner: owner) { [weak self] in
+                guard let self else { return }
+                self.queue.async {
+                    self.displayChanged(to: .main, result: .success(CGMainDisplayID()), started: started)
+                }
+            }
+        }
+    }
+
+    private func displayChanged(
+        to target: DisplayTarget,
+        result: Result<CGDirectDisplayID, VirtualDisplayController.Failure>,
+        started: UInt64
+    ) {
+        displayBusy = false
+        guard active else { return }
+        switch result {
+        case let .success(id):
+            displayApplied = target
+            displayID = id
+            // Frames that arrived during the change may still show the old display.
+            latest = nil
+            let millis = (DispatchTime.now().uptimeNanoseconds &- started) / 1_000_000
+            connLog("display \(id) in place for \(target.mode.rawValue) in \(millis) ms")
+        case let .failure(failure):
+            // Stay on the display in place; asking again for this size would fail the same way.
+            // A newer request that came during the change (such as Fit) still runs next.
+            if request.target == target { request.target = displayApplied }
+            sink?.pipelineSend(.error(code: "virtual_display_failed", message: failure.description))
+        }
+        if (captureAllowed ? request.target : .main) != displayApplied {
+            advanceDisplay()
+        } else {
+            settle()
+        }
+    }
+
+    /// A new epoch on the display in place, and a stream that matches it.
+    private func settle() {
+        guard active, !displayBusy else { return }
+        applyConfiguration()
+        // A failed encoder may have started the move back to the main display.
+        guard captureAllowed, !displayBusy else { return }
+        if capture == nil {
+            startCapture()
+        } else {
+            pushCaptureConfiguration()
+        }
     }
 
     // MARK: Configuration
@@ -122,18 +257,20 @@ final class VideoPipeline: @unchecked Sendable {
             logicalHeight: UInt32(clamping: display.logicalHeight),
             encodedWidth: UInt32(clamping: encodedWidth),
             encodedHeight: UInt32(clamping: encodedHeight),
-            scale: display.scale
+            scale: display.scale,
+            mode: displayApplied.mode
         )
     }
 
     /// A new epoch and encoder at the requested size, or at `size` when the stream is stuck at
     /// another one.
     private func applyConfiguration(size forced: (width: Int, height: Int)? = nil) {
-        guard let display = MainDisplay.current() else {
-            sink?.pipelineSend(.error(code: "no_display", message: "no main display"))
+        guard let display = DisplayGeometry.of(displayID) ?? DisplayGeometry.main() else {
+            sink?.pipelineSend(.error(code: "no_display", message: "no display to capture"))
             return
         }
         self.display = display
+        displayID = display.id
         let size = forced ?? request.encodedSize(for: display)
         if size.width != encodedWidth || size.height != encodedHeight {
             latest = nil
@@ -145,6 +282,7 @@ final class VideoPipeline: @unchecked Sendable {
 
         encoder?.invalidate()
         encoder = nil
+        var encoderFailed = false
         if captureAllowed {
             let next = H264Encoder(width: size.width, height: size.height, fps: request.fps) { [weak self] output in
                 guard let self else { return }
@@ -158,15 +296,30 @@ final class VideoPipeline: @unchecked Sendable {
             } else {
                 connLog("could not create the H.264 encoder (OSStatus \(status))")
                 sink?.pipelineSend(.error(code: "encoder_failed", message: "could not create the H.264 encoder (OSStatus \(status))"))
+                encoderFailed = true
             }
         }
         forceKeyFrame = true
         awaitingKeyFrame = true
         if let config = currentConfig {
-            connLog("epoch \(epochNow): \(encodedWidth)x\(encodedHeight) at \(request.fps) fps")
+            connLog("epoch \(epochNow): \(displayApplied.mode.rawValue) display \(display.id) "
+                + "\(display.logicalWidth)x\(display.logicalHeight) pt, encoded \(encodedWidth)x\(encodedHeight) at \(request.fps) fps")
             sink?.pipelineSend(.config(config))
+            // Input for this epoch maps to this display; during a change it waits for the next.
+            acceptsInput = !displayBusy
         }
         if let latest { encode(latest) }
+        if encoderFailed { releaseVirtualDisplayAfterFailure() }
+    }
+
+    /// Video failed for good: move back to the main display rather than leave the Mac's
+    /// desktop on a virtual display with no video. A later `configure` may ask for it again.
+    private func releaseVirtualDisplayAfterFailure() {
+        guard request.target != .main || displayApplied != .main else { return }
+        connLog("video failed on the virtual display; releasing it")
+        request.target = .main
+        // During a change, `displayChanged` moves on to the main display when it ends.
+        advanceDisplay()
     }
 
     // MARK: Capture
@@ -174,6 +327,8 @@ final class VideoPipeline: @unchecked Sendable {
     private func startCapture() {
         guard active, let display else { return }
         captureGeneration += 1
+        // A restart timer of an earlier stream must not replace this one.
+        restartGeneration += 1
         captureUpdating = false
         captureApplied = nil
         let generation = captureGeneration
@@ -211,6 +366,7 @@ final class VideoPipeline: @unchecked Sendable {
                     self.capture = nil
                     connLog("capture failed: \(message)")
                     self.sink?.pipelineSend(.error(code: "capture_failed", message: message))
+                    self.releaseVirtualDisplayAfterFailure()
                 }
             }
         }
@@ -264,10 +420,18 @@ final class VideoPipeline: @unchecked Sendable {
         capture = nil
         connLog("capture stopped: \(reason)")
         sink?.pipelineSend(.error(code: "capture_stopped", message: reason))
-        guard captureRestarts < Self.maxCaptureRestarts else { return }
+        guard captureRestarts < Self.maxCaptureRestarts else {
+            releaseVirtualDisplayAfterFailure()
+            return
+        }
         captureRestarts += 1
+        let scheduled = restartGeneration
         queue.asyncAfter(deadline: .now() + .seconds(2)) { [weak self] in
-            guard let self, self.active, self.capture == nil else { return }
+            // A display change or stop since then owns the next start: `settle` starts capture
+            // once the display is in place.
+            guard let self, self.active, !self.displayBusy, self.capture == nil,
+                  self.restartGeneration == scheduled
+            else { return }
             self.startCapture()
         }
     }
@@ -325,23 +489,31 @@ final class VideoPipeline: @unchecked Sendable {
                 guard let avcFrame = Framing.frame(.avcConfig, payload: record) else { return }
                 sink?.pipelineSend(.avcConfig, frame: avcFrame)
                 awaitingKeyFrame = false
+                encodeFailures = 0
                 sink?.pipelineSend(.keyFrame, frame: frame.frame)
             } else {
                 guard !awaitingKeyFrame else {
                     forceKeyFrame = true
                     return
                 }
+                encodeFailures = 0
                 sink?.pipelineSend(.deltaFrame, frame: frame.frame)
             }
         }
     }
 
-    /// Logs and reports the first few failures of an encoder, not every frame's.
+    /// Logs and reports the first few failures in a row, not every frame's. Failures that go
+    /// on, or a session VideoToolbox has invalidated, end video on the virtual display: the
+    /// main display then gets a fresh encoder.
     private func noteEncodeFailure(_ status: OSStatus?) {
         encodeFailures += 1
-        guard encodeFailures <= 3 else { return }
-        let detail = status.map { "OSStatus \($0)" } ?? "no SPS and PPS in the IDR's format"
-        connLog("encoding failed: \(detail)")
-        sink?.pipelineSend(.error(code: "encode_failed", message: "encoding failed: \(detail)"))
+        if encodeFailures <= 3 {
+            let detail = status.map { "OSStatus \($0)" } ?? "no SPS and PPS in the IDR's format"
+            connLog("encoding failed: \(detail)")
+            sink?.pipelineSend(.error(code: "encode_failed", message: "encoding failed: \(detail)"))
+        }
+        if encodeFailures >= Self.maxConsecutiveEncodeFailures || status == OSStatus(kVTInvalidSessionErr) {
+            releaseVirtualDisplayAfterFailure()
+        }
     }
 }

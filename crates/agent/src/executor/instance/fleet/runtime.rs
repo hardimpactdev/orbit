@@ -120,11 +120,27 @@ pub struct Identity {
 pub(super) const IDENTITY: &str = r#"rt=/opt/orbit-runtime/current
 echo "system $(systemctl is-system-running 2>/dev/null)"
 echo "runtime_id $(readlink "$rt")"
-for f in orbit-gateway nats-server; do echo "current_$f $(sha256sum "$rt/bin/$f" 2>/dev/null | cut -d' ' -f1)"; done
 for u in orbit-gateway nats-server; do
+  disk=$rt/bin/$u
+  # Hash the same open file whose inode we compare, even across a rename.
+  key= digest=
+  {
+    key=$(stat -Lc '%d:%i' /proc/self/fd/3) || key=
+    digest=$(sha256sum <&3 | cut -d' ' -f1)
+  } 2>/dev/null 3< "$disk"
+  echo "current_$u $digest"
   echo "state_$u $(systemctl show --value -p ActiveState "$u.service" 2>/dev/null)"
   pid=$(systemctl show --value -p MainPID "$u.service" 2>/dev/null)
-  [ "${pid:-0}" -gt 0 ] && echo "running_$u $(sha256sum "/proc/$pid/exe" 2>/dev/null | cut -d' ' -f1)"
+  [ "${pid:-0}" -gt 0 ] || continue
+  exe=/proc/$pid/exe
+  if [ -n "$key" ] && [ -n "$digest" ] &&
+     link=$(readlink "$exe") && [ "$link" = "${link% (deleted)}" ] &&
+     live=$(stat -Lc '%d:%i' "$exe" 2>/dev/null) && [ "$live" = "$key" ] &&
+     current=$(stat -Lc '%d:%i' "$disk" 2>/dev/null) && [ "$current" = "$key" ]; then
+    echo "running_$u $digest"
+  else
+    echo "running_$u $(sha256sum "$exe" 2>/dev/null | cut -d' ' -f1)"
+  fi
 done
 echo "agent $(sha256sum /opt/orbit-agent/current/bin/orbit-agent 2>/dev/null | cut -d' ' -f1)"
 true
@@ -275,7 +291,12 @@ pub(super) fn ensure(
             notes,
         ));
     }
-    let target = release_digests(sh);
+    // VERSION and interrupted publishes take precedence over the planner.
+    let digests = std::cell::OnceCell::new();
+    if found.pending.is_some() || (consistent && found.version == Some(commit)) {
+        digests.get_or_init(|| release_digests(sh));
+    }
+    let target = digests.get().and_then(Option::as_ref);
     // A publish of this commit that completed but was never proved (a later check failed): the guest holds and runs
     // exactly the pending binaries, so it stays, under the sources the publish used.
     if consistent
@@ -292,7 +313,7 @@ pub(super) fn ensure(
         ));
     }
     if consistent && found.version == Some(commit) {
-        if target.as_ref() == Some(&(id.gateway.clone(), id.agent.clone())) {
+        if target == Some(&(id.gateway.clone(), id.agent.clone())) {
             let v = Built::Version {
                 commit: commit.to_owned(),
             };
@@ -305,7 +326,7 @@ pub(super) fn ensure(
     }
     // An unfinished publish of this commit whose binaries are still in place: publish them again.
     if let Some(p) = found.pending.filter(|p| p.commit == commit)
-        && target.as_ref() == Some(&(p.gateway_sha256.clone(), p.agent_sha256.clone()))
+        && target == Some(&(p.gateway_sha256.clone(), p.agent_sha256.clone()))
     {
         notes.push("an unfinished publish of the commit runs again".into());
         return publish(sh, budget, pending_path, p, notes);
@@ -345,6 +366,7 @@ pub(super) fn ensure(
         }
     }
 
+    let target = digests.get_or_init(|| release_digests(sh));
     let build = Built::Build {
         commit: commit.to_owned(),
     };
@@ -352,6 +374,7 @@ pub(super) fn ensure(
     // Which binaries still need the local build: a reused or published one does not, whatever its recorded source.
     let mut needs_build = [true, true];
     let mut fetched: Vec<Binary> = Vec::new();
+    let mut candidates = Vec::new();
     let mut chain = None;
     if eligible && origin.releases.is_none() {
         notes.push(format!("the repository has no {}", published::TAG));
@@ -388,7 +411,20 @@ pub(super) fn ensure(
             commit,
             chain.as_deref(),
         ) {
-            Ok(from) => match install_check(sh, releases, binary, &from, staging) {
+            Ok(from) => candidates.push((i, binary, from)),
+            Err(e) => notes.push(format!("{}: {e}", binary.package())),
+        }
+    }
+    if !candidates.is_empty()
+        && let Some(releases) = origin.releases
+    {
+        let requests: Vec<_> = candidates
+            .iter()
+            .map(|(_, binary, from)| (*binary, from.as_str()))
+            .collect();
+        let results = releases.fetch_many(&requests);
+        for ((i, binary, from), result) in candidates.into_iter().zip(results) {
+            match result.and_then(|f| install_check(sh, f, binary, &from, staging)) {
                 Ok(f) => {
                     sources[i] = Built::Published {
                         commit: from,
@@ -398,8 +434,7 @@ pub(super) fn ensure(
                     fetched.push(binary);
                 }
                 Err(e) => notes.push(format!("{}: {e}", binary.package())),
-            },
-            Err(e) => notes.push(format!("{}: {e}", binary.package())),
+            }
         }
     }
     // The local build of whatever has no other source, before the published binaries go in beside it.
@@ -448,7 +483,8 @@ fn publish(
 ) -> Result<Runtime, ActionError> {
     tool(sh, RUNTIME_REFRESH, "runtime")?;
     let text = serde_json::to_string(&pending).map_err(|e| unhealthy("runtime", e))?;
-    super::write(sh, pending_path, &text).map_err(|e| unhealthy("runtime", e))?;
+    sh.outer(30, &["sh", "-c", super::PERSIST, "sh", pending_path, &text])
+        .map_err(|e| unhealthy("runtime", e))?;
     let secs = budget.secs(sh, budget::REFRESH, "runtime")?;
     sh.outer(secs, &[RUNTIME_REFRESH])
         .map_err(|e| unhealthy("runtime", e))?;
@@ -622,16 +658,14 @@ fn staged(staging: &str, binary: Binary, from: &str) -> String {
     format!("{staging}/{}", binary.asset(from))
 }
 
-/// Downloads `binary` of `from`, pushes it into the container's staging folder and checks it there, before any build
-/// runs: a pair that fails here is built instead.
+/// Stage and check a verified download before any local build runs.
 fn install_check(
     sh: &mut impl Inside,
-    releases: &mut dyn Releases,
+    fetched: published::Fetched,
     binary: Binary,
     from: &str,
     staging: &str,
 ) -> Result<published::Fetched, String> {
-    let fetched = releases.fetch(binary, from)?;
     sh.outer(30, &["install", "-d", "-m", "0700", "--", staging])?;
     let path = staged(staging, binary, from);
     sh.push(&fetched.path, &path)?;
@@ -698,4 +732,148 @@ fn install(sh: &mut impl Inside, binary: Binary) -> Result<(), String> {
         ],
     )
     .map(drop)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use published::Fetched;
+    use std::time::{Duration, Instant};
+
+    const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    struct Builds {
+        fail_gateway: bool,
+        batches: usize,
+    }
+
+    impl Releases for Builds {
+        fn has(&mut self, _: Binary, _: &str) -> Result<bool, String> {
+            Ok(true)
+        }
+
+        fn fetch(&mut self, _: Binary, _: &str) -> Result<Fetched, String> {
+            panic!("expected a batch")
+        }
+
+        fn fetch_many(&mut self, requests: &[(Binary, &str)]) -> Vec<Result<Fetched, String>> {
+            self.batches += 1;
+            assert_eq!(requests, Binary::ALL.map(|b| (b, COMMIT)));
+            requests
+                .iter()
+                .map(|&(binary, from)| {
+                    if self.fail_gateway && binary == Binary::Gateway {
+                        return Err("bad checksum".into());
+                    }
+                    Ok(Fetched {
+                        path: binary.asset(from).into(),
+                        sha256: "b".repeat(64),
+                    })
+                })
+                .collect()
+        }
+    }
+
+    #[derive(Default)]
+    struct Container {
+        pushed: Vec<String>,
+        installed: Vec<String>,
+        builds: Vec<String>,
+    }
+
+    impl Inside for Container {
+        fn guests(&mut self, _: &[&str]) -> Result<Vec<Option<String>>, String> {
+            unreachable!()
+        }
+        fn set_running(&mut self, _: &str, _: bool) -> Result<(), String> {
+            unreachable!()
+        }
+        fn in_guest(&mut self, _: &str, _: u64, _: &[&str]) -> Result<String, String> {
+            unreachable!()
+        }
+        fn pause(&mut self, _: Duration) {
+            unreachable!()
+        }
+
+        fn push(&mut self, _: &std::path::Path, path: &str) -> Result<(), String> {
+            self.pushed.push(path.into());
+            Ok(())
+        }
+
+        fn outer(&mut self, _: u64, args: &[&str]) -> Result<String, String> {
+            match args {
+                ["uname", "-m"] => return Ok(ARCH.into()),
+                ["sha256sum", ..] => return Ok(format!("{}\n{}", "b".repeat(64), "b".repeat(64))),
+                ["su", .., cmd] if cmd.contains("git rev-list") => return Ok(COMMIT.into()),
+                ["su", .., cmd] if cmd.contains("cargo build") => self.builds.push(cmd.to_string()),
+                ["mv", .., dest] => self.installed.push(dest.to_string()),
+                _ => {}
+            }
+            Ok(String::new())
+        }
+    }
+
+    #[test]
+    fn batches_both_candidates_and_builds_only_a_failed_download() {
+        for fail_gateway in [false, true] {
+            let mut releases = Builds {
+                fail_gateway,
+                batches: 0,
+            };
+            let mut sh = Container::default();
+            let runtime = ensure(
+                &mut sh,
+                &Budget(Instant::now() + Duration::from_secs(600)),
+                COMMIT,
+                Found {
+                    version: None,
+                    identity: &Identity::default(),
+                    record: None,
+                    pending: None,
+                },
+                Origin {
+                    on_main: Box::new(|_| true),
+                    releases: Some(&mut releases),
+                },
+                "/stage",
+                "/pending",
+            )
+            .unwrap();
+            assert_eq!(releases.batches, 1);
+            let successful = &Binary::ALL[usize::from(fail_gateway)..];
+            assert_eq!(
+                sh.pushed,
+                successful
+                    .iter()
+                    .map(|&b| staged("/stage", b, COMMIT))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                sh.installed,
+                successful
+                    .iter()
+                    .map(|b| format!("{RELEASE}/{}", b.package()))
+                    .collect::<Vec<_>>()
+            );
+            assert!(matches!(runtime.agent, Built::Published { .. }));
+            if fail_gateway {
+                assert!(matches!(runtime.gateway, Built::Build { .. }));
+                assert!(
+                    runtime
+                        .notes
+                        .iter()
+                        .any(|n| n == "orbit-gateway: bad checksum")
+                );
+                assert_eq!(
+                    sh.builds,
+                    [format!(
+                        "cd {WORKSPACE} && nice -n 10 cargo build --locked --release -p orbit-gateway"
+                    )]
+                );
+            } else {
+                assert!(matches!(runtime.gateway, Built::Published { .. }));
+                assert!(sh.builds.is_empty());
+            }
+        }
+    }
 }

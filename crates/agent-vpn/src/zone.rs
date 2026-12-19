@@ -1,6 +1,6 @@
 //! The private DNS zone the hub answers: [`Zone`] and its lookup are `orbit-vpn-zone`'s, the one shape the Gateway
-//! builds (`orbit-gateway-core`'s `vpn_zone`) and this agent validates, saves and serves (see [`super::dns`]). The
-//! lookup order and the changes from Orbit are documented there.
+//! builds (`orbit-gateway-core`'s `vpn_zone`), this agent validates, saves and verifies (see [`super::dns`]), and
+//! `orbit-dns.service` serves. The lookup order and the changes from Orbit are documented with the type.
 
 pub use orbit_vpn_zone::{Answer, Zone};
 

@@ -123,7 +123,7 @@ shutdown. Follow it byte for byte where a provider can see it.
 tools/check.sh                                   # every check that needs no model or TypeScript
 CONN_T3_CHECKOUT="$(tools/t3-checkout.sh --install)" && export CONN_T3_CHECKOUT
 tools/audit.sh                                   # optional upstream provider comparisons
-cargo run -p conn-server -- serve --state-dir /tmp/conn-state --project <dir>   # sealed; CONN_UNSEALED=1 for a real login
+cargo run -p conn-server -- --state-dir /tmp/conn-state <dir>   # sealed; <dir> is a project; CONN_UNSEALED=1 for a real login
 (cd helpers/sdk-host && npm ci)                  # once, so Claude can run from a checkout
 crates/conn-provider-claude/tools/conformance/run.sh
 ```

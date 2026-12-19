@@ -425,6 +425,8 @@ pub(crate) struct ConnApp {
     /// App-owned Orbit Tasks client & shared NATS follower (`EVENTS` + `PROFILE_NOTICES`),
     /// independent of whether the Tasks panel is mounted.
     orbit_tasks: std::sync::Arc<crate::orbit_tasks::OrbitTasksRuntime>,
+    /// Orbit task previews being opened in a Browser tab.
+    task_previews: preview::TaskPreviews,
     right_panel_add_menu_open: bool,
     right_panel_maximized: bool,
     /// The terminal drawer under the chat is open, and its height.
@@ -1197,6 +1199,7 @@ impl ConnApp {
             primary_confirmed: false,
             offline_demo,
             orbit_tasks,
+            task_previews: preview::TaskPreviews::default(),
             right_panel_add_menu_open: false,
             right_panel_maximized: false,
             terminal_drawer_open: false,

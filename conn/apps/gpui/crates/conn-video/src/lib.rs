@@ -3,8 +3,10 @@
 //! - [`VideoToolboxDecoder`]: hardware H.264 decoding of 4-byte length-prefixed AVCC access
 //!   units into BGRA [`DecodedFrame`]s, through macOS VideoToolbox. The only `unsafe` FFI of
 //!   the Device surface lives here. Off macOS it is a stub that reports itself unsupported.
-//! - [`DecodedFrameSlot`]: the newest decoded frame, handed from a decode thread to the UI;
-//!   a newer frame replaces one the UI has not taken yet.
+//!   [`VideoToolboxDecoder::new_surface`] decodes into `420f` `IOSurface` [`SurfaceFrame`]s
+//!   instead, which GPUI's `Window::paint_surface` draws with no copy (the Mac screen view).
+//! - [`DecodedFrameSlot`] and [`SurfaceFrameSlot`]: the newest decoded frame, handed from a
+//!   decode thread to the UI; a newer frame replaces one the UI has not taken yet.
 //! - [`fit`]: `object-fit: contain` geometry, and mapping a window point to normalized
 //!   `0.0..=1.0` coordinates inside the fitted frame.
 //!
@@ -12,6 +14,7 @@
 
 mod frame;
 mod h264;
+mod surface;
 
 pub mod fit;
 
@@ -21,3 +24,11 @@ pub use self::h264::{
     K_VT_VIDEO_DECODER_MALFUNCTION_ERR, K_VT_VIDEO_DECODER_REFERENCE_MISSING_ERR,
     VideoToolboxDecoder, rotate_bgra,
 };
+pub use self::surface::{
+    PIXEL_FORMAT_420F, SurfaceFrame, SurfaceFrameSlot, bt601_full_range_to_rgb,
+};
+/// The types `SurfaceFrame::pixel_buffer` returns, as GPUI's `Window::paint_surface` takes them.
+#[cfg(target_os = "macos")]
+pub use objc2_core_foundation::CFRetained;
+#[cfg(target_os = "macos")]
+pub use objc2_core_video::CVPixelBuffer;

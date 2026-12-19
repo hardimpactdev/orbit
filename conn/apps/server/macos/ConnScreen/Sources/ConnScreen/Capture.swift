@@ -4,8 +4,8 @@ import CoreVideo
 import Foundation
 import ScreenCaptureKit
 
-/// The main display's geometry.
-struct MainDisplay {
+/// A display's geometry: the main display's, or the virtual display's in the dynamic mode.
+struct DisplayGeometry {
     let id: CGDirectDisplayID
     /// Size in points.
     let logicalWidth: Int
@@ -18,8 +18,11 @@ struct MainDisplay {
         logicalWidth > 0 ? Float(pixelWidth) / Float(logicalWidth) : 1
     }
 
-    static func current() -> MainDisplay? {
-        let id = CGMainDisplayID()
+    static func main() -> DisplayGeometry? {
+        of(CGMainDisplayID())
+    }
+
+    static func of(_ id: CGDirectDisplayID) -> DisplayGeometry? {
         let bounds = CGDisplayBounds(id)
         let logicalWidth = Int(bounds.width.rounded())
         let logicalHeight = Int(bounds.height.rounded())
@@ -34,7 +37,7 @@ struct MainDisplay {
             pixelWidth = logicalWidth
             pixelHeight = logicalHeight
         }
-        return MainDisplay(
+        return DisplayGeometry(
             id: id,
             logicalWidth: logicalWidth,
             logicalHeight: logicalHeight,
@@ -55,23 +58,61 @@ struct MainDisplay {
     }
 }
 
-/// The requested stream bounds and rate, clamped to what the helper serves.
+/// Which display a request captures.
+enum DisplayTarget: Equatable {
+    /// The Mac's own main display.
+    case main
+    /// The virtual display at this size in points, at 2x.
+    case virtual(width: Int, height: Int)
+
+    var mode: DisplayMode {
+        switch self {
+        case .main: return .fixed
+        case .virtual: return .dynamic
+        }
+    }
+}
+
+/// The requested display, stream bounds and rate, clamped to what the helper serves.
 struct StreamRequest: Equatable {
-    static let widthRange = 320...2880
-    static let heightRange = 200...1800
+    /// Up to the virtual display's largest 2x size.
+    static let widthRange = 320...3840
+    static let heightRange = 200...3000
     static let fpsRange = 1...60
-    static let `default` = StreamRequest(maxWidth: 1440, maxHeight: 900, fps: 30)
+    /// The largest encoded frame: H.264 level 5.2's 36,864 macroblocks. A larger display is
+    /// encoded scaled down to fit, rather than not at all.
+    static let maxEncodedPixels = 36_864 * 256
+    /// The main display at its full pixel size (2x on a Retina display), 30 fps.
+    static let `default` = StreamRequest(
+        maxWidth: widthRange.upperBound,
+        maxHeight: heightRange.upperBound,
+        fps: 30,
+        target: .main
+    )
 
     var maxWidth: Int
     var maxHeight: Int
     var fps: Int
+    var target: DisplayTarget
 
-    /// Applies a `configure`: absent fields keep their value, present ones are clamped.
-    func applying(maxWidth newWidth: UInt32?, maxHeight newHeight: UInt32?, fps newFPS: UInt32?) -> StreamRequest {
+    /// Applies a `configure`: absent fields keep their value, present ones are clamped. A
+    /// `dynamic` request without both view sides keeps the current target.
+    func applying(_ configure: ConfigureRequest) -> StreamRequest {
         var next = self
-        if let newWidth { next.maxWidth = Self.clamp(newWidth, to: Self.widthRange) }
-        if let newHeight { next.maxHeight = Self.clamp(newHeight, to: Self.heightRange) }
-        if let newFPS { next.fps = Self.clamp(newFPS, to: Self.fpsRange) }
+        if let newWidth = configure.maxWidth { next.maxWidth = Self.clamp(newWidth, to: Self.widthRange) }
+        if let newHeight = configure.maxHeight { next.maxHeight = Self.clamp(newHeight, to: Self.heightRange) }
+        if let newFPS = configure.fps { next.fps = Self.clamp(newFPS, to: Self.fpsRange) }
+        switch configure.mode {
+        case .fixed:
+            next.target = .main
+        case .dynamic:
+            if let width = configure.logicalWidth, let height = configure.logicalHeight {
+                let size = VirtualDisplayController.clamp(width: width, height: height)
+                next.target = .virtual(width: size.width, height: size.height)
+            }
+        case nil:
+            break
+        }
         return next
     }
 
@@ -80,8 +121,8 @@ struct StreamRequest: Equatable {
     }
 
     /// The encoded size: the display's aspect ratio inside the request, never above the
-    /// display's pixel size, in even numbers.
-    func encodedSize(for display: MainDisplay) -> (width: Int, height: Int) {
+    /// display's pixel size nor `maxEncodedPixels`, in even numbers.
+    func encodedSize(for display: DisplayGeometry) -> (width: Int, height: Int) {
         let aspect = Double(display.logicalWidth) / Double(display.logicalHeight)
         let boundW = Double(min(maxWidth, max(display.pixelWidth, 2)))
         let boundH = Double(min(maxHeight, max(display.pixelHeight, 2)))
@@ -91,12 +132,18 @@ struct StreamRequest: Equatable {
             height = boundH
             width = height * aspect
         }
+        let area = width * height
+        if area > Double(Self.maxEncodedPixels) {
+            let shrink = (Double(Self.maxEncodedPixels) / area).squareRoot()
+            width *= shrink
+            height *= shrink
+        }
         func even(_ value: Double) -> Int { max(2, Int((value / 2).rounded(.down)) * 2) }
         return (even(width), even(height))
     }
 }
 
-/// An SCStream of the main display. Frames arrive on the queue given to `start`.
+/// An SCStream of one display. Frames arrive on the queue given to `start`.
 final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let onFrame: (CVPixelBuffer) -> Void
     private let onStop: (String) -> Void
@@ -112,12 +159,20 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         self.onStop = onStop
     }
 
+    /// Full-range 4:2:0 (`420f`) with BT.601 coefficients in sRGB: the encoder tags the stream
+    /// the same way, and the client's decoder hands the planes to its renderer unconverted,
+    /// which applies exactly this matrix.
     static func configuration(width: Int, height: Int, fps: Int) -> SCStreamConfiguration {
         let config = SCStreamConfiguration()
         config.width = width
         config.height = height
         config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
-        config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+        // The same string as `kCGDisplayStreamYCbCrMatrix_ITU_R_601_4`, without the deprecated
+        // CGDisplayStream API.
+        config.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_601_4
+        config.colorSpaceName = CGColorSpace.sRGB
+        config.scalesToFit = true
         config.showsCursor = true
         config.queueDepth = 5
         return config
@@ -126,10 +181,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     /// Starts capturing the display `displayID`. Throws `CaptureError.stopped` when `stop`
     /// ran while the stream was starting; the stream is stopped again then.
     func start(displayID: CGDirectDisplayID, configuration: SCStreamConfiguration, queue: DispatchQueue) async throws {
-        let content = try await SCShareableContent.current
-        guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
-            throw CaptureError.displayNotFound
-        }
+        let display = try await Self.shareableDisplay(displayID)
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
         try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
@@ -143,6 +195,19 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
             try? await stream.stopCapture()
             throw CaptureError.stopped
         }
+    }
+
+    /// The display as ScreenCaptureKit lists it. A display that was just created can take a
+    /// moment to be listed, so this asks again for up to a second.
+    private static func shareableDisplay(_ displayID: CGDirectDisplayID) async throws -> SCDisplay {
+        for attempt in 0..<20 {
+            let content = try await SCShareableContent.current
+            if let display = content.displays.first(where: { $0.displayID == displayID }) {
+                return display
+            }
+            if attempt < 19 { try await Task.sleep(nanoseconds: 50_000_000) }
+        }
+        throw CaptureError.displayNotFound(displayID)
     }
 
     func update(_ configuration: SCStreamConfiguration) async throws {
@@ -198,12 +263,12 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
 }
 
 enum CaptureError: Error, CustomStringConvertible {
-    case displayNotFound
+    case displayNotFound(CGDirectDisplayID)
     case stopped
 
     var description: String {
         switch self {
-        case .displayNotFound: return "the main display is not in the shareable content"
+        case let .displayNotFound(id): return "display \(id) is not in the shareable content"
         case .stopped: return "capture was stopped while it started"
         }
     }

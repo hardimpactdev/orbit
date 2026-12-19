@@ -613,7 +613,7 @@ impl WaitFor {
 
 /// Resolves a platform rollout pin, additionally cross-checking the verified retained signed
 /// executable digest for `Platform::DarwinArm64` so fleet rollout never confuses tarball and
-/// binary digests.
+/// binary digests, and carrying the unsigned signing-input digest its signing Operation bound.
 async fn resolve_rollout_pin(
     gateway: &AppState,
     release: &super::Service,
@@ -679,10 +679,13 @@ async fn resolve_rollout_pin(
                     "The retained signed macOS agent digests failed consistency verification.",
                 ));
             }
-            Ok(fleet::ResolvedPin::darwin(
-                pin,
-                retained.binary_sha256().as_str().to_owned(),
-            ))
+            // The signing provenance binds the promoted unsigned signing input to this signed
+            // archive; the rollout compares it with the promoted entry, never the archive digest.
+            let signing_input = agent_assets::retained_signing_input_sha256(&retained).await?;
+            Ok(
+                fleet::ResolvedPin::darwin(pin, retained.binary_sha256().as_str().to_owned())
+                    .with_signing_input(signing_input),
+            )
         }
     }
 }
@@ -1565,7 +1568,10 @@ where
     if !gate.open().await? {
         return Ok(Work::Idle);
     }
-    let polar_outcome = match reconcile_polar(agent_sha.clone(), gate.signing()).await {
+    // macOS signing and Polar wait on the macOS Technician target, which under a promotion is the
+    // promoted `technician-darwin-arm64` entry rather than the Linux one.
+    let macos_agent_sha = rollout.darwin_sha.clone().or(agent_sha);
+    let polar_outcome = match reconcile_polar(macos_agent_sha.clone(), gate.signing()).await {
         Ok(outcome) => outcome,
         Err(error) => {
             tracing::warn!(%error, "could not reconcile automated Polar delivery");
@@ -1581,7 +1587,7 @@ where
     if !gate.open().await? {
         return Ok(Work::Idle);
     }
-    let signing_work = match reconcile_signing(agent_sha, gate.signing()).await? {
+    let signing_work = match reconcile_signing(macos_agent_sha, gate.signing()).await? {
         macos_auto::ReconcileOutcome::Idle => Work::Idle,
         macos_auto::ReconcileOutcome::RecheckFleet => Work::Recheck,
         macos_auto::ReconcileOutcome::WaitForMiniNode => Work::Busy(vec![SIGNING_HOST.into()]),

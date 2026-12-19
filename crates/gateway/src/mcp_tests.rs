@@ -178,11 +178,18 @@ async fn node_doctor_surfaces_time_and_dns_observations_without_failing_missing_
     assert_eq!(doctor_legacy["data"]["health"], "healthy");
     assert_eq!(doctor_legacy["data"]["time"], Value::Null);
     assert_eq!(doctor_legacy["data"]["dns"], Value::Null);
-    // An older Technician reports no WireGuard or broker observation: unknown, never failing.
-    for signal in ["wireguard", "broker"] {
-        assert_eq!(doctor_legacy["data"][signal]["status"], "unknown");
-        assert_eq!(doctor_legacy["data"][signal]["reason"], "not_reported");
+    // An older Technician reports no WireGuard, broker or DNS probe observation: unknown, never failing.
+    for signal in [
+        &doctor_legacy["data"]["wireguard"],
+        &doctor_legacy["data"]["broker"],
+        &doctor_legacy["data"]["dns_resolution"]["private"],
+        &doctor_legacy["data"]["dns_resolution"]["public"],
+        &doctor_legacy["data"]["private_route"],
+    ] {
+        assert_eq!(signal["status"], "unknown", "{doctor_legacy}");
+        assert_eq!(signal["reason"], "not_reported", "{doctor_legacy}");
     }
+    assert_eq!(doctor_legacy["data"]["private_route"]["verified"], false);
 
     // Fresh time + dns observations appear identically over HTTP and MCP, and sub-threshold
     // offset jitter does not trigger node.updated change signals.
@@ -233,10 +240,23 @@ async fn node_doctor_surfaces_time_and_dns_observations_without_failing_missing_
         "target": "nats://node:SUAsekretseed@10.6.0.1:4222/x?token=sekret",
         "observed_at": stamp
     });
+    // Private DNS answers the serving host; public DNS failed on its own.
+    let dns_resolution = json!({
+        "private": {
+            "source": "peer_link", "resolver": "10.44.0.2:53", "name": "gateway.orbit",
+            "outcome": "resolved", "addresses": [SERVING_IP.to_string()],
+            "observed_at": stamp
+        },
+        "public": {
+            "source": "host_resolver", "resolver": "127.0.0.53:53", "name": "example.com",
+            "outcome": "serv_fail", "observed_at": stamp
+        }
+    });
     let report: NodeState = serde_json::from_value(json!({
         "node": "beast", "observed_at": now, "roles": {}, "tools": {}, "settings": "",
         "role_settings": orbit_proto::RoleSettings::default().digest(),
         "time": time, "dns": dns, "wireguard": wireguard, "broker": broker,
+        "dns_resolution": dns_resolution,
         "reboot_required": false
     }))
     .unwrap();
@@ -277,6 +297,26 @@ async fn node_doctor_surfaces_time_and_dns_observations_without_failing_missing_
     assert_eq!(http["data"]["broker"]["reason"], "disconnected");
     assert_eq!(http["data"]["broker"]["target"], "nats://10.6.0.1:4222");
     assert!(!http.to_string().contains("sekret"), "{http}");
+    // Broker, private DNS, public DNS and the private route read apart.
+    assert_eq!(http["data"]["dns_resolution"]["private"]["status"], "ok");
+    assert_eq!(
+        http["data"]["dns_resolution"]["private"]["resolver"],
+        "10.44.0.2:53"
+    );
+    assert_eq!(
+        http["data"]["dns_resolution"]["public"]["status"],
+        "failing"
+    );
+    assert_eq!(
+        http["data"]["dns_resolution"]["public"]["reason"],
+        "resolution_failed"
+    );
+    assert_eq!(http["data"]["private_route"]["status"], "ok");
+    assert_eq!(http["data"]["private_route"]["verified"], true);
+    assert_eq!(
+        http["data"]["private_route"]["intended"],
+        SERVING_IP.to_string()
+    );
     assert!(
         http["data"]["drift"]["items"]
             .as_array()
@@ -295,10 +335,17 @@ async fn node_doctor_surfaces_time_and_dns_observations_without_failing_missing_
     assert_eq!(stale["data"]["time"], Value::Null);
     assert_eq!(stale["data"]["dns"], Value::Null);
     // A stale report alone never reads as a broker failure: the disconnect it held is now unknown.
-    for signal in ["wireguard", "broker"] {
-        assert_eq!(stale["data"][signal]["status"], "unknown", "{stale}");
-        assert_eq!(stale["data"][signal]["reason"], "no_report", "{stale}");
+    for signal in [
+        &stale["data"]["wireguard"],
+        &stale["data"]["broker"],
+        &stale["data"]["dns_resolution"]["private"],
+        &stale["data"]["dns_resolution"]["public"],
+        &stale["data"]["private_route"],
+    ] {
+        assert_eq!(signal["status"], "unknown", "{stale}");
+        assert_eq!(signal["reason"], "no_report", "{stale}");
     }
+    assert_eq!(stale["data"]["private_route"]["verified"], false);
     assert_eq!(stale["data"]["broker"]["state"], Value::Null);
     assert_eq!(stale["data"]["health"], "healthy");
 }

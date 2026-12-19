@@ -2,10 +2,10 @@
 title: "annotation:resolve-target"
 sidebarTitle: "annotation:resolve-target"
 openapi: "/openapi.json POST /api/v1/annotations/resolve-target"
-description: "Resolve a captured canonical HTTPS origin to the Project and Instance the caller may annotate."
+description: "Resolve a captured origin, native app or Conn panel to the Project, and Instance, the caller may annotate."
 ---
 
-Before a browser surface creates a Hub annotation, it asks which Orbit Project and Instance the captured page belongs to. The surfaces are Chrome, through Annotator, and Commander Browser. The client sends only the page's canonical HTTPS origin. The Gateway answers from its Route records alone with one typed outcome. Only `resolved` names a target.
+Before a capture surface creates a Hub annotation, it asks which Orbit Project, and which Instance when there is one, the capture belongs to. Chrome, through Annotator, and Commander Browser send the page's canonical HTTPS origin. A native app capture sends the app's bundle ID. A registered Conn panel sends its panel ID. The Gateway answers from its records with one typed outcome. Only `resolved` names a target.
 
 ```bash
 curl -s -X POST "$GATEWAY/api/v1/annotations/resolve-target" \
@@ -17,19 +17,35 @@ curl -s -X POST "$GATEWAY/api/v1/annotations/resolve-target" \
 {"data":{"outcome":"resolved","target":{"project_id":3,"instance_id":9,"route":"direct"}}}
 ```
 
+A native app capture, and the Project-only answer when the Project declares the bundle ID:
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/annotations/resolve-target" \
+  -H 'Content-Type: application/json' \
+  -d '{"app_bundle_id":"com.acme.desk","surface":"native_app"}'
+```
+
+```json
+{"data":{"outcome":"resolved","target":{"project_id":3,"instance_id":null,"route":"app_bundle_id"}}}
+```
+
 This operation is HTTP only. No MCP tool offers it.
 
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity, the browser origin check and node access grants (see [Authentication](/api/overview#authentication)). A caller needs a grant to at least one node to send the request. Whether it may see the target is decided after the lookup.
-- **Only the origin**: The request carries the origin, the surface and an optional earlier binding. It never carries capture contents, a screenshot or selected text. Any other field is refused.
+- **Only lookup context**: The request carries the surface, its one lookup field and an optional earlier binding. `chrome` and `commander_browser` send `origin`, `native_app` sends `app_bundle_id`, and `conn_panel` sends `panel_id`. Another surface's field is refused. The request never carries capture contents, a screenshot, selected text or a full URL. Any other field is refused.
 - **Direct website**: The origin's host is matched exactly against a Route's `domain`. The Route must be `active` and name an `active` Instance on the Route's node, and that Instance's Project must serve web pages. The answer's `route` is `direct`.
 - **Public proxy**: Otherwise the host can match exactly one `active`, `public` custom proxy Route. That Route has no restricted proxy policy, is not a GitHub webhook proxy and is not owned by Mailpit. Its upstream must be `https://HOST2` or `https://HOST2:443`, and HOST2 must be a direct website as above. The answer's `route` is `public_proxy`. A proxy chain, a cycle, a private or plain-HTTP proxy, another upstream port, a path or an address never resolves.
-- **No guessing**: The Gateway never matches a suffix, a wildcard, a parent domain or an Instance name. The Instance's own `domain` field never matches without its Route.
+- **External domain**: Only when no Route answers for the host, the host is matched exactly against the Projects' `external_domains`. One declaring Project resolves with `route` `external_domain`. A Route match, an `ambiguous` Route answer included, always wins over a declared external domain.
+- **Native app**: `app_bundle_id` is lowercased and matched exactly against the Projects' `app_bundle_ids`. One declaring Project resolves with `route` `app_bundle_id`.
+- **Registered panel**: `panel_id` must name an enabled Orbit panel in the Conn profile the calling node is bound to now. A built-in, disabled, removed or unknown panel, an unbound node and a disabled conn extension answer `unresolved`. The panel's `orbitProject` slug names its Project, which resolves with `route` `panel`. A slug that names no Project answers `unresolved`. An `orbitProjectId` that names another Project than the slug answers `ambiguous`.
+- **Project-only targets**: External-domain, bundle-ID and panel targets name the Project alone. Their `instance_id` is `null`, even when the Project has Instances.
+- **No guessing**: The Gateway never matches a suffix, a wildcard, a parent domain or an Instance name. The Instance's own `domain` field never matches without its Route. When two Projects declare the same external domain or bundle ID, the answer is `ambiguous`. The Gateway never picks one.
 - **Running changes**: A running Route Operation can change a matched Route or move a Route onto a matched host. Either answers `ambiguous`.
-- **One transaction**: The Route lookup, the caller's access to the Project and the Instance's own scope are read in one transaction. The Instance's scope needs grants to its node, and to its worker node when it has one, or Gateway authority.
-- **Requests never grant access**: `surface` and `expected_target` never grant access. The caller's own grants decide.
-- **Stale bindings**: `stale` comes only after the caller may read the resolved target and that target differs from `expected_target`. An `expected_target` without `instance_id` compares the Project alone. An unauthorized caller gets `unauthorized`, never `stale`.
+- **One transaction**: The lookup, the caller's access to the Project and, for an Instance, its own scope are read in one transaction. Ambiguity is decided before any access check. The Instance's scope needs grants to its node, and to its worker node when it has one, or Gateway authority. A Project-only target needs access to the Project: a grant to a node that hosts one of its Instances or its own node, or Gateway authority.
+- **Requests never grant access**: `surface`, `app_bundle_id`, `panel_id` and `expected_target` never grant access. The caller's own grants decide.
+- **Stale bindings**: `stale` comes only after the caller may read the resolved target and that target differs from `expected_target`. An `expected_target` without `instance_id` compares the Project alone. An `expected_target` with an `instance_id` differs from a Project-only target. An unauthorized caller gets `unauthorized`, never `stale`.
 - **Nothing leaks**: `unresolved`, `ambiguous`, `stale` and `unauthorized` carry only `outcome`. They give no Project or Instance ID, upstream, Route or candidate list.
 - **No side effects**: An `asleep` Instance resolves and stays asleep. The read never contacts the website or a node, starts no Operation, sends no RPC and uses no cache.
 - **Activity**: Activity records `annotation:resolve-target` with the method and the literal path. It never keeps the origin, the body or the target. Every refusal is recorded with its error code.
@@ -38,8 +54,10 @@ This operation is HTTP only. No MCP tool offers it.
 
 | Field | Description |
 | --- | --- |
-| `origin` | Required. `https://` and a lowercase host name of at least two labels of letters, digits and `-`, at most 253 characters. No port, credentials, path (even `/`), query, fragment, IP address or wildcard. |
-| `surface` | Required. `chrome` or `commander_browser`: the surface that captured the origin. |
+| `origin` | Required for `chrome` and `commander_browser`, refused otherwise. `https://` and a lowercase host name of at least two labels of letters, digits and `-`, at most 253 characters. No port, credentials, path (even `/`), query, fragment, IP address or wildcard. |
+| `app_bundle_id` | Required for `native_app`, refused otherwise. A reverse-DNS bundle ID of at least two dot-separated segments of letters, digits and `-`, at most 255 bytes. No wildcard, scheme or path. |
+| `panel_id` | Required for `conn_panel`, refused otherwise. 1 to 64 lowercase letters, digits and `-`. |
+| `surface` | Required. `chrome`, `commander_browser`, `native_app` or `conn_panel`: the surface that made the capture. |
 | `expected_target` | Optional. `{"project_id": 3, "instance_id": 9}` from an earlier capture binding. `project_id` is a positive integer; `instance_id` is an optional positive integer. `null` is the same as leaving it out. |
 
 ## Outcomes
@@ -48,9 +66,9 @@ Every outcome is `200` with `data.outcome`.
 
 | Outcome | Meaning |
 | --- | --- |
-| `resolved` | The caller may read the one target. `data.target` holds `project_id`, `instance_id` and `route` (`direct` or `public_proxy`). |
-| `unresolved` | No supported Route serves the origin. |
-| `ambiguous` | More than one Route could answer, or a Route change that touches the match is running. |
+| `resolved` | The caller may read the one target. `data.target` holds `project_id`, `instance_id` and `route`. `route` is `direct` or `public_proxy` with an Instance, or `external_domain`, `app_bundle_id` or `panel` with `instance_id` `null`. |
+| `unresolved` | Nothing supported matches the lookup. |
+| `ambiguous` | More than one Route or Project could answer, or a Route change that touches the match is running. |
 | `stale` | The caller may read the target, but it differs from `expected_target`. |
 | `unauthorized` | The caller may not read the target. |
 

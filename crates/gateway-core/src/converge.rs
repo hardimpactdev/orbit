@@ -21,9 +21,10 @@ use orbit_proto::{
     Heartbeat, InstallOutcome, ROLES,
     state::{
         BrokerConnectionState, BrokerHealth, BrokerObservation, DesiredTool, DnsObservation,
-        HealthReason, HealthStatus, KernelObservation, KnownRoles, NodeState, STATE_FRESH_SECS,
-        TimeObservation, WireGuardHealth, WireGuardInterfaceState, WireGuardObservation,
-        WireGuardPeerHealth,
+        DnsProbeHealth, DnsProbeObservation, DnsProbeOutcome, DnsResolutionHealth,
+        DnsResolutionObservation, HealthReason, HealthStatus, KernelObservation, KnownRoles,
+        NodeState, PrivateRouteHealth, STATE_FRESH_SECS, TimeObservation, WireGuardHealth,
+        WireGuardInterfaceState, WireGuardObservation, WireGuardPeerHealth,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -68,8 +69,8 @@ impl NodeStates {
         }
     }
 
-    /// Stores every report, returning whether the reboot marker, the kernel/time/DNS facts or the WireGuard and
-    /// broker facts changed. Sampling times and traffic counters alone are no change.
+    /// Stores every report, returning whether the reboot marker, the kernel/time/DNS facts, or the WireGuard, broker
+    /// and DNS resolution facts changed. Sampling times and traffic counters alone are no change.
     pub fn record(&self, state: NodeState, received_at: DateTime<Utc>) -> bool {
         let state = Arc::new(state);
         self.reported
@@ -105,6 +106,13 @@ impl NodeStates {
                 .and_then(|(report, _)| report.broker.as_ref())
                 .map(BrokerObservation::facts)
                 != state.broker.as_ref().map(BrokerObservation::facts)
+            || previous
+                .and_then(|(report, _)| report.dns_resolution.as_ref())
+                .map(DnsResolutionObservation::facts)
+                != state
+                    .dns_resolution
+                    .as_ref()
+                    .map(DnsResolutionObservation::facts)
     }
 
     /// Projects a converge receipt without making a journal replay look like a new observation.
@@ -302,7 +310,7 @@ fn wireguard_facts(observation: &WireGuardObservation) -> impl PartialEq + '_ {
     (serde_json::to_value(observation.facts()).ok(), statuses)
 }
 
-// Observed health signals: WireGuard and the NATS broker here, DNS resolution and the active private route next.
+// Observed health signals: WireGuard, the NATS broker, DNS resolution and the active private route.
 //
 // Every signal reads the same way, through [`evidence`]: `unknown` whenever the Hub lacks fresh evidence (an agentless
 // Node, an expired presence heartbeat, no report within [`STATE_FRESH_SECS`], an observation the report lacks or one
@@ -348,7 +356,11 @@ fn status(reason: Option<HealthReason>) -> HealthStatus {
     match reason {
         None => HealthStatus::Ok,
         Some(
-            HealthReason::HandshakeExpired | HealthReason::Disconnected | HealthReason::Pending,
+            HealthReason::HandshakeExpired
+            | HealthReason::Disconnected
+            | HealthReason::Pending
+            | HealthReason::ResolutionFailed
+            | HealthReason::RouteMismatch,
         ) => HealthStatus::Failing,
         Some(_) => HealthStatus::Unknown,
     }
@@ -496,6 +508,109 @@ pub fn broker_health(
             .map(|(t, c)| servers(t) == servers(c)),
         target,
         configured_target,
+    }
+}
+
+/// The private name whose resolution is the Node's active private route.
+pub const PRIVATE_ROUTE_NAME: &str = crate::vpn_zone::GATEWAY_NAME;
+
+/// One DNS probe of `node`, picked from its last bucket report `report` by `pick`. Only the probe's own outcome
+/// decides the status, so a broker outage never reads as a DNS failure and the private and public probes never
+/// read each other.
+fn dns_probe_health(
+    node: &db::Node,
+    liveness: Liveness,
+    report: Option<&NodeState>,
+    pick: impl FnOnce(&DnsResolutionObservation) -> Option<&DnsProbeObservation>,
+) -> DnsProbeHealth {
+    let (probe, reason) = match evidence(node, liveness, report, |r| {
+        let probe = pick(r.dns_resolution.as_ref()?)?;
+        Some((probe, probe.observed_at.as_deref()))
+    }) {
+        Ok((probe, _)) => (Some(probe), probe_reason(probe)),
+        Err(reason) => (None, Some(reason)),
+    };
+    DnsProbeHealth {
+        status: status(reason),
+        reason,
+        observed_at: probe.and_then(|p| p.observed_at.clone()),
+        source: probe.and_then(|p| p.source),
+        resolver: probe.and_then(|p| p.resolver.clone()),
+        name: probe.and_then(|p| p.name.clone()),
+        outcome: probe.and_then(|p| p.outcome),
+        addresses: probe.and_then(|p| p.addresses.clone()),
+    }
+}
+
+/// Why a fresh probe is not `ok`: no resolver to ask is unknown, any outcome but an address a measured failure.
+fn probe_reason(probe: &DnsProbeObservation) -> Option<HealthReason> {
+    match probe.outcome {
+        _ if probe.source.is_none() || probe.resolver.is_none() => Some(HealthReason::NoResolver),
+        None => Some(HealthReason::NotReported),
+        Some(DnsProbeOutcome::Resolved) => None,
+        Some(_) => Some(HealthReason::ResolutionFailed),
+    }
+}
+
+/// The private (`gateway.orbit` through the private resolver) and public (a fixed name through the host resolver)
+/// DNS resolution of `node` from its last bucket report `report`, each read on its own.
+pub fn dns_resolution_health(
+    node: &db::Node,
+    liveness: Liveness,
+    report: Option<&NodeState>,
+) -> DnsResolutionHealth {
+    DnsResolutionHealth {
+        private: dns_probe_health(node, liveness, report, |d| d.private.as_ref()),
+        public: dns_probe_health(node, liveness, report, |d| d.public.as_ref()),
+    }
+}
+
+/// The active private route of `node`: the destination its private DNS probe got for [`PRIVATE_ROUTE_NAME`],
+/// compared with `intended`, the address the Hub's zone answers for it ([`crate::vpn_zone::gateway_answer`]).
+/// Verified only from fresh evidence of exactly the intended address; a failed private probe leaves the route
+/// unobserved (`unknown`), since `dns_resolution.private` already reports that failure.
+pub fn private_route_health(
+    node: &db::Node,
+    liveness: Liveness,
+    report: Option<&NodeState>,
+    intended: Option<std::net::Ipv4Addr>,
+) -> PrivateRouteHealth {
+    let probe = evidence(node, liveness, report, |r| {
+        let probe = r.dns_resolution.as_ref()?.private.as_ref()?;
+        Some((probe, probe.observed_at.as_deref()))
+    });
+    let (probe, reason) = match probe {
+        Err(reason) => (None, Some(reason)),
+        Ok((probe, _)) => {
+            let observed = probe
+                .addresses
+                .as_deref()
+                .filter(|_| probe_reason(probe).is_none())
+                .filter(|addresses| !addresses.is_empty())
+                .filter(|_| probe.name.as_deref() == Some(PRIVATE_ROUTE_NAME));
+            let reason = match (observed, intended) {
+                (None, _) => Some(HealthReason::RouteUnobserved),
+                (Some(_), None) => Some(HealthReason::NoIntendedRoute),
+                (Some(observed), Some(intended)) => {
+                    let exact = observed.len() == 1
+                        && observed[0].parse::<std::net::Ipv4Addr>().ok() == Some(intended);
+                    (!exact).then_some(HealthReason::RouteMismatch)
+                }
+            };
+            (Some(probe), reason)
+        }
+    };
+    PrivateRouteHealth {
+        status: status(reason),
+        reason,
+        observed_at: probe.and_then(|p| p.observed_at.clone()),
+        name: PRIVATE_ROUTE_NAME.to_owned(),
+        resolver: probe.and_then(|p| p.resolver.clone()),
+        observed: probe
+            .filter(|p| p.outcome == Some(DnsProbeOutcome::Resolved))
+            .and_then(|p| p.addresses.clone()),
+        intended: intended.map(|a| a.to_string()),
+        verified: reason.is_none(),
     }
 }
 
@@ -1198,6 +1313,7 @@ mod tests {
             wireguard_peer: None,
             wireguard: None,
             broker: None,
+            dns_resolution: None,
             instance_power: Default::default(),
             node: "n1".into(),
             observed_at: Utc::now(),
@@ -2217,5 +2333,268 @@ mod tests {
         let mut lost = expired;
         lost.broker.as_mut().unwrap().state = Some(BrokerConnectionState::Disconnected);
         assert!(states.record(lost, much_later));
+    }
+
+    /// A fresh private probe of `gateway.orbit` answering `addresses`, and a resolved public probe.
+    fn dns_report(now: DateTime<Utc>, addresses: &[&str]) -> NodeState {
+        use orbit_proto::state::DnsResolverSource;
+        let probe =
+            |source, name: &str, outcome, addresses: Option<Vec<String>>| DnsProbeObservation {
+                source: Some(source),
+                resolver: Some("10.6.0.1:53".into()),
+                name: Some(name.into()),
+                outcome: Some(outcome),
+                addresses,
+                observed_at: Some(rfc3339(now)),
+            };
+        let mut report = network_report(now);
+        report.dns_resolution = Some(DnsResolutionObservation {
+            private: Some(probe(
+                DnsResolverSource::PeerLink,
+                PRIVATE_ROUTE_NAME,
+                DnsProbeOutcome::Resolved,
+                Some(addresses.iter().map(|a| (*a).to_owned()).collect()),
+            )),
+            public: Some(probe(
+                DnsResolverSource::HostResolver,
+                "example.com",
+                DnsProbeOutcome::Resolved,
+                Some(vec!["93.184.215.14".into()]),
+            )),
+        });
+        report
+    }
+
+    const INTENDED: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 6, 0, 2);
+
+    fn private_probe(report: &mut NodeState) -> &mut DnsProbeObservation {
+        report
+            .dns_resolution
+            .as_mut()
+            .unwrap()
+            .private
+            .as_mut()
+            .unwrap()
+    }
+
+    #[test]
+    fn dns_probes_read_apart_from_each_other_and_from_the_broker() {
+        let now = Utc::now();
+        let node = managed_node();
+        let mut report = dns_report(now, &["10.6.0.2"]);
+        report.broker.as_mut().unwrap().state = Some(BrokerConnectionState::Disconnected);
+        let dns = dns_resolution_health(&node, Liveness::Online, Some(&report));
+        assert_eq!(
+            (dns.private.status, dns.private.reason),
+            (HealthStatus::Ok, None)
+        );
+        assert_eq!(
+            (dns.public.status, dns.public.reason),
+            (HealthStatus::Ok, None)
+        );
+        assert_eq!(dns.private.resolver.as_deref(), Some("10.6.0.1:53"));
+
+        // Every outcome but an address is a measured failure of that probe alone.
+        for outcome in [
+            DnsProbeOutcome::NoAnswer,
+            DnsProbeOutcome::NxDomain,
+            DnsProbeOutcome::ServFail,
+            DnsProbeOutcome::Refused,
+            DnsProbeOutcome::Timeout,
+            DnsProbeOutcome::Unreachable,
+            DnsProbeOutcome::Malformed,
+        ] {
+            let mut failed = report.clone();
+            let public = failed
+                .dns_resolution
+                .as_mut()
+                .unwrap()
+                .public
+                .as_mut()
+                .unwrap();
+            public.outcome = Some(outcome);
+            public.addresses = None;
+            let dns = dns_resolution_health(&node, Liveness::Online, Some(&failed));
+            assert_eq!(
+                (dns.public.status, dns.public.reason),
+                (HealthStatus::Failing, Some(HealthReason::ResolutionFailed)),
+                "{outcome:?}"
+            );
+            assert_eq!(dns.public.outcome, Some(outcome));
+            assert_eq!(dns.private.status, HealthStatus::Ok, "{outcome:?}");
+        }
+
+        // No resolver to ask, or no query sent, is unknown.
+        let mut unasked = report.clone();
+        let probe = private_probe(&mut unasked);
+        probe.source = None;
+        probe.resolver = None;
+        probe.outcome = None;
+        let dns = dns_resolution_health(&node, Liveness::Online, Some(&unasked));
+        assert_eq!(
+            (dns.private.status, dns.private.reason),
+            (HealthStatus::Unknown, Some(HealthReason::NoResolver))
+        );
+        private_probe(&mut unasked).resolver = Some("10.6.0.1:53".into());
+        private_probe(&mut unasked).source = Some(orbit_proto::state::DnsResolverSource::PeerLink);
+        let dns = dns_resolution_health(&node, Liveness::Online, Some(&unasked));
+        assert_eq!(dns.private.reason, Some(HealthReason::NotReported));
+        assert_eq!(dns.private.status, HealthStatus::Unknown);
+    }
+
+    #[test]
+    fn dns_and_route_evidence_follow_the_shared_freshness_rules() {
+        let now = Utc::now();
+        let node = managed_node();
+        let report = dns_report(now, &["10.6.0.2"]);
+        let mut agentless = node.clone();
+        agentless.agent = false;
+        let mut stale = report.clone();
+        let old = rfc3339(now - TimeDelta::seconds(STATE_FRESH_SECS));
+        private_probe(&mut stale).observed_at = Some(old.clone());
+        stale
+            .dns_resolution
+            .as_mut()
+            .unwrap()
+            .public
+            .as_mut()
+            .unwrap()
+            .observed_at = Some(old);
+        let mut legacy = report.clone();
+        legacy.dns_resolution = None;
+        let offline = Liveness::Offline { since: Some(now) };
+        for (node, liveness, report, reason) in [
+            (&node, offline, Some(&report), HealthReason::Offline),
+            (&node, Liveness::Online, None, HealthReason::NoReport),
+            (
+                &agentless,
+                Liveness::Agentless,
+                Some(&report),
+                HealthReason::Agentless,
+            ),
+            (
+                &node,
+                Liveness::Online,
+                Some(&stale),
+                HealthReason::StaleObservation,
+            ),
+            (
+                &node,
+                Liveness::Online,
+                Some(&legacy),
+                HealthReason::NotReported,
+            ),
+        ] {
+            let dns = dns_resolution_health(node, liveness, report);
+            let route = private_route_health(node, liveness, report, Some(INTENDED));
+            for (status, got, observed_at) in [
+                (
+                    dns.private.status,
+                    dns.private.reason,
+                    &dns.private.observed_at,
+                ),
+                (
+                    dns.public.status,
+                    dns.public.reason,
+                    &dns.public.observed_at,
+                ),
+                (route.status, route.reason, &route.observed_at),
+            ] {
+                assert_eq!(
+                    (status, got),
+                    (HealthStatus::Unknown, Some(reason)),
+                    "{reason:?}"
+                );
+                assert_eq!(observed_at, &None, "{reason:?}");
+            }
+            assert_eq!((dns.private.outcome, dns.private.addresses), (None, None));
+            assert!(!route.verified, "{reason:?}");
+            assert_eq!(route.observed, None);
+            assert_eq!(route.intended.as_deref(), Some("10.6.0.2"));
+        }
+    }
+
+    #[test]
+    fn private_route_is_verified_only_for_exactly_the_intended_destination() {
+        let now = Utc::now();
+        let node = managed_node();
+        let read = |report: &NodeState, intended| {
+            let route = private_route_health(&node, Liveness::Online, Some(report), intended);
+            assert_eq!(route.verified, route.status == HealthStatus::Ok);
+            (route.status, route.reason)
+        };
+        let verified = dns_report(now, &["10.6.0.2"]);
+        assert_eq!(read(&verified, Some(INTENDED)), (HealthStatus::Ok, None));
+        let route = private_route_health(&node, Liveness::Online, Some(&verified), Some(INTENDED));
+        assert_eq!(route.observed, Some(vec!["10.6.0.2".to_owned()]));
+        assert_eq!(route.name, "gateway.orbit");
+
+        let mismatch = (HealthStatus::Failing, Some(HealthReason::RouteMismatch));
+        assert_eq!(
+            read(&dns_report(now, &["10.6.0.9"]), Some(INTENDED)),
+            mismatch
+        );
+        assert_eq!(
+            read(&dns_report(now, &["10.6.0.2", "10.6.0.9"]), Some(INTENDED)),
+            mismatch
+        );
+        assert_eq!(
+            read(&dns_report(now, &["not-an-ip"]), Some(INTENDED)),
+            mismatch
+        );
+        assert_eq!(
+            read(&verified, None),
+            (HealthStatus::Unknown, Some(HealthReason::NoIntendedRoute))
+        );
+
+        // A failed private probe, an empty answer or another name observes no route.
+        let unobserved = (HealthStatus::Unknown, Some(HealthReason::RouteUnobserved));
+        let mut failed = verified.clone();
+        private_probe(&mut failed).outcome = Some(DnsProbeOutcome::Timeout);
+        assert_eq!(read(&failed, Some(INTENDED)), unobserved);
+        assert_eq!(read(&dns_report(now, &[]), Some(INTENDED)), unobserved);
+        let mut other = verified.clone();
+        private_probe(&mut other).name = Some("other.orbit".into());
+        assert_eq!(read(&other, Some(INTENDED)), unobserved);
+    }
+
+    #[test]
+    fn dns_health_never_enters_drift_and_only_facts_move_updates() {
+        let now = Utc::now();
+        let desired = desired();
+        let mut failing = dns_report(now, &["10.6.0.9"]);
+        private_probe(&mut failing).outcome = Some(DnsProbeOutcome::ServFail);
+        let mut without = failing.clone();
+        without.dns_resolution = None;
+        assert_eq!(
+            serde_json::to_value(items(&desired, Some(&failing))).unwrap(),
+            serde_json::to_value(items(&desired, Some(&without))).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(plan(&desired, Some(&failing), None, false)).unwrap(),
+            serde_json::to_value(plan(&desired, Some(&without), None, false)).unwrap()
+        );
+
+        let states = NodeStates::default();
+        assert!(states.record(dns_report(now, &["10.6.0.2"]), now));
+        let later = now + TimeDelta::seconds(30);
+        let mut resampled = dns_report(later, &["10.6.0.2"]);
+        resampled.wireguard = dns_report(now, &[]).wireguard;
+        resampled.wireguard.as_mut().unwrap().observed_at = Some(rfc3339(later));
+        assert!(!states.record(resampled.clone(), later));
+        let mut moved = resampled.clone();
+        private_probe(&mut moved).addresses = Some(vec!["10.6.0.9".into()]);
+        assert!(states.record(moved.clone(), later));
+        let mut public_down = moved;
+        let public = public_down
+            .dns_resolution
+            .as_mut()
+            .unwrap()
+            .public
+            .as_mut()
+            .unwrap();
+        public.outcome = Some(DnsProbeOutcome::Timeout);
+        public.addresses = None;
+        assert!(states.record(public_down, later));
     }
 }

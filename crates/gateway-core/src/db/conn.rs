@@ -703,6 +703,9 @@ pub struct NodeHeld {
     pub status: String,
     pub session_id: Option<String>,
     pub token: Option<String>,
+    /// `orbit-held-<32 lowercase hex>`, chosen before the Technician issues it. `None` only on a row issued over HTTP
+    /// before subjects were recorded.
+    pub subject: Option<String>,
 }
 
 fn node_held(r: &Row) -> Result<NodeHeld> {
@@ -716,13 +719,16 @@ fn node_held(r: &Row) -> Result<NodeHeld> {
         token: r
             .try_get::<Option<Encrypted<String>>>(6)?
             .map(Encrypted::into_inner),
+        subject: r.try_get(7)?,
     })
 }
 
 pub async fn open_node_held(node: &str, consumer: &str) -> Result<Option<NodeHeld>> {
-    sql("SELECT id, node, consumer, label, status, session_id, token
+    sql(
+        "SELECT id, node, consumer, label, status, session_id, token, subject
          FROM conn_node_held_sessions
-         WHERE node = ?1 AND consumer = ?2 AND status IN ('issuing', 'held')")?
+         WHERE node = ?1 AND consumer = ?2 AND status IN ('issuing', 'held')",
+    )?
     .bind(node)
     .bind(consumer)
     .select_one()
@@ -732,20 +738,23 @@ pub async fn open_node_held(node: &str, consumer: &str) -> Result<Option<NodeHel
     .transpose()
 }
 
+/// Records an `issuing` host Node held session under `subject`, which every retry of its issue reuses.
 pub async fn insert_node_issuing(
     node: &str,
     consumer: &str,
     label: &str,
+    subject: &str,
     now: DateTime<Utc>,
 ) -> Result<i64> {
     let ts_now = ts(now);
     sql(
-        "INSERT INTO conn_node_held_sessions (node, consumer, label, status, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?5) RETURNING id",
+        "INSERT INTO conn_node_held_sessions (node, consumer, label, subject, status, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6) RETURNING id",
     )?
     .bind(node)
     .bind(consumer)
     .bind(label)
+    .bind(subject)
     .bind(status::ISSUING)
     .bind(&ts_now)
     .insert_returning_id()
@@ -755,7 +764,7 @@ pub async fn insert_node_issuing(
 
 pub async fn set_node_held(
     id: i64,
-    session_id: Option<&str>,
+    session_id: &str,
     token: &str,
     now: DateTime<Utc>,
 ) -> Result<bool> {
@@ -771,12 +780,10 @@ pub async fn set_node_held(
     .bind(status::ISSUING)
     .update()
     .await?;
-    if changed == 0
-        && let Some(sid) = session_id
-    {
+    if changed == 0 {
         sql("UPDATE conn_node_held_sessions SET session_id = ?2, updated_at = ?3 WHERE id = ?1")?
             .bind(id)
-            .bind(sid)
+            .bind(session_id)
             .bind(&ts_now)
             .update()
             .await?;
@@ -825,9 +832,11 @@ pub async fn mark_all_node_sessions_revoking(serving: &str, now: DateTime<Utc>) 
 }
 
 pub async fn revoking_node_sessions(consumer: &str, serving: &str) -> Result<Vec<NodeHeld>> {
-    sql("SELECT id, node, consumer, label, status, session_id, token
+    sql(
+        "SELECT id, node, consumer, label, status, session_id, token, subject
          FROM conn_node_held_sessions
-         WHERE consumer = ?1 AND node = ?2 AND status = 'revoking' ORDER BY id")?
+         WHERE consumer = ?1 AND node = ?2 AND status = 'revoking' ORDER BY id",
+    )?
     .bind(consumer)
     .bind(serving)
     .select()
@@ -848,9 +857,11 @@ pub async fn revoking_node_edges() -> Result<Vec<(String, String)>> {
 }
 
 pub async fn all_node_sessions_for_serving(serving: &str) -> Result<Vec<NodeHeld>> {
-    sql("SELECT id, node, consumer, label, status, session_id, token
+    sql(
+        "SELECT id, node, consumer, label, status, session_id, token, subject
          FROM conn_node_held_sessions
-         WHERE node = ?1 ORDER BY id")?
+         WHERE node = ?1 ORDER BY id",
+    )?
     .bind(serving)
     .select()
     .await?

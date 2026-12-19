@@ -269,6 +269,8 @@ fn shape(kind: &str) -> Vec<&'static str> {
             "dns",
             "wireguard",
             "broker",
+            "dns_resolution",
+            "private_route",
             "agent",
             "wireguard_ip",
             "lan_ip",
@@ -739,6 +741,12 @@ async fn node_updated_carries_the_presence_view(app: Application) {
         "nats://10.6.0.1:4222"
     );
     assert_eq!(events[0].1["data"]["wireguard"]["reason"], "not_reported");
+    // No DNS probes in this report: unknown, with the intended private destination still shown.
+    assert_eq!(
+        events[0].1["data"]["dns_resolution"]["private"]["reason"],
+        "not_reported"
+    );
+    assert_eq!(events[0].1["data"]["private_route"]["verified"], false);
 
     let since = Utc::now() - chrono::TimeDelta::hours(1);
     s.node_states.record(report, since);

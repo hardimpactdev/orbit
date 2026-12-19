@@ -213,6 +213,7 @@ async fn register_mini(
             sha256: "a".repeat(64),
             source: "orbit-agent".into(),
             unit: None,
+            manifest: None,
         };
         let tool = tools::find(SIGNING_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE)
             .await
@@ -682,6 +683,7 @@ async fn guards_fresh_mini_readiness_without_spending_key_and_recovers_session_u
         sha256: "b".repeat(64),
         source: "orbit-agent".into(),
         unit: None,
+        manifest: None,
     };
     tools::set_intent(
         tool.id,

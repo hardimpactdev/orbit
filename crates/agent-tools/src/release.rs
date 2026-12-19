@@ -191,6 +191,7 @@ pub fn write<S: System>(
         .as_ref()
         .ok_or_else(|| ToolError::new("tool.release_invalid", "a release Tool needs release"))?;
     release.validate()?;
+    release.check_manifest(None, &crate::tarball::host_platform())?;
     if !valid_package(&input.package) {
         return Err(ToolError::new("tool.package_invalid", "package"));
     }

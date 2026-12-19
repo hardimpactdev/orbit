@@ -695,6 +695,8 @@ fn default_names_resolve() {
         bun_version: None,
         icon: None,
         icon_revision: 0,
+        external_domains: Vec::new(),
+        app_bundle_ids: Vec::new(),
         created_at: Utc::now(),
         updated_at: Utc::now(),
     };
@@ -2174,6 +2176,7 @@ fn applied_report(
         wireguard_peer: None,
         wireguard: None,
         broker: None,
+        dns_resolution: None,
         instance_power: Default::default(),
         node: node.into(),
         observed_at: Utc::now(),

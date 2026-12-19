@@ -1,5 +1,11 @@
 # Host-node Conn Server registration (POST /api/v1/conn/environments), held bearer session read,
 # and idempotent unregistration (DELETE /api/v1/conn/environments/{environment}).
+#
+# The registered server is a stub: no Conn Server installed on the gateway node serves its environment, so the
+# node's Technician refuses the held session (`conn.host_session_issue`) and the read answers
+# 409 conn.environment_unavailable. The Gateway never falls back to the server's pairing API: the stub serves no
+# `/api/auth/pairing-token` or `/oauth/token` and records that neither was asked. The issued, cached and revoked
+# session is proved by the Gateway's conn tests with a fake Technician.
 command: conn:environment:register
 commands:
   - conn:environment:unregister
@@ -15,9 +21,9 @@ cases:
     exclusive: true
     covers:
       - "POST /api/v1/conn/environments verifies the host Conn Server, stores the environment, and answers its view"
-      - "GET /api/v1/conn/environments/{environment}/session mints and caches a held bearer session for the host node"
+      - "GET /api/v1/conn/environments/{environment}/session issues only through the host node's Technician: with no Conn Server on the node serving the environment it refuses 409 conn.environment_unavailable, and asks the server for no pairing link or token exchange"
       - "DELETE /api/v1/conn/environments/{environment} revokes held sessions, logs out the admin session, and removes the row"
-    summary: Register a stub host Conn Server on the gateway node, mint a held bearer session, then unregister it cleanly.
+    summary: Register a stub host Conn Server on the gateway node, read a held session that its Technician cannot issue without any pairing mint, then unregister it cleanly.
     setup:
       - http_stub:
           as: conn_stub
@@ -36,12 +42,6 @@ cases:
                   subject: cli-session
                   current: true
                   client: {label: Orbit Gateway}
-            "POST /api/auth/pairing-token":
-              status: 200
-              body: {token: pair-proof-1}
-            "POST /oauth/token":
-              status: 200
-              body: {access_token: held-proof-token-1, session_id: held-session-1}
             "POST /api/auth/clients/revoke":
               status: 200
               body: {ok: true}
@@ -73,14 +73,14 @@ cases:
               method: GET
               path: conn/environments/env-proof-host-1/session
               expect:
-                status: 200
+                status: 409
+                code: conn.environment_unavailable
                 request: none
-                headers:
-                  cache-control: {contains: no-store}
-                json:
-                  - {path: data.environment_id, equals: env-proof-host-1}
-                  - {path: data.token_type, equals: Bearer}
-                  - {path: data.access_token, equals: held-proof-token-1}
+          - node_sh:
+              on: gateway
+              cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${conn_stub.port}/__stub/requests'
+              contains: ['"path": "/api/auth/clients"']
+              lacks: [pairing-token, oauth]
       - act:
           - api:
               method: DELETE

@@ -1,8 +1,8 @@
 //! The screen protocol: a Mac's desktop as H.264 video plus input and clipboard messages.
 //!
-//! Three parties speak it. `ConnScreen.app` captures and encodes the desktop and injects input.
-//! `conn-server` relays between that helper and its clients on `GET /api/screen/ws`. Conn clients
-//! decode the video and send input.
+//! Three parties speak it. `ConnScreen.app` (Agent Station Screen) captures and encodes the
+//! desktop and injects input. `conn-server` relays between that helper and its clients on
+//! `GET /api/screen/ws`. Commander decodes the video and sends input.
 //!
 //! Two framings carry the same messages:
 //!
@@ -237,6 +237,21 @@ pub struct ScreenDisplayInfo {
     pub scale: f32,
 }
 
+/// How the helper sizes the display it captures.
+///
+/// Both modes stream at 2× Retina when the client asks for it. A helper from before this field
+/// ignores it and serves the fixed main display, and its `config` carries no `mode`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenDisplayMode {
+    /// The Mac's own main display at its own size; the client fits it into its view.
+    #[default]
+    Fixed,
+    /// A virtual display sized to the client's view (`logical_width` by `logical_height`
+    /// points at 2×), so the Mac lays its desktop out for exactly that view.
+    Dynamic,
+}
+
 /// Helper (and server) to client.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -260,6 +275,10 @@ pub enum ScreenServerMessage {
         encoded_width: u32,
         encoded_height: u32,
         scale: f32,
+        /// The mode this epoch runs in. Absent from helpers that predate it, which only serve
+        /// [`ScreenDisplayMode::Fixed`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<ScreenDisplayMode>,
     },
     /// The Mac's clipboard text, in answer to `get_clipboard`.
     Clipboard {
@@ -308,10 +327,21 @@ pub enum KeyPhase {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ScreenClientMessage {
     /// Asks for a stream size and rate; the helper clamps it and answers with a new epoch.
+    ///
+    /// `mode` picks the display (absent keeps the current one). With
+    /// [`ScreenDisplayMode::Dynamic`], `logical_width` by `logical_height` is the view's size
+    /// in points; the helper clamps it, sizes its virtual display to it at 2× and captures
+    /// that. `max_width` and `max_height` still bound the encoded pixels in both modes.
     Configure {
         max_width: Option<u32>,
         max_height: Option<u32>,
         fps: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<ScreenDisplayMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        logical_width: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        logical_height: Option<u32>,
     },
     /// Asks for an IDR now, such as after a decoder error or dropped frames.
     RequestKeyframe,
@@ -355,19 +385,27 @@ pub enum ScreenClientMessage {
 }
 
 impl ScreenClientMessage {
-    /// Whether the message acts on the Mac (input or clipboard), so needs the control lease.
+    /// Whether the message acts on the Mac (input, clipboard, or a `configure` that changes
+    /// its display), so needs the control lease. A `configure` that only bounds the encoded
+    /// size or rate (`max_width`, `max_height`, `fps`) leaves the desktop alone and does not.
     #[must_use]
     pub const fn needs_control(&self) -> bool {
-        matches!(
-            self,
+        match self {
+            Self::Configure {
+                mode,
+                logical_width,
+                logical_height,
+                ..
+            } => mode.is_some() || logical_width.is_some() || logical_height.is_some(),
             Self::Pointer { .. }
-                | Self::Key { .. }
-                | Self::Text { .. }
-                | Self::ReleaseAll
-                | Self::SetClipboard { .. }
-                | Self::GetClipboard
-                | Self::ClaimControl
-        )
+            | Self::Key { .. }
+            | Self::Text { .. }
+            | Self::ReleaseAll
+            | Self::SetClipboard { .. }
+            | Self::GetClipboard
+            | Self::ClaimControl => true,
+            Self::RequestKeyframe | Self::Ping { .. } => false,
+        }
     }
 }
 
@@ -419,6 +457,17 @@ mod tests {
                 max_width: Some(2880),
                 max_height: Some(1800),
                 fps: Some(60),
+                mode: None,
+                logical_width: None,
+                logical_height: None,
+            },
+            ScreenClientMessage::Configure {
+                max_width: Some(1840),
+                max_height: Some(2200),
+                fps: None,
+                mode: Some(ScreenDisplayMode::Dynamic),
+                logical_width: Some(920),
+                logical_height: Some(1100),
             },
             ScreenClientMessage::RequestKeyframe,
             ScreenClientMessage::Key {
@@ -479,6 +528,17 @@ mod tests {
                 encoded_width: 1440,
                 encoded_height: 900,
                 scale: 2.0,
+                mode: None,
+            },
+            ScreenServerMessage::Config {
+                epoch: 3,
+                display_id: 7,
+                logical_width: 920,
+                logical_height: 1100,
+                encoded_width: 1840,
+                encoded_height: 2200,
+                scale: 2.0,
+                mode: Some(ScreenDisplayMode::Dynamic),
             },
             ScreenServerMessage::Clipboard { text: "c".into() },
             ScreenServerMessage::ClipboardAck,
@@ -497,6 +557,58 @@ mod tests {
             ack,
             ScreenServerMessage::ClipboardAck,
             "clipboard_ack is snake_case"
+        );
+    }
+
+    #[test]
+    fn display_mode_fields_are_optional_both_ways() {
+        // A client from before the mode fields: the helper reads no mode and keeps its display.
+        let old: ScreenClientMessage = serde_json::from_str(
+            r#"{"type":"configure","max_width":2880,"max_height":1800,"fps":null}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            old,
+            ScreenClientMessage::Configure {
+                max_width: Some(2880),
+                max_height: Some(1800),
+                fps: None,
+                mode: None,
+                logical_width: None,
+                logical_height: None,
+            },
+            "a v1 configure still decodes"
+        );
+        assert_eq!(
+            serde_json::to_string(&old).unwrap(),
+            r#"{"type":"configure","max_width":2880,"max_height":1800,"fps":null}"#,
+            "unset mode fields stay off the wire, so a v1 helper sees what it always did"
+        );
+        let dynamic = serde_json::to_value(ScreenClientMessage::Configure {
+            max_width: None,
+            max_height: None,
+            fps: None,
+            mode: Some(ScreenDisplayMode::Dynamic),
+            logical_width: Some(1280),
+            logical_height: Some(760),
+        })
+        .unwrap();
+        assert_eq!(dynamic["mode"], "dynamic", "modes are snake_case");
+        assert_eq!(dynamic["logical_width"], 1280, "the view's width in points");
+
+        // A helper from before the mode field: its config decodes with no mode.
+        let old_config: ScreenServerMessage = serde_json::from_str(
+            r#"{"type":"config","epoch":1,"display_id":1,"logical_width":1440,"logical_height":900,"encoded_width":2880,"encoded_height":1800,"scale":2.0}"#,
+        )
+        .unwrap();
+        assert!(
+            matches!(old_config, ScreenServerMessage::Config { mode: None, .. }),
+            "a v1 config has no mode: {old_config:?}"
+        );
+        assert_eq!(
+            ScreenDisplayMode::default(),
+            ScreenDisplayMode::Fixed,
+            "no mode means the fixed display"
         );
     }
 
@@ -591,7 +703,7 @@ mod tests {
     }
 
     #[test]
-    fn only_input_and_clipboard_need_control() {
+    fn only_input_clipboard_and_display_changes_need_control() {
         assert!(
             ScreenClientMessage::GetClipboard.needs_control(),
             "clipboard reads need control"
@@ -608,5 +720,37 @@ mod tests {
             !ScreenClientMessage::Ping { ts: None }.needs_control(),
             "viewers may ping"
         );
+        let encoding_only = ScreenClientMessage::Configure {
+            max_width: Some(1280),
+            max_height: Some(800),
+            fps: Some(30),
+            mode: None,
+            logical_width: None,
+            logical_height: None,
+        };
+        assert!(
+            !encoding_only.needs_control(),
+            "bounding the encoded size leaves the desktop alone"
+        );
+        let display_changes = [
+            (Some(ScreenDisplayMode::Dynamic), Some(920), Some(1100)),
+            (Some(ScreenDisplayMode::Fixed), None, None),
+            (None, Some(920), None),
+            (None, None, Some(1100)),
+        ];
+        for (mode, logical_width, logical_height) in display_changes {
+            let configure = ScreenClientMessage::Configure {
+                max_width: None,
+                max_height: None,
+                fps: None,
+                mode,
+                logical_width,
+                logical_height,
+            };
+            assert!(
+                configure.needs_control(),
+                "a configure that changes the display needs control: {configure:?}"
+            );
+        }
     }
 }

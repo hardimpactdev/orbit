@@ -46,7 +46,7 @@ use super::{ApiError, ApiResult, data, decode_cursor, encode_cursor, page, page_
 use crate::db::{
     self,
     instances::{self as idb, Instance},
-    projects::{self as pdb, Project, ProjectFields, ProjectIcon, ProjectUnique},
+    projects::{self as pdb, Project, ProjectFields, ProjectIcon, ProjectTarget, ProjectUnique},
     routes as rdb,
 };
 use crate::operations::instances as ops;
@@ -175,6 +175,10 @@ struct CreateBody {
     bun_version: Option<Value>,
     #[serde(default, deserialize_with = "present")]
     icon: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    external_domains: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    app_bundle_ids: Option<Value>,
 }
 
 /// A validated create: the Project's fields, whether it named its code, and its icon when the
@@ -183,6 +187,56 @@ struct NewProject {
     fields: ProjectFields,
     code_given: bool,
     icon: Option<Option<ProjectIcon>>,
+    targets: Targets,
+}
+
+/// The `external_domains` and `app_bundle_ids` of a create or update, canonical, sorted and without
+/// duplicates; each is `None` when the body omits it, so an update keeps what is stored.
+#[derive(Debug, Default)]
+struct Targets {
+    external_domains: Option<Vec<String>>,
+    app_bundle_ids: Option<Vec<String>>,
+}
+
+impl Targets {
+    fn check(e: &mut Errors, domains: &Option<Value>, bundle_ids: &Option<Value>) -> Self {
+        Self {
+            external_domains: domains.as_ref().and_then(|v| {
+                rules::check_targets(e, "external_domains", v, rules::canonical_external_domain)
+            }),
+            app_bundle_ids: bundle_ids.as_ref().and_then(|v| {
+                rules::check_targets(e, "app_bundle_ids", v, rules::canonical_app_bundle_id)
+            }),
+        }
+    }
+
+    /// Whether the lists given differ from the Project's; an omitted list matches.
+    fn differ(&self, p: &Project) -> bool {
+        self.external_domains
+            .as_ref()
+            .is_some_and(|d| *d != p.external_domains)
+            || self
+                .app_bundle_ids
+                .as_ref()
+                .is_some_and(|b| *b != p.app_bundle_ids)
+    }
+
+    /// Replaces each given list on the Project; an empty list clears it.
+    async fn write(&self, id: i64) -> ApiResult<()> {
+        for (target, values) in [
+            (ProjectTarget::ExternalDomain, &self.external_domains),
+            (ProjectTarget::AppBundleId, &self.app_bundle_ids),
+        ] {
+            if let Some(values) = values {
+                pdb::set_project_targets(id, target, values).await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.external_domains.is_none() && self.app_bundle_ids.is_none()
+    }
 }
 
 /// The PHP and Bun minor members of a create or update: each is absent (`None`), cleared (`Some(None)`) or a pinned
@@ -238,6 +292,7 @@ fn validate_create(b: &CreateBody) -> Result<NewProject, ApiError> {
         php_version.unwrap_or_else(|| Some(orbit_proto::runtimes::php().default.to_owned()));
     let bun_version = bun_version.flatten();
     let icon = b.icon.as_ref().and_then(|v| rules::check_icon(&mut e, v));
+    let targets = Targets::check(&mut e, &b.external_domains, &b.app_bundle_ids);
     let generic = kind == Some(ProjectType::Generic);
     let mut repository_url = None;
     let mut source_access = rules::GITHUB_APP;
@@ -307,6 +362,7 @@ fn validate_create(b: &CreateBody) -> Result<NewProject, ApiError> {
         },
         code_given: code.is_some(),
         icon,
+        targets,
     })
 }
 
@@ -318,6 +374,7 @@ async fn create(body: Result<Json<CreateBody>, JsonRejection>) -> ApiResult<Resp
             mut fields,
             code_given,
             icon,
+            targets,
         } = validate_create(&body)?;
 
         if let Some(existing) = pdb::get_project(&fields.slug).await? {
@@ -342,8 +399,11 @@ async fn create(body: Result<Json<CreateBody>, JsonRejection>) -> ApiResult<Resp
             if body.bun_version.is_none() {
                 fields.bun_version.clone_from(&same.bun_version);
             }
-            // An omitted icon matches whatever is stored.
-            if same != fields || icon.as_ref().is_some_and(|icon| *icon != existing.icon) {
+            // An omitted icon, external_domains or app_bundle_ids match whatever is stored.
+            if same != fields
+                || icon.as_ref().is_some_and(|icon| *icon != existing.icon)
+                || targets.differ(&existing)
+            {
                 return Err(ApiError::conflict(
                     "project.identity_conflict",
                     format!(
@@ -403,6 +463,9 @@ async fn create(body: Result<Json<CreateBody>, JsonRejection>) -> ApiResult<Resp
         if let Some(Some(icon)) = &icon {
             // The first icon write: the new Project answers with icon_revision 1.
             pdb::set_project_icon(project.id, project.icon_revision, Some(icon), now).await?;
+        }
+        if icon.is_some() || !targets.is_empty() {
+            targets.write(project.id).await?;
             project = pdb::get_project_by_id(project.id)
                 .await?
                 .expect("created project");
@@ -503,6 +566,10 @@ struct UpdateBody {
     icon: Option<Value>,
     #[serde(default, deserialize_with = "present")]
     expected_icon_revision: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    external_domains: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    app_bundle_ids: Option<Value>,
 }
 
 /// An icon change in an update: the new icon (`None` clears it) and the `icon_revision` the
@@ -538,6 +605,8 @@ impl UpdateBody {
             && self.bun_version.is_none()
             && self.icon.is_none()
             && self.expected_icon_revision.is_none()
+            && self.external_domains.is_none()
+            && self.app_bundle_ids.is_none()
     }
 }
 
@@ -573,14 +642,19 @@ fn check_icon_write(e: &mut Errors, b: &UpdateBody) -> Option<IconWrite> {
     })
 }
 
-/// Validates an update against the stored Project and returns the new fields and icon change.
-fn validate_update(
-    p: &Project,
-    b: &UpdateBody,
-) -> Result<(ProjectFields, Option<IconWrite>), ApiError> {
+/// A validated update: the Project's new fields, its icon change and its target lists.
+struct Changes {
+    fields: ProjectFields,
+    icon: Option<IconWrite>,
+    targets: Targets,
+}
+
+/// Validates an update against the stored Project and returns its changes.
+fn validate_update(p: &Project, b: &UpdateBody) -> Result<Changes, ApiError> {
     let mut e = Errors::default();
     let mut f = ProjectFields::from(p);
     let icon = check_icon_write(&mut e, b);
+    let targets = Targets::check(&mut e, &b.external_domains, &b.app_bundle_ids);
     let stored_kind: ProjectType = p.kind.parse().expect("stored type is valid");
     if let Some(mail) = check_mail(&mut e, &b.mail) {
         f.mail = mail;
@@ -644,7 +718,11 @@ fn validate_update(
             }
         }
         e.finish()?;
-        return Ok((f, icon));
+        return Ok(Changes {
+            fields: f,
+            icon,
+            targets,
+        });
     }
 
     if let Some(s) = e.optional_str("slug", &b.slug) {
@@ -706,7 +784,11 @@ fn validate_update(
             "update the Project code separately from source settings",
         ));
     }
-    Ok((f, icon))
+    Ok(Changes {
+        fields: f,
+        icon,
+        targets,
+    })
 }
 
 /// Whether an update turns a `generic` Project into a repository Project. The reverse is never allowed.
@@ -747,6 +829,8 @@ fn check_conversion_members(e: &mut Errors, b: &UpdateBody) {
         ("bun_version", &b.bun_version),
         ("icon", &b.icon),
         ("expected_icon_revision", &b.expected_icon_revision),
+        ("external_domains", &b.external_domains),
+        ("app_bundle_ids", &b.app_bundle_ids),
     ] {
         if v.is_some() {
             e.add(field, "change it in a separate request from the conversion");
@@ -883,7 +967,11 @@ async fn set_nested_fleet(p: &Project, fleet: Option<&NestedFleet>) -> ApiResult
 }
 
 async fn update_core_fields(p: &Project, body: &UpdateBody) -> ApiResult<Project> {
-    let (f, icon) = validate_update(p, body)?;
+    let Changes {
+        fields: f,
+        icon,
+        targets,
+    } = validate_update(p, body)?;
     if let Some(icon) = &icon {
         write_icon(p, icon).await?;
     }
@@ -920,6 +1008,7 @@ async fn update_core_fields(p: &Project, body: &UpdateBody) -> ApiResult<Project
         check_conversion_in_use(p).await?;
     }
     check_instances(p, &f, body).await?;
+    targets.write(p.id).await?;
     Ok(pdb::update_project(p.id, &f, Utc::now()).await?)
 }
 

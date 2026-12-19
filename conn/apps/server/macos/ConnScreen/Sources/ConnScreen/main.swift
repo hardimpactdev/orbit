@@ -5,7 +5,8 @@ import Foundation
 let usage = """
 Usage: ConnScreen [--socket <path>] | --request-permissions | --self-test | --help
 
-Serves the Mac's main display as H.264 and injects input for Conn Server, over a Unix socket.
+Serves the Mac's display as H.264 (its own, or a virtual one sized to the viewer) and injects
+input for Agent Station, over a Unix socket.
 
   --socket <path>         The socket to bind when launchd did not pass one
                           (default: ~/.conn/run/screen.sock).
@@ -72,7 +73,7 @@ final class SelfTest: VideoSink, @unchecked Sendable {
     private var encodedSize = ""
 
     init() {
-        pipeline = VideoPipeline(queue: queue)
+        pipeline = VideoPipeline(queue: queue, owner: -1)
         pipeline.sink = self
     }
 
@@ -102,6 +103,8 @@ final class SelfTest: VideoSink, @unchecked Sendable {
             break
         }
     }
+
+    func pipelineDisplayWillChange() {} // The self-test sends no input.
 
     func pipelineSend(_ kind: Connection.Kind, frame: Data) {
         let payloadBytes = frame.count - ScreenProtocol.lengthPrefixBytes - 1

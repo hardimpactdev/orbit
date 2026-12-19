@@ -36,6 +36,25 @@ use laravel::{
 };
 
 mod api;
+
+/// Whether `id` is a Conn panel ID: 1 to 64 lowercase ASCII letters, digits and hyphens.
+#[must_use]
+pub fn is_panel_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
+/// An Orbit panel's current Project binding: its `orbitProject` slug and, when the row carries one, its
+/// `orbitProjectId`. Both are as stored; neither has been checked against the Projects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredPanel {
+    /// The source Project's API slug, as the panel names it.
+    pub project_slug: String,
+    /// The source Project's numeric ID, when the panel names one.
+    pub project_id: Option<i64>,
+}
 pub use api::{Api, Operation, ToolInput};
 pub mod ci_places;
 pub mod deployment;
@@ -338,6 +357,17 @@ pub trait Extension: Send + Sync + 'static {
 
     /// The caller's existing profile for profile-scoped realtime events, when this extension owns profiles.
     fn realtime_profile<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<Option<i64>>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// The Orbit panel `panel_id` as it is registered now in the settings `node` shares, when this extension owns
+    /// panel registrations. `None` when the node has no such panel. It reads within the caller's transaction and never
+    /// grants access: the caller still checks the Project it names.
+    fn registered_panel<'a>(
+        &'a self,
+        _node: &'a str,
+        _panel_id: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<RegisteredPanel>>> {
         Box::pin(async { Ok(None) })
     }
 

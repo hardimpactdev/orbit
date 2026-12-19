@@ -120,8 +120,13 @@ pub(crate) fn conn_view(environment: &str, conversation: &str) -> Value {
     json!({
         "environment_id": environment,
         "thread_id": conversation,
-        "link": format!("conn://thread/{environment}/{conversation}"),
+        "link": thread_link(environment, conversation),
     })
+}
+
+/// The `orbit://` link that opens a conversation's thread in Commander. Clients still read legacy `conn://` links.
+pub(crate) fn thread_link(environment: &str, conversation: &str) -> String {
+    format!("orbit://thread/{environment}/{conversation}")
 }
 
 /// One recorded attempt of a task: a kept conversation of one of its agents, with its stored export when there is one.

@@ -66,9 +66,6 @@ pub(crate) use tunnel::tunnel_admit;
 /// What the Conn relay needs of this Mac's guests, and the workspace it finds in them.
 #[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 pub(crate) use guest::GUEST_CONN_WORKSPACE_ROOT;
-#[cfg(test)]
-#[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
-pub(crate) use guest::GUEST_WORKSPACE;
 pub(crate) type SystemGuest = VmGuest<RunAs>;
 
 /// Resolves the account that owns the VMs for each run.

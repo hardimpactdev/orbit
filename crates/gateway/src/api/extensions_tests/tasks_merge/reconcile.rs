@@ -201,14 +201,14 @@ async fn dequeues_and_red_checks_hold_a_head_until_a_new_commit() {
         assert_eq!(github.lock().unwrap().queued, [76]);
         assert_eq!(pull_state("dequeued_reason").await, None);
 
-        // Evicted for red CI: a veto on the head, though its own checks are green.
+        // Evicted for red CI: held, though its own checks are green.
         github.lock().unwrap().queued.clear();
         assert_eq!(handled(&s, "pull_request", &dequeued(76, MOVED, "CI_FAILURE")).await, "ignored");
         assert_eq!(pull_state("failed_check").await.as_deref(), Some("merge_queue"));
         tick().await;
         assert!(github.lock().unwrap().queued.is_empty());
 
-        // A red check named by its webhook is kept, even when its rerun is green before the read.
+        // A red check named by its webhook is kept as evidence, and a rerun green before the read admits the head.
         {
             let mut github = github.lock().unwrap();
             github.pulls.get_mut(&76).unwrap()["head"]["sha"] = json!(HEAD);
@@ -218,7 +218,7 @@ async fn dequeues_and_red_checks_hold_a_head_until_a_new_commit() {
             "details_url": "https://github.com/acme/probe-project/actions/runs/31/job/32",
             "pull_requests": [{"number": 76}]
         }});
-        assert_eq!(handled(&s, "check_run", &red).await, "ignored");
+        assert_eq!(handled(&s, "check_run", &red).await, "scheduled");
         assert_eq!(pull_state("failed_check").await.as_deref(), Some("lint"));
         let run: Option<i64> = db::sql("SELECT failed_run_id FROM task_pull_state WHERE pull_request = 76")
             .unwrap()
@@ -226,17 +226,18 @@ async fn dequeues_and_red_checks_hold_a_head_until_a_new_commit() {
             .await
             .unwrap();
         assert_eq!(run, Some(31));
+        assert_eq!(github.lock().unwrap().queued, [76]);
         tick().await;
-        assert!(github.lock().unwrap().queued.is_empty());
+        assert_eq!(github.lock().unwrap().queued, [76]);
     })
     .await;
 }
 
-/// A red commit status names no pull request, yet vetoes the open pull request at its head even when it is green again
-/// before any read; a late failure of an earlier head never replaces the live head's; closing and reopening the same
-/// head keeps its veto, while reopening ends a manual dequeue's hold.
+/// A red commit status names no pull request, yet is recorded on the open pull request at its head as evidence, while a
+/// head green again before any read is admitted; a late failure of an earlier head never replaces the live head's;
+/// closing and reopening the same head keeps its evidence, and reopening ends a manual dequeue's hold.
 #[tokio::test]
-async fn statuses_late_failures_and_reopening_keep_the_veto_of_the_live_head() {
+async fn statuses_late_failures_and_reopening_keep_the_evidence_of_the_live_head() {
     let github = MockGitHub::default();
     let app = merge_app(Arc::clone(&github));
     app.scope(async || {
@@ -246,32 +247,33 @@ async fn statuses_late_failures_and_reopening_keep_the_veto_of_the_live_head() {
 
         // GitHub's own read is green throughout: only the delivery shows the failure.
         let red = json!({"state": "failure", "sha": HEAD, "context": "test"});
-        assert_eq!(handled(&s, "status", &red).await, "ignored");
+        assert_eq!(handled(&s, "status", &red).await, "scheduled");
         assert_eq!(pull_state("failed_sha").await.as_deref(), Some(HEAD));
         assert_eq!(pull_state("failed_check").await.as_deref(), Some("test"));
-        let green = json!({"state": "success", "sha": HEAD, "branches": [{"name": "feature"}]});
-        assert_eq!(handled(&s, "status", &green).await, "ignored");
+        assert_eq!(github.lock().unwrap().queued, [76]);
+        github.lock().unwrap().queued.clear();
 
-        // A late failure of an earlier head neither replaces nor clears the live head's veto.
+        // A late failure of an earlier head neither replaces nor clears the live head's evidence.
         let late = json!({"action": "completed", "check_run": {
             "head_sha": MOVED, "conclusion": "failure", "id": 3, "name": "old",
             "pull_requests": [{"number": 76}]
         }});
-        assert_eq!(handled(&s, "check_run", &late).await, "ignored");
+        handled(&s, "check_run", &late).await;
         assert_eq!(pull_state("failed_sha").await.as_deref(), Some(HEAD));
         assert_eq!(pull_state("failed_check").await.as_deref(), Some("test"));
-        tick().await;
-        assert!(github.lock().unwrap().queued.is_empty());
+        github.lock().unwrap().queued.clear();
 
-        // Closed unmerged and reopened on the same head: still out.
+        // Closed unmerged and reopened on the same green head: queued, its evidence kept.
         github.lock().unwrap().pulls.get_mut(&76).unwrap()["state"] = json!("closed");
         assert_eq!(handled(&s, "pull_request", &opened(76, HEAD)).await, "ignored");
         github.lock().unwrap().pulls.get_mut(&76).unwrap()["state"] = json!("open");
         let reopened = |head: &str| {
             json!({"action": "reopened", "pull_request": {"number": 76, "head": {"sha": head}}})
         };
-        assert_eq!(handled(&s, "pull_request", &reopened(HEAD)).await, "ignored");
+        assert_eq!(handled(&s, "pull_request", &reopened(HEAD)).await, "scheduled");
         assert_eq!(pull_state("failed_check").await.as_deref(), Some("test"));
+        assert_eq!(github.lock().unwrap().queued, [76]);
+        github.lock().unwrap().queued.clear();
 
         // A manual dequeue of a new head holds it until the pull request is reopened.
         {
@@ -517,11 +519,11 @@ async fn a_tick_reads_each_pending_task_pull_request_once_and_mints_and_reads_th
     .await;
 }
 
-/// GitHub revokes the cached merge-queue token: Factory mints a new one once, keeps the red check its webhook named
-/// although GitHub already shows the rerun green, and never queues that head. A new token refused again fails the read
-/// after one retry, without a loop.
+/// GitHub revokes the cached merge-queue token: Factory mints a new one once and keeps the red check its webhook named
+/// as evidence, although GitHub already shows the rerun green and queues the head. A new token refused again fails the
+/// read after one retry, without a loop.
 #[tokio::test]
-async fn a_refused_merge_queue_token_is_minted_again_once_and_the_named_failure_still_vetoes() {
+async fn a_refused_merge_queue_token_is_minted_again_once_and_the_named_failure_is_kept() {
     let github = MockGitHub::default();
     let app = merge_app(Arc::clone(&github));
     app.scope(async || {
@@ -555,11 +557,12 @@ async fn a_refused_merge_queue_token_is_minted_again_once_and_the_named_failure_
             "head_sha": HEAD, "conclusion": "failure", "id": 9, "name": "lint",
             "pull_requests": [{"number": 76}]
         }});
-        assert_eq!(handled(&s, "check_run", &red).await, "ignored");
+        assert_eq!(handled(&s, "check_run", &red).await, "scheduled");
+        // Admission reads the pull request once more before it queues the head.
         let delivered = requests(&github);
         assert_eq!(
             (count(&delivered, mint), count(&delivered, read)),
-            (1, 2),
+            (1, 3),
             "{delivered:#?}"
         );
         assert_eq!(
@@ -580,13 +583,10 @@ async fn a_refused_merge_queue_token_is_minted_again_once_and_the_named_failure_
                 .unwrap()
                 .map(|row| (row.try_get(0).unwrap(), row.try_get(1).unwrap()));
         assert_eq!(first, Some(("failed".to_owned(), Some("lint".to_owned()))));
-        assert_eq!(
-            admission_refusal(&s, task).await,
-            "tasks.pr_merge.failed_check"
-        );
+        assert_eq!(admission_refusal(&s, task).await, Value::Null);
         tick().await;
         assert_eq!(count(&requests(&github), mint), 0);
-        assert!(github.lock().unwrap().queued.is_empty());
+        assert_eq!(github.lock().unwrap().queued, [76]);
 
         // The new token refused too: each read is sent again once, then fails.
         github.lock().unwrap().revoked.push(REFRESHED);
@@ -597,7 +597,7 @@ async fn a_refused_merge_queue_token_is_minted_again_once_and_the_named_failure_
             (2, 2),
             "{refused:#?}"
         );
-        assert!(github.lock().unwrap().queued.is_empty());
+        assert_eq!(github.lock().unwrap().queued, [76]);
     })
     .await;
 }

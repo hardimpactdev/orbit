@@ -2283,7 +2283,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
             assert_eq!(record["scope"], "per_subtask");
             assert_eq!(
                 record["conn"]["link"],
-                format!("conn://thread/env-{instance}/agent-{instance}")
+                format!("orbit://thread/env-{instance}/agent-{instance}")
             );
             let (listed, error) = tool(&s, "task-agent-list", json!({"task": task})).await;
             assert!(!error, "{listed}");
@@ -2805,13 +2805,25 @@ async fn wake_bind(
     instance_status: &str,
     power: &str,
 ) -> i64 {
+    wake_bind_on(WAKE_NODE, project, task, status, instance_status, power).await
+}
+
+/// [`wake_bind`] with the copy on `node`.
+async fn wake_bind_on(
+    node: &str,
+    project: i64,
+    task: &Value,
+    status: &str,
+    instance_status: &str,
+    power: &str,
+) -> i64 {
     let id = task.as_i64().unwrap();
     let name = format!("task-{id}-wake");
     let now = chrono::Utc::now();
     let instance = db::instances::insert(
         &db::instances::NewInstance {
             project_id: project,
-            node: WAKE_NODE.into(),
+            node: node.into(),
             worker_node: None,
             name: name.clone(),
             branch: Some(name.clone()),
@@ -4789,6 +4801,123 @@ async fn wake_unbound_is_inert(s: &TestState, task: &Value, copy: i64, state: &s
     }
 }
 
+/// The status of Operation `id` once it is neither queued nor running. Panics after `max_wait`.
+async fn settled_within(id: uuid::Uuid, max_wait: std::time::Duration) -> db::Status {
+    let deadline = tokio::time::Instant::now() + max_wait;
+    loop {
+        let op = db::get_operation(id).await.unwrap().unwrap();
+        if !matches!(op.status, db::Status::Queued | db::Status::Running) {
+            return op.status;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Operation {id} ({}) did not settle within {max_wait:?}",
+            op.kind
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// The 2026-12-19 deadlock: a fleet `node.converge` (`*`) holds every Linux node while a task's `tasks.wake` waits for
+/// its `instance.wake`, queued behind the converge. The Tasks post-converge hook retries the deferred wakes, which admit
+/// that task a second time. The hook detaches that retry, and the second admission never waits behind the running wake,
+/// so the converge ends and releases its node locks at once; then the queued `instance.wake` runs and the one
+/// `tasks.wake` succeeds, never doubled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fleet_node_converge_finishes_while_a_task_wake_waits_behind_it() {
+    let node = std::sync::Arc::new(WakeNode::default());
+    let app = wake_app(std::sync::Arc::clone(&node));
+    app.scope(async || {
+        let (s, project, placing) = wake_placing_gateway(&app).await;
+        let task = todo_task(&s, project).await;
+        wake_bind_on(
+            placing,
+            project,
+            &task,
+            "waiting_for_review",
+            "active",
+            "asleep",
+        )
+        .await;
+        admission_signals_settled(&app).await;
+        let agent = std::sync::Arc::clone(s.bus.agent().unwrap());
+
+        // A fleet converge holds every node while its order runs.
+        agent.hold_kind(orbit_proto::action::NODE_CONVERGE);
+        let (status, converge) = call(
+            &s,
+            Method::POST,
+            "/api/v1/nodes/converge",
+            Some(json!({"nodes": [placing]})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{converge}");
+        assert_eq!(converge["data"]["node"], "*", "{converge}");
+        assert_eq!(converge["data"]["status"], "running", "{converge}");
+        let converge: uuid::Uuid = converge["data"]["id"].as_str().unwrap().parse().unwrap();
+        agent.wait_for_held_receipt().await;
+
+        // The task's wake starts; its `instance.wake` queues behind the converge. A step waits for the wake, so the
+        // converge's hook retries it as a deferred wake.
+        let (status, woken) = wake_http(&s, &task, uuid::Uuid::new_v4()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{woken}");
+        wake_sql(
+            "UPDATE task_instances SET wake_requested_at = ?2 WHERE task_id = ?1",
+            task.as_i64().unwrap(),
+            "2026-12-19T04:18:26Z",
+        )
+        .await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while db::sql(
+            "SELECT COUNT(*) FROM operations WHERE kind = 'instance.wake' AND status = 'queued'",
+        )
+        .unwrap()
+        .scalar::<i64>()
+        .await
+        .unwrap()
+            != Some(1)
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the instance.wake never queued behind the converge"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)),
+            0
+        );
+
+        // The converge ends promptly once its order returns, and frees the node for the queued wake.
+        agent.hold(false);
+        s.bus.release_held();
+        assert_eq!(
+            settled_within(converge, std::time::Duration::from_secs(10)).await,
+            db::Status::Succeeded
+        );
+        let op = lifecycle_done(&app, &woken["data"], "tasks.wake").await;
+        assert_eq!(
+            op.status,
+            orbit_extension::OperationStatus::Succeeded,
+            "{op:?}"
+        );
+        // The Tasks hook's detached deferred-wake retry ended too, and found nothing left to wake.
+        admission_signals_settled(&app).await;
+        crate::extensions::settle_background().await;
+        assert_eq!(
+            agent_orders(&node, Some(orbit_proto::action::INSTANCE_WAKE)),
+            1
+        );
+        assert_eq!(
+            operations_of("tasks.wake").await,
+            1,
+            "the wake is not doubled"
+        );
+        assert_eq!(operations_of("instance.wake").await, 1);
+    })
+    .await;
+}
+
 /// A real `task:start` binds the Instance only after its clone succeeded, but the restricted copy exists under the
 /// reserved name from the start. While the clone is held in `creating`, every read (HTTP, MCP, list) says `creating`
 /// with no `instance_id`, `unknown` power, setup and Station and no `wake`, and sends nothing to the node; `task:wake`
@@ -5546,6 +5675,7 @@ async fn a_promotion_or_rollback_resumes_starts_its_old_default_held(app: Applic
             wireguard_peer: None,
             wireguard: None,
             broker: None,
+            dns_resolution: None,
             instance_power: Default::default(),
             node: "dev".into(),
             observed_at: chrono::Utc::now(),

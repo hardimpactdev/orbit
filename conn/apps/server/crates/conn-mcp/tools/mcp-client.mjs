@@ -1,6 +1,5 @@
-// A small MCP client over Streamable HTTP, and the two ways to get a credential for `/mcp`
-// from outside a thread. Shared by the flows and probe runs; no dependencies.
-import * as NodeCrypto from "node:crypto";
+// A small MCP client over Streamable HTTP, and a way to get a credential for `/mcp` from
+// outside a thread. Shared by the flows and probe runs; no dependencies.
 
 const PROTOCOL = "2025-06-18";
 
@@ -16,62 +15,6 @@ export async function pairBearer(origin, code) {
   const json = await response.json();
   if (!response.ok) throw new Error(`pairing failed ${response.status}: ${JSON.stringify(json)}`);
   return json.access_token;
-}
-
-/**
- * The TypeScript server's outside-client path: an MCP approval code from
- * `/api/auth/pairing-token`, then OAuth (register, decision, PKCE token exchange).
- */
-export async function oauthMcpToken(origin, bearer, access = "full-access") {
-  const post = async (path, body, headers = {}) => {
-    const response = await fetch(`${origin}${path}`, {
-      method: "POST",
-      headers: { "content-type": "application/json", ...headers },
-      body: JSON.stringify(body),
-    });
-    const text = await response.text();
-    if (!response.ok) throw new Error(`${path} ${response.status}: ${text}`);
-    return JSON.parse(text);
-  };
-  const approval = await post(
-    "/api/auth/pairing-token",
-    { label: "conn-mcp parity", access },
-    { authorization: `Bearer ${bearer}` },
-  );
-  const redirectUri = "http://127.0.0.1:9/callback";
-  const client = await post("/oauth/mcp/register", {
-    client_name: "conn-mcp parity",
-    redirect_uris: [redirectUri],
-    token_endpoint_auth_method: "none",
-  });
-  const verifier = NodeCrypto.randomBytes(32).toString("base64url");
-  const challenge = NodeCrypto.createHash("sha256").update(verifier).digest("base64url");
-  const authorization = {
-    response_type: "code",
-    client_id: client.client_id,
-    redirect_uri: redirectUri,
-    code_challenge: challenge,
-    code_challenge_method: "S256",
-    state: "s",
-    resource: `${origin}/mcp`,
-  };
-  const decided = await post("/oauth/mcp/decision", {
-    authorization,
-    decision: { _tag: "pairing-code", access, code: approval.credential },
-  });
-  const code = new URL(decided.redirectTo).searchParams.get("code");
-  const form = new URLSearchParams({
-    grant_type: "authorization_code",
-    code,
-    redirect_uri: redirectUri,
-    client_id: client.client_id,
-    code_verifier: verifier,
-    resource: `${origin}/mcp`,
-  });
-  const response = await fetch(`${origin}/oauth/mcp/token`, { method: "POST", body: form });
-  const token = await response.json();
-  if (!response.ok) throw new Error(`token ${response.status}: ${JSON.stringify(token)}`);
-  return token.access_token;
 }
 
 /** Reads one JSON-RPC reply from a JSON or SSE body. */

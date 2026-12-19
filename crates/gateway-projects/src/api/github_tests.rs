@@ -146,21 +146,14 @@ async fn install_registers_the_webhook_manifest_through_the_callback(app: Applic
     );
     assert_eq!(manifest["default_permissions"]["issues"], "read");
     assert_eq!(manifest["default_permissions"]["merge_queues"], "read");
-    assert_eq!(
-        manifest["default_events"],
-        json!([
-            "check_suite",
-            "check_run",
-            "status",
-            "pull_request",
-            "merge_group",
-            "pull_request_review",
-            "pull_request_review_comment",
-            "issue_comment",
-            "push",
-            "release"
-        ])
-    );
+    assert_eq!(manifest["default_events"], json!(gdb::APP_EVENTS));
+    assert_eq!(gdb::APP_EVENTS.len(), 11);
+    for event in super::merge_events::EVENTS.iter().chain(&["push"]) {
+        assert!(
+            gdb::APP_EVENTS.contains(event),
+            "{event} is handled but not subscribed"
+        );
+    }
     let wrong = s.app.get("/api/v1/github/app/register?state=nope").await;
     assert_eq!(wrong.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
@@ -313,15 +306,51 @@ async fn show_distinguishes_unobserved_empty_and_ready_webhook_events(app: Appli
         "check_run",
         "status",
         "release",
-        "pull_request"
+        "pull_request",
+        "merge_group",
+        "pull_request_review",
+        "pull_request_review_comment",
+        "pull_request_review_thread",
+        "issue_comment"
     ]);
     assert!(show["data"]["events"].is_null());
     assert_eq!(show["data"]["missing_events"], required);
     assert_eq!(show["data"]["webhook_events_ok"], false);
 
-    let without_pull_request = json!(["push", "check_suite", "check_run", "status", "release"]);
+    // The six events the App subscribed to before merge queue and feedback events joined the list.
+    let deployments_only = json!([
+        "push",
+        "check_suite",
+        "check_run",
+        "status",
+        "release",
+        "pull_request"
+    ]);
+    let without_pull_request = json!([
+        "push",
+        "check_suite",
+        "check_run",
+        "status",
+        "release",
+        "merge_group",
+        "pull_request_review",
+        "pull_request_review_comment",
+        "pull_request_review_thread",
+        "issue_comment"
+    ]);
     for (events, missing, ready) in [
         (json!([]), required.clone(), false),
+        (
+            deployments_only,
+            json!([
+                "merge_group",
+                "pull_request_review",
+                "pull_request_review_comment",
+                "pull_request_review_thread",
+                "issue_comment"
+            ]),
+            false,
+        ),
         (without_pull_request, json!(["pull_request"]), false),
         (required, json!([]), true),
     ] {

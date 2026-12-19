@@ -6,7 +6,7 @@ use std::net::Ipv4Addr;
 use orbit_proto::hub_switch::WireGuardHubPeer;
 use serde_json::json;
 
-use super::super::dns::Dns;
+use super::super::dns::ZoneFile;
 use super::super::fixture::{Fixture, RESOLVED, other_public, public};
 use super::super::{fence_hub, remove_hub, retire_hub, wireguard_up};
 use super::*;
@@ -50,10 +50,10 @@ fn make_peer(f: &Fixture) {
     peer::converge(&f.host, &input, "digest".into()).unwrap();
 }
 
-/// The private DNS the hub serves, saved as `vpn.converge` saves it. Answers the server and its file.
-fn private_dns(f: &Fixture) -> (Dns, std::path::PathBuf) {
+/// The private DNS zone file, saved as `vpn.converge` saves it. Answers the zone file and its path.
+fn private_dns(f: &Fixture) -> (ZoneFile, std::path::PathBuf) {
     let state = f.root.join("agent-state");
-    let dns = Dns::detached(state.to_str().unwrap());
+    let dns = ZoneFile::new(state.to_str().unwrap());
     dns.apply(
         serde_json::from_value(json!({
             "listen": "10.6.0.1",
@@ -63,7 +63,7 @@ fn private_dns(f: &Fixture) -> (Dns, std::path::PathBuf) {
     )
     .unwrap();
     let file = state.join("vpn").join("dns.json");
-    assert!(file.is_file());
+    assert!(file.is_file() && file == dns.path());
     (dns, file)
 }
 
@@ -176,7 +176,7 @@ fn retire_then_role_removal_clears_the_fence_and_preserves_dns() {
     assert!(out.get("dns_withdrawn").is_none(), "{out}");
     assert!(!f.host.fence().exists());
     assert!(file.exists(), "VPN removal preserves the saved zone");
-    assert!(dns.saved_zone().unwrap().is_some());
+    assert!(dns.saved().unwrap().is_some());
     make_hub(&f);
     assert!(f.kernel.exists("orbit"));
 }

@@ -544,3 +544,44 @@ fn a_document_may_not_grow_past_eight_device_types_but_may_shrink() {
     assert!(!check(9, 8));
     assert!(check(9, 10), "a write that shrinks passes");
 }
+
+#[test]
+fn a_registered_orbit_panel_names_its_current_project_binding() {
+    let settings = |items: Value| -> Map<String, Value> {
+        json!({"panels": {"schema": 2, "items": items}})
+            .as_object()
+            .unwrap()
+            .clone()
+    };
+    let with_id = json!({"id": "shop", "driver": "orbit", "name": "Shop", "orbitProject": "shop",
+        "orbitProjectId": 7, "url": "https://shop.example.com/"});
+    let document = settings(json!([
+        {"id": "files", "driver": "builtin"},
+        orbit_panel(),
+        with_id,
+        {"id": "off", "driver": "orbit", "name": "Off", "orbitProject": "off", "enabled": false,
+         "url": "https://off.example.com/"},
+        {"id": "bad", "driver": "orbit", "name": "Bad", "orbitProject": "bad", "orbitProjectId": "7",
+         "url": "https://bad.example.com/"},
+    ]));
+    assert_eq!(
+        registered_orbit_panel(&document, "tasks"),
+        Some(RegisteredPanel {
+            project_slug: "orbit".into(),
+            project_id: None
+        })
+    );
+    assert_eq!(
+        registered_orbit_panel(&document, "shop"),
+        Some(RegisteredPanel {
+            project_slug: "shop".into(),
+            project_id: Some(7)
+        })
+    );
+    // A built-in, disabled, malformed, unknown or removed panel registers nothing.
+    for id in ["files", "off", "bad", "absent"] {
+        assert_eq!(registered_orbit_panel(&document, id), None, "{id}");
+    }
+    assert_eq!(registered_orbit_panel(&settings(json!([])), "tasks"), None);
+    assert_eq!(registered_orbit_panel(&Map::new(), "tasks"), None);
+}

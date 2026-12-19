@@ -22,6 +22,9 @@ use zeroize::Zeroizing;
 
 use crate::conn_relay::{Access, Instances, Session};
 
+pub mod host;
+pub mod register;
+
 /// Runs the server's CLI in the guest with the given arguments and answers its standard output.
 pub type Cli<'a> = &'a dyn Fn(&[&str]) -> Result<Zeroizing<String>, String>;
 
@@ -39,6 +42,8 @@ pub struct Environment {
     pub id: String,
     /// The server's version, when the document names one.
     pub version: Option<String>,
+    /// The server's display label, when the document names one.
+    pub label: Option<String>,
 }
 
 /// Reads the server's environment document at `at`, once.
@@ -71,6 +76,7 @@ pub fn parse_environment(status: u16, body: &str) -> Result<Environment, String>
     Ok(Environment {
         id,
         version: short(&doc["version"]),
+        label: short(&doc["label"]),
     })
 }
 
@@ -708,20 +714,36 @@ impl IssueParams {
 /// # Errors
 /// The CLI failed or the token could not be sealed.
 pub fn session_issue(cli: Cli<'_>, p: &IssueParams) -> Result<Value, String> {
-    drop_subject(cli, &p.subject)?;
+    issue_sealed(cli, &p.subject, &p.label, &p.seal_to)
+}
+
+/// A session that lasts until revoked under `subject`, its token sealed to `seal_to`, by whichever Conn Server `cli`
+/// runs: an Instance's ([`session_issue`]) or the host Node's ([`host::session_issue`]). A session an
+/// earlier run left under `subject` goes first, so a resent order never leaves two. Answers `{session_id, sealed}`,
+/// `sealed` holding `{"token"}`; the plain token lives only in zeroized buffers.
+///
+/// # Errors
+/// The CLI failed or the token could not be sealed.
+pub fn issue_sealed(
+    cli: Cli<'_>,
+    subject: &str,
+    label: &str,
+    seal_to: &str,
+) -> Result<Value, String> {
+    drop_subject(cli, subject)?;
     let issued = issue(
         cli,
         &[
             "--label",
-            &p.label,
+            label,
             "--subject",
-            &p.subject,
+            subject,
             "--ttl",
             "until-revoked",
         ],
     )?;
     let plain = Zeroizing::new(json!({"token": issued.token.as_str()}).to_string());
-    let sealed = orbit_proto::seal::seal(&p.seal_to, plain.as_bytes())
+    let sealed = orbit_proto::seal::seal(seal_to, plain.as_bytes())
         .map_err(|e| format!("conn.session_failed: seal: {e}"))?;
     Ok(json!({"session_id": issued.id, "sealed": sealed}))
 }
@@ -1285,14 +1307,19 @@ mod tests {
             parse_environment(200, r#"{"environmentId":"env-1","a":true}"#),
             Ok(Environment {
                 id: "env-1".into(),
-                version: None
+                version: None,
+                label: None,
             })
         );
         assert_eq!(
-            parse_environment(200, r#"{"environmentId":"env-1","version":"0.9.1"}"#),
+            parse_environment(
+                200,
+                r#"{"environmentId":"env-1","version":"0.9.1","label":"nick"}"#
+            ),
             Ok(Environment {
                 id: "env-1".into(),
-                version: Some("0.9.1".into())
+                version: Some("0.9.1".into()),
+                label: Some("nick".into()),
             })
         );
         for (status, body) in [
