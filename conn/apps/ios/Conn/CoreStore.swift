@@ -778,6 +778,113 @@ final class CoreStore {
         return result
     }
 
+    // MARK: - Brief proposal submissions (Save draft, Save and start)
+
+    /// Each proposal's Save draft / Save and start state, in memory only, keyed by identity epoch,
+    /// environment, thread and proposal. It outlives the preview sheet, so closing and reopening it
+    /// keeps the `submissionId` and any locked snapshot; sign-out and an account or server switch
+    /// drop it all, and a relaunch never brings it back.
+    private(set) var briefSubmissions: [BriefSubmissionKey: BriefSubmission] = [:]
+    /// Bumped with every drop; an answer applies only under the generation its request began in.
+    @ObservationIgnored private var briefSubmissionGeneration: UInt64 = 0
+    /// Sends a draft to Hub (`OrbitCore.saveTaskDraft` / `saveAndStartTask`). Tests replace it.
+    @ObservationIgnored var sendTaskDraft: (@MainActor (BriefSubmitAction, FfiTaskDraftSubmission) async throws -> FfiTaskSummary)?
+
+    /// The submission key for a proposal shown in `threadId` on this store's environment, or `nil`
+    /// before the environment is known.
+    func briefSubmissionKey(threadId: String, proposalId: String) -> BriefSubmissionKey? {
+        guard let environmentId else { return nil }
+        return BriefSubmissionKey(identityEpoch: identityEpoch, environmentId: environmentId, threadId: threadId,
+                                  proposalId: proposalId)
+    }
+
+    /// The proposal's submission. One never sent reads as a fresh one; its `submissionId` is
+    /// minted and kept with its first request.
+    func briefSubmission(_ key: BriefSubmissionKey) -> BriefSubmission {
+        briefSubmissions[key] ?? BriefSubmission()
+    }
+
+    /// Save draft or Save and start from the editor's accepted fields (`nil` while it holds errors).
+    /// Refused while a request is out, after no answer (Retry instead) and once a start is recorded.
+    func submitBrief(_ action: BriefSubmitAction, key: BriefSubmissionKey, fields: BriefSubmissionFields?, editable: Bool) {
+        guard key.identityEpoch == identityEpoch else { return }
+        var submission = briefSubmission(key)
+        guard let request = submission.submit(action, fields: fields, editable: editable) else { return }
+        briefSubmissions[key] = submission
+        send(request, key: key)
+    }
+
+    /// Retry after no answer: the exact snapshot with the same `submissionId`.
+    func retryBrief(key: BriefSubmissionKey, editable: Bool) {
+        guard key.identityEpoch == identityEpoch, var submission = briefSubmissions[key],
+              let request = submission.retry(editable: editable) else { return }
+        briefSubmissions[key] = submission
+        send(request, key: key)
+    }
+
+    /// "Discard and start over": forgets the unconfirmed request and mints a fresh `submissionId`.
+    func discardBrief(key: BriefSubmissionKey) {
+        guard var submission = briefSubmissions[key], submission.canDiscard else { return }
+        submission.discard()
+        briefSubmissions[key] = submission
+    }
+
+    private func send(_ request: BriefSubmissionRequest, key: BriefSubmissionKey) {
+        let generation = briefSubmissionGeneration
+        let epoch = identityEpoch
+        let transport: @MainActor (BriefSubmitAction, FfiTaskDraftSubmission) async throws -> FfiTaskSummary
+        if let sendTaskDraft {
+            transport = sendTaskDraft
+        } else {
+            do {
+                let orbit = try orbitCore()
+                transport = { action, draft in
+                    switch action {
+                    case .saveDraft: try await orbit.saveTaskDraft(draft: draft)
+                    case .saveAndStart: try await orbit.saveAndStartTask(draft: draft)
+                    }
+                }
+            } catch {
+                // Nothing was sent: a definite refusal, never an ambiguous one.
+                completeBrief(request, key: key, .failure(.Rejected(status: 0, code: nil, message: connectionMessage(error))))
+                return
+            }
+        }
+        Task { [weak self] in
+            let result: Result<FfiTaskSummary, FfiTaskSubmitError>
+            do {
+                result = .success(try await transport(request.action, request.draft))
+            } catch let error as FfiTaskSubmitError {
+                result = .failure(error)
+            } catch {
+                // An answer Conn could not read: the draft may be saved.
+                result = .failure(.Unreachable(message: String(describing: error)))
+            }
+            // Another account, server or sign-out since: the answer is not this session's.
+            guard let self, generation == self.briefSubmissionGeneration, epoch == self.identityEpoch else { return }
+            self.completeBrief(request, key: key, result)
+        }
+    }
+
+    private func completeBrief(_ request: BriefSubmissionRequest, key: BriefSubmissionKey,
+                               _ result: Result<FfiTaskSummary, FfiTaskSubmitError>) {
+        guard var submission = briefSubmissions[key] else { return }
+        submission.complete(request.token, result)
+        briefSubmissions[key] = submission
+    }
+
+    /// Drops every submission and any answer still in flight.
+    private func endBriefSubmissions() {
+        briefSubmissionGeneration &+= 1
+        briefSubmissions.removeAll()
+    }
+
+    /// Where a preview sheet stands now, for its navigation recheck.
+    func briefSourceContext(threadId: String) -> BriefSourceContext {
+        BriefSourceContext(identityEpoch: identityEpoch, environmentId: environmentId, threadId: threadId,
+                           threadOpen: openThread?.threadId == threadId)
+    }
+
     // MARK: - Session
 
     func connectThroughOrbit() {
@@ -1327,6 +1434,7 @@ final class CoreStore {
         session?.signOut()
         projectIdentityConnection = nil
         endProjectIconEdits()
+        endBriefSubmissions()
         lastError = nil
     }
 
@@ -1558,6 +1666,7 @@ final class CoreStore {
             session?.resetProjectIdentity()
             projectIdentityConnection = nil
             endProjectIconEdits()
+            endBriefSubmissions()
             // A link the old account or server was resolving, or showed, is not this one's.
             supersedeLinks()
             imageThumbnails.clear()

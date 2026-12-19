@@ -16,6 +16,8 @@ struct ThreadView: View {
     let onTemplate: (String) -> Void
     /// Opens a pull request's native record (`PullRequestRecord`).
     let onOpenPullRequest: (FfiThreadPullRequest) -> Void
+    /// Opens the hosted Tasks panel for a task a brief proposal saved; `nil` shows only its `#id`.
+    let onOpenTasks: (() -> Void)?
     @State private var setup: FfiWorktreeSetup?
 
     @Environment(\.connTheme) private var theme
@@ -73,7 +75,8 @@ struct ThreadView: View {
         onOpenThread: @escaping (String, String?) -> Void,
         onOpenLink: @escaping (ThreadLink) -> Void,
         onTemplate: @escaping (String) -> Void,
-        onOpenPullRequest: @escaping (FfiThreadPullRequest) -> Void
+        onOpenPullRequest: @escaping (FfiThreadPullRequest) -> Void,
+        onOpenTasks: (() -> Void)? = nil
     ) {
         self.store = store
         self.threadId = threadId
@@ -85,6 +88,7 @@ struct ThreadView: View {
         self.onOpenLink = onOpenLink
         self.onTemplate = onTemplate
         self.onOpenPullRequest = onOpenPullRequest
+        self.onOpenTasks = onOpenTasks
         self._settled = State(initialValue: initialSettled)
         // Start at the screen size, so the first frame of a push already lays the title out
         // between the buttons instead of full width (the geometry arrives a frame later).
@@ -349,11 +353,15 @@ struct ThreadView: View {
         if let snapshot, let proposal = BriefProposalFeed.proposal(snapshot.feedDetails[request.proposalId]) {
             let access = briefAccess
             BriefProposalSheet(
+                store: store,
+                threadId: threadId,
+                proposalId: request.proposalId,
                 proposal: proposal,
                 base: BriefProposalFeed.baseCheck(for: request.proposalId, orderedEntryIds: snapshot.entries.map(\.entryId),
                                                   details: snapshot.feedDetails),
                 access: access,
-                onClose: { briefPreview = nil }
+                onClose: { briefPreview = nil },
+                onOpenTasks: onOpenTasks
             )
             // A changed proposal or access starts a fresh editor: no edit carries over.
             .id(feedSignature(proposal, access))
