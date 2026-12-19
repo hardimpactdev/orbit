@@ -146,6 +146,7 @@ fn pin(sha: &str, digest: &str) -> Release {
         sha256: digest.into(),
         source: "orbit-agent".into(),
         unit: None,
+        manifest: None,
     }
 }
 

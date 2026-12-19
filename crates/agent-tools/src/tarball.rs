@@ -30,6 +30,53 @@ pub struct ReleaseInput {
     /// A systemd unit to restart after the switch, for a service such as the Conn Server.
     #[serde(default)]
     pub unit: Option<String>,
+    /// The promoted release manifest entry the pin was taken from, when the Hub pinned it from one. Older pins and
+    /// release Tools such as the Conn Server leave it out; `sha256` stays the always-checked integrity guard.
+    #[serde(default)]
+    pub manifest: Option<ManifestIdentity>,
+}
+
+/// A pin's promoted release manifest entry identity (`technician`, `linux-x86_64`), checked when present: the platform
+/// before anything is downloaded, the unpacked executable's digest before it can be activated, and the component by the
+/// Tool that knows which one it installs.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct ManifestIdentity {
+    /// The manifest entry's component, such as `technician`.
+    pub component: String,
+    /// The manifest entry's platform, such as `linux-x86_64` or `darwin-arm64`.
+    pub platform: String,
+    /// The SHA-256 of the executable the archive must unpack, in lower-case hex. It is not the archive's digest: a
+    /// signed macOS archive and its executable each have their own.
+    #[serde(default)]
+    pub binary_sha256: Option<String>,
+}
+
+/// This host's platform as a release manifest names it (`linux-x86_64`, `darwin-arm64`).
+pub fn host_platform() -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        os => os,
+    };
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        arch => arch,
+    };
+    format!("{os}-{arch}")
+}
+
+fn valid_sha256(sha256: &str) -> bool {
+    sha256.len() == 64
+        && sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-".contains(&b))
 }
 
 impl std::fmt::Debug for ReleaseInput {
@@ -39,6 +86,7 @@ impl std::fmt::Debug for ReleaseInput {
             .field("sha256", &self.sha256)
             .field("source", &self.source)
             .field("unit", &self.unit)
+            .field("manifest", &self.manifest)
             .finish_non_exhaustive()
     }
 }
@@ -73,12 +121,7 @@ impl ReleaseInput {
         {
             return invalid("url");
         }
-        if self.sha256.len() != 64
-            || !self
-                .sha256
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        {
+        if !valid_sha256(&self.sha256) {
             return invalid("sha256");
         }
         if !valid_source(&self.source) {
@@ -86,6 +129,71 @@ impl ReleaseInput {
         }
         if self.unit.as_deref().is_some_and(|u| !valid_unit(u)) {
             return invalid("unit");
+        }
+        if let Some(manifest) = &self.manifest {
+            if !valid_name(&manifest.component) {
+                return invalid("manifest.component");
+            }
+            if !valid_name(&manifest.platform) {
+                return invalid("manifest.platform");
+            }
+            if manifest
+                .binary_sha256
+                .as_deref()
+                .is_some_and(|sha| !valid_sha256(sha))
+            {
+                return invalid("manifest.binary_sha256");
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses the pin unless its manifest entry, when it names one, is the `platform` build (this host's
+    /// [`host_platform`]) of `component` (`None` for a Tool that pins any component). Nothing is downloaded first.
+    pub(crate) fn check_manifest(
+        &self,
+        component: Option<&str>,
+        platform: &str,
+    ) -> Result<(), ToolError> {
+        let Some(manifest) = &self.manifest else {
+            return Ok(());
+        };
+        if let Some(component) = component
+            && manifest.component != component
+        {
+            return Err(ToolError::new(
+                "tool.release_component_mismatch",
+                format!("the pin is a {} build, not {component}", manifest.component),
+            ));
+        }
+        if manifest.platform != platform {
+            return Err(ToolError::new(
+                "tool.release_platform_mismatch",
+                format!(
+                    "the pin is the {} build, not this host's {platform}",
+                    manifest.platform
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Refuses the unpacked `binary` unless it has the manifest entry's executable digest, when the pin names one.
+    pub(crate) fn check_binary(&self, binary: &Path) -> Result<(), ToolError> {
+        let Some(expected) = self
+            .manifest
+            .as_ref()
+            .and_then(|m| m.binary_sha256.as_deref())
+        else {
+            return Ok(());
+        };
+        let found = sha256_file(binary)
+            .map_err(|e| ToolError::new("tool.release_failed", format!("binary: {e}")))?;
+        if found != expected {
+            return Err(ToolError::new(
+                "tool.release_binary_checksum_mismatch",
+                format!("the unpacked executable's SHA-256 is {found}, not the pinned {expected}"),
+            ));
         }
         Ok(())
     }
@@ -166,6 +274,7 @@ pub fn unpack(
             release.source
         )));
     }
+    release.check_binary(&resolved)?;
     Ok(binary)
 }
 
@@ -499,6 +608,7 @@ mod tests {
             sha256: "a".repeat(64),
             source: source.into(),
             unit: None,
+            manifest: None,
         }
     }
 

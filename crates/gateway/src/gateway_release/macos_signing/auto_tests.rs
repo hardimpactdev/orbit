@@ -442,6 +442,7 @@ async fn register_mini(
             sha256: "a".repeat(64),
             source: "orbit-agent".into(),
             unit: None,
+            manifest: None,
         };
         let tool = match tools::find(SIGNING_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE)
             .await
@@ -496,6 +497,7 @@ async fn register_mini_baseline(gateway: &AppState) {
         sha256: TRUSTED_BASELINE_SIGNER_TARBALL_SHA256.into(),
         source: "orbit-agent".into(),
         unit: None,
+        manifest: None,
     };
     let now = Utc::now();
     tools::set_intent(
@@ -1130,6 +1132,7 @@ async fn fleet_readiness_deferral_cases(app: Application) {
         sha256: TRUSTED_BASELINE_SIGNER_TARBALL_SHA256.into(),
         source: "orbit-agent".into(),
         unit: None,
+        manifest: None,
     };
     tools::set_intent(
         tool.id,
@@ -3631,6 +3634,7 @@ async fn commander_fleet_readiness_and_independent_recovery_preserve_key_until_m
         sha256: "b".repeat(64),
         source: "orbit-agent".into(),
         unit: None,
+        manifest: None,
     };
     tools::set_intent(
         tool.id,
@@ -3857,6 +3861,7 @@ async fn commander_fleet_readiness_app_commit_cases(app: Application) {
         sha256: "c".repeat(64),
         source: "orbit-agent".into(),
         unit: None,
+        manifest: None,
     };
     tools::set_intent(
         tool.id,
@@ -3928,6 +3933,7 @@ async fn commander_fleet_readiness_app_commit_cases(app: Application) {
         sha256: "d".repeat(64),
         source: "orbit-agent".into(),
         unit: None,
+        manifest: None,
     };
     tools::set_intent(
         tool.id,
@@ -4701,6 +4707,7 @@ async fn darwin_technician_bootstrap_cases(app: Application) {
         sha256: "f".repeat(64),
         source: "orbit-agent".into(),
         unit: None,
+        manifest: None,
     };
     tools::set_intent(
         tool.id,
@@ -4882,6 +4889,7 @@ async fn darwin_technician_bootstrap_cases(app: Application) {
         sha256: retained_1.archive_sha256().as_str().to_owned(),
         source: orbit_gateway_core::release_assets::DARWIN_APP_BUNDLE_SOURCE.into(),
         unit: None,
+        manifest: None,
     };
     tools::set_intent(
         tool.id,
@@ -4989,6 +4997,7 @@ async fn darwin_technician_rolled_back_mini_cases(app: Application) {
         sha256: TRUSTED_BASELINE_SIGNER_TARBALL_SHA256.into(),
         source: "orbit-agent".into(),
         unit: None,
+        manifest: None,
     };
     tools::set_intent(
         tool.id,
@@ -5018,6 +5027,7 @@ async fn darwin_technician_rolled_back_mini_cases(app: Application) {
         sha256: "b".repeat(64),
         source: "orbit-agent".into(),
         unit: None,
+        manifest: None,
     };
     tools::set_intent(
         tool.id,
@@ -5234,6 +5244,7 @@ async fn darwin_technician_rolled_back_mini_cases(app: Application) {
         sha256: "e".repeat(64),
         source: orbit_gateway_core::release_assets::DARWIN_APP_BUNDLE_SOURCE.into(),
         unit: None,
+        manifest: None,
     };
     tools::set_intent(
         tool.id,
@@ -5351,6 +5362,7 @@ async fn darwin_technician_rolled_back_mini_cases(app: Application) {
         sha256: "d".repeat(64),
         source: "orbit-agent".into(),
         unit: None,
+        manifest: None,
     };
     tools::set_intent(
         tool.id,

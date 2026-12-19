@@ -96,6 +96,7 @@ async fn setup_nick(
             sha256: UNSIGNED_SHA.into(),
             source: "builds-main".into(),
             unit: None,
+            manifest: None,
         };
         let release_json = serde_json::to_string(&release).expect("release json");
         db::sql(

@@ -922,6 +922,7 @@ async fn restart_recovery_preserves_rowid_fifo_order_and_deferred_fleet_pin(app:
             sha256: SHA_NEW.into(),
             source: "orbit-agent".into(),
             unit: None,
+            manifest: None,
         },
     };
     db::sql(
@@ -1577,6 +1578,7 @@ async fn queued_manual_agent_update_resumes_in_original_fifo_place_while_running
             sha256: SHA_NEW.into(),
             source: "orbit-agent".into(),
             unit: None,
+            manifest: None,
         }),
         pinned: None,
     };

@@ -553,6 +553,7 @@ impl Host for System {
             sha256: server.sha256.clone(),
             source: b.source.clone(),
             unit: None,
+            manifest: None,
         };
         let unpacked = tarball::unpack(
             &input,

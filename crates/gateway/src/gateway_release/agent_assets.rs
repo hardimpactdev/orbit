@@ -1789,6 +1789,7 @@ mod tests {
             sha256: signed_archive_sha,
             source: "orbit-agent".into(),
             unit: None,
+            manifest: None,
         };
         db::tools::set_intent(
             nick_tool.id,
