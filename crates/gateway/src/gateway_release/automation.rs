@@ -274,6 +274,18 @@ async fn pause_fleet(sha: &str, error_code: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// Whether a [`PauseReason::MacInstallFailed`] pause is set. Station delivery reads it before each
+/// dispatch, so a terminal Station failure stops delivery to every other Mac until resumed.
+pub(super) async fn mac_install_paused() -> Result<bool> {
+    let found: Option<i64> = db::sql(
+        "SELECT 1 FROM gateway_release_automation
+         WHERE id = 1 AND json_extract(pause, '$.reason') = 'mac_install_failed'",
+    )?
+    .scalar()
+    .await?;
+    Ok(found.is_some())
+}
+
 /// Durably pauses automatic rollout after a terminal macOS Technician or Station install,
 /// signature, receipt or health failure on `node` at `sha`.
 ///

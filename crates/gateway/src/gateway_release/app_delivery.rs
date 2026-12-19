@@ -236,6 +236,8 @@ pub(crate) struct AppReconcileReport {
     pub skipped_up_to_date: Vec<String>,
     pub skipped_backoff: Vec<String>,
     pub skipped_in_flight: Vec<String>,
+    /// Station nodes skipped because a `mac_install_failed` pause is set.
+    pub skipped_paused: Vec<String>,
     pub errors: Vec<String>,
 }
 
@@ -261,6 +263,7 @@ pub(crate) struct ReconcileReport {
     pub skipped_up_to_date: Vec<String>,
     pub skipped_backoff: Vec<String>,
     pub skipped_in_flight: Vec<String>,
+    pub skipped_paused: Vec<String>,
     pub errors: Vec<String>,
     pub apps: BTreeMap<ApprovedMacApp, AppReconcileReport>,
 }
@@ -288,6 +291,8 @@ impl ReconcileReport {
             .extend(app_report.skipped_backoff.iter().cloned());
         self.skipped_in_flight
             .extend(app_report.skipped_in_flight.iter().cloned());
+        self.skipped_paused
+            .extend(app_report.skipped_paused.iter().cloned());
         self.errors.extend(app_report.errors.iter().cloned());
         self.apps.insert(app, app_report);
     }
@@ -1024,6 +1029,26 @@ async fn reconcile_node(
         }
     }
 
+    // 2b. A terminal Station failure pauses automatic rollout (`mac_install_failed`): no Mac takes
+    //     a Station build until an operator resumes, including later nodes of this same pass,
+    //     forced passes and retries after the delivery backoff. Settling a finished Operation
+    //     above still runs. Commander delivery stays independent of the pause.
+    if app == ApprovedMacApp::Station {
+        match automation::mac_install_paused().await {
+            Ok(false) => {}
+            Ok(true) => {
+                report.skipped_paused.push(node_name.to_owned());
+                return false;
+            }
+            Err(err) => {
+                report.errors.push(format!(
+                    "read rollout pause before {node_name}/{app_id} delivery: {err}"
+                ));
+                return false;
+            }
+        }
+    }
+
     // 3. Backoff on repeated failure for the SAME `desired_revision` (resets immediately on newer commit).
     if let Some(row) = existing.as_ref()
         && is_in_failure_backoff(row, commit, options.current_time())
@@ -1200,6 +1225,10 @@ async fn reconcile_node(
     let fingerprint = format!("{app_id}:{node_name}:{commit}:{}", latest.archive_sha256);
 
     let admitted = db::transaction(async |_| {
+        // Fence a pause written by a concurrent failure since the check above.
+        if app == ApprovedMacApp::Station && automation::mac_install_paused().await? {
+            return Ok(None);
+        }
         if let Some(existing_rec) =
             idb::find(IDEMPOTENCY_CALLER, action::MACOS_APP_INSTALL, &idemp_key).await?
             && db::get_operation(existing_rec.operation_id)

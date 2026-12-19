@@ -1071,15 +1071,108 @@ async fn rollout_pause() -> Option<(String, Option<String>, Option<String>)> {
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn a_terminal_station_install_failure_pauses_rollout_but_commander_never_does(
+async fn a_terminal_station_install_failure_stops_station_delivery_to_every_mac_until_resumed(
     app: Application,
 ) {
-    let failing = Arc::new(Mutex::new(ApprovedMacApp::Commander));
-    let failing_c = Arc::clone(&failing);
+    // Attempts per `(node, app)`; nick's Station install fails its signature check.
+    let attempts: Arc<Mutex<BTreeMap<(String, ApprovedMacApp), usize>>> = Arc::default();
+    let attempts_c = Arc::clone(&attempts);
+    let agent = Agent::new_with_node(move |node, kind, params| {
+        assert_eq!(kind, action::MACOS_APP_INSTALL);
+        let order: AppInstallOrder = serde_json::from_value(params.clone()).expect("order");
+        *attempts_c
+            .lock()
+            .unwrap()
+            .entry((node.to_owned(), order.app))
+            .or_default() += 1;
+        if node == POLAR_HOST && order.app == ApprovedMacApp::Station {
+            return Err(ActionError::coded(
+                orbit_proto::macos_app_install::error_code::VERIFY_FAILED,
+                "codesign verification failed",
+            ));
+        }
+        Ok(ok_install_receipt(&order, None))
+    });
+    let count = |node: &str, app: ApprovedMacApp| {
+        attempts
+            .lock()
+            .unwrap()
+            .get(&(node.to_owned(), app))
+            .copied()
+            .unwrap_or(0)
+    };
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+
+    let t0 = Utc::now();
+    configure_s3_storage().await;
+    publish_commander_release(COMMIT_V1, "0.9.1", ARCHIVE_SHA_V1, 50_000_000, t0).await;
+    publish_station_release(COMMIT_V2, "0.8.2", ARCHIVE_SHA_V2, 20_000_000, t0, true).await;
+    for (name, ip) in [(POLAR_HOST, "10.44.0.12"), (SIGNING_HOST, "10.44.0.13")] {
+        setup_macos_node(&gateway, &agent, name, ip, true, Some(AGENT_COMMIT)).await;
+    }
+
+    // Same pass: the canary nick fails terminally, so mini never receives the Station build,
+    // while Commander's independent delivery reaches both.
+    let r1 = reconcile_with_options(&gateway, &test_opts(t0)).await;
+    let station = &r1.apps[&ApprovedMacApp::Station];
+    assert_eq!(station.failed.len(), 1);
+    assert_eq!(station.skipped_paused, vec![SIGNING_HOST]);
+    assert_eq!(count(POLAR_HOST, ApprovedMacApp::Station), 1);
+    assert_eq!(count(SIGNING_HOST, ApprovedMacApp::Station), 0);
+    assert_eq!(
+        r1.apps[&ApprovedMacApp::Commander].installed,
+        vec![POLAR_HOST, SIGNING_HOST]
+    );
+    assert_eq!(
+        rollout_pause().await,
+        Some((
+            "mac_install_failed".to_owned(),
+            Some(POLAR_HOST.to_owned()),
+            Some(orbit_proto::macos_app_install::error_code::VERIFY_FAILED.to_owned()),
+        ))
+    );
+
+    // A later pass, a forced pass and a pass after the delivery backoff all dispatch nothing:
+    // nick is not retried and mini still waits.
+    let mut forced = test_opts(t0 + TimeDelta::seconds(2));
+    forced.force = true;
+    for opts in [
+        test_opts(t0 + TimeDelta::seconds(1)),
+        forced,
+        test_opts(t0 + TimeDelta::minutes(16)),
+    ] {
+        let r = reconcile_with_options(&gateway, &opts).await;
+        assert_eq!(
+            r.apps[&ApprovedMacApp::Station].skipped_paused,
+            vec![POLAR_HOST, SIGNING_HOST],
+            "{:?}",
+            opts.now
+        );
+        assert!(r.apps[&ApprovedMacApp::Station].failed.is_empty());
+    }
+    assert_eq!(count(POLAR_HOST, ApprovedMacApp::Station), 1);
+    assert_eq!(count(SIGNING_HOST, ApprovedMacApp::Station), 0);
+    assert_eq!(rollout_pause().await.unwrap().0, "mac_install_failed");
+
+    // Only an operator resume reopens delivery; the unresolved failure pauses again first.
+    db::sql("UPDATE gateway_release_automation SET pause = NULL WHERE id = 1")
+        .unwrap()
+        .update()
+        .await
+        .unwrap();
+    let r = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::minutes(17))).await;
+    assert_eq!(r.apps[&ApprovedMacApp::Station].failed.len(), 1);
+    assert_eq!(count(POLAR_HOST, ApprovedMacApp::Station), 2);
+    assert_eq!(count(SIGNING_HOST, ApprovedMacApp::Station), 0);
+    assert_eq!(rollout_pause().await.unwrap().0, "mac_install_failed");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_commander_install_failure_never_pauses_rollout(app: Application) {
     let agent = Agent::new(move |kind, params| {
         assert_eq!(kind, action::MACOS_APP_INSTALL);
         let order: AppInstallOrder = serde_json::from_value(params.clone()).expect("order");
-        if order.app == *failing_c.lock().unwrap() {
+        if order.app == ApprovedMacApp::Commander {
             return Err(ActionError::coded(
                 orbit_proto::macos_app_install::error_code::VERIFY_FAILED,
                 "codesign verification failed",
@@ -1088,10 +1181,10 @@ async fn a_terminal_station_install_failure_pauses_rollout_but_commander_never_d
         Ok(ok_install_receipt(&order, None))
     });
     let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
-
     let t0 = Utc::now();
     configure_s3_storage().await;
     publish_commander_release(COMMIT_V1, "0.9.1", ARCHIVE_SHA_V1, 50_000_000, t0).await;
+    publish_station_release(COMMIT_V2, "0.8.2", ARCHIVE_SHA_V2, 20_000_000, t0, true).await;
     setup_macos_node(
         &gateway,
         &agent,
@@ -1102,24 +1195,10 @@ async fn a_terminal_station_install_failure_pauses_rollout_but_commander_never_d
     )
     .await;
 
-    // Commander's independent delivery fails a signature check: rollout keeps running.
-    let r1 = reconcile_with_options(&gateway, &test_opts(t0)).await;
-    assert_eq!(r1.apps[&ApprovedMacApp::Commander].failed.len(), 1);
+    let r = reconcile_with_options(&gateway, &test_opts(t0)).await;
+    assert_eq!(r.apps[&ApprovedMacApp::Commander].failed.len(), 1);
+    assert_eq!(r.apps[&ApprovedMacApp::Station].installed, vec![POLAR_HOST]);
     assert_eq!(rollout_pause().await, None);
-
-    // A Station signature failure is terminal: rollout pauses durably on that node.
-    *failing.lock().unwrap() = ApprovedMacApp::Station;
-    publish_station_release(COMMIT_V2, "0.8.2", ARCHIVE_SHA_V2, 20_000_000, t0, true).await;
-    let r2 = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::seconds(1))).await;
-    assert_eq!(r2.apps[&ApprovedMacApp::Station].failed.len(), 1);
-    assert_eq!(
-        rollout_pause().await,
-        Some((
-            "mac_install_failed".to_owned(),
-            Some(POLAR_HOST.to_owned()),
-            Some(orbit_proto::macos_app_install::error_code::VERIFY_FAILED.to_owned()),
-        ))
-    );
 }
 
 #[test]
