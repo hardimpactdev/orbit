@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
 # Tests of dev/fanout/fanout-fleet.py: node:remove request bodies (offline+force, online with roles -> force,
-# online without roles -> no body), operation:show polling, and guard refusal handling without looping.
+# online without roles -> no body), operation:show polling, guard refusal handling without looping, and the running-binary
+# attestation (a stale running process despite a matching symlink, MainPID 0 and other unobservable evidence).
 #   bash dev/fanout/tests/fleet.test.sh
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 
+# fanout-proof.sh's side of the attestation: a stale or unobservable running binary refuses the proof.
+bash "$HERE/tests/proof.test.sh"
+
 python3 - "$HERE/fanout-fleet.py" <<'PY'
+import contextlib
 import http.server
+import io
 import importlib.util
 import json
 import subprocess
@@ -103,11 +109,19 @@ class FleetRemoveTest(unittest.TestCase):
         self._old_sleep = fleet.time.sleep
         self._old_poll = fleet.POLL_INTERVAL
         self._old_online_wait = fleet.ONLINE_WAIT
+        self._old_attest = fleet.attest
+        self._old_running_binary = fleet.running_binary
         fleet.time.sleep = lambda _s: None
         fleet.POLL_INTERVAL = 0
         fleet.ONLINE_WAIT = 0
+        # check() ends with the running-binary attestation; the join tests see attested processes.
+        fleet.attest = lambda nodes=None: (0, {"ok": True, "failure": None, "processes": []})
+        # agent_current() checks the running agent when `current` matches; these tests have no guests to ask.
+        fleet.running_binary = lambda _name, _unit: {"pid": None, "digest": None, "problem": "no guests in this test"}
 
     def tearDown(self):
+        fleet.attest = self._old_attest
+        fleet.running_binary = self._old_running_binary
         fleet.time.sleep = self._old_sleep
         fleet.POLL_INTERVAL = self._old_poll
         fleet.ONLINE_WAIT = self._old_online_wait
@@ -481,7 +495,218 @@ class FleetRemoveTest(unittest.TestCase):
         self.assertIn("systemctl restart orbit-agent.service", cmd)
 
 
-suite = unittest.defaultTestLoader.loadTestsFromTestCase(FleetRemoveTest)
+GW_BIN = "a" * 64
+AGENT_BIN = "b" * 64
+STALE_BIN = "c" * 64
+
+
+class FakeGuests:
+    """Guests answering `systemctl show -p MainPID --value <unit>` and `sha256sum <path>` from tables, so the attestation
+    runs offline. `pids` maps (guest, unit) to the MainPID text; `files` maps (guest, path) to a digest (absent: unreadable).
+    Each guest's `current` symlink and VERSION are irrelevant on purpose: only /proc/<pid>/exe counts."""
+
+    def __init__(self, pids, files):
+        self.pids, self.files, self.calls = pids, files, []
+
+    def __call__(self, name, *argv, check=True, input_text=None):
+        self.calls.append((name, argv))
+        if argv[:4] == ("systemctl", "show", "-p", "MainPID"):
+            pid = self.pids.get((name, argv[-1]))
+            if pid is None:
+                return subprocess.CompletedProcess(argv, 1, "", f"Failed to connect to bus in {name}\n")
+            return subprocess.CompletedProcess(argv, 0, f"{pid}\n", "")
+        if argv[0] == "sha256sum":
+            digest = self.files.get((name, argv[1]))
+            if digest is None:
+                return subprocess.CompletedProcess(argv, 1, "", f"sha256sum: {argv[1]}: No such file or directory\n")
+            return subprocess.CompletedProcess(argv, 0, f"{digest}  {argv[1]}\n", "")
+        if argv[0] == "systemctl" and argv[1] == "restart":
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        raise AssertionError(f"unexpected guest call in {name}: {argv}")
+
+
+def healthy_guests():
+    pids = {("gateway", "orbit-gateway.service"): "101", ("app-dev", "orbit-agent.service"): "202",
+            ("app-prod", "orbit-agent.service"): "303"}
+    files = {("gateway", "/opt/orbit-runtime/current/bin/orbit-gateway"): GW_BIN,
+             ("gateway", "/opt/orbit-agent/current/bin/orbit-agent"): AGENT_BIN,
+             ("gateway", "/proc/101/exe"): GW_BIN, ("app-dev", "/proc/202/exe"): AGENT_BIN,
+             ("app-prod", "/proc/303/exe"): AGENT_BIN}
+    return pids, files
+
+
+class AttestTest(unittest.TestCase):
+    def setUp(self):
+        self._saved = (fleet.guest, fleet.NODES)
+        fleet.NODES = {"app-dev": {"host": "10.232.2.12", "roles": ["app-dev"]},
+                       "app-prod": {"host": "10.232.2.13", "roles": ["app-prod"]}}
+
+    def tearDown(self):
+        fleet.guest, fleet.NODES = self._saved
+
+    def run_attest(self, pids, files, nodes=None):
+        fleet.guest = FakeGuests(pids, files)
+        return fleet.attest(nodes)
+
+    def by_guest(self, evidence):
+        return {p["guest"]: p for p in evidence["processes"]}
+
+    def test_every_process_running_its_staged_binary_passes(self):
+        code, evidence = self.run_attest(*healthy_guests())
+        self.assertEqual(code, 0)
+        self.assertTrue(evidence["ok"])
+        procs = self.by_guest(evidence)
+        self.assertEqual(procs["gateway"]["role"], "hub")
+        self.assertEqual(procs["gateway"]["unit"], "orbit-gateway.service")
+        self.assertEqual(procs["gateway"]["running_sha256"], GW_BIN)
+        self.assertEqual(procs["app-dev"]["role"], "technician")
+        self.assertEqual(procs["app-dev"]["pid"], 202)
+        self.assertEqual({p["status"] for p in evidence["processes"]}, {"ok"})
+        hashed = [argv[1] for _n, argv in fleet.guest.calls if argv[0] == "sha256sum"]
+        self.assertIn("/proc/101/exe", hashed)
+        self.assertIn("/proc/303/exe", hashed)
+
+    def test_stale_technician_despite_matching_symlink_fails(self):
+        pids, files = healthy_guests()
+        # app-prod's `current` points at the right build (agent_of would match), but the process still runs the old one.
+        files[("app-prod", "/opt/orbit-agent/current/bin/orbit-agent")] = AGENT_BIN
+        files[("app-prod", "/proc/303/exe")] = STALE_BIN
+        code, evidence = self.run_attest(pids, files)
+        self.assertEqual(code, fleet.EXIT_STALE)
+        self.assertFalse(evidence["ok"])
+        self.assertIn("stale", evidence["failure"])
+        self.assertIn("infrastructure", evidence["failure"])
+        proc = self.by_guest(evidence)["app-prod"]
+        self.assertEqual(proc["status"], "stale")
+        self.assertEqual(proc["running_sha256"], STALE_BIN)
+        self.assertEqual(proc["expected_sha256"], AGENT_BIN)
+        self.assertEqual(self.by_guest(evidence)["app-dev"]["status"], "ok")
+        lines = "\n".join(fleet.attest_lines(evidence))
+        self.assertIn("FAIL  app-prod", lines)
+        self.assertIn("stale binary", lines)
+
+    def test_stale_hub_despite_matching_version_fails(self):
+        pids, files = healthy_guests()
+        files[("gateway", "/proc/101/exe")] = STALE_BIN
+        code, evidence = self.run_attest(pids, files)
+        self.assertEqual(code, fleet.EXIT_STALE)
+        self.assertEqual(self.by_guest(evidence)["gateway"]["status"], "stale")
+
+    def test_main_pid_zero_is_an_unobservable_infrastructure_failure(self):
+        pids, files = healthy_guests()
+        pids[("app-dev", "orbit-agent.service")] = "0"
+        code, evidence = self.run_attest(pids, files)
+        self.assertEqual(code, fleet.EXIT_UNOBSERVABLE)
+        self.assertIn("unobservable", evidence["failure"])
+        proc = self.by_guest(evidence)["app-dev"]
+        self.assertEqual(proc["status"], "unobservable")
+        self.assertEqual(proc["pid"], 0)
+        self.assertIsNone(proc["running_sha256"])
+        self.assertIn("MainPID 0", proc["problem"])
+        hashed = [argv[1] for n, argv in fleet.guest.calls if n == "app-dev" and argv[0] == "sha256sum"]
+        self.assertEqual(hashed, [], "MainPID 0 must not hash /proc/0/exe")
+        self.assertIn("infrastructure failure", "\n".join(fleet.attest_lines(evidence)))
+
+    def test_unobservable_wins_over_stale(self):
+        pids, files = healthy_guests()
+        files[("app-prod", "/proc/303/exe")] = STALE_BIN
+        pids[("gateway", "orbit-gateway.service")] = "0"
+        code, _evidence = self.run_attest(pids, files)
+        self.assertEqual(code, fleet.EXIT_UNOBSERVABLE)
+
+    def test_unreadable_exe_systemctl_failure_and_missing_staged_binary_are_unobservable(self):
+        pids, files = healthy_guests()
+        del files[("app-dev", "/proc/202/exe")]
+        code, evidence = self.run_attest(pids, files)
+        self.assertEqual(code, fleet.EXIT_UNOBSERVABLE)
+        self.assertIn("/proc/202/exe", self.by_guest(evidence)["app-dev"]["problem"])
+
+        pids, files = healthy_guests()
+        del pids[("app-prod", "orbit-agent.service")]
+        code, evidence = self.run_attest(pids, files)
+        self.assertEqual(code, fleet.EXIT_UNOBSERVABLE)
+        self.assertIn("systemctl show", self.by_guest(evidence)["app-prod"]["problem"])
+
+        pids, files = healthy_guests()
+        pids[("app-prod", "orbit-agent.service")] = "garbage"
+        code, _evidence = self.run_attest(pids, files)
+        self.assertEqual(code, fleet.EXIT_UNOBSERVABLE)
+
+        pids, files = healthy_guests()
+        del files[("gateway", "/opt/orbit-agent/current/bin/orbit-agent")]
+        code, evidence = self.run_attest(pids, files)
+        self.assertEqual(code, fleet.EXIT_UNOBSERVABLE)
+        self.assertEqual(self.by_guest(evidence)["app-dev"]["status"], "unobservable")
+        self.assertEqual(self.by_guest(evidence)["gateway"]["status"], "ok")
+
+    def test_only_participating_nodes_are_attested(self):
+        pids, files = healthy_guests()
+        pids[("app-prod", "orbit-agent.service")] = "0"
+        code, evidence = self.run_attest(pids, files, nodes=["app-dev"])
+        self.assertEqual(code, 0)
+        self.assertEqual(sorted(self.by_guest(evidence)), ["app-dev", "gateway"])
+
+    def test_check_fails_on_a_stale_running_agent_with_a_matching_symlink(self):
+        pids, files = healthy_guests()
+        files[("app-dev", "/proc/202/exe")] = STALE_BIN
+        saved = (fleet.wait_online, fleet.agent_of)
+        fleet.wait_online = lambda name, _b: {"name": name, "online": True,
+                                              "roles": [{"role": r, "status": "active"} for r in fleet.NODES[name]["roles"]]}
+        fleet.agent_of = lambda _n: ("v1", AGENT_BIN)
+        fleet.guest = FakeGuests(pids, files)
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                rc = fleet.check()
+        finally:
+            fleet.wait_online, fleet.agent_of = saved
+        self.assertEqual(rc, 1)
+        self.assertIn("ok    app-dev", out.getvalue())
+        self.assertIn("FAIL  app-dev   orbit-agent.service", out.getvalue())
+
+    def test_check_fails_when_the_staged_agent_differs_from_the_gateways(self):
+        saved = (fleet.wait_online, fleet.agent_of, fleet.attest)
+        fleet.wait_online = lambda name, _b: {"name": name, "online": True,
+                                              "roles": [{"role": r, "status": "active"} for r in fleet.NODES[name]["roles"]]}
+        fleet.agent_of = lambda n: ("v2", AGENT_BIN) if n == "gateway" else ("v1", STALE_BIN)
+        fleet.attest = lambda nodes=None: (0, {"ok": True, "failure": None, "processes": []})
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                rc = fleet.check()
+        finally:
+            fleet.wait_online, fleet.agent_of, fleet.attest = saved
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL  app-dev", out.getvalue())
+
+    def test_agent_current_restarts_a_stale_running_agent_when_current_matches(self):
+        pids, files = healthy_guests()
+        files[("app-dev", "/proc/202/exe")] = STALE_BIN
+        saved = fleet.agent_of
+        fleet.agent_of = lambda _n: ("v1", AGENT_BIN)
+        fleet.guest = FakeGuests(pids, files)
+        try:
+            changed = fleet.agent_current("app-dev", ("v1", AGENT_BIN))
+        finally:
+            fleet.agent_of = saved
+        self.assertTrue(changed)
+        self.assertIn(("app-dev", ("systemctl", "restart", "orbit-agent.service")), fleet.guest.calls)
+
+    def test_agent_current_leaves_a_matching_running_agent_alone(self):
+        saved = fleet.agent_of
+        fleet.agent_of = lambda _n: ("v1", AGENT_BIN)
+        fleet.guest = FakeGuests(*healthy_guests())
+        try:
+            changed = fleet.agent_current("app-dev", ("v1", AGENT_BIN))
+        finally:
+            fleet.agent_of = saved
+        self.assertFalse(changed)
+        self.assertFalse([c for c in fleet.guest.calls if c[1][:2] == ("systemctl", "restart")])
+
+
+suite = unittest.TestSuite()
+for case in (FleetRemoveTest, AttestTest):
+    suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
 result = unittest.TextTestRunner(verbosity=2).run(suite)
 sys.exit(0 if result.wasSuccessful() else 1)
 PY
