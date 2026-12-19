@@ -2309,6 +2309,7 @@ mod tests {
             slug: slug.to_owned(),
             name: format!("{slug} name"),
             icon: None,
+            icon_revision: Some(0),
         };
         Arc::new(HubFilings::new(
             ["env-a".to_owned(), "env-b".to_owned()],
@@ -2444,6 +2445,7 @@ mod tests {
             slug: slug.to_owned(),
             name: format!("{slug} name"),
             icon: None,
+            icon_revision: Some(0),
         };
         // Cold start: the confirmed cache holds t1 under 85, t2 unfiled.
         let cached = Arc::new(HubFilings::cached(

@@ -638,6 +638,9 @@ fn is_root_call(method: GatewayMethod, path: &str) -> bool {
             is_key(project) && is_orbit_id(number)
         }
         (Get, Some(["operations", id])) => is_operation_id(id),
+        // The Hub Project icon edit, `write_project_icon` in `projects.rs`. `PATCH` of one Project
+        // only: no other method or deeper path below a Project goes out this way.
+        (Patch, Some(["projects", project])) => is_key(project),
         _ => false,
     }
 }
@@ -807,6 +810,8 @@ mod tests {
             GatewayRequest::post("/instances/42/wake").at_root(),
             GatewayRequest::get("/projects").at_root(),
             GatewayRequest::get("/project-sync").at_root(),
+            GatewayRequest::patch("/projects/orbit").at_root(),
+            GatewayRequest::patch("/projects/conn_app-2").at_root(),
             GatewayRequest::get(operation).at_root(),
             GatewayRequest::get("/realtime").at_root(),
             GatewayRequest::post("/realtime/auth").at_root(),
@@ -862,6 +867,20 @@ mod tests {
             GatewayRequest::get("/project-sync"),
             GatewayRequest::get("/project-sync/1").at_root(),
             GatewayRequest::get("/projects/sync").at_root(),
+            GatewayRequest::get("/projects/orbit").at_root(),
+            GatewayRequest::post("/projects/orbit").at_root(),
+            GatewayRequest::put("/projects/orbit").at_root(),
+            GatewayRequest::delete("/projects/orbit").at_root(),
+            GatewayRequest::patch("/projects").at_root(),
+            GatewayRequest::patch("/projects/orbit"),
+            GatewayRequest::patch("/projects/orbit/").at_root(),
+            GatewayRequest::patch("/projects//orbit").at_root(),
+            GatewayRequest::patch("/projects/orbit/processes").at_root(),
+            GatewayRequest::patch("/projects/orbit/documents/341").at_root(),
+            GatewayRequest::patch("/projects/%2e%2e").at_root(),
+            GatewayRequest::patch("/projects/..").at_root(),
+            GatewayRequest::patch("/projects/or.bit").at_root(),
+            GatewayRequest::patch("/project-sync").at_root(),
             GatewayRequest::post("/environments/example/pairings"),
             GatewayRequest::get("/environments/%2f/session"),
             GatewayRequest::get("/environments/%2e%2e/session"),
@@ -893,6 +912,9 @@ mod tests {
             GatewayRequest::get("/project-sync")
                 .at_root()
                 .with_query("limit", "200"),
+            GatewayRequest::patch("/projects/orbit")
+                .at_root()
+                .with_query("expected_icon_revision", "3"),
         ] {
             assert_eq!(
                 checked_url(&request),

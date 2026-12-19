@@ -47,6 +47,7 @@ mod offline;
 mod orbit;
 mod popovers;
 mod preview;
+mod project_icon;
 mod question_recovery;
 #[cfg(test)]
 mod question_recovery_tests;
@@ -462,6 +463,10 @@ pub(crate) struct ConnApp {
     sidebar_jump_hints_shown: bool,
     /// Whether the sidebar project-scope filter popover is open.
     sidebar_filter_menu_open: bool,
+    /// The open Hub Project icon editor (`app/project_icon.rs`).
+    project_icon_editor: Option<crate::sidebar::project_icon_editor::ProjectIconEditor>,
+    /// Icon writes started, across editors: each answer names the write it belongs to.
+    project_icon_writes: u64,
     /// When true, replaces translucent shell fills with opaque `sidebar`/`shell_card`.
     reduce_transparency: bool,
     /// The theme choice saved for the next launch's first frame (`theme_boot.rs`).
@@ -1202,6 +1207,8 @@ impl ConnApp {
             regions,
             sidebar_jump_hints_shown: false,
             sidebar_filter_menu_open: false,
+            project_icon_editor: None,
+            project_icon_writes: 0,
             reduce_transparency: boot_theme.reduce_transparency,
             boot_theme,
             theme_changes: 0,

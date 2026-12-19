@@ -178,11 +178,12 @@ class RealTree(unittest.TestCase):
     def test_the_counts_separate_uses_from_permissions_and_conn_from_orbit(self):
         counts = callers.counts(self.calls, self.other)
         self.assertEqual((counts["allowlist_arms"], counts["use_records_in_shipped_code"],
-                          counts["use_records_test_only"]), (46, 89, 0))
+                          counts["use_records_test_only"]), (47, 90, 0))
         # 2E-26: the tasks panel sends Hub's six offered task actions.
         # 4D-5: the tasks panel reads each open task's history availability (task:history).
-        self.assertEqual(counts["served_ids_called"], 62)
-        self.assertEqual(counts["served_ids_called_by"], {"conn": 58, "orbit": 4, "orbit_local": 2})
+        # 6A-4: conn-orbit sets and clears a Hub Project icon (project:update), on its own PATCH arm.
+        self.assertEqual(counts["served_ids_called"], 63)
+        self.assertEqual(counts["served_ids_called_by"], {"conn": 59, "orbit": 4, "orbit_local": 2})
         # 3H-5a: Station files threads and reads their filings on the Hub, all three served.
         filings = sorted((c["method"], c["id"]) for c in self.calls
                          if c["client"] == "conn-server thread_filings")
@@ -211,7 +212,7 @@ class RealTree(unittest.TestCase):
         self.assertNotIn("test-only", {s for s, _ in state.values()})
         self.assertEqual([o for o in self.other if o["kind"] == "classified"], [])
         arms = [c for c in self.calls if c["kind"] == "allowlist"]
-        self.assertEqual(len(arms), 46)
+        self.assertEqual(len(arms), 47)
         self.assertTrue(all(c["status"] == "supported" and c["id"] for c in arms))
 
 
