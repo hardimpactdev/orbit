@@ -426,3 +426,206 @@ async fn annotation_resolve_target_is_http_only_and_its_activity_names_nothing(a
         }
     }
 }
+
+/// An admin request through the real router, expecting `expected`, answering the JSON body.
+async fn admin(app: &Application, method: Method, uri: &str, body: Value) -> Value {
+    let response = app.request(method, uri).with_ip(ADMIN_IP).json(body).await;
+    let status = response.status();
+    let json: Value = response.json();
+    assert!(status.is_success(), "{uri}: {status} {json}");
+    json
+}
+
+/// Writes the `panels` section of the `home` Conn profile as a Gateway admin, at its current version.
+async fn set_panels(app: &Application, items: Value) {
+    let shown = admin(
+        app,
+        Method::GET,
+        "/api/v1/conn/profiles/home/settings",
+        Value::Null,
+    )
+    .await;
+    let version = shown["data"]["sections"]["panels"]["version"]
+        .as_i64()
+        .unwrap_or(0);
+    admin(
+        app,
+        Method::PATCH,
+        "/api/v1/conn/profiles/home/settings",
+        json!({"sections": {"panels": {"version": version, "value": {"schema": 2, "items": items}}}}),
+    )
+    .await;
+}
+
+async fn rename_project(id: i64, slug: &str) {
+    db::sql("UPDATE projects SET slug = ?2 WHERE id = ?1")
+        .unwrap()
+        .bind(id)
+        .bind(slug.to_owned())
+        .update()
+        .await
+        .unwrap();
+}
+
+/// A registered Conn panel resolves to the Project its current registration names, for the node whose profile
+/// registers it: valid with or without `orbitProjectId`, `stale` against another remembered Project, `unauthorized`
+/// for a bound node without Project access, and `unresolved` or `ambiguous` once the registration is removed, names
+/// no Project, or names two. A sleeping Instance stays asleep.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn annotation_resolve_target_checks_the_current_registered_panel(app: Application) {
+    let (ludix, treadmill) = fixture().await;
+    let ludix_project = idb::get(ludix).await.unwrap().unwrap().project_id;
+    let treadmill_project = idb::get(treadmill).await.unwrap().unwrap().project_id;
+    db::insert_node("edge", "10.0.0.12", &["app-dev".into()], Utc::now())
+        .await
+        .unwrap();
+    peer("edge-peer", "10.44.0.34", &["edge"]).await;
+    const EDGE_PEER_IP: [u8; 4] = [10, 44, 0, 34];
+    let panel = |ip: [u8; 4], id: &str, expected: Option<Value>| {
+        let mut body = json!({"surface": "conn_panel", "panel_id": id});
+        if let Some(expected) = expected {
+            body["expected_target"] = expected;
+        }
+        let app = &app;
+        async move {
+            let answer = resolve_target(app, ip, body).await;
+            assert_eq!(answer.status, StatusCode::OK, "{}", answer.json);
+            answer.json["data"].clone()
+        }
+    };
+    let project_only = |project: i64| {
+        json!({"outcome": "resolved",
+            "target": {"project_id": project, "instance_id": null, "route": "panel"}})
+    };
+    let bare = |outcome: &str| json!({"outcome": outcome});
+
+    // The conn extension is off: no panel is registered.
+    assert_eq!(panel(DEV_PEER_IP, "ludix", None).await, bare("unresolved"));
+
+    admin(
+        &app,
+        Method::POST,
+        "/api/v1/extensions/conn/enable",
+        Value::Null,
+    )
+    .await;
+    let profile = admin(
+        &app,
+        Method::POST,
+        "/api/v1/conn/profiles",
+        json!({"name": "home"}),
+    )
+    .await;
+    let profile = profile["data"]["id"].clone();
+    for node in [DEV_PEER, "edge-peer"] {
+        admin(
+            &app,
+            Method::PUT,
+            "/api/v1/conn/me/profile",
+            json!({"profile_id": profile, "node": node}),
+        )
+        .await;
+    }
+    set_panels(
+        &app,
+        json!([
+            {"id": "files", "driver": "builtin"},
+            {"id": "ludix", "driver": "orbit", "name": "Ludix", "orbitProject": "ludix",
+             "orbitProjectId": ludix_project, "url": "https://ludix.test/"},
+            {"id": "treadmill", "driver": "orbit", "name": "Treadmill", "orbitProject": "treadmill",
+             "url": "https://treadmill-website.test/"},
+        ]),
+    )
+    .await;
+    let before = idb::get(treadmill).await.unwrap().unwrap();
+
+    assert_eq!(
+        panel(DEV_PEER_IP, "ludix", None).await,
+        project_only(ludix_project)
+    );
+    assert_eq!(
+        panel(
+            DEV_PEER_IP,
+            "treadmill",
+            Some(json!({"project_id": treadmill_project}))
+        )
+        .await,
+        project_only(treadmill_project)
+    );
+    let secrets = [
+        ludix_project.to_string(),
+        treadmill_project.to_string(),
+        ludix.to_string(),
+    ];
+    let quiet = |data: &Value, outcome: &str| {
+        assert_eq!(*data, bare(outcome));
+        for secret in &secrets {
+            assert!(!data.to_string().contains(secret.as_str()), "{data}");
+        }
+    };
+    // Another remembered Project, or a remembered Instance, is stale.
+    quiet(
+        &panel(
+            DEV_PEER_IP,
+            "ludix",
+            Some(json!({"project_id": treadmill_project})),
+        )
+        .await,
+        "stale",
+    );
+    quiet(
+        &panel(
+            DEV_PEER_IP,
+            "ludix",
+            Some(json!({"project_id": ludix_project, "instance_id": ludix})),
+        )
+        .await,
+        "stale",
+    );
+    // A built-in or unknown panel registers nothing.
+    for id in ["files", "absent"] {
+        quiet(&panel(DEV_PEER_IP, id, None).await, "unresolved");
+    }
+    // The edge peer shares the registration but has no access to the Projects; a forged binding never helps.
+    for expected in [None, Some(json!({"project_id": ludix_project}))] {
+        quiet(
+            &panel(EDGE_PEER_IP, "ludix", expected).await,
+            "unauthorized",
+        );
+    }
+    // The admin is not bound to the profile, so the panel is not registered for it.
+    quiet(&panel(ADMIN_IP, "ludix", None).await, "unresolved");
+
+    // The slug now names another Project than `orbitProjectId`: two Projects could answer.
+    rename_project(ludix_project, "ludix-old").await;
+    quiet(&panel(DEV_PEER_IP, "ludix", None).await, "unresolved");
+    rename_project(treadmill_project, "ludix").await;
+    quiet(&panel(DEV_PEER_IP, "ludix", None).await, "ambiguous");
+    rename_project(treadmill_project, "treadmill").await;
+    rename_project(ludix_project, "ludix").await;
+    assert_eq!(
+        panel(DEV_PEER_IP, "ludix", None).await,
+        project_only(ludix_project)
+    );
+
+    // Removing the panel ends its registration at the next read.
+    set_panels(
+        &app,
+        json!([{"id": "treadmill", "driver": "orbit", "name": "Treadmill", "orbitProject": "treadmill",
+            "url": "https://treadmill-website.test/"}]),
+    )
+    .await;
+    quiet(&panel(DEV_PEER_IP, "ludix", None).await, "unresolved");
+    // So does turning the extension off.
+    admin(
+        &app,
+        Method::POST,
+        "/api/v1/extensions/conn/disable",
+        Value::Null,
+    )
+    .await;
+    quiet(&panel(DEV_PEER_IP, "treadmill", None).await, "unresolved");
+
+    assert_eq!(idb::get(treadmill).await.unwrap().unwrap(), before);
+    assert_eq!(operation_count().await, 0, "no Operation started");
+}

@@ -1,15 +1,25 @@
-//! `POST /api/v1/annotations/resolve-target` (`annotation:resolve-target`): the Orbit Project and Instance a captured
-//! canonical HTTPS origin names, for Chrome (through Annotator) and Commander Browser before they create a Hub
-//! annotation.
+//! `POST /api/v1/annotations/resolve-target` (`annotation:resolve-target`): the Orbit Project, and the Instance when
+//! there is one, that a capture belongs to, for Chrome (through Annotator), Commander Browser, a native app capture
+//! and a registered Conn panel before they create a Hub annotation.
 //!
-//! The Route records alone decide ([`rdb::annotation_target`]): a direct managed website's own app Route, or one active
-//! standard public custom proxy whose HTTPS upstream is such a Route. Never `instances.domain`, a suffix or a name guess.
-//! The lookup and both access checks (the Project's, then the Instance's own scope) run in one read transaction. The
-//! read never contacts the website, never wakes a sleeping Instance and starts nothing.
+//! The lookup context decides, in this order, and nothing else:
+//!
+//! 1. A canonical HTTPS origin's host against the Route records ([`rdb::annotation_target`]): a direct managed
+//!    website's own app Route, or one active standard public custom proxy whose HTTPS upstream is such a Route. Any
+//!    Route answer, `ambiguous` included, is final.
+//! 2. Only when no Route serves the host: the Projects that declare it exactly in `external_domains`.
+//! 3. A native app's bundle ID: the Projects that declare it exactly in `app_bundle_ids`.
+//! 4. A panel ID: the Orbit panel registered now in the Conn profile the calling node is bound to, and the Project its
+//!    `orbitProject` slug (and `orbitProjectId`, when present) names.
+//!
+//! Never `instances.domain`, a suffix, a wildcard or a name guess, and never the first of several Projects. The
+//! lookup and the access checks (the Project's, then an Instance's own scope) run in one read transaction. The read
+//! never contacts the website, never wakes a sleeping Instance and starts nothing.
 //!
 //! Every answer is `200` with one typed `outcome`. Only `resolved` carries identifiers; `unresolved`, `ambiguous`,
 //! `stale` and `unauthorized` carry nothing else: no Project or Instance ID, upstream or candidate list. The request's
-//! `surface` and `expected_target` never grant access: the authenticated caller's grants decide alone.
+//! `surface`, `panel_id`, `app_bundle_id` and `expected_target` never grant access: the authenticated caller's grants
+//! decide alone.
 
 use axum::{Extension, Json, extract::rejection::JsonRejection};
 use laravel::container::Inject;
@@ -22,8 +32,11 @@ use crate::{
     api::{ApiError, ApiResult, data},
     db::{
         instances as idb,
+        projects::{self as pdb, ProjectTarget},
         routes::{self as rdb, AnnotationTarget, TargetRoute},
     },
+    extensions,
+    validation::project_target::canonical_app_bundle_id,
 };
 
 /// The operation name.
@@ -38,11 +51,24 @@ pub fn routes(route: &mut super::Api<'_>) {
     route.http_only(NAME);
 }
 
-/// Which client captured the origin. It describes the request; it never grants access.
+/// Which client captured the target. It chooses the lookup context the request must carry; it never grants access.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Surface {
     Chrome,
     CommanderBrowser,
+    NativeApp,
+    ConnPanel,
+}
+
+/// The one lookup context a request carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Lookup {
+    /// A canonical HTTPS origin's host name, lowercased.
+    Origin(String),
+    /// A native app's canonical (lowercased) bundle ID.
+    AppBundleId(String),
+    /// A Conn panel ID.
+    Panel(String),
 }
 
 /// The target a prior capture binding identified.
@@ -55,8 +81,7 @@ struct ExpectedTarget {
 /// A validated request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Request {
-    /// The origin's host name, lowercased.
-    host: String,
+    lookup: Lookup,
     #[allow(
         dead_code,
         reason = "validated so a client cannot send an unknown surface; access never reads it"
@@ -76,16 +101,50 @@ enum Outcome {
     Unauthorized,
 }
 
+/// What matched. `direct` and `public_proxy` name an Instance; the others name a Project alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Route {
+    Direct,
+    PublicProxy,
+    ExternalDomain,
+    AppBundleId,
+    Panel,
+}
+
+impl From<TargetRoute> for Route {
+    fn from(route: TargetRoute) -> Self {
+        match route {
+            TargetRoute::Direct => Self::Direct,
+            TargetRoute::PublicProxy => Self::PublicProxy,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 struct Target {
     project_id: i64,
-    instance_id: i64,
-    route: TargetRoute,
+    /// `None` (`null`) for a Project-only target: an external domain, a bundle ID or a panel.
+    instance_id: Option<i64>,
+    route: Route,
 }
 
-const FIELDS: &[&str] = &["origin", "surface", "expected_target"];
+const FIELDS: &[&str] = &[
+    "origin",
+    "app_bundle_id",
+    "panel_id",
+    "surface",
+    "expected_target",
+];
+const BODY_RULE: &str =
+    "only origin, app_bundle_id, panel_id, surface and expected_target may be sent";
 const ORIGIN_RULE: &str = "origin must be a canonical HTTPS origin: https:// and a host name of at least two labels, with no port, credentials, path, query or fragment";
-const SURFACE_RULE: &str = "surface must be chrome or commander_browser";
+const ORIGIN_FORBIDDEN: &str = "origin is sent only by the chrome and commander_browser surfaces";
+const BUNDLE_RULE: &str = "app_bundle_id must be a reverse-DNS bundle ID of at least two dot-separated segments of letters, digits and hyphens, at most 255 bytes";
+const BUNDLE_FORBIDDEN: &str = "app_bundle_id is sent only by the native_app surface";
+const PANEL_RULE: &str = "panel_id must be 1 to 64 lowercase letters, digits and hyphens";
+const PANEL_FORBIDDEN: &str = "panel_id is sent only by the conn_panel surface";
+const SURFACE_RULE: &str = "surface must be chrome, commander_browser, native_app or conn_panel";
 const EXPECTED_RULE: &str = "expected_target must be an object with a positive integer project_id and an optional positive integer instance_id";
 
 /// The host of a canonical HTTPS origin: `https://HOST`, nothing before or after. A browser's origin serialization
@@ -121,29 +180,69 @@ fn expected_target(value: &Value) -> Option<ExpectedTarget> {
     })
 }
 
+/// One lookup context field: the surfaces that send it, its rule and its parser.
+struct Context {
+    field: &'static str,
+    surfaces: &'static [Surface],
+    rule: &'static str,
+    forbidden: &'static str,
+    parse: fn(&str) -> Option<Lookup>,
+}
+
+const CONTEXTS: [Context; 3] = [
+    Context {
+        field: "origin",
+        surfaces: &[Surface::Chrome, Surface::CommanderBrowser],
+        rule: ORIGIN_RULE,
+        forbidden: ORIGIN_FORBIDDEN,
+        parse: |value| origin_host(value).map(Lookup::Origin),
+    },
+    Context {
+        field: "app_bundle_id",
+        surfaces: &[Surface::NativeApp],
+        rule: BUNDLE_RULE,
+        forbidden: BUNDLE_FORBIDDEN,
+        parse: |value| canonical_app_bundle_id(value).ok().map(Lookup::AppBundleId),
+    },
+    Context {
+        field: "panel_id",
+        surfaces: &[Surface::ConnPanel],
+        rule: PANEL_RULE,
+        forbidden: PANEL_FORBIDDEN,
+        parse: |value| orbit_extension::is_panel_id(value).then(|| Lookup::Panel(value.to_owned())),
+    },
+];
+
 /// Validates the body strictly. Every refusal names its field with a fixed rule and never repeats what was sent.
 fn request(body: &Map<String, Value>) -> Result<Request, Vec<(&'static str, &'static str)>> {
     let mut errors = Vec::new();
     if body.keys().any(|key| !FIELDS.contains(&key.as_str())) {
-        errors.push((
-            "body",
-            "only origin, surface and expected_target may be sent",
-        ));
-    }
-    let host = body
-        .get("origin")
-        .and_then(Value::as_str)
-        .and_then(origin_host);
-    if host.is_none() {
-        errors.push(("origin", ORIGIN_RULE));
+        errors.push(("body", BODY_RULE));
     }
     let surface = match body.get("surface").and_then(Value::as_str) {
         Some("chrome") => Some(Surface::Chrome),
         Some("commander_browser") => Some(Surface::CommanderBrowser),
+        Some("native_app") => Some(Surface::NativeApp),
+        Some("conn_panel") => Some(Surface::ConnPanel),
         _ => None,
     };
     if surface.is_none() {
         errors.push(("surface", SURFACE_RULE));
+    }
+    // Each surface carries exactly its own lookup context; the others must be missing.
+    let mut lookup = None;
+    for context in CONTEXTS {
+        let value = body.get(context.field);
+        match surface {
+            Some(surface) if context.surfaces.contains(&surface) => {
+                match value.and_then(Value::as_str).and_then(context.parse) {
+                    Some(parsed) => lookup = Some(parsed),
+                    None => errors.push((context.field, context.rule)),
+                }
+            }
+            Some(_) if value.is_some() => errors.push((context.field, context.forbidden)),
+            _ => {}
+        }
     }
     let expected = match body.get("expected_target") {
         None | Some(Value::Null) => Ok(None),
@@ -152,9 +251,9 @@ fn request(body: &Map<String, Value>) -> Result<Request, Vec<(&'static str, &'st
     if expected.is_err() {
         errors.push(("expected_target", EXPECTED_RULE));
     }
-    match (host, surface, expected) {
-        (Some(host), Some(surface), Ok(expected)) if errors.is_empty() => Ok(Request {
-            host,
+    match (lookup, surface, expected) {
+        (Some(lookup), Some(surface), Ok(expected)) if errors.is_empty() => Ok(Request {
+            lookup,
             surface,
             expected,
         }),
@@ -162,39 +261,105 @@ fn request(body: &Map<String, Value>) -> Result<Request, Vec<(&'static str, &'st
     }
 }
 
+/// What the lookup context names, before any access check.
+enum Candidate {
+    None,
+    Several,
+    Instance { id: i64, via: TargetRoute },
+    Project { id: i64, via: Route },
+}
+
+/// The one Project that declares `value`, or why there is not exactly one.
+async fn declared(target: ProjectTarget, value: &str, via: Route) -> ApiResult<Candidate> {
+    Ok(
+        match pdb::projects_with_target(target, value).await?.as_slice() {
+            [] => Candidate::None,
+            [id] => Candidate::Project { id: *id, via },
+            _ => Candidate::Several,
+        },
+    )
+}
+
+/// The Project the Orbit panel `panel_id` registered for `node` names now. A panel whose slug names no Project, or
+/// whose `orbitProjectId` names another Project than its slug, never resolves: the first is `unresolved`, the second
+/// `ambiguous` (two Projects could answer).
+async fn panel_project(node: &str, panel_id: &str) -> ApiResult<Candidate> {
+    let Some(panel) = extensions::registered_panel(node, panel_id).await? else {
+        return Ok(Candidate::None);
+    };
+    let Some(project) = pdb::get_project(&panel.project_slug).await? else {
+        return Ok(Candidate::None);
+    };
+    if panel.project_id.is_some_and(|id| id != project.id) {
+        return Ok(Candidate::Several);
+    }
+    Ok(Candidate::Project {
+        id: project.id,
+        via: Route::Panel,
+    })
+}
+
+/// What the lookup names. Managed Routes and public proxies come first and are final; external domains answer only for
+/// a host no Route serves.
+async fn candidate(caller: &Caller, lookup: &Lookup) -> ApiResult<Candidate> {
+    match lookup {
+        Lookup::Origin(host) => match rdb::annotation_target(host).await? {
+            AnnotationTarget::Ambiguous => Ok(Candidate::Several),
+            AnnotationTarget::Instance { id, via } => Ok(Candidate::Instance { id, via }),
+            AnnotationTarget::Unresolved => {
+                declared(ProjectTarget::ExternalDomain, host, Route::ExternalDomain).await
+            }
+        },
+        Lookup::AppBundleId(bundle) => {
+            declared(ProjectTarget::AppBundleId, bundle, Route::AppBundleId).await
+        }
+        Lookup::Panel(panel) => panel_project(&caller.node, panel).await,
+    }
+}
+
 /// The outcome for `request` as `caller` may see it, read in the caller's transaction.
 async fn outcome(state: &AppState, caller: &Caller, request: &Request) -> ApiResult<Outcome> {
-    let (instance_id, route) = match rdb::annotation_target(&request.host).await? {
-        AnnotationTarget::Unresolved => return Ok(Outcome::Unresolved),
-        AnnotationTarget::Ambiguous => return Ok(Outcome::Ambiguous),
-        AnnotationTarget::Instance { id, via } => (id, via),
+    // Ambiguity is settled before any access check or target, so several candidates never expose one.
+    let target = match candidate(caller, &request.lookup).await? {
+        Candidate::None => return Ok(Outcome::Unresolved),
+        Candidate::Several => return Ok(Outcome::Ambiguous),
+        Candidate::Instance { id, via } => {
+            let Some(instance) = idb::get(id).await? else {
+                return Ok(Outcome::Unresolved);
+            };
+            Target {
+                project_id: instance.project_id,
+                instance_id: Some(id),
+                route: via.into(),
+            }
+        }
+        Candidate::Project { id, via } => Target {
+            project_id: id,
+            instance_id: None,
+            route: via,
+        },
     };
-    let Some(instance) = idb::get(instance_id).await? else {
-        return Ok(Outcome::Unresolved);
-    };
-    let project_id = instance.project_id;
-    // The Project's access and the Instance's own scope (its node and worker node), both now.
-    let allowed = access::allows_project(state, &caller.node, project_id).await?
-        && access::admit(state, caller, &Scope::Instance(instance_id))
+    // The Project's access and, for an Instance, its own scope (its node and worker node), both now.
+    let mut allowed = access::allows_project(state, &caller.node, target.project_id).await?;
+    if allowed && let Some(instance_id) = target.instance_id {
+        allowed = access::admit(state, caller, &Scope::Instance(instance_id))
             .await?
             .is_ok();
+    }
     if !allowed {
         return Ok(Outcome::Unauthorized);
     }
-    // Only an authorized, resolved target can be stale against the binding the client remembers.
+    // Only an authorized, resolved target can be stale against the binding the client remembers. A remembered
+    // Instance differs from a Project-only target.
     if let Some(expected) = request.expected
-        && (expected.project_id != project_id
-            || expected.instance_id.is_some_and(|id| id != instance_id))
+        && (expected.project_id != target.project_id
+            || expected
+                .instance_id
+                .is_some_and(|id| Some(id) != target.instance_id))
     {
         return Ok(Outcome::Stale);
     }
-    Ok(Outcome::Resolved {
-        target: Target {
-            project_id,
-            instance_id,
-            route,
-        },
-    })
+    Ok(Outcome::Resolved { target })
 }
 
 async fn resolve_target(
@@ -222,8 +387,7 @@ async fn resolve_target(
 mod tests {
     use serde_json::json;
 
-    use super::{ExpectedTarget, Outcome, Surface, Target, origin_host, request};
-    use crate::db::routes::TargetRoute;
+    use super::{ExpectedTarget, Lookup, Outcome, Route, Surface, Target, origin_host, request};
 
     #[test]
     fn only_a_canonical_https_origin_names_a_host() {
@@ -270,7 +434,7 @@ mod tests {
             "expected_target": {"project_id": 3, "instance_id": 9}}),
         )
         .unwrap();
-        assert_eq!(ok.host, "app.test");
+        assert_eq!(ok.lookup, Lookup::Origin("app.test".into()));
         assert_eq!(ok.surface, Surface::CommanderBrowser);
         assert_eq!(
             ok.expected,
@@ -281,6 +445,23 @@ mod tests {
         );
         let plain = parse(json!({"origin": "https://app.test", "surface": "chrome"})).unwrap();
         assert_eq!((plain.surface, plain.expected), (Surface::Chrome, None));
+        // A bundle ID is case-insensitive and matches in its lowercase canonical form.
+        let native =
+            parse(json!({"surface": "native_app", "app_bundle_id": "com.Acme.App"})).unwrap();
+        assert_eq!(
+            (native.surface, native.lookup),
+            (
+                Surface::NativeApp,
+                Lookup::AppBundleId("com.acme.app".into())
+            )
+        );
+        let panel = parse(json!({"surface": "conn_panel", "panel_id": "shop-2",
+            "expected_target": {"project_id": 3}}))
+        .unwrap();
+        assert_eq!(
+            (panel.surface, panel.lookup),
+            (Surface::ConnPanel, Lookup::Panel("shop-2".into()))
+        );
         for (bad, field) in [
             (json!({"surface": "chrome"}), "origin"),
             (json!({"origin": 1, "surface": "chrome"}), "origin"),
@@ -325,6 +506,62 @@ mod tests {
                 json!({"origin": "https://app.test", "surface": "chrome", "screenshot": "x"}),
                 "body",
             ),
+            (
+                json!({"origin": "https://app.test", "surface": "chrome", "url": "https://app.test/a"}),
+                "body",
+            ),
+            // Each surface sends its own context alone.
+            (
+                json!({"origin": "https://app.test", "surface": "chrome", "panel_id": "tasks"}),
+                "panel_id",
+            ),
+            (
+                json!({"origin": "https://app.test", "surface": "commander_browser", "app_bundle_id": "com.acme.app"}),
+                "app_bundle_id",
+            ),
+            (json!({"surface": "native_app"}), "app_bundle_id"),
+            (
+                json!({"surface": "native_app", "app_bundle_id": "com.acme.app", "origin": "https://app.test"}),
+                "origin",
+            ),
+            (
+                json!({"surface": "native_app", "app_bundle_id": "com.acme.*"}),
+                "app_bundle_id",
+            ),
+            (
+                json!({"surface": "native_app", "app_bundle_id": "acme"}),
+                "app_bundle_id",
+            ),
+            (
+                json!({"surface": "native_app", "app_bundle_id": "https://com.acme.app"}),
+                "app_bundle_id",
+            ),
+            (
+                json!({"surface": "native_app", "app_bundle_id": "com.acme.app/x"}),
+                "app_bundle_id",
+            ),
+            (
+                json!({"surface": "native_app", "app_bundle_id": 7}),
+                "app_bundle_id",
+            ),
+            (json!({"surface": "conn_panel"}), "panel_id"),
+            (
+                json!({"surface": "conn_panel", "panel_id": "Tasks"}),
+                "panel_id",
+            ),
+            (json!({"surface": "conn_panel", "panel_id": ""}), "panel_id"),
+            (
+                json!({"surface": "conn_panel", "panel_id": "a".repeat(65)}),
+                "panel_id",
+            ),
+            (
+                json!({"surface": "conn_panel", "panel_id": "tasks", "app_bundle_id": "com.acme.app"}),
+                "app_bundle_id",
+            ),
+            (
+                json!({"surface": "conn_panel", "panel_id": "tasks", "project_id": 3}),
+                "body",
+            ),
         ] {
             let errors = parse(bad.clone()).unwrap_err();
             assert!(errors.iter().any(|(f, _)| *f == field), "{bad}: {errors:?}");
@@ -336,14 +573,32 @@ mod tests {
         let resolved = Outcome::Resolved {
             target: Target {
                 project_id: 3,
-                instance_id: 9,
-                route: TargetRoute::PublicProxy,
+                instance_id: Some(9),
+                route: Route::PublicProxy,
             },
         };
         assert_eq!(
             json!(resolved),
             json!({"outcome": "resolved", "target": {"project_id": 3, "instance_id": 9, "route": "public_proxy"}})
         );
+        // A Project-only target names its Project and an explicit null Instance.
+        for (route, name) in [
+            (Route::ExternalDomain, "external_domain"),
+            (Route::AppBundleId, "app_bundle_id"),
+            (Route::Panel, "panel"),
+        ] {
+            let project_only = Outcome::Resolved {
+                target: Target {
+                    project_id: 3,
+                    instance_id: None,
+                    route,
+                },
+            };
+            assert_eq!(
+                json!(project_only),
+                json!({"outcome": "resolved", "target": {"project_id": 3, "instance_id": null, "route": name}})
+            );
+        }
         for (outcome, name) in [
             (Outcome::Unresolved, "unresolved"),
             (Outcome::Ambiguous, "ambiguous"),

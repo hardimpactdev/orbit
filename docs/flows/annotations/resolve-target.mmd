@@ -5,39 +5,45 @@ sequenceDiagram
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
   %% lane D icon=database pill=target tone=amber
-  participant C as Browser surface<br/>Chrome · Commander Browser
+  participant C as Capture surface<br/>Chrome · Commander Browser · native app · Conn panel
   participant G as Gateway<br/>orbit-gateway
   participant D as Database<br/>Gateway records
-  C->>G: Resolve a captured origin to its target<br/>POST /api/v1/annotations/resolve-target
+  C->>G: Resolve a capture to its target<br/>POST /api/v1/annotations/resolve-target
   %%> Request:
   %%> - JSON body `{"origin": "https://HOST", "surface": "chrome" | "commander_browser", "expected_target": {"project_id": 3, "instance_id": 9}}`; `expected_target` and its `instance_id` are optional
-  %%> - only the origin: never capture contents, a screenshot or selected text; any other field is refused
+  %%> - a native app sends `{"app_bundle_id": "com.acme.desk", "surface": "native_app"}`; a Conn panel sends `{"panel_id": "tasks", "surface": "conn_panel"}`
+  %%> - only lookup context: never capture contents, a screenshot, selected text or a full URL; another surface's field or any other field is refused
   %%> - HTTP only: no MCP tool offers this read
   Note over G: Authenticate request and check the body<br/>WireGuard peer · origin · node access · body
   %%> Guards:
   %%> - requires WireGuard peer identity, an allowed browser origin and a grant to at least one node (`403`); these refusals do not depend on the body
   %%> - `origin` must be exactly `https://` and a lowercase host name of at least two labels, with no port, credentials, path, query, fragment, IP address or wildcard (`422 validation.failed`)
-  %%> - `surface` must be `chrome` or `commander_browser`; `expected_target` must hold a positive `project_id` and an optional positive `instance_id` (`422 validation.failed`)
+  %%> - `surface` must be `chrome`, `commander_browser`, `native_app` or `conn_panel`; `app_bundle_id` must be a reverse-DNS bundle ID; `panel_id` must be 1 to 64 lowercase letters, digits and `-`; `expected_target` must hold a positive `project_id` and an optional positive `instance_id` (`422 validation.failed`)
   %%> - no refusal repeats what was sent
-  %%> - `surface` and `expected_target` never grant access: the caller's own grants decide
+  %%> - `surface`, `app_bundle_id`, `panel_id` and `expected_target` never grant access: the caller's own grants decide
   alt valid body
-    G->>D: Read the Routes, the Instance and access<br/>routes · instances · operations · node_access
+    G->>D: Read the match and access<br/>routes · instances · projects · Conn profiles · node_access
     %%> What it does:
-    %%> - one transaction reads the Route lookup and both access checks, so they see one state of the records
+    %%> - one transaction reads the lookup and the access checks, so they see one state of the records; ambiguity is decided before any access check
     %%> - direct: the one Route whose `domain` is the host, `active`, naming an `active` Instance on the Route's node whose Project serves web pages
     %%> - public proxy: otherwise exactly one `active`, `public` custom proxy Route on the host, with no restricted proxy policy, no GitHub webhook and no Mailpit ownership, whose upstream is `https://HOST2` or `https://HOST2:443`, and HOST2's own Route is a direct match as above
     %%> - a running Route Operation that changes a matched Route or moves a Route onto a matched host makes the answer `ambiguous`
-    %%> - access: the caller reaches the Instance's Project, and holds grants to the Instance's node and to its worker node when it has one, or has Gateway authority
+    %%> - external domain: only when no Route answers for the host, the one Project whose `external_domains` holds the host exactly (`external_domain`); a Route answer, `ambiguous` included, always wins
+    %%> - native app: the one Project whose `app_bundle_ids` holds the lowercased bundle ID exactly (`app_bundle_id`)
+    %%> - panel: the enabled Orbit panel registered now in the Conn profile the calling node is bound to, and the Project its `orbitProject` slug names (`panel`); an `orbitProjectId` naming another Project is `ambiguous`; no registration, a disabled conn extension or a slug naming no Project is `unresolved`
+    %%> - two Projects declaring one value are `ambiguous`: never the first
+    %%> - access: the caller reaches the target's Project; for an Instance it also holds grants to the Instance's node and to its worker node when it has one, or has Gateway authority
     %%> Not included:
     %%> - no proxy chain or cycle, private or plain-HTTP proxy, other upstream port, path or address
     %%> - no suffix, wildcard, parent-domain or Instance-name guess; `instances.domain` alone never matches
     %%> - no website contact, wake, node contact, Operation, JetStream order or RPC, and no cache
-    D-->>G: Route, Instance and grant rows
+    D-->>G: Route, Instance, Project, panel and grant rows
     alt the caller may read the one target
       alt it matches expected_target, or none was sent
         G-->>C: 200 resolved<br/>data.target
         %%> Result:
-        %%> - `{"data":{"outcome":"resolved","target":{"project_id":3,"instance_id":9,"route":"direct"}}}`; `route` is `direct` or `public_proxy`
+        %%> - `{"data":{"outcome":"resolved","target":{"project_id":3,"instance_id":9,"route":"direct"}}}`; `route` is `direct` or `public_proxy` with an Instance
+        %%> - a Project-only target: `{"data":{"outcome":"resolved","target":{"project_id":3,"instance_id":null,"route":"external_domain"}}}`; `route` is `external_domain`, `app_bundle_id` or `panel`
         %%> - an `asleep` Instance resolves and stays asleep
         %%> Activity:
         %%> - Activity records `annotation:resolve-target` with the method and the literal path; never the origin, the body or the target
@@ -50,14 +56,14 @@ sequenceDiagram
       G-->>C: 200 unauthorized<br/>data.outcome
       %%> Result:
       %%> - `{"data":{"outcome":"unauthorized"}}`: no identifier, even when `expected_target` named the target
-    else more than one Route could answer
+    else more than one Route or Project could answer
       G-->>C: 200 ambiguous<br/>data.outcome
       %%> Result:
       %%> - `{"data":{"outcome":"ambiguous"}}`: no candidate
-    else no supported Route serves the host
+    else nothing supported matches the lookup
       G-->>C: 200 unresolved<br/>data.outcome
       %%> Result:
-      %%> - `{"data":{"outcome":"unresolved"}}`: no upstream, Route or Instance detail
+      %%> - `{"data":{"outcome":"unresolved"}}`: no upstream, Route, Project or Instance detail
     end
   else refused or failed
     G--xC: Error reply<br/>403 · 422 · 500
