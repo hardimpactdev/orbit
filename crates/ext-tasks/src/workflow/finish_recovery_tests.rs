@@ -963,6 +963,8 @@ async fn handles_recovery_retries_interrupted_check_and_mismatched_replays(_app:
     tokio::time::timeout(std::time::Duration::from_secs(5), check_entered.notified())
         .await
         .expect("retried tasks.check entered");
+    // The started check superseded the last one's diagnosis: no stale `check_failed` while it runs.
+    assert!(tasks::find(task.id).await.unwrap().attention.is_none());
 
     // In-flight repeat with same recovery payload returns the running op without starting another.
     let same_replay = interactive_finish(&host, task.id, input).await.unwrap();
@@ -1004,4 +1006,93 @@ async fn handles_recovery_retries_interrupted_check_and_mismatched_replays(_app:
             .count(),
         2
     );
+}
+
+/// A check that starts clears the task's stale `check_failed` at once, while it is still in flight; a check that does
+/// not start, and any other hold, keep the task's attention.
+#[laravel::test(app = app)]
+async fn a_started_check_clears_a_stale_check_failed_while_it_runs(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let (task, _) = dispatch_failed_task(&fake).await;
+    let mut workflow = store::workflow(task.id).await.unwrap().unwrap();
+    workflow.step = Step::Checking {
+        handoff: 1,
+        commit: Commit::parse(HEAD).unwrap(),
+        operation: None,
+    };
+    store::save(task.id, &workflow).await.unwrap();
+    let reason = |task: i64| async move {
+        tasks::find(task)
+            .await
+            .unwrap()
+            .attention
+            .map(|attention| attention.reason)
+    };
+
+    // A start the busy check lock refuses keeps the diagnosis.
+    tasks_store::flag(
+        task.id,
+        AttentionReason::CheckFailed,
+        Some("The Project check failed."),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    fake.busy.lock().unwrap().push(format!("check:{}", task.id));
+    let pending = pending_check(task.id).await.unwrap().unwrap();
+    crate::check::start(&host, task.id, pending)
+        .await
+        .unwrap_err();
+    assert_eq!(reason(task.id).await, Some(AttentionReason::CheckFailed));
+    assert_eq!(fake.check_operations(), Vec::<Uuid>::new());
+    fake.busy.lock().unwrap().clear();
+
+    // A stale `check_failed` is cleared as soon as the started check is recorded, while it still runs.
+    let gate = Arc::new(Notify::new());
+    fake.check_gates
+        .lock()
+        .unwrap()
+        .push_back(Some(Arc::clone(&gate)));
+    let pending = pending_check(task.id).await.unwrap().unwrap();
+    crate::check::start(&host, task.id, pending).await.unwrap();
+    let [first] = <[Uuid; 1]>::try_from(fake.check_operations()).unwrap();
+    assert_eq!(
+        pending_check(task.id).await.unwrap().unwrap().operation,
+        Some(first)
+    );
+    assert_eq!(reason(task.id).await, None);
+    gate.notify_one();
+    let facts = fake.settle(first).await.unwrap();
+    assert_eq!(
+        facts.status,
+        OperationStatus::Succeeded,
+        "{:?}",
+        facts.error
+    );
+
+    // Another hold stays through a started check.
+    let mut workflow = store::workflow(task.id).await.unwrap().unwrap();
+    workflow.step = Step::Checking {
+        handoff: 1,
+        commit: Commit::parse(HEAD).unwrap(),
+        operation: None,
+    };
+    store::save(task.id, &workflow).await.unwrap();
+    tasks_store::flag(task.id, AttentionReason::NodeOffline, None, Utc::now())
+        .await
+        .unwrap();
+    let gate = Arc::new(Notify::new());
+    fake.check_gates
+        .lock()
+        .unwrap()
+        .push_back(Some(Arc::clone(&gate)));
+    let pending = pending_check(task.id).await.unwrap().unwrap();
+    crate::check::start(&host, task.id, pending).await.unwrap();
+    let second = *fake.check_operations().last().unwrap();
+    assert_ne!(second, first);
+    assert_eq!(reason(task.id).await, Some(AttentionReason::NodeOffline));
+    // The step this test put back is no longer the reviewed candidate's: only drain its check.
+    gate.notify_one();
+    fake.settle(second).await.unwrap();
 }

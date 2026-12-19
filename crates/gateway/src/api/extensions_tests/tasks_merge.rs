@@ -12,7 +12,10 @@ use axum::{
     routing::{get, post},
 };
 use chrono::{TimeDelta, Utc};
-use orbit_extension::{Host, task_merge::TaskMergeQueue};
+use orbit_extension::{
+    Host, HostResult,
+    task_merge::{TaskMergePolicy, TaskMergeQueue},
+};
 use orbit_proto::{
     ActionError, action,
     conn::{Event, Observation, ReceiptFile},
@@ -721,11 +724,41 @@ async fn settled(app: &Application, id: uuid::Uuid, task: i64) -> db::Operation 
     db::get_operation(id).await.unwrap().unwrap()
 }
 
-async fn advance(app: &Application, tasks: &[i64]) -> db::Operation {
+/// Records `tasks` as their Project's dependency group in merge order, as the Factory keeps it.
+async fn register(app: &Application, tasks: &[i64]) -> HostResult<()> {
+    let project = db::sql("SELECT project_id FROM tasks WHERE id = ?1")
+        .unwrap()
+        .bind(tasks[0])
+        .scalar::<i64>()
+        .await
+        .unwrap()
+        .unwrap();
+    app.resolve::<dyn TaskMergePolicy>()
+        .await
+        .register_dependency_group(project, tasks.to_vec())
+        .await
+}
+
+/// Reconciles the pull request task `task` published, as a GitHub delivery for it does: the dependency group's
+/// admission Operation this started, settled, or `None` when it started none (a refusal is recorded on the task).
+async fn advance(app: &Application, task: i64) -> Option<db::Operation> {
+    let before: Vec<_> = webhook::operations("tasks.dependency_merge")
+        .await
+        .into_iter()
+        .map(|op| op.id)
+        .collect();
     let queue = app.resolve::<dyn TaskMergeQueue>().await;
-    let op = queue.start_dependency_merge(tasks.to_vec()).await.unwrap();
-    assert_eq!(op.kind, "tasks.dependency_merge");
-    settled(app, op.id, tasks[0]).await
+    queue.task_published(task).await.unwrap();
+    let started: Vec<_> = webhook::operations("tasks.dependency_merge")
+        .await
+        .into_iter()
+        .filter(|op| !before.contains(&op.id))
+        .collect();
+    assert!(started.len() <= 1, "{started:?}");
+    match started.first() {
+        Some(op) => Some(settled(app, op.id, task).await),
+        None => None,
+    }
 }
 
 fn close(github: &MockGitHub, number: u64, merged: bool) {
@@ -736,7 +769,7 @@ fn close(github: &MockGitHub, number: u64, merged: bool) {
 }
 
 #[tokio::test]
-async fn tasks_dependency_merge_advances_only_after_confirmed_merges() {
+async fn tasks_dependency_group_admits_in_order_only_after_confirmed_merges() {
     let github = MockGitHub::default();
     let app = merge_app(Arc::clone(&github));
     app.scope(async || {
@@ -750,71 +783,82 @@ async fn tasks_dependency_merge_advances_only_after_confirmed_merges() {
             .statement()
             .await
             .unwrap();
+        register(&app, &tasks).await.unwrap();
 
+        // Admission holds every task of the group: while another step holds one, it waits and admits nothing.
         let lock = host.try_lock("tasks", &tasks[1].to_string()).unwrap();
-        assert_eq!(
-            queue
-                .start_dependency_merge(tasks.to_vec())
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), queue.task_published(tasks[0]))
                 .await
-                .unwrap_err()
-                .code,
-            "extension.busy"
+                .is_err()
         );
+        assert!(
+            webhook::operations("tasks.dependency_merge")
+                .await
+                .is_empty()
+        );
+        assert!(github.lock().unwrap().queued.is_empty());
         drop(lock);
 
-        assert_eq!(advance(&app, &tasks).await.status, db::Status::Succeeded);
-        assert_eq!(advance(&app, &tasks).await.status, db::Status::Succeeded);
+        let op = advance(&app, tasks[0]).await.unwrap();
+        assert_eq!(op.status, db::Status::Succeeded);
+        // A queued pull request is not admitted again.
+        assert!(advance(&app, tasks[0]).await.is_none());
         assert_eq!(github.lock().unwrap().queued, [61]);
 
+        // A group member is never admitted on its own, nor before the task ahead of it merged.
         let op = settled(&app, queue.start(tasks[1], 62).await.unwrap().id, tasks[1]).await;
         assert_eq!(
             op.error_code.as_deref(),
             Some("tasks.pr_merge.dependency_group")
         );
-        let op = advance(&app, &tasks[1..]).await;
+        assert!(advance(&app, tasks[1]).await.is_none());
         assert_eq!(
-            op.error_code.as_deref(),
-            Some("tasks.dependency_merge.invalid_group")
+            webhook::admission_refusal(&s, tasks[1]).await,
+            "tasks.pr_merge.dependency_waiting"
+        );
+        // A group that overlaps the declared one is refused.
+        assert_eq!(
+            register(&app, &tasks[1..]).await.unwrap_err().code,
+            "tasks.dependency_merge.invalid_group"
         );
         assert_eq!(github.lock().unwrap().queued, [61]);
 
         close(&github, 61, true);
-        assert_eq!(advance(&app, &tasks).await.status, db::Status::Succeeded);
+        let op = advance(&app, tasks[1]).await.unwrap();
+        assert_eq!(op.status, db::Status::Succeeded);
         assert_eq!(github.lock().unwrap().queued, [61, 62]);
 
+        // The next task has not published its pull request: nothing is admitted.
         close(&github, 62, true);
-        let op = advance(&app, &tasks).await;
-        assert_eq!(
-            op.error_code.as_deref(),
-            Some("tasks.dependency_merge.unpublished")
-        );
+        assert!(advance(&app, tasks[2]).await.is_none());
         assert_eq!(github.lock().unwrap().queued, [61, 62]);
 
         publication(tasks[2], 63, HEAD).await;
-        assert_eq!(advance(&app, &tasks).await.status, db::Status::Succeeded);
-        close(&github, 63, true);
-        assert_eq!(advance(&app, &tasks).await.status, db::Status::Succeeded);
+        let op = advance(&app, tasks[2]).await.unwrap();
+        assert_eq!(op.status, db::Status::Succeeded);
         assert_eq!(github.lock().unwrap().queued, [61, 62, 63]);
     })
     .await;
 }
 
 #[tokio::test]
-async fn tasks_dependency_merge_blocks_after_upstream_closes_unmerged() {
+async fn tasks_dependency_group_blocks_after_upstream_closes_unmerged() {
     let github = MockGitHub::default();
     let app = merge_app(Arc::clone(&github));
     app.scope(async || {
-        let tasks = group(&state(&app).await, &github, None)
-            .await
-            .map(|(task, _)| task);
-        assert_eq!(advance(&app, &tasks).await.status, db::Status::Succeeded);
+        let s = state(&app).await;
+        let tasks = group(&s, &github, None).await.map(|(task, _)| task);
+        register(&app, &tasks).await.unwrap();
+        let op = advance(&app, tasks[0]).await.unwrap();
+        assert_eq!(op.status, db::Status::Succeeded);
         close(&github, 61, false);
 
-        let op = advance(&app, &tasks).await;
-        assert_eq!(op.status, db::Status::Failed);
+        // The task ahead closed without merging: the next one waits and is never admitted.
+        assert!(advance(&app, tasks[1]).await.is_none());
         assert_eq!(
-            op.error_code.as_deref(),
-            Some("tasks.dependency_merge.closed_unmerged")
+            webhook::admission_refusal(&s, tasks[1]).await,
+            "tasks.pr_merge.dependency_waiting"
         );
         assert_eq!(github.lock().unwrap().queued, [61]);
     })
@@ -857,14 +901,12 @@ async fn tasks_conflict_round_requires_new_check_receipt_and_green_ci() {
     app.scope(async || {
         let s = state(&app).await;
         let (task, instance) = webhook::conflict_task(&s, &github, None).await;
-        let tasks: Vec<i64> = db::sql("SELECT id FROM tasks WHERE parent_id IS NULL ORDER BY id")
-            .unwrap().select().await.unwrap()
-            .iter().map(|row| row.try_get(0).unwrap()).collect();
+        let queue = app.resolve::<dyn TaskMergeQueue>().await;
         let node = s.bus.agent().unwrap();
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
 
         // The merge queue never admits a conflicted pull request, and never starts a round itself.
-        let refused = advance(&app, &tasks).await;
+        let refused = run(&app, &*queue, task, 61).await;
         assert_eq!(refused.error_code.as_deref(), Some("tasks.pr_merge.conflict"));
         assert!(node.runs().is_empty());
 
@@ -878,7 +920,7 @@ async fn tasks_conflict_round_requires_new_check_receipt_and_green_ci() {
             [action::INSTANCE_TASK_MERGE_BASE, rpc::kind::TASK_TURN]
         );
         // The round revoked the published head's approval for merging.
-        assert_eq!(advance(&app, &tasks).await.error_code.as_deref(), Some("tasks.pr_merge.review_required"));
+        assert_eq!(run(&app, &*queue, task, 61).await.error_code.as_deref(), Some("tasks.pr_merge.review_required"));
 
         // Exercise the new remote head before its review receipt arrives.
         {
@@ -887,14 +929,14 @@ async fn tasks_conflict_round_requires_new_check_receipt_and_green_ci() {
             pull["head"]["sha"] = json!(MOVED);
             pull["mergeable"] = json!(true);
         }
-        assert_eq!(advance(&app, &tasks).await.error_code.as_deref(), Some("tasks.pr_merge.review_required"));
+        assert_eq!(run(&app, &*queue, task, 61).await.error_code.as_deref(), Some("tasks.pr_merge.review_required"));
         observe(&s, instance, "implementer", json!({
             "candidate_commit": MOVED, "check_results": [], "verification_summary": "Merged the default branch"
         })).await;
         let check = db::sql("SELECT id FROM operations WHERE kind = 'tasks.check'")
             .unwrap().scalar::<String>().await.unwrap().unwrap();
         assert_eq!(settled(&app, check.parse().unwrap(), task).await.status, db::Status::Succeeded);
-        assert_eq!(advance(&app, &tasks).await.error_code.as_deref(), Some("tasks.pr_merge.review_required"));
+        assert_eq!(run(&app, &*queue, task, 61).await.error_code.as_deref(), Some("tasks.pr_merge.review_required"));
         assert!(github.lock().unwrap().queued.is_empty());
 
         node.hold_kind(action::INSTANCE_SLEEP_FROZEN);
@@ -911,9 +953,9 @@ async fn tasks_conflict_round_requires_new_check_receipt_and_green_ci() {
         assert_eq!(settled(&app, id, task).await.result.unwrap()["outcome"], "already_published");
 
         // With auto_merge on, the repaired head still needs ordinary admission: green CI on the new head.
-        assert_eq!(advance(&app, &tasks).await.error_code.as_deref(), Some("tasks.pr_merge.ci_not_green"));
+        assert_eq!(run(&app, &*queue, task, 61).await.error_code.as_deref(), Some("tasks.pr_merge.ci_not_green"));
         github.lock().unwrap().moved_green = true;
-        assert_eq!(advance(&app, &tasks).await.status, db::Status::Succeeded);
+        assert_eq!(run(&app, &*queue, task, 61).await.status, db::Status::Succeeded);
         assert_eq!(github.lock().unwrap().queued, [61]);
         assert_operations_hold_none_of(&[TOKEN, READ_TOKEN]).await;
     }).await;

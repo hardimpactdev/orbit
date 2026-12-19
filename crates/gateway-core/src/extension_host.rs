@@ -109,6 +109,7 @@ pub fn operation_facts(op: db::Operation) -> OperationFacts {
         },
         error: op.error,
         error_code: op.error_code,
+        input: op.input,
     }
 }
 
@@ -828,6 +829,7 @@ impl<S: Resources> Host for GatewayHost<S> {
         candidate_commit: Commit,
         command: Option<String>,
         merge_round: Option<orbit_proto::instance_check::MergeRound>,
+        order_operation: Option<Uuid>,
     ) -> BoxFuture<'_, HostResult<Checked>> {
         Box::pin(async move {
             outside_transaction()?;
@@ -867,13 +869,29 @@ impl<S: Resources> Host for GatewayHost<S> {
                 merge_round,
                 branch: instance.branch.clone(),
             };
-            let output = crate::operations::send_action(
-                &self.state,
-                &instance.node,
-                orbit_proto::action::INSTANCE_CHECK,
-                serde_json::json!(check),
-            )
-            .await
+            let kind = orbit_proto::action::INSTANCE_CHECK;
+            let output = match order_operation {
+                // The interrupted Operation's order again: the node's journal answers it, or waits for the run in progress.
+                Some(operation) => {
+                    crate::operations::send_order(
+                        &self.state,
+                        &instance.node,
+                        kind,
+                        serde_json::json!(check),
+                        crate::operations::first_order_id(operation, kind),
+                    )
+                    .await
+                }
+                None => {
+                    crate::operations::send_action(
+                        &self.state,
+                        &instance.node,
+                        kind,
+                        serde_json::json!(check),
+                    )
+                    .await
+                }
+            }
             .map_err(operation_refusal)?;
             serde_json::from_value(output).map_err(|_| {
                 Refusal::new(

@@ -692,7 +692,7 @@ async fn admit_task(
         for id in ids {
             locks.push(host.lock(TASKS, &id.to_string()).await?);
         }
-        // A manual dependency Operation may have registered the group while we waited.
+        // The group may have been registered while we waited.
         if group == dependency_group(&**host, project, task).await? {
             break (group, HostLock::new(locks));
         }
