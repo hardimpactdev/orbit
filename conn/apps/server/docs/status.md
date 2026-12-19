@@ -448,6 +448,36 @@ because a silent dead socket would otherwise hold its session forever. Proof: se
 `a_suspended_client_stays_connected` (failed with 1001 before), `disconnect_stops_every_stream`,
 `a_dead_peer_is_cleaned_up_on_a_failed_write`, `accepted_sockets_get_keepalive`.
 
+## Station Files, VCS and the checkout guard without a project row (Phase 7D-8b part 1, 2026-12-19)
+
+Since 7D-8a a thread bound to its own folder runs with no Station project row. Station's
+Files, assets, review and checkout guard now serve such a thread too. A binding authorizes
+its own verified folder and what is under it. It never authorizes the parent repository, a
+sibling checkout, a link out of the folder, an archived thread's writes, or an automatic pull.
+
+- `WorkingThread` carries the stored `folderPath` (`folder_path`). The checkout guard matches a
+  busy bound thread by its folder alone, never by its project id. The folder is busy for a
+  checkout when git names the same repository root for it, as a monorepo package does. A folder
+  in an independent worktree, or in its own repository nested in the checkout, is not. When
+  the folder fails its disk check (gone, moved, replaced by a link), its stored path decides:
+  inside the checkout it blocks, outside it does not.
+- `Engine::bound_folders` lists the well-formed bindings of live and archived threads.
+  `review.*` admits a cwd inside one of them after `verify_folder`. `assets.createUrl` serves a
+  `project-favicon` for such a cwd with no project row and no `faviconPath` override. The
+  override lookup stays optional only once the root is authorized on its own.
+- `projects.writeFile` (`known_workspaces`) and the thread root (`root_of`) use
+  `directory::resolve_with`. Writes still reach only live threads' verified folders.
+- An explicit `vcs.pull` works in a bound folder. Background auto-pull and the
+  `worktreeSubmodules` preference still need the exact registered project root.
+
+Proof: `cargo test -p conn-server rowless_files_vcs_guard_`. It covers two rowless folders
+with the same file names and branch, live and archived reads, writes refused for the archived
+thread and outside the folder, favicons and review refused for the parent and a sibling, a link
+out of the folder, a retargeted and a missing folder, explicit pull with auto-pull off, busy
+package, nested repository and independent worktree threads on a real engine, and an
+unverifiable folder matched by its path. The existing `checkout_guard::`, Files and VCS tests
+stay green. PR link sync and read filters are part 2.
+
 ## Launch in an existing folder on by default (Phase 2G-8, 2026-12-18)
 
 Station now launches threads in an existing folder. `EngineConfig::new` sets `folder_launch` to

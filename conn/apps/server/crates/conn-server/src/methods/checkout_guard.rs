@@ -8,19 +8,104 @@ use conn_engine::{Engine, WorkingThread};
 
 use crate::table::Failure;
 
-/// Threads with an active run whose working directory is one of `checkout_paths`.
-fn busy_threads<'a>(
-    checkout_paths: &[String],
+/// The checkout a ref switch would move: the `cwd` it runs in and the repository root git
+/// names for it (`None` outside a repository, or when git cannot tell).
+struct Checkout {
+    cwd: String,
+    root: Option<String>,
+}
+
+impl Checkout {
+    /// Both spellings a stored worktree path may hold.
+    fn paths(&self) -> Vec<&str> {
+        let mut paths = vec![self.cwd.as_str()];
+        if let Some(root) = self.root.as_deref().filter(|root| *root != self.cwd) {
+            paths.push(root);
+        }
+        paths
+    }
+
+    /// Whether `path` is the checkout's root or lies under it, by its spelling alone.
+    fn holds_lexically(&self, path: &str) -> bool {
+        let base = self.root.as_deref().unwrap_or(&self.cwd);
+        let path = Path::new(path);
+        path.starts_with(base) || path.starts_with(&self.cwd)
+    }
+}
+
+/// Where a working thread works, for the guard.
+enum Workplace<'a> {
+    /// Its bound folder, with that folder's own repository root when the folder passed its
+    /// disk check ([`conn_engine::directory::verify_folder`]): `Verified(None)` is a folder
+    /// git puts in no repository.
+    Folder {
+        path: &'a str,
+        verified: Option<Option<String>>,
+    },
+    /// Its managed worktree.
+    Worktree(&'a str),
+    /// Its project's own checkout.
+    Project(&'a str),
+}
+
+/// Whether a thread working in `place` works in `checkout`.
+///
+/// A bound folder shares the checkout when git names the same repository root for it, as a
+/// monorepo package does; a folder in an independent worktree, or in its own repository nested
+/// in the checkout, has another root. When the folder fails its disk check (gone, moved,
+/// replaced by a link) or git cannot place it, its stored path decides by its spelling, so an
+/// unreadable folder never lets a switch through under a thread that may still work there.
+fn works_in(place: &Workplace<'_>, checkout: &Checkout, project_ids: &HashSet<String>) -> bool {
+    match place {
+        Workplace::Folder {
+            verified: Some(Some(folder_root)),
+            ..
+        } => checkout.root.as_deref() == Some(folder_root.as_str()),
+        Workplace::Folder { path, .. } => !path.is_empty() && checkout.holds_lexically(path),
+        Workplace::Worktree(path) => checkout.paths().contains(path),
+        Workplace::Project(project_id) => project_ids.contains(*project_id),
+    }
+}
+
+/// Where `thread` works: a bound folder is checked on disk and placed by git.
+async fn workplace(thread: &WorkingThread) -> Workplace<'_> {
+    if let Some(path) = &thread.folder_path {
+        let verified = if path.is_empty() {
+            None
+        } else if conn_engine::directory::verify_folder_async(path.clone())
+            .await
+            .is_ok()
+        {
+            match conn_vcs::repo::toplevel(Path::new(path)).await {
+                Ok(root) => Some(root.map(|root| root.to_string_lossy().into_owned())),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        return Workplace::Folder { path, verified };
+    }
+    match &thread.worktree_path {
+        Some(path) => Workplace::Worktree(path),
+        None => Workplace::Project(&thread.project_id),
+    }
+}
+
+/// Threads with an active run that work in `checkout`. A bound thread is matched by its
+/// folder alone, never by its project id: it works in that folder with or without a project
+/// row, and never in its project's root.
+async fn busy_threads<'a>(
+    checkout: &Checkout,
     project_ids: &HashSet<String>,
     threads: &'a [WorkingThread],
 ) -> Vec<&'a WorkingThread> {
-    threads
-        .iter()
-        .filter(|thread| match &thread.worktree_path {
-            None => project_ids.contains(&thread.project_id),
-            Some(path) => checkout_paths.contains(path),
-        })
-        .collect()
+    let mut busy = Vec::new();
+    for thread in threads {
+        if works_in(&workplace(thread).await, checkout, project_ids) {
+            busy.push(thread);
+        }
+    }
+    busy
 }
 
 fn describe_busy_checkout(titles: &[&str]) -> String {
@@ -49,8 +134,9 @@ async fn repository_root(cwd: &str) -> Option<String> {
         .map(|root| root.to_string_lossy().into_owned())
 }
 
-/// Fails with a `GitCommandError` naming the threads that work in `cwd`'s checkout. Each lookup
-/// fails open, so a store or git hiccup never blocks a switch.
+/// Fails with a `GitCommandError` naming the threads that work in `cwd`'s checkout. The store
+/// and project lookups fail open, so a store or git hiccup never blocks a switch; a bound
+/// folder that fails its own check is still matched by its stored path ([`works_in`]).
 pub(super) async fn assert_checkout_idle(
     engine: Option<&Arc<dyn Engine>>,
     operation: &str,
@@ -61,13 +147,10 @@ pub(super) async fn assert_checkout_idle(
     };
     // `git checkout` from a subdirectory moves the whole checkout; records may hold either
     // spelling.
-    let root = repository_root(cwd).await;
-    let mut checkout_paths = vec![cwd.to_owned()];
-    if let Some(root) = &root
-        && root != cwd
-    {
-        checkout_paths.push(root.clone());
-    }
+    let checkout = Checkout {
+        cwd: cwd.to_owned(),
+        root: repository_root(cwd).await,
+    };
     let projects = engine.projects_snapshot().await.unwrap_or_default();
     let mut project_ids = HashSet::new();
     for project in &projects {
@@ -76,13 +159,13 @@ pub(super) async fn assert_checkout_idle(
         else {
             continue;
         };
-        if checkout_paths.iter().any(|path| path == workspace_root) {
+        if checkout.paths().contains(&workspace_root) {
             project_ids.insert(id.to_owned());
             continue;
         }
         // A project rooted inside the checkout shares it, as a monorepo package does, unless
         // it is its own repository nested there.
-        if let Some(root) = &root
+        if let Some(root) = &checkout.root
             && workspace_root.starts_with(&format!("{root}/"))
             && repository_root(workspace_root).await.as_ref() == Some(root)
         {
@@ -91,7 +174,8 @@ pub(super) async fn assert_checkout_idle(
     }
     let threads = engine.working_threads().await.unwrap_or_default();
     let mut seen = HashSet::new();
-    let titles: Vec<&str> = busy_threads(&checkout_paths, &project_ids, &threads)
+    let titles: Vec<&str> = busy_threads(&checkout, &project_ids, &threads)
+        .await
         .into_iter()
         .filter(|thread| seen.insert(thread.id.as_str()))
         .map(|thread| thread.title.as_str())
@@ -127,27 +211,48 @@ mod tests {
             title: title.into(),
             project_id: project.into(),
             worktree_path: worktree.map(str::to_owned),
+            folder_path: None,
         }
     }
 
-    #[test]
-    fn local_threads_match_by_project_and_worktree_threads_by_path() {
+    /// A thread bound to `folder` under a project id no row names.
+    fn bound(title: &str, folder: &str) -> WorkingThread {
+        WorkingThread {
+            folder_path: Some(folder.to_owned()),
+            ..thread(title, "project:rowless", None)
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn local_threads_match_by_project_and_worktree_threads_by_path() {
         let threads = [
             thread("local", "a", None),
             thread("same worktree", "b", Some("/worktrees/a")),
             thread("other worktree", "a", Some("/worktrees/b")),
             thread("other project", "c", None),
+            // Bound under project `a`, in a folder outside the checkout: not in it.
+            WorkingThread {
+                folder_path: Some("/elsewhere/folder".into()),
+                ..thread("bound elsewhere", "a", None)
+            },
         ];
-        let titles = |paths: &[&str], projects: &[&str]| -> Vec<String> {
-            let paths: Vec<String> = paths.iter().map(|p| (*p).to_owned()).collect();
-            let projects = projects.iter().map(|p| (*p).to_owned()).collect();
-            busy_threads(&paths, &projects, &threads)
-                .into_iter()
-                .map(|t| t.title.clone())
-                .collect()
+        let titles = |cwd: &str, projects: &[&str]| {
+            let checkout = Checkout {
+                cwd: cwd.to_owned(),
+                root: None,
+            };
+            let projects: HashSet<String> = projects.iter().map(|p| (*p).to_owned()).collect();
+            let threads = &threads;
+            async move {
+                busy_threads(&checkout, &projects, threads)
+                    .await
+                    .into_iter()
+                    .map(|t| t.title.clone())
+                    .collect::<Vec<_>>()
+            }
         };
-        assert_eq!(titles(&["/repo"], &["a"]), ["local"]);
-        assert_eq!(titles(&["/worktrees/a"], &[]), ["same worktree"]);
+        assert_eq!(titles("/repo", &["a"]).await, ["local"]);
+        assert_eq!(titles("/worktrees/a", &[]).await, ["same worktree"]);
     }
 
     #[test]
@@ -417,6 +522,53 @@ mod tests {
             detail.starts_with("'worktree running' is still working"),
             "{detail}"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A busy bound thread whose folder fails its disk check is matched by its stored path:
+    /// gone or replaced by a link, a folder inside the checkout still blocks a switch, and
+    /// one outside it does not. A rowless bound thread in an independent repository nested in
+    /// the checkout does not block it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn rowless_files_vcs_guard_unverifiable_folder_is_matched_by_its_path() {
+        let (dir, root) = repository();
+        let outside = dir.with_extension("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("packages/link")).unwrap();
+        let guard = |threads: Vec<WorkingThread>| {
+            let engine = Arc::new(Working {
+                projects: vec![],
+                threads,
+            }) as Arc<dyn Engine>;
+            let root = root.clone();
+            async move { assert_checkout_idle(Some(&engine), "test", &root).await }
+        };
+        for folder in [
+            format!("{root}/packages/gone"),
+            format!("{root}/packages/link"),
+        ] {
+            let result = guard(vec![bound("unverified", &folder)]).await;
+            let detail = refusal(result.map(|()| serde_json::Value::Null));
+            assert!(
+                detail.starts_with("'unverified' is still working"),
+                "{folder}: {detail}"
+            );
+        }
+        for folder in [
+            format!("{root}/child"),
+            "/elsewhere/gone".to_owned(),
+            String::new(),
+            outside.to_string_lossy().into_owned(),
+        ] {
+            assert!(
+                guard(vec![bound("apart", &folder)]).await.is_ok(),
+                "{folder:?} blocked the switch"
+            );
+        }
+        // A verified rowless folder in a package of the checkout blocks it.
+        let package = format!("{root}/packages/app");
+        assert!(guard(vec![bound("package", &package)]).await.is_err());
+        let _ = std::fs::remove_dir_all(&outside);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

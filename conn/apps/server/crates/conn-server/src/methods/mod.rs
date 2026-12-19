@@ -25,6 +25,10 @@ mod projects;
 pub mod provider;
 pub mod provider_auth;
 pub(crate) mod pull_requests;
+#[cfg(test)]
+mod rowless_files_vcs_guard_tests;
+#[cfg(test)]
+pub(crate) mod rowless_fixture;
 mod scheduled;
 mod secrets;
 pub mod server;

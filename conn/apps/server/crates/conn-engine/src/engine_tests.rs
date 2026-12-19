@@ -7209,6 +7209,7 @@ async fn working_threads_include_archived_runs_and_skip_idle_threads() {
         title: "New thread".into(),
         project_id: project_id(),
         worktree_path: None,
+        folder_path: None,
     };
     assert_eq!(
         engine.working_threads().await.unwrap(),
