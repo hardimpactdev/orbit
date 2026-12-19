@@ -465,11 +465,13 @@ async fn prompt(
         TaskTurnTarget::Existing { thread_id } => thread_id,
         TaskTurnTarget::New { title, model } => {
             let selection = model_selection(&model);
-            // The thread runs in the bound task checkout itself: Station needs no project row for it.
+            // The thread runs in the bound task checkout itself: Station needs no project row for it,
+            // only the project id an MCP client outside a Conn thread must name.
             let launched = tool::<Thread>(
                 mcp,
                 "conn_thread_launch",
                 json!({
+                    "projectId": workspace_project_id(workspace),
                     "workspaceStrategy": {"type": "existing_folder", "folderPath": workspace},
                     "title": title,
                     "runtimeMode": "full-access",
@@ -629,6 +631,19 @@ fn selection_applied(
     }
 }
 
+/// The project id of the task checkout at `workspace`, the path Conn Server sees: Conn Server's own id for a
+/// project root (`conn-engine` `project_id`, FNV-1a 64 of the root). It is the id the retired `project add` gave
+/// the checkout's row, so an Instance that still has that row keeps its threads under it, and an Instance without
+/// one names the same id on every launch, as a retried launch must.
+fn workspace_project_id(workspace: &str) -> String {
+    let hash = workspace
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    format!("project:{hash:016x}")
+}
+
 async fn mcp_send(request: RequestBuilder) -> Result<Response, String> {
     let response = request
         .send()
@@ -780,7 +795,8 @@ mod tests {
     /// Each tool call the Station answered, as `(name, arguments)`.
     type Calls = Arc<Mutex<Vec<(String, Value)>>>;
 
-    /// A Station with no project rows: it refuses `conn_project_list` and launches only a thread bound to a folder.
+    /// A Station with no project rows. As Conn Server does for an MCP client outside a Conn thread, it refuses a launch
+    /// without `projectId` (`target_required`); it refuses `conn_project_list` and launches a thread bound to a folder.
     async fn station(
         State(calls): State<Calls>,
         headers: HeaderMap,
@@ -803,10 +819,15 @@ mod tests {
             .unwrap()
             .push((name.clone(), arguments.clone()));
         let structured = match name.as_str() {
-            "conn_thread_launch" if arguments.get("projectId").is_none() => json!({
+            "conn_thread_launch"
+                if arguments["projectId"].is_string()
+                    && arguments["workspaceStrategy"]["type"] == "existing_folder" =>
+            {
+                json!({
                 "threadId": "task-thread",
-                "modelSelection": {"instanceId": "codex", "model": "gpt", "options": []}
-            }),
+                    "modelSelection": {"instanceId": "codex", "model": "gpt", "options": []}
+                })
+            }
             "conn_thread_send" => {
                 json!({"threadId": "task-thread", "runId": "run:task-thread:1", "status": "queued"})
             }
@@ -872,7 +893,20 @@ mod tests {
             launch["workspaceStrategy"],
             json!({"type": "existing_folder", "folderPath": "/Users/Shared/srv/workspace"})
         );
-        assert!(launch.get("projectId").is_none(), "{launch}");
+        assert_eq!(launch["projectId"], "project:50f7c518676ca542");
         assert_eq!(launch["clientRequestId"], request_id.to_string());
+    }
+
+    /// The ids `conn-engine` `project_id` gives these roots, the ids `project add` gave their rows.
+    #[test]
+    fn the_workspace_project_id_is_conn_servers_id_for_the_root() {
+        assert_eq!(
+            workspace_project_id("/srv/workspace"),
+            "project:697001a97dde0d09"
+        );
+        assert_eq!(
+            workspace_project_id("/Users/Shared/srv/workspace"),
+            "project:50f7c518676ca542"
+        );
     }
 }

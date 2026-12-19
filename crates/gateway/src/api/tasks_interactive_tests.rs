@@ -102,8 +102,9 @@ async fn conn_mcp_handler(
     let params = &input["params"];
     let result = match params["name"].as_str().unwrap() {
         "conn_thread_launch" => {
-            // The relay launches on the task checkout itself, with no Station project row.
-            assert!(params["arguments"].get("projectId").is_none());
+            // The relay launches on the task checkout itself, under Conn Server's id for its root and with no
+            // Station project row; an MCP client outside a Conn thread must name a project.
+            assert_eq!(params["arguments"]["projectId"], "project:697001a97dde0d09");
             assert_eq!(
                 params["arguments"]["workspaceStrategy"],
                 json!({"type": "existing_folder", "folderPath": "/srv/workspace"})

@@ -1852,7 +1852,7 @@ mod tests {
             }),
             Some("conn_thread_launch") => {
                 let arguments = &request["params"]["arguments"];
-                assert!(arguments.get("projectId").is_none(), "{arguments}");
+                assert_eq!(arguments["projectId"], "project:50f7c518676ca542");
                 assert_eq!(
                     arguments["workspaceStrategy"],
                     json!({"type": "existing_folder", "folderPath": "/Users/Shared/srv/workspace"})

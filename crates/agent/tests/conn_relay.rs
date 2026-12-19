@@ -94,7 +94,7 @@ async fn an_existing_role_thread_accepts_a_prompt_without_waiting_for_a_turn() {
 }
 
 // A fake Station for the first turn of a task: it has no project rows, launches the thread on
-// the task checkout and accepts the first prompt, or refuses either as the Conn Server does
+// the task checkout under the project id the launch names and accepts the first prompt, or refuses either as the Conn Server does
 // (`conn-mcp` `transport.rs`: an `OrchestratorMcpFailure` in one JSON text item, with an
 // optional `task_refusal`).
 
@@ -227,6 +227,13 @@ async fn station(
             }
         },
         "conn_thread_launch" => {
+            // As Conn Server does for an MCP client outside a Conn thread: a launch names its project, here the
+            // id Conn Server derives from the task checkout, which has no project row; a retry names the same one.
+            assert_eq!(arguments["projectId"], "project:697001a97dde0d09");
+            assert_eq!(
+                arguments["workspaceStrategy"],
+                json!({"type": "existing_folder", "folderPath": "/srv/workspace"})
+            );
             let id = arguments["clientRequestId"].as_str().unwrap().to_owned();
             if station.launched.lock().unwrap().contains(&id) {
                 let Reply::Result(mut result) = launched() else {
