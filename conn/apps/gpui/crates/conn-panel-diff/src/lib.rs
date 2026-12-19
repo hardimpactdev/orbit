@@ -36,6 +36,7 @@ use gpui_kit::{
 use serde_json::{Value, json};
 
 use conn_state::diff_parser::{DiffFile, DiffLine, DiffLineKind, parse_unified_diff};
+use conn_state::review_coordinates::ReviewSide;
 use conn_theme::highlight::{HighlightSpan, highlight_lines};
 use conn_ui::a11y::{ConnA11yExt as _, ListRowIds};
 use conn_ui::chrome::{ConnTooltipExt as _, FloatingSurfaceExt as _, PILL_RADIUS_PX};
@@ -44,10 +45,18 @@ use conn_ui::file_icons;
 use conn_ui::icons::superhero_icon;
 
 pub mod chat_fence;
+mod definition_pointer;
+#[cfg(test)]
+mod definition_pointer_tests;
+pub mod definitions;
 pub mod pull_request;
 pub mod review_threads;
 mod thread_rows;
 
+use definition_pointer::{CodeCell, DefinitionHover};
+pub use definitions::{
+    DefinitionCandidate, DefinitionRefusal, PullRequestDefinitionLookup, PullRequestDefinitions,
+};
 pub use pull_request::{
     InvalidPullRequestSource, PullRequestContentsFuture, PullRequestContentsLoader,
     PullRequestDiffError, PullRequestDiffSource,
@@ -590,7 +599,27 @@ pub struct DiffPanel {
     /// The reply field of each thread, created on first render. Its text mirrors the thread's
     /// draft in `review`.
     reply_inputs: HashMap<String, (Entity<InputState>, Subscription)>,
+    /// How the pull request file resolves Cmd-hover and Cmd-click definitions; `None` offers
+    /// none. Set by the shell after it opens the file, cleared when the file closes.
+    definitions: Option<PullRequestDefinitions>,
+    /// The symbol under a Cmd-held pointer and its lookup.
+    definition_hover: Option<DefinitionHover>,
+    /// Counts hover lookups, so an answer for an earlier hover never lands on a later one.
+    definition_ticket: u64,
 }
+
+/// What the Diff panel asks of the shell.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiffPanelEvent {
+    /// A Cmd-click on a pull request symbol resolved, in `thread_id`'s checkout at the exact
+    /// revision of the clicked side, to `location`.
+    Definition {
+        thread_id: String,
+        location: conn_contract::source::SourceLocation,
+    },
+}
+
+impl gpui_kit::EventEmitter<DiffPanelEvent> for DiffPanel {}
 
 impl fmt::Debug for DiffPanel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -644,6 +673,9 @@ impl DiffPanel {
             review: None,
             review_epoch: 0,
             reply_inputs: HashMap::new(),
+            definitions: None,
+            definition_hover: None,
+            definition_ticket: 0,
         }
     }
 
@@ -745,6 +777,7 @@ impl DiffPanel {
         // An explicit turn request leaves the pull request.
         if self.pull_request.take().is_some() {
             self.drop_review();
+            self.drop_definitions();
             self.loaded_scope_key.clear();
             self.state = DiffLoadState::Empty;
             self.rebuild_rows();
@@ -800,6 +833,8 @@ impl DiffPanel {
         cx: &mut Context<'_, Self>,
     ) -> Result<(), InvalidPullRequestSource> {
         source.validate()?;
+        // Definitions belong to the file the shell set them for; it sets them again.
+        self.drop_definitions();
         if threads.is_some() {
             if self.review.is_none() {
                 self.review_epoch = self.review_epoch.wrapping_add(1);
@@ -846,6 +881,7 @@ impl DiffPanel {
             return;
         }
         self.drop_review();
+        self.drop_definitions();
         self.loaded_scope_key.clear();
         self.selected_index = 0;
         self.reload(cx);
@@ -1139,6 +1175,7 @@ impl DiffPanel {
 
     pub fn reload(&mut self, cx: &mut Context<'_, Self>) {
         self.generation = self.generation.wrapping_add(1);
+        self.definition_hover = None;
         let generation = self.generation;
         if !self.active {
             self.stale = true;
@@ -2269,7 +2306,10 @@ impl DiffPanel {
                 };
                 let highlight = self.highlight_for(file, diff_file);
                 let spans = highlight.spans(hunk, line);
-                unified_line_row(diff_line, spans, &pal, &mono, self.word_wrap)
+                // A unified row reads as the head: context rows take the right side.
+                let cell = CodeCell::new(file, hunk, line, ReviewSide::Right);
+                let code = self.code_text(cell, diff_line, spans, cx);
+                unified_line_row_with(diff_line, code, &pal, &mono, self.word_wrap)
             }
             DiffRow::Split {
                 file,
@@ -2284,17 +2324,26 @@ impl DiffPanel {
                     return div().into_any_element();
                 };
                 let highlight = self.highlight_for(file, diff_file);
-                let side = |idx: Option<usize>| {
-                    let line = idx.and_then(|i| diff_hunk.lines.get(i));
-                    let spans = idx.and_then(|i| highlight.spans(hunk, i));
-                    split_side(line, spans, &pal, &mono, self.word_wrap)
+                let word_wrap = self.word_wrap;
+                let mut side = |idx: Option<usize>, review_side: ReviewSide| {
+                    let Some((i, line)) =
+                        idx.and_then(|i| diff_hunk.lines.get(i).map(|line| (i, line)))
+                    else {
+                        return split_side_with(None, &pal, &mono, word_wrap);
+                    };
+                    let spans = highlight.spans(hunk, i);
+                    let cell = CodeCell::new(file, hunk, i, review_side);
+                    let code = self.code_text(cell, line, spans, cx);
+                    split_side_with(Some((line, code)), &pal, &mono, word_wrap)
                 };
+                let left = side(left, ReviewSide::Left);
+                let right = side(right, ReviewSide::Right);
                 h_flex()
                     .w_full()
                     .items_stretch()
-                    .child(side(left))
+                    .child(left)
                     .child(div().w(px(1.0)).flex_shrink_0().bg(pal.divider))
-                    .child(side(right))
+                    .child(right)
                     .into_any_element()
             }
             DiffRow::Thread { slot, .. } => self.render_thread_row(slot, &pal, window, cx),
@@ -2529,6 +2578,18 @@ pub fn unified_line_row(
     mono: &SharedString,
     word_wrap: bool,
 ) -> AnyElement {
+    let code = styled_diff_line(&line.text, spans).into_any_element();
+    unified_line_row_with(line, code, pal, mono, word_wrap)
+}
+
+/// [`unified_line_row`] with its code already built.
+fn unified_line_row_with(
+    line: &DiffLine,
+    code: AnyElement,
+    pal: &DiffPalette,
+    mono: &SharedString,
+    word_wrap: bool,
+) -> AnyElement {
     let (row_bg, gutter_bg, sign, sign_color) = match line.kind {
         DiffLineKind::Added => (
             Some(pal.added_bg),
@@ -2596,20 +2657,20 @@ pub fn unified_line_row(
                 .pr(px(12.0))
                 .when(!word_wrap, |el| el.overflow_hidden().whitespace_nowrap())
                 .text_color(pal.code_fg)
-                .child(styled_diff_line(&line.text, spans)),
+                .child(code),
         )
         .into_any_element()
 }
 
-/// One half of a split diff row. `None` draws the empty side opposite an added or removed line.
-fn split_side(
-    line: Option<&DiffLine>,
-    spans: Option<&[HighlightSpan]>,
+/// One half of a split diff row with its code already built. `None` draws the empty side
+/// opposite an added or removed line.
+fn split_side_with(
+    line: Option<(&DiffLine, AnyElement)>,
     pal: &DiffPalette,
     mono: &SharedString,
     word_wrap: bool,
 ) -> AnyElement {
-    let Some(line) = line else {
+    let Some((line, code)) = line else {
         return h_flex()
             .flex_1()
             .min_w_0()
@@ -2688,23 +2749,77 @@ fn split_side(
             .pr(px(8.0))
             .when(!word_wrap, |el| el.overflow_hidden().whitespace_nowrap())
             .text_color(pal.code_fg)
-            .child(styled_diff_line(&line.text, spans)),
+            .child(code),
     )
     .into_any_element()
 }
 
 /// Renders one diff line with syntect [`HighlightSpan`] runs via `StyledText`.
 pub fn styled_diff_line(fallback: &str, spans: Option<&[HighlightSpan]>) -> gpui_kit::StyledText {
-    let Some(spans) = spans else {
-        return gpui_kit::StyledText::new(if fallback.is_empty() {
-            " ".to_owned()
-        } else {
-            fallback.to_owned()
-        });
-    };
-    if spans.is_empty() {
-        return gpui_kit::StyledText::new(" ");
+    let (text, runs) = diff_line_runs(fallback, spans);
+    if runs.is_empty() {
+        gpui_kit::StyledText::new(text)
+    } else {
+        gpui_kit::StyledText::new(text).with_highlights(runs)
     }
+}
+
+/// [`styled_diff_line`] with `link` (a byte range of the drawn text) underlined in `color`, as
+/// a resolved Cmd-hover definition shows.
+pub(crate) fn linked_diff_line(
+    fallback: &str,
+    spans: Option<&[HighlightSpan]>,
+    link: std::ops::Range<usize>,
+    color: Hsla,
+) -> gpui_kit::StyledText {
+    let (text, runs) = diff_line_runs(fallback, spans);
+    let link = link.start.min(text.len())..link.end.min(text.len());
+    let underline = gpui_kit::UnderlineStyle {
+        thickness: px(1.0),
+        color: Some(color),
+        wavy: false,
+    };
+    let mut linked = Vec::with_capacity(runs.len() + 2);
+    if runs.is_empty() && !link.is_empty() {
+        linked.push((
+            link.clone(),
+            gpui_kit::HighlightStyle {
+                underline: Some(underline),
+                ..Default::default()
+            },
+        ));
+    }
+    for (range, style) in runs {
+        let inside = range.start.max(link.start)..range.end.min(link.end);
+        if inside.is_empty() {
+            linked.push((range, style));
+            continue;
+        }
+        if range.start < inside.start {
+            linked.push((range.start..inside.start, style));
+        }
+        let mut underlined = style;
+        underlined.underline = Some(underline);
+        linked.push((inside.clone(), underlined));
+        if inside.end < range.end {
+            linked.push((inside.end..range.end, style));
+        }
+    }
+    gpui_kit::StyledText::new(text).with_highlights(linked)
+}
+
+/// The drawn text of one diff line and its syntax runs. An empty line draws one space.
+fn diff_line_runs(
+    fallback: &str,
+    spans: Option<&[HighlightSpan]>,
+) -> (
+    String,
+    Vec<(std::ops::Range<usize>, gpui_kit::HighlightStyle)>,
+) {
+    let Some(spans) = spans else {
+        let text = if fallback.is_empty() { " " } else { fallback };
+        return (text.to_owned(), Vec::new());
+    };
     let mut text = String::new();
     let mut runs = Vec::with_capacity(spans.len());
     for span in spans {
@@ -2726,9 +2841,9 @@ pub fn styled_diff_line(fallback: &str, spans: Option<&[HighlightSpan]>) -> gpui
         }
     }
     if text.is_empty() {
-        return gpui_kit::StyledText::new(" ");
+        return (" ".to_owned(), Vec::new());
     }
-    gpui_kit::StyledText::new(text).with_highlights(runs)
+    (text, runs)
 }
 
 /// Queries `orchestration.getThreadProjection` to discover sorted ready checkpoint turn ordinals

@@ -201,6 +201,11 @@ impl ConnApp {
         let panel_root = root.clone();
         let environment_id = self.environment_id();
         let panel_owner = self.thread_panels.owner().cloned();
+        // The shown thread's project repository binds it to a pull request's repository for
+        // definitions in the pull request Diff.
+        let owner_repository = shell_thread
+            .and_then(|t| owner_shell.project_for_thread(&t.id, &t.project_id))
+            .and_then(|project| project.repository_identity.clone().flatten());
         #[cfg(feature = "panel-api")]
         let requests_scope = panel_owner.as_ref().and_then(|owner| {
             let primary = linked_environment.is_none();
@@ -250,6 +255,7 @@ impl ConnApp {
             panel.set_environment(environment_id, cx);
             panel.set_browser_history_context(history_key, history_hostname, cx);
             panel.set_owner(panel_owner, cx);
+            panel.set_owner_repository(owner_repository, cx);
             panel.set_tabs(open_tabs);
             panel.set_linked_environment(linked_environment, cx);
             panel.set_thread_folder(

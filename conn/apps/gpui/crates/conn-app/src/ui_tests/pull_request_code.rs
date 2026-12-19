@@ -75,11 +75,16 @@ struct Fixture {
 /// The kitchen-sink app on `thread-selected`, its Pull requests panel registered, and its
 /// panels reading pull request contents from a [`FakeStation`].
 fn fixture(cx: &mut TestAppContext) -> Fixture {
+    fixture_with_shell(cx, kitchen_sink_shell())
+}
+
+/// [`fixture`] on `shell`.
+fn fixture_with_shell(cx: &mut TestAppContext, shell: conn_state::ShellState) -> Fixture {
     let (window, app) = mount_app(cx);
     let pr_dir = tempfile::TempDir::new().expect("tempdir for pr addon");
     cx.update(|cx| {
         app.update(cx, |app, cx| {
-            app.set_shell(kitchen_sink_shell(), cx);
+            app.set_shell(shell, cx);
             app.set_panel_addons_for_test(vec![pull_request_addon(pr_dir.path())], cx);
             app.learn_primary_environment_for_test("nick", cx);
             app.select_thread("thread-selected", cx);
@@ -796,4 +801,211 @@ fn open_pull_request_code_shows_review_threads_replies_and_back_still_returns(
         assert!(diff.pull_request_source().is_none());
         assert!(diff.review_threads().is_none(), "Back drops the threads");
     });
+}
+
+/// The kitchen-sink shell with the shown thread's project (`proj-parity`) cloned from
+/// `canonical_key`, or bound to no repository.
+fn shell_bound_to(canonical_key: Option<&str>) -> conn_state::ShellState {
+    let mut shell = kitchen_sink_shell();
+    let identity = canonical_key.map(|key| {
+        serde_json::from_value::<conn_contract::RepositoryIdentity>(json!({
+            "canonicalKey": key,
+            "locator": {
+                "source": "git-remote",
+                "remoteName": "origin",
+                "remoteUrl": format!("https://{key}.git"),
+            },
+        }))
+        .expect("a repository identity")
+    });
+    for project in shell.projects.iter_mut().filter(|p| p.id == "proj-parity") {
+        project.repository_identity = Some(identity.clone());
+    }
+    shell
+}
+
+/// A Station definition lookup that records each request and answers with one target, as
+/// `conn-client` hands over a verified answer.
+fn verified_definitions(
+    requests: &Rc<RefCell<Vec<(conn_contract::source::DefinitionRequest, bool)>>>,
+) -> conn_panel_diff::PullRequestDefinitionLookup {
+    let requests = Rc::clone(requests);
+    conn_panel_diff::PullRequestDefinitionLookup::new(move |request, hover| {
+        requests.borrow_mut().push((request, hover));
+        Box::pin(async {
+            Ok(vec![conn_contract::source::DefinitionTarget {
+                path: "app/Models/User.php".to_owned(),
+                lines: conn_contract::source::SourceLines {
+                    start_line: 9,
+                    end_line: 40,
+                },
+            }])
+        })
+    })
+}
+
+/// A PHP pull request file whose added line 2 starts with `User`.
+fn open_php_file(cx: &mut TestAppContext, f: &Fixture) {
+    cx.update(|cx| {
+        f.panel.update(cx, |panel, cx| {
+            panel.set_tab(RightPanelTab::PullRequests, cx)
+        });
+    });
+    let mut raw = body(&f.environment);
+    raw["file"] = json!({
+        "changeType": "change",
+        "oldPath": "app/Http/Controller.php",
+        "newPath": "app/Http/Controller.php",
+    });
+    dispatch(cx, f, &decode(raw));
+    let index = f.station.count() - 1;
+    f.station.answer(
+        index,
+        contents(
+            "Base::keep();\nUser::old();\n",
+            "Base::keep();\nUser::find();\n",
+        ),
+    );
+    cx.run_until_parked();
+    render_twice(cx, f.window);
+}
+
+/// Cmd-clicks the first character of the added line in the unified pull request diff.
+fn cmd_click_added_line(cx: &mut TestAppContext, f: &Fixture) {
+    use gpui_kit::AppContext as _;
+    use gpui_kit::test::{ClickOptions, TestWindowExt as _};
+    cx.update_window(f.window, |_, window, cx| {
+        let options = ClickOptions::new()
+            .with_offset(gpui_kit::point(gpui_kit::px(1.0), gpui_kit::px(5.0)))
+            .with_modifiers(gpui_kit::Modifiers::secondary_key(cx));
+        window.click_with_options("diff-code.0.0.2.right", options, cx);
+    })
+    .expect("click");
+    cx.run_until_parked();
+}
+
+fn active_surface(cx: &mut TestAppContext, f: &Fixture) -> Option<conn_state::PanelSurface> {
+    cx.read(|cx| f.app.read(cx).right_panel_tabs().active().cloned())
+}
+
+#[gpui_kit::test]
+fn open_pull_request_code_cmd_click_opens_the_definition_in_files_and_back_returns(
+    cx: &mut TestAppContext,
+) {
+    let f = fixture_with_shell(cx, shell_bound_to(Some("github.com/nckrtl/conn")));
+    let requests = Rc::new(RefCell::new(Vec::new()));
+    cx.update(|cx| {
+        f.panel.update(cx, |panel, _| {
+            panel.set_pull_request_definitions_for_test(verified_definitions(&requests));
+        });
+    });
+    open_php_file(cx, &f);
+    assert_eq!(tab(cx, &f), RightPanelTab::Diff);
+
+    cmd_click_added_line(cx, &f);
+    let sent = requests.borrow().clone();
+    assert_eq!(sent.len(), 1, "one lookup: {sent:?}");
+    let (request, hover) = &sent[0];
+    assert!(!*hover);
+    // The shown thread, bound to the pull request's repository, at the head commit.
+    assert_eq!(request.thread_id, "thread-selected");
+    assert_eq!(request.query.path, "app/Http/Controller.php");
+    assert_eq!((request.query.line, request.query.column), (2, 1));
+    assert_eq!(
+        request.query.expected_line.as_deref(),
+        Some("User::find();")
+    );
+    assert_eq!(
+        request.expected_head_sha.as_deref(),
+        Some("2".repeat(40).as_str())
+    );
+
+    // Native Files shows the definition.
+    assert_eq!(
+        active_surface(cx, &f),
+        Some(conn_state::PanelSurface::File(
+            "app/Models/User.php".to_owned()
+        ))
+    );
+    // Nothing was provisioned to get there.
+    assert!(crate::panels::external_opens::take().is_empty());
+
+    // The pull request file and its Back stay: Diff shows it again, and Back returns to the
+    // Pull requests panel.
+    cx.update(|cx| {
+        f.app.update(cx, |app, cx| {
+            app.select_right_panel_tab(RightPanelTab::Diff, cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(tab(cx, &f), RightPanelTab::Diff);
+    assert_eq!(
+        shown_pull_request(cx, &f).map(|(repo, number, _)| (repo, number)),
+        Some(("nckrtl/conn".to_owned(), 715))
+    );
+    back(cx, &f);
+    assert_eq!(tab(cx, &f), RightPanelTab::PullRequests);
+}
+
+#[gpui_kit::test]
+fn open_pull_request_code_definitions_need_the_shown_thread_bound_to_the_repository(
+    cx: &mut TestAppContext,
+) {
+    for key in [None, Some("github.com/nckrtl/other")] {
+        let f = fixture_with_shell(cx, shell_bound_to(key));
+        let requests = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|cx| {
+            f.panel.update(cx, |panel, _| {
+                panel.set_pull_request_definitions_for_test(verified_definitions(&requests));
+            });
+        });
+        open_php_file(cx, &f);
+        cmd_click_added_line(cx, &f);
+        assert!(requests.borrow().is_empty(), "no thread to ask for {key:?}");
+        assert_eq!(tab(cx, &f), RightPanelTab::Diff, "nothing navigates");
+    }
+}
+
+#[gpui_kit::test]
+fn open_pull_request_code_ignores_a_definition_from_another_thread(cx: &mut TestAppContext) {
+    let f = fixture_with_shell(cx, shell_bound_to(Some("github.com/nckrtl/conn")));
+    open_php_file(cx, &f);
+    let diff = cx.read(|cx| f.panel.read(cx).diff_for_test().expect("mounted"));
+    cx.update(|cx| {
+        diff.update(cx, |_, cx| {
+            cx.emit(conn_panel_diff::DiffPanelEvent::Definition {
+                thread_id: "thread-other".to_owned(),
+                location: conn_contract::source::SourceLocation {
+                    path: "app/Models/User.php".to_owned(),
+                    lines: None,
+                },
+            });
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        tab(cx, &f),
+        RightPanelTab::Diff,
+        "Files never opens another checkout"
+    );
+
+    // The same answer from the shown thread opens.
+    cx.update(|cx| {
+        diff.update(cx, |_, cx| {
+            cx.emit(conn_panel_diff::DiffPanelEvent::Definition {
+                thread_id: "thread-selected".to_owned(),
+                location: conn_contract::source::SourceLocation {
+                    path: "app/Models/User.php".to_owned(),
+                    lines: None,
+                },
+            });
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        active_surface(cx, &f),
+        Some(conn_state::PanelSurface::File(
+            "app/Models/User.php".to_owned()
+        ))
+    );
 }
