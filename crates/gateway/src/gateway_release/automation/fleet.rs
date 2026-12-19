@@ -1237,10 +1237,13 @@ fn evaluate_node_sha_retry(ops: &[Operation]) -> RetryVerdict {
             if !is_interrupted_or_transient_tool_error(last.error_code.as_deref()) {
                 return RetryVerdict::Halted;
             }
+            // A busy helper defers cleanly: it waits out the cooldown but never spends the
+            // budget, so a node kept busy by other work is never reported as a terminal failure.
             let retryable_failures = ops
                 .iter()
                 .filter(|op| {
                     op.status == db::Status::Failed
+                        && op.error_code.as_deref() != Some(BUSY_SWAP)
                         && is_interrupted_or_transient_tool_error(op.error_code.as_deref())
                 })
                 .count();
@@ -1400,6 +1403,22 @@ async fn plan_macos_node_action(
 
     Ok(MacosNodeAction::DispatchUpdate { pass2: false })
 }
+
+/// The error code of the terminal `tool.update` failure that halted `agent` at `sha`.
+async fn halted_error_code(agent: &Tool, sha: &str) -> Result<String> {
+    let ops = load_macos_target_ops(&agent.node, sha).await?;
+    let code = match ops.last() {
+        Some(op) if op.status == db::Status::Cancelled => Some("operation.cancelled".to_owned()),
+        Some(op) if op.status == db::Status::Failed => op.error_code.clone(),
+        _ => None,
+    };
+    Ok(code
+        .or_else(|| agent.error_code.clone())
+        .unwrap_or_else(|| MAC_INSTALL_FAILED.to_owned()))
+}
+
+/// Fallback pause code when a halted macOS install recorded no error code.
+const MAC_INSTALL_FAILED: &str = "tool.agent_install_failed";
 
 /// Online Linux and macOS nodes with a managed agent take part in a rollout.
 pub(super) fn eligible(gateway: &AppState, node: &db::Node) -> bool {
@@ -1760,7 +1779,23 @@ where
         .await?;
 
         match action {
-            MacosNodeAction::UpToDate | MacosNodeAction::Halted => {}
+            MacosNodeAction::UpToDate => {}
+            MacosNodeAction::Halted => {
+                // A terminal install, signature, receipt or health failure: pause automatic
+                // rollout durably so no later Mac (nor Linux) takes the build in this or any
+                // later pass, including after a Gateway restart.
+                let error_code = halted_error_code(agent, sha).await?;
+                let paused = db::transaction(async |_| {
+                    if !gate.open().await? {
+                        return Ok(false);
+                    }
+                    super::pause_mac_install(&agent.node, sha, &error_code).await
+                })
+                .await?;
+                if paused {
+                    return Ok(MacosWait::Idle);
+                }
+            }
             MacosNodeAction::DeferredPreMigration => {
                 tracing::info!(
                     node = %agent.node,

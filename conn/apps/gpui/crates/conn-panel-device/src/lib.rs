@@ -961,15 +961,43 @@ impl DevicePanel {
         .detach();
     }
 
+    /// Points the panel at `connection` and subscribes to its device state. The same connection
+    /// with a live, error-free subscription keeps its state; anything else starts over.
     pub fn set_connection(&mut self, connection: Option<Connection>, cx: &mut Context<'_, Self>) {
+        let unchanged = match (&self.connection, &connection) {
+            (Some(current), Some(next)) => current.same_connection(next),
+            _ => false,
+        };
+        if unchanged && self.stream_id.is_some() && self.state_error.is_none() {
+            return;
+        }
+        if let (Some(old), Some(stream_id)) = (&self.connection, self.stream_id.take()) {
+            old.cancel_stream(stream_id);
+        }
         self.connection = connection;
         self.workspace_root = None;
         self.thread_id = None;
         self.loaded = false;
         self.state = empty_device_state();
-        self.state_error = None;
-        self.stream_generation = self.stream_generation.wrapping_add(1);
+        self.probed_once = false;
+        self.list_pending = false;
+        self.list_error = None;
+        self.retrying_host_id = None;
+        self.setup_pending = None;
+        self.operation = None;
+        self.active_target = None;
+        self.clear_detail();
+        self.start_state_subscription(cx);
+        self.sync_stream_session(cx);
+        self.sync_event_log_stream(cx);
         cx.notify();
+    }
+
+    /// Whether `conn` is still the panel's connection, so a reply it sent applies here.
+    fn is_current(&self, conn: &Connection) -> bool {
+        self.connection
+            .as_ref()
+            .is_some_and(|current| current.same_connection(conn))
     }
 
     pub fn set_tokens(&mut self, tokens: Tokens, cx: &mut Context<'_, Self>) {
@@ -1015,6 +1043,8 @@ impl DevicePanel {
     }
 
     fn start_state_subscription(&mut self, cx: &mut Context<'_, Self>) {
+        self.stream_generation = self.stream_generation.wrapping_add(1);
+        let generation = self.stream_generation;
         let Some(conn) = self.connection.clone() else {
             self.loaded = false;
             self.state_error = Some("Not connected to server.".to_owned());
@@ -1023,8 +1053,6 @@ impl DevicePanel {
         if let Some(old_id) = self.stream_id.take() {
             conn.cancel_stream(old_id);
         }
-        self.stream_generation = self.stream_generation.wrapping_add(1);
-        let generation = self.stream_generation;
         self.state_error = None;
         self.applied_revision = None;
 
@@ -1043,6 +1071,7 @@ impl DevicePanel {
         );
 
         cx.spawn(async move |this, cx| {
+            let mut parse_error = None;
             while let Some(raw) = rx.recv().await {
                 let parsed = serde_json::from_value::<DeviceServiceState>(raw);
                 let keep_going = this
@@ -1050,18 +1079,44 @@ impl DevicePanel {
                         if panel.stream_generation != generation {
                             return false;
                         }
-                        if let Ok(next_state) = parsed {
-                            panel.apply_device_state(next_state, cx);
+                        match parsed {
+                            Ok(next_state) => panel.apply_device_state(next_state, cx),
+                            Err(err) => parse_error = Some(err.to_string()),
                         }
                         true
                     })
                     .unwrap_or(false);
                 if !keep_going {
-                    break;
+                    return;
                 }
             }
+            let _ = this.update(cx, |panel, cx| {
+                panel.state_stream_ended(generation, parse_error, cx);
+            });
         })
         .detach();
+    }
+
+    /// The `subscribeDeviceState` stream of `generation` ended: the server closed or failed it,
+    /// or the connection dropped. Before the first state, once no `device.list` is left to
+    /// answer, the load fails with Retry instead of loading forever.
+    fn state_stream_ended(
+        &mut self,
+        generation: u64,
+        parse_error: Option<String>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.stream_generation != generation {
+            return;
+        }
+        self.stream_id = None;
+        if !self.loaded && !self.list_pending && self.state_error.is_none() {
+            self.state_error = Some(parse_error.map_or_else(
+                || "The device state stream closed before it sent a state.".to_owned(),
+                |err| format!("The device state could not be read: {err}"),
+            ));
+            cx.notify();
+        }
     }
 
     fn apply_device_state(&mut self, next: DeviceServiceState, cx: &mut Context<'_, Self>) {
@@ -1279,6 +1334,9 @@ impl DevicePanel {
                 )),
             };
             let _ = this.update(cx, |panel, cx| {
+                if !panel.is_current(&conn) {
+                    return;
+                }
                 panel.list_pending = false;
                 if panel.setup_pending == Some(SetupPending::Check) {
                     panel.setup_pending = None;
@@ -1419,6 +1477,9 @@ impl DevicePanel {
                 .call::<configure::Payload, configure::Success>("device.configure", &payload)
                 .await;
             let _ = this.update(cx, |panel, cx| {
+                if !panel.is_current(&conn) {
+                    return;
+                }
                 panel.setup_pending = None;
                 match res {
                     Ok(next) => {
@@ -1499,6 +1560,9 @@ impl DevicePanel {
                 .call::<open::Payload, open::Success>("device.open", &payload)
                 .await;
             let _ = this.update(cx, |panel, cx| {
+                if !panel.is_current(&conn) {
+                    return;
+                }
                 match res {
                     Ok(session) => {
                         let key =

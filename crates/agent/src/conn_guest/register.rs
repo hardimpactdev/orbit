@@ -1,8 +1,8 @@
 //! Host Station self-registration with Hub.
 //!
 //! A Node's own Conn Server ([`super::host`]) is reachable through Orbit only once Hub holds an admin session of it.
-//! The Technician registers it itself, as `t3-orbit-register` did by hand: it finds the host Station from the host's
-//! service descriptors ([`discover`]), reads the Station's environment document over the Node's WireGuard address,
+//! The Technician registers it itself: it finds the host Station from the host's service descriptors
+//! ([`discover`]), reads the Station's environment document over the Node's WireGuard address,
 //! issues a fresh admin session labeled [`ADMIN_LABEL`] through the Station's CLI, and posts
 //! `{environment_id, label, url, admin_session}` to Hub's `POST /api/v1/conn/environments`.
 //!

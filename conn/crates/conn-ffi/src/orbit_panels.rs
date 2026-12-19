@@ -11,6 +11,10 @@
 //! Only the status, an allowlist of response headers and the body come back. The Gateway's
 //! answers about this device, held sessions, cookies, authorization headers and transport errors
 //! stay in Rust.
+//!
+//! A page's host actions ([`FfiPanelHostAction`], such as `openTaskAgent`) never reach the relay.
+//! [`check_host_action`] and the same binding as a request ([`bind_registration`]) authorize one
+//! before the iPhone acts on it natively; an action carries only IDs, never a credential.
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -254,6 +258,23 @@ pub(crate) fn bind_panel(
     settings: &OrbitProfileSettings,
     request: &FfiPanelBridgeRequest,
 ) -> Result<(), FfiPanelBridgeError> {
+    bind_registration(
+        settings,
+        &request.registration_id,
+        &request.route,
+        &request.committed_origin,
+    )
+}
+
+/// The mobile panel `registration_id` names in `settings`, bound to `route` and
+/// `committed_origin` under the shared guard: it must hold the bridge grant (`api.send`), name
+/// its numeric source Project, still select `route` and be at its registered origin.
+pub(crate) fn bind_registration(
+    settings: &OrbitProfileSettings,
+    registration_id: &str,
+    route: &str,
+    committed_origin: &str,
+) -> Result<(), FfiPanelBridgeError> {
     let Ok(Some(section)) = settings.profile_panels() else {
         return Err(FfiPanelBridgeError::NotRegistered);
     };
@@ -261,11 +282,87 @@ pub(crate) fn bind_panel(
         .orbit_descriptors()
         .into_iter()
         .find(|panel| {
-            panel.id == request.registration_id.trim()
+            panel.id == registration_id.trim()
                 && panel.supports_platform(OrbitPanelPlatform::Mobile)
         })
         .ok_or(FfiPanelBridgeError::NotRegistered)?;
-    check_binding(&panel, &request.route, request.committed_origin.trim())?;
+    check_binding(&panel, route, committed_origin.trim())?;
+    Ok(())
+}
+
+// ─── Host actions ─────────────────────────────────────────────────────────────────────────────
+
+/// Longest environment or thread ID a host action names.
+pub(crate) const MAX_HOST_ACTION_ID_BYTES: usize = 256;
+/// Longest agent label a host action carries.
+pub(crate) const MAX_HOST_ACTION_LABEL_CHARS: usize = 200;
+
+/// A native action a granted panel page asks the iPhone host for. The names and fields match
+/// Desktop's `HostPanelAction`, so one hosted panel speaks to both hosts.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiPanelHostAction {
+    /// Open the native thread `thread_id` of the Orbit environment `environment_id`
+    /// (`openTaskAgent`). `task_id` and `agent_label` are display context only.
+    OpenTaskAgent {
+        environment_id: String,
+        thread_id: String,
+        task_id: Option<i64>,
+        agent_label: Option<String>,
+    },
+}
+
+/// A host action and the binding of the page that sent it, as for [`FfiPanelBridgeRequest`].
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPanelHostActionRequest {
+    /// The panel's registration ID (`FfiOrbitPanel::id`).
+    pub registration_id: String,
+    /// The profile the panel list came from; refused once another profile is bound.
+    pub profile_id: i64,
+    /// The route the page was loaded at (`FfiOrbitPanel::url`).
+    pub route: String,
+    /// The origin the web view committed for the page (`scheme://host[:port]`).
+    pub committed_origin: String,
+    pub action: FfiPanelHostAction,
+}
+
+/// Whether `id` is an environment or thread ID a host action may name: 1 to
+/// [`MAX_HOST_ACTION_ID_BYTES`] ASCII letters, digits, `-`, `_`, `.` or `:`, nothing around it.
+fn is_host_action_id(id: &str) -> bool {
+    (1..=MAX_HOST_ACTION_ID_BYTES).contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
+}
+
+/// Checks a host action's own fields before anything is read.
+pub(crate) fn check_host_action(
+    request: &FfiPanelHostActionRequest,
+) -> Result<(), FfiPanelBridgeError> {
+    if request.registration_id.trim().is_empty() {
+        return Err(invalid("name the panel's registration ID"));
+    }
+    match &request.action {
+        FfiPanelHostAction::OpenTaskAgent {
+            environment_id,
+            thread_id,
+            task_id,
+            agent_label,
+        } => {
+            if !is_host_action_id(environment_id) || !is_host_action_id(thread_id) {
+                return Err(invalid("environmentId and threadId must be Conn IDs"));
+            }
+            if task_id.is_some_and(|id| id < 1) {
+                return Err(invalid("taskId must be a positive integer"));
+            }
+            if agent_label.as_deref().is_some_and(|label| {
+                label.trim().is_empty() || label.chars().count() > MAX_HOST_ACTION_LABEL_CHARS
+            }) {
+                return Err(invalid(format!(
+                    "agentLabel must be 1 to {MAX_HOST_ACTION_LABEL_CHARS} characters"
+                )));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -927,6 +1024,212 @@ mod tests {
             1,
             "only the bound request was sent"
         );
+    }
+
+    fn authorize(
+        core: &OrbitCore,
+        request: FfiPanelHostActionRequest,
+    ) -> Result<(), FfiPanelBridgeError> {
+        crate::shared_runtime()
+            .expect("runtime")
+            .block_on(core.panel_bridge_authorize_host_action(request))
+    }
+
+    fn open_task_agent(environment_id: &str, thread_id: &str) -> FfiPanelHostActionRequest {
+        FfiPanelHostActionRequest {
+            registration_id: "tasks".to_owned(),
+            profile_id: 7,
+            route: "https://tasks.orbit/app".to_owned(),
+            committed_origin: "https://tasks.orbit".to_owned(),
+            action: FfiPanelHostAction::OpenTaskAgent {
+                environment_id: environment_id.to_owned(),
+                thread_id: thread_id.to_owned(),
+                task_id: Some(624),
+                agent_label: Some("Implementer".to_owned()),
+            },
+        }
+    }
+
+    fn with_action(
+        environment_id: &str,
+        thread_id: &str,
+        task_id: Option<i64>,
+        agent_label: Option<String>,
+    ) -> FfiPanelHostActionRequest {
+        let mut request = open_task_agent(environment_id, thread_id);
+        request.action = FfiPanelHostAction::OpenTaskAgent {
+            environment_id: environment_id.to_owned(),
+            thread_id: thread_id.to_owned(),
+            task_id,
+            agent_label,
+        };
+        request
+    }
+
+    #[test]
+    fn panel_bridge_offers_the_tasks_panel_on_mobile_and_keeps_desktop_only_panels_off_it() {
+        // The Tasks panel's registration as Orbit syncs it: Desktop and iPhone, bridge granted.
+        let settings = settings(&json!([
+            { "id": "tasks-addon", "driver": "orbit", "name": "Tasks", "icon": "checklist",
+              "url": "https://tasks.orbit/app", "orbitProject": "orbit", "orbitProjectId": 3,
+              "platforms": ["desktop", "mobile"], "capabilities": [CAPABILITY_API_SEND] },
+            { "id": "desk", "driver": "orbit", "name": "Desk", "url": "https://desk.orbit",
+              "orbitProject": "orbit", "orbitProjectId": 3, "platforms": ["desktop"],
+              "capabilities": [CAPABILITY_API_SEND] },
+            { "id": "legacy", "driver": "orbit", "name": "Legacy", "url": "https://legacy.orbit",
+              "orbitProject": "orbit", "orbitProjectId": 3, "capabilities": [CAPABILITY_API_SEND] }
+        ]));
+        let descriptors = settings
+            .profile_panels()
+            .expect("readable")
+            .expect("section")
+            .orbit_descriptors();
+        let offered = |platform| -> Vec<String> {
+            descriptors
+                .iter()
+                .filter(|panel| panel.supports_platform(platform))
+                .map(|panel| panel.id.clone())
+                .collect()
+        };
+        assert_eq!(offered(OrbitPanelPlatform::Mobile), ["tasks-addon"]);
+        assert_eq!(
+            offered(OrbitPanelPlatform::Desktop),
+            ["tasks-addon", "desk", "legacy"]
+        );
+        let phone: Vec<String> = mobile_panels(&settings)
+            .into_iter()
+            .map(|panel| panel.id)
+            .collect();
+        assert_eq!(phone, ["tasks-addon"]);
+        // A desktop-only registration is not registered for the phone's bridge either.
+        assert_eq!(
+            bind_registration(
+                &settings,
+                "desk",
+                "https://desk.orbit",
+                "https://desk.orbit"
+            ),
+            Err(FfiPanelBridgeError::NotRegistered)
+        );
+        assert_eq!(
+            bind_registration(
+                &settings,
+                "tasks-addon",
+                "https://tasks.orbit/app",
+                "https://tasks.orbit"
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn panel_bridge_authorizes_open_task_agent_under_the_request_binding() {
+        let bound = core(Some(7));
+        assert_eq!(
+            authorize(&bound, open_task_agent("env-01J.task:7", "thread_9f2c-1")),
+            Ok(())
+        );
+        assert_eq!(
+            authorize(&bound, with_action("env-1", "t-1", None, None)),
+            Ok(())
+        );
+
+        // Another profile, or none, is bound now.
+        let mut other_profile = open_task_agent("env-1", "t-1");
+        other_profile.profile_id = 8;
+        assert_eq!(
+            authorize(&bound, other_profile),
+            Err(FfiPanelBridgeError::ProfileChanged)
+        );
+        assert_eq!(
+            authorize(&core(None), open_task_agent("env-1", "t-1")),
+            Err(FfiPanelBridgeError::ProfileChanged)
+        );
+        // Unregistered and desktop-only panels.
+        for id in ["missing", "desk"] {
+            let mut request = open_task_agent("env-1", "t-1");
+            request.registration_id = id.to_owned();
+            assert_eq!(
+                authorize(&bound, request),
+                Err(FfiPanelBridgeError::NotRegistered),
+                "{id}"
+            );
+        }
+        // A registration without the bridge grant gets no host action.
+        let mut ungranted = open_task_agent("env-1", "t-1");
+        ungranted.registration_id = "ungranted".to_owned();
+        ungranted.route = "https://plain.orbit".to_owned();
+        ungranted.committed_origin = "https://plain.orbit".to_owned();
+        assert_eq!(
+            authorize(&bound, ungranted),
+            Err(BindingRefusal::NotGranted.into())
+        );
+        // A moved route or a foreign origin.
+        let mut moved = open_task_agent("env-1", "t-1");
+        moved.route = "https://tasks.orbit/elsewhere".to_owned();
+        assert_eq!(
+            authorize(&bound, moved),
+            Err(BindingRefusal::RouteChanged.into())
+        );
+        let mut foreign = open_task_agent("env-1", "t-1");
+        foreign.committed_origin = "https://evil.test".to_owned();
+        assert_eq!(
+            authorize(&bound, foreign),
+            Err(BindingRefusal::OriginMismatch.into())
+        );
+    }
+
+    #[test]
+    fn panel_bridge_refuses_host_actions_with_invalid_ids() {
+        assert_eq!(check_host_action(&open_task_agent("env-1", "t-1")), Ok(()));
+        let long = "a".repeat(MAX_HOST_ACTION_ID_BYTES + 1);
+        let mut blank_registration = open_task_agent("env-1", "t-1");
+        blank_registration.registration_id = " ".to_owned();
+        let refused: Vec<(&str, FfiPanelHostActionRequest)> = vec![
+            ("empty environment", open_task_agent("", "t-1")),
+            ("empty thread", open_task_agent("env-1", "")),
+            ("blank", open_task_agent(" ", "t-1")),
+            ("padded", open_task_agent(" env-1", "t-1")),
+            ("path", open_task_agent("env-1", "../t-1")),
+            ("slash", open_task_agent("env/1", "t-1")),
+            ("url", open_task_agent("env-1", "https://evil.test")),
+            ("query", open_task_agent("env-1", "t-1?token=x")),
+            ("long", open_task_agent(&long, "t-1")),
+            ("unicode", open_task_agent("env-1", "t\u{2011}1")),
+            ("registration", blank_registration),
+            ("task", with_action("env-1", "t-1", Some(0), None)),
+            (
+                "blank label",
+                with_action("env-1", "t-1", None, Some(" ".to_owned())),
+            ),
+            (
+                "long label",
+                with_action(
+                    "env-1",
+                    "t-1",
+                    None,
+                    Some("x".repeat(MAX_HOST_ACTION_LABEL_CHARS + 1)),
+                ),
+            ),
+        ];
+        let bound = core(Some(7));
+        for (label, request) in refused {
+            assert!(
+                matches!(
+                    check_host_action(&request),
+                    Err(FfiPanelBridgeError::InvalidRequest { .. })
+                ),
+                "{label}"
+            );
+            // The FFI entry refuses it before it reads the profile.
+            assert!(
+                matches!(
+                    authorize(&bound, request),
+                    Err(FfiPanelBridgeError::InvalidRequest { .. })
+                ),
+                "{label}"
+            );
+        }
     }
 
     #[test]

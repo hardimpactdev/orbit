@@ -144,16 +144,145 @@ fn a_failed_device_list_while_starting_shows_the_error_and_retry(cx: &mut TestAp
     assert!(shown.iter().any(|l| l == "Retry"), "{shown:?}");
 }
 
-/// A Mac VM candidate on a connection that never answers: enough to render and to start (and
-/// stop) a session that keeps retrying.
-fn vm_candidate(rt: &tokio::runtime::Runtime) -> super::ScreenCandidate {
-    let (connection, _events) = conn_client::Connection::start(
+/// A connection to a server that never answers, and its event receiver to keep alive.
+fn dead_connection(
+    rt: &tokio::runtime::Runtime,
+) -> (
+    conn_client::Connection,
+    tokio::sync::mpsc::Receiver<conn_client::ClientEvent>,
+) {
+    conn_client::Connection::start(
         conn_client::ServerConfig {
             http_base_url: url::Url::parse("http://127.0.0.1:9/").expect("url"),
             credential: conn_client::Credential::Bearer("test-token".to_owned()),
         },
         rt.handle(),
-    );
+    )
+}
+
+/// A runtime that is never driven: its connections queue every call and stream, and nothing
+/// wakes the panel's tasks from another thread, which the test scheduler rejects.
+fn idle_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime")
+}
+
+#[gpui_kit::test]
+fn a_new_connection_subscribes_again_and_leaves_finding_devices(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = mount(cx);
+    let (a, _a_events) = dead_connection(&rt);
+    let (b, _b_events) = dead_connection(&rt);
+
+    // None -> A: the panel subscribes on A instead of keeping "Not connected to server.".
+    let a_generation = cx.update(|cx| {
+        panel.update(cx, |p, cx| {
+            p.set_connection(Some(a.clone()), cx);
+            assert!(p.connection.as_ref().is_some_and(|c| c.same_connection(&a)));
+            assert!(p.list_pending, "device.list asks A");
+            assert_eq!(p.state_error, None);
+            assert!(p.loading_for_test());
+            assert!(p.stream_id.is_some(), "subscribed on A");
+            p.stream_generation
+        })
+    });
+
+    // A answers, then A -> B: every A-scoped field starts over and B is asked afresh.
+    apply(cx, &panel, state("ready", 7));
+    cx.update(|cx| {
+        panel.update(cx, |p, cx| {
+            p.retrying_host_id = Some("local".to_owned());
+            p.list_error = Some("old".to_owned());
+            p.set_connection(Some(b.clone()), cx);
+            assert!(p.connection.as_ref().is_some_and(|c| c.same_connection(&b)));
+            assert!(p.stream_id.is_some(), "subscribed on B");
+            assert_ne!(
+                p.stream_generation, a_generation,
+                "A's stream stops applying"
+            );
+            assert!(!p.loaded && !p.probed_once && p.applied_revision.is_none());
+            assert!(p.list_pending, "device.list asks B");
+            assert_eq!(p.list_error, None);
+            assert_eq!(p.retrying_host_id, None);
+            assert!(p.loading_for_test());
+        });
+    });
+
+    // B answers: the loading view gives way to the picker, even with an older revision than A's.
+    apply(cx, &panel, state("ready", 1));
+    assert!(!cx.update(|cx| panel.read(cx).loading_for_test()));
+    let shown = labels(cx, window);
+    assert!(!shown.iter().any(|l| l == "Finding devices…"), "{shown:?}");
+    rt.shutdown_background();
+}
+
+#[gpui_kit::test]
+fn the_same_healthy_connection_keeps_its_state(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (_window, panel) = mount(cx);
+    let (a, _events) = dead_connection(&rt);
+    cx.update(|cx| panel.update(cx, |p, cx| p.set_connection(Some(a.clone()), cx)));
+    apply(cx, &panel, state("ready", 1));
+
+    cx.update(|cx| {
+        panel.update(cx, |p, cx| {
+            let (stream, generation) = (p.stream_id, p.stream_generation);
+            p.set_connection(Some(a.clone()), cx);
+            assert_eq!((p.stream_id, p.stream_generation), (stream, generation));
+            assert!(p.loaded, "a no-op sync keeps the state");
+
+            // The same connection after the load failed: it subscribes again.
+            p.state_error = Some("The device list did not answer.".to_owned());
+            p.set_connection(Some(a.clone()), cx);
+            assert_ne!(p.stream_generation, generation);
+            assert_eq!(p.state_error, None);
+            assert!(p.list_pending);
+        });
+    });
+    rt.shutdown_background();
+}
+
+#[gpui_kit::test]
+fn a_state_stream_that_ends_before_any_state_shows_an_error_and_retry(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (window, panel) = mount(cx);
+    let (a, _events) = dead_connection(&rt);
+    cx.update(|cx| {
+        panel.update(cx, |p, cx| {
+            p.set_connection(Some(a.clone()), cx);
+            let generation = p.stream_generation;
+
+            // `device.list` may still answer: no error yet, but the stream is gone.
+            p.state_stream_ended(generation, Some("missing field `revision`".to_owned()), cx);
+            assert_eq!(p.state_error, None);
+            assert_eq!(p.stream_id, None);
+
+            // A stream of an older subscription changes nothing.
+            p.list_pending = false;
+            p.state_stream_ended(generation.wrapping_sub(1), None, cx);
+            assert_eq!(p.state_error, None);
+
+            // Nothing left to answer: the load fails with the reason.
+            p.state_stream_ended(generation, Some("missing field `revision`".to_owned()), cx);
+            assert_eq!(
+                p.state_error.as_deref(),
+                Some("The device state could not be read: missing field `revision`")
+            );
+        });
+    });
+    let shown = labels(cx, window);
+    assert!(cx.update(|cx| panel.read(cx).loading_for_test()));
+    assert!(shown.iter().any(|l| l == "Retry"), "{shown:?}");
+    assert!(!shown.iter().any(|l| l == "Finding devices…"), "{shown:?}");
+    rt.shutdown_background();
+}
+
+/// A Mac VM candidate on a connection that never answers: enough to render and to start (and
+/// stop) a session that keeps retrying.
+fn vm_candidate(rt: &tokio::runtime::Runtime) -> super::ScreenCandidate {
+    let (connection, _events) = dead_connection(rt);
     super::ScreenCandidate {
         key: "env-mac-vm-1".to_owned(),
         label: "mac-vm-1".to_owned(),

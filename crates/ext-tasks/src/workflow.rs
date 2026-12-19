@@ -230,6 +230,9 @@ struct Workflow {
     /// Consecutive failed checks naming `last_failed_check_commit`.
     #[serde(default, skip_serializing_if = "is_zero_u8")]
     same_failed_commit_streak: u8,
+    /// The setup failures of the delivery in check, which the Gateway checks again without a repair turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    setup_recoveries: Option<SetupRecoveries>,
     #[serde(default)]
     checked_mode: Option<publish::Mode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -284,6 +287,16 @@ impl ReviewRounds {
 const REVIEW_LIMIT: u8 = 3;
 /// Consecutive check failures on the exact same unchanged HEAD SHA before failing fast to `check_failed`.
 const SAME_COMMIT_CHECK_FAILURE_LIMIT: u8 = 2;
+/// Setup failures of one delivery the Gateway checks again on its own before it flags `check_failed`. They never spend
+/// the implementer's repair attempts: no code change fixes a setup failure.
+pub(crate) const SETUP_FAILURE_RECOVERY_LIMIT: u8 = 2;
+
+/// The setup failures of the delivery in check, so their recoveries stay bounded per handoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct SetupRecoveries {
+    handoff: i64,
+    count: u8,
+}
 
 /// Period of the periodic active-turn reconciliation & stall watchdog (`Extension::scheduled_work`).
 pub(crate) const ACTIVE_TURN_RECONCILE_PERIOD: std::time::Duration =
@@ -989,6 +1002,7 @@ async fn queue_with(
         check_failures: 0,
         last_failed_check_commit: None,
         same_failed_commit_streak: 0,
+        setup_recoveries: None,
         checked_mode: None,
         merge_round: None,
         feedback_base: None,
@@ -4040,11 +4054,20 @@ pub(crate) async fn check_finished(
             "Tasks is disabled.",
         ));
     }
+    let operation = store::workflow(task)
+        .await?
+        .and_then(|workflow| match workflow.step {
+            Step::Checking { operation, .. } => operation,
+            _ => None,
+        });
     let failure = tasks::transaction(async {
         let failure = Box::pin(settle_and_record(task, handoff, commit, run, result)).await?;
         changed(task).await.map(|()| failure)
     })
     .await?;
+    if failure.is_some() && awaits_setup_recovery(task, handoff).await? {
+        recover_setup_failure(Arc::clone(host), task, handoff, operation);
+    }
     dispatch_with_host(host, task).await?;
     if failure.is_some() && needs_park_after_attention(task).await? {
         crate::park::schedule(task).await;
@@ -4087,6 +4110,9 @@ async fn settle_check(
         Ok(Checked { exit_code: 0, .. }) => {
             checked_delivery(task, workflow, commit).await?;
             None
+        }
+        Ok(checked) if task_checks::setup_failure(&checked).is_some() => {
+            Some(setup_failed(task, handoff, &commit, workflow, checked.exit_code).await?)
         }
         Ok(checked) => {
             // The delivery named the commit the reviewer last rejected: the check was refused, not run.
@@ -4179,6 +4205,95 @@ async fn settle_check(
         }
     };
     Ok(failure)
+}
+
+/// A setup failure of the check of delivery `handoff`, from the node's structured report: the delivery waits in its check
+/// for the Gateway to run it again, without a repair turn, at most [`SETUP_FAILURE_RECOVERY_LIMIT`] times; then the task
+/// flags `check_failed` until `task:start` runs it again.
+async fn setup_failed(
+    task: i64,
+    handoff: i64,
+    commit: &Commit,
+    mut workflow: Workflow,
+    exit_code: i64,
+) -> HostResult<Refusal> {
+    let previous = workflow
+        .setup_recoveries
+        .filter(|recoveries| recoveries.handoff == handoff)
+        .map_or(0, |recoveries| recoveries.count);
+    if let Step::Checking { operation, .. } = &mut workflow.step {
+        *operation = None;
+    }
+    let count = previous.saturating_add(1);
+    workflow.setup_recoveries = Some(SetupRecoveries { handoff, count });
+    store::save(task, &workflow).await?;
+    let message = if previous < SETUP_FAILURE_RECOVERY_LIMIT {
+        format!(
+            "The Project check on {} could not set up (exit code {exit_code}). The Gateway checks the delivery again.",
+            commit.as_str()
+        )
+    } else {
+        let message = format!(
+            "The Project check on {} could not set up (exit code {exit_code}) {count} times in a row. Fix the task instance's setup, then use task:start to check the delivery again.",
+            commit.as_str(),
+        );
+        check_attention(task, &message).await?;
+        message
+    };
+    Ok(Refusal::conflict("tasks.check_failed", message))
+}
+
+/// Whether task `task` waits in the check of delivery `handoff` for the Gateway to run it again after a setup failure:
+/// no Operation, a recovery counted for this handoff, and no flag.
+async fn awaits_setup_recovery(task: i64, handoff: i64) -> HostResult<bool> {
+    let Some(workflow) = store::workflow(task).await? else {
+        return Ok(false);
+    };
+    let waits = matches!(workflow.step, Step::Checking { handoff: delivery, operation: None, .. } if delivery == handoff)
+        && workflow
+            .setup_recoveries
+            .is_some_and(|recoveries| recoveries.handoff == handoff);
+    Ok(waits && tasks::find(task).await?.attention.is_none())
+}
+
+/// Runs the check of delivery `handoff` again once the check Operation `operation` that failed to set up has ended, so
+/// its lock is free. A check that cannot start flags `check_failed` for `task:start`.
+fn recover_setup_failure(host: Arc<dyn Host>, task: i64, handoff: i64, operation: Option<Uuid>) {
+    laravel::task::spawn(async move {
+        let run = async {
+            if let Some(id) = operation {
+                host.wait_operation(
+                    id,
+                    orbit_proto::instance_check::TIMEOUT + std::time::Duration::from_secs(60),
+                )
+                .await?;
+            }
+            let _lock = host.lock(SLUG, &task.to_string()).await?;
+            if !host.extension_enabled(SLUG).await? || !awaits_setup_recovery(task, handoff).await?
+            {
+                return Ok(());
+            }
+            let Some(pending) = pending_check(task).await? else {
+                return Ok(());
+            };
+            if let Err(error) = check::start(&host, task, pending).await {
+                tasks::transaction(async {
+                    check_attention(task, &error.message).await?;
+                    changed(task).await
+                })
+                .await?;
+                return Err(error);
+            }
+            Ok::<(), Refusal>(())
+        };
+        if let Err(error) = run.await {
+            tracing::warn!(
+                task,
+                code = error.code,
+                "The check did not start again after a setup failure"
+            );
+        }
+    });
 }
 
 async fn check_attention(task: i64, message: &str) -> HostResult<()> {
@@ -5710,6 +5825,9 @@ mod durable_start_tests;
 
 #[cfg(test)]
 mod durable_task_checks;
+
+#[cfg(test)]
+mod setup_failure_tests;
 
 #[cfg(test)]
 mod task_agent_conversations;

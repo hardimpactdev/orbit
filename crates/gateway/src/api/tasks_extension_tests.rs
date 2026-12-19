@@ -2080,6 +2080,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                 action::INSTANCE_DESTROY
                 | action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS
                 | rpc::kind::TASK_WORK => json!({}),
+                rpc::kind::TASK_HISTORY => crate::api::tests::history_answer(params),
                 _ => panic!("unexpected task order {kind}"),
             })
         });

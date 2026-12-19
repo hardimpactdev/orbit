@@ -1003,6 +1003,11 @@ async fn reconciles_commander_and_station_independently_and_backs_off_legacy_age
         vec![POLAR_HOST]
     );
     assert_eq!(r1.apps[&ApprovedMacApp::Station].failed.len(), 1);
+    assert_eq!(
+        rollout_pause().await,
+        None,
+        "a pre-Station agent rejection retries; it never pauses rollout"
+    );
 
     let cmd_row = macos_app_deliveries::get(POLAR_HOST, "commander")
         .await
@@ -1045,6 +1050,191 @@ async fn reconciles_commander_and_station_independently_and_backs_off_legacy_age
     assert_eq!(sta_row.status, DeliveryStatus::Installed);
     assert_eq!(sta_row.installed_revision.as_deref(), Some(COMMIT_V2));
     assert_eq!(sta_row.attempts, 0);
+}
+
+/// The automatic rollout pause's `(reason, node, error_code)`, if any.
+async fn rollout_pause() -> Option<(String, Option<String>, Option<String>)> {
+    let row = db::sql(
+        "SELECT json_extract(pause, '$.reason'), json_extract(pause, '$.node'),
+                json_extract(pause, '$.error_code')
+         FROM gateway_release_automation WHERE id = 1 AND pause IS NOT NULL",
+    )
+    .unwrap()
+    .select_one()
+    .await
+    .unwrap()?;
+    Some((
+        row.try_get(0).unwrap(),
+        row.try_get(1).unwrap(),
+        row.try_get(2).unwrap(),
+    ))
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_terminal_station_install_failure_stops_station_delivery_to_every_mac_until_resumed(
+    app: Application,
+) {
+    // Attempts per `(node, app)`; nick's Station install fails its signature check.
+    let attempts: Arc<Mutex<BTreeMap<(String, ApprovedMacApp), usize>>> = Arc::default();
+    let attempts_c = Arc::clone(&attempts);
+    let agent = Agent::new_with_node(move |node, kind, params| {
+        assert_eq!(kind, action::MACOS_APP_INSTALL);
+        let order: AppInstallOrder = serde_json::from_value(params.clone()).expect("order");
+        *attempts_c
+            .lock()
+            .unwrap()
+            .entry((node.to_owned(), order.app))
+            .or_default() += 1;
+        if node == POLAR_HOST && order.app == ApprovedMacApp::Station {
+            return Err(ActionError::coded(
+                orbit_proto::macos_app_install::error_code::VERIFY_FAILED,
+                "codesign verification failed",
+            ));
+        }
+        Ok(ok_install_receipt(&order, None))
+    });
+    let count = |node: &str, app: ApprovedMacApp| {
+        attempts
+            .lock()
+            .unwrap()
+            .get(&(node.to_owned(), app))
+            .copied()
+            .unwrap_or(0)
+    };
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+
+    let t0 = Utc::now();
+    configure_s3_storage().await;
+    publish_commander_release(COMMIT_V1, "0.9.1", ARCHIVE_SHA_V1, 50_000_000, t0).await;
+    publish_station_release(COMMIT_V2, "0.8.2", ARCHIVE_SHA_V2, 20_000_000, t0, true).await;
+    for (name, ip) in [(POLAR_HOST, "10.44.0.12"), (SIGNING_HOST, "10.44.0.13")] {
+        setup_macos_node(&gateway, &agent, name, ip, true, Some(AGENT_COMMIT)).await;
+    }
+
+    // Same pass: the canary nick fails terminally, so mini never receives the Station build,
+    // while Commander's independent delivery reaches both.
+    let r1 = reconcile_with_options(&gateway, &test_opts(t0)).await;
+    let station = &r1.apps[&ApprovedMacApp::Station];
+    assert_eq!(station.failed.len(), 1);
+    assert_eq!(station.skipped_paused, vec![SIGNING_HOST]);
+    assert_eq!(count(POLAR_HOST, ApprovedMacApp::Station), 1);
+    assert_eq!(count(SIGNING_HOST, ApprovedMacApp::Station), 0);
+    assert_eq!(
+        r1.apps[&ApprovedMacApp::Commander].installed,
+        vec![POLAR_HOST, SIGNING_HOST]
+    );
+    assert_eq!(
+        rollout_pause().await,
+        Some((
+            "mac_install_failed".to_owned(),
+            Some(POLAR_HOST.to_owned()),
+            Some(orbit_proto::macos_app_install::error_code::VERIFY_FAILED.to_owned()),
+        ))
+    );
+
+    // A later pass, a forced pass and a pass after the delivery backoff all dispatch nothing:
+    // nick is not retried and mini still waits.
+    let mut forced = test_opts(t0 + TimeDelta::seconds(2));
+    forced.force = true;
+    for opts in [
+        test_opts(t0 + TimeDelta::seconds(1)),
+        forced,
+        test_opts(t0 + TimeDelta::minutes(16)),
+    ] {
+        let r = reconcile_with_options(&gateway, &opts).await;
+        assert_eq!(
+            r.apps[&ApprovedMacApp::Station].skipped_paused,
+            vec![POLAR_HOST, SIGNING_HOST],
+            "{:?}",
+            opts.now
+        );
+        assert!(r.apps[&ApprovedMacApp::Station].failed.is_empty());
+    }
+    assert_eq!(count(POLAR_HOST, ApprovedMacApp::Station), 1);
+    assert_eq!(count(SIGNING_HOST, ApprovedMacApp::Station), 0);
+    assert_eq!(rollout_pause().await.unwrap().0, "mac_install_failed");
+
+    // Only an operator resume reopens delivery; the unresolved failure pauses again first.
+    db::sql("UPDATE gateway_release_automation SET pause = NULL WHERE id = 1")
+        .unwrap()
+        .update()
+        .await
+        .unwrap();
+    let r = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::minutes(17))).await;
+    assert_eq!(r.apps[&ApprovedMacApp::Station].failed.len(), 1);
+    assert_eq!(count(POLAR_HOST, ApprovedMacApp::Station), 2);
+    assert_eq!(count(SIGNING_HOST, ApprovedMacApp::Station), 0);
+    assert_eq!(rollout_pause().await.unwrap().0, "mac_install_failed");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_commander_install_failure_never_pauses_rollout(app: Application) {
+    let agent = Agent::new(move |kind, params| {
+        assert_eq!(kind, action::MACOS_APP_INSTALL);
+        let order: AppInstallOrder = serde_json::from_value(params.clone()).expect("order");
+        if order.app == ApprovedMacApp::Commander {
+            return Err(ActionError::coded(
+                orbit_proto::macos_app_install::error_code::VERIFY_FAILED,
+                "codesign verification failed",
+            ));
+        }
+        Ok(ok_install_receipt(&order, None))
+    });
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+    let t0 = Utc::now();
+    configure_s3_storage().await;
+    publish_commander_release(COMMIT_V1, "0.9.1", ARCHIVE_SHA_V1, 50_000_000, t0).await;
+    publish_station_release(COMMIT_V2, "0.8.2", ARCHIVE_SHA_V2, 20_000_000, t0, true).await;
+    setup_macos_node(
+        &gateway,
+        &agent,
+        POLAR_HOST,
+        "10.44.0.12",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+
+    let r = reconcile_with_options(&gateway, &test_opts(t0)).await;
+    assert_eq!(r.apps[&ApprovedMacApp::Commander].failed.len(), 1);
+    assert_eq!(r.apps[&ApprovedMacApp::Station].installed, vec![POLAR_HOST]);
+    assert_eq!(rollout_pause().await, None);
+}
+
+#[test]
+fn only_terminal_station_failures_pause_rollout() {
+    use orbit_proto::macos_app_install::error_code as code;
+    for terminal in [
+        code::DOWNLOAD_MISMATCH,
+        code::ARCHIVE_INVALID,
+        code::VERIFY_FAILED,
+        code::SWAP_FAILED,
+        code::STATE_FAILED,
+        code::POLICY_VIOLATION,
+        ERROR_BAD_RECEIPT,
+    ] {
+        assert!(
+            pauses_fleet_rollout(ApprovedMacApp::Station, terminal),
+            "{terminal}"
+        );
+        assert!(
+            !pauses_fleet_rollout(ApprovedMacApp::Commander, terminal),
+            "{terminal}"
+        );
+    }
+    for retried in [
+        code::VALIDATION_FAILED,
+        code::DOWNLOAD_FAILED,
+        code::HOST_REFUSED,
+        "node.busy",
+        "operation.interrupted",
+        orbit_proto::ACTION_FAILED,
+    ] {
+        assert!(
+            !pauses_fleet_rollout(ApprovedMacApp::Station, retried),
+            "{retried}"
+        );
+    }
 }
 
 #[test]
@@ -1581,4 +1771,310 @@ async fn orbit_app_auto_delivers_to_nick_and_mini_and_respects_cooldown(app: App
     let r3 = reconcile_with_options(&gateway, &test_opts(t_later)).await;
     let orbit_r3 = r3.apps.get(&ApprovedMacApp::Orbit).expect("orbit report");
     assert_eq!(orbit_r3.installed.len(), 2);
+}
+
+/// Unsigned and Mini-signed Station ZIP fixtures (distinct digests).
+const STATION_UNSIGNED_ZIP: &[u8] = b"PK\x03\x04unsigned-conn-server-app-fixture";
+const STATION_SIGNED_ZIP: &[u8] = b"PK\x03\x04mini-signed-conn-server-app-fixture";
+
+fn sha256_of(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// A fake agent that signs Station on `mini` (returning [`STATION_SIGNED_ZIP`]) and records every
+/// `macos.app_install` order it receives.
+fn signing_and_install_agent(seen: Arc<Mutex<Vec<AppInstallOrder>>>) -> Arc<Agent> {
+    use orbit_proto::macos_signing::{
+        AppSignOrder, AppSignReceipt, OutputObjectRef, TRUSTED_TEAM_ID,
+    };
+    use orbit_proto::object;
+
+    let slot: Arc<Mutex<Option<Arc<Agent>>>> = Arc::new(Mutex::new(None));
+    let slot_cb = Arc::clone(&slot);
+    let agent = Agent::new_with_node(move |node, kind, params| {
+        if kind == action::MACOS_APP_SIGN {
+            assert_eq!(node, SIGNING_HOST);
+            let order: AppSignOrder = serde_json::from_value(params.clone()).expect("sign order");
+            let agent = slot_cb.lock().unwrap().clone().unwrap();
+            let out_bucket = object::out_bucket(orbit_proto::DEFAULT_SUBJECT_PREFIX, node);
+            agent.put_object(
+                &out_bucket,
+                order.output_object.as_str(),
+                STATION_SIGNED_ZIP.to_vec(),
+            );
+            let receipt = AppSignReceipt {
+                bundle: order.bundle,
+                bundle_id: order.expected_bundle_id.clone(),
+                team_id: TRUSTED_TEAM_ID.into(),
+                signed_helpers: order.helpers.clone(),
+                signed_cef_runtime: None,
+                sha256: Sha256Hex::parse(&sha256_of(STATION_SIGNED_ZIP)).unwrap(),
+                bytes: STATION_SIGNED_ZIP.len() as u64,
+                output: OutputObjectRef {
+                    bucket: out_bucket,
+                    object: order.output_object,
+                },
+            };
+            return Ok(serde_json::to_value(receipt).unwrap());
+        }
+        assert_eq!(kind, action::MACOS_APP_INSTALL);
+        let order: AppInstallOrder = serde_json::from_value(params.clone()).expect("install order");
+        let receipt = ok_install_receipt(&order, None);
+        seen.lock().unwrap().push(order);
+        Ok(receipt)
+    });
+    *slot.lock().unwrap() = Some(Arc::clone(&agent));
+    agent
+}
+
+/// Signs [`STATION_UNSIGNED_ZIP`] at `commit` retained on `mini` and returns the signing Operation.
+async fn sign_station_retained(
+    gateway: &AppState,
+    commit: &str,
+    storage_root: &std::path::Path,
+) -> orbit_gateway_core::macos_signing::RetainedSignedArtifact {
+    use orbit_gateway_core::macos_signing::{
+        APPROVED_REPOSITORY, ApprovedArtifact, ApprovedRelease, ReleaseTarget, SignArtifactRequest,
+        hub_caller, sign_artifact_retained_bytes,
+    };
+    let caller = hub_caller(gateway).await.expect("hub caller");
+    let request = SignArtifactRequest::new(
+        ApprovedArtifact::App(
+            ApprovedRelease::new(
+                ReleaseTarget::AgentStation,
+                APPROVED_REPOSITORY,
+                "0.9.1",
+                commit,
+                Sha256Hex::parse(&sha256_of(STATION_UNSIGNED_ZIP)).unwrap(),
+            )
+            .unwrap(),
+        ),
+        format!("station-retained-{commit}"),
+    )
+    .unwrap();
+    sign_artifact_retained_bytes(
+        gateway,
+        &caller,
+        request,
+        STATION_UNSIGNED_ZIP,
+        storage_root,
+    )
+    .await
+    .expect("retained Station signing")
+}
+
+/// Records the Station publication of `commit` with `archive_sha256`/`archive_bytes`, linked to
+/// `signing_operation`.
+async fn record_station_publication(
+    commit: &str,
+    archive_sha256: &str,
+    archive_bytes: u64,
+    signing_operation: Option<Uuid>,
+    published_at: DateTime<Utc>,
+) {
+    let paths = ArtifactKey::MacosStation
+        .object_paths(commit, "conn-station-macos-arm64.zip")
+        .unwrap();
+    let op = signing_operation.map(|id| id.to_string());
+    storage_config::record_publication(&NewPublication {
+        artifact_key: &ArtifactKey::MacosStation.as_str(),
+        revision: commit,
+        s3_prefix: &paths.prefix,
+        archive_filename: "conn-station-macos-arm64.zip",
+        archive_sha256,
+        archive_bytes,
+        signing_operation_id: op.as_deref(),
+        published_at,
+    })
+    .await
+    .unwrap();
+}
+
+struct PromotedStationFixture {
+    gateway: AppState,
+    seen: Arc<Mutex<Vec<AppInstallOrder>>>,
+    signing_operation: Uuid,
+    _storage: tempfile::TempDir,
+}
+
+/// A Hub with S3 storage, an online `mini`, a retained Mini-signed Station of [`COMMIT_V1`], and an
+/// active promotion whose `station-darwin-arm64` entry is built at `built_at` with `entry_sha`.
+async fn promoted_station_fixture(
+    app: &Application,
+    built_at: &str,
+    entry_sha: &str,
+) -> PromotedStationFixture {
+    use crate::gateway_release::automation::promoted::{STATION_DARWIN, tests};
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let agent = signing_and_install_agent(Arc::clone(&seen));
+    let gateway = gateway_with_agent(app, Arc::clone(&agent)).await;
+    crate::api::tests::record_serving().await;
+    configure_s3_storage().await;
+    setup_macos_node(
+        &gateway,
+        &agent,
+        SIGNING_HOST,
+        "10.44.0.11",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+    let storage = tempfile::tempdir().unwrap();
+    let retained =
+        sign_station_retained(&gateway, COMMIT_V1, &storage.path().join("signing")).await;
+    assert_eq!(
+        retained.signed.sha256().as_str(),
+        sha256_of(STATION_SIGNED_ZIP)
+    );
+    tests::store(&tests::promoted_manifest_with(&[(
+        STATION_DARWIN,
+        built_at,
+        entry_sha,
+    )]))
+    .await;
+    PromotedStationFixture {
+        gateway,
+        seen,
+        signing_operation: retained.signed.operation.id,
+        _storage: storage,
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn promoted_station_delivers_the_mini_signed_output_not_a_newer_publication(
+    app: Application,
+) {
+    let fx = promoted_station_fixture(&app, COMMIT_V1, &sha256_of(STATION_UNSIGNED_ZIP)).await;
+    let t0 = Utc::now();
+    let signed_sha = sha256_of(STATION_SIGNED_ZIP);
+    record_station_publication(
+        COMMIT_V1,
+        &signed_sha,
+        STATION_SIGNED_ZIP.len() as u64,
+        Some(fx.signing_operation),
+        t0,
+    )
+    .await;
+    // An unrelated newer active Station publication and Commander's own latest publication.
+    publish_station_release(COMMIT_V2, "0.9.2", ARCHIVE_SHA_V2, 21_000_000, t0, true).await;
+    publish_commander_release(COMMIT_V3, "0.9.3", ARCHIVE_SHA_V3, 30_000_000, t0).await;
+
+    let report = reconcile_with_options(&fx.gateway, &test_opts(t0)).await;
+    assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+    let station = &report.apps[&ApprovedMacApp::Station];
+    assert_eq!(station.target_revision.as_deref(), Some(COMMIT_V1));
+    assert_eq!(station.installed, vec![SIGNING_HOST]);
+    // Commander keeps its independent latest-publication delivery.
+    let commander = &report.apps[&ApprovedMacApp::Commander];
+    assert_eq!(commander.target_revision.as_deref(), Some(COMMIT_V3));
+    assert_eq!(commander.installed, vec![SIGNING_HOST]);
+
+    let orders = fx.seen.lock().unwrap();
+    let station_order = orders
+        .iter()
+        .find(|order| order.app == ApprovedMacApp::Station)
+        .unwrap();
+    assert_eq!(station_order.source_commit, COMMIT_V1);
+    assert_eq!(station_order.release_version, "0.9.1");
+    assert_eq!(station_order.expected_archive_sha256.as_str(), signed_sha);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn promoted_station_follows_a_carried_entry_at_its_own_build_commit(app: Application) {
+    // The promoted entry is carried at COMMIT_V1 while newer Station builds exist.
+    let fx = promoted_station_fixture(&app, COMMIT_V1, &sha256_of(STATION_UNSIGNED_ZIP)).await;
+    let t0 = Utc::now();
+    publish_station_release(COMMIT_V2, "0.9.2", ARCHIVE_SHA_V2, 21_000_000, t0, true).await;
+    let report = reconcile_with_options(&fx.gateway, &test_opts(t0)).await;
+    // V1 is not published yet: delivery waits and never takes V2.
+    let station = &report.apps[&ApprovedMacApp::Station];
+    assert_eq!(station.target_revision, None);
+    assert!(
+        station.errors[0].starts_with("release_promotion.station_not_ready"),
+        "{:?}",
+        station.errors
+    );
+    assert!(fx.seen.lock().unwrap().is_empty());
+
+    record_station_publication(
+        COMMIT_V1,
+        &sha256_of(STATION_SIGNED_ZIP),
+        STATION_SIGNED_ZIP.len() as u64,
+        Some(fx.signing_operation),
+        t0 - TimeDelta::hours(1),
+    )
+    .await;
+    let report = reconcile_with_options(&fx.gateway, &test_opts(t0)).await;
+    let station = &report.apps[&ApprovedMacApp::Station];
+    assert_eq!(station.target_revision.as_deref(), Some(COMMIT_V1));
+    assert_eq!(station.installed, vec![SIGNING_HOST]);
+}
+
+/// Asserts Station delivery refuses this pass with `release_promotion.station_not_ready`, takes no
+/// target and dispatches nothing.
+fn assert_station_refused(report: &ReconcileReport, seen: &Mutex<Vec<AppInstallOrder>>, why: &str) {
+    let station = &report.apps[&ApprovedMacApp::Station];
+    assert_eq!(station.target_revision, None, "{why}");
+    assert!(
+        station.errors.iter().any(
+            |error| error.starts_with("release_promotion.station_not_ready") && error.contains(why)
+        ),
+        "{why}: {:?}",
+        station.errors
+    );
+    assert!(seen.lock().unwrap().is_empty(), "{why}");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn promoted_station_refuses_an_unsigned_or_unlinked_publication(app: Application) {
+    let fx = promoted_station_fixture(&app, COMMIT_V1, &sha256_of(STATION_UNSIGNED_ZIP)).await;
+    let t0 = Utc::now();
+    // The unsigned CI bytes published without signing provenance.
+    record_station_publication(
+        COMMIT_V1,
+        &sha256_of(STATION_UNSIGNED_ZIP),
+        STATION_UNSIGNED_ZIP.len() as u64,
+        None,
+        t0,
+    )
+    .await;
+    publish_station_release(COMMIT_V2, "0.9.2", ARCHIVE_SHA_V2, 21_000_000, t0, true).await;
+    let report = reconcile_with_options(&fx.gateway, &test_opts(t0)).await;
+    assert_station_refused(&report, &fx.seen, "names no signing Operation");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn promoted_station_refuses_a_published_digest_other_than_the_signed_output(
+    app: Application,
+) {
+    let fx = promoted_station_fixture(&app, COMMIT_V1, &sha256_of(STATION_UNSIGNED_ZIP)).await;
+    // The publication links the signing run but carries the unsigned input bytes.
+    record_station_publication(
+        COMMIT_V1,
+        &sha256_of(STATION_UNSIGNED_ZIP),
+        STATION_UNSIGNED_ZIP.len() as u64,
+        Some(fx.signing_operation),
+        Utc::now(),
+    )
+    .await;
+    let report = reconcile_with_options(&fx.gateway, &test_opts(Utc::now())).await;
+    assert_station_refused(&report, &fx.seen, "is not the Mini-signed output");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn promoted_station_refuses_a_signing_run_of_another_input(app: Application) {
+    // The promoted entry names other unsigned bytes than the retained run signed.
+    let fx = promoted_station_fixture(&app, COMMIT_V1, &"e".repeat(64)).await;
+    record_station_publication(
+        COMMIT_V1,
+        &sha256_of(STATION_SIGNED_ZIP),
+        STATION_SIGNED_ZIP.len() as u64,
+        Some(fx.signing_operation),
+        Utc::now(),
+    )
+    .await;
+    let report = reconcile_with_options(&fx.gateway, &test_opts(Utc::now())).await;
+    assert_station_refused(&report, &fx.seen, "signing provenance does not verify");
 }

@@ -227,7 +227,7 @@ fn utc_timestamp(unix_secs: u64) -> String {
 
 /// Year, month and day for a count of days since 1970-01-01 (Howard Hinnant's `civil_from_days`,
 /// in unsigned arithmetic, which never goes below zero for days on or after the epoch).
-const fn civil_from_days(days: u64) -> (u64, u64, u64) {
+pub(crate) const fn civil_from_days(days: u64) -> (u64, u64, u64) {
     let shifted = days + 719_468;
     let era = shifted / 146_097;
     let day_of_era = shifted % 146_097;

@@ -1,7 +1,7 @@
 // The Tasks board: search toolbar and Board settings menu, the insights strip, and horizontal
 // lanes of task cards (native `panels/tasks/board.rs`, `TasksPanel.tsx`, `TaskCardButton.tsx`).
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ALL_LANES,
   type BoardLane,
@@ -25,6 +25,7 @@ import { IconButton, ProjectMonogram, StatusIndicator, Tooltip } from "./chrome"
 import { Icon } from "./Icon";
 import { pullRequestPresentation } from "@/lib/presentation";
 import { taskDisplayStatus } from "@/lib/status";
+import { useElementSize } from "@/lib/useElementSize";
 
 /** Lane minimum width (`min-w-48`). */
 const LANE_MIN_WIDTH_PX = 192;
@@ -36,8 +37,46 @@ const LANE_RADIUS_PX = 12;
 const CARD_PROJECT_ICON_PX = 16;
 /** The toolbar's control height; the menu opens 4px under it. */
 const CONTROL_HEIGHT_PX = 32;
+/** The toolbar's control height on a touch host, and its menus' row height. */
+const TOUCH_CONTROL_HEIGHT_PX = 40;
+
+/** Where the panel runs: the Mac (and dev) host, or the iPhone's WebKit host. */
+export type BoardPlatform = "desktop" | "mobile";
+
+/**
+ * How the lanes lay out. The desktop always keeps its side-by-side lanes (scrolling sideways when
+ * the panel is narrow). On the iPhone the lanes stay side by side only while every shown lane fits
+ * at its minimum width; narrower (a phone held upright, or a width not measured yet) shows one lane
+ * at a time with a lane switcher.
+ */
+export function boardLayout(platform: BoardPlatform, width: number, laneCount: number): "lanes" | "single" {
+  if (platform !== "mobile") return "lanes";
+  const needed = laneCount * LANE_MIN_WIDTH_PX + Math.max(laneCount - 1, 0) * LANE_GAP_PX + 2 * LANE_GAP_PX;
+  return width > 0 && width >= needed ? "lanes" : "single";
+}
+
+/**
+ * The lane a one-lane view shows: the picked lane while it is shown, else In progress when it has
+ * tasks, else the first lane with tasks, else the first lane.
+ */
+export function singleLaneFor(lanes: readonly BoardLane[], picked: TaskLane | null): BoardLane | null {
+  if (picked) {
+    const lane = lanes.find((l) => l.id === picked);
+    if (lane) return lane;
+  }
+  return (
+    lanes.find((l) => l.id === "in_progress" && l.tasks.length > 0) ??
+    lanes.find((l) => l.tasks.length > 0) ??
+    lanes[0] ??
+    null
+  );
+}
 
 export interface BoardProps {
+  /** The host; `mobile` lays out for a phone. Defaults to `desktop`. */
+  platform?: BoardPlatform;
+  /** Reads the board again now (the iPhone toolbar's refresh; it has no live event stream). */
+  onRefresh?: () => void;
   tasks: readonly TaskSummary[];
   insights: TaskInsights | null;
   query: string;
@@ -56,11 +95,16 @@ export interface BoardProps {
 }
 
 export function Board(props: BoardProps) {
+  const platform = props.platform ?? "desktop";
   const searching = props.query.trim() !== "";
   const lanes = tasksBoardLanes(props.tasks, props.query, props.settings.hiddenLanes);
+  const [boardRef, size] = useElementSize<HTMLDivElement>();
+  const [pickedLane, setPickedLane] = useState<TaskLane | null>(null);
+  const layout = boardLayout(platform, size.width, lanes.length);
   const minLanesWidth = lanes.length * LANE_MIN_WIDTH_PX + Math.max(lanes.length - 1, 0) * LANE_GAP_PX;
+  const single = layout === "single" ? singleLaneFor(lanes, pickedLane) : null;
   return (
-    <div className="flex min-h-0 w-full flex-1 flex-col">
+    <div ref={boardRef} data-board-layout={layout} className="flex min-h-0 w-full flex-1 flex-col">
       <BoardToolbar {...props} />
       <div aria-label="Task board" role="region" className="flex min-h-0 w-full flex-1 flex-col overflow-y-auto">
         <InsightsStrip
@@ -71,26 +115,102 @@ export function Board(props: BoardProps) {
           expanded={props.expandedInsight}
           onExpand={props.onExpandInsight}
         />
-        <div
-          aria-label="Task lanes"
-          role="group"
-          className="flex min-h-[256px] w-full flex-1 overflow-x-auto"
-          style={{ padding: LANE_GAP_PX }}
-        >
-          <div className="flex min-h-[256px] w-full flex-1 items-stretch" style={{ minWidth: minLanesWidth, gap: LANE_GAP_PX }}>
-            {lanes.map((lane) => (
-              <Lane
-                key={lane.id}
-                lane={lane}
-                searching={searching}
-                nowMs={props.nowMs}
-                onOpenTask={props.onOpenTask}
-                onOpenPullRequest={props.onOpenPullRequest}
-              />
-            ))}
+        {layout === "single" ? (
+          <div aria-label="Task lanes" role="group" className="flex min-h-[256px] w-full flex-1 flex-col">
+            <LaneSwitcher
+              lanes={lanes}
+              selected={single?.id ?? null}
+              searching={searching}
+              onSelect={setPickedLane}
+            />
+            {single ? (
+              <div
+                role="tabpanel"
+                id={`lane-panel-${single.id}`}
+                aria-labelledby={`lane-tab-${single.id}`}
+                className="flex min-h-0 w-full flex-1 flex-col"
+                style={{ padding: LANE_GAP_PX, paddingTop: 0 }}
+              >
+                <Lane
+                  lane={single}
+                  searching={searching}
+                  nowMs={props.nowMs}
+                  fill
+                  onOpenTask={props.onOpenTask}
+                  onOpenPullRequest={props.onOpenPullRequest}
+                />
+              </div>
+            ) : null}
           </div>
-        </div>
+        ) : (
+          <div
+            aria-label="Task lanes"
+            role="group"
+            className="flex min-h-[256px] w-full flex-1 overflow-x-auto"
+            style={{ padding: LANE_GAP_PX }}
+          >
+            <div className="flex min-h-[256px] w-full flex-1 items-stretch" style={{ minWidth: minLanesWidth, gap: LANE_GAP_PX }}>
+              {lanes.map((lane) => (
+                <Lane
+                  key={lane.id}
+                  lane={lane}
+                  searching={searching}
+                  nowMs={props.nowMs}
+                  onOpenTask={props.onOpenTask}
+                  onOpenPullRequest={props.onOpenPullRequest}
+                />
+              ))}
+            </div>
+          </div>
+        )}
       </div>
+    </div>
+  );
+}
+
+/** The one-lane view's lane picker: one touch-sized tab per shown lane, with its count. */
+function LaneSwitcher({
+  lanes,
+  selected,
+  searching,
+  onSelect,
+}: {
+  lanes: readonly BoardLane[];
+  selected: TaskLane | null;
+  searching: boolean;
+  onSelect: (lane: TaskLane) => void;
+}) {
+  return (
+    <div
+      role="tablist"
+      aria-label="Lanes"
+      className="flex w-full shrink-0 gap-[6px] overflow-x-auto"
+      style={{ padding: LANE_GAP_PX }}
+    >
+      {lanes.map((lane) => {
+        const isSelected = lane.id === selected;
+        const count = searching ? `${lane.tasks.length}/${lane.total}` : String(lane.tasks.length);
+        return (
+          <button
+            key={lane.id}
+            id={`lane-tab-${lane.id}`}
+            type="button"
+            role="tab"
+            aria-selected={isSelected}
+            aria-controls={isSelected ? `lane-panel-${lane.id}` : undefined}
+            onClick={() => onSelect(lane.id)}
+            className={`flex shrink-0 cursor-pointer items-center gap-[6px] rounded-full border px-[14px] text-[14px] leading-[20px] ${
+              isSelected
+                ? "border-shell-divider-header bg-shell-highlight text-foreground"
+                : "border-shell-divider bg-shell-control text-muted-foreground"
+            }`}
+            style={{ minHeight: TOUCH_CONTROL_HEIGHT_PX - 4 }}
+          >
+            <span className="font-medium">{lane.label}</span>
+            <span className="text-muted-foreground">{count}</span>
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -98,6 +218,8 @@ export function Board(props: BoardProps) {
 /** Search field + Board settings pill (`BoardToolbar`). */
 function BoardToolbar(props: BoardProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const touch = props.platform === "mobile";
+  const controlHeight = touch ? TOUCH_CONTROL_HEIGHT_PX : CONTROL_HEIGHT_PX;
   return (
     <div
       role="toolbar"
@@ -105,7 +227,8 @@ function BoardToolbar(props: BoardProps) {
       className="flex w-full shrink-0 items-center gap-[8px] border-b border-shell-divider p-[8px]"
     >
       <div
-        className="flex h-[32px] min-w-0 flex-1 items-center gap-[6px] rounded-full border border-shell-divider-header bg-shell-field pr-[6px] pl-[10px] text-ui hover:bg-shell-control"
+        style={{ height: controlHeight }}
+        className="flex min-w-0 flex-1 items-center gap-[6px] rounded-full border border-shell-divider-header bg-shell-field pr-[6px] pl-[10px] text-ui hover:bg-shell-control"
         onMouseDown={(event) => {
           if (event.target !== inputRef.current) {
             event.preventDefault();
@@ -133,6 +256,17 @@ function BoardToolbar(props: BoardProps) {
         />
         {props.query ? <IconButton icon="close" label="Clear search" onClick={() => props.onQueryChange("")} /> : null}
       </div>
+      {props.onRefresh ? (
+        <button
+          type="button"
+          aria-label="Refresh tasks"
+          onClick={props.onRefresh}
+          style={{ width: controlHeight, height: controlHeight }}
+          className="flex shrink-0 cursor-pointer items-center justify-center rounded-full border border-shell-divider-header bg-shell-control text-muted-foreground hover:bg-shell-highlight"
+        >
+          <Icon name="refresh" size={16} />
+        </button>
+      ) : null}
       <div className="relative shrink-0" onMouseDown={(event) => event.stopPropagation()}>
         <Tooltip text="Board settings">
           <button
@@ -141,7 +275,8 @@ function BoardToolbar(props: BoardProps) {
             aria-expanded={props.settingsOpen}
             aria-haspopup="menu"
             onClick={props.onToggleSettings}
-            className={`flex size-[32px] cursor-pointer items-center justify-center rounded-full border border-shell-divider-header hover:bg-shell-highlight ${
+            style={{ width: controlHeight, height: controlHeight }}
+            className={`flex cursor-pointer items-center justify-center rounded-full border border-shell-divider-header hover:bg-shell-highlight ${
               props.settingsOpen ? "bg-shell-highlight text-foreground" : "bg-shell-control text-muted-foreground"
             }`}
           >
@@ -166,12 +301,14 @@ function MenuCheckRow({
   label,
   checked,
   disabled = false,
+  touch = false,
   role,
   onPress,
 }: {
   label: string;
   checked: boolean;
   disabled?: boolean;
+  touch?: boolean;
   role: "menuitemcheckbox" | "menuitemradio";
   onPress: () => void;
 }) {
@@ -182,6 +319,7 @@ function MenuCheckRow({
       aria-checked={checked}
       aria-disabled={disabled || undefined}
       disabled={disabled}
+      style={touch ? { minHeight: TOUCH_CONTROL_HEIGHT_PX } : undefined}
       onClick={(event) => {
         event.stopPropagation();
         if (!disabled) onPress();
@@ -203,6 +341,7 @@ function SettingsMenu(props: BoardProps) {
     menuRef.current?.querySelector<HTMLButtonElement>("button:not([disabled])")?.focus({ preventScroll: true });
   }, []);
   const hiddenCount = props.settings.hiddenLanes.length;
+  const touch = props.platform === "mobile";
   return (
     <div
       ref={menuRef}
@@ -210,7 +349,7 @@ function SettingsMenu(props: BoardProps) {
       aria-label="Board settings menu"
       className="absolute right-0 z-30 flex w-[200px] flex-col overflow-y-auto rounded-[10px] bg-popover p-[4px] text-popover-foreground"
       style={{
-        top: CONTROL_HEIGHT_PX + 4,
+        top: (touch ? TOUCH_CONTROL_HEIGHT_PX : CONTROL_HEIGHT_PX) + 4,
         maxHeight: "min(520px, calc(100vh - 52px))",
         border: "1px solid color-mix(in srgb, var(--foreground) 8%, transparent)",
         boxShadow: "var(--tasks-menu-shadow)",
@@ -222,6 +361,7 @@ function SettingsMenu(props: BoardProps) {
         return (
           <MenuCheckRow
             key={lane.id}
+            touch={touch}
             role="menuitemcheckbox"
             label={lane.label}
             checked={shown}
@@ -236,6 +376,7 @@ function SettingsMenu(props: BoardProps) {
       {INSIGHTS.map((spec) => (
         <MenuCheckRow
           key={spec.id}
+          touch={touch}
           role="menuitemcheckbox"
           label={spec.label}
           checked={!props.settings.hiddenInsights.includes(spec.id)}
@@ -247,6 +388,7 @@ function SettingsMenu(props: BoardProps) {
       {INSIGHT_PERIODS.map((period) => (
         <MenuCheckRow
           key={period}
+          touch={touch}
           role="menuitemradio"
           label={periodMenuLabel(period)}
           checked={props.settings.insightPeriod === period}
@@ -262,12 +404,15 @@ function Lane({
   lane,
   searching,
   nowMs,
+  fill = false,
   onOpenTask,
   onOpenPullRequest,
 }: {
   lane: BoardLane;
   searching: boolean;
   nowMs: number;
+  /** Fills the width (the one-lane view) instead of sharing it at a minimum width. */
+  fill?: boolean;
   onOpenTask: (taskId: number) => void;
   onOpenPullRequest: (url: string) => void;
 }) {
@@ -276,7 +421,11 @@ function Lane({
     <section
       aria-label={lane.label}
       className="flex min-h-0 flex-col bg-tasks-lane p-[6px]"
-      style={{ minWidth: LANE_MIN_WIDTH_PX, flex: "1 1 0px", borderRadius: LANE_RADIUS_PX }}
+      style={
+        fill
+          ? { width: "100%", flex: "1 1 auto", borderRadius: LANE_RADIUS_PX }
+          : { minWidth: LANE_MIN_WIDTH_PX, flex: "1 1 0px", borderRadius: LANE_RADIUS_PX }
+      }
     >
       <header className="flex h-[28px] w-full shrink-0 items-center justify-between px-[8px] text-[13px] leading-[20px] text-muted-foreground">
         <span className="font-medium">{lane.label}</span>

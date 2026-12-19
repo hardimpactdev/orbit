@@ -41,8 +41,7 @@ LOADING = "conn/apps/gpui/panels/tasks/src/lib/loading.ts"
 MANIFEST = "conn/apps/gpui/panels/nodes-relay/conn-panel.json"
 APP = "conn/apps/gpui/panels/tasks/src/App.tsx"
 BRIDGE = "conn/apps/gpui/panels/tasks/src/bridge.ts"
-REGISTER = "conn/apps/server/orbit/t3-orbit-register"
-# 7D-9a: the Technicians register the host Conn Server themselves; t3-orbit-register stays until 7D-9b.
+# 7D-9a: the Technicians register the host Conn Server themselves; 7D-9b removed the registration shell.
 TECHNICIAN_REGISTER = "crates/agent/src/conn_guest/register.rs"
 # Removed in 2D-7; tests write it again to prove a returning upload is caught.
 THREAD_PUSH = "conn/apps/server/crates/conn-server/src/thread_push.rs"
@@ -179,20 +178,21 @@ class RealTree(unittest.TestCase):
 
     def test_the_counts_separate_uses_from_permissions_and_conn_from_orbit(self):
         counts = callers.counts(self.calls, self.other)
+        # 7D-9b removed the registration shell's POST /api/v1/conn/environments.
         self.assertEqual((counts["allowlist_arms"], counts["use_records_in_shipped_code"],
-                          counts["use_records_test_only"]), (49, 96, 0))
+                          counts["use_records_test_only"]), (49, 95, 0))
         # 2E-26: the tasks panel sends Hub's six offered task actions.
         # 4D-5: the tasks panel reads each open task's history availability (task:history).
         # 4D-4: the tasks panel's history viewer reads one attempt's content (task:history, again).
         # 6A-4: conn-orbit sets and clears a Hub Project icon (project:update), on its own PATCH arm.
         # 4E-2: the tasks panel archives an ended task after the person confirms (task:archive).
         self.assertEqual(counts["served_ids_called"], 64)
-        # 7D-9a: the Technicians register the host Conn Server (conn-environment-register) from Orbit too.
-        self.assertEqual(counts["served_ids_called_by"], {"conn": 60, "orbit": 5, "orbit_local": 2})
+        # 7D-9a: the Technicians register the host Conn Server (conn-environment-register) from Orbit.
+        # 7D-9b: Conn's registration shell is gone, so only Orbit calls it.
+        self.assertEqual(counts["served_ids_called_by"], {"conn": 59, "orbit": 5, "orbit_local": 2})
         registrations = sorted((c["source"].split(":")[0], c["method"], c["id"]) for c in self.calls
                                if c["id"] == "conn-environment-register")
-        self.assertEqual(registrations, [(REGISTER, "POST", "conn-environment-register"),
-                                         (TECHNICIAN_REGISTER, "POST", "conn-environment-register")])
+        self.assertEqual(registrations, [(TECHNICIAN_REGISTER, "POST", "conn-environment-register")])
         # 3H-5a: Station files threads and reads their filings on the Hub, all three served.
         filings = sorted((c["method"], c["id"]) for c in self.calls
                          if c["client"] == "conn-server thread_filings")
@@ -516,18 +516,6 @@ class Regressions(Mutations):
             f"{APP} has 1 relative sites ? /api/v1/{{}} (lines {join}), its row names 2: document the new one",
             f"undocumented Gateway call: ? /api/v1/{{}} via orbitGatewayPost at {APP}:{wrapper}",
             f"undocumented Gateway call: ? /api/v1/tasks/{{}}/cancel via gatewayPost at {APP}:{cancel}"])
-
-    def test_curl_methods_in_the_registration_shell(self):
-        self.edit(REGISTER, '--data-binary @- "$gateway/api/v1/conn/environments")',
-                  '-X DELETE --data-binary @- "$gateway/api/v1/conn/environments")')
-        self.add(REGISTER, (self.tmp / REGISTER).read_text() +
-                 'curl -sS -o /dev/null "$gateway/api/v1/conn/environments"\n')
-        found = problems(self.tmp)
-        self.assertEqual(len(found), 3, found)
-        self.assertIn(f"undocumented Gateway call: DELETE /api/v1/conn/environments at {REGISTER}:104", found)
-        self.assertTrue(any(f.startswith("undocumented Gateway call: GET /api/v1/conn/environments")
-                            for f in found), found)
-        self.assertTrue(any(f.startswith("stale caller row: POST /api/v1/conn/environments") for f in found))
 
     def test_a_returning_thread_title_upload_is_undocumented(self):
         """2D-7 removed Station's thread title upload. Code that posts an environment's threads

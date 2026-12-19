@@ -111,6 +111,7 @@ pub(crate) fn start(
                         Ok(Checked {
                             exit_code: 1,
                             output: output.into(),
+                            report: None,
                         })
                     } else {
                         worker
