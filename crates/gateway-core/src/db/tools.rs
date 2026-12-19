@@ -27,7 +27,7 @@ pub struct Release {
     /// The promoted release manifest entry this pin was taken from (`technician`, `linux-x86_64`), which the agent
     /// checks before activating the binary. Pins from before it, and manual pins, have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub manifest: Option<ReleaseManifest>,
+    pub manifest: Option<Box<ReleaseManifest>>,
 }
 
 /// A pin's promoted release manifest entry identity.
@@ -977,11 +977,11 @@ mod release_tests {
             sha256: "a".repeat(64),
             source: "orbit-agent".into(),
             unit: None,
-            manifest: Some(ReleaseManifest {
+            manifest: Some(Box::new(ReleaseManifest {
                 component: "technician".into(),
                 platform: "linux-x86_64".into(),
                 binary_sha256: Some("b".repeat(64)),
-            }),
+            })),
         };
         let value = serde_json::to_value(&release).unwrap();
         assert_eq!(value["manifest"]["platform"], "linux-x86_64");
