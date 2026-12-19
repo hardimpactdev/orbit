@@ -222,6 +222,7 @@ impl Git {
             | rpc::kind::TASK_WORK => Ok(json!({})),
             // A published task that only waits parks its task instance (`task/park-and-wake`): freeze only.
             action::INSTANCE_SLEEP_FROZEN => Ok(json!({"sleep": "frozen", "plan": "ready"})),
+            rpc::kind::TASK_HISTORY => Ok(crate::api::tests::history_answer(params)),
             _ => panic!("unexpected task order {kind}"),
         }
     }
