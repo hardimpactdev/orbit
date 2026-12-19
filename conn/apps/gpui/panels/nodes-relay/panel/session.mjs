@@ -1,5 +1,14 @@
 // One Relay lives for one mounted desktop panel. Only status and a redacted receipt leave it via MCP.
-export const endpoint = "wss://panel-dev.orbit-panel.test:5173/__conn/nodes-v1";
+// The broker lives at the fixed path under the origin Conn mounted this panel at (its registered
+// origin); the page never names another host.
+export const nodesPath = "/__conn/nodes-v1";
+
+export function endpointFor(origin) {
+  const url = new URL(nodesPath, origin);
+  if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error("Unsupported origin");
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  return url.href;
+}
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export function isId(value) {
@@ -43,7 +52,7 @@ export async function readNodes(bridge, signal) {
 
 export class NodesSession {
   constructor({
-    connect = () => new WebSocket(endpoint),
+    connect = () => new WebSocket(endpointFor(location.origin)),
     read = readNodes,
     changed = () => {},
     now = Date.now,

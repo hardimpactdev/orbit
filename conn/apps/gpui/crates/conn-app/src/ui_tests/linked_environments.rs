@@ -1723,6 +1723,7 @@ pub(crate) fn pull_request_addon(root: &std::path::Path) -> crate::panels::addon
             orbit_project: None,
             dev_url: None,
             profile_origins: None,
+            orbit_route: None,
             settings: None,
             order: None,
             capabilities: vec!["api.send".to_owned(), "conn.host.actions".to_owned()],

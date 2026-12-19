@@ -53,6 +53,7 @@ fn registration(capabilities: &[&str]) -> OrbitPanelDescriptor {
         preview_url: None,
         orbit_project: None,
         orbit_project_id: None,
+        orbit_instance_id: None,
         needs_project: false,
         platforms: Vec::new(),
         capabilities: capabilities.iter().map(|cap| (*cap).to_owned()).collect(),

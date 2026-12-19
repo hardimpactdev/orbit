@@ -1,6 +1,6 @@
 import * as NodeTest from "node:test";
 import * as NodeAssert from "node:assert/strict";
-import { NodesSession, readNodes } from "../panel/session.mjs";
+import { NodesSession, endpointFor, readNodes } from "../panel/session.mjs";
 
 const browser = crypto.randomUUID();
 const desktop = crypto.randomUUID();
@@ -131,4 +131,18 @@ NodeTest.test("a live renderer cannot renew an unresponsive native desktop's lea
     sent.some((m) => m.type === "pong"),
     false,
   );
+});
+
+NodeTest.test("the broker endpoint follows the mounted origin and its fixed path", () => {
+  NodeAssert.equal(
+    endpointFor("https://fleet-tools.example.test:8443"),
+    "wss://fleet-tools.example.test:8443/__conn/nodes-v1",
+  );
+  NodeAssert.equal(endpointFor("http://127.0.0.1:5173"), "ws://127.0.0.1:5173/__conn/nodes-v1");
+  // Only the origin counts: a path or query on the page never moves the broker.
+  NodeAssert.equal(
+    endpointFor("https://tools.example.test/other?u=wss://evil.test"),
+    "wss://tools.example.test/__conn/nodes-v1",
+  );
+  NodeAssert.throws(() => endpointFor("file:///tmp/x"));
 });
