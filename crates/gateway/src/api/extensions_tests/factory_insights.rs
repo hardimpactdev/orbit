@@ -1047,6 +1047,67 @@ async fn factory_insights_count_github_touches_and_stuck_refusals(app: Applicati
     );
 }
 
+/// A refusal the merge queue records starts the hour it may stand before its task is stuck, however long ago the task
+/// last changed; recording the same refusal again keeps that clock.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn factory_insights_count_a_fresh_admission_refusal_as_stuck_only_after_an_hour(
+    app: Application,
+) {
+    let s = state(&app).await;
+    enable_factory(&s).await;
+    let reviews = app
+        .resolve::<dyn orbit_extension::task_merge::TaskReviews>()
+        .await;
+    let now = Utc::now();
+    let quiet = project(&s, "quiet").await;
+    let id = task(
+        quiet,
+        None,
+        "waiting_for_review",
+        Some(now - TimeDelta::hours(2)),
+        None,
+        None,
+        None,
+    )
+    .await;
+    let updated_at = async || -> String {
+        db::sql("SELECT updated_at FROM tasks WHERE id = ?1")
+            .unwrap()
+            .bind(id)
+            .scalar()
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let open = async || report(&s, &format!("period=24h&project_id={quiet}")).await["open"].clone();
+    let refusal = "tasks.pr_merge.ci_not_green";
+
+    reviews
+        .set_admission_refusal(id, Some(refusal.to_owned()))
+        .await
+        .unwrap();
+    assert_eq!(open().await["stuck_count"], 0);
+    let recorded = updated_at().await;
+    assert_ne!(recorded, db::ts(now - TimeDelta::hours(2)));
+    reviews
+        .set_admission_refusal(id, Some(refusal.to_owned()))
+        .await
+        .unwrap();
+    assert_eq!(updated_at().await, recorded);
+
+    // An hour on, with nothing else changing on the task.
+    db::sql("UPDATE tasks SET updated_at = ?2 WHERE id = ?1")
+        .unwrap()
+        .bind(id)
+        .bind(db::ts(Utc::now() - TimeDelta::minutes(60)))
+        .statement()
+        .await
+        .unwrap();
+    let open = open().await;
+    assert_eq!(open["stuck_count"], 1);
+    assert_eq!(open["stuck_by_reason"], json!({ (refusal): 1 }));
+}
+
 #[laravel::test(app = crate::app::testing_mcp)]
 async fn metrics_task_insights_scrapes_factory_history_and_handles_disabled_switches(
     app: Application,
