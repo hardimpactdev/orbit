@@ -511,9 +511,16 @@ async fn release_checks_wake_the_worker_and_admit_a_release(app: Application) {
             "head_branch": branch, "head_sha": HEAD, "conclusion": "success",
         }})
     };
-    let run = json!({"action": "completed", "check_run": {
-        "name": "Required checks", "head_sha": HEAD, "conclusion": "success",
-    }});
+    let check_run = |check_suite: Value| {
+        let mut run = json!({"action": "completed", "check_run": {
+            "name": "Required checks", "head_sha": HEAD, "conclusion": "success",
+        }});
+        if !check_suite.is_null() {
+            run["check_run"]["check_suite"] = check_suite;
+        }
+        run
+    };
+    let run = check_run(json!({"head_branch": BRANCH}));
     accepted(
         signed(&app, "other-repo", "check_run", "other/orbit", run.clone()).await,
         "check_run",
@@ -522,6 +529,47 @@ async fn release_checks_wake_the_worker_and_admit_a_release(app: Application) {
     accepted(
         signed(&app, "other-branch", "check_suite", repo, suite("develop")).await,
         "check_suite",
+        "ignored",
+    );
+    // A Required checks run wakes release workers only on the release branch: a missing, null, malformed or
+    // rehearsal branch is ignored, as is a rehearsal release tag.
+    for (guid, check_suite) in [
+        ("run-no-suite", Value::Null),
+        ("run-missing-branch", json!({})),
+        ("run-null-branch", json!({"head_branch": null})),
+        ("run-empty-branch", json!({"head_branch": ""})),
+        ("run-number-branch", json!({"head_branch": 42})),
+        (
+            "run-ref-branch",
+            json!({"head_branch": format!("refs/heads/{BRANCH}")}),
+        ),
+        (
+            "run-case-branch",
+            json!({"head_branch": BRANCH.to_uppercase()}),
+        ),
+        (
+            "run-rehearsal-branch",
+            json!({"head_branch": "builds-rehearsal"}),
+        ),
+        ("run-rehearsal-ref", json!({"head_branch": "rehearsal"})),
+        ("run-other-branch", json!({"head_branch": "develop"})),
+    ] {
+        accepted(
+            signed(&app, guid, "check_run", repo, check_run(check_suite)).await,
+            "check_run",
+            "ignored",
+        );
+    }
+    accepted(
+        signed(
+            &app,
+            "rehearsal-release",
+            "release",
+            repo,
+            json!({"action": "published", "release": {"tag_name": "builds-rehearsal"}}),
+        )
+        .await,
+        "release",
         "ignored",
     );
     assert!(futures::poll!(std::pin::pin!(release.wake.notified())).is_pending());

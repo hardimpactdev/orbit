@@ -372,8 +372,15 @@ pub(crate) async fn webhook(
             branch, conclusion, ..
         } => conclusion == "success" && branch.as_deref() == Some(BRANCH),
         Event::CheckRun {
-            name, conclusion, ..
-        } => conclusion == "success" && name == &release.source.check,
+            name,
+            branch,
+            conclusion,
+            ..
+        } => {
+            conclusion == "success"
+                && name == &release.source.check
+                && branch.as_deref() == Some(BRANCH)
+        }
         Event::Release { tag } => tag == BUILDS_TAG,
         _ => false,
     };
