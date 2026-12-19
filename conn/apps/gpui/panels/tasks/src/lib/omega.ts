@@ -363,6 +363,7 @@ export function decodeTaskDetail(body: unknown): TaskDetail | null {
   return {
     ...(summary as TaskSummary),
     pull_request: pr,
+    parent_id: value.parent_id === null ? null : isInteger(value.parent_id) ? value.parent_id : undefined,
     brief: textOrEmpty(value.brief),
     execution: isObject(value.execution) ? (value.execution as TaskDetail["execution"]) : null,
     metrics: isObject(value.metrics) ? (value.metrics as TaskMetrics) : null,
