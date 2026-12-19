@@ -630,7 +630,7 @@ fn is_root_call(method: GatewayMethod, path: &str) -> bool {
         | (Delete, Some(["github", "oauth"]))
         | (Put | Delete, Some(["github", "personal-auth"])) => true,
         (Get, Some(["tasks", id])) | (Post, Some(["instances", id, "wake"])) => is_orbit_id(id),
-        // Hub's passive task reads for agent links (`agent_links.rs`): `task:agent:list` and
+        // Hub's passive task reads behind agent-link resolution, `agent_links.rs`: `task:agent:list` and
         // `task:history` store-only reads that never wake an Instance or open a Station session.
         (Get, Some(["tasks", id, "agents" | "history"])) => is_orbit_id(id),
         // The Mac web toolbar's Orbit controls, loaded on demand: `conn-web-toolbar/src/orbit.rs`.

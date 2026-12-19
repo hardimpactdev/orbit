@@ -178,7 +178,7 @@ class RealTree(unittest.TestCase):
     def test_the_counts_separate_uses_from_permissions_and_conn_from_orbit(self):
         counts = callers.counts(self.calls, self.other)
         self.assertEqual((counts["allowlist_arms"], counts["use_records_in_shipped_code"],
-                          counts["use_records_test_only"]), (47, 92, 0))
+                          counts["use_records_test_only"]), (49, 95, 0))
         # 2E-26: the tasks panel sends Hub's six offered task actions.
         # 4D-5: the tasks panel reads each open task's history availability (task:history).
         # 4D-4: the tasks panel's history viewer reads one attempt's content (task:history, again).
@@ -214,7 +214,7 @@ class RealTree(unittest.TestCase):
         self.assertNotIn("test-only", {s for s, _ in state.values()})
         self.assertEqual([o for o in self.other if o["kind"] == "classified"], [])
         arms = [c for c in self.calls if c["kind"] == "allowlist"]
-        self.assertEqual(len(arms), 47)
+        self.assertEqual(len(arms), 49)
         self.assertTrue(all(c["status"] == "supported" and c["id"] for c in arms))
 
 

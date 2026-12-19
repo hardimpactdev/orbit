@@ -279,7 +279,10 @@ impl AgentLinkResolver {
     }
 
     async fn resolve_task(&self, task_id: i64, target: &AgentLinkTarget) -> AgentLinkResult {
-        let detail_json = match self.get(task_path(task_id, "")).await {
+        let detail_json = match self
+            .get(GatewayRequest::get(format!("/tasks/{task_id}")).at_root())
+            .await
+        {
             Ok(json) => json,
             Err(refusal) => return refusal.settle(Some(task_id)),
         };
@@ -314,7 +317,7 @@ impl AgentLinkResolver {
         let mut archived = false;
         let mut cursor: Option<String> = None;
         for _ in 0..HISTORY_MAX_PAGES {
-            let mut request = task_path(task_id, "/history");
+            let mut request = GatewayRequest::get(format!("/tasks/{task_id}/history")).at_root();
             if let Some(attempt) = target.attempt_id {
                 request = request.with_query("attempt", attempt.to_string());
             } else {
@@ -401,7 +404,9 @@ impl AgentLinkResolver {
 
     /// `GET /api/v1/tasks/{task}/agents`, with each agent's conversations.
     async fn agents(&self, task_id: i64) -> Result<Vec<HubAgent>, Refusal> {
-        let json = self.get(task_path(task_id, "/agents")).await?;
+        let json = self
+            .get(GatewayRequest::get(format!("/tasks/{task_id}/agents")).at_root())
+            .await?;
         let rows = json
             .get("data")
             .unwrap_or(&json)
@@ -530,10 +535,6 @@ impl Refusal {
             Self::Failed(error) => Err(error),
         }
     }
-}
-
-fn task_path(task_id: i64, rest: &str) -> GatewayRequest {
-    GatewayRequest::get(format!("/tasks/{task_id}{rest}")).at_root()
 }
 
 fn revoked(task_id: Option<i64>, reason: RevokedReason, message: String) -> AgentLinkDisposition {
