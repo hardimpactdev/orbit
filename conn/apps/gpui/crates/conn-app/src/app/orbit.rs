@@ -282,6 +282,17 @@ impl ConnApp {
         .detach();
     }
 
+    /// Retry on a panel's place that waits for, or lacks, its Hub panel registration: rebuild the
+    /// catalogue from the cached profile, then read the profile again. A registration the read
+    /// brings mounts its panel; until then the place keeps its unavailable state.
+    pub(crate) fn retry_panel_registration(&mut self, cx: &mut Context<'_, Self>) {
+        self.panel_registration_retries += 1;
+        self.reload_panel_addons(cx);
+        if crate::orbit_sync::orbit_sync_enabled_by_env() {
+            self.sync_orbit_profile(false, cx);
+        }
+    }
+
     /// Syncs workspaces, appearance, and desktop settings from Orbit Gateway on `live::RT`.
     pub(crate) fn sync_orbit_profile(
         &mut self,
