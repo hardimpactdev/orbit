@@ -4161,6 +4161,19 @@ public func FfiConverterTypeOfflineReader_lower(_ value: OfflineReader) -> UInt6
 public protocol OrbitCoreProtocol: AnyObject, Sendable {
     
     /**
+     * Asks Hub where a task-agent link stands, before any linked store, Station connection or
+     * wake. Sends passive `GET` reads only, and none for a bare link
+     * ([`FfiAgentLinkDisposition::NotTaskAgent`]). Dropping the call aborts its reads, so a newer
+     * link can supersede an older one.
+     *
+     * # Errors
+     *
+     * [`FfiAgentLinkError`] when Hub could not be asked or did not resolve the link. A transport
+     * error is retryable; it never stands for revocation.
+     */
+    func resolveAgentLink(target: FfiAgentLinkTarget) async throws  -> FfiAgentLinkDisposition
+    
+    /**
      * Reads the currently bound Orbit profile (`GET /me`) and its workspaces + appearance
      * settings (`GET /profiles/{id}/settings`), or `None` when this device has no bound profile.
      *
@@ -4604,6 +4617,33 @@ public convenience init(gatewayUrl: String?)throws  {
 
     
 
+    
+    /**
+     * Asks Hub where a task-agent link stands, before any linked store, Station connection or
+     * wake. Sends passive `GET` reads only, and none for a bare link
+     * ([`FfiAgentLinkDisposition::NotTaskAgent`]). Dropping the call aborts its reads, so a newer
+     * link can supersede an older one.
+     *
+     * # Errors
+     *
+     * [`FfiAgentLinkError`] when Hub could not be asked or did not resolve the link. A transport
+     * error is retryable; it never stands for revocation.
+     */
+open func resolveAgentLink(target: FfiAgentLinkTarget)async throws  -> FfiAgentLinkDisposition  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_orbitcore_resolve_agent_link(
+                        self.uniffiCloneHandle(),FfiConverterTypeFfiAgentLinkTarget_lower(target)
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeFfiAgentLinkDisposition_lift,
+            errorHandler: FfiConverterTypeFfiAgentLinkError_lift
+        )
+}
     
     /**
      * Reads the currently bound Orbit profile (`GET /me`) and its workspaces + appearance
@@ -6685,6 +6725,313 @@ public func FfiConverterTypeFfiActiveAgent_lower(_ value: FfiActiveAgent) -> Rus
 
 
 /**
+ * A Conn conversation, by its environment and thread.
+ */
+public struct FfiAgentLinkConversation: Equatable, Hashable {
+    public var environmentId: String
+    public var threadId: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(environmentId: String, threadId: String) {
+        self.environmentId = environmentId
+        self.threadId = threadId
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiAgentLinkConversation: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiAgentLinkConversation: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiAgentLinkConversation {
+        return
+            try FfiAgentLinkConversation(
+                environmentId: FfiConverterString.read(from: &buf), 
+                threadId: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiAgentLinkConversation, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.environmentId, into: &buf)
+        FfiConverterString.write(value.threadId, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentLinkConversation_lift(_ buf: RustBuffer) throws -> FfiAgentLinkConversation {
+    return try FfiConverterTypeFfiAgentLinkConversation.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentLinkConversation_lower(_ value: FfiAgentLinkConversation) -> RustBuffer {
+    return FfiConverterTypeFfiAgentLinkConversation.lower(value)
+}
+
+
+/**
+ * The coordinates of the history a link opens. Hub's metadata only, never transcript content.
+ */
+public struct FfiAgentLinkHistory: Equatable, Hashable {
+    public var taskId: Int64
+    public var reason: FfiAgentLinkHistoryReason
+    public var agentId: Int64?
+    /**
+     * The attempt the resolver selected. `None` when Hub kept no attempt for it.
+     */
+    public var attemptId: Int64?
+    public var conversation: FfiAgentLinkConversation?
+    public var state: FfiAgentLinkHistoryState
+    /**
+     * Hub's reason for an incomplete capture.
+     */
+    public var detail: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(taskId: Int64, reason: FfiAgentLinkHistoryReason, agentId: Int64?, 
+        /**
+         * The attempt the resolver selected. `None` when Hub kept no attempt for it.
+         */attemptId: Int64?, conversation: FfiAgentLinkConversation?, state: FfiAgentLinkHistoryState, 
+        /**
+         * Hub's reason for an incomplete capture.
+         */detail: String?) {
+        self.taskId = taskId
+        self.reason = reason
+        self.agentId = agentId
+        self.attemptId = attemptId
+        self.conversation = conversation
+        self.state = state
+        self.detail = detail
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiAgentLinkHistory: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiAgentLinkHistory: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiAgentLinkHistory {
+        return
+            try FfiAgentLinkHistory(
+                taskId: FfiConverterInt64.read(from: &buf), 
+                reason: FfiConverterTypeFfiAgentLinkHistoryReason.read(from: &buf), 
+                agentId: FfiConverterOptionInt64.read(from: &buf), 
+                attemptId: FfiConverterOptionInt64.read(from: &buf), 
+                conversation: FfiConverterOptionTypeFfiAgentLinkConversation.read(from: &buf), 
+                state: FfiConverterTypeFfiAgentLinkHistoryState.read(from: &buf), 
+                detail: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiAgentLinkHistory, into buf: inout [UInt8]) {
+        FfiConverterInt64.write(value.taskId, into: &buf)
+        FfiConverterTypeFfiAgentLinkHistoryReason.write(value.reason, into: &buf)
+        FfiConverterOptionInt64.write(value.agentId, into: &buf)
+        FfiConverterOptionInt64.write(value.attemptId, into: &buf)
+        FfiConverterOptionTypeFfiAgentLinkConversation.write(value.conversation, into: &buf)
+        FfiConverterTypeFfiAgentLinkHistoryState.write(value.state, into: &buf)
+        FfiConverterOptionString.write(value.detail, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentLinkHistory_lift(_ buf: RustBuffer) throws -> FfiAgentLinkHistory {
+    return try FfiConverterTypeFfiAgentLinkHistory.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentLinkHistory_lower(_ value: FfiAgentLinkHistory) -> RustBuffer {
+    return FfiConverterTypeFfiAgentLinkHistory.lower(value)
+}
+
+
+/**
+ * Hub's refusal, with the message it sent.
+ */
+public struct FfiAgentLinkRevocation: Equatable, Hashable {
+    public var taskId: Int64
+    public var reason: FfiAgentLinkRevocationReason
+    public var message: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(taskId: Int64, reason: FfiAgentLinkRevocationReason, message: String) {
+        self.taskId = taskId
+        self.reason = reason
+        self.message = message
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiAgentLinkRevocation: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiAgentLinkRevocation: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiAgentLinkRevocation {
+        return
+            try FfiAgentLinkRevocation(
+                taskId: FfiConverterInt64.read(from: &buf), 
+                reason: FfiConverterTypeFfiAgentLinkRevocationReason.read(from: &buf), 
+                message: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiAgentLinkRevocation, into buf: inout [UInt8]) {
+        FfiConverterInt64.write(value.taskId, into: &buf)
+        FfiConverterTypeFfiAgentLinkRevocationReason.write(value.reason, into: &buf)
+        FfiConverterString.write(value.message, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentLinkRevocation_lift(_ buf: RustBuffer) throws -> FfiAgentLinkRevocation {
+    return try FfiConverterTypeFfiAgentLinkRevocation.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentLinkRevocation_lower(_ value: FfiAgentLinkRevocation) -> RustBuffer {
+    return FfiConverterTypeFfiAgentLinkRevocation.lower(value)
+}
+
+
+/**
+ * What a task-agent link names, as parsed from an `orbit://`, `conn://` or `t3://` link, a
+ * markdown link or a Tasks panel handoff.
+ */
+public struct FfiAgentLinkTarget: Equatable, Hashable {
+    /**
+     * The task. `None` for a bare thread link: [`FfiAgentLinkDisposition::NotTaskAgent`].
+     */
+    public var taskId: Int64?
+    /**
+     * Orbit's agent record ID, never a Conn thread ID.
+     */
+    public var agentId: Int64?
+    /**
+     * Hub's attempt ID, when the link names one attempt.
+     */
+    public var attemptId: Int64?
+    /**
+     * The conversation's environment. Set together with `thread_id`, or not at all.
+     */
+    public var environmentId: String?
+    /**
+     * The conversation's thread. Set together with `environment_id`, or not at all.
+     */
+    public var threadId: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The task. `None` for a bare thread link: [`FfiAgentLinkDisposition::NotTaskAgent`].
+         */taskId: Int64?, 
+        /**
+         * Orbit's agent record ID, never a Conn thread ID.
+         */agentId: Int64?, 
+        /**
+         * Hub's attempt ID, when the link names one attempt.
+         */attemptId: Int64?, 
+        /**
+         * The conversation's environment. Set together with `thread_id`, or not at all.
+         */environmentId: String?, 
+        /**
+         * The conversation's thread. Set together with `environment_id`, or not at all.
+         */threadId: String?) {
+        self.taskId = taskId
+        self.agentId = agentId
+        self.attemptId = attemptId
+        self.environmentId = environmentId
+        self.threadId = threadId
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiAgentLinkTarget: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiAgentLinkTarget: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiAgentLinkTarget {
+        return
+            try FfiAgentLinkTarget(
+                taskId: FfiConverterOptionInt64.read(from: &buf), 
+                agentId: FfiConverterOptionInt64.read(from: &buf), 
+                attemptId: FfiConverterOptionInt64.read(from: &buf), 
+                environmentId: FfiConverterOptionString.read(from: &buf), 
+                threadId: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiAgentLinkTarget, into buf: inout [UInt8]) {
+        FfiConverterOptionInt64.write(value.taskId, into: &buf)
+        FfiConverterOptionInt64.write(value.agentId, into: &buf)
+        FfiConverterOptionInt64.write(value.attemptId, into: &buf)
+        FfiConverterOptionString.write(value.environmentId, into: &buf)
+        FfiConverterOptionString.write(value.threadId, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentLinkTarget_lift(_ buf: RustBuffer) throws -> FfiAgentLinkTarget {
+    return try FfiConverterTypeFfiAgentLinkTarget.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentLinkTarget_lower(_ value: FfiAgentLinkTarget) -> RustBuffer {
+    return FfiConverterTypeFfiAgentLinkTarget.lower(value)
+}
+
+
+/**
  * One answer button on the approval card.
  */
 public struct FfiApprovalOption: Equatable, Hashable {
@@ -8289,6 +8636,87 @@ public func FfiConverterTypeFfiLinkedDiscovery_lift(_ buf: RustBuffer) throws ->
 #endif
 public func FfiConverterTypeFfiLinkedDiscovery_lower(_ value: FfiLinkedDiscovery) -> RustBuffer {
     return FfiConverterTypeFfiLinkedDiscovery.lower(value)
+}
+
+
+/**
+ * A conversation Hub confirmed reachable on the task's own usable Station.
+ */
+public struct FfiLiveAgentLink: Equatable, Hashable {
+    public var taskId: Int64
+    /**
+     * `None` for a child thread Hub knows only by its attempt.
+     */
+    public var agentId: Int64?
+    public var role: FfiAgentLinkRole?
+    /**
+     * The task's Station, which is also the conversation's environment.
+     */
+    public var environmentId: String
+    public var threadId: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(taskId: Int64, 
+        /**
+         * `None` for a child thread Hub knows only by its attempt.
+         */agentId: Int64?, role: FfiAgentLinkRole?, 
+        /**
+         * The task's Station, which is also the conversation's environment.
+         */environmentId: String, threadId: String) {
+        self.taskId = taskId
+        self.agentId = agentId
+        self.role = role
+        self.environmentId = environmentId
+        self.threadId = threadId
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiLiveAgentLink: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiLiveAgentLink: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiLiveAgentLink {
+        return
+            try FfiLiveAgentLink(
+                taskId: FfiConverterInt64.read(from: &buf), 
+                agentId: FfiConverterOptionInt64.read(from: &buf), 
+                role: FfiConverterOptionTypeFfiAgentLinkRole.read(from: &buf), 
+                environmentId: FfiConverterString.read(from: &buf), 
+                threadId: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiLiveAgentLink, into buf: inout [UInt8]) {
+        FfiConverterInt64.write(value.taskId, into: &buf)
+        FfiConverterOptionInt64.write(value.agentId, into: &buf)
+        FfiConverterOptionTypeFfiAgentLinkRole.write(value.role, into: &buf)
+        FfiConverterString.write(value.environmentId, into: &buf)
+        FfiConverterString.write(value.threadId, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiLiveAgentLink_lift(_ buf: RustBuffer) throws -> FfiLiveAgentLink {
+    return try FfiConverterTypeFfiLiveAgentLink.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiLiveAgentLink_lower(_ value: FfiLiveAgentLink) -> RustBuffer {
+    return FfiConverterTypeFfiLiveAgentLink.lower(value)
 }
 
 
@@ -16359,6 +16787,629 @@ public func FfiConverterTypeFfiWorktreeSetup_lower(_ value: FfiWorktreeSetup) ->
 
 
 /**
+ * Where a task-agent link stands. Mirrors [`AgentLinkDisposition`], plus the bare-link case.
+ */
+
+public enum FfiAgentLinkDisposition: Equatable, Hashable {
+    
+    /**
+     * Open the conversation on its Station: Hub confirmed it awake, ready and usable just now.
+     */
+    case live(link: FfiLiveAgentLink
+    )
+    /**
+     * Open the history Hub kept in the hosted Tasks history. Never wake the Instance or contact
+     * its Station for it.
+     */
+    case history(history: FfiAgentLinkHistory
+    )
+    /**
+     * Hub refused this caller. Clear what the link showed.
+     */
+    case revoked(revocation: FfiAgentLinkRevocation
+    )
+    /**
+     * The link names no task: open it as an ordinary thread link. Hub was not asked.
+     */
+    case notTaskAgent
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiAgentLinkDisposition: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiAgentLinkDisposition: FfiConverterRustBuffer {
+    typealias SwiftType = FfiAgentLinkDisposition
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiAgentLinkDisposition {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .live(link: try FfiConverterTypeFfiLiveAgentLink.read(from: &buf)
+        )
+        
+        case 2: return .history(history: try FfiConverterTypeFfiAgentLinkHistory.read(from: &buf)
+        )
+        
+        case 3: return .revoked(revocation: try FfiConverterTypeFfiAgentLinkRevocation.read(from: &buf)
+        )
+        
+        case 4: return .notTaskAgent
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiAgentLinkDisposition, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .live(link):
+            writeInt(&buf, Int32(1))
+            FfiConverterTypeFfiLiveAgentLink.write(link, into: &buf)
+            
+        
+        case let .history(history):
+            writeInt(&buf, Int32(2))
+            FfiConverterTypeFfiAgentLinkHistory.write(history, into: &buf)
+            
+        
+        case let .revoked(revocation):
+            writeInt(&buf, Int32(3))
+            FfiConverterTypeFfiAgentLinkRevocation.write(revocation, into: &buf)
+            
+        
+        case .notTaskAgent:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentLinkDisposition_lift(_ buf: RustBuffer) throws -> FfiAgentLinkDisposition {
+    return try FfiConverterTypeFfiAgentLinkDisposition.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentLinkDisposition_lower(_ value: FfiAgentLinkDisposition) -> RustBuffer {
+    return FfiConverterTypeFfiAgentLinkDisposition.lower(value)
+}
+
+
+
+/**
+ * A link that could not be resolved. Mirrors [`AgentLinkErrorKind`]; none of these mean the link
+ * is revoked, and none allow a wake, a cached environment or a Station call in its place.
+ */
+public 
+enum FfiAgentLinkError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
+
+    
+    
+    /**
+     * No answer, a timeout, or a 5xx or other unexpected status. Retryable.
+     */
+    case Transport(message: String
+    )
+    /**
+     * Hub answered something this contract does not describe.
+     */
+    case InvalidResponse(message: String
+    )
+    /**
+     * Hub does not know the task, or the conversation or agent is not part of it.
+     */
+    case NotFound(message: String
+    )
+    /**
+     * 409 `extension.disabled`: the Tasks extension is off.
+     */
+    case Unavailable(message: String
+    )
+    /**
+     * The link names neither an agent nor a conversation, or parts that do not belong together.
+     */
+    case InvalidTarget(message: String
+    )
+
+    
+
+    
+
+    
+    public var errorDescription: String? {
+        String(reflecting: self)
+    }
+    
+}
+
+#if compiler(>=6)
+extension FfiAgentLinkError: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiAgentLinkError: FfiConverterRustBuffer {
+    typealias SwiftType = FfiAgentLinkError
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiAgentLinkError {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+        
+
+        
+        case 1: return .Transport(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 2: return .InvalidResponse(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 3: return .NotFound(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 4: return .Unavailable(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 5: return .InvalidTarget(
+            message: try FfiConverterString.read(from: &buf)
+            )
+
+         default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiAgentLinkError, into buf: inout [UInt8]) {
+        switch value {
+
+        
+
+        
+        
+        case let .Transport(message):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .InvalidResponse(message):
+            writeInt(&buf, Int32(2))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .NotFound(message):
+            writeInt(&buf, Int32(3))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .Unavailable(message):
+            writeInt(&buf, Int32(4))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .InvalidTarget(message):
+            writeInt(&buf, Int32(5))
+            FfiConverterString.write(message, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentLinkError_lift(_ buf: RustBuffer) throws -> FfiAgentLinkError {
+    return try FfiConverterTypeFfiAgentLinkError.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentLinkError_lower(_ value: FfiAgentLinkError) -> RustBuffer {
+    return FfiConverterTypeFfiAgentLinkError.lower(value)
+}
+
+
+/**
+ * Why the link opens history and not the Station. Mirrors [`AgentLinkHistoryReason`].
+ */
+
+public enum FfiAgentLinkHistoryReason: Equatable, Hashable {
+    
+    /**
+     * The task never started, so it has no Instance.
+     */
+    case notStarted
+    /**
+     * The Instance is asleep.
+     */
+    case asleep
+    /**
+     * The Instance was removed, or the task is done without one.
+     */
+    case gone
+    /**
+     * Hub did not confirm the Instance awake, set up and serving a usable Station.
+     */
+    case notReady
+    /**
+     * The conversation lives on an environment the task's Station no longer is.
+     */
+    case staleEnvironment
+    /**
+     * The agent has no conversation Hub can link.
+     */
+    case noConversation
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiAgentLinkHistoryReason: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiAgentLinkHistoryReason: FfiConverterRustBuffer {
+    typealias SwiftType = FfiAgentLinkHistoryReason
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiAgentLinkHistoryReason {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .notStarted
+        
+        case 2: return .asleep
+        
+        case 3: return .gone
+        
+        case 4: return .notReady
+        
+        case 5: return .staleEnvironment
+        
+        case 6: return .noConversation
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiAgentLinkHistoryReason, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .notStarted:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .asleep:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .gone:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .notReady:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .staleEnvironment:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .noConversation:
+            writeInt(&buf, Int32(6))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentLinkHistoryReason_lift(_ buf: RustBuffer) throws -> FfiAgentLinkHistoryReason {
+    return try FfiConverterTypeFfiAgentLinkHistoryReason.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentLinkHistoryReason_lower(_ value: FfiAgentLinkHistoryReason) -> RustBuffer {
+    return FfiConverterTypeFfiAgentLinkHistoryReason.lower(value)
+}
+
+
+
+/**
+ * The availability of a kept conversation. Mirrors [`AgentLinkHistoryState`].
+ */
+
+public enum FfiAgentLinkHistoryState: Equatable, Hashable {
+    
+    /**
+     * The capture is complete.
+     */
+    case available
+    /**
+     * The capture is partial; `detail` says why.
+     */
+    case incomplete
+    /**
+     * No export was stored, or Hub sent a state this version does not name.
+     */
+    case unavailable
+    /**
+     * `task:archive` deleted the task's history.
+     */
+    case archived
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiAgentLinkHistoryState: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiAgentLinkHistoryState: FfiConverterRustBuffer {
+    typealias SwiftType = FfiAgentLinkHistoryState
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiAgentLinkHistoryState {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .available
+        
+        case 2: return .incomplete
+        
+        case 3: return .unavailable
+        
+        case 4: return .archived
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiAgentLinkHistoryState, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .available:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .incomplete:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .unavailable:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .archived:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentLinkHistoryState_lift(_ buf: RustBuffer) throws -> FfiAgentLinkHistoryState {
+    return try FfiConverterTypeFfiAgentLinkHistoryState.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentLinkHistoryState_lower(_ value: FfiAgentLinkHistoryState) -> RustBuffer {
+    return FfiConverterTypeFfiAgentLinkHistoryState.lower(value)
+}
+
+
+
+/**
+ * How Hub refused the caller. Mirrors [`AgentLinkRevocationReason`].
+ */
+
+public enum FfiAgentLinkRevocationReason: Equatable, Hashable {
+    
+    /**
+     * 401: the caller is not authenticated.
+     */
+    case unauthenticated
+    /**
+     * 403 `peer.identity_unknown`: this device is not an active Orbit Node.
+     */
+    case notANode
+    /**
+     * 403 `node_access.required`: the access edge is missing or revoked.
+     */
+    case accessRequired
+    /**
+     * Another 403.
+     */
+    case forbidden
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiAgentLinkRevocationReason: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiAgentLinkRevocationReason: FfiConverterRustBuffer {
+    typealias SwiftType = FfiAgentLinkRevocationReason
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiAgentLinkRevocationReason {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .unauthenticated
+        
+        case 2: return .notANode
+        
+        case 3: return .accessRequired
+        
+        case 4: return .forbidden
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiAgentLinkRevocationReason, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .unauthenticated:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .notANode:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .accessRequired:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .forbidden:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentLinkRevocationReason_lift(_ buf: RustBuffer) throws -> FfiAgentLinkRevocationReason {
+    return try FfiConverterTypeFfiAgentLinkRevocationReason.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentLinkRevocationReason_lower(_ value: FfiAgentLinkRevocationReason) -> RustBuffer {
+    return FfiConverterTypeFfiAgentLinkRevocationReason.lower(value)
+}
+
+
+
+/**
+ * The role of a task agent, as Hub records it.
+ */
+
+public enum FfiAgentLinkRole: Equatable, Hashable {
+    
+    case implementer
+    case reviewer
+    /**
+     * A role this version does not name.
+     */
+    case unknown
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiAgentLinkRole: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiAgentLinkRole: FfiConverterRustBuffer {
+    typealias SwiftType = FfiAgentLinkRole
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiAgentLinkRole {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .implementer
+        
+        case 2: return .reviewer
+        
+        case 3: return .unknown
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiAgentLinkRole, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .implementer:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .reviewer:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .unknown:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentLinkRole_lift(_ buf: RustBuffer) throws -> FfiAgentLinkRole {
+    return try FfiConverterTypeFfiAgentLinkRole.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAgentLinkRole_lower(_ value: FfiAgentLinkRole) -> RustBuffer {
+    return FfiConverterTypeFfiAgentLinkRole.lower(value)
+}
+
+
+
+/**
  * Light or dark theme appearance (mirrors [`conn_theme::Appearance`]).
  */
 
@@ -22997,6 +24048,30 @@ fileprivate struct FfiConverterOptionTypeOfflineReader: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiAgentLinkConversation: FfiConverterRustBuffer {
+    typealias SwiftType = FfiAgentLinkConversation?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiAgentLinkConversation.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiAgentLinkConversation.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiBriefProposal: FfiConverterRustBuffer {
     typealias SwiftType = FfiBriefProposal?
 
@@ -23757,6 +24832,30 @@ fileprivate struct FfiConverterOptionTypeFfiWorktreeSetup: FfiConverterRustBuffe
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeFfiWorktreeSetup.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeFfiAgentLinkRole: FfiConverterRustBuffer {
+    typealias SwiftType = FfiAgentLinkRole?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiAgentLinkRole.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiAgentLinkRole.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -26414,6 +27513,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_offlinereader_outline() != 61849) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_orbitcore_resolve_agent_link() != 29930) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_bound_profile() != 29553) {

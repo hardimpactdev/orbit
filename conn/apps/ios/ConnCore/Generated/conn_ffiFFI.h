@@ -935,6 +935,11 @@ void uniffi_conn_ffi_fn_free_orbitcore(uint64_t handle, RustCallStatus *_Nonnull
 uint64_t uniffi_conn_ffi_fn_constructor_orbitcore_new(RustBuffer gateway_url, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_RESOLVE_AGENT_LINK
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_RESOLVE_AGENT_LINK
+uint64_t uniffi_conn_ffi_fn_method_orbitcore_resolve_agent_link(uint64_t ptr, RustBuffer target
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_BOUND_PROFILE
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_BOUND_PROFILE
 uint64_t uniffi_conn_ffi_fn_method_orbitcore_bound_profile(uint64_t ptr
@@ -2366,6 +2371,12 @@ uint16_t uniffi_conn_ffi_checksum_method_offlinereader_image_bytes(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_OFFLINEREADER_OUTLINE
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_OFFLINEREADER_OUTLINE
 uint16_t uniffi_conn_ffi_checksum_method_offlinereader_outline(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_RESOLVE_AGENT_LINK
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_RESOLVE_AGENT_LINK
+uint16_t uniffi_conn_ffi_checksum_method_orbitcore_resolve_agent_link(void
     
 );
 #endif
