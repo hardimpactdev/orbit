@@ -1,0 +1,88 @@
+sequenceDiagram
+  %% command: annotation:create
+  %% kind: annotation.hub
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=policy tone=blue
+  %% lane D icon=database pill=records tone=purple
+  participant C as HTTP<br/>calling node
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>annotations · tombstones · requests
+  C->>G: Accept, list, claim, reassign or remove<br/>/api/v1/annotations[/{annotation}[/claim · /reassign]]
+  %%> Requests:
+  %%> - `POST /annotations` (`annotation:create`): one capture for an owner thread, with `target` (the `resolve-target` lookup) and an optional `Idempotency-Key`
+  %%> - `GET /annotations?environment_id&thread_id` (`annotation:list`): the owner thread's annotations, optionally by `project_id` and `status`
+  %%> - `POST /annotations/{annotation}/claim` (`annotation:claim`): claim a `todo` annotation for `claimant_thread_id`
+  %%> - `POST /annotations/{annotation}/reassign` (`annotation:reassign`): move it to the thread `to` names at `expected_revision`
+  %%> - `DELETE /annotations/{annotation}?environment_id&thread_id` (`annotation:delete`): remove it and keep its tombstone
+  %%> - HTTP only; the owner is `(environment_id, thread_id)`, because a thread id is unique only within its environment
+  Note over G: Check the body and the environments<br/>owner · capture · reassignment target
+  %%> Requirements:
+  %%> - a registered WireGuard peer with a grant to at least one node (`403 peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`)
+  %%> - a strictly typed body or query; an unknown field or a raw `target_project_id` is refused, and no refusal repeats what was sent (`422 validation.failed`)
+  %%> - each named environment (the owner's, a capture's other environment, a reassignment's new one) is registered by an Instance or a host Node, else `404 not_found` whoever asks
+  %%> - the caller is each environment's serving node or holds a direct grant to it, else `403 node_access.required`; Gateway authority alone does not reach it
+  alt POST: accept a capture
+    G->>D: Resolve the target again<br/>resolve-target rules · Project and Instance access
+    %%> What it does:
+    %%> - the lookup and its access checks run in the intake's transaction; the client never chooses the destination
+    alt the target does not resolve for the caller
+      G--xC: 409 annotation.target_unavailable<br/>details.outcome only
+      %%> Errors:
+      %%> - `details.outcome` is `unresolved`, `ambiguous`, `stale` or `unauthorized`, with no Project or Instance ID; nothing is written and no number is used
+    else resolved
+      G->>D: Check the request key and the capture<br/>annotation_requests · annotations · annotation_tombstones
+      %%> What it does:
+      %%> - the same `Idempotency-Key` (per calling node) with another request: `409 annotation.idempotency_conflict`
+      %%> - the same `(capture environment, capture_id)` with other content: `409 annotation.capture_conflict`
+      %%> - the same capture held by another thread now: `409 annotation.capture_moved`, naming nothing
+      %%> - the same capture removed before: `409 annotation.capture_removed`; a removed capture never comes back
+      alt the owner thread holds the same capture
+        G-->>C: 200 OK replay<br/>the annotation as it is now · meta.replayed
+      else new
+        G->>D: Number, insert and store the key in one transaction<br/>annotation_project_sequences · annotations · annotation_requests
+        %%> What it does:
+        %%> - allocates the Project's next number, which is never used again
+        %%> - `attempt_id` binds only while its Tasks conversation row exists and Tasks is enabled; a missing row is no binding
+        G-->>C: 201 Created<br/>id · number · revision · capture · owner · binding
+      end
+    end
+  else GET: list
+    G->>D: Read the owner thread's rows<br/>owner filter · Project access
+    %%> What it does:
+    %%> - only the named thread's rows are read: a sibling thread's are never counted
+    %%> - rows in a Project the caller no longer reaches are left out; naming one in `project_id` is `403 node_access.required`
+    G-->>C: 200 OK<br/>annotations by Project and number
+  else POST claim
+    G->>D: Claim in one statement<br/>owner · todo → in_progress · revision + 1
+    %%> Requirements:
+    %%> - the owner thread holds the annotation (another thread's is `404 not_found`, as a missing one) and the caller reaches its Project (`403 node_access.required`)
+    alt claimed, or the holder retries
+      G-->>C: 200 OK<br/>status in_progress · claim.thread_id
+    else another thread holds the claim
+      G--xC: 409 annotation.claimed<br/>holder not named
+    else not todo
+      G--xC: 409 annotation.not_claimable<br/>details.status
+    end
+  else POST reassign
+    G->>D: Move at the expected revision in one statement<br/>owner · binding · claim ends
+    %%> Requirements:
+    %%> - access to both environments, the old owner holds it (`404 not_found` otherwise) and the caller reaches its Project
+    %%> What it does:
+    %%> - keeps the capture source, creator, Project, Instance and number; `in_progress` goes back to `todo` and the claim ends
+    alt at expected_revision
+      G-->>C: 200 OK<br/>the annotation as its new owner sees it
+    else changed since
+      G--xC: 409 annotation.revision_conflict<br/>details.current_revision
+    end
+  else DELETE: remove
+    G->>D: Tombstone and delete in one transaction<br/>annotation_tombstones · annotations
+    %%> What it does:
+    %%> - the tombstone keeps the capture's identity, so the capture is never accepted again; a repeat answers `removed: false`
+    %%> - the Project is not checked, so an owner that lost it can still remove its own annotation
+    G-->>C: 200 OK<br/>removed
+  end
+  %%> Never reveals:
+  %%> - another thread's annotation, through a list count, a claim error, a replay or a reassignment conflict
+  %%> Activity:
+  %%> - Activity records the command with the method and the literal path; never the body, comment or capture

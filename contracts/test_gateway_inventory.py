@@ -421,8 +421,8 @@ class RealTree(unittest.TestCase):
         self.assertEqual([p for p in problems if not p.startswith("caller")], [])
         c = inventory["counts"]
         self.assertEqual((c["documented"], c["paths"], c["extension"], c["defined_in_rust"], c["historical"]),
-                         (339, 252, 85, 6, 46))
-        self.assertEqual(c["swamp_exercised"], 339)
+                         (344, 256, 85, 6, 46))
+        self.assertEqual(c["swamp_exercised"], 344)
         gaps = sorted(h["id"] for h in inventory["historical"] if h["gap"])
         # 2D-7 removed Station's thread title upload, the last caller of an unserved id.
         self.assertEqual(gaps, [])
@@ -461,9 +461,13 @@ class RealTree(unittest.TestCase):
                          ["conn-environment-unregister", "operation-cancel"])
         # 8B-1a: annotation:resolve-target has no in-tree client until Commander (8D) and Annotator (8F) call it.
         self.assertEqual(ops["annotation-resolve-target"]["use"]["in_tree"], "none")
+        # 8B-2a: the canonical Hub annotation routes have no in-tree client until Station and the Mac app (8D) call them.
+        for served in ("annotation-create", "annotation-list", "annotation-claim", "annotation-reassign",
+                       "annotation-delete"):
+            self.assertEqual(ops[served]["use"]["in_tree"], "none", served)
         # 6A-4: project:update gained its first in-tree client, conn-orbit's Project icon edit; 4E-2: task:archive,
         # the Desktop tasks panel's Archive task.
-        self.assertEqual(k["no_in_tree_client_ids"], 273)
+        self.assertEqual(k["no_in_tree_client_ids"], 278)
         # Every served id without an in-tree client is still reachable outside the tree, and says so.
         for o in ops.values():
             if o["use"]["in_tree"] == "none":

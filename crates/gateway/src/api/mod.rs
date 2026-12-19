@@ -1,6 +1,7 @@
 //! HTTP API. Each resource family lives in its own module and adds its routes in `routes`.
 
 pub(crate) mod activity;
+pub(crate) mod annotations;
 pub(crate) mod audit;
 pub use orbit_gateway_nodes::api::clusters;
 pub(crate) mod conn;
@@ -37,6 +38,8 @@ pub use orbit_gateway_websockets::api::websockets;
 
 #[cfg(test)]
 mod ai_router_credentials_tests;
+#[cfg(test)]
+mod annotations_tests;
 #[cfg(test)]
 mod conn_client_tests;
 #[cfg(test)]
@@ -131,6 +134,7 @@ pub fn routes(route: &mut Router) {
         .group(|route| {
             let route = &mut Api::new(route, &mut operations, PREFIX);
             activity::routes(route);
+            annotations::routes(route);
             clusters::routes(route);
             realtime::routes(route);
             gateway::routes(route);

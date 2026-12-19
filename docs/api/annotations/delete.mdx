@@ -1,0 +1,36 @@
+---
+title: "annotation:delete"
+sidebarTitle: "annotation:delete"
+openapi: "/openapi.json DELETE /api/v1/annotations/{annotation}"
+description: "Remove a Hub annotation and keep its tombstone."
+---
+
+Removes the owner thread's annotation and keeps a tombstone of its capture in one transaction.
+
+```bash
+curl -s -X DELETE "$GATEWAY/api/v1/annotations/12?environment_id=env-acme-dev&thread_id=thread-1"
+```
+
+```json
+{"data":{"removed":true}}
+```
+
+## Behavior
+
+- **Tombstones**: The number and ID are never used again, and the same capture is never accepted again (`409 annotation.capture_removed` on intake).
+- **Repeats**: Removing it again answers `removed: false`.
+- **Project access**: The Project is not checked, so an owner that lost access to it can still remove its own annotation.
+- **Owner thread**: Every request names its owner thread with `environment_id` and `thread_id`. A thread ID is unique only within its environment. The environment must be registered by an Instance or a host Node, or the answer is `404 not_found` for every caller. The caller must be the environment's serving node or hold a direct grant to it, or the answer is `403 node_access.required`. Gateway authority alone does not reach another node's threads.
+- **Sibling threads**: Only the owner thread's annotations are read or changed. An annotation another thread owns answers exactly as one that does not exist. No list count, claim error, replay or conflict names it.
+- **Activity**: Activity records the command with the method and the literal path. It never keeps the body, the comment or the capture.
+
+This operation is HTTP only. No MCP tool offers it.
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, no node access at all, or no direct access edge to a named environment's serving node. |
+| `404` | `not_found` | No Instance or host Node registers a named environment, whoever asks. |
+| `422` | `validation.failed` | The body or query is malformed, or an unknown field was sent. The error names the field with a fixed rule and never repeats what was sent. |
+| `404` | `not_found` | The owner thread holds no such annotation and never removed it. Another thread's annotation answers the same. |

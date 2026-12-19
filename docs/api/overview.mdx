@@ -265,6 +265,11 @@ HTTP commands and MCP tool calls share the same Activity input rules. Each comma
 | Endpoint | Method & Path | Summary |
 | --- | --- | --- |
 | [`annotation:resolve-target`](/api/annotations/resolve-target) | `POST /api/v1/annotations/resolve-target` | Resolve a captured HTTPS origin to the Project and Instance the caller may annotate. HTTP only. |
+| [`annotation:create`](/api/annotations/create) | `POST /api/v1/annotations` | Accept a capture as a numbered Hub annotation for one thread, with its destination resolved by the Gateway. HTTP only. |
+| [`annotation:list`](/api/annotations/list) | `GET /api/v1/annotations` | List one thread's Hub annotations. HTTP only. |
+| [`annotation:claim`](/api/annotations/claim) | `POST /api/v1/annotations/{annotation}/claim` | Claim a todo Hub annotation for a thread. HTTP only. |
+| [`annotation:reassign`](/api/annotations/reassign) | `POST /api/v1/annotations/{annotation}/reassign` | Move a Hub annotation to another owner thread at an expected revision. HTTP only. |
+| [`annotation:delete`](/api/annotations/delete) | `DELETE /api/v1/annotations/{annotation}` | Remove a Hub annotation and keep its tombstone. HTTP only. |
 
 ### Databases
 

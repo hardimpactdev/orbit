@@ -343,7 +343,12 @@
           {
             "group": "Annotations",
             "pages": [
-              "api/annotations/resolve-target"
+              "api/annotations/resolve-target",
+              "api/annotations/create",
+              "api/annotations/list",
+              "api/annotations/claim",
+              "api/annotations/reassign",
+              "api/annotations/delete"
             ]
           },
           {

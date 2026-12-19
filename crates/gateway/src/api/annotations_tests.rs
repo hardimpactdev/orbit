@@ -1,0 +1,619 @@
+//! `annotation:create`, `annotation:list`, `annotation:claim`, `annotation:reassign` and `annotation:delete` through the
+//! real router: an Instance environment `env-inst` (served by sabre) and a host environment `env-host` (served by nick),
+//! with Project `shop` (on sabre) declaring `shop.example.com` and Project `secret` (on shark) declaring
+//! `secret.example.com`. The operator `mac` holds grants to sabre and nick only; `polar` holds none.
+
+use std::net::{IpAddr, Ipv4Addr};
+
+use axum::http::{Method, StatusCode};
+use chrono::Utc;
+use laravel::Application;
+use serde_json::{Value, json};
+
+use crate::api::tests::{GatewayRequests, record_serving};
+use crate::db::{self, conn as cdb, projects::ProjectTarget};
+
+const MAC: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 20));
+const POLAR: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 44, 0, 21));
+
+async fn send(
+    app: &Application,
+    ip: IpAddr,
+    method: Method,
+    uri: &str,
+    key: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut req = app.request(method, uri).with_ip(ip);
+    if let Some(key) = key {
+        req = req.header("idempotency-key", key);
+    }
+    if let Some(body) = body {
+        req = req.json(&body);
+    }
+    let res = req.await;
+    (
+        res.status(),
+        serde_json::from_str(&res.text()).unwrap_or(Value::Null),
+    )
+}
+
+/// An intake body for `thread` of `env-inst`, captured in `env-inst`.
+fn capture(thread: &str, capture_id: &str, comment: &str, host: &str) -> Value {
+    json!({
+        "environment_id": "env-inst",
+        "thread_id": thread,
+        "capture": {
+            "environment_id": "env-inst",
+            "capture_id": capture_id,
+            "comment": comment,
+            "details": {"url": format!("https://{host}/cart"), "selector": "#pay"},
+        },
+        "target": {"surface": "chrome", "origin": format!("https://{host}")},
+    })
+}
+
+async fn create(app: &Application, key: Option<&str>, body: Value) -> (StatusCode, Value) {
+    send(
+        app,
+        MAC,
+        Method::POST,
+        "/api/v1/annotations",
+        key,
+        Some(body),
+    )
+    .await
+}
+
+async fn list(app: &Application, ip: IpAddr, query: &str) -> (StatusCode, Value) {
+    send(
+        app,
+        ip,
+        Method::GET,
+        &format!("/api/v1/annotations?{query}"),
+        None,
+        None,
+    )
+    .await
+}
+
+async fn claim(app: &Application, id: &Value, body: Value) -> (StatusCode, Value) {
+    send(
+        app,
+        MAC,
+        Method::POST,
+        &format!("/api/v1/annotations/{id}/claim"),
+        None,
+        Some(body),
+    )
+    .await
+}
+
+async fn reassign(app: &Application, id: &Value, body: Value) -> (StatusCode, Value) {
+    send(
+        app,
+        MAC,
+        Method::POST,
+        &format!("/api/v1/annotations/{id}/reassign"),
+        None,
+        Some(body),
+    )
+    .await
+}
+
+async fn remove(app: &Application, id: &Value, thread: &str) -> (StatusCode, Value) {
+    let uri = format!("/api/v1/annotations/{id}?environment_id=env-inst&thread_id={thread}");
+    send(app, MAC, Method::DELETE, &uri, None, None).await
+}
+
+async fn project_id(slug: &str) -> i64 {
+    db::projects::get_project(slug).await.unwrap().unwrap().id
+}
+
+async fn fleet() {
+    record_serving().await;
+    let now = Utc::now();
+    for (node, ip) in [
+        ("sabre", "10.44.0.10"),
+        ("shark", "10.44.0.11"),
+        ("nick", "10.44.0.6"),
+    ] {
+        db::insert_node(node, ip, &[], now).await.unwrap();
+        db::access::set_address(node, Some(ip)).await.unwrap();
+    }
+    for (node, ip) in [("mac", MAC), ("polar", POLAR)] {
+        assert!(
+            db::access::insert_operator_node(node, &ip.to_string(), "macos", now)
+                .await
+                .unwrap()
+        );
+    }
+    for serving in ["sabre", "nick"] {
+        assert!(db::access::add_grant("mac", serving, now).await.unwrap());
+    }
+    let shop = crate::api::tests::instance_on("sabre", "shop", "laravel-app", "active").await;
+    cdb::reserve(shop, "sabre", "10.44.0.10", (3800, 3999), now)
+        .await
+        .unwrap()
+        .unwrap();
+    cdb::set_environment_id(shop, "env-inst", now)
+        .await
+        .unwrap();
+    crate::api::tests::instance_on("shark", "secret", "laravel-app", "active").await;
+    for (slug, domain) in [
+        ("shop", "shop.example.com"),
+        ("secret", "secret.example.com"),
+    ] {
+        db::projects::set_project_targets(
+            project_id(slug).await,
+            ProjectTarget::ExternalDomain,
+            &[domain.to_owned()],
+        )
+        .await
+        .unwrap();
+    }
+    cdb::upsert_node_env(
+        "nick",
+        "env-host",
+        "nick",
+        "http://10.44.0.6:3773",
+        "admin",
+        None,
+        None,
+        now,
+    )
+    .await
+    .unwrap();
+}
+
+async fn count(table: &'static str) -> i64 {
+    let query = match table {
+        "annotations" => "SELECT count(*) FROM annotations",
+        "annotation_tombstones" => "SELECT count(*) FROM annotation_tombstones",
+        _ => "SELECT count(*) FROM annotation_requests",
+    };
+    db::sql(query).unwrap().scalar().await.unwrap().unwrap()
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn intake_resolves_its_target_numbers_and_replays_once(app: Application) {
+    fleet().await;
+    let shop = project_id("shop").await;
+    let registered: Vec<_> = crate::api::catalogue()
+        .iter()
+        .filter(|op| op.name.starts_with("annotation:") && op.name != "annotation:resolve-target")
+        .map(|op| (op.name, op.method.as_str(), op.path.as_str(), op.tool))
+        .collect();
+    assert_eq!(
+        registered,
+        [
+            ("annotation:create", "POST", "/api/v1/annotations", false),
+            ("annotation:list", "GET", "/api/v1/annotations", false),
+            (
+                "annotation:claim",
+                "POST",
+                "/api/v1/annotations/{annotation}/claim",
+                false
+            ),
+            (
+                "annotation:reassign",
+                "POST",
+                "/api/v1/annotations/{annotation}/reassign",
+                false
+            ),
+            (
+                "annotation:delete",
+                "DELETE",
+                "/api/v1/annotations/{annotation}",
+                false
+            ),
+        ]
+    );
+
+    let body = capture("t1", "cap-1", "Pay button overlaps", "shop.example.com");
+    let (status, first) = create(&app, Some("k-1"), body.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{first}");
+    let a = &first["data"];
+    assert_eq!(
+        (a["project_id"].as_i64(), a["instance_id"].clone()),
+        (Some(shop), Value::Null)
+    );
+    assert_eq!(
+        (a["number"].as_i64(), a["revision"].as_i64()),
+        (Some(1), Some(1))
+    );
+    assert_eq!(a["status"], "todo");
+    assert_eq!(
+        a["owner"],
+        json!({"environment_id": "env-inst", "thread_id": "t1"})
+    );
+    assert_eq!(a["created_by"], "mac");
+    assert_eq!(
+        a["capture"],
+        json!({"environment_id": "env-inst", "capture_id": "cap-1", "surface": "chrome",
+               "origin": "https://shop.example.com",
+               "details": {"url": "https://shop.example.com/cart", "selector": "#pay"}})
+    );
+    assert!(a["claim"].is_null());
+
+    // The same key and request, or the same capture under another key, replay the row as it is now.
+    for key in [Some("k-1"), Some("k-2"), None] {
+        let (status, again) = create(&app, key, body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{again}");
+        assert_eq!(again["meta"]["replayed"], true);
+        assert_eq!(again["data"], first["data"]);
+    }
+    // The same key for another request, and the same capture ID with other content, are conflicts.
+    let other = capture("t1", "cap-2", "Another", "shop.example.com");
+    let (status, refused) = create(&app, Some("k-1"), other.clone()).await;
+    assert_eq!(
+        (status, &refused["error"]["code"]),
+        (
+            StatusCode::CONFLICT,
+            &json!("annotation.idempotency_conflict")
+        )
+    );
+    let changed = capture("t1", "cap-1", "Edited", "shop.example.com");
+    let (status, refused) = create(&app, Some("k-3"), changed).await;
+    assert_eq!(
+        (status, &refused["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("annotation.capture_conflict"))
+    );
+
+    // The destination is the resolver's: a raw Project ID is refused, an unreachable or unknown target is refused
+    // with the resolver's outcome alone, and no refusal uses up a number.
+    let mut raw = other.clone();
+    raw["target_project_id"] = json!(shop);
+    let (status, refused) = create(&app, None, raw).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    for (host, outcome) in [
+        ("secret.example.com", "unauthorized"),
+        ("nowhere.example.com", "unresolved"),
+    ] {
+        let (status, refused) = create(&app, None, capture("t1", "cap-9", "x", host)).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+        assert_eq!(refused["error"]["code"], "annotation.target_unavailable");
+        assert_eq!(refused["error"]["details"], json!({"outcome": outcome}));
+        assert!(
+            !refused
+                .to_string()
+                .contains(&project_id("secret").await.to_string())
+        );
+    }
+    let mut stale = other.clone();
+    stale["target"]["expected_target"] = json!({"project_id": shop + 100});
+    let (_, refused) = create(&app, None, stale).await;
+    assert_eq!(refused["error"]["details"], json!({"outcome": "stale"}));
+    let (status, second) = create(&app, Some("k-4"), other).await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    assert_eq!(second["data"]["number"], 2);
+    assert_eq!(
+        (
+            count("annotations").await,
+            count("annotation_requests").await
+        ),
+        (2, 3)
+    );
+
+    // A caller without the environment's access, an unknown environment, and a bad key, refuse before the store.
+    let (status, _) = send(
+        &app,
+        POLAR,
+        Method::POST,
+        "/api/v1/annotations",
+        None,
+        Some(body.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let mut unknown = body.clone();
+    unknown["environment_id"] = json!("env-none");
+    let (status, refused) = create(&app, None, unknown).await;
+    assert_eq!(
+        (status, &refused["error"]["code"]),
+        (StatusCode::NOT_FOUND, &json!("not_found"))
+    );
+    let (status, _) = create(&app, Some("bad key"), body).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn sibling_threads_never_see_each_others_annotations(app: Application) {
+    fleet().await;
+    let (_, mine) = create(
+        &app,
+        None,
+        capture("t1", "cap-1", "One", "shop.example.com"),
+    )
+    .await;
+    create(
+        &app,
+        None,
+        capture("t1", "cap-2", "Two", "shop.example.com"),
+    )
+    .await;
+    let (_, theirs) = create(
+        &app,
+        None,
+        capture("t2", "cap-3", "Three", "shop.example.com"),
+    )
+    .await;
+    let id = &mine["data"]["id"];
+
+    let (status, listed) = list(&app, MAC, "environment_id=env-inst&thread_id=t1").await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let numbers: Vec<_> = listed["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["number"].clone())
+        .collect();
+    assert_eq!(numbers, [json!(1), json!(2)]);
+    let (_, listed) = list(&app, MAC, "environment_id=env-inst&thread_id=t2").await;
+    assert_eq!(listed["data"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["data"][0]["id"], theirs["data"]["id"]);
+    let (_, listed) = list(&app, MAC, "environment_id=env-host&thread_id=t1").await;
+    assert_eq!(listed["data"], json!([]));
+    let (_, listed) = list(
+        &app,
+        MAC,
+        "environment_id=env-inst&thread_id=t1&status=in_progress",
+    )
+    .await;
+    assert_eq!(listed["data"], json!([]));
+
+    // t2 acting on t1's annotation is refused exactly as a missing one, with the same body shape.
+    let owner = json!({"environment_id": "env-inst", "thread_id": "t2"});
+    let (status, sibling) = claim(&app, id, owner.clone()).await;
+    let (missing_status, missing) = claim(&app, &json!(9999), owner.clone()).await;
+    assert_eq!(
+        (status, missing_status),
+        (StatusCode::NOT_FOUND, StatusCode::NOT_FOUND)
+    );
+    assert_eq!(sibling["error"]["code"], missing["error"]["code"]);
+    assert!(sibling["error"].get("details").is_none(), "{sibling}");
+    let mut moving = owner.clone();
+    moving["expected_revision"] = json!(1);
+    moving["to"] = owner.clone();
+    let (status, _) = reassign(&app, id, moving).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = remove(&app, id, "t2").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // Sending t1's capture for t2 names no row: it says only that another thread holds it.
+    let (status, moved) = create(
+        &app,
+        None,
+        capture("t2", "cap-1", "One", "shop.example.com"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{moved}");
+    assert_eq!(moved["error"]["code"], "annotation.capture_moved");
+    assert!(
+        moved.get("data").is_none() && moved["error"].get("details").is_none(),
+        "{moved}"
+    );
+
+    // No environment access, an unknown environment, and a malformed query.
+    let (status, _) = list(&app, POLAR, "environment_id=env-inst&thread_id=t1").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = list(&app, MAC, "environment_id=env-none&thread_id=t1").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    for query in [
+        "thread_id=t1",
+        "environment_id=env-inst&thread_id=t1&status=open",
+        "environment_id=env-inst&thread_id=t1&owner=x",
+    ] {
+        let (status, _) = list(&app, MAC, query).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}");
+    }
+    // A Project the caller no longer reaches drops out of the list and refuses a claim.
+    let secret = project_id("secret").await;
+    db::sql("UPDATE annotations SET project_id = ?1 WHERE id = ?2")
+        .unwrap()
+        .bind(secret)
+        .bind(id.as_i64().unwrap())
+        .statement()
+        .await
+        .unwrap();
+    let (_, listed) = list(&app, MAC, "environment_id=env-inst&thread_id=t1").await;
+    assert_eq!(listed["data"].as_array().unwrap().len(), 1);
+    let (status, refused) = claim(
+        &app,
+        id,
+        json!({"environment_id": "env-inst", "thread_id": "t1"}),
+    )
+    .await;
+    assert_eq!(
+        (status, &refused["error"]["code"]),
+        (StatusCode::FORBIDDEN, &json!("node_access.required"))
+    );
+    let (status, _) = list(
+        &app,
+        MAC,
+        &format!("environment_id=env-inst&thread_id=t1&project_id={secret}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn claim_is_atomic_and_reassignment_is_revision_fenced(app: Application) {
+    fleet().await;
+    let (_, created) = create(
+        &app,
+        None,
+        capture("t1", "cap-1", "One", "shop.example.com"),
+    )
+    .await;
+    let a = created["data"].clone();
+    let id = &a["id"];
+    let owner = json!({"environment_id": "env-inst", "thread_id": "t1"});
+
+    let mut by = owner.clone();
+    by["claimant_thread_id"] = json!("agent-1");
+    let (status, claimed) = claim(&app, id, by.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    assert_eq!(claimed["data"]["status"], "in_progress");
+    assert_eq!(claimed["data"]["claim"]["thread_id"], "agent-1");
+    assert_eq!(claimed["data"]["revision"], 2);
+    // The holder's retry answers unchanged; another claimant learns only that someone holds it.
+    let (status, again) = claim(&app, id, by).await;
+    assert_eq!((status, &again["data"]), (StatusCode::OK, &claimed["data"]));
+    let (status, refused) = claim(&app, id, owner.clone()).await;
+    assert_eq!(
+        (status, &refused["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("annotation.claimed"))
+    );
+    assert!(!refused.to_string().contains("agent-1"), "{refused}");
+
+    // A stale revision moves nothing and answers the current one.
+    let to = json!({"environment_id": "env-host", "thread_id": "h1"});
+    let mut stale = owner.clone();
+    stale["expected_revision"] = json!(1);
+    stale["to"] = to.clone();
+    let (status, refused) = reassign(&app, id, stale).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"]["code"], "annotation.revision_conflict");
+    assert_eq!(refused["error"]["details"]["current_revision"], 2);
+    // An unknown destination environment is refused before anything moves.
+    let mut nowhere = owner.clone();
+    nowhere["expected_revision"] = json!(2);
+    nowhere["to"] = json!({"environment_id": "env-none", "thread_id": "h1"});
+    let (status, _) = reassign(&app, id, nowhere).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let mut current = owner.clone();
+    current["expected_revision"] = json!(2);
+    current["to"] = to.clone();
+    let (status, moved) = reassign(&app, id, current.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    let m = &moved["data"];
+    assert_eq!(m["owner"], to);
+    assert_eq!(
+        (
+            m["status"].clone(),
+            m["claim"].clone(),
+            m["revision"].clone()
+        ),
+        (json!("todo"), Value::Null, json!(3))
+    );
+    for kept in [
+        "id",
+        "project_id",
+        "number",
+        "capture",
+        "created_by",
+        "created_at",
+        "comment",
+    ] {
+        assert_eq!(m[kept], a[kept], "{kept}");
+    }
+    let (_, old) = list(&app, MAC, "environment_id=env-inst&thread_id=t1").await;
+    assert_eq!(old["data"], json!([]));
+    let (_, new) = list(&app, MAC, "environment_id=env-host&thread_id=h1").await;
+    assert_eq!(new["data"][0]["id"], *id);
+    // The old owner's retry no longer finds it.
+    let (status, _) = reassign(&app, id, current).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn removal_keeps_a_tombstone_and_never_reuses_a_number(app: Application) {
+    fleet().await;
+    let body = capture("t1", "cap-1", "One", "shop.example.com");
+    let (_, created) = create(&app, None, body.clone()).await;
+    let id = &created["data"]["id"];
+    for removed in [true, false] {
+        let (status, answer) = remove(&app, id, "t1").await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["data"]["removed"], removed);
+    }
+    assert_eq!(
+        (
+            count("annotations").await,
+            count("annotation_tombstones").await
+        ),
+        (0, 1)
+    );
+    let (status, refused) = create(&app, None, body).await;
+    assert_eq!(
+        (status, &refused["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("annotation.capture_removed"))
+    );
+    let (_, next) = create(
+        &app,
+        None,
+        capture("t1", "cap-2", "Two", "shop.example.com"),
+    )
+    .await;
+    assert_eq!(next["data"]["number"], 2);
+    assert!(next["data"]["id"].as_i64() > id.as_i64());
+    let (status, _) = remove(&app, &json!("nope"), "t1").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn an_attempt_binding_holds_only_while_tasks_has_its_row(app: Application) {
+    fleet().await;
+    let shop = project_id("shop").await;
+    let now = db::ts(Utc::now());
+    for statement in [
+        "INSERT INTO tasks (id, project_id, title, brief, status, created_at, updated_at)
+         VALUES (70, ?1, 't', 'b', 'running', ?2, ?2)",
+        "INSERT INTO task_agents (id, task_id, scope_id, role, scope, provider, model, effort, state, created_at)
+         VALUES (71, 70, 70, 'implementer', 'per_task_group', 'codex', 'm', 'high', 'running', ?2)",
+        "INSERT INTO task_agent_conversations (id, agent_id, environment_id, conversation_id, provider, model, accepted_at)
+         VALUES (72, 71, 'env-inst', 'c', 'codex', 'm', ?2)",
+    ] {
+        db::sql(statement).unwrap().bind(shop).bind(&now).statement().await.unwrap();
+    }
+    let bound = |capture_id: &str, attempt: i64| {
+        let mut body = capture("t1", capture_id, "Bound", "shop.example.com");
+        body["task_id"] = json!(70);
+        body["attempt_id"] = json!(attempt);
+        body
+    };
+
+    // Tasks disabled: no attempt exists, the Task is kept.
+    db::extensions::set("tasks", false).await.unwrap();
+    let (status, off) = create(&app, None, bound("cap-1", 72)).await;
+    assert_eq!(status, StatusCode::CREATED, "{off}");
+    assert_eq!(
+        off["data"]["binding"],
+        json!({"task_id": 70, "attempt_id": null})
+    );
+
+    // Tasks enabled: the existing row binds, a missing row does not.
+    db::extensions::set("tasks", true).await.unwrap();
+    let (_, on) = create(&app, None, bound("cap-2", 72)).await;
+    assert_eq!(
+        on["data"]["binding"],
+        json!({"task_id": 70, "attempt_id": 72})
+    );
+    let (_, missing) = create(&app, None, bound("cap-3", 999)).await;
+    assert_eq!(
+        missing["data"]["binding"],
+        json!({"task_id": 70, "attempt_id": null})
+    );
+
+    // A row that goes away drops the binding on the next read; turning Tasks off hides it too.
+    db::sql("DELETE FROM task_agent_conversations WHERE id = 72")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    let (_, listed) = list(&app, MAC, "environment_id=env-inst&thread_id=t1").await;
+    assert!(
+        listed["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["binding"]["attempt_id"].is_null()),
+        "{listed}"
+    );
+
+    let mut unbound = bound("cap-4", 72);
+    unbound.as_object_mut().unwrap().remove("task_id");
+    let (status, _) = create(&app, None, unbound).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}

@@ -145,6 +145,14 @@ impl Extension for Tasks {
         Box::pin(async { Ok(store::conn_instances().await?) })
     }
 
+    fn annotation_attempt_exists(
+        &self,
+        task_id: Option<i64>,
+        attempt_id: i64,
+    ) -> BoxFuture<'_, HostResult<bool>> {
+        Box::pin(conversations::attempt_exists(task_id, attempt_id))
+    }
+
     fn observe_conn<'a>(
         &'a self,
         observation: &'a orbit_proto::conn::Observation,

@@ -1,0 +1,842 @@
+//! Canonical Hub annotations, held by the Gateway so every device and thread sees one numbered list per Project.
+//!
+//! - `POST /annotations` (`annotation:create`): accepts one capture for an owner thread. Its destination is never
+//!   the client's choice: the request's `target` is resolved again with the `annotation:resolve-target` rules
+//!   ([`resolver::resolve`]), in the same transaction that allocates the Project's next number. An optional
+//!   `Idempotency-Key` replays the same request; the capture's own `(environment_id, capture_id)` replays it across
+//!   keys, and a removed capture is never accepted again.
+//! - `GET /annotations` (`annotation:list`): the annotations one owner thread holds.
+//! - `POST /annotations/{annotation}/claim` (`annotation:claim`): claims a `todo` annotation for a thread.
+//! - `POST /annotations/{annotation}/reassign` (`annotation:reassign`): moves an annotation to another owner thread
+//!   at an expected revision, ending any claim.
+//! - `DELETE /annotations/{annotation}` (`annotation:delete`): removes an annotation and keeps its tombstone.
+//!
+//! Every request names its owner thread, `(environment_id, thread_id)`, and needs the direct access edge to the
+//! environment's serving node ([`access::thread_filing_access`]); the capture's environment and a reassignment's new
+//! environment need it too. Claim and reassignment also need the stored destination Project
+//! ([`access::allows_project`]), and a list leaves out the Projects the caller does not reach. A row another thread
+//! owns answers exactly as a row that does not exist: no count, error, replay or conflict names it.
+
+use axum::{
+    Extension, Json,
+    extract::{Path, Query, rejection::JsonRejection},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+};
+use chrono::Utc;
+use laravel::container::Inject;
+use orbit_gateway_instances::api::annotations::{self as resolver, Resolution, TargetLookup};
+use orbit_gateway_operations::{NODE_ACCESS_REQUIRED, NOT_FOUND};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+use super::{ApiError, ApiResult, data, idempotency};
+use crate::{
+    AppState,
+    access::{self, Caller, EnvironmentAccess},
+    db::{
+        self,
+        annotations::{
+            self as adb, Annotation, Attempts, Binding, Capture, Filter, Intake, NewAnnotation,
+            Owner, Reassign, Removal, RequestKey, Status, Transition,
+        },
+    },
+};
+
+pub const CREATE: &str = "annotation:create";
+pub const LIST: &str = "annotation:list";
+pub const CLAIM: &str = "annotation:claim";
+pub const REASSIGN: &str = "annotation:reassign";
+pub const DELETE: &str = "annotation:delete";
+
+pub fn routes(route: &mut super::Api<'_>) {
+    route.post(CREATE, "/annotations", create);
+    route.http_only(CREATE);
+    route.get(LIST, "/annotations", list);
+    route.http_only(LIST);
+    route.post(CLAIM, "/annotations/{annotation}/claim", claim);
+    route.http_only(CLAIM);
+    route.post(REASSIGN, "/annotations/{annotation}/reassign", reassign);
+    route.http_only(REASSIGN);
+    route.delete(DELETE, "/annotations/{annotation}", delete);
+    route.http_only(DELETE);
+}
+
+/// The longest environment or thread ID accepted, as for thread filings.
+const ID_MAX: usize = 256;
+/// The longest capture ID accepted.
+const CAPTURE_ID_MAX: usize = 128;
+/// The longest comment accepted, in bytes.
+const COMMENT_MAX: usize = 10_000;
+/// The longest `details` object accepted, in bytes of compact JSON.
+const DETAILS_MAX: usize = 64 * 1024;
+
+const ID_RULE: &str = "must be 1 to 256 characters without control characters";
+const CAPTURE_ID_RULE: &str =
+    "capture.capture_id must be 1 to 128 characters from A-Z a-z 0-9 . _ : -";
+const COMMENT_RULE: &str = "capture.comment must be a string of at most 10000 bytes";
+const DETAILS_RULE: &str = "capture.details must be a JSON object of at most 65536 bytes when sent";
+const CAPTURE_RULE: &str =
+    "capture must be an object with only environment_id, capture_id, comment and details";
+const TARGET_RULE: &str = "target must be an object";
+const ID_FIELD_RULE: &str = "must be a positive integer when sent";
+const ATTEMPT_RULE: &str = "attempt_id needs task_id";
+const BODY_RULE: &str =
+    "only environment_id, thread_id, capture, target, task_id and attempt_id may be sent";
+const OBJECT_RULE: &str = "the body must be a JSON object";
+
+/// A display binding's attempt exists only while the Tasks extension is enabled and holds its conversation row.
+struct TaskAttempts {
+    tasks: Option<&'static dyn orbit_extension::Extension>,
+}
+
+impl TaskAttempts {
+    async fn current() -> ApiResult<Self> {
+        let tasks = if db::extensions::is_enabled("tasks").await? {
+            crate::extensions::registry().find("tasks")
+        } else {
+            None
+        };
+        Ok(Self { tasks })
+    }
+}
+
+impl Attempts for TaskAttempts {
+    async fn exists(&self, task_id: Option<i64>, attempt_id: i64) -> db::Result<bool> {
+        let Some(tasks) = self.tasks else {
+            return Ok(false);
+        };
+        tasks
+            .annotation_attempt_exists(task_id, attempt_id)
+            .await
+            .map_err(|_| laravel::Error::msg("could not read the annotation's attempt"))
+    }
+}
+
+fn valid_id(value: &str) -> bool {
+    !value.is_empty() && value.chars().count() <= ID_MAX && !value.chars().any(char::is_control)
+}
+
+fn valid_capture_id(value: &str) -> bool {
+    (1..=CAPTURE_ID_MAX).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+/// An owner thread from two request fields, or the refusals.
+fn owner(
+    environment: Option<&str>,
+    thread: Option<&str>,
+    fields: (&'static str, &'static str),
+    errors: &mut Vec<(&'static str, &'static str)>,
+) -> Option<Owner> {
+    let environment = environment.filter(|v| valid_id(v));
+    let thread = thread.filter(|v| valid_id(v));
+    if environment.is_none() {
+        errors.push((fields.0, ID_RULE));
+    }
+    if thread.is_none() {
+        errors.push((fields.1, ID_RULE));
+    }
+    Some(Owner {
+        environment_id: environment?.to_owned(),
+        thread_id: thread?.to_owned(),
+    })
+}
+
+fn positive(
+    body: &Map<String, Value>,
+    field: &'static str,
+    errors: &mut Vec<(&'static str, &'static str)>,
+) -> Option<i64> {
+    match body.get(field) {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let id = value.as_i64().filter(|id| *id > 0);
+            if id.is_none() {
+                errors.push((field, ID_FIELD_RULE));
+            }
+            id
+        }
+    }
+}
+
+fn binding(body: &Map<String, Value>, errors: &mut Vec<(&'static str, &'static str)>) -> Binding {
+    let task_id = positive(body, "task_id", errors);
+    let attempt_id = positive(body, "attempt_id", errors);
+    if attempt_id.is_some() && task_id.is_none() && !errors.iter().any(|(f, _)| *f == "task_id") {
+        errors.push(("attempt_id", ATTEMPT_RULE));
+    }
+    Binding {
+        task_id,
+        attempt_id,
+    }
+}
+
+/// A validated intake request, before its target is resolved.
+struct CreateRequest {
+    owner: Owner,
+    capture_environment: String,
+    capture_id: String,
+    comment: String,
+    details: Map<String, Value>,
+    target: TargetLookup,
+    binding: Binding,
+}
+
+const CREATE_FIELDS: &[&str] = &[
+    "environment_id",
+    "thread_id",
+    "capture",
+    "target",
+    "task_id",
+    "attempt_id",
+];
+const CAPTURE_FIELDS: &[&str] = &["environment_id", "capture_id", "comment", "details"];
+
+/// Validates an intake body strictly. Every refusal names its field with a fixed rule and never repeats what was sent.
+fn create_request(
+    body: &Map<String, Value>,
+) -> Result<CreateRequest, Vec<(&'static str, &'static str)>> {
+    let mut errors = Vec::new();
+    if body
+        .keys()
+        .any(|key| !CREATE_FIELDS.contains(&key.as_str()))
+    {
+        errors.push(("body", BODY_RULE));
+    }
+    let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_owned);
+    let owner = owner(
+        body.get("environment_id").and_then(Value::as_str),
+        body.get("thread_id").and_then(Value::as_str),
+        ("environment_id", "thread_id"),
+        &mut errors,
+    );
+    let capture = body.get("capture").and_then(Value::as_object);
+    if capture.is_none_or(|c| c.keys().any(|key| !CAPTURE_FIELDS.contains(&key.as_str()))) {
+        errors.push(("capture", CAPTURE_RULE));
+    }
+    let field = |name| capture.and_then(|c| c.get(name));
+    let capture_environment = text(field("environment_id")).filter(|v| valid_id(v));
+    if capture.is_some() && capture_environment.is_none() {
+        errors.push(("capture.environment_id", ID_RULE));
+    }
+    let capture_id = text(field("capture_id")).filter(|v| valid_capture_id(v));
+    if capture.is_some() && capture_id.is_none() {
+        errors.push(("capture.capture_id", CAPTURE_ID_RULE));
+    }
+    let comment = text(field("comment")).filter(|v| v.len() <= COMMENT_MAX);
+    if capture.is_some() && comment.is_none() {
+        errors.push(("capture.comment", COMMENT_RULE));
+    }
+    let details = match field("details") {
+        None | Some(Value::Null) => Some(Map::new()),
+        Some(Value::Object(details))
+            if Value::Object(details.clone()).to_string().len() <= DETAILS_MAX =>
+        {
+            Some(details.clone())
+        }
+        Some(_) => None,
+    };
+    if details.is_none() {
+        errors.push(("capture.details", DETAILS_RULE));
+    }
+    let target = match body.get("target").and_then(Value::as_object) {
+        Some(target) => match TargetLookup::parse(target) {
+            Ok(target) => Some(target),
+            Err(refused) => {
+                errors.extend(refused.into_iter().map(|(field, rule)| {
+                    let field = match field {
+                        "body" => "target",
+                        "origin" => "target.origin",
+                        "app_bundle_id" => "target.app_bundle_id",
+                        "panel_id" => "target.panel_id",
+                        "surface" => "target.surface",
+                        _ => "target.expected_target",
+                    };
+                    (field, rule)
+                }));
+                None
+            }
+        },
+        None => {
+            errors.push(("target", TARGET_RULE));
+            None
+        }
+    };
+    let binding = binding(body, &mut errors);
+    match (
+        owner,
+        capture_environment,
+        capture_id,
+        comment,
+        details,
+        target,
+    ) {
+        (
+            Some(owner),
+            Some(capture_environment),
+            Some(capture_id),
+            Some(comment),
+            Some(details),
+            Some(target),
+        ) if errors.is_empty() => Ok(CreateRequest {
+            owner,
+            capture_environment,
+            capture_id,
+            comment,
+            details,
+            target,
+            binding,
+        }),
+        _ => Err(errors),
+    }
+}
+
+/// Parses a JSON object body. A JSON rejection's text can quote the body, so the refusal is a fixed rule.
+fn object(body: Result<Json<Value>, JsonRejection>) -> ApiResult<Map<String, Value>> {
+    match body {
+        Ok(Json(Value::Object(body))) => Ok(body),
+        _ => Err(ApiError::validation("body", OBJECT_RULE)),
+    }
+}
+
+/// Refuses unless `caller` reaches `environment`. A missing environment is `404` for every caller.
+async fn require_environment(caller: &Caller, environment: &str) -> ApiResult<()> {
+    match access::thread_filing_access(&caller.node, environment).await? {
+        EnvironmentAccess::Allowed { .. } => Ok(()),
+        EnvironmentAccess::Missing => Err(ApiError::refusal(
+            &NOT_FOUND,
+            format!("Conn environment {environment} not found"),
+        )),
+        EnvironmentAccess::Refused { serving } => Err(ApiError::refusal(
+            &NODE_ACCESS_REQUIRED,
+            "Node access is required.",
+        )
+        .with_details(json!({
+            "consumer_node": {"name": caller.node},
+            "serving_node": {"name": serving},
+        }))),
+    }
+}
+
+/// Refuses unless `caller` reaches the Project of an annotation it owns.
+async fn require_project(state: &AppState, caller: &Caller, project_id: i64) -> ApiResult<()> {
+    if access::allows_project(state, &caller.node, project_id).await? {
+        return Ok(());
+    }
+    Err(ApiError::refusal(
+        &NODE_ACCESS_REQUIRED,
+        format!("Access to Project {project_id} is required."),
+    )
+    .with_details(json!({
+        "consumer_node": {"name": caller.node},
+        "project": {"id": project_id},
+    })))
+}
+
+/// The same answer for an annotation that does not exist and one another thread owns.
+fn not_found(id: &str) -> ApiError {
+    ApiError::refusal(&NOT_FOUND, format!("Annotation {id} not found."))
+}
+
+/// An annotation ID from the path. Anything but a positive integer names no annotation.
+fn annotation_id(raw: &str) -> ApiResult<i64> {
+    raw.parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| not_found(raw))
+}
+
+/// The lookup field names a capture's payload keeps besides `details`.
+const CONTEXT_FIELDS: [&str; 3] = ["origin", "app_bundle_id", "panel_id"];
+
+/// An annotation as the API answers it.
+fn view(a: &Annotation) -> Value {
+    let mut capture = json!({
+        "environment_id": a.capture_environment_id,
+        "capture_id": a.capture_id,
+        "surface": a.surface,
+        "details": a.payload.get("details").cloned().unwrap_or_else(|| json!({})),
+    });
+    for field in CONTEXT_FIELDS {
+        if let Some(value) = a.payload.get(field) {
+            capture[field] = value.clone();
+        }
+    }
+    json!({
+        "id": a.id,
+        "project_id": a.project_id,
+        "instance_id": a.instance_id,
+        "number": a.number,
+        "revision": a.revision,
+        "status": a.status,
+        "comment": a.comment,
+        "summary": a.summary,
+        "question": a.question,
+        "capture": capture,
+        "created_by": a.created_by,
+        "owner": a.owner,
+        "binding": a.binding,
+        "claim": a.claimant_thread_id.as_ref().map(|thread| json!({
+            "thread_id": thread,
+            "claimed_at": a.claimed_at,
+        })),
+        "completed_at": a.completed_at,
+        "created_at": a.created_at,
+        "updated_at": a.updated_at,
+    })
+}
+
+async fn create(
+    state: Inject<AppState>,
+    Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
+    body: Result<Json<Value>, JsonRejection>,
+) -> ApiResult<Response> {
+    let key = idempotency::select_idempotency_key(
+        headers
+            .get_all(idempotency::HEADER)
+            .iter()
+            .map(|value| value.to_str().unwrap_or_default()),
+    )?
+    .map(|key| RequestKey {
+        caller: caller.idempotency_scope.clone(),
+        key: key.to_owned(),
+    });
+    let request = create_request(&object(body)?).map_err(ApiError::validation_errors)?;
+    let intake = super::transaction(async || {
+        require_environment(&caller, &request.owner.environment_id).await?;
+        if request.capture_environment != request.owner.environment_id {
+            require_environment(&caller, &request.capture_environment).await?;
+        }
+        let (project_id, instance_id) =
+            match resolver::resolve(&state, &caller, &request.target).await? {
+                Resolution::Resolved {
+                    project_id,
+                    instance_id,
+                } => (project_id, instance_id),
+                refused => {
+                    return Err(ApiError::conflict(
+                        "annotation.target_unavailable",
+                        "The capture's target does not resolve to a destination the caller may annotate.",
+                    )
+                    .with_details(json!({"outcome": refused.outcome()})));
+                }
+            };
+        let (context, value) = request.target.context();
+        let mut payload = Map::new();
+        payload.insert(context.to_owned(), Value::String(value));
+        payload.insert("details".to_owned(), Value::Object(request.details.clone()));
+        let new = NewAnnotation {
+            capture: Capture {
+                environment_id: request.capture_environment.clone(),
+                capture_id: request.capture_id.clone(),
+                surface: request.target.surface().to_owned(),
+                comment: request.comment.clone(),
+                payload,
+            },
+            created_by: caller.node.clone(),
+            owner: request.owner.clone(),
+            project_id,
+            instance_id,
+            binding: request.binding,
+        };
+        let attempts = TaskAttempts::current().await?;
+        Ok(adb::intake(&new, key.as_ref(), &attempts, Utc::now()).await?)
+    })
+    .await?;
+    Ok(match intake {
+        Intake::Created(a) => (StatusCode::CREATED, data(view(&a))).into_response(),
+        Intake::Replayed(a) => {
+            Json(json!({"data": view(&a), "meta": {"replayed": true}})).into_response()
+        }
+        Intake::Moved => {
+            return Err(ApiError::conflict(
+                "annotation.capture_moved",
+                "This capture was accepted before and another thread holds it now.",
+            ));
+        }
+        Intake::Removed => {
+            return Err(ApiError::conflict(
+                "annotation.capture_removed",
+                "This capture was accepted and removed since; it is not accepted again.",
+            ));
+        }
+        Intake::KeyConflict => {
+            return Err(ApiError::conflict(
+                "annotation.idempotency_conflict",
+                "This Idempotency-Key was used for another annotation request.",
+            ));
+        }
+        Intake::CaptureConflict => {
+            return Err(ApiError::conflict(
+                "annotation.capture_conflict",
+                "This capture ID was used before for other content.",
+            ));
+        }
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListQuery {
+    environment_id: Option<String>,
+    thread_id: Option<String>,
+    project_id: Option<String>,
+    status: Option<String>,
+}
+
+const STATUS_RULE: &str = "status must be todo, in_progress or done";
+const PROJECT_RULE: &str = "project_id must be a positive integer";
+
+async fn list(
+    state: Inject<AppState>,
+    Extension(caller): Extension<Caller>,
+    query: Result<Query<ListQuery>, axum::extract::rejection::QueryRejection>,
+) -> ApiResult {
+    let Ok(Query(query)) = query else {
+        return Err(ApiError::validation(
+            "query",
+            "only environment_id, thread_id, project_id and status may be sent",
+        ));
+    };
+    let mut errors = Vec::new();
+    let owner = owner(
+        query.environment_id.as_deref(),
+        query.thread_id.as_deref(),
+        ("environment_id", "thread_id"),
+        &mut errors,
+    );
+    let project_id = match query.project_id.as_deref() {
+        None => None,
+        Some(raw) => {
+            let id = raw.parse::<i64>().ok().filter(|id| *id > 0);
+            if id.is_none() {
+                errors.push(("project_id", PROJECT_RULE));
+            }
+            id
+        }
+    };
+    let status = match query.status.as_deref() {
+        None => None,
+        Some("todo") => Some(Status::Todo),
+        Some("in_progress") => Some(Status::InProgress),
+        Some("done") => Some(Status::Done),
+        Some(_) => {
+            errors.push(("status", STATUS_RULE));
+            None
+        }
+    };
+    let owner = match owner {
+        Some(owner) if errors.is_empty() => owner,
+        _ => return Err(ApiError::validation_errors(errors)),
+    };
+    let annotations = super::transaction(async || {
+        require_environment(&caller, &owner.environment_id).await?;
+        if let Some(project_id) = project_id {
+            require_project(&state, &caller, project_id).await?;
+        }
+        let attempts = TaskAttempts::current().await?;
+        let rows = adb::list(&owner, Filter { project_id, status }, &attempts).await?;
+        // Rows in a Project the caller no longer reaches are left out, not counted.
+        let mut reached = std::collections::BTreeMap::new();
+        let mut shown = Vec::with_capacity(rows.len());
+        for row in rows {
+            let allowed = match reached.get(&row.project_id) {
+                Some(allowed) => *allowed,
+                None => {
+                    let allowed =
+                        access::allows_project(&state, &caller.node, row.project_id).await?;
+                    reached.insert(row.project_id, allowed);
+                    allowed
+                }
+            };
+            if allowed {
+                shown.push(view(&row));
+            }
+        }
+        Ok(shown)
+    })
+    .await?;
+    Ok(data(annotations))
+}
+
+/// The owner thread a claim, reassignment or removal acts for.
+fn owner_fields(
+    body: &Map<String, Value>,
+    errors: &mut Vec<(&'static str, &'static str)>,
+) -> Option<Owner> {
+    owner(
+        body.get("environment_id").and_then(Value::as_str),
+        body.get("thread_id").and_then(Value::as_str),
+        ("environment_id", "thread_id"),
+        errors,
+    )
+}
+
+/// The owned annotation `id` with its Project reached, or the refusal. Another thread's row is `404`.
+async fn owned(
+    state: &AppState,
+    caller: &Caller,
+    raw: &str,
+    id: i64,
+    owner: &Owner,
+    attempts: &TaskAttempts,
+) -> ApiResult<Annotation> {
+    let Some(annotation) = adb::get(id, owner, attempts).await? else {
+        return Err(not_found(raw));
+    };
+    require_project(state, caller, annotation.project_id).await?;
+    Ok(annotation)
+}
+
+const CLAIM_FIELDS: &[&str] = &["environment_id", "thread_id", "claimant_thread_id"];
+
+async fn claim(
+    state: Inject<AppState>,
+    Extension(caller): Extension<Caller>,
+    Path(raw): Path<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> ApiResult {
+    let body = object(body)?;
+    let mut errors = Vec::new();
+    if body.keys().any(|key| !CLAIM_FIELDS.contains(&key.as_str())) {
+        errors.push((
+            "body",
+            "only environment_id, thread_id and claimant_thread_id may be sent",
+        ));
+    }
+    let owner = owner_fields(&body, &mut errors);
+    let claimant = match body.get("claimant_thread_id") {
+        None | Some(Value::Null) => owner.as_ref().map(|o| o.thread_id.clone()),
+        Some(value) => {
+            let claimant = value.as_str().filter(|v| valid_id(v)).map(str::to_owned);
+            if claimant.is_none() {
+                errors.push(("claimant_thread_id", ID_RULE));
+            }
+            claimant
+        }
+    };
+    let (owner, claimant) = match (owner, claimant) {
+        (Some(owner), Some(claimant)) if errors.is_empty() => (owner, claimant),
+        _ => return Err(ApiError::validation_errors(errors)),
+    };
+    let id = annotation_id(&raw)?;
+    let claimed = super::transaction(async || {
+        require_environment(&caller, &owner.environment_id).await?;
+        let attempts = TaskAttempts::current().await?;
+        owned(&state, &caller, &raw, id, &owner, &attempts).await?;
+        match adb::claim(id, &owner, &claimant, &attempts, Utc::now()).await? {
+            Transition::Done(a) => Ok(view(&a)),
+            Transition::NotFound => Err(not_found(&raw)),
+            Transition::Conflict(status) => Err(ApiError::conflict(
+                "annotation.not_claimable",
+                format!(
+                    "Annotation {raw} is {}; only a todo annotation is claimed.",
+                    status.as_str()
+                ),
+            )
+            .with_details(json!({"status": status}))),
+            Transition::NotHolder => Err(ApiError::conflict(
+                "annotation.claimed",
+                format!("Another thread holds the claim on annotation {raw}."),
+            )),
+        }
+    })
+    .await?;
+    Ok(data(claimed))
+}
+
+const REASSIGN_FIELDS: &[&str] = &[
+    "environment_id",
+    "thread_id",
+    "expected_revision",
+    "to",
+    "task_id",
+    "attempt_id",
+];
+
+async fn reassign(
+    state: Inject<AppState>,
+    Extension(caller): Extension<Caller>,
+    Path(raw): Path<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> ApiResult {
+    let body = object(body)?;
+    let mut errors = Vec::new();
+    if body
+        .keys()
+        .any(|key| !REASSIGN_FIELDS.contains(&key.as_str()))
+    {
+        errors.push((
+            "body",
+            "only environment_id, thread_id, expected_revision, to, task_id and attempt_id may be sent",
+        ));
+    }
+    let from = owner_fields(&body, &mut errors);
+    let expected = body
+        .get("expected_revision")
+        .and_then(Value::as_i64)
+        .filter(|revision| *revision > 0);
+    if expected.is_none() {
+        errors.push((
+            "expected_revision",
+            "expected_revision must be a positive integer",
+        ));
+    }
+    let to = match body.get("to").and_then(Value::as_object) {
+        Some(to)
+            if to
+                .keys()
+                .all(|key| key == "environment_id" || key == "thread_id") =>
+        {
+            owner(
+                to.get("environment_id").and_then(Value::as_str),
+                to.get("thread_id").and_then(Value::as_str),
+                ("to.environment_id", "to.thread_id"),
+                &mut errors,
+            )
+        }
+        _ => {
+            errors.push((
+                "to",
+                "to must be an object with only environment_id and thread_id",
+            ));
+            None
+        }
+    };
+    let binding = binding(&body, &mut errors);
+    let (from, expected, to) = match (from, expected, to) {
+        (Some(from), Some(expected), Some(to)) if errors.is_empty() => (from, expected, to),
+        _ => return Err(ApiError::validation_errors(errors)),
+    };
+    let id = annotation_id(&raw)?;
+    let moved = super::transaction(async || {
+        require_environment(&caller, &from.environment_id).await?;
+        if to.environment_id != from.environment_id {
+            require_environment(&caller, &to.environment_id).await?;
+        }
+        let attempts = TaskAttempts::current().await?;
+        owned(&state, &caller, &raw, id, &from, &attempts).await?;
+        match adb::reassign(id, &from, expected, &to, binding, &attempts, Utc::now()).await? {
+            Reassign::Reassigned(a) => Ok(view(&a)),
+            Reassign::NotFound => Err(not_found(&raw)),
+            Reassign::Stale(a) => Err(ApiError::conflict(
+                "annotation.revision_conflict",
+                format!("Annotation {raw} changed since revision {expected}."),
+            )
+            .with_details(json!({"current_revision": a.revision}))),
+        }
+    })
+    .await?;
+    Ok(data(moved))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnerQuery {
+    environment_id: Option<String>,
+    thread_id: Option<String>,
+}
+
+async fn delete(
+    Extension(caller): Extension<Caller>,
+    Path(raw): Path<String>,
+    query: Result<Query<OwnerQuery>, axum::extract::rejection::QueryRejection>,
+) -> ApiResult {
+    let Ok(Query(query)) = query else {
+        return Err(ApiError::validation(
+            "query",
+            "only environment_id and thread_id may be sent",
+        ));
+    };
+    let mut errors = Vec::new();
+    let owner = match owner(
+        query.environment_id.as_deref(),
+        query.thread_id.as_deref(),
+        ("environment_id", "thread_id"),
+        &mut errors,
+    ) {
+        Some(owner) if errors.is_empty() => owner,
+        _ => return Err(ApiError::validation_errors(errors)),
+    };
+    let id = annotation_id(&raw)?;
+    let removed = super::transaction(async || {
+        require_environment(&caller, &owner.environment_id).await?;
+        match adb::remove(id, &owner, Utc::now()).await? {
+            Removal::Removed => Ok(true),
+            Removal::AlreadyRemoved => Ok(false),
+            Removal::NotFound => Err(not_found(&raw)),
+        }
+    })
+    .await?;
+    Ok(data(json!({ "removed": removed })))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::create_request;
+
+    #[test]
+    fn the_intake_body_is_strictly_typed() {
+        let parse = |body: serde_json::Value| create_request(body.as_object().unwrap());
+        let base = json!({
+            "environment_id": "env-a", "thread_id": "t-1",
+            "capture": {"environment_id": "env-a", "capture_id": "cap-1", "comment": "Fix", "details": {"x": 1}},
+            "target": {"surface": "chrome", "origin": "https://ludix.test"},
+            "task_id": 3, "attempt_id": 4,
+        });
+        let ok = parse(base.clone()).unwrap();
+        assert_eq!(
+            (ok.owner.thread_id.as_str(), ok.capture_id.as_str()),
+            ("t-1", "cap-1")
+        );
+        assert_eq!(
+            ok.target.context(),
+            ("origin", "https://ludix.test".to_owned())
+        );
+        assert_eq!(
+            (ok.binding.task_id, ok.binding.attempt_id),
+            (Some(3), Some(4))
+        );
+        let field = |patch: &dyn Fn(&mut serde_json::Value), name: &str| {
+            let mut body = base.clone();
+            patch(&mut body);
+            let errors = parse(body.clone()).err().unwrap_or_default();
+            assert!(errors.iter().any(|(f, _)| *f == name), "{body}: {errors:?}");
+        };
+        field(&|b| b["target_project_id"] = json!(3), "body");
+        field(&|b| b["thread_id"] = json!(""), "thread_id");
+        field(&|b| b["environment_id"] = json!("a\nb"), "environment_id");
+        field(
+            &|b| b["capture"]["capture_id"] = json!("a b"),
+            "capture.capture_id",
+        );
+        field(
+            &|b| b["capture"]["comment"] = json!("x".repeat(10_001)),
+            "capture.comment",
+        );
+        field(&|b| b["capture"]["details"] = json!([1]), "capture.details");
+        field(&|b| b["capture"]["project_id"] = json!(1), "capture");
+        field(
+            &|b| b["target"]["origin"] = json!("https://ludix.test/x"),
+            "target.origin",
+        );
+        field(
+            &|b| b["target"]["surface"] = json!("safari"),
+            "target.surface",
+        );
+        field(&|b| b["target"] = json!("x"), "target");
+        field(&|b| b["task_id"] = json!(0), "task_id");
+        field(
+            &|b| {
+                b.as_object_mut().unwrap().remove("task_id");
+            },
+            "attempt_id",
+        );
+    }
+}
