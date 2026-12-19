@@ -5,6 +5,7 @@ use laravel::{
     container::Inject,
     http::{Next, Request, Response, middleware},
 };
+use laravel_database::db::migrations::Migrator;
 use serde_json::{Value, json};
 
 use super::tests::{GatewayRequests, SERVING_NODE, TestState, call, state};
@@ -735,4 +736,227 @@ async fn conn_profile_answers_match_the_shared_contract_fixture(app: Application
         pin_updated_at(&mut answer, expected);
         assert_eq!(answer, case["answer"], "{name}");
     }
+}
+
+/// Stores a profile's settings, document version and section versions as an older Gateway wrote them.
+async fn store_profile(id: i64, settings: Value, version: i64, section_meta: Value) {
+    db::sql(
+        "UPDATE conn_profiles SET settings = ?2, settings_version = ?3, section_meta = ?4 WHERE id = ?1",
+    )
+    .unwrap()
+    .bind(id)
+    .bind(settings.to_string())
+    .bind(version)
+    .bind(section_meta.to_string())
+    .statement()
+    .await
+    .unwrap();
+}
+
+const DROP_BUILTIN_PANELS: &str = "2026_12_19_950000_conn_drop_builtin_panels";
+
+/// Runs the conn extension's `conn_drop_builtin_panels` migration again, as the Gateway runs it when it starts, on the
+/// profiles stored since, and answers the `conn_profiles` rows it changed.
+async fn drop_stored_builtin_panels() -> Vec<i64> {
+    let before = profile_rows().await;
+    db::sql("DELETE FROM migrations WHERE migration = ?1")
+        .unwrap()
+        .bind(DROP_BUILTIN_PANELS)
+        .statement()
+        .await
+        .unwrap();
+    let ran = Migrator {
+        connection: laravel::db::default_connection().unwrap(),
+        migrations: &crate::extensions::registry().migrations(),
+    }
+    .migrate(|_| ())
+    .await
+    .unwrap();
+    assert_eq!(ran, 1, "only the dropped migration runs again");
+    let after = profile_rows().await;
+    after
+        .iter()
+        .filter(|row| !before.contains(row))
+        .map(|row| row.0)
+        .collect()
+}
+
+async fn profile_rows() -> Vec<(i64, String, i64, String, String)> {
+    db::sql("SELECT id, settings, settings_version, section_meta, updated_at FROM conn_profiles ORDER BY id")
+        .unwrap()
+        .select()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r.try_get(0).unwrap(),
+                r.try_get(1).unwrap(),
+                r.try_get(2).unwrap(),
+                r.try_get(3).unwrap(),
+                r.try_get(4).unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// Profiles stored with `driver: "builtin"` panel rows lose those rows once, with a new `panels` and document version
+/// so bound devices refresh. Patches then refuse the rows, keep version conflicts, and accept unrelated edits.
+#[laravel::test(app = crate::app::testing)]
+async fn conn_profiles_lose_stored_builtin_panels_once_and_refuse_them_after(app: Application) {
+    let s = state(&app).await;
+    peer("phone", "10.44.0.12", SERVING_NODE).await;
+    enable(&s).await;
+    let home = create(&s).await;
+    let mut ids = vec![home];
+    for name in ["office", "plain"] {
+        let (status, body) = call(&s, Method::POST, PROFILES, Some(json!({"name": name}))).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        ids.push(body["data"]["id"].as_i64().unwrap());
+    }
+    let (office, plain) = (ids[1], ids[2]);
+    let (status, bound) = as_phone(
+        &app,
+        Method::PUT,
+        "/api/v1/conn/me/profile",
+        Some(json!({"profile_id": home})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{bound}");
+
+    let tasks = json!({"id": "tasks", "driver": "orbit", "name": "Tasks", "orbitProject": "orbit",
+        "url": "https://tasks.example.com/", "custom": {"kept": true}});
+    let appearance = json!({"schema": 1, "mode": "dark", "contrast": 100,
+        "themes": {"dark": {"id": "nord", "source": "builtin"}}});
+    let written =
+        json!({"version": 3, "updated_at": "2026-12-01T00:00:00+00:00", "updated_by": "phone"});
+    store_profile(
+        home,
+        json!({"workspaces": [], "appearance": appearance, "panels": {"schema": 2, "items": [
+            {"id": "files", "driver": "builtin", "enabled": true}, tasks, {"id": "git", "driver": "builtin"}
+        ]}}),
+        5,
+        json!({"panels": written, "appearance": {"version": 1, "updated_at": "2026-12-01T00:00:00+00:00",
+            "updated_by": "phone"}}),
+    )
+    .await;
+    store_profile(
+        office,
+        json!({"workspaces": [], "panels": {"schema": 2, "items": [{"id": "files", "driver": "builtin"}]}}),
+        2,
+        json!({"panels": written}),
+    )
+    .await;
+    let shown = |id: i64| {
+        let s = &s;
+        async move {
+            let (status, body) =
+                call(s, Method::GET, &format!("{PROFILES}/{id}/settings"), None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["data"].clone()
+        }
+    };
+    let plain_before = shown(plain).await;
+
+    assert_eq!(drop_stored_builtin_panels().await, [home, office]);
+
+    let migrated = shown(home).await;
+    assert_eq!(migrated["version"], 6);
+    assert_eq!(
+        migrated["settings"],
+        json!({"workspaces": [], "appearance": appearance, "panels": {"schema": 2, "items": [tasks]}})
+    );
+    let panels = &migrated["sections"]["panels"];
+    assert_eq!(panels["version"], 4);
+    assert!(panels["updated_by"].is_null(), "{panels}");
+    assert_eq!(panels["updated_at"], migrated["updated_at"]);
+    assert_ne!(panels["updated_at"], written["updated_at"]);
+    assert_eq!(migrated["sections"]["appearance"]["version"], 1);
+    assert_eq!(migrated["sections"]["appearance"]["updated_by"], "phone");
+
+    // An all-builtin list is left empty, and the empty list passes the section's checks again.
+    let emptied = shown(office).await;
+    assert_eq!(emptied["version"], 3);
+    assert_eq!(
+        emptied["settings"]["panels"],
+        json!({"schema": 2, "items": []})
+    );
+    assert_eq!(emptied["sections"]["panels"]["version"], 4);
+    assert_eq!(shown(plain).await, plain_before);
+
+    // The node binding stays.
+    let (status, me) = as_phone(&app, Method::GET, "/api/v1/conn/me", None).await;
+    assert_eq!(status, StatusCode::OK, "{me}");
+    assert_eq!(me["data"]["profile"]["id"], home);
+
+    // Running it again changes nothing.
+    assert!(drop_stored_builtin_panels().await.is_empty());
+    assert_eq!(shown(home).await, migrated);
+    assert_eq!(shown(office).await, emptied);
+
+    let path = |id: i64| format!("{PROFILES}/{id}/settings");
+    let (status, resubmitted) = call(
+        &s,
+        Method::PATCH,
+        &path(office),
+        Some(json!({"sections": {"panels": {"version": 4, "value": {"schema": 2, "items": []}}}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resubmitted}");
+
+    // A client that resubmits a builtin row is refused, and nothing is written.
+    let (status, refused) = call(
+        &s,
+        Method::PATCH,
+        &path(home),
+        Some(
+            json!({"sections": {"panels": {"version": 4, "value": {"schema": 2, "items": [
+                {"id": "files", "driver": "builtin"}, tasks
+            ]}}}}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(refused["error"]["code"], "validation.failed");
+    let details = refused["error"]["details"].as_object().unwrap();
+    assert_eq!(
+        details.keys().collect::<Vec<_>>(),
+        ["sections.panels.value.items.0.driver"],
+        "{refused}"
+    );
+    assert_eq!(shown(home).await, migrated);
+
+    // A client that read the panels before the migration retries from the new version.
+    let (status, stale) = call(
+        &s,
+        Method::PATCH,
+        &path(home),
+        Some(json!({"sections": {"panels": {"version": 3, "value": {"schema": 2, "items": []}}}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+    assert_eq!(stale["error"]["code"], "conn.settings_version_conflict");
+    assert_eq!(
+        stale["error"]["details"],
+        json!({"current_version": 6, "sections": {"panels": 4}})
+    );
+    assert_eq!(shown(home).await, migrated);
+
+    // An unrelated edit goes through and leaves the migrated panels as they are.
+    let (status, edited) = as_phone(
+        &app,
+        Method::PATCH,
+        &path(home),
+        Some(json!({"sections": {"workspaces": {"version": 0, "value": [
+            {"id": "w1", "name": "Work", "color": "blue", "icon": null}
+        ]}}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    assert_eq!(edited["data"]["version"], 7);
+    assert_eq!(
+        edited["data"]["settings"]["panels"],
+        migrated["settings"]["panels"]
+    );
+    assert_eq!(edited["data"]["sections"]["panels"]["version"], 4);
 }

@@ -42,6 +42,9 @@ const MAX_DEVICE_BYTES: usize = 64 * 1024;
 const MAX_THREADS: usize = 500;
 const MAX_THREADS_BYTES: usize = 64 * 1024;
 const PANELS_SCHEMA: i64 = 2;
+/// The `driver` of a panel row for one of Conn's former built-in panels. Patches refuse it, and the
+/// `conn_drop_builtin_panels` migration removed the rows profiles stored before.
+const LEGACY_DRIVER: &str = "builtin";
 const MAX_PANELS: usize = 64;
 const MAX_PANEL_TOOLS: usize = 32;
 const MAX_PANELS_BYTES: usize = 128 * 1024;
@@ -561,15 +564,20 @@ fn panel(v: &mut Validator, path: &str, value: &Value) {
             format!("The {path}.id field must be 1 to 64 lowercase letters, digits and hyphens."),
         );
     }
-    let driver = v.required_in(path, item, "driver", &["builtin", "orbit"]);
-    let Some(driver) = driver else {
+    if item.get("driver").and_then(Value::as_str) == Some(LEGACY_DRIVER) {
+        let dp = format!("{path}.driver");
+        v.fail(
+            &dp,
+            format!(
+                "The {dp} field must be orbit. Conn no longer ships built-in panels, so remove the builtin row."
+            ),
+        );
         return;
-    };
-    if driver == "orbit" {
-        v.required_string(path, item, "name", usize::MAX);
-    } else if let Some(name) = item.get("name") {
-        v.string(&format!("{path}.name"), name, usize::MAX);
     }
+    if v.required_in(path, item, "driver", &["orbit"]).is_none() {
+        return;
+    }
+    v.required_string(path, item, "name", usize::MAX);
     if let Some(icon) = item.get("icon") {
         v.string(&format!("{path}.icon"), icon, usize::MAX);
     }
@@ -598,26 +606,6 @@ fn panel(v: &mut Validator, path: &str, value: &Value) {
             format!("{path}.settings"),
             "Panel settings must be a JSON object.",
         );
-    }
-    if driver == "builtin" {
-        for field in [
-            "url",
-            "previewUrl",
-            "orbitProject",
-            "orbitProjectId",
-            "platforms",
-            "environmentId",
-            "tools",
-            "dev",
-        ] {
-            if item.contains_key(field) {
-                v.fail(
-                    format!("{path}.{field}"),
-                    format!("The {path}.{field} field must be missing."),
-                );
-            }
-        }
-        return;
     }
     orbit_panel(v, path, item);
 }
@@ -821,8 +809,41 @@ fn is_panel_id(id: &str) -> bool {
     orbit_extension::is_panel_id(id)
 }
 
+/// Removes the panel rows whose `driver` is `builtin` from one stored profile, its `settings` document and its
+/// `section_meta`. When it removes any, the `panels` section moves to its next version at `now`, so devices that hold
+/// the old version refresh it, and the answer is `true`; its writer is null, since no node wrote the change. Every
+/// other row, field and section stays as it was, and a document without such rows is left untouched, so running this
+/// again changes nothing. A row is removed and never read as an Orbit row: it has no URL, Project or grant to keep.
+pub(crate) fn drop_builtin_panels(
+    settings: &mut Map<String, Value>,
+    section_meta: &mut Map<String, Value>,
+    now: &str,
+) -> bool {
+    let Some(items) = settings
+        .get_mut(PANELS)
+        .and_then(|p| p.get_mut("items"))
+        .and_then(Value::as_array_mut)
+    else {
+        return false;
+    };
+    let before = items.len();
+    items.retain(|item| item.get("driver").and_then(Value::as_str) != Some(LEGACY_DRIVER));
+    if items.len() == before {
+        return false;
+    }
+    let read = section_meta
+        .get(PANELS)
+        .and_then(|m| m["version"].as_i64())
+        .unwrap_or(0);
+    section_meta.insert(
+        PANELS.to_owned(),
+        json!({"version": read + 1, "updated_at": now, "updated_by": null}),
+    );
+    true
+}
+
 /// The enabled Orbit panel `panel_id` in a stored settings document, with the Project binding its row holds now. A
-/// built-in panel, a disabled panel, a row without its `orbitProject` slug or with an invalid `orbitProjectId`, and an
+/// non-Orbit row, a disabled panel, a row without its `orbitProject` slug or with an invalid `orbitProjectId`, and an
 /// unknown ID register nothing, so a removed or changed registration fails closed.
 pub(crate) fn registered_orbit_panel(
     settings: &Map<String, Value>,
