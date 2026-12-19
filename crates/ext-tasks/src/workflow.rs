@@ -4012,17 +4012,16 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
                 {
                     continue;
                 }
-                // A check a Gateway restart cut off starts again once; a check that failed, was cancelled or was cut
-                // off by a database restore is flagged as before, and so is a restart that does not start.
-                if reason == AttentionReason::CheckFailed
-                    && group.attention.is_none()
-                    && op.as_ref().is_some_and(|op| {
-                        op.kind == "tasks.check"
-                            && op.status == OperationStatus::Failed
-                            && op.error_code.as_deref() == Some("operation.interrupted")
-                    })
-                    && let Some(pending) = pending_check(task).await?
-                {
+                // A check a Gateway restart cut off starts again once, sending its order again; a check that failed, was
+                // cancelled or was cut off by a database restore is flagged as before, and so is a restart that does not
+                // start. Another hold on the task stays as it is: its own verb resumes the check.
+                let interrupted = reason == AttentionReason::CheckFailed
+                    && op.as_ref().is_some_and(check::interrupted);
+                if interrupted && group.attention.is_some() {
+                    settled.push(task);
+                    continue;
+                }
+                if interrupted && let Some(pending) = pending_check(task).await? {
                     tracing::info!(
                         task,
                         "Restarting a task check the Gateway restart interrupted"
@@ -5488,7 +5487,13 @@ pub(crate) async fn interactive_finish(
                 base_branch: target.base_branch,
             };
             let checked = host
-                .instance_check(plan.instance_id, plan.commit.clone(), None, Some(baseline))
+                .instance_check(
+                    plan.instance_id,
+                    plan.commit.clone(),
+                    None,
+                    Some(baseline),
+                    None,
+                )
                 .await?;
             if checked.exit_code != 0 {
                 return Err(recovery_checkout_refusal(

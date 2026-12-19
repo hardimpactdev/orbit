@@ -459,6 +459,12 @@ fn order_id(kind: &str, step: Option<&str>) -> String {
         .unwrap_or_else(|_| Uuid::new_v4().to_string())
 }
 
+/// The id of the first order of `kind` that Operation `operation` sends with [`send_action`] outside a step scope: the
+/// order a job resumed under another Operation sends again, so the node's journal answers it instead of running it twice.
+pub fn first_order_id(operation: Uuid, kind: &str) -> String {
+    format!("{operation}.{}.0", kind.replace('_', "-"))
+}
+
 /// The id of the order of `kind` the current job sends as its step `step`, taken now: for a job that takes its ids before
 /// it knows which orders it sends, or sends them concurrently. `step` names the order (letters, digits and `-`, not a
 /// number, which [`send_action`]'s count uses), so a resumed job gives each order the id it had before a restart.
@@ -2204,6 +2210,30 @@ mod order_id_tests {
         assert_eq!(run(true).await, resumed);
         // Outside an Operation every order is new.
         assert_ne!(order_id("ping", None), order_id("ping", None));
+    }
+
+    #[tokio::test]
+    async fn the_first_order_id_is_the_first_counted_send_of_its_operation() {
+        let operation = Uuid::new_v4();
+        let (first, second) = STEPS
+            .scope(
+                Steps {
+                    operation,
+                    sent: Mutex::default(),
+                    run: Default::default(),
+                },
+                async {
+                    (
+                        order_id(action::INSTANCE_CHECK, None),
+                        order_id(action::INSTANCE_CHECK, None),
+                    )
+                },
+            )
+            .await;
+        assert_eq!(first, first_order_id(operation, action::INSTANCE_CHECK));
+        assert_eq!(first, format!("{operation}.instance.check.0"));
+        assert_ne!(second, first);
+        assert!(orbit_proto::is_order_id(&first));
     }
 
     #[tokio::test]

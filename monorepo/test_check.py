@@ -1728,6 +1728,49 @@ class TaskCheckProfile(unittest.TestCase):
         self.assertEqual((code, document["failures"]), (2, {"check": 0, "setup": 3}), out)
         self.assertFalse(any(r["result"] == "skipped" for r in document["steps"]))
 
+    def test_a_task_check_run_that_executes_nothing_fails_without_strict(self):
+        # The musl build alone is selected, and deferred: --task-check never passes a run that checked nothing.
+        import contextlib
+        import io
+        import tempfile
+        argv = ["check.py", "run", "--task-check", "--paths", ".github/workflows/conn-server-ci.yml",
+                "--group", "conn-server"]
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()) as out, \
+                patch.object(check, "IS_LINUX", True), patch.object(check, "IS_MAC", False), \
+                patch.object(sys, "argv", [*argv, "--report", f"{directory}/r.json"]):
+            code = check.main()
+            document = json.loads(Path(f"{directory}/r.json").read_text())
+        self.assertEqual((code, document["status"], document["exit_code"]), (2, "setup_failure", 2), out.getvalue())
+        self.assertEqual([(r["step"], r["result"], r.get("reason")) for r in document["steps"]], [
+            ("musl release build", "skipped", check.DEFERRED_REASON), ("executed", "failed", None)])
+        self.assertEqual(document["steps"][-1]["failure"], "setup")
+        self.assertIn("no check step ran", out.getvalue())
+        # Without --task-check the interactive run is unchanged: a skip is no failure.
+        code, out, results = StrictRun.run_steps(self, [check.Step("t", "lint", ".", ["true"], needs="actionlint")],
+                                                 strict=False)
+        self.assertEqual((code, results), (0, [("lint", "skipped")]), out)
+
+    def test_platform_steps_stay_inapplicable_on_a_mac(self):
+        # On a Mac the Linux-only steps keep their platform reason; only what could run here is deferred.
+        with patch.object(check, "IS_LINUX", False), patch.object(check, "IS_MAC", True):
+            steps, _ = check.plan(["conn/apps/server/crates/conn-gateway-api/operations.txt"],
+                                  graphs=GRAPHS, workspace=WORKSPACE)
+        check.task_check_profile(steps)
+        wanted = {"operations against docs/openapi.json", self.GATEWAY_API, "musl release build",
+                  "tools/check.sh --group flows"}
+        steps = [s for s in steps if s.group in ("api-contract", "conn-server") and s.label in wanted]
+        self.assertEqual({s.label for s in steps}, wanted)
+        code, out, document = StrictRun.run_with_report(self, steps)
+        self.assertEqual(code, 0, out)
+        results = {r["step"]: r for r in document["steps"]}
+        self.assertEqual(results["operations against docs/openapi.json"]["result"], "passed")
+        for label in (self.GATEWAY_API, "musl release build"):
+            self.assertEqual((results[label]["result"], results[label]["kind"]), ("inapplicable", "platform"), label)
+            self.assertTrue(results[label]["needs"].startswith("linux"), results[label])
+        self.assertEqual((results["tools/check.sh --group flows"]["result"],
+                          results["tools/check.sh --group flows"]["reason"]), ("skipped", check.DEFERRED_REASON))
+        self.assertIn("1 passed, 2 inapplicable (platform or live), 1 deferred to hosted CI, 0 failed", out)
+
     def test_strict_failures_and_the_zero_executed_guard_hold(self):
         failing = check.Step("orbit", "test", ".", ["sh", "-c", "exit 3"])
         code, out, document = self.strict_run([failing, *self.fake_steps()[1:2]])

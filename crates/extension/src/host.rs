@@ -515,6 +515,8 @@ pub struct OperationFacts {
     pub error: Option<String>,
     /// The failure's machine-readable code, if it failed, such as `instance.vm_limit_reached`.
     pub error_code: Option<String>,
+    /// The input the Operation recorded. An Operation's input never holds a secret.
+    pub input: serde_json::Value,
 }
 
 /// A serialized public result for a successful extension Operation.
@@ -781,13 +783,16 @@ pub trait Host: Transactions {
         &self,
         call: orbit_proto::rpc::TaskTurn,
     ) -> BoxFuture<'_, HostResult<AcceptedTaskTurn>>;
-    /// Runs a candidate check on the node owning an active restricted Instance.
+    /// Runs a candidate check on the node owning an active restricted Instance. With `order_operation`, the order is the
+    /// first `instance.check` that Operation sent, so a node still running it, or that already ran it, answers it from its
+    /// journal instead of checking twice; without it, the current Operation's next order.
     fn instance_check(
         &self,
         instance: i64,
         candidate: orbit_proto::instance_check::Commit,
         command: Option<String>,
         merge_round: Option<orbit_proto::instance_check::MergeRound>,
+        order_operation: Option<Uuid>,
     ) -> BoxFuture<'_, HostResult<orbit_proto::instance_check::Checked>>;
     /// Fetches the pinned default-branch commit into an active restricted Instance from its node.
     fn prepare_task_merge(

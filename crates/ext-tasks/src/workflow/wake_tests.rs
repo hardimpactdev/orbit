@@ -49,6 +49,8 @@ pub(super) struct CheckCall {
     pub(super) candidate: Commit,
     pub(super) command: Option<String>,
     pub(super) merge_round: Option<MergeRound>,
+    /// The Operation whose first order the check sent again, if any.
+    pub(super) order_operation: Option<Uuid>,
 }
 
 /// A Host whose one task instance sleeps or is awake. Each step that needs the task instance refuses while it sleeps.
@@ -278,11 +280,29 @@ impl Fake {
                 status,
                 error: error_code.map(str::to_owned),
                 error_code: error_code.map(str::to_owned),
+                input: Value::Null,
             },
             input: Value::Null,
             job: None,
         });
         id
+    }
+
+    /// Ends Operation `id` as a Gateway restart does: its job stops where it is, and the Operation fails with
+    /// `operation.interrupted`.
+    pub(super) async fn interrupt(&self, id: Uuid) {
+        let job = {
+            let mut runs = self.operations.lock().unwrap();
+            let run = runs.iter_mut().find(|run| run.facts.id == id).unwrap();
+            run.facts.status = OperationStatus::Failed;
+            run.facts.error_code = Some(crate::check::INTERRUPTED.to_owned());
+            run.facts.error = Some("operation.interrupted: the Gateway restarted".to_owned());
+            run.job.take()
+        };
+        if let Some(job) = job {
+            job.abort();
+            let _ = job.await;
+        }
     }
 
     fn find(&self, id: Uuid) -> Option<OperationFacts> {
@@ -625,6 +645,7 @@ impl Host for Fake {
         candidate: Commit,
         command: Option<String>,
         merge_round: Option<MergeRound>,
+        order_operation: Option<Uuid>,
     ) -> BoxFuture<'_, HostResult<Checked>> {
         let entered = self.check_entered.lock().unwrap().clone();
         let gate = self.check_gates.lock().unwrap().pop_front().flatten();
@@ -634,6 +655,7 @@ impl Host for Fake {
             candidate,
             command,
             merge_round,
+            order_operation,
         });
         Box::pin(async move {
             self.awake("instance.check_unavailable")?;
@@ -1108,6 +1130,7 @@ impl Host for Fake {
                 status: OperationStatus::Running,
                 error: None,
                 error_code: None,
+                input: input.clone(),
             };
             self.operations.lock().unwrap().push(Run {
                 facts: facts.clone(),
@@ -1134,6 +1157,7 @@ impl Host for Fake {
                 status: OperationStatus::Running,
                 error: None,
                 error_code: None,
+                input: input.clone(),
             };
             // As the Gateway does, `admit` writes in one transaction that rolls back whole when it refuses.
             if let Err(refusal) = crate::tasks::transaction(admit(facts.id)).await {

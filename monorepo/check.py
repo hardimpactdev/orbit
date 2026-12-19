@@ -459,9 +459,10 @@ def write_report(report: str | None, results: list[dict]) -> int:
     return code
 
 
-def run_steps(steps: list[Step], report: str | None, strict: bool = False) -> int:
+def run_steps(steps: list[Step], report: str | None, strict: bool = False, task_check: bool = False) -> int:
     """`strict` (task checks): a missing tool fails its step, a platform or live step is reported as
-    inapplicable (never as passed), and a run with no step or no executed step fails. The exit code follows
+    inapplicable (never as passed), and a run with no step or no executed step fails. `task_check` (the
+    --task-check profile) also fails a run with no executed step, strict or not. The exit code follows
     the contract above; each result carries `failure` ("check", "setup" or None) and, when its program ran,
     `exit_code`, the program's own status (negative: the signal that ended it)."""
     results = []
@@ -513,14 +514,14 @@ def run_steps(steps: list[Step], report: str | None, strict: bool = False) -> in
         print(f"FAIL  lockfiles changed during the run: {', '.join(changed)}")
         results.append(setup_failure("lockfiles", "unchanged", files=changed))
     failed = [r for r in results if r["result"] == "failed"]
+    passed = sum(r["result"] == "passed" for r in results)
+    if (strict or task_check) and not passed and not failed:
+        print("FAIL  no check step ran: every selected step is inapplicable, skipped or deferred here")
+        results.append(setup_failure("task-check", "executed", message="no check step ran"))
+        failed = [results[-1]]
     if strict:
-        passed = sum(r["result"] == "passed" for r in results)
         inapplicable = sum(r["result"] == "inapplicable" for r in results)
         deferred = sum(r["result"] == "skipped" for r in results)
-        if not passed and not failed:
-            print("FAIL  no check step ran: every selected step is inapplicable or deferred here")
-            results.append(setup_failure("task-check", "executed", message="no check step ran"))
-            failed = [results[-1]]
         checks = sum(r["failure"] == "check" for r in failed)
         print(f"\n{passed} passed, {inapplicable} inapplicable (platform or live), "
               f"{f'{deferred} deferred to hosted CI, ' if deferred else ''}{len(failed)} failed"
@@ -557,9 +558,10 @@ DEFERRED_REASON = "deferred to hosted CI in --task-check mode"
 
 
 def task_check_profile(steps: list[Step]) -> list[Step]:
-    """The task check's selection: TASK_CHECK_DEFERRED steps marked deferred, every other step unchanged."""
+    """The task check's selection: TASK_CHECK_DEFERRED steps marked deferred, every other step unchanged. A step this
+    platform cannot run stays inapplicable with its own reason: there is nothing here to defer."""
     for s in steps:
-        if (s.group, " ".join(s.argv)) in TASK_CHECK_DEFERRED:
+        if (s.group, " ".join(s.argv)) in TASK_CHECK_DEFERRED and not (s.needs and s.kind == "platform"):
             s.deferred = DEFERRED_REASON
     return steps
 
@@ -890,7 +892,7 @@ def plan_and_run(args: argparse.Namespace, report: str | None) -> int:
         return 0
     if args.group:
         steps = [s for s in steps if s.group in args.group]
-    return run_steps(steps, report, args.strict)
+    return run_steps(steps, report, args.strict, getattr(args, "task_check", False))
 
 if __name__ == "__main__":
     sys.exit(main())
