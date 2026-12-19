@@ -42,6 +42,7 @@ pub mod profile;
 pub mod projects;
 pub mod pull_requests;
 pub mod realtime;
+pub mod submission;
 pub mod tasks;
 pub mod thread_start;
 pub mod workspace_editor;
@@ -109,6 +110,7 @@ pub use pull_requests::{
 pub use realtime::{
     OrbitRealtimeEvent, TasksFollower, TasksLiveStatus, follow_orbit_tasks, orbit_realtime_event,
 };
+pub use submission::{TaskDraftSubmission, TaskRunner, TaskSubmitError};
 pub use tasks::{
     HubTaskState, InsightsPeriod, OrbitEnvironment, TaskAction, TaskDetail, TaskInsights,
     TaskInsightsQuery, TaskLane, TaskPower, TaskReadinessIssue, TaskSetup, TaskStartWaiting,

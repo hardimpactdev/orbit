@@ -305,6 +305,14 @@ pub struct TaskSummary {
         deserialize_with = "lenient_start_waiting"
     )]
     pub start_waiting: Option<TaskStartWaiting>,
+    /// When Save and start (or a later start) asked for this task to start, while it waits in
+    /// Backlog or Todo for its Instance. `None` when no start is pending, or the Hub predates it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_enum"
+    )]
+    pub start_requested_at: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

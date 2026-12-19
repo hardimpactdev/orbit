@@ -1279,6 +1279,10 @@ pub struct FfiTaskSummary {
     pub todo_readiness: Option<FfiTaskTodoReadiness>,
     #[serde(default)]
     pub start_waiting: Option<FfiTaskStartWaiting>,
+    /// When Save and start (or a later start) asked for this task to start, while it waits for
+    /// its Instance. `None` when no start is pending, or the Hub predates it.
+    #[serde(default)]
+    pub start_requested_at: Option<String>,
     #[serde(default)]
     pub hub: Option<FfiHubTaskState>,
     pub project: FfiTaskProject,
@@ -1309,6 +1313,7 @@ impl From<&TaskSummary> for FfiTaskSummary {
             attention: task.attention.as_ref().map(Into::into),
             todo_readiness: task.todo_readiness.as_ref().map(Into::into),
             start_waiting: task.start_waiting.as_ref().map(Into::into),
+            start_requested_at: task.start_requested_at.clone(),
             hub,
             project: (&task.project).into(),
             workspace: task.workspace.as_ref().map(Into::into),

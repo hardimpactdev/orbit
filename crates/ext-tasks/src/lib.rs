@@ -1447,6 +1447,13 @@ mod tests {
         let ended = ready_task("todo", Some(30), t0).await;
         store::reserve_instance(ended, "task-ended").await.unwrap();
         ready_task("backlog", None, t0).await;
+        // A Backlog Save and start: its start is requested and its Instance name reserved, but it is not in todo, so
+        // neither the sweep nor the resume of requested starts takes it past its brief review.
+        let pending = ready_task("backlog", None, t0).await;
+        store::reserve_instance(pending, "task-pending")
+            .await
+            .unwrap();
+        store::request_start(pending, t0).await.unwrap();
         // A todo subtask belongs to its task's start.
         store::sql("UPDATE tasks SET status = 'todo' WHERE id = ?1")
             .unwrap()
@@ -1471,6 +1478,8 @@ mod tests {
             vec![queued, early, late]
         );
         assert_eq!(store::unqueued_todo().await.unwrap(), vec![tie, ended]);
+        let row = store::get(pending).await.unwrap().unwrap();
+        assert_eq!((row.status.as_str(), row.ready_at), ("backlog", None));
     }
 
     #[laravel::test(app = app)]

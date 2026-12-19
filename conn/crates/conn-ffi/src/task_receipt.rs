@@ -246,6 +246,7 @@ mod tests {
             attention: None,
             todo_readiness: None,
             start_waiting: None,
+            start_requested_at: None,
             hub: None,
             project: FfiTaskProject {
                 id: 1,

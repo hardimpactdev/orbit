@@ -10,7 +10,13 @@
 //!   came from. A source link carries no credentials and no transcript text: its characters leave no room for a user
 //!   name, a query string or prose. It authorizes nothing, and only a caller with Gateway access reads it back.
 //!
-//! A draft is saved in `backlog` and nothing starts it. Its readiness is recomputed from the stored brief like any other
+//! - `start: true`, Save and start: the same transaction that saves the draft (or answers the earlier one) also records
+//!   that a start was requested. It needs a `submission_id`, so a lost reply is retried without a second task.
+//!
+//! A draft is saved in `backlog`, and Save and start keeps it there: it reserves the task's Instance name and records
+//! `start_requested_at` ([`start`]), but sets no `ready_at`, never enters `todo` and starts nothing. Every resume and
+//! queue of a requested start selects `todo` tasks only, so a Gateway restart leaves the pending start to the brief
+//! review and credential binding that move the task to `todo`. Its readiness is recomputed from the stored brief like any other
 //! backlog task's, so an incomplete draft is accepted and shows why it is not ready. Recording `base_ref` and
 //! `base_commit` stores provenance only: the task instance's checkout is pinned elsewhere.
 //!
@@ -29,8 +35,9 @@ use crate::store::{self, sql, ts};
 use crate::trim_text;
 
 /// The `task:create` members this module reads.
-pub(crate) const FIELDS: [&str; 6] = [
+pub(crate) const FIELDS: [&str; 7] = [
     "submission_id",
+    "start",
     "repo",
     "base_ref",
     "base_commit",
@@ -59,7 +66,10 @@ pub(crate) struct Provenance {
 pub(crate) struct Draft {
     pub submission: Option<Uuid>,
     pub provenance: Option<Provenance>,
-    /// The SHA-256 of the normalized request without `submission_id`.
+    /// Save and start: record a requested start with the draft, which stays in `backlog`.
+    pub start: bool,
+    /// The SHA-256 of the normalized request without `submission_id` and `start`, so Save and Save and start of one
+    /// submission are the same task.
     pub fingerprint: String,
 }
 
@@ -110,6 +120,20 @@ pub(crate) fn parse(e: &mut Errors, map: &Map<String, Value>) -> Option<Draft> {
         (false, true) => e.add("base_ref", "is required with base_commit"),
         _ => {}
     }
+    let start = match map.get("start") {
+        None | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        Some(_) => {
+            e.add("start", "must be true or false");
+            false
+        }
+    };
+    if start && !map.contains_key("submission_id") {
+        e.add(
+            "start",
+            "needs a submission_id, so a retry of Save and start reuses the same task",
+        );
+    }
     let excluded_changes = excluded(e, map.get("excluded_changes"));
     let source_link = optional(
         e,
@@ -138,6 +162,7 @@ pub(crate) fn parse(e: &mut Errors, map: &Map<String, Value>) -> Option<Draft> {
     Some(Draft {
         submission,
         provenance: (provenance != Provenance::default()).then_some(provenance),
+        start,
         fingerprint: fingerprint(map),
     })
 }
@@ -222,13 +247,14 @@ fn valid_source_link(link: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '~' | ':' | '/' | '-'))
 }
 
-/// The SHA-256 of the request without `submission_id`, with object keys sorted, null members dropped and the defaults
+/// The SHA-256 of the request without `submission_id` and `start`, with object keys sorted, null members dropped and the defaults
 /// `status: backlog` and `mode: automated` left out, so a retry that spells the same request differently still matches.
 fn fingerprint(map: &Map<String, Value>) -> String {
     let mut normalized = Map::new();
     for (key, value) in map {
         let default = match key.as_str() {
-            "submission_id" => true,
+            // Save and Save and start are one submission: switching between them answers the same task.
+            "submission_id" | "start" => true,
             "status" => value == "backlog",
             "mode" => value == "automated",
             _ => value.is_null(),
@@ -390,6 +416,28 @@ pub(crate) async fn record(
         .map_err(store::Error::from)?;
     }
     Ok(())
+}
+
+/// Save and start for draft task `task`, in the create transaction: reserves its Instance name unless it has one and
+/// records `start_requested_at`, keeping the first request's time. The task stays in `backlog` with no `ready_at`.
+///
+/// Only a `backlog` task records it: a task that has since moved to `todo` already has its start queued, and an ended
+/// task stays ended. Answers whether this call recorded the request.
+pub(crate) async fn start(task: i64) -> Result<bool, Refusal> {
+    let Some(row) = store::get(task).await? else {
+        return Ok(false);
+    };
+    if crate::tasks::status_of(&row)? != crate::model::TaskStatus::Backlog {
+        return Ok(false);
+    }
+    if store::task_instance(task)
+        .await?
+        .is_some_and(|binding| binding.requested)
+    {
+        return Ok(false);
+    }
+    crate::lifecycle::record_start_request(task).await?;
+    Ok(true)
 }
 
 /// Whether a view shows the private source link: only to a caller with Gateway access.

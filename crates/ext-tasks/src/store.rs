@@ -478,6 +478,8 @@ pub(crate) struct TaskInstance {
     pub instance_id: Option<i64>,
     /// Whether a start was requested and has not yet gone through or failed for good.
     pub requested: bool,
+    /// When that start was requested (`start_requested_at`).
+    pub requested_at: Option<DateTime<Utc>>,
     /// A requested start that waits for the Project's default to refresh its seed.
     pub waiting: Option<Waiting>,
     /// The start policy of the waiting start, as its validated request body.
@@ -499,7 +501,7 @@ pub(crate) struct Waiting {
 pub(crate) async fn task_instance(task: i64) -> Result<Option<TaskInstance>> {
     sql(
         "SELECT name, instance_id, waiting_code, waiting_message, waiting_since, start_policy,
-            start_requested_at IS NOT NULL AS requested, host, slot_taken_at IS NOT NULL AS slot_held
+            start_requested_at IS NOT NULL AS requested, host, slot_taken_at IS NOT NULL AS slot_held, start_requested_at
          FROM task_instances WHERE task_id = ?1",
     )?
     .bind(task)
@@ -521,6 +523,7 @@ pub(crate) async fn task_instance(task: i64) -> Result<Option<TaskInstance>> {
             waiting,
             start_policy: r.try_get(5)?,
             requested: r.try_get::<i64>(6)? != 0,
+            requested_at: opt_time(&r, 9)?,
             host: r.try_get(7)?,
             slot_held: r.try_get::<i64>(8)? != 0,
         })
