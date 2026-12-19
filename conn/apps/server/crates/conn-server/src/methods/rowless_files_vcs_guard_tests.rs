@@ -10,7 +10,7 @@ use std::{path::Path, process::Command, sync::Arc};
 
 use serde_json::{Value, json};
 
-use super::rowless_fixture::{Rowless, git, repo};
+use super::rowless_fixture_tests::{Rowless, git, repo};
 use super::{Deps, files::Layout};
 use crate::{
     auth::Principal,
@@ -421,7 +421,7 @@ async fn rowless_files_vcs_guard_busy_nested_checkout_conflict_and_independent_w
         .await;
     let working = rig.until_working("t-package").await;
     assert_eq!(working.folder_path.as_deref(), Some(package.as_str()));
-    assert_eq!(working.project_id, super::rowless_fixture::ROWLESS);
+    assert_eq!(working.project_id, super::rowless_fixture_tests::ROWLESS);
     rig.until_working("t-child").await;
     rig.until_working("t-worktree").await;
     rig.assert_no_project_made().await;

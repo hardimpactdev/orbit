@@ -28,7 +28,7 @@ pub(crate) mod pull_requests;
 #[cfg(test)]
 mod rowless_files_vcs_guard_tests;
 #[cfg(test)]
-pub(crate) mod rowless_fixture;
+pub(crate) mod rowless_fixture_tests;
 mod scheduled;
 mod secrets;
 pub mod server;
