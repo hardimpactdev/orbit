@@ -13,6 +13,7 @@ import {
   taskDisplayStatus,
 } from "../src/lib/status";
 import type { Subtask, TaskDetail, TaskStatus, TaskSummary } from "../src/types";
+import { HUB_REASON_KINDS } from "./hubFixtures";
 
 const project = { id: 7, slug: "demo", name: "Demo" };
 
@@ -77,16 +78,26 @@ describe("task display state", () => {
     const reasons: Record<string, { state: DisplayState; label: string }> = {
       agent_question: { state: "question", label: "Needs answer" },
       approval: { state: "question", label: "Needs approval" },
-      check_failed: { state: "attention", label: "Needs attention: checks failed" },
-      ci_failed: { state: "attention", label: "Needs attention: CI failed" },
-      publish_failed: { state: "attention", label: "Needs attention: publishing failed" },
-      cleanup_failed: { state: "attention", label: "Needs attention: cleanup failed" },
-      turn_failed: { state: "attention", label: "Needs attention: agent turn failed" },
-      start_failed: { state: "attention", label: "Needs attention: start failed" },
       missing_receipt: { state: "attention", label: "Needs attention: agent handoff missing" },
-      node_offline: { state: "attention", label: "Needs attention: node offline" },
-      some_future_reason: { state: "attention", label: "Needs attention" },
+      turn_failed: { state: "attention", label: "Needs attention: agent turn failed" },
+      check_failed: { state: "attention", label: "Needs attention: checks failed" },
+      publish_failed: { state: "attention", label: "Needs attention: publishing failed" },
+      start_failed: { state: "attention", label: "Needs attention: start failed" },
+      cleanup_failed: { state: "attention", label: "Needs attention: cleanup failed" },
+      // Holds for a person's decision: blocked, not a failure.
+      wake_failed: { state: "attention", label: "Blocked: instance could not wake" },
+      review_limit: { state: "attention", label: "Blocked: review limit reached" },
+      review_blocked: { state: "attention", label: "Blocked: review blocked" },
+      pull_request_merged: { state: "attention", label: "Blocked: pull request merged" },
+      // Legacy reason, still named.
+      ci_failed: { state: "attention", label: "Needs attention: CI failed" },
+      // A reason this version does not name stays visible in Hub's words.
+      some_future_reason: { state: "attention", label: "Needs attention: some future reason" },
     };
+    // Every reason Hub sets is covered here or in the waiting test below.
+    for (const reason of Object.keys(HUB_REASON_KINDS)) {
+      expect([reason, reason in reasons || reason === "node_offline"]).toEqual([reason, true]);
+    }
     const live: TaskStatus[] = ["backlog", "todo", "reserved", "running", "reviewing", "settling", "waiting_for_review", "completed"];
     for (const [reason, want] of Object.entries(reasons)) {
       for (const status of live) {
@@ -106,6 +117,24 @@ describe("task display state", () => {
     }
   });
 
+  test("node offline waits on the machine, not the user", () => {
+    const attention = { reason: "node_offline", message: "beast is offline", since: "x" };
+    for (const status of ["running", "reviewing", "todo", "waiting_for_review"]) {
+      expect(taskDisplayStatus(hubTask(status, { attention }))).toEqual({ state: "waiting", label: "Waiting: node offline" });
+    }
+    expect(state(hubTask("completed", { attention }))).toBe("done");
+    expect(taskDisplayStatus(hubTask("failed", { attention }))).toEqual({ state: "attention", label: "Failed" });
+  });
+
+  test("Hub evidence and blockers never change the status: a sleeping task stays what it is", () => {
+    const hub = { power: "asleep", setup: "ready", station: "unavailable", instance_state: "asleep", available_actions: ["wake"] };
+    expect(taskDisplayStatus(hubTask("running", { hub }))).toEqual({ state: "working", label: "Working" });
+    const refused = hubTask("waiting_for_review", { last_admission_refusal: "lint failing", pull_request: pr });
+    expect(state(refused)).toBe("pr_open");
+    const unready = hubTask("backlog", { todo_readiness: { ready: false, issues: [{ code: "c", message: "m" }] } });
+    expect(taskDisplayStatus(unready)).toEqual({ state: "idle", label: "Backlog" });
+  });
+
   test("legacy attention kinds", () => {
     const kind = (k: string) => taskDisplayStatus(hubTask("running", { attention: { kind: k } }));
     expect(kind("question").state).toBe("question");
@@ -115,9 +144,11 @@ describe("task display state", () => {
     expect(kind("observation").state).toBe("working");
   });
 
-  test("an unknown status reads as not started", () => {
+  test("an unknown status reads as not started, named in Hub's word", () => {
     const task = { ...hubTask("todo"), status: "paused" as TaskStatus };
     expect(taskDisplayStatus(task)).toEqual({ state: "idle", label: "Unknown state" });
+    expect(taskDisplayStatus(hubTask("paused"))).toEqual({ state: "idle", label: "Unknown state: paused" });
+    expect(hubTask("paused")).toMatchObject({ status: "unknown", raw_status: "paused" });
   });
 
   test("states that had their own colour keep a distinct look", () => {

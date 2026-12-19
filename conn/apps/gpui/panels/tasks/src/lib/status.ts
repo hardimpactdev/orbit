@@ -67,26 +67,43 @@ export const DISPLAY_STYLE: Record<DisplayState, DisplayStyle> = {
   idle: { glyph: null, color: "var(--muted-foreground)", turns: false, label: "Not started" },
 };
 
-/** Plain words for each attention reason Orbit sets (`ext-tasks` `AttentionReason`). */
-const ATTENTION_REASON_TEXT: Record<string, string> = {
-  check_failed: "checks failed",
-  ci_failed: "CI failed",
-  publish_failed: "publishing failed",
-  cleanup_failed: "cleanup failed",
-  turn_failed: "agent turn failed",
-  start_failed: "start failed",
+/** Plain words for each attention reason Hub sets (`ext-tasks` `AttentionReason`), plus legacy ones. */
+export const ATTENTION_REASON_TEXT: Readonly<Record<string, string>> = {
+  agent_question: "agent asks a question",
+  approval: "agent asks for approval",
   missing_receipt: "agent handoff missing",
+  turn_failed: "agent turn failed",
+  check_failed: "checks failed",
+  publish_failed: "publishing failed",
+  start_failed: "start failed",
+  wake_failed: "instance could not wake",
+  review_limit: "review limit reached",
+  review_blocked: "review blocked",
+  cleanup_failed: "cleanup failed",
+  pull_request_merged: "pull request merged",
   node_offline: "node offline",
+  ci_failed: "CI failed",
 };
+
+/** An attention reason in plain words; a reason this version does not name reads as Hub wrote it. */
+export function attentionReasonText(reason: string | null | undefined): string | null {
+  if (typeof reason !== "string" || reason === "") return null;
+  return ATTENTION_REASON_TEXT[reason] ?? reason.replaceAll("_", " ");
+}
 
 /** An attention the user has to answer: an agent's question or an approval request. */
 function asksUser(attention: TaskAttention | null | undefined): boolean {
   return attention?.kind === "question" || attention?.kind === "direction";
 }
 
-/** An attention that means something broke. Observations are notes, not alarms. */
-function broke(attention: TaskAttention | null | undefined): boolean {
-  return attention?.kind === "failure" || attention?.kind === "removal_failure";
+/**
+ * An attention a person has to act on: something broke, the task holds for a decision, or Hub
+ * sent a reason this version does not name. Observations are notes, not alarms, and `waiting`
+ * waits on a machine.
+ */
+function needsPerson(attention: TaskAttention | null | undefined): boolean {
+  const kind = attention?.kind;
+  return kind === "failure" || kind === "removal_failure" || kind === "blocked" || kind === "unknown";
 }
 
 function questionLabel(attention: TaskAttention): string {
@@ -94,9 +111,15 @@ function questionLabel(attention: TaskAttention): string {
 }
 
 function attentionLabel(attention: TaskAttention): string {
-  if (attention.kind === "removal_failure") return "Needs attention: removal failed";
-  const reason = typeof attention.reason === "string" ? ATTENTION_REASON_TEXT[attention.reason] : undefined;
+  const reason = attentionReasonText(attention.reason);
+  if (attention.kind === "removal_failure" && !reason) return "Needs attention: removal failed";
+  if (attention.kind === "blocked") return reason ? `Blocked: ${reason}` : "Blocked";
   return reason ? `Needs attention: ${reason}` : "Needs attention";
+}
+
+function waitingLabel(attention: TaskAttention): string {
+  const reason = attentionReasonText(attention.reason);
+  return reason ? `Waiting: ${reason}` : "Waiting";
 }
 
 /**
@@ -129,7 +152,8 @@ export function taskDisplayStatus(task: TaskSummary): DisplayStatus {
   if (attention && asksUser(attention)) return { state: "question", label: questionLabel(attention) };
   if (task.status === "failed") return { state: "attention", label: "Failed" };
   if (task.status === "cancelled") return { state: "cancelled", label: "Cancelled" };
-  if (attention && broke(attention)) return { state: "attention", label: attentionLabel(attention) };
+  if (attention && needsPerson(attention)) return { state: "attention", label: attentionLabel(attention) };
+  if (attention?.kind === "waiting" && task.status !== "completed") return { state: "waiting", label: waitingLabel(attention) };
   switch (task.status) {
     case "completed":
       return { state: "done", label: "Done" };
@@ -148,7 +172,7 @@ export function taskDisplayStatus(task: TaskSummary): DisplayStatus {
     case "backlog":
       return { state: "idle", label: "Backlog" };
     default:
-      return { state: "idle", label: "Unknown state" };
+      return { state: "idle", label: task.raw_status ? `Unknown state: ${task.raw_status}` : "Unknown state" };
   }
 }
 
@@ -164,7 +188,8 @@ export function subtaskDisplayStatus(task: TaskDetail, subtask: Subtask, impleme
     return pullRequestDisplayStatus(task.pull_request) ?? WAITING_FOR_REVIEW;
   }
   if (subtask.status === "failed") return { state: "attention", label: "Failed" };
-  if (attention && broke(attention)) return { state: "attention", label: attentionLabel(attention) };
+  if (attention && needsPerson(attention)) return { state: "attention", label: attentionLabel(attention) };
+  if (attention?.kind === "waiting" && subtask.status !== "completed") return { state: "waiting", label: waitingLabel(attention) };
   switch (subtask.status) {
     case "completed":
       return { state: "done", label: "Done" };

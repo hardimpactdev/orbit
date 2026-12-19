@@ -260,6 +260,9 @@ pub trait TaskReviews: Send + Sync + 'static {
         reason: Option<String>,
     ) -> BoxFuture<'_, HostResult<()>>;
 
+    /// The refusal [`TaskReviews::set_admission_refusal`] last recorded on the task, if any.
+    fn admission_refusal(&self, task: i64) -> BoxFuture<'_, HostResult<Option<String>>>;
+
     /// Considers a signed GitHub event that may show a conflict on the task's published pull request. Takes the task
     /// lock itself, so call it without holding it. Every refusal is silent: the task stays as it is.
     fn conflict_event(

@@ -54,50 +54,115 @@ class StrictRun(unittest.TestCase):
     """`run --strict`, the task check's mode: no silent pass."""
 
     def run_steps(self, steps, strict=True):
+        # Other suites borrow this helper (StrictRun.run_steps(self, ...)), so it names its class.
+        code, out, document = StrictRun.run_with_report(self, steps, strict)
+        return code, out, [(r["step"], r["result"]) for r in document.get("steps", [])]
+
+    def run_with_report(self, steps, strict=True):
         import contextlib
         import io
-        import json as _json
         import tempfile
         with tempfile.TemporaryDirectory() as directory:
             report = Path(directory) / "report.json"
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 code = check.run_steps(steps, str(report), strict)
-            results = _json.loads(report.read_text())["steps"] if report.exists() else []
-        return code, out.getvalue(), [(r["step"], r["result"]) for r in results]
+            document = json.loads(report.read_text()) if report.exists() else {}
+        return code, out.getvalue(), document
 
     def step(self, label, argv=("true",), needs="", kind="tool"):
         return check.Step("t", label, ".", list(argv), {}, needs, kind)
 
-    def test_an_empty_selection_fails(self):
-        code, out, _ = self.run_steps([])
-        self.assertEqual(code, 1)
-        self.assertIn("the selection has no check step", out)
+    def classes(self, document):
+        return [(r["step"], r["result"], r["failure"]) for r in document["steps"]]
 
-    def test_a_missing_tool_fails_and_platform_and_live_steps_are_inapplicable(self):
+    def test_an_empty_selection_is_a_setup_failure(self):
+        code, out, document = self.run_with_report([])
+        self.assertEqual(code, 2)
+        self.assertIn("the selection has no check step", out)
+        self.assertEqual((document["status"], document["exit_code"]), ("setup_failure", 2))
+        self.assertEqual(self.classes(document), [("selection", "failed", "setup")])
+
+    def test_a_missing_tool_is_a_setup_failure_and_platform_and_live_steps_are_inapplicable(self):
         steps = [self.step("ran"), self.step("mac", needs="macos", kind="platform"),
                  self.step("nats", needs="nats-server (ORBIT_TEST_NATS_SERVER)", kind="live"),
                  self.step("lint", needs="actionlint")]
         code, out, results = self.run_steps(steps)
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
         self.assertEqual(results, [("ran", "passed"), ("mac", "inapplicable"), ("nats", "inapplicable"),
                                    ("lint", "failed")])
         self.assertIn("INAPPLICABLE (platform)  [t] mac", out)
-        self.assertIn("1 passed, 2 inapplicable (platform or live), 1 failed", out)
+        self.assertIn("1 passed, 2 inapplicable (platform or live), 1 failed (0 check, 1 setup)", out)
         code, _, results = self.run_steps(steps[:3])
         self.assertEqual(code, 0)
 
-    def test_a_program_missing_at_run_time_fails(self):
+    def test_a_program_missing_at_run_time_is_a_setup_failure(self):
         for argv in (("no-such-tool-for-check-py",), ("monorepo/no-such-script.sh",)):
             with self.subTest(argv=argv):
-                code, out, results = self.run_steps([self.step("x", argv)])
-                self.assertEqual((code, results), (1, [("x", "failed")]), out)
+                code, out, document = self.run_with_report([self.step("x", argv)])
+                self.assertEqual(code, 2, out)
+                self.assertEqual(self.classes(document), [("x", "failed", "setup")])
                 self.assertIn(f"missing {argv[0]}", out)
+        # Interactively there is no tool check before the start: a program that cannot start is still setup.
+        code, out, document = self.run_with_report([self.step("x", ("no-such-tool-for-check-py",))], strict=False)
+        self.assertEqual(code, 2, out)
+        self.assertEqual(self.classes(document), [("x", "failed", "setup")])
+        self.assertIsNone(document["steps"][0]["exit_code"])
+        self.assertIn("cannot start no-such-tool-for-check-py", out)
 
-    def test_no_executed_step_fails(self):
-        code, out, _ = self.run_steps([self.step("mac", needs="macos", kind="platform")])
-        self.assertEqual(code, 1)
+    def test_no_executed_step_is_a_setup_failure(self):
+        code, out, document = self.run_with_report([self.step("mac", needs="macos", kind="platform")])
+        self.assertEqual(code, 2)
         self.assertIn("no check step ran", out)
+        self.assertEqual(self.classes(document), [("mac", "inapplicable", None), ("executed", "failed", "setup")])
+
+    def test_a_failed_check_exits_1_with_its_own_exit_code(self):
+        steps = [self.step("ok"), self.step("bad", ("sh", "-c", "exit 7")), self.step("mac", needs="macos", kind="platform")]
+        code, out, document = self.run_with_report(steps)
+        self.assertEqual(code, 1, out)
+        self.assertEqual(self.classes(document), [("ok", "passed", None), ("bad", "failed", "check"),
+                                                  ("mac", "inapplicable", None)])
+        self.assertEqual([r.get("exit_code") for r in document["steps"]], [0, 7, None])
+        self.assertEqual({k: document[k] for k in ("status", "exit_code", "failures")},
+                         {"status": "check_failure", "exit_code": 1, "failures": {"check": 1, "setup": 0}})
+        self.assertEqual(document["head"], check.git("rev-parse", "HEAD").strip())
+        self.assertIn("FAIL  [t] bad in", out)
+        self.assertIn("(exit 7)", out)
+
+    def test_a_signal_is_reported_as_a_negative_exit_code(self):
+        code, _, document = self.run_with_report([self.step("killed", ("sh", "-c", "kill -9 $$"))])
+        self.assertEqual(code, 1)
+        self.assertEqual(document["steps"][0]["exit_code"], -9)
+
+    def test_a_check_failure_wins_over_a_setup_failure(self):
+        steps = [self.step("lint", needs="actionlint"), self.step("bad", ("false",))]
+        for order in (steps, steps[::-1]):
+            with self.subTest(order=[s.label for s in order]):
+                code, _, document = self.run_with_report(order)
+                self.assertEqual(code, 1)
+                self.assertEqual((document["status"], document["failures"]),
+                                 ("check_failure", {"check": 1, "setup": 1}))
+
+    def test_a_changed_lockfile_is_a_setup_failure(self):
+        lock = "crates/proto/tests/fixtures/dependencies/Cargo.lock"
+        original = (ROOT / lock).read_bytes()
+        self.addCleanup((ROOT / lock).write_bytes, original)
+        touch = self.step("edits a lockfile", ("sh", "-c", f"printf '# x\\n' >> {lock}"))
+        code, out, document = self.run_with_report([touch])
+        self.assertEqual(code, 2, out)
+        self.assertEqual(self.classes(document), [("edits a lockfile", "passed", None), ("unchanged", "failed", "setup")])
+        self.assertEqual(document["steps"][-1]["files"], [lock])
+        (ROOT / lock).write_bytes(original)
+        code, _, document = self.run_with_report([touch, self.step("bad", ("false",))])
+        self.assertEqual(code, 1)
+
+    def test_an_unwritable_report_is_a_setup_failure_unless_a_check_failed(self):
+        import contextlib
+        import io
+        for steps, expected in (([self.step("ok")], 2), ([self.step("bad", ("false",))], 1)):
+            with self.subTest(expected=expected), contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(check.run_steps(steps, "/nonexistent-folder/report.json", True), expected)
+                self.assertIn("cannot write the report", out.getvalue())
 
     def test_the_interactive_run_is_unchanged(self):
         steps = [self.step("ran"), self.step("lint", needs="actionlint")]
@@ -166,7 +231,7 @@ class StrictRun(unittest.TestCase):
                              capture_output=True, text=True, env={"HOME": os.environ.get("HOME", "/"), "PATH": "/usr/bin:/bin"})
         if any((Path(d) / "cargo").exists() for d in ("/usr/bin", "/bin")):
             self.skipTest("cargo is a system binary here")
-        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
         self.assertIn("cannot plan the checks: missing cargo", run.stdout)
         self.assertNotIn("Traceback", run.stderr)
 
@@ -206,12 +271,65 @@ class StrictRun(unittest.TestCase):
                 self.assertFalse(any("dev/cargo.sh" in s.argv for s in steps if not linux))
 
     def test_the_command_refuses_an_empty_or_unreadable_range(self):
+        import tempfile
         for diff, message in (("HEAD..HEAD", "nothing to check"), ("refs/heads/no-such..HEAD", "cannot read")):
-            with self.subTest(diff=diff):
-                run = subprocess.run([sys.executable, str(ROOT / "monorepo/check.py"), "run", "--strict", "--diff", diff],
-                                     capture_output=True, text=True)
-                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+            with self.subTest(diff=diff), tempfile.TemporaryDirectory() as directory:
+                report = Path(directory) / "report.json"
+                run = subprocess.run([sys.executable, str(ROOT / "monorepo/check.py"), "run", "--strict", "--diff", diff,
+                                      "--report", str(report)], capture_output=True, text=True)
+                self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
                 self.assertIn(message, run.stdout)
+                # The report exists even though nothing was planned.
+                document = json.loads(report.read_text())
+                self.assertEqual((document["status"], document["exit_code"]), ("setup_failure", 2))
+                self.assertEqual(document["head"], check.git("rev-parse", "HEAD").strip())
+                (step,) = document["steps"]
+                self.assertEqual((step["step"], step["failure"]), ("range", "setup"))
+                self.assertIn(message, step["message"])
+
+    def test_a_planning_failure_writes_a_report(self):
+        import contextlib
+        import io
+        import tempfile
+        error = subprocess.CalledProcessError(101, ["cargo", "metadata", "--locked"])
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()) as out, \
+                patch.object(check, "plan", side_effect=error), \
+                patch.object(sys, "argv", ["check.py", "run", "--strict", "--paths", "README.md",
+                                           "--report", f"{directory}/r.json"]):
+            self.assertEqual(check.main(), 2)
+            document = json.loads(Path(f"{directory}/r.json").read_text())
+        self.assertIn("cargo metadata --locked exited 101", out.getvalue())
+        self.assertEqual(self.classes(document), [("plan", "failed", "setup")])
+
+    def test_an_unexpected_error_is_a_setup_failure_with_a_report(self):
+        import contextlib
+        import io
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()) as err, \
+                patch.object(check, "plan", side_effect=KeyError("surprise")), \
+                patch.object(sys, "argv", ["check.py", "run", "--strict", "--paths", "README.md",
+                                           "--report", f"{directory}/r.json"]):
+            self.assertEqual(check.main(), 2)
+            document = json.loads(Path(f"{directory}/r.json").read_text())
+        self.assertIn("Traceback", err.getvalue())
+        self.assertEqual(self.classes(document), [("internal", "failed", "setup")])
+
+    def test_a_crash_outside_main_exits_2(self):
+        # The module-level hook: an error before main() (here, at import) is never Python's default 1.
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "check.py"
+            script.write_text((ROOT / "monorepo/check.py").read_text().replace(
+                "ROOT = Path(__file__).resolve().parent.parent", "ROOT = Path(__file__).resolve().parent.parent\nraise OSError('boom')", 1))
+            run = subprocess.run([sys.executable, "-I", str(script), "run"], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
+        self.assertIn("OSError: boom", run.stderr)
+
+    def test_usage_errors_exit_2(self):
+        run = subprocess.run([sys.executable, "-I", str(ROOT / "monorepo/check.py"), "run", "--no-such-flag"],
+                             capture_output=True, text=True)
+        self.assertEqual(run.returncode, 2, run.stdout + run.stderr)
 
 
 class ProseOnlyChanges(unittest.TestCase):
@@ -250,11 +368,11 @@ class ProseOnlyChanges(unittest.TestCase):
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
                 self.assertIn(f"{len(paths)} prose path(s), 0 problem(s)", run.stdout)
                 self.assertIn("1 passed, 0 inapplicable (platform or live), 0 failed", run.stdout)
-        # Alone, the instructions are unchanged: no step, so a strict run fails.
+        # Alone, the instructions are unchanged: no step, so a strict run fails (a setup failure, exit 2).
         for path in ("AGENTS.md", "conn/AGENTS.md"):
             with self.subTest(path):
                 run = self.cli("run", "--strict", "--paths", path)
-                self.assertEqual(run.returncode, 1, run.stdout)
+                self.assertEqual(run.returncode, 2, run.stdout)
                 self.assertIn("FAIL  the selection has no check step", run.stdout)
                 self.assertEqual(self.cli("prose", path).returncode, 2)
 
@@ -275,7 +393,7 @@ class ProseOnlyChanges(unittest.TestCase):
         for paths in (["AGENTS.md"], ["monorepo/README.md", "CLAUDE.md"]):
             with self.subTest(paths=paths):
                 run = self.cli("run", "--strict", "--paths", *paths)
-                self.assertEqual(run.returncode, 1, run.stdout)
+                self.assertEqual(run.returncode, 2, run.stdout)
                 self.assertIn("FAIL  the selection has no check step", run.stdout)
         # Beside a step that cannot run here, prose does not make a strict run pass.
         if not check.IS_MAC:
@@ -283,7 +401,7 @@ class ProseOnlyChanges(unittest.TestCase):
                 # The app's tests: macOS only (its sources also run the Gateway caller scan, which runs here).
                 run = self.cli("run", "--strict", "--paths", "conn/apps/ios/README.md",
                                "apps/macos/Tests/OrbitCoreTests/x.swift", *extra)
-                self.assertEqual(run.returncode, 1, run.stdout)
+                self.assertEqual(run.returncode, 2, run.stdout)
                 self.assertIn("no check step ran", run.stdout)
 
     def test_trusted_and_ios_inputs_keep_their_checks(self):
@@ -819,6 +937,8 @@ class SelectorOnRealGraphs(unittest.TestCase):
                  surfaces.GATEWAY_API_DOCUMENT]
         for name in ("conn-server-checks.yml", "conn-server-ci.yml"):
             for sparse in checkouts(name):
+                if sparse is None:
+                    continue  # a full checkout holds every path
                 entries = [e.strip("/") + ("/" if e.endswith("/") else "") for e in sparse.split()]
                 needed = files if name == "conn-server-checks.yml" else files[:-1]  # check.sh runs gen --check
                 for path in needed:
@@ -830,65 +950,34 @@ class SelectorOnRealGraphs(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(set(checkouts(name)), {None})
 
-    def test_sparse_server_checkouts_hold_every_path_package_they_build(self):
-        """Every sparse checkout that builds the Conn Server (its checks, the musl build, both
-        release builds) holds each path package the real server graphs resolve outside
-        conn/apps/server, and no such package inherits from a workspace manifest the checkout
-        lacks. Then `cargo metadata --locked` resolves in a copy of exactly those files (tracked
-        and new), and fails once the shared operations crate is dropped from the list."""
-        import shutil
-        import tempfile
-        import tomllib
+    def test_server_builds_check_out_the_whole_tree(self):
+        """Every checkout that builds the Conn Server (its checks, the musl build, both release
+        builds, the Station archive, the signing inputs) takes the whole tree. A sparse checkout
+        implies --filter=blob:none, whose promisor fetch at checkout time has no retry, and a
+        partial tree would also have to list each path package the server resolves outside
+        conn/apps/server."""
         import yaml
 
-        def covered(path, entries):
-            return any(path == e.strip("/") or (e.endswith("/") and path.startswith(e.lstrip("/")))
-                       for e in entries)
-
-        builds = {}
-        for name in ("conn-server-checks.yml", "conn-server-ci.yml", "conn-server-release.yml"):
+        names = ("conn-server-checks.yml", "conn-server-ci.yml", "conn-server-release.yml",
+                 "station-linux-build.yml", "apple-signing-inputs.yml")
+        seen = 0
+        for name in names:
             for job_name, job in yaml.safe_load((ROOT / ".github/workflows" / name).read_text())["jobs"].items():
                 for step in job.get("steps", []):
-                    sparse = (step.get("with") or {}).get("sparse-checkout")
-                    if sparse and "/conn/apps/server/" in sparse.split():
-                        builds[f"{name}:{job_name}"] = sparse.split()
-        self.assertEqual(set(builds), {"conn-server-checks.yml:check", "conn-server-ci.yml:musl",
-                                       "conn-server-release.yml:linux", "conn-server-release.yml:macos"})
+                    if str(step.get("uses", "")).startswith("actions/checkout@"):
+                        seen += 1
+                        with self.subTest(name, job=job_name):
+                            options = step.get("with") or {}
+                            self.assertNotIn("sparse-checkout", options)
+                            self.assertNotIn("sparse-checkout-cone-mode", options)
+                            self.assertNotIn("filter", options)
+        self.assertGreater(seen, 0)
+        # The server's path packages outside conn/apps/server are in the tree.
         workspaces = ("conn-server", "conn-gateway-api", "conn-decode-check")
         outside = {f for ws in workspaces for f in GRAPHS.packages[ws] if not f.startswith("conn/apps/server/")}
         self.assertEqual(outside, {SHARED_OPERATIONS, "contracts/github-pr"})
         for folder in sorted(outside):
-            manifest = tomllib.loads((ROOT / folder / "Cargo.toml").read_text())
-            # `x.workspace = true` (package keys, dependencies, lints) reads the workspace manifest,
-            # contracts/Cargo.toml, which no list below holds.
-            self.assertNotIn('"workspace": true', json.dumps(manifest), f"{folder} inherits from its workspace")
-            for build, entries in builds.items():
-                with self.subTest(build, package=folder):
-                    self.assertTrue(covered(f"{folder}/Cargo.toml", entries) and covered(f"{folder}/src/lib.rs", entries))
-        files = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-co", "--exclude-standard", "-z"],
-                               check=True, capture_output=True, text=True).stdout.split("\0")
-
-        def resolves(entries, folder):
-            with tempfile.TemporaryDirectory() as tmp:
-                for path in files:
-                    if path and covered(path, entries) and (ROOT / path).is_file():
-                        (Path(tmp) / path).parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(ROOT / path, Path(tmp) / path)
-                done = subprocess.run(["cargo", "metadata", "--locked", "--offline", "--format-version", "1"],
-                                      cwd=Path(tmp) / folder, capture_output=True, text=True)
-                return done.returncode == 0, done.stderr
-        server = "conn/apps/server"
-        for build, entries in sorted(builds.items()):
-            folders = [server, surfaces.GATEWAY_API] if build.startswith("conn-server-checks") else [server]
-            for folder in folders:
-                with self.subTest(build, resolves=folder):
-                    ok, err = resolves(entries, folder)
-                    self.assertTrue(ok, err)
-        # The negative: the same checkout without the shared crate does not resolve.
-        entries = [e for e in builds["conn-server-ci.yml:musl"] if e.strip("/") != SHARED_OPERATIONS]
-        ok, err = resolves(entries, server)
-        self.assertFalse(ok)
-        self.assertIn("orbit-gateway-operations", err)
+            self.assertTrue((ROOT / folder / "Cargo.toml").is_file(), folder)
 
     def test_cross_workspace_users(self):
         result = select("conn/apps/server/crates/conn-ws/src/lib.rs")
@@ -958,8 +1047,13 @@ class SelectorOnRealGraphs(unittest.TestCase):
             step for step in workflow["jobs"]["check"]["steps"]
             if str(step.get("uses", "")).startswith("actions/checkout@")
         ]
-        sparse = checkout["with"]["sparse-checkout"]
-        for entry in sparse.split():
+        # The job checks out the whole tree; these are the inputs its checks read (its former
+        # sparse list): rustfmt's config, every workflow for the release tools' runner rules, the
+        # server, the two contracts it builds and the Gateway API document `gateway-api --check` reads.
+        self.assertNotIn("sparse-checkout", checkout["with"])
+        entries = ("/conn/rustfmt.toml", "/.github/workflows/", "/conn/apps/server/",
+                   "/contracts/gateway-operations/", "/contracts/github-pr/", "/docs/openapi.json")
+        for entry in entries:
             path = entry.strip("/")
             if path == ".github/workflows":
                 # Every workflow, for the release tools' runner rules: each selects the server checks,

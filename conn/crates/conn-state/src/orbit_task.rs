@@ -97,7 +97,9 @@ fn parse_text(output: &Value, wraps: usize) -> Option<Value> {
 
 /// A row Orbit could have made: a whole-number id, a title, a project slug and subtask counts
 /// (`readOrbitTaskRow`), cut to the fields the card reads.
+/// A row without counts takes them from its `subtasks`, as Hub `task:create` returns it.
 fn card_row(row: &Value) -> Option<Value> {
+    let row = conn_contract::tool_output::with_subtask_counts(row);
     let object = row.as_object()?;
     let whole_id = object.get("id").is_some_and(|id| {
         id.is_i64()
@@ -249,6 +251,119 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A Hub `task:create` row: `subtasks`, no `subtask_counts`.
+    fn hub_row(subtasks: Value) -> Value {
+        json!({
+            "id": 6120,
+            "parent_id": null,
+            "project": { "id": 78, "slug": "orbit", "name": "Orbit", "code": "ORB" },
+            "instance_id": null,
+            "start_waiting": null,
+            "title": "Receipt counts",
+            "brief": "a long brief the card never shows",
+            "status": "backlog",
+            "mode": "automatic",
+            "pull_request": null,
+            "needs_attention": false,
+            "attention": null,
+            "deliverables": null,
+            "subtasks": subtasks,
+            "todo_readiness": null,
+            "created_at": "2026-12-18T09:00:00+00:00",
+            "updated_at": "2026-12-18T09:00:00+00:00",
+        })
+    }
+
+    fn mixed_subtasks() -> Value {
+        json!([
+            { "id": 1, "position": 0, "status": "todo" },
+            { "id": 2, "position": 1, "status": "running" },
+            { "id": 3, "position": 2, "status": "reviewing" },
+            { "id": 4, "position": 3, "status": "completed" },
+            { "id": 5, "position": 4, "status": "failed" },
+            { "id": 6, "position": 5, "status": "cancelled" },
+            { "id": 7, "position": 6, "status": "backlog" },
+        ])
+    }
+
+    const MIXED_COUNTS: &str =
+        r#"{"total":7,"todo":1,"running":2,"completed":1,"failed":1,"cancelled":1}"#;
+    const ZERO_COUNTS: &str =
+        r#"{"total":0,"todo":0,"running":0,"completed":0,"failed":0,"cancelled":0}"#;
+
+    fn counts(text: &str) -> Value {
+        serde_json::from_str(text).expect("counts")
+    }
+
+    #[test]
+    fn hub_task_create_rows_derive_counts_raw_and_compacted() {
+        let name = "mcp__orbit__task-create";
+        for (subtasks, expected) in [(json!([]), ZERO_COUNTS), (mixed_subtasks(), MIXED_COUNTS)] {
+            let body = json!({ "data": hub_row(subtasks) });
+            let text = body.to_string();
+            let compacted = Value::Object(
+                conn_contract::tool_output::compact_dynamic_tool_output(&body).expect("compact"),
+            );
+            for shape in [
+                body.clone(),
+                Value::String(text.clone()),
+                json!({ "content": [{ "type": "text", "text": text }] }),
+                json!({ "structuredContent": body.clone() }),
+                compacted,
+            ] {
+                let card = orbit_task_create_row(name, &shape).unwrap_or_else(|| panic!("{shape}"));
+                assert_eq!(card["subtask_counts"], counts(expected), "{shape}");
+                assert!(card.get("subtasks").is_none() && card.get("brief").is_none());
+                assert!(
+                    card.as_object()
+                        .expect("card")
+                        .keys()
+                        .all(|k| CARD_FIELDS.contains(&k.as_str()))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hub_rows_keep_explicit_counts_and_the_guards() {
+        let name = "mcp__orbit__task-create";
+        let mut explicit = hub_row(mixed_subtasks());
+        explicit["subtask_counts"] = row()["subtask_counts"].clone();
+        let card = orbit_task_create_row(name, &json!({ "data": explicit })).expect("card");
+        assert_eq!(card["subtask_counts"], row()["subtask_counts"]);
+
+        let body = json!({ "data": hub_row(mixed_subtasks()) });
+        let mut failed = body.clone();
+        failed["isError"] = json!(true);
+        assert!(orbit_task_create_row(name, &failed).is_none());
+        let quoted = json!({ "content": [{ "type": "text", "text": format!("Created {body}") }] });
+        assert!(orbit_task_create_row(name, &quoted).is_none());
+        assert!(orbit_task_create_row("mcp__orbit__task-show", &body).is_none());
+    }
+
+    #[test]
+    fn saved_history_replays_a_hub_receipt() {
+        let card = orbit_task_create_row(
+            "orbit.task-create",
+            &json!({ "data": hub_row(mixed_subtasks()) }),
+        )
+        .expect("card");
+        let mut index = ThreadTaskLinks::default();
+        index.observe(&card);
+        let saved = serde_json::to_vec(&index).expect("save");
+        let reopened: ThreadTaskLinks = serde_json::from_slice(&saved).expect("restore");
+        assert_eq!(
+            reopened.links.get(&6120).map(String::as_str),
+            Some("Receipt counts")
+        );
+        // A replayed compact receipt reads the same card the live one did.
+        let replay = json!({ "orbitTask": card.clone() });
+        assert_eq!(
+            orbit_task_create_row("orbit.task-create", &replay),
+            Some(card)
+        );
+    }
+
     fn row() -> Value {
         json!({
             "id": 5753,
@@ -349,6 +464,10 @@ mod tests {
         let mut failed = json!({ "orbitTask": row() });
         failed["isError"] = json!(true);
         assert!(orbit_task_create_row(name, &failed).is_none());
+        let compacted_failure = Value::Object(
+            conn_contract::tool_output::compact_dynamic_tool_output(&failed).expect("compact"),
+        );
+        assert!(orbit_task_create_row(name, &compacted_failure).is_none());
         assert!(orbit_task_create_row(name, &json!("not json")).is_none());
         assert!(orbit_task_create_row(name, &json!({ "data": {} })).is_none());
         assert!(orbit_task_create_row(name, &json!({ "sentMessage": "hi" })).is_none());

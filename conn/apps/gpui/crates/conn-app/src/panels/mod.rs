@@ -160,6 +160,13 @@ pub(crate) fn surface_addon_id(tab: &RightPanelTab) -> Option<&str> {
     })
 }
 
+/// Whether `tabs` holds a tab that shows web panel `id`.
+fn addon_tab_open(tabs: &RightPanelTabs, id: &str) -> bool {
+    tabs.tabs().iter().any(
+        |surface| matches!(surface, PanelSurface::Kind(tab) if surface_addon_id(tab) == Some(id)),
+    )
+}
+
 /// True when the profile hides the web panel `tab` shows: the tab leaves the menu, its shortcut
 /// and the offered tabs.
 #[must_use]
@@ -320,6 +327,8 @@ mod toolbar_source_tests {
 /// hundred MB) and its last frame in the sprite atlas. Six covers a few threads with a tab or
 /// two each, the usual working set, and caps the worst case near a couple of GB.
 const MAX_PARKED_BROWSERS: usize = 6;
+/// Idle web pages kept for threads not on screen that have no tab open for them (pages an
+/// agent mounted). An open panel's page never counts and is never released here.
 const MAX_PARKED_WEB_PANELS: usize = 8;
 
 #[cfg(test)]
@@ -1571,6 +1580,11 @@ impl RightPanel {
     }
 
     #[cfg(test)]
+    pub(crate) fn owner_for_test(&self) -> Option<&conn_state::PanelOwner> {
+        self.owner.as_ref()
+    }
+
+    #[cfg(test)]
     pub(crate) fn parked_addon_host_for_test(
         &self,
         owner: &conn_state::PanelOwner,
@@ -2114,23 +2128,27 @@ impl RightPanel {
         Ok(host)
     }
 
+    /// Releases the least recently used idle pages mounted only for agents, above
+    /// [`MAX_PARKED_WEB_PANELS`]. A page whose panel has a tab open in its thread stays: it is
+    /// open, only hidden, and keeps running until its tab closes.
     pub(crate) fn trim_parked_web_panels(&mut self, cx: &mut App) {
-        let count = self
-            .parked_web_panels
-            .values()
-            .map(HashMap::len)
-            .sum::<usize>();
-        let excess = count.saturating_sub(MAX_PARKED_WEB_PANELS);
+        let disposable = || {
+            self.parked_web_panels.iter().flat_map(|(owner, pages)| {
+                pages
+                    .iter()
+                    .filter(|(_, host)| !host.read(cx).tab_open())
+                    .map(move |(tab, host)| (owner, tab, host))
+            })
+        };
+        let excess = disposable().count().saturating_sub(MAX_PARKED_WEB_PANELS);
         if excess == 0 {
             return;
         }
         let mut idle = Vec::new();
-        for (owner, pages) in &self.parked_web_panels {
-            for (tab, host) in pages {
-                let page = host.read(cx);
-                if !page.busy() {
-                    idle.push((page.last_use(), owner.clone(), tab.clone()));
-                }
+        for (owner, tab, host) in disposable() {
+            let page = host.read(cx);
+            if !page.busy() {
+                idle.push((page.last_use(), owner.clone(), tab.clone()));
             }
         }
         idle.sort_unstable_by_key(|entry| entry.0);
@@ -2168,15 +2186,21 @@ impl RightPanel {
         self.pending_pr_command = None;
         self.pr_addon_last_mode = None;
         self.in_flight_pr_transition = None;
-        self.tabs = RightPanelTabs::default();
+        // Read the leaving thread's tabs as they go: its open panels park as open and keep
+        // running hidden; pages mounted only for an agent park as disposable.
+        let open_tabs = std::mem::take(&mut self.tabs);
         let mut pages = HashMap::new();
         pages.extend(
             self.addon_hosts
                 .drain()
                 .map(|(id, host)| (RightPanelTab::Addon(id), host)),
         );
-        for host in pages.values() {
-            host.update(cx, |page, cx| page.set_visible(false, cx));
+        for (tab, host) in &pages {
+            let open = surface_addon_id(tab).is_some_and(|id| addon_tab_open(&open_tabs, id));
+            host.update(cx, |page, cx| {
+                page.set_tab_open(open);
+                page.set_visible(false, cx);
+            });
         }
         if let Some(owner) = &self.owner
             && !pages.is_empty()
