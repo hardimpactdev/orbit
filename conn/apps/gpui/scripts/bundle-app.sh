@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Wraps a built conn-app binary in a macOS .app bundle so it launches like a normal
-# app (Dock icon, activation, keyboard focus, `conn://` URLs) and, in default signed mode,
+# Wraps a built conn-app binary in a macOS .app bundle so it launches like a normal app (Dock
+# icon, activation, keyboard focus, `orbit://` and `conn://` URLs) and, in default signed mode,
 # satisfies Vault's `--conn-bridge` caller signature check (`com.nckrtl.conn.dev` signed by
 # team `9SVJ4SYB9B`, matching `apps/desktop/scripts/electron-launcher.mjs`).
 #
@@ -10,14 +10,16 @@
 #
 # Default mode signs the assembled bundle locally (`--timestamp=none`, no hardened runtime):
 # `Commander.app` for `release` and `Commander Dev.app` for `debug`, so release and dev bundles
-# never share a path. With `--install` (or `CONN_INSTALL_APPLICATIONS=1`), it installs the signed
+# never share a path. Release bundles declare the `orbit` and `conn` URL schemes, debug bundles
+# `orbit-dev` and `conn-dev`; `conn` stays declared so older links keep opening. With
+# `--install` (or `CONN_INSTALL_APPLICATIONS=1`), it installs the signed
 # bundle to `/Applications/<bundle>` so sandboxed macOS apps like Vault (`Vault --conn-bridge`)
 # can verify its code signature on disk. Override signing with `CONN_DEV_SIGNING_IDENTITY`
 # (`-` forces ad-hoc signing).
 #
 # Unsigned release assembly (`--unsigned-release` or `release --unsigned`) builds a clean,
-# unsigned `Commander.app` (`CFBundleIdentifier=com.nckrtl.conn`, URL scheme `conn`) in a fresh
-# staging tree for Orbit's `macos.app_sign` signing contract:
+# unsigned `Commander.app` (`CFBundleIdentifier=com.nckrtl.conn`, URL schemes `orbit` and
+# `conn`) in a fresh staging tree for Orbit's `macos.app_sign` signing contract:
 #   - requires the `release` profile, an approved semver `--version`, and an exact 40-character
 #     lowercase hex `--commit`, and refuses `--install` or non-release `CONN_BUNDLE_ID`;
 #   - sets `CFBundleShortVersionString` to `--version` and records `--commit` in `OrbitSourceCommit`
@@ -216,11 +218,11 @@ TEAM_ID="${CONN_APPLE_TEAM_ID:-9SVJ4SYB9B}"
 if [[ "$PROFILE" == "release" ]]; then
   BUNDLE_ID="${CONN_BUNDLE_ID:-com.nckrtl.conn}"
   DISPLAY_NAME="Commander"
-  URL_SCHEME="conn"
+  URL_SCHEMES=(orbit conn)
 else
   BUNDLE_ID="${CONN_BUNDLE_ID:-com.nckrtl.conn.dev}"
   DISPLAY_NAME="Commander Dev"
-  URL_SCHEME="conn-dev"
+  URL_SCHEMES=(orbit-dev conn-dev)
 fi
 # The bundle directory follows the visible name: `Commander.app` (release, the name Orbit signs
 # and installs) or `Commander Dev.app` (debug).
@@ -252,6 +254,12 @@ write_info_plist() {
   local short_version="0.1.0"
   local commit_entry=""
   local cef_entries=""
+  local scheme_lines=""
+  local scheme
+  for scheme in "${URL_SCHEMES[@]}"; do
+    scheme_lines+="        <string>${scheme}</string>"$'\n'
+  done
+  scheme_lines="${scheme_lines%$'\n'}"
   if [[ "$UNSIGNED" == "1" ]]; then
     short_version="$RELEASE_VERSION"
     commit_entry="  <key>OrbitSourceCommit</key><string>${RELEASE_COMMIT}</string>"$'\n'
@@ -282,7 +290,7 @@ ${commit_entry}${cef_entries}  <key>LSMinimumSystemVersion</key><string>27.0</st
       <key>CFBundleURLName</key><string>${BUNDLE_ID}</string>
       <key>CFBundleURLSchemes</key>
       <array>
-        <string>${URL_SCHEME}</string>
+${scheme_lines}
       </array>
     </dict>
   </array>
