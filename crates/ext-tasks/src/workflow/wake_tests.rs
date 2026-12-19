@@ -1334,7 +1334,7 @@ impl TaskMergeQueue for MergeQueue {
 
 /// The test database with one [`Fake`] bound as the Gateway's Host, so live events and the steps both reach it, and a
 /// [`MergeQueue`] that starts no round until a test gives it one.
-pub(super) fn app() -> Application {
+pub(crate) fn app() -> Application {
     crate::tests::app_with(|services| {
         services.instance(crate::wake::WakeState::default());
         services.instance(crate::park::ParkState::default());
