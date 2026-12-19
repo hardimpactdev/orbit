@@ -48,6 +48,13 @@ interface DetailViewProps {
   reviewersLoading: boolean;
   labelCandidates: PullRequestLabelCandidate[];
   labelsLoading: boolean;
+  /**
+   * Whether Station RPC backs reviewer and label pickers and viewed-file state. `false` on iPhone,
+   * where only Hub `api.send` is relayed: those controls are hidden, never left to fail.
+   */
+  stationExtras?: boolean;
+  /** Whether the host can send a prompt to the active thread (`Fix failing checks`, `Fix comments`). */
+  canSendPrompt?: boolean;
   onDismissNotice: () => void;
   onTabChange: (tab: DetailTab) => void;
   onBackToInbox: () => void;
@@ -132,6 +139,8 @@ export function DetailView({
   reviewersLoading,
   labelCandidates,
   labelsLoading,
+  stationExtras = true,
+  canSendPrompt = true,
   onDismissNotice,
   onTabChange,
   onBackToInbox,
@@ -203,11 +212,14 @@ export function DetailView({
     detail.capabilities.edit?.changeRequest && detail.viewerPermissions.editChangeRequest !== false,
   );
   const canPickReviewers =
+    stationExtras &&
     detail.capabilities.reviewers.request &&
     detail.capabilities.reviewers.listCandidates &&
     detail.viewerPermissions.requestReviewers;
-  const canPickLabels = Boolean(detail.capabilities.labels && detail.viewerPermissions.labels);
-  const canToggleViewed = Boolean(detail.capabilities.viewedFiles);
+  const canPickLabels = Boolean(
+    stationExtras && detail.capabilities.labels && detail.viewerPermissions.labels,
+  );
+  const canToggleViewed = Boolean(stationExtras && detail.capabilities.viewedFiles);
   const reactionsEnabled = Boolean(detail.capabilities.reactions);
   const isOpen = detail.state === "open";
   const showMerge =
@@ -799,7 +811,7 @@ export function DetailView({
           <ChecksTab
             checks={detail.checks}
             onOpenExternal={onOpenExternal}
-            onFixFailingChecks={onFixFailingChecks}
+            onFixFailingChecks={canSendPrompt ? onFixFailingChecks : undefined}
           />
         )}
 
@@ -813,7 +825,7 @@ export function DetailView({
             onResolveThread={onResolveThread}
             onSubmitReview={onSubmitReview}
             onToggleReaction={onToggleReaction}
-            onFixReviewThreads={onFixReviewThreads}
+            onFixReviewThreads={canSendPrompt ? onFixReviewThreads : undefined}
             onOpenExternal={onOpenExternal}
             onJumpToFile={onJumpToFile}
           />

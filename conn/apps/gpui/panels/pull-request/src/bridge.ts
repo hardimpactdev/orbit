@@ -9,6 +9,9 @@ import type {
   PullRequestDiffResult,
   PullRequestListEntry,
   PullRequestRef,
+  WebKitMessageHandler,
+  WebKitPanelRequest,
+  WebKitPanelResponse,
   WebMcpTool,
 } from "@/types";
 
@@ -20,8 +23,183 @@ export interface SseEvent {
 }
 
 export interface HostBridgeRpcError extends Error {
-  kind: "rpc" | "connection" | "no_connection" | "http";
+  kind: "rpc" | "connection" | "no_connection" | "http" | "unsupported";
   details?: unknown;
+}
+
+function bridgeError(
+  kind: HostBridgeRpcError["kind"],
+  message: string,
+  details?: unknown,
+): HostBridgeRpcError {
+  const err = new Error(message) as HostBridgeRpcError;
+  err.kind = kind;
+  if (details !== undefined) err.details = details;
+  return err;
+}
+
+// ─── Transport capabilities ─────────────────────────────────────────────────
+
+/** Name of the iPhone `WKScriptMessageHandlerWithReply` (`PanelBridge.handlerName`). */
+export const WEBKIT_HANDLER_NAME = "connPanel";
+/** Requests one document may have in flight on iPhone (`PanelBridge.maxPending`). */
+export const WEBKIT_MAX_CONCURRENT = 8;
+/** Per-request timeout the panel asks the iPhone relay for. */
+export const WEBKIT_REQUEST_TIMEOUT_MS = 30_000;
+
+/** What the current host bridge can do. Hub `api.send` is available on every transport. */
+export interface BridgeCapabilities {
+  transport: "loopback" | "webkit";
+  /** Station `/conn/rpc`: thread context, reviewers, labels, viewed-file state. */
+  stationRpc: boolean;
+  /** Station `/conn/host-action`: open links natively and send prompts to the active thread. */
+  hostActions: boolean;
+  /** Station `/conn/events` SSE. */
+  liveEvents: boolean;
+}
+
+export function isWebKitBridge(bridge: ConnPanelBridgeConfig | null | undefined): boolean {
+  return bridge?.transport === "webkit";
+}
+
+export function bridgeCapabilities(bridge: ConnPanelBridgeConfig): BridgeCapabilities {
+  const webkit = isWebKitBridge(bridge);
+  return {
+    transport: webkit ? "webkit" : "loopback",
+    stationRpc: !webkit,
+    hostActions: !webkit,
+    liveEvents: !webkit,
+  };
+}
+
+/** The iPhone panel handler, when this page runs inside Conn for iPhone. */
+export function webkitPanelHandler(): WebKitMessageHandler | null {
+  if (typeof window === "undefined") return null;
+  const handler = window.webkit?.messageHandlers?.[WEBKIT_HANDLER_NAME];
+  return handler && typeof handler.postMessage === "function" ? handler : null;
+}
+
+/** The bridge config for the iPhone handler: no URL, no token. */
+export function webkitBridgeConfig(): ConnPanelBridgeConfig {
+  return { url: "", token: "", transport: "webkit" };
+}
+
+export function bridgeConfigsEqual(
+  a: ConnPanelBridgeConfig | null,
+  b: ConnPanelBridgeConfig,
+): boolean {
+  return (
+    a !== null &&
+    a.url === b.url &&
+    a.token === b.token &&
+    (a.transport ?? "loopback") === (b.transport ?? "loopback")
+  );
+}
+
+// ─── iPhone WebKit transport ────────────────────────────────────────────────
+
+let webkitInFlight = 0;
+const webkitWaiters: Array<() => void> = [];
+
+async function acquireWebKitSlot(): Promise<void> {
+  if (webkitInFlight < WEBKIT_MAX_CONCURRENT) {
+    webkitInFlight += 1;
+    return;
+  }
+  await new Promise<void>((resolve) => webkitWaiters.push(resolve));
+}
+
+function releaseWebKitSlot(): void {
+  const next = webkitWaiters.shift();
+  if (next) {
+    // Hand the slot straight to the next waiter; the in-flight count is unchanged.
+    next();
+  } else {
+    webkitInFlight = Math.max(0, webkitInFlight - 1);
+  }
+}
+
+/** Requests currently in flight on the iPhone handler (for tests and diagnostics). */
+export function webkitRequestsInFlight(): number {
+  return webkitInFlight;
+}
+
+/** Decodes standard base64 as UTF-8 text. Invalid input throws. */
+export function decodeBase64Utf8(encoded: string): string {
+  const binary = atob(encoded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return new TextDecoder("utf-8").decode(bytes);
+}
+
+function parseWebKitReply(raw: unknown): WebKitPanelResponse {
+  if (!raw || typeof raw !== "object") {
+    throw bridgeError("connection", "The Conn bridge returned an unreadable reply.");
+  }
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.status !== "number" || typeof obj.bodyBase64 !== "string") {
+    throw bridgeError("connection", "The Conn bridge returned an unreadable reply.");
+  }
+  const headers: Record<string, string> = {};
+  if (obj.headers && typeof obj.headers === "object" && !Array.isArray(obj.headers)) {
+    for (const [name, value] of Object.entries(obj.headers as Record<string, unknown>)) {
+      if (typeof value === "string") headers[name.toLowerCase()] = value;
+    }
+  }
+  return {
+    status: obj.status,
+    statusText: typeof obj.statusText === "string" ? obj.statusText : "",
+    headers,
+    bodyBase64: obj.bodyBase64,
+    ...(typeof obj.text === "string" ? { text: obj.text } : {}),
+    truncated: obj.truncated === true,
+  };
+}
+
+/** The reply body as text: `text` when the handler sent it, else the decoded `bodyBase64`. */
+export function webkitReplyText(reply: WebKitPanelResponse): string {
+  if (typeof reply.text === "string") return reply.text;
+  if (!reply.bodyBase64) return "";
+  try {
+    return decodeBase64Utf8(reply.bodyBase64);
+  } catch {
+    throw bridgeError("connection", "The Conn bridge returned a body that is not base64.");
+  }
+}
+
+/**
+ * Sends one request through `window.webkit.messageHandlers.connPanel`. At most
+ * `WEBKIT_MAX_CONCURRENT` requests are in flight; later ones wait for a slot. The page adds no
+ * credentials: the native relay binds the request to the panel registration itself. A refusal
+ * (foreign origin, revoked grant, busy, Hub endpoint refused) rejects with its message.
+ */
+export async function webkitSend(request: WebKitPanelRequest): Promise<WebKitPanelResponse> {
+  const handler = webkitPanelHandler();
+  if (!handler) {
+    throw bridgeError("no_connection", "The Conn bridge is not available on this page.");
+  }
+  await acquireWebKitSlot();
+  try {
+    let raw: unknown;
+    try {
+      raw = await handler.postMessage(request);
+    } catch (err) {
+      const message =
+        typeof err === "string" && err.trim()
+          ? err.trim()
+          : err instanceof Error && err.message.trim()
+            ? err.message.trim()
+            : "The Conn bridge request failed.";
+      throw bridgeError("connection", message, err);
+    }
+    return parseWebKitReply(raw);
+  } finally {
+    releaseWebKitSlot();
+  }
+}
+
+function stationUnavailable(feature: string): HostBridgeRpcError {
+  return bridgeError("unsupported", `${feature} is not available on this device.`);
 }
 
 function isLoopbackHost(hostname: string): boolean {
@@ -122,6 +300,9 @@ export async function connRpc<T = unknown>(
   method: string,
   payload: Record<string, unknown> = {},
 ): Promise<T> {
+  if (!bridgeCapabilities(bridge).stationRpc) {
+    throw stationUnavailable(`Conn ${method}`);
+  }
   const baseUrl = bridge.url.replace(/\/+$/, "");
   const res = await fetch(`${baseUrl}/conn/rpc`, {
     method: "POST",
@@ -149,6 +330,9 @@ export async function connPullRequestDiffPage(
   reference: PullRequestRef,
   options?: { cursor?: string | null; path?: string | null; commit?: string | null },
 ): Promise<PullRequestDiffResult> {
+  if (!bridgeCapabilities(bridge).stationRpc) {
+    throw stationUnavailable("The Conn pull request diff");
+  }
   const baseUrl = bridge.url.replace(/\/+$/, "");
   const body: Record<string, unknown> = {
     projectId: reference.projectId,
@@ -195,18 +379,60 @@ export async function connPullRequestDiffPage(
   return parsed.result;
 }
 
+function parseGatewayReply<T>(status: number, bodyText: string, path: string): T {
+  let parsed: { data?: T; message?: unknown; error?: unknown } | null = null;
+  try {
+    parsed = JSON.parse(bodyText) as { data?: T; message?: unknown; error?: unknown };
+  } catch {
+    parsed = null;
+  }
+  if (status < 200 || status >= 300) {
+    const errObj =
+      parsed?.error && typeof parsed.error === "object"
+        ? (parsed.error as { message?: unknown; code?: unknown })
+        : null;
+    const message =
+      (typeof errObj?.message === "string" && errObj.message.trim()) ||
+      (typeof parsed?.message === "string" && parsed.message.trim()) ||
+      (typeof parsed?.error === "string" && parsed.error.trim()) ||
+      `Orbit Gateway returned ${status}`;
+    throw new Error(message);
+  }
+  if (!parsed || parsed.data === undefined) {
+    throw new Error(`Unexpected Orbit Gateway response for ${path}`);
+  }
+  return parsed.data;
+}
+
 export async function orbitGatewayRequest<T = unknown>(
   bridge: ConnPanelBridgeConfig,
   method: "GET" | "POST" | "PUT" | "DELETE",
   path: string,
   body?: unknown,
 ): Promise<T> {
+  const url = `${ORBIT_GATEWAY_URL}${path}`;
+  const encodedBody = body !== undefined ? JSON.stringify(body) : null;
+
+  if (isWebKitBridge(bridge)) {
+    const headers: Record<string, string> = { Accept: "application/json" };
+    if (encodedBody !== null) headers["Content-Type"] = "application/json";
+    const reply = await webkitSend({
+      method,
+      url,
+      headers,
+      ...(encodedBody !== null ? { body: encodedBody } : {}),
+      timeoutMs: WEBKIT_REQUEST_TIMEOUT_MS,
+    });
+    if (reply.truncated) {
+      throw bridgeError("http", `The Orbit Gateway response for ${path} was too large to load.`);
+    }
+    return parseGatewayReply<T>(reply.status, webkitReplyText(reply), path);
+  }
+
   const baseUrl = bridge.url.replace(/\/+$/, "");
   const headers = [{ name: "Accept", value: "application/json" }];
-  let encodedBody: string | null = null;
-  if (body !== undefined) {
+  if (encodedBody !== null) {
     headers.push({ name: "Content-Type", value: "application/json" });
-    encodedBody = JSON.stringify(body);
   }
   const res = await fetch(`${baseUrl}/api/send`, {
     method: "POST",
@@ -216,7 +442,7 @@ export async function orbitGatewayRequest<T = unknown>(
     },
     body: JSON.stringify({
       method,
-      url: `${ORBIT_GATEWAY_URL}${path}`,
+      url,
       headers,
       body: encodedBody,
     }),
@@ -232,28 +458,7 @@ export async function orbitGatewayRequest<T = unknown>(
   if (reply.error) {
     throw new Error(reply.error);
   }
-  let parsed: { data?: T; message?: unknown; error?: unknown } | null = null;
-  try {
-    parsed = JSON.parse(reply.body) as { data?: T; message?: unknown; error?: unknown };
-  } catch {
-    parsed = null;
-  }
-  if (reply.status < 200 || reply.status >= 300) {
-    const errObj =
-      parsed?.error && typeof parsed.error === "object"
-        ? (parsed.error as { message?: unknown; code?: unknown })
-        : null;
-    const message =
-      (typeof errObj?.message === "string" && errObj.message.trim()) ||
-      (typeof parsed?.message === "string" && parsed.message.trim()) ||
-      (typeof parsed?.error === "string" && parsed.error.trim()) ||
-      `Orbit Gateway returned ${reply.status}`;
-    throw new Error(message);
-  }
-  if (!parsed || parsed.data === undefined) {
-    throw new Error(`Unexpected Orbit Gateway response for ${path}`);
-  }
-  return parsed.data;
+  return parseGatewayReply<T>(reply.status, reply.body, path);
 }
 
 export function normalizeHubEntry(
@@ -387,6 +592,18 @@ export async function dispatchHostAction(
   bridge: ConnPanelBridgeConfig,
   action: Record<string, unknown>,
 ): Promise<void> {
+  if (!bridgeCapabilities(bridge).hostActions) {
+    if (action.action === "openExternal" && typeof action.url === "string") {
+      if (typeof window === "undefined" || typeof window.open !== "function") {
+        throw stationUnavailable("Opening links");
+      }
+      // The iPhone web view hands new-window navigations to the system browser. `noopener`
+      // makes `window.open` return null even when it opened, so its result is not checked.
+      window.open(action.url, "_blank", "noopener,noreferrer");
+      return;
+    }
+    throw stationUnavailable("This action");
+  }
   const baseUrl = bridge.url.replace(/\/+$/, "");
   const res = await fetch(`${baseUrl}/conn/host-action`, {
     method: "POST",
@@ -413,6 +630,10 @@ export function subscribeConnEvents(
   bridge: ConnPanelBridgeConfig,
   onEvent: (event: SseEvent) => void,
 ): () => void {
+  if (!bridgeCapabilities(bridge).liveEvents) {
+    // The iPhone handler relays only Hub `api.send`; there is no Station event stream.
+    return () => {};
+  }
   const baseUrl = bridge.url.replace(/\/+$/, "");
   let stopped = false;
   let controller: AbortController | null = null;
@@ -549,6 +770,9 @@ export function bootstrapConnPanel(callbacks: HostBootstrapCallbacks): () => voi
     : null;
   if (queryBridge) {
     callbacks.onBridge(queryBridge);
+  } else if (webkitPanelHandler()) {
+    // Conn for iPhone: the page gets no URL or token, only the `connPanel` handler.
+    callbacks.onBridge(webkitBridgeConfig());
   }
   const ownerKey = params.get("ownerKey");
   if (ownerKey) {

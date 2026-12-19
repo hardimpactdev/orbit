@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { EmptyState, LoadingRow } from "@/components/EmptyState";
 import {
   bootstrapConnPanel,
+  bridgeCapabilities,
+  bridgeConfigsEqual,
   connRpc,
   dispatchHostAction,
   hubPullRequestWrite,
@@ -129,6 +131,11 @@ export function App() {
 
   const target = explicitTarget ?? resolvedTarget;
   const targetKey = makeTargetKey(target);
+  // Station RPC, host actions and SSE exist only on the Mac loopback bridge. On iPhone every read
+  // and write goes through Hub `api.send`, and the Station-only extras are hidden.
+  const capabilities = bridge ? bridgeCapabilities(bridge) : null;
+  const stationRpc = capabilities?.stationRpc ?? false;
+  const hostActions = capabilities?.hostActions ?? false;
 
   const generationRef = useRef(0);
   const targetSessionRef = useRef(0);
@@ -162,8 +169,7 @@ export function App() {
   stateRef.current.diffsByPath = diffsByPath;
 
   const setBridgeSynced = useCallback((next: ConnPanelBridgeConfig) => {
-    const cur = stateRef.current.bridge;
-    if (cur && cur.url === next.url && cur.token === next.token) return;
+    if (bridgeConfigsEqual(stateRef.current.bridge, next)) return;
     stateRef.current.bridge = next;
     setBridge(next);
   }, []);
@@ -268,7 +274,8 @@ export function App() {
       setResolving(false);
       return;
     }
-    if (!context?.threadId) {
+    if (!context?.threadId || !bridgeCapabilities(bridge).stationRpc) {
+      // No active thread, or no Station RPC to read it (iPhone): only explicit targets apply.
       resolvedSourceRef.current = null;
       resolvedBranchRef.current = null;
       setResolvedTargetIfChanged(null);
@@ -584,6 +591,23 @@ export function App() {
     },
     [handleSelectFile, setActiveTabSynced],
   );
+
+  // Without Station SSE (iPhone), reload when the panel becomes visible again.
+  useEffect(() => {
+    if (!bridge || bridgeCapabilities(bridge).liveEvents) return;
+    if (typeof document === "undefined") return;
+    const onVisibility = () => {
+      if (document.visibilityState !== "visible") return;
+      const cur = stateRef.current;
+      if (cur.viewMode === "inbox") {
+        setRefreshNonce((n) => n + 1);
+      } else if (cur.target) {
+        void loadDetailAndActivity(cur.target, true);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, [bridge, loadDetailAndActivity]);
 
   // Live SSE updates (`orbit.pull_requests.invalidation`, `pullRequests.refresh`, `connection`).
   useEffect(() => {
@@ -917,7 +941,7 @@ export function App() {
 
   const handleSendPrompt = useCallback((prompt: string) => {
     const activeBridge = stateRef.current.bridge;
-    if (!activeBridge) return;
+    if (!activeBridge || !bridgeCapabilities(activeBridge).hostActions) return;
     void dispatchHostAction(activeBridge, { action: "sendPrompt", prompt }).catch((err) => {
       setNotice(err instanceof Error ? err.message : String(err));
     });
@@ -1017,6 +1041,7 @@ export function App() {
   const handleLoadReviewers = useCallback(() => {
     const cur = stateRef.current;
     if (!cur.bridge || !cur.target || !cur.targetKey) return;
+    if (!bridgeCapabilities(cur.bridge).stationRpc) return;
     const opKey = cur.targetKey;
     const gen = ++reviewerGenRef.current;
     setReviewersLoading(true);
@@ -1046,6 +1071,7 @@ export function App() {
       if (!cur.bridge || !cur.target || !cur.targetKey) return;
       const opTarget = cur.target;
       const opKey = cur.targetKey;
+      if (!bridgeCapabilities(cur.bridge).stationRpc) return;
       const nextRequested = !candidate.isRequested;
       setReviewerCandidates((prev) =>
         prev.map((c) =>
@@ -1081,6 +1107,7 @@ export function App() {
   const handleLoadLabels = useCallback(() => {
     const cur = stateRef.current;
     if (!cur.bridge || !cur.target || !cur.targetKey) return;
+    if (!bridgeCapabilities(cur.bridge).stationRpc) return;
     const opKey = cur.targetKey;
     const gen = ++labelGenRef.current;
     setLabelsLoading(true);
@@ -1110,6 +1137,7 @@ export function App() {
       if (!cur.bridge || !cur.target || !cur.targetKey) return;
       const opTarget = cur.target;
       const opKey = cur.targetKey;
+      if (!bridgeCapabilities(cur.bridge).stationRpc) return;
       const nextApplied = !candidate.isApplied;
       setLabelCandidates((prev) =>
         prev.map((c) => (c.name === candidate.name ? { ...c, isApplied: nextApplied } : c)),
@@ -1286,6 +1314,7 @@ export function App() {
     (path: string, viewed: boolean) => {
       const cur = stateRef.current;
       if (!cur.bridge || !cur.target || !cur.targetKey) return;
+      if (!bridgeCapabilities(cur.bridge).stationRpc) return;
       const opTarget = cur.target;
       const opKey = cur.targetKey;
       const prevState = viewedStates[path];
@@ -1316,7 +1345,9 @@ export function App() {
     return <LoadingRow label="Connecting to Conn host…" full />;
   }
 
-  if (viewMode === "inbox") {
+  // iPhone has no thread context to resolve a PR from: without an explicit target the panel stays
+  // on the inbox instead of opening an empty detail view.
+  if (viewMode === "inbox" || (!stationRpc && !target)) {
     return (
       <InboxView
         bridge={bridge}
@@ -1361,6 +1392,8 @@ export function App() {
         reviewersLoading={reviewersLoading}
         labelCandidates={labelCandidates}
         labelsLoading={labelsLoading}
+        stationExtras={stationRpc}
+        canSendPrompt={hostActions}
         onDismissNotice={() => setNotice(null)}
         onTabChange={setActiveTabSynced}
         onBackToInbox={handleBackToInbox}
