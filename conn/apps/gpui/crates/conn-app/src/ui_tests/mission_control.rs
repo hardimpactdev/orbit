@@ -435,3 +435,253 @@ fn mission_control_palette_opens_fleet() {
         "{groups:?}"
     );
 }
+
+/// Posts `body` to the Tasks page's own loopback bridge as the page does
+/// (`POST /conn/host-action`), from `origin`, and returns the HTTP status.
+async fn post_to_tasks_bridge(bridge: &(String, String), origin: &str, body: &str) -> u16 {
+    let (url, token) = bridge.clone();
+    let (origin, body) = (origin.to_owned(), body.to_owned());
+    conn_ui::RT
+        .spawn(async move {
+            reqwest::Client::new()
+                .post(format!("{url}/conn/host-action"))
+                .bearer_auth(token)
+                .header("Origin", origin)
+                .header("Content-Type", "application/json")
+                .body(body)
+                .send()
+                .await
+                .expect("bridge answer")
+                .status()
+                .as_u16()
+        })
+        .await
+        .expect("request task")
+}
+
+/// Runs the app until `done` holds for the right panel, so the bridge's host action task delivers.
+fn pump_until(
+    cx: &mut TestAppContext,
+    panel: &gpui_kit::Entity<crate::panels::RightPanel>,
+    what: &str,
+    done: impl Fn(&crate::panels::RightPanel) -> bool,
+) {
+    for _ in 0..500 {
+        cx.run_until_parked();
+        if cx.read(|cx| done(panel.read(cx))) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("timed out waiting until {what}");
+}
+
+/// The hosted Tasks page sends `openFleetInstance` through its real bridge: Mission Control shows
+/// the native Fleet view with that Hub Instance selected, keeps the Work page and its task, and
+/// never connects to, wakes or changes the Instance. Unknown ids wait for a Hub read that lists
+/// them; invalid ids and foreign origins never reach the app.
+#[gpui_kit::test]
+async fn mission_control_open_fleet_instance_through_the_bridge_selects_it_in_fleet(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let (window, app) = mount_two_thread_app(cx);
+    let panel = right_panel(cx, &app);
+    let opened = Rc::new(Cell::new(0usize));
+    let other_events = Rc::new(Cell::new(0usize));
+    let _sub = cx.update(|cx| {
+        let (opened, other_events) = (Rc::clone(&opened), Rc::clone(&other_events));
+        cx.subscribe(&panel, move |_, event, _| match event {
+            crate::panels::RightPanelEvent::ShowFleet => opened.set(opened.get() + 1),
+            _ => other_events.set(other_events.get() + 1),
+        })
+    });
+    cx.update(|cx| {
+        panel.update(cx, |panel, _| {
+            panel.set_addons_for_test(std::sync::Arc::from([tasks_addon(&dir)]));
+        });
+        app.update(cx, |app, cx| {
+            app.select_thread("thread-selected", cx);
+            app.set_fleet_for_test(inventory_fleet());
+            app.push_mission_control_fleet(cx);
+            app.open_task_in_panel(99, cx);
+        });
+    });
+    render_frames(cx, window);
+    let host = cx
+        .read(|cx| panel.read(cx).addon_host_for_test(TASKS_ADDON_ID))
+        .expect("Work page mounted");
+    let bridge = cx
+        .read(|cx| host.read(cx).bridge_for_test())
+        .expect("the Tasks page holds the bridge");
+    let origin = bridge.0.clone();
+    let sessions_before = cx.read(|cx| app.read(cx).orbit_session_ids_for_test());
+    let fleet_before = cx.read(|cx| app.read(cx).fleet_for_test().clone());
+    cx.read(|cx| {
+        assert_eq!(
+            panel.read(cx).mission_control_section(),
+            MissionControlSection::Work
+        );
+    });
+    let events_before = other_events.get();
+
+    // A sleeping Instance: Fleet opens with it selected, and it stays asleep.
+    let status = post_to_tasks_bridge(
+        &bridge,
+        &origin,
+        r#"{"action":"openFleetInstance","instanceId":43}"#,
+    )
+    .await;
+    assert_eq!(status, 200);
+    pump_until(cx, &panel, "Fleet shows Instance 43", |p| {
+        p.mission_control_fleet().1 == Some(43)
+    });
+    render_frames(cx, window);
+    cx.read(|cx| {
+        let p = panel.read(cx);
+        assert_eq!(p.mission_control_section(), MissionControlSection::Fleet);
+        assert_eq!(p.fleet_requested_instance(), None);
+        assert_eq!(
+            p.selected_task_for_test(cx),
+            Some(99),
+            "Work keeps its task"
+        );
+        let same = p
+            .addon_host_for_test(TASKS_ADDON_ID)
+            .expect("still mounted");
+        assert_eq!(same.entity_id(), host.entity_id(), "the same Work page");
+        assert!(!host.read(cx).is_visible(cx), "Fleet covers the Work page");
+        assert_eq!(
+            p.mission_control_fleet()
+                .0
+                .instance(43)
+                .map(|r| r.availability),
+            Some(OrbitInstanceAvailability::Sleeping)
+        );
+        let app = app.read(cx);
+        assert_eq!(app.layout().right_panel_tab, RightPanelTab::Tasks);
+        assert_eq!(app.fleet_for_test(), &fleet_before, "no Hub record changed");
+        assert_eq!(
+            app.orbit_session_ids_for_test(),
+            sessions_before,
+            "no session opened"
+        );
+    });
+    assert_eq!(opened.get(), 1, "one navigation request");
+    assert_eq!(
+        other_events.get(),
+        events_before,
+        "nothing else asked of the app: no connect, wake or prompt"
+    );
+    assert!(labelled(cx, window, "Orbit / task-43"), "the selected row");
+
+    // A Station-less Instance from another Node selects the same way.
+    let status = post_to_tasks_bridge(
+        &bridge,
+        &origin,
+        r#"{"action":"openFleetInstance","instanceId":45}"#,
+    )
+    .await;
+    assert_eq!(status, 200);
+    pump_until(cx, &panel, "Fleet shows Instance 45", |p| {
+        p.mission_control_fleet().1 == Some(45)
+    });
+
+    // An id the inventory does not list: Fleet says so and selects nothing, until a Hub read
+    // that lists it arrives. Navigation itself reads nothing from the Hub.
+    let status = post_to_tasks_bridge(
+        &bridge,
+        &origin,
+        r#"{"action":"openFleetInstance","instanceId":77}"#,
+    )
+    .await;
+    assert_eq!(status, 200);
+    pump_until(cx, &panel, "Fleet records the request for 77", |p| {
+        p.fleet_requested_instance() == Some(77)
+    });
+    render_frames(cx, window);
+    cx.read(|cx| {
+        let p = panel.read(cx);
+        assert_eq!(p.mission_control_fleet().1, None, "no stale highlight");
+        assert_eq!(p.mission_control_section(), MissionControlSection::Fleet);
+        assert_eq!(app.read(cx).fleet_for_test(), &fleet_before);
+    });
+    assert!(
+        labelled(cx, window, "Instance #77 isn't in your Fleet."),
+        "Fleet says the Instance is not listed"
+    );
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            let mut fleet = inventory_fleet();
+            fleet.inventory.push(record(
+                77,
+                "task-77",
+                Some("mini"),
+                "active",
+                Some(PowerState::Stopped),
+                Some("env-77"),
+                OrbitInstanceAvailability::Sleeping,
+            ));
+            app.set_fleet_for_test(fleet);
+            app.push_mission_control_fleet(cx);
+        });
+    });
+    cx.read(|cx| {
+        let p = panel.read(cx);
+        assert_eq!(
+            p.mission_control_fleet().1,
+            Some(77),
+            "the Hub read lists it"
+        );
+        assert_eq!(p.fleet_requested_instance(), None);
+    });
+
+    // Invalid ids and foreign origins are refused by the bridge and never reach Fleet.
+    let refused = [
+        (
+            origin.as_str(),
+            r#"{"action":"openFleetInstance","instanceId":0}"#,
+            400,
+        ),
+        (
+            origin.as_str(),
+            r#"{"action":"openFleetInstance","instanceId":-4}"#,
+            400,
+        ),
+        (
+            origin.as_str(),
+            r#"{"action":"openFleetInstance","instanceId":"43"}"#,
+            400,
+        ),
+        (
+            "http://127.0.0.1:9",
+            r#"{"action":"openFleetInstance","instanceId":43}"#,
+            403,
+        ),
+    ];
+    for (from, body, expected) in refused {
+        assert_eq!(
+            post_to_tasks_bridge(&bridge, from, body).await,
+            expected,
+            "{body}"
+        );
+    }
+    for _ in 0..10 {
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    cx.read(|cx| {
+        assert_eq!(panel.read(cx).mission_control_fleet().1, Some(77));
+    });
+    assert_eq!(opened.get(), 3, "only the accepted requests navigated");
+
+    // Before any Hub read, Fleet says it is still looking.
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            panel.set_mission_control_fleet(MissionControlFleet::default(), cx);
+            panel.open_fleet_instance(43, cx);
+        });
+    });
+    assert!(labelled(cx, window, "Looking for Instance #43…"));
+}

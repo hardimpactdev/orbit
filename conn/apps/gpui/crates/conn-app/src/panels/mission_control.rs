@@ -247,11 +247,24 @@ pub(super) fn render_section_bar(
         .into_any_element()
 }
 
-/// The native Fleet view. `on_select` only changes which record is highlighted.
+/// What Fleet says about Hub Instance `instance_id`, which a page asked it to show
+/// (`openFleetInstance`) but the inventory does not list: still loading, or not shared.
+#[must_use]
+pub(crate) fn requested_instance_notice(fleet: &MissionControlFleet, instance_id: i64) -> String {
+    if fleet.loaded {
+        format!("Instance #{instance_id} isn't in your Fleet.")
+    } else {
+        format!("Looking for Instance #{instance_id}…")
+    }
+}
+
+/// The native Fleet view. `on_select` only changes which record is highlighted. `requested` is
+/// an Instance a page asked for that the inventory does not list.
 pub(super) fn render_fleet(
     tokens: &Tokens,
     fleet: &MissionControlFleet,
     selected: Option<i64>,
+    requested: Option<i64>,
     on_select: Rc<dyn Fn(i64, &mut Window, &mut App)>,
 ) -> AnyElement {
     let fg = to_hsla(tokens.foreground);
@@ -279,14 +292,47 @@ pub(super) fn render_fleet(
             )
             .into_any_element()
     };
+    let requested_banner = requested.map(|id| {
+        let text = requested_instance_notice(fleet, id);
+        div()
+            .id("mission-control-fleet-requested")
+            .a11y(
+                Role::Status,
+                "panel.mission-control.fleet.requested",
+                text.clone(),
+            )
+            .test_support()
+            .w_full()
+            .flex_shrink_0()
+            .px(px(PAD_X_PX))
+            .py(px(8.0))
+            .border_b_1()
+            .border_color(divider)
+            .text_size(px(UI_TEXT_PX))
+            .line_height(px(UI_LINE_HEIGHT_PX))
+            .text_color(muted)
+            .child(text)
+            .into_any_element()
+    });
+    let with_banner = |body: AnyElement| {
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .children(requested_banner)
+            .child(body)
+            .into_any_element()
+    };
     if !fleet.loaded && fleet.groups.is_empty() {
-        return notice("panel.mission-control.fleet.loading", "Loading the Fleet…");
+        return with_banner(notice(
+            "panel.mission-control.fleet.loading",
+            "Loading the Fleet…",
+        ));
     }
     if fleet.groups.is_empty() {
-        return notice(
+        return with_banner(notice(
             "panel.mission-control.fleet.empty",
             "No Nodes or Instances are shared with you.",
-        );
+        ));
     }
 
     let mut list = v_flex()
@@ -421,20 +467,23 @@ pub(super) fn render_fleet(
     let detail = selected
         .and_then(|id| fleet.instance(id))
         .map(|record| render_instance_detail(tokens, record));
-    v_flex()
-        .size_full()
-        .min_h_0()
-        .child(list)
-        .when_some(detail, |el, detail| {
-            el.child(
-                div()
-                    .w_full()
-                    .border_t_1()
-                    .border_color(divider)
-                    .child(detail),
-            )
-        })
-        .into_any_element()
+    with_banner(
+        v_flex()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .child(list)
+            .when_some(detail, |el, detail| {
+                el.child(
+                    div()
+                        .w_full()
+                        .border_t_1()
+                        .border_color(divider)
+                        .child(detail),
+                )
+            })
+            .into_any_element(),
+    )
 }
 
 fn render_instance_detail(tokens: &Tokens, record: &OrbitFleetInstance) -> AnyElement {

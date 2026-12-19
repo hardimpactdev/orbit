@@ -246,6 +246,10 @@ pub(crate) enum RightPanelEvent {
     },
     /// The Tasks panel's agent page closed.
     CloseTaskAgent,
+    /// A page asked Mission Control's Fleet to show an Instance (`openFleetInstance`) and the
+    /// panel already selected it. The shell shows the Mission Control tab and nothing else: no
+    /// connect, wake or Hub change.
+    ShowFleet,
     /// A browser tab's title changed, so the tab strip shows it.
     BrowserTitleChanged,
     /// A browser tab committed a new address, so its thread's saved layout follows.
@@ -472,6 +476,9 @@ pub struct RightPanel {
     mission_control_fleet: MissionControlFleet,
     /// The Hub Instance highlighted in Fleet. Selecting never connects, wakes or changes it.
     fleet_selected_instance: Option<i64>,
+    /// A Hub Instance a page asked Fleet to show (`openFleetInstance`) that the inventory does not
+    /// list yet. The next Hub read that lists it selects it; until then Fleet says so.
+    fleet_requested_instance: Option<i64>,
     /// Tracks whether the Pull Requests inbox tab has been rendered at least once.
     pull_requests_opened: bool,
     /// Last view mode synced to `pull-request-addon` (`detail` vs `inbox`), so switching
@@ -712,6 +719,7 @@ impl RightPanel {
             mission_control_section: MissionControlSection::default(),
             mission_control_fleet: MissionControlFleet::default(),
             fleet_selected_instance: None,
+            fleet_requested_instance: None,
             pull_requests_opened: false,
             pr_addon_last_mode: None,
             pending_pr_command: None,
@@ -3015,6 +3023,13 @@ impl RightPanel {
         {
             self.fleet_selected_instance = None;
         }
+        if let Some(id) = self
+            .fleet_requested_instance
+            .filter(|&id| fleet.instance(id).is_some())
+        {
+            self.fleet_selected_instance = Some(id);
+            self.fleet_requested_instance = None;
+        }
         self.mission_control_fleet = fleet;
         cx.notify();
     }
@@ -3022,7 +3037,31 @@ impl RightPanel {
     /// Highlights Hub Instance `instance_id` in Fleet, without connecting, waking or changing it.
     pub(crate) fn select_fleet_instance(&mut self, instance_id: i64, cx: &mut Context<'_, Self>) {
         self.fleet_selected_instance = Some(instance_id);
+        self.fleet_requested_instance = None;
         cx.notify();
+    }
+
+    /// Shows Fleet with Hub Instance `instance_id` selected (`openFleetInstance`). Navigation
+    /// only: it never connects to, wakes or changes the Instance, and reads nothing from the Hub.
+    /// An id the current inventory does not list stays requested: Fleet says it is not listed,
+    /// and a later Hub read that lists it selects it. The caller selects the Tasks tab.
+    pub(crate) fn open_fleet_instance(&mut self, instance_id: i64, cx: &mut Context<'_, Self>) {
+        if self.mission_control_fleet.instance(instance_id).is_some() {
+            self.fleet_selected_instance = Some(instance_id);
+            self.fleet_requested_instance = None;
+        } else {
+            self.fleet_selected_instance = None;
+            self.fleet_requested_instance = Some(instance_id);
+        }
+        self.mission_control_section = MissionControlSection::Fleet;
+        self.sync_surface_visibility(cx);
+        cx.notify();
+    }
+
+    /// The Hub Instance a page asked Fleet to show that the inventory does not list yet.
+    #[must_use]
+    pub(crate) fn fleet_requested_instance(&self) -> Option<i64> {
+        self.fleet_requested_instance
     }
 
     /// The Fleet view's inventory and highlighted Instance.
@@ -3995,6 +4034,14 @@ impl RightPanel {
                 cx.emit(RightPanelEvent::CloseTaskAgent);
                 cx.notify();
             }
+            web_host_bridge::HostPanelAction::OpenFleetInstance { instance_id } => {
+                // Re-check what the bridge validated: hot dispatch paths and tests reach here too.
+                if *instance_id <= 0 {
+                    return;
+                }
+                self.open_fleet_instance(*instance_id, cx);
+                cx.emit(RightPanelEvent::ShowFleet);
+            }
             web_host_bridge::HostPanelAction::OpenTab { .. } => {}
         }
     }
@@ -4020,6 +4067,7 @@ impl RightPanel {
                     &self.tokens,
                     &self.mission_control_fleet,
                     self.fleet_selected_instance,
+                    self.fleet_requested_instance,
                     Rc::new(move |id, _, cx| {
                         entity.update(cx, |this, cx| this.select_fleet_instance(id, cx));
                     }),
