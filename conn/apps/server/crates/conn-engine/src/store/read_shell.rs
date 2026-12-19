@@ -151,27 +151,55 @@ impl StoreRead<'_> {
         Ok((live, deleted))
     }
 
-    /// Each live or archived thread with a stored worktree path, as `{id, projectId,
-    /// worktreePath}`: archiving keeps a thread's worktree on disk.
+    /// Each live or archived thread with a stored worktree path or a well-formed folder
+    /// binding, as `{id, projectId, worktreePath, folderPath}`: archiving keeps a thread's
+    /// checkout on disk. The binding is read from the thread record, as
+    /// [`Self::bound_folders`] reads it; a malformed one comes back as null.
     pub(crate) fn work_threads(&self) -> StoreResult<Vec<Value>> {
         let mut stmt = self
             .conn
             .prepare_cached(
-                "SELECT id, project_id, json_extract(shell, '$.worktreePath') FROM threads
+                "SELECT id, project_id, json_extract(shell, '$.worktreePath'),
+                        CASE WHEN json_type(thread, '$.folderPath') = 'text'
+                             THEN json_extract(thread, '$.folderPath') END
+                 FROM threads
                  WHERE deleted = 0 AND shell IS NOT NULL
-                   AND json_extract(shell, '$.worktreePath') IS NOT NULL ORDER BY rowid",
+                   AND (json_extract(shell, '$.worktreePath') IS NOT NULL
+                        OR json_type(thread, '$.folderPath') = 'text')
+                 ORDER BY rowid",
             )
             .map_err(err)?;
-        stmt.query_map([], |row| {
-            Ok(json!({
-                "id": row.get::<_, String>(0)?,
-                "projectId": row.get::<_, Option<String>>(1)?,
-                "worktreePath": row.get::<_, String>(2)?,
-            }))
-        })
-        .map_err(err)?
-        .map(|row| row.map_err(err))
-        .collect()
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .map_err(err)?;
+        let mut threads = Vec::new();
+        for row in rows {
+            let (id, project_id, worktree_path, folder_path) = row.map_err(err)?;
+            let folder_path = folder_path.and_then(|path| {
+                let thread = json!({"worktreePath": null, "folderPath": path});
+                match crate::directory::resolve(&thread, None) {
+                    Ok(crate::directory::ThreadDirectory::Folder(path)) => Some(path),
+                    _ => None,
+                }
+            });
+            if worktree_path.is_none() && folder_path.is_none() {
+                continue;
+            }
+            threads.push(json!({
+                "id": id,
+                "projectId": project_id,
+                "worktreePath": worktree_path,
+                "folderPath": folder_path,
+            }));
+        }
+        Ok(threads)
     }
 
     /// Live and archived threads with an active run: archiving does not stop a run.

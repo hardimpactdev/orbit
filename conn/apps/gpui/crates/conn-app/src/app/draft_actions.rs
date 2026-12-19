@@ -743,6 +743,9 @@ impl ConnApp {
             strategy,
         );
         payload["workspaceStrategy"] = draft_workspace_strategy(&draft);
+        // The draft's pins carry this same `sourceDraftId`: Station moves them onto the new
+        // thread as it launches it.
+        payload["sourceDraftId"] = serde_json::Value::String(draft_id.clone());
         let message_id = payload["initialMessage"]["messageId"]
             .as_str()
             .map(str::to_owned);

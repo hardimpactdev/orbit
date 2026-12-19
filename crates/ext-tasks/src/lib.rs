@@ -592,9 +592,23 @@ async fn list_route(
     ))
 }
 
-async fn create_route(body: Result<Json<Value>, JsonRejection>) -> Result<Response, Refusal> {
+/// `task:create` knows its caller: a Backlog draft's submission ID is scoped to it, and a draft with a source link needs
+/// its Gateway access.
+async fn create_route(
+    RequestExtension(caller): RequestExtension<Caller>,
+    host: Inject<dyn Host>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Response, Refusal> {
     let Json(body) = body.map_err(|e| validation(e.body_text()))?;
-    Ok((StatusCode::CREATED, data(tasks::create(&body).await?)).into_response())
+    let by = tasks::Reader {
+        host: &*host,
+        caller: &caller,
+    };
+    Ok((
+        StatusCode::CREATED,
+        data(tasks::create(Some(by), &body).await?),
+    )
+        .into_response())
 }
 
 async fn show_route(

@@ -76,13 +76,10 @@ pub(crate) fn panel_tab_label<'a>(tab: &'a RightPanelTab, addons: &'a [PanelAddo
         RightPanelTab::Diff => "Diff",
         RightPanelTab::Terminal => "Terminal",
         RightPanelTab::Browser => "Browser",
-        RightPanelTab::Api => "API",
         RightPanelTab::Database => "Database",
-        RightPanelTab::Mcp => "MCP",
         // Mission Control: Work (`tasks-addon`) and the native Fleet view.
         RightPanelTab::Tasks => "Mission Control",
         RightPanelTab::PullRequests => "Pull requests",
-        RightPanelTab::LinkedItems => "Linked items",
         RightPanelTab::Device => "Device",
         RightPanelTab::File => "File",
         RightPanelTab::Addon(id) => addons
@@ -142,8 +139,8 @@ fn surface_icon(asset: &'static str, color: Hsla) -> gpui_kit::AnyElement {
 }
 
 /// Icon asset for a right-panel tab: superheroicons 16/solid through Conn's manifest
-/// (`Globe` browser (globe with grid), `Webhook`, `Database`, `ListTodo` checklist, `TerminalSquare`, `Files`,
-/// `FileDiff`, pull request, link, `Smartphone`), and the MCP brand mark.
+/// (`Globe` browser (globe with grid), `Database`, `ListTodo` checklist, `TerminalSquare`,
+/// `Files`, `FileDiff`, pull request, `Smartphone`); an add-on uses its manifest icon.
 #[must_use]
 pub(crate) fn panel_tab_icon_path(tab: &RightPanelTab, addons: &[PanelAddon]) -> &'static str {
     match tab {
@@ -151,12 +148,9 @@ pub(crate) fn panel_tab_icon_path(tab: &RightPanelTab, addons: &[PanelAddon]) ->
         RightPanelTab::Diff => "superhero/file-diff.svg",
         RightPanelTab::Terminal => "superhero/terminal-window.svg",
         RightPanelTab::Browser => "superhero/globe.svg",
-        RightPanelTab::Api => "superhero/webhook.svg",
         RightPanelTab::Database => "superhero/database.svg",
-        RightPanelTab::Mcp => "brand/mcp.svg",
         RightPanelTab::Tasks => "superhero/checklist.svg",
         RightPanelTab::PullRequests => "superhero/pull-request.svg",
-        RightPanelTab::LinkedItems => "superhero/link.svg",
         RightPanelTab::Device => "superhero/phone.svg",
         RightPanelTab::File => "superhero/file.svg",
         RightPanelTab::Addon(id) => addons
@@ -226,7 +220,7 @@ fn launcher_row_on_click<W: 'static, A: 'static>(
     })
 }
 
-/// The surface list in Conn's order (`RightPanelTab::MENU_ORDER`), followed by discovered
+/// The built-in surfaces in Conn's order (`RightPanelTab::MENU_ORDER`), followed by installed
 /// add-on panels, the single source for the `+` menu and the launcher.
 #[must_use]
 pub(crate) fn panel_menu_items(
@@ -234,63 +228,30 @@ pub(crate) fn panel_menu_items(
     addons: &[PanelAddon],
     has_project: bool,
 ) -> Vec<PanelMenuItem> {
-    let api_client = super::api_client_addon(addons);
-    let mcp_client = super::mcp_client_addon(addons);
-    let linked_items = super::linked_items_addon(addons);
-    // Keep the native shortcuts, but let an explicit profile order place their rows among add-ons.
-    let addons_in_native_slots = !addons.iter().any(|addon| addon.manifest.order.is_some());
     let mut items: Vec<PanelMenuItem> = RightPanelTab::MENU_ORDER
         .into_iter()
-        .filter_map(|tab| {
+        .filter(|tab| super::is_tab_enabled(tab) && !super::tab_hidden_by_profile(tab, addons))
+        .map(|tab| {
             let shortcut = tab.menu_shortcut();
-            // Bundled web panels own the API, MCP, and Linked items menu slots and shortcuts.
-            if matches!(
-                tab,
-                RightPanelTab::Api | RightPanelTab::Mcp | RightPanelTab::LinkedItems
-            ) {
-                let addon = match tab {
-                    RightPanelTab::Api => api_client?,
-                    RightPanelTab::Mcp => mcp_client?,
-                    RightPanelTab::LinkedItems => linked_items?,
-                    _ => unreachable!(),
-                };
-                if !addons_in_native_slots || (!has_project && addon.manifest.needs_project) {
-                    return None;
-                }
-                let tab = RightPanelTab::Addon(addon.manifest.id.clone());
-                let available = available_tabs.contains(&tab);
-                return Some(PanelMenuItem {
-                    tab,
-                    label: addon.manifest.name.clone(),
-                    icon: addon.icon_path(),
-                    shortcut,
-                    available,
-                });
-            }
-            if !super::is_tab_enabled(&tab) || super::tab_hidden_by_profile(&tab, addons) {
-                return None;
-            }
             let label = panel_tab_label(&tab, addons).to_owned();
             let icon = panel_tab_icon_path(&tab, addons);
             let available = available_tabs.contains(&tab);
-            Some(PanelMenuItem {
+            PanelMenuItem {
                 tab,
                 label,
                 icon,
                 shortcut,
                 available,
-            })
+            }
         })
         .collect();
 
+    // Installed add-ons follow as catalog rows, each once. The API, MCP and Linked items add-ons
+    // keep their `R`, `I` and `L` shortcuts (`RightPanelTab::menu_shortcut`).
     for addon in addons {
         if addon.is_hidden() || (!has_project && addon.manifest.needs_project) {
             continue;
         }
-        let is_api = api_client.is_some_and(|client| client.manifest.id == addon.manifest.id);
-        let is_mcp = mcp_client.is_some_and(|client| client.manifest.id == addon.manifest.id);
-        let is_linked_items =
-            linked_items.is_some_and(|client| client.manifest.id == addon.manifest.id);
         // `RightPanelTab::Tasks` (`K`) and `RightPanelTab::PullRequests` (`P`) already own their
         // canonical menu slots and mount `tasks-addon` / `pull-request-addon`.
         if addon.manifest.id == super::addons::TASKS_ADDON_ID
@@ -298,24 +259,14 @@ pub(crate) fn panel_menu_items(
         {
             continue;
         }
-        if (is_api || is_mcp || is_linked_items) && addons_in_native_slots {
-            continue;
-        }
         let tab = RightPanelTab::Addon(addon.manifest.id.clone());
         let available = available_tabs.contains(&tab);
+        let shortcut = tab.menu_shortcut();
         items.push(PanelMenuItem {
             tab,
             label: addon.manifest.name.clone(),
             icon: addon.icon_path(),
-            shortcut: if is_api {
-                RightPanelTab::Api.menu_shortcut()
-            } else if is_mcp {
-                RightPanelTab::Mcp.menu_shortcut()
-            } else if is_linked_items {
-                RightPanelTab::LinkedItems.menu_shortcut()
-            } else {
-                ""
-            },
+            shortcut,
             available,
         });
     }
@@ -1332,21 +1283,95 @@ mod tests {
             rows,
             vec![
                 ("Browser", "B"),
-                ("API", "R"),
                 ("Database", "Q"),
-                ("MCP", "I"),
                 ("Mission Control", "K"),
                 ("Terminal", "T"),
                 ("Files", "F"),
                 ("Diff", "D"),
                 ("Pull requests", "P"),
-                ("Linked items", "L"),
                 ("Device", "M"),
             ]
         );
         assert_eq!(
             RightPanelTab::from_menu_shortcut("q"),
             Some(RightPanelTab::Database)
+        );
+        assert_eq!(
+            RightPanelTab::from_menu_shortcut("p"),
+            Some(RightPanelTab::PullRequests)
+        );
+        // The catalog add-ons keep their letters; they are not built-ins.
+        for (id, key) in [
+            ("api-addon", "R"),
+            ("mcp-addon", "I"),
+            ("linked-items-addon", "L"),
+        ] {
+            assert_eq!(RightPanelTab::Addon(id.to_owned()).menu_shortcut(), key);
+            assert_eq!(RightPanelTab::from_menu_shortcut(key), None);
+        }
+    }
+
+    #[test]
+    fn catalog_shortcuts_resolve_only_to_installed_offered_addons() {
+        let resolve = crate::app::resolve_menu_shortcut_tab;
+        // Not installed: `R`, `I` and `L` open nothing, and no menu row appears.
+        for key in ["r", "R", "i", "I", "l", "L"] {
+            assert_eq!(resolve(key, &[]), None, "{key} with no add-on installed");
+        }
+        let empty = panel_menu_items(&RightPanelTab::MENU_ORDER, &[], true);
+        assert!(empty.iter().all(|row| row.tab.addon_id().is_none()));
+        // Built-ins still resolve, Pull requests on `P` among them.
+        assert_eq!(resolve("p", &[]), Some(RightPanelTab::PullRequests));
+        assert_eq!(resolve("K", &[]), Some(RightPanelTab::Tasks));
+
+        let installed = vec![
+            sample_addon("api-addon", "API", Some("webhook"), false),
+            sample_addon("mcp-addon", "MCP Client", Some("mcp"), false),
+            sample_addon("linked-items-addon", "Linked items", Some("link"), false),
+        ];
+        for (key, id) in [
+            ("r", "api-addon"),
+            ("I", "mcp-addon"),
+            ("l", "linked-items-addon"),
+        ] {
+            assert_eq!(
+                resolve(key, &installed),
+                Some(RightPanelTab::Addon(id.to_owned()))
+            );
+        }
+        // Each installed add-on is one catalog row with its letter.
+        let mut available: Vec<RightPanelTab> = RightPanelTab::MENU_ORDER.into_iter().collect();
+        available.push(RightPanelTab::Addon("api-addon".to_owned()));
+        let rows = panel_menu_items(&available, &installed, true);
+        let catalog: Vec<_> = rows
+            .iter()
+            .filter(|row| row.tab.addon_id().is_some())
+            .map(|row| {
+                (
+                    row.tab.addon_id().unwrap_or_default(),
+                    row.shortcut,
+                    row.available,
+                )
+            })
+            .collect();
+        assert_eq!(
+            catalog,
+            [
+                ("api-addon", "R", true),
+                ("mcp-addon", "I", false),
+                ("linked-items-addon", "L", false),
+            ]
+        );
+        assert_eq!(rows.len(), RightPanelTab::MENU_ORDER.len() + 3);
+
+        // An add-on the profile hides: no row and no shortcut.
+        let mut hidden = installed;
+        hidden[0].placeholder = Some(crate::panels::addons::PanelPlaceholder::Hidden);
+        assert_eq!(resolve("r", &hidden), None);
+        assert!(
+            !panel_menu_items(&available, &hidden, true)
+                .iter()
+                .any(|row| row.tab == RightPanelTab::Addon("api-addon".to_owned()))
         );
     }
 
@@ -1414,7 +1439,7 @@ mod tests {
             let items = panel_menu_items(&available, &addons, has_project);
             let api_rows: Vec<_> = items
                 .iter()
-                .filter(|item| item.tab == RightPanelTab::Api || item.label.starts_with("API"))
+                .filter(|item| item.label.starts_with("API"))
                 .collect();
             assert_eq!(api_rows.len(), 1, "has_project={has_project}");
             assert!(api_rows[0].available, "has_project={has_project}");
@@ -1425,7 +1450,7 @@ mod tests {
                 "right-panel-add-addon.api-addon"
             );
             assert_eq!(panel_tab_label(&api_rows[0].tab, &addons), "API");
-            assert_eq!(api_rows[0].shortcut, RightPanelTab::Api.menu_shortcut());
+            assert_eq!(api_rows[0].shortcut, "R");
         }
     }
 
@@ -1565,14 +1590,11 @@ mod tests {
             let menu = panel_menu_items(&[], &addons, has_project);
             let rows: Vec<_> = menu
                 .iter()
-                .filter(|row| matches!(row.tab, RightPanelTab::Api | RightPanelTab::Addon(_)))
+                .filter(|row| matches!(row.tab, RightPanelTab::Addon(_)))
                 .map(|row| (row.label.as_str(), row.shortcut))
                 .collect();
             if has_project {
-                assert_eq!(
-                    rows,
-                    [("Radar", ""), ("API", RightPanelTab::Api.menu_shortcut())]
-                );
+                assert_eq!(rows, [("Radar", ""), ("API", "R")]);
             } else {
                 assert_eq!(rows, [("Radar", "")]);
             }
@@ -1600,9 +1622,8 @@ mod tests {
         assert!(api_row.available);
         #[cfg(feature = "panel-api")]
         {
-            // The API add-on takes the native API row's slot and shortcut: one API row.
+            // The API add-on is one catalog row with the `R` shortcut.
             assert_eq!(api_row.shortcut, "R");
-            assert!(!with_project.iter().any(|i| i.tab == RightPanelTab::Api));
             let api_rows = with_project.iter().filter(|i| i.label.starts_with("API"));
             assert_eq!(api_rows.count(), 1);
         }
@@ -1661,19 +1682,15 @@ mod tests {
             "MCP Client"
         );
 
-        // Without explicit profile ordering, `mcp-addon` takes the single MCP menu slot and `I`.
+        // `mcp-addon` is a single catalog row with `I`.
         for has_project in [true, false] {
             let items = panel_menu_items(&available, &addons, has_project);
-            assert!(
-                !items.iter().any(|item| item.tab == RightPanelTab::Mcp),
-                "retired native RightPanelTab::Mcp must not appear"
-            );
             let mcp_rows: Vec<_> = items
                 .iter()
                 .filter(|item| item.tab == RightPanelTab::Addon("mcp-addon".to_owned()))
                 .collect();
             assert_eq!(mcp_rows.len(), 1, "has_project={has_project}");
-            assert_eq!(mcp_rows[0].shortcut, RightPanelTab::Mcp.menu_shortcut());
+            assert_eq!(mcp_rows[0].shortcut, "I");
             assert_eq!(mcp_rows[0].icon, "brand/mcp.svg");
         }
 
@@ -1689,16 +1706,10 @@ mod tests {
         let ordered_items = panel_menu_items(&ordered_available, &ordered_addons, true);
         let addon_rows: Vec<_> = ordered_items
             .iter()
-            .filter(|row| matches!(row.tab, RightPanelTab::Mcp | RightPanelTab::Addon(_)))
+            .filter(|row| matches!(row.tab, RightPanelTab::Addon(_)))
             .map(|row| (row.label.as_str(), row.shortcut))
             .collect();
-        assert_eq!(
-            addon_rows,
-            [
-                ("Radar", ""),
-                ("MCP Client", RightPanelTab::Mcp.menu_shortcut())
-            ]
-        );
+        assert_eq!(addon_rows, [("Radar", ""), ("MCP Client", "I")]);
     }
 
     #[test]
@@ -1738,18 +1749,12 @@ mod tests {
 
         for has_project in [true, false] {
             let items = panel_menu_items(&available, &addons, has_project);
-            assert!(
-                !items
-                    .iter()
-                    .any(|item| item.tab == RightPanelTab::LinkedItems),
-                "retired native RightPanelTab::LinkedItems must not appear"
-            );
             let rows: Vec<_> = items
                 .iter()
                 .filter(|item| item.tab == RightPanelTab::Addon("linked-items-addon".to_owned()))
                 .collect();
             assert_eq!(rows.len(), 1, "has_project={has_project}");
-            assert_eq!(rows[0].shortcut, RightPanelTab::LinkedItems.menu_shortcut());
+            assert_eq!(rows[0].shortcut, "L");
             assert_eq!(rows[0].icon, "superhero/link.svg");
         }
 
@@ -1765,21 +1770,10 @@ mod tests {
         let ordered_items = panel_menu_items(&ordered_available, &ordered_addons, true);
         let addon_rows: Vec<_> = ordered_items
             .iter()
-            .filter(|row| {
-                matches!(
-                    row.tab,
-                    RightPanelTab::LinkedItems | RightPanelTab::Addon(_)
-                )
-            })
+            .filter(|row| matches!(row.tab, RightPanelTab::Addon(_)))
             .map(|row| (row.label.as_str(), row.shortcut))
             .collect();
-        assert_eq!(
-            addon_rows,
-            [
-                ("Radar", ""),
-                ("Linked items", RightPanelTab::LinkedItems.menu_shortcut())
-            ]
-        );
+        assert_eq!(addon_rows, [("Radar", ""), ("Linked items", "L")]);
     }
 
     #[test]

@@ -663,9 +663,15 @@ pub(crate) async fn run(
             .map_err(|e| err(e.into())),
         "panel" => {
             let name = text(cmd, "tab");
-            let Some(tab) = RightPanelTab::MENU_ORDER.into_iter().find(|tab| {
-                crate::panels::header::panel_tab_label(tab, &[]).eq_ignore_ascii_case(name)
-            }) else {
+            // A built-in by its label, else a serialized tab: `api`, `mcp` and `linked-items`
+            // open their catalog add-ons, and `addon:<id>` any add-on.
+            let Some(tab) = RightPanelTab::MENU_ORDER
+                .into_iter()
+                .find(|tab| {
+                    crate::panels::header::panel_tab_label(tab, &[]).eq_ignore_ascii_case(name)
+                })
+                .or_else(|| RightPanelTab::from_serialized_str(name))
+            else {
                 return Err(format!("unknown tab `{name}`"));
             };
             app.update(cx, |app, cx| {

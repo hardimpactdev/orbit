@@ -609,6 +609,53 @@ final class PanelBridgeTests: XCTestCase {
         XCTAssertTrue(recorder.requests.isEmpty, "no host action used the fetch relay")
     }
 
+    /// The bridge's handoff reaches `CoreStore.open` Hub-first, as `WorkspaceRootView` wires it:
+    /// each live state (`asking`, `awaiting_approval`, `errored`) opens Hub's conversation pushed
+    /// above the panel; history and a revocation open nothing and connect nothing.
+    func testTaskAgentHandoffResolvesHubFirstForEveryState() async throws {
+        let bridge = PanelBridge(send: recorder.send, authorizeHostAction: actions.authorize)
+        bridge.attach(panel: panel(), profileId: 7)
+        bridge.documentCommitted(url: URL(string: panel().url)!)
+        let registration = try XCTUnwrap(bridge.registration)
+        let answers: [(String, FfiAgentLinkDisposition)] = [
+            ("asking", .live(link: FfiLiveAgentLink(taskId: 624, agentId: 1, role: .implementer, environmentId: "env-hub", threadId: "thread-asking"))),
+            ("awaiting_approval", .live(link: FfiLiveAgentLink(taskId: 624, agentId: 2, role: .reviewer, environmentId: "env-hub", threadId: "thread-approval"))),
+            ("errored", .live(link: FfiLiveAgentLink(taskId: 624, agentId: 3, role: nil, environmentId: "env-hub", threadId: "thread-errored"))),
+            ("sleeping", .history(history: FfiAgentLinkHistory(taskId: 624, reason: .asleep, agentId: 1, attemptId: nil,
+                                                               conversation: nil, state: .available, detail: nil))),
+            ("deleted", .history(history: FfiAgentLinkHistory(taskId: 624, reason: .gone, agentId: 1, attemptId: nil,
+                                                              conversation: nil, state: .archived, detail: nil))),
+            ("revoked", .revoked(revocation: FfiAgentLinkRevocation(taskId: 624, reason: .accessRequired, message: "Access was revoked."))),
+        ]
+        for (state, answer) in answers {
+            let asked = AskedTargets()
+            let store = CoreStore(scope: "test-" + UUID().uuidString, deferOrbit: true)
+            store.resolveAgentLink = { target in asked.targets.append(target); return answer }
+            bridge.onTaskAgent = { store.open($0.link, push: true) }
+            let reply = await bridge.hostAction(Self.taskAgentMessage(), registration: registration)
+            XCTAssertEqual(reply as NSDictionary, ["ok": true] as NSDictionary, state)
+            try await waitUntil("\(state): Hub to answer") { store.resolvingLink == nil }
+            XCTAssertEqual(asked.targets.map(\.taskId), [624], "\(state): Hub is asked once, for the panel's task")
+            XCTAssertTrue(store.linked.isEmpty, "\(state): no linked store is registered by the test store")
+            switch answer {
+            case let .live(live):
+                XCTAssertEqual(store.pendingThreadLink?.link.environmentId, live.environmentId, state)
+                XCTAssertEqual(store.pendingThreadLink?.link.threadId, live.threadId, state)
+                XCTAssertEqual(store.pendingThreadLink?.push, true, "\(state): Back returns to the panel")
+                XCTAssertNil(store.agentLinkNotice, state)
+            case .history:
+                XCTAssertNil(store.pendingLink, "\(state): history opens no thread and wakes nothing")
+                XCTAssertEqual(store.agentLinkNotice?.push, true, state)
+            case .revoked:
+                XCTAssertNil(store.pendingLink, "\(state): fails closed")
+                XCTAssertEqual(store.agentLinkNotice?.kind, .revoked)
+            case .notTaskAgent:
+                XCTFail(state)
+            }
+        }
+        XCTAssertTrue(recorder.requests.isEmpty, "no handoff used the fetch relay")
+    }
+
     func testTaskAgentParsingIsNarrowAndTyped() throws {
         XCTAssertTrue(TaskAgentHandoff.isHostAction(Self.taskAgentMessage()))
         XCTAssertFalse(TaskAgentHandoff.isHostAction(["method": "GET", "url": "/x"]))
@@ -779,4 +826,10 @@ private extension Result {
         if case let .failure(error) = self { return error }
         return nil
     }
+}
+
+/// What a test resolver was asked.
+@MainActor
+private final class AskedTargets {
+    var targets: [FfiAgentLinkTarget] = []
 }

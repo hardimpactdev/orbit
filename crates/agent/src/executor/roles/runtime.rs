@@ -303,11 +303,11 @@ impl Layout {
     }
 
     /// The `app-dev` layout serving `runtimes` plus the pinned `nats-server`, `actionlint` and `chrome-headless-shell` and
-    /// the active Station (`station`'s archive digest folder when pinned, else the embedded `pins::CONN_SERVER` fallback that keeps existing Instances running).
+    /// the Station `station` pins (its archive digest folder).
     ///
-    /// Hub pins only a verified Station at or above its reader-capable floor commit. The embedded pin predates that
-    /// floor, so it only keeps an existing Instance's restart working. A new Instance never runs it
-    /// ([`station::require_verified_station`]).
+    /// Hub pins only the approved Station of its promoted release manifest. Without a pin the layout names no Station:
+    /// pruning still keeps `current`'s target and, failing that, every complete install, so an existing Instance keeps
+    /// its active Station ([`prune_runtime_tree`]).
     pub fn of_dev(
         runtimes: &NodeRuntimes,
         station: Option<&orbit_proto::station::StationIdentity>,
@@ -322,17 +322,9 @@ impl Layout {
         layout
             .cache_files
             .insert(CHROME_HEADLESS_SHELL.sha256.to_owned());
-        match station {
-            Some(identity) => {
-                layout.conn_server = Some(identity.sha256.clone());
-                layout.cache_files.insert(identity.sha256.clone());
-            }
-            None => {
-                layout.conn_server = Some(pins::CONN_SERVER_VERSION.to_owned());
-                layout
-                    .cache_files
-                    .insert(pins::CONN_SERVER.sha256.to_owned());
-            }
+        if let Some(identity) = station {
+            layout.conn_server = Some(identity.sha256.clone());
+            layout.cache_files.insert(identity.sha256.clone());
         }
         layout
     }
@@ -571,43 +563,28 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
                 CHROME_HEADLESS_SHELL_VERSION,
             ),
         ]);
-        match &s.station {
-            // Keyed by the verified archive digest: two builds that share a version never share a folder.
-            Some(identity) => {
-                let archive = cached(s, &identity.sha256);
-                steps.push(Step::FetchStation {
-                    root: root.clone(),
-                    id: identity.sha256.clone(),
-                    sha256: identity.sha256.clone(),
-                    bytes: identity.bytes,
-                    url: s.station_url.clone(),
-                    dest: archive.clone(),
-                });
-                steps.push(Step::RuntimeStation {
-                    root: root.clone(),
-                    id: identity.sha256.clone(),
-                    archive,
-                });
-                steps.push(link(
-                    format!("{root}/{}/current", station::DIR_NAME),
-                    identity.sha256.clone(),
-                ));
-            }
-            // No verified Hub release: the legacy embedded pin, so existing Instances can restart. New Instances
-            // refuse it with `conn.station_release_missing` or `conn.station_release_unverified`.
-            None => {
-                let archive = cached(s, pins::CONN_SERVER.sha256);
-                steps.push(fetch(&pins::CONN_SERVER, archive.clone()));
-                steps.push(Step::RuntimeStation {
-                    root: root.clone(),
-                    id: pins::CONN_SERVER_VERSION.into(),
-                    archive,
-                });
-                steps.push(link(
-                    format!("{root}/{}/current", station::DIR_NAME),
-                    pins::CONN_SERVER_VERSION,
-                ));
-            }
+        // Keyed by the verified archive digest: two builds that share a version never share a folder. Without a
+        // verified Hub release nothing is planned: an existing Instance keeps its active install, and a new Instance
+        // fails with `conn.station_release_missing` ([`station::require_verified_station`]).
+        if let Some(identity) = &s.station {
+            let archive = cached(s, &identity.sha256);
+            steps.push(Step::FetchStation {
+                root: root.clone(),
+                id: identity.sha256.clone(),
+                sha256: identity.sha256.clone(),
+                bytes: identity.bytes,
+                url: s.station_url.clone(),
+                dest: archive.clone(),
+            });
+            steps.push(Step::RuntimeStation {
+                root: root.clone(),
+                id: identity.sha256.clone(),
+                archive,
+            });
+            steps.push(link(
+                format!("{root}/{}/current", station::DIR_NAME),
+                identity.sha256.clone(),
+            ));
         }
     }
     steps.push(Step::RuntimePrune {
@@ -1138,9 +1115,10 @@ fn prune_runtime_tree(root: &Path, keep: &Layout, refs: &RuntimeRefs) -> bool {
 
     let none = BTreeSet::new();
     let single = |version: &str| BTreeMap::from([(String::new(), version.to_owned())]);
-    // On a co-located app-prod host where `keep.conn_server` is `None`, `prune_tool` still
-    // preserves `conn-server/current` (and its target) plus every running process ref in `/proc`.
+    // On a co-located app-prod host, or an `app-dev` node without a pinned Station, `keep.conn_server` is `None`;
+    // `prune_tool` still preserves `conn-server/current` (and its target) plus every running process ref in `/proc`.
     let conn_server_desired = keep.conn_server.as_deref().map(single).unwrap_or_default();
+    let last_stations = last_usable_stations(root, keep.conn_server.as_deref());
     let nats_server_desired = keep.nats_server.as_deref().map(single).unwrap_or_default();
     let actionlint_desired = keep.actionlint.as_deref().map(single).unwrap_or_default();
     let chrome_desired = keep
@@ -1162,11 +1140,31 @@ fn prune_runtime_tree(root: &Path, keep: &Layout, refs: &RuntimeRefs) -> bool {
         ("nats-server", nats_server_desired, &none),
         ("actionlint", actionlint_desired, &none),
         ("chrome-headless-shell", chrome_desired, &none),
-        (station::DIR_NAME, conn_server_desired, &none),
+        (station::DIR_NAME, conn_server_desired, &last_stations),
     ] {
         changed |= prune_tool(&root.join(tool), tool, &desired, &refs.tool(tool), extra);
     }
     changed
+}
+
+/// The complete Station installs pruning must keep because neither the pinned `desired` folder nor `current`'s target
+/// is a complete install: all of them, so the last usable Station serving existing Instances is never deleted. Empty
+/// when either of those is complete, so superseded installs are reclaimed as usual.
+fn last_usable_stations(root: &Path, desired: Option<&str>) -> BTreeSet<String> {
+    let station_root = root.join(station::DIR_NAME);
+    if desired.is_some_and(|id| station::station_installed(root, id))
+        || station::active_station(root).is_some()
+    {
+        return BTreeSet::new();
+    }
+    let Ok(entries) = fs::read_dir(&station_root) else {
+        return BTreeSet::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|id| station::station_installed(root, id))
+        .collect()
 }
 
 fn prune_cache_dir(cache_dir: &Path, keep_files: &BTreeSet<String>) -> bool {

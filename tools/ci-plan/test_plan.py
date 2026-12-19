@@ -284,9 +284,7 @@ class PlannerTests(unittest.TestCase):
             '    const FIX: &str = include_str!("../../../../conn/apps/ios/scripts/test_fixture.json");\n'
             '}\n'
         )
-        panels = self.workspace.root / "conn/apps/gpui/panels"
-        panels.mkdir(parents=True)
-        (panels / "bundled-panels.txt").write_text("")
+        (self.workspace.root / "conn/apps/gpui/panels").mkdir(parents=True)
         surfaces._ORBIT_INCLUDES.clear()
         self.addCleanup(surfaces._ORBIT_INCLUDES.clear)
 

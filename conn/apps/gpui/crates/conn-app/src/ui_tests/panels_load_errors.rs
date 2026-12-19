@@ -17,9 +17,7 @@ use serde_json::json;
 
 use crate::app::ConnApp;
 use crate::panels::BrowserPanelHandle;
-use crate::panels::addons::{
-    API_CLIENT_ADDON_ID, set_test_bundled_panels_dir, stage_bundled_api_client,
-};
+use crate::panels::addons::{API_CLIENT_ADDON_ID, set_test_panels_dir};
 use crate::panels::web_panel::{
     TestPanelPages, ToolCallContextScope, WebPanelContext, WebPanelHost,
 };
@@ -42,8 +40,21 @@ impl Cdp for AnsweringPage {
     }
 }
 
-/// Shows the bundled API Client panel, a loopback page whose address carries bridge
-/// credentials, on the selected thread.
+/// The profile fetch registering the API Client at a loopback address, so its page address
+/// carries bridge credentials.
+fn loopback_api_registration() -> crate::orbit_sync::OrbitFetchResult {
+    crate::orbit_sync::tests::panel_fetch(
+        1,
+        2,
+        json!([{
+            "id": API_CLIENT_ADDON_ID, "driver": "orbit", "url": "http://127.0.0.1:5173/",
+            "capabilities": ["api.send"]
+        }]),
+    )
+}
+
+/// Shows the API Client panel registered at a loopback address, a page whose address carries
+/// bridge credentials, on the selected thread.
 fn mount_api_panel(
     cx: &mut TestAppContext,
 ) -> (AnyWindowHandle, Entity<ConnApp>, Entity<WebPanelHost>) {
@@ -53,6 +64,7 @@ fn mount_api_panel(
             app.set_shell(kitchen_sink_shell(), cx);
             app.learn_primary_environment_for_test("env-a", cx);
             app.select_thread("thread-selected", cx);
+            app.apply_orbit_profile_fetch_for_test(loopback_api_registration(), cx);
             app.add_right_panel_tab(RightPanelTab::Addon(API_CLIENT_ADDON_ID.into()), cx);
         });
     });
@@ -160,7 +172,7 @@ fn click(cx: &mut TestAppContext, window: AnyWindowHandle, id: &'static str) {
 #[gpui_kit::test]
 fn a_panel_page_that_fails_to_load_shows_why_and_retries(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().expect("temp dir");
-    let _bundle = set_test_bundled_panels_dir(Some(stage_bundled_api_client(temp.path())));
+    let _user = set_test_panels_dir(temp.path().join("user-panels"));
     let (window, _app, host) = mount_api_panel(cx);
     let address = cx.read(|cx| host.read(cx).resting_url());
     let token = cx
@@ -299,7 +311,7 @@ async fn a_failed_page_gets_no_bridge_context_or_tool_calls_until_a_retry_loads(
 ) {
     cx.executor().allow_parking();
     let temp = tempfile::tempdir().expect("temp dir");
-    let _bundle = set_test_bundled_panels_dir(Some(stage_bundled_api_client(temp.path())));
+    let _user = set_test_panels_dir(temp.path().join("user-panels"));
     cx.update(|cx| {
         cx.set_global(TestPanelPages {
             make_page: |_| Arc::new(AnsweringPage),
@@ -475,7 +487,7 @@ fn render_panel_load_error_screenshots() {
     let dir = std::path::Path::new(&dir);
     std::fs::create_dir_all(dir).expect("an output folder");
     let temp = tempfile::tempdir().expect("temp dir");
-    let _bundle = set_test_bundled_panels_dir(Some(stage_bundled_api_client(temp.path())));
+    let _user = set_test_panels_dir(temp.path().join("user-panels"));
     for (theme_id, theme_label) in [("dark-ocean", "dark"), ("t3-code-light", "light")] {
         for (case, keyboard) in [("refused", false), ("404", false), ("certificate", true)] {
             let mut ctx = super::headless_shot_context();
@@ -492,6 +504,7 @@ fn render_panel_load_error_screenshots() {
                     app.set_shell(kitchen_sink_shell(), cx);
                     app.learn_primary_environment_for_test("env-a", cx);
                     app.select_thread("thread-selected", cx);
+                    app.apply_orbit_profile_fetch_for_test(loopback_api_registration(), cx);
                     app.add_right_panel_tab(RightPanelTab::Addon(API_CLIENT_ADDON_ID.into()), cx);
                 });
             });

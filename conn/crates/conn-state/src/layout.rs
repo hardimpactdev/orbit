@@ -15,6 +15,13 @@ pub const RIGHT_PANEL_MAX_WIDTH: f32 = 8192.0;
 /// Default right-panel width in CSS pixels (Conn `PREVIEW_PANEL_DEFAULT_WIDTH`).
 pub const RIGHT_PANEL_DEFAULT_WIDTH: f32 = 600.0;
 
+/// Catalog id of the API client add-on (formerly the built-in `"api"` surface).
+pub const API_ADDON_ID: &str = "api-addon";
+/// Catalog id of the MCP client add-on (formerly the built-in `"mcp"` surface).
+pub const MCP_ADDON_ID: &str = "mcp-addon";
+/// Catalog id of the Linked items add-on (formerly the built-in `"linked-items"` surface).
+pub const LINKED_ITEMS_ADDON_ID: &str = "linked-items-addon";
+
 /// Top-level right-panel surfaces matching Conn desktop (`RightPanelTabs.tsx`, `rightPanelStore.ts`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RightPanelTab {
@@ -22,13 +29,10 @@ pub enum RightPanelTab {
     Diff,
     Terminal,
     Browser,
-    Api,
     Database,
-    Mcp,
     Tasks,
     /// Unified Orbit Hub-backed pull requests surface (inbox overview + detail view).
     PullRequests,
-    LinkedItems,
     Device,
     /// A file opened from the Files tree (Conn's `file` surface); its path lives in
     /// [`PanelSurface::File`]. Not offered in the add menu.
@@ -59,12 +63,9 @@ impl RightPanelTab {
             Self::Diff => Cow::Borrowed("diff"),
             Self::Terminal => Cow::Borrowed("terminal"),
             Self::Browser => Cow::Borrowed("browser"),
-            Self::Api => Cow::Borrowed("api"),
             Self::Database => Cow::Borrowed("database"),
-            Self::Mcp => Cow::Borrowed("mcp"),
             Self::Tasks => Cow::Borrowed("tasks"),
             Self::PullRequests => Cow::Borrowed("pull-requests"),
-            Self::LinkedItems => Cow::Borrowed("linked-items"),
             Self::Device => Cow::Borrowed("device"),
             Self::File => Cow::Borrowed("file"),
             Self::Addon(id) => Cow::Owned(format!("{}{id}", Self::ADDON_PREFIX)),
@@ -72,6 +73,9 @@ impl RightPanelTab {
     }
 
     /// Parses the wire/storage representation produced by [`Self::as_serialized_str`].
+    ///
+    /// The retired built-in strings `"api"`, `"mcp"` and `"linked-items"` decode straight into
+    /// their catalog add-ons, so a saved session restores one canonical identity.
     #[must_use]
     pub fn from_serialized_str(raw: &str) -> Option<Self> {
         match raw {
@@ -79,13 +83,13 @@ impl RightPanelTab {
             "diff" => Some(Self::Diff),
             "terminal" => Some(Self::Terminal),
             "browser" => Some(Self::Browser),
-            "api" => Some(Self::Api),
+            "api" => Some(Self::Addon(API_ADDON_ID.to_owned())),
             "database" => Some(Self::Database),
-            "mcp" => Some(Self::Mcp),
+            "mcp" => Some(Self::Addon(MCP_ADDON_ID.to_owned())),
             "tasks" => Some(Self::Tasks),
             // Legacy `"pull-request"` sessions and tabs migrate directly into the unified tab.
             "pull-request" | "pull-requests" => Some(Self::PullRequests),
-            "linked-items" => Some(Self::LinkedItems),
+            "linked-items" => Some(Self::Addon(LINKED_ITEMS_ADDON_ID.to_owned())),
             "device" => Some(Self::Device),
             "file" => Some(Self::File),
             other => other
@@ -165,40 +169,44 @@ impl RightPanelTab {
     /// Surfaces in the order of Conn's add-surface (`+`) menu. Every built-in surface works in
     /// every thread, with or without a project: Files browses the folder the agent runs in, and
     /// a No project thread has one too (Nick, 2026-12-03). Only an add-on can ask for a project.
-    pub const MENU_ORDER: [Self; 11] = [
+    ///
+    /// Only real built-ins are listed. The API, MCP and Linked items surfaces are catalog
+    /// add-ons; they keep their `R`, `I` and `L` shortcuts through [`Self::menu_shortcut`].
+    pub const MENU_ORDER: [Self; 8] = [
         Self::Browser,
-        Self::Api,
         Self::Database,
-        Self::Mcp,
         Self::Tasks,
         Self::Terminal,
         Self::Files,
         Self::Diff,
         Self::PullRequests,
-        Self::LinkedItems,
         Self::Device,
     ];
 
     /// The surface's single-key shortcut in the add-surface menu.
     #[must_use]
-    pub const fn menu_shortcut(&self) -> &'static str {
+    pub fn menu_shortcut(&self) -> &'static str {
         match self {
             Self::Browser => "B",
-            Self::Api => "R",
             Self::Database => "Q",
-            Self::Mcp => "I",
             Self::Tasks => "K",
             Self::Terminal => "T",
             Self::Files => "F",
             Self::Diff => "D",
             Self::PullRequests => "P",
-            Self::LinkedItems => "L",
             Self::Device => "M",
-            Self::File | Self::Addon(_) => "",
+            Self::Addon(id) => match id.as_str() {
+                API_ADDON_ID => "R",
+                MCP_ADDON_ID => "I",
+                LINKED_ITEMS_ADDON_ID => "L",
+                _ => "",
+            },
+            Self::File => "",
         }
     }
 
-    /// The surface whose menu shortcut is `key` (case-insensitive).
+    /// The built-in surface whose menu shortcut is `key` (case-insensitive). Add-on shortcuts
+    /// (`R`, `I`, `L`) resolve against the installed catalog, not here.
     #[must_use]
     pub fn from_menu_shortcut(key: &str) -> Option<Self> {
         Self::MENU_ORDER
@@ -374,7 +382,7 @@ mod surface_tests {
         let surface = PanelSurface::File("docs/status.md".into());
         assert_eq!(surface.kind(), RightPanelTab::File);
         assert_eq!(surface.file_path(), Some("docs/status.md"));
-        assert_eq!(PanelSurface::Kind(RightPanelTab::Api).file_path(), None);
+        assert_eq!(PanelSurface::Kind(RightPanelTab::Tasks).file_path(), None);
     }
 
     #[test]
@@ -407,12 +415,9 @@ mod surface_tests {
             (RightPanelTab::Diff, "\"diff\""),
             (RightPanelTab::Terminal, "\"terminal\""),
             (RightPanelTab::Browser, "\"browser\""),
-            (RightPanelTab::Api, "\"api\""),
             (RightPanelTab::Database, "\"database\""),
-            (RightPanelTab::Mcp, "\"mcp\""),
             (RightPanelTab::Tasks, "\"tasks\""),
             (RightPanelTab::PullRequests, "\"pull-requests\""),
-            (RightPanelTab::LinkedItems, "\"linked-items\""),
             (RightPanelTab::Device, "\"device\""),
             (RightPanelTab::File, "\"file\""),
             (
@@ -449,6 +454,41 @@ mod surface_tests {
         );
         assert_eq!(RightPanelTab::Files.addon_id(), None);
         assert_eq!(RightPanelTab::Addon("demo".to_owned()).menu_shortcut(), "");
+    }
+
+    #[test]
+    fn retired_builtins_restore_as_one_canonical_addon_identity() {
+        for (legacy, id, shortcut) in [
+            ("api", API_ADDON_ID, "R"),
+            ("mcp", MCP_ADDON_ID, "I"),
+            ("linked-items", LINKED_ITEMS_ADDON_ID, "L"),
+        ] {
+            let canonical = RightPanelTab::Addon(id.to_owned());
+            let decoded: RightPanelTab =
+                serde_json::from_str(&format!("\"{legacy}\"")).expect("decode legacy tab");
+            assert_eq!(decoded, canonical, "legacy `{legacy}`");
+            // A restart re-saves the canonical add-on form and restores the same identity.
+            let saved = serde_json::to_string(&decoded).expect("encode tab");
+            assert_eq!(saved, format!("\"addon:{id}\""));
+            let restored: RightPanelTab = serde_json::from_str(&saved).expect("decode saved tab");
+            assert_eq!(restored, canonical);
+            assert_eq!(canonical.menu_shortcut(), shortcut);
+            // The add-on is not a built-in: no menu row and no built-in shortcut.
+            assert!(!RightPanelTab::MENU_ORDER.contains(&canonical));
+            assert_eq!(RightPanelTab::from_menu_shortcut(shortcut), None);
+        }
+    }
+
+    #[test]
+    fn menu_order_lists_only_real_builtins_and_keeps_pull_requests() {
+        assert_eq!(RightPanelTab::MENU_ORDER.len(), 8);
+        assert!(
+            RightPanelTab::MENU_ORDER
+                .iter()
+                .all(|tab| tab.addon_id().is_none() && *tab != RightPanelTab::File)
+        );
+        assert!(RightPanelTab::MENU_ORDER.contains(&RightPanelTab::PullRequests));
+        assert_eq!(RightPanelTab::PullRequests.menu_shortcut(), "P");
     }
 }
 

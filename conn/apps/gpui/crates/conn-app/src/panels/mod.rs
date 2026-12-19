@@ -76,7 +76,7 @@ pub(crate) mod header;
 #[cfg(feature = "panel-web-toolbar")]
 use conn_panel_web_toolbar as web_toolbar;
 pub(crate) mod mission_control;
-mod task_agent_overlay;
+mod pull_request_review;
 pub(crate) use conn_panel_terminal as terminal;
 pub(crate) use conn_panel_terminal::target as terminal_target;
 #[cfg(feature = "panel-mcp")]
@@ -109,10 +109,8 @@ use self::device::DevicePanel;
 use self::diff::DiffPanel;
 use self::files::FilesPanel;
 use self::header::{PanelHeaderCallbacks, PanelHeaderProps, render_panel_header};
-use self::mission_control::{MissionControlFleet, MissionControlSection};
-use self::task_agent_overlay::{
-    TaskAgentOverlayCallbacks, TaskAgentOverlayState, render_task_agent_overlay,
-};
+use self::mission_control::{MissionControlFleet, MissionControlSection, TaskAgentCrumbs};
+pub(crate) use self::mission_control::{TaskAgentPresentation, TaskAgentPresentationPhase};
 use self::terminal::TerminalPanel;
 #[cfg(feature = "panel-web-toolbar")]
 use self::web_toolbar::WebToolbarEvent;
@@ -121,12 +119,6 @@ use crate::a11y::ConnA11yExt as _;
 /// Whether a right-panel surface is compiled into this build.
 #[must_use]
 pub(crate) const fn is_tab_enabled(tab: &RightPanelTab) -> bool {
-    if matches!(
-        tab,
-        RightPanelTab::Api | RightPanelTab::Mcp | RightPanelTab::LinkedItems
-    ) {
-        return false;
-    }
     #[cfg(not(feature = "panel-database"))]
     if matches!(tab, RightPanelTab::Database) {
         return false;
@@ -150,16 +142,12 @@ fn offered_addon<'a>(addons: &'a [addons::PanelAddon], id: &str) -> Option<&'a a
 }
 
 /// The web panel a native surface shows: Tasks shows `tasks-addon`, Pull request and the
-/// Pull requests inbox show `pull-request-addon`, and the retired native API, MCP and Linked
-/// items surfaces their add-ons.
+/// Pull requests inbox show `pull-request-addon`, and an add-on tab shows its own add-on.
 #[must_use]
 pub(crate) fn surface_addon_id(tab: &RightPanelTab) -> Option<&str> {
     Some(match tab {
         RightPanelTab::Tasks => addons::TASKS_ADDON_ID,
         RightPanelTab::PullRequests => addons::PULL_REQUEST_ADDON_ID,
-        RightPanelTab::Api => addons::API_CLIENT_ADDON_ID,
-        RightPanelTab::Mcp => addons::MCP_ADDON_ID,
-        RightPanelTab::LinkedItems => addons::LINKED_ITEMS_ADDON_ID,
         RightPanelTab::Addon(id) => id.as_str(),
         _ => return None,
     })
@@ -511,8 +499,10 @@ pub struct RightPanel {
     addon_preview_tabs: HashMap<String, Vec<BrowserTabId>>,
     #[cfg(feature = "panel-database")]
     database: Option<Entity<DatabasePanel>>,
-    /// Native read-only ChatView overlay shown over `tasks-addon` while viewing a task agent.
-    task_agent_overlay: Option<TaskAgentOverlayState>,
+    /// The task agent Work shows inline in place of the `tasks-addon` page, which stays mounted
+    /// and hidden underneath. The panel writes only `Resolving` and `None`; `ConnApp` writes
+    /// the rest through [`Self::set_task_agent_presentation`].
+    task_agent: Option<TaskAgentPresentation>,
     /// Last task id requested via [`Self::open_task`], dispatched to `tasks-addon` via WebMCP.
     selected_task_id: Option<i64>,
     /// Pending task id not yet sent to a mounted `tasks-addon` host.
@@ -552,6 +542,10 @@ pub struct RightPanel {
     /// environment's connection.
     #[cfg(test)]
     pull_request_definitions_for_test: Option<diff::PullRequestDefinitionLookup>,
+    /// Tests submit pull request reviews through this instead of the live Orbit Hub;
+    /// without it they have no Hub client.
+    #[cfg(test)]
+    pull_request_review_for_test: Option<diff::PullRequestReviewClient>,
     device: Option<Entity<DevicePanel>>,
     /// Environments the Device panel probes for Mac VM screens, handed over when it mounts.
     screen_candidates: Vec<device::ScreenCandidate>,
@@ -583,81 +577,38 @@ impl fmt::Debug for RightPanel {
     reason = "binary crate module; public API for orchestrator wiring"
 )]
 impl RightPanel {
-    /// Hands the Tasks surface's native agent overlay the read-only chat (`None` closes it).
-    pub(crate) fn set_task_agent_chat(
+    /// `ConnApp`'s one write to the task agent Work shows: `phase` for the request
+    /// `(task_id, thread_id)`, or `None` to clear it (an editable Commander chat took the agent
+    /// over, or the app let it go). A write for any other request, or after Work closed the
+    /// agent, is dropped, so a late reply never brings a closed agent back. Returns whether it
+    /// applied.
+    pub(crate) fn set_task_agent_presentation(
         &mut self,
-        chat: Option<Entity<crate::chat::ChatView>>,
+        task_id: Option<i64>,
+        thread_id: &str,
+        phase: Option<TaskAgentPresentationPhase>,
         cx: &mut Context<'_, Self>,
-    ) {
-        match chat {
-            Some(chat) => {
-                if let Some(overlay) = &mut self.task_agent_overlay {
-                    overlay.chat = Some(chat);
-                } else {
-                    self.task_agent_overlay = Some(TaskAgentOverlayState {
-                        task_id: self.selected_task_id,
-                        title: "Task agent".to_owned(),
-                        detail: String::new(),
-                        chat: Some(chat),
-                        error: None,
-                        history: None,
-                    });
-                }
-            }
-            None => {
-                self.task_agent_overlay = None;
-            }
+    ) -> bool {
+        let Some(agent) = self
+            .task_agent
+            .as_mut()
+            .filter(|agent| agent.is_request(task_id, thread_id))
+        else {
+            return false;
+        };
+        match phase {
+            Some(phase) => agent.phase = phase,
+            None => self.task_agent = None,
         }
         self.sync_surface_visibility(cx);
         cx.notify();
+        true
     }
 
-    /// Ends the Tasks surface's agent overlay with a terminal `error` in place of its
-    /// conversation (`None` clears it). Nothing happens when no overlay is open.
-    pub(crate) fn set_task_agent_error(
-        &mut self,
-        error: Option<String>,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if let Some(overlay) = &mut self.task_agent_overlay
-            && overlay.error != error
-        {
-            overlay.error = error;
-            cx.notify();
-        }
-    }
-
-    /// Ends the Tasks surface's agent overlay with Hub's history `notice` in place of its
-    /// conversation (`None` clears it): the link is not live and the task's history viewer
-    /// holds what Hub kept. Nothing happens when no overlay is open.
-    pub(crate) fn set_task_agent_history(
-        &mut self,
-        notice: Option<String>,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if let Some(overlay) = &mut self.task_agent_overlay
-            && overlay.history != notice
-        {
-            overlay.history = notice;
-            cx.notify();
-        }
-    }
-
-    /// The history notice the Tasks surface's agent overlay draws, for tests.
-    #[cfg(test)]
-    pub(crate) fn task_agent_overlay_history(&self) -> Option<String> {
-        self.task_agent_overlay
-            .as_ref()
-            .and_then(|overlay| overlay.history.clone())
-    }
-
-    /// The Tasks surface's agent overlay as drawn now: its terminal error, and whether it
-    /// draws its conversation, for the automation hook and tests.
+    /// The task agent Work shows, for the automation hook and tests.
     #[cfg(any(test, feature = "automation"))]
-    pub(crate) fn task_agent_overlay_state(&self) -> Option<(Option<String>, bool)> {
-        self.task_agent_overlay
-            .as_ref()
-            .map(|overlay| (overlay.error.clone(), overlay.shows_conversation()))
+    pub(crate) fn task_agent_presentation(&self) -> Option<&TaskAgentPresentation> {
+        self.task_agent.as_ref()
     }
 
     /// Creates a new [`RightPanel`] entity with the active theme [`Tokens`] and optional
@@ -806,7 +757,7 @@ impl RightPanel {
             addon_preview_tabs: HashMap::new(),
             #[cfg(feature = "panel-database")]
             database: None,
-            task_agent_overlay: None,
+            task_agent: None,
             selected_task_id: None,
             pending_open_task_id: None,
             registration_retry_focus: cx.focus_handle().tab_index(0).tab_stop(true),
@@ -825,6 +776,8 @@ impl RightPanel {
             pull_request_threads_for_test: None,
             #[cfg(test)]
             pull_request_definitions_for_test: None,
+            #[cfg(test)]
+            pull_request_review_for_test: None,
             device: None,
             screen_candidates: Vec::new(),
             server_config: None,
@@ -1962,9 +1915,6 @@ impl RightPanel {
         let visible = self.surface_visible
             && !(id == addons::TASKS_ADDON_ID && self.tasks_page_covered())
             && (matches!(&self.tab, RightPanelTab::Addon(active_id) if active_id == id)
-                || (self.tab == RightPanelTab::Api && id == addons::API_CLIENT_ADDON_ID)
-                || (self.tab == RightPanelTab::Mcp && id == addons::MCP_ADDON_ID)
-                || (self.tab == RightPanelTab::LinkedItems && id == addons::LINKED_ITEMS_ADDON_ID)
                 || (self.tab == RightPanelTab::Tasks && id == addons::TASKS_ADDON_ID)
                 || (id == addons::PULL_REQUEST_ADDON_ID
                     && self.tab == RightPanelTab::PullRequests));
@@ -3139,11 +3089,14 @@ impl RightPanel {
             new_path: target.file.new_path.clone(),
             binary: target.file.binary,
         };
+        let reviews = self.pull_request_review_client();
         self.ensure_diff(cx)
             .update(cx, |p, cx| {
-                p.open_pull_request_review(source, loader, threads, cx)
+                p.open_pull_request_review(source, loader, threads, cx)?;
+                p.set_pull_request_review_client(reviews, cx);
+                Ok(())
             })
-            .map_err(|_| {
+            .map_err(|_: diff::InvalidPullRequestSource| {
                 PullRequestCodeRefusal::Invalid("file paths do not match the change type")
             })?;
         // A second request while the first shows keeps the first caller to return to.
@@ -3183,6 +3136,15 @@ impl RightPanel {
                 Some(diff::PullRequestThreadsLoader::station(connection)),
             )
         })
+    }
+
+    /// Where the shown pull request file submits reviews: Orbit Hub's review route on the
+    /// shared `conn-orbit` client. The Hub project is looked up from the pull request itself.
+    fn pull_request_review_client(&self) -> Option<diff::PullRequestReviewClient> {
+        #[cfg(test)]
+        return self.pull_request_review_for_test.clone();
+        #[cfg(not(test))]
+        pull_request_review::HubReviews::live()
     }
 
     /// The threads a pull request file may resolve definitions in: the shown thread, when its
@@ -3306,6 +3268,23 @@ impl RightPanel {
         self.pull_request_threads_for_test = Some(loader);
     }
 
+    /// Submits pull request reviews through `client` instead of the live Orbit Hub, for tests.
+    #[cfg(test)]
+    pub(crate) fn set_pull_request_review_for_test(
+        &mut self,
+        client: diff::PullRequestReviewClient,
+    ) {
+        self.pull_request_review_for_test = Some(client);
+    }
+
+    /// A review client on `transport` through the app's real Hub adapter, for tests.
+    #[cfg(test)]
+    pub(crate) fn hub_reviews_over_for_test(
+        transport: std::sync::Arc<dyn conn_desktop::orbit::GatewayTransport>,
+    ) -> diff::PullRequestReviewClient {
+        pull_request_review::HubReviews::over(transport)
+    }
+
     /// Resolves pull request definitions through `lookup` as the owning environment's
     /// connection, for tests.
     #[cfg(test)]
@@ -3343,7 +3322,7 @@ impl RightPanel {
     pub fn open_task(&mut self, task_id: i64, cx: &mut Context<'_, Self>) {
         self.selected_task_id = Some(task_id);
         self.mission_control_section = MissionControlSection::Work;
-        if self.task_agent_overlay.take().is_some() {
+        if self.task_agent.take().is_some() {
             cx.emit(RightPanelEvent::CloseTaskAgent);
         }
         if let Some(host) = self.addon_hosts.get(addons::TASKS_ADDON_ID).cloned() {
@@ -3368,11 +3347,10 @@ impl RightPanel {
         cx.notify();
     }
 
-    /// Whether something other than the Work page fills Mission Control: Fleet, or the native
-    /// task-agent overlay. The page stays mounted underneath.
+    /// Whether something other than the Work page fills Mission Control: Fleet, or a task agent
+    /// Work shows inline. The page stays mounted underneath.
     fn tasks_page_covered(&self) -> bool {
-        self.task_agent_overlay.is_some()
-            || self.mission_control_section == MissionControlSection::Fleet
+        self.task_agent.is_some() || self.mission_control_section == MissionControlSection::Fleet
     }
 
     /// Mission Control's shown section.
@@ -3465,16 +3443,12 @@ impl RightPanel {
     }
 
     #[cfg(test)]
-    pub(crate) fn task_agent_overlay_open_for_test(&self) -> bool {
-        self.task_agent_overlay.is_some()
+    pub(crate) fn task_agent_open_for_test(&self) -> bool {
+        self.task_agent.is_some()
     }
 
     #[cfg(test)]
-    pub(crate) fn open_task_agent_overlay_for_test(
-        &mut self,
-        task_id: i64,
-        cx: &mut Context<'_, Self>,
-    ) {
+    pub(crate) fn open_task_agent_for_test(&mut self, task_id: i64, cx: &mut Context<'_, Self>) {
         let action = web_host_bridge::HostPanelAction::OpenTaskAgent {
             environment_id: "env-a".to_owned(),
             thread_id: "t-agent".to_owned(),
@@ -3541,10 +3515,6 @@ impl RightPanel {
             let show = self.surface_visible
                 && !(is_tasks && self.tasks_page_covered())
                 && (matches!(&self.tab, RightPanelTab::Addon(active_id) if active_id == id)
-                    || (self.tab == RightPanelTab::Api && id == addons::API_CLIENT_ADDON_ID)
-                    || (self.tab == RightPanelTab::Mcp && id == addons::MCP_ADDON_ID)
-                    || (self.tab == RightPanelTab::LinkedItems
-                        && id == addons::LINKED_ITEMS_ADDON_ID)
                     || (is_tasks && self.tab == RightPanelTab::Tasks)
                     || (is_pull_request && self.tab == RightPanelTab::PullRequests));
             host.update(cx, |p, cx| p.set_visible(show, cx));
@@ -3645,11 +3615,6 @@ impl RightPanel {
         cx: &mut Context<'_, Self>,
     ) {
         let tab = match tab {
-            RightPanelTab::Api => RightPanelTab::Addon(addons::API_CLIENT_ADDON_ID.to_owned()),
-            RightPanelTab::Mcp => RightPanelTab::Addon(addons::MCP_ADDON_ID.to_owned()),
-            RightPanelTab::LinkedItems => {
-                RightPanelTab::Addon(addons::LINKED_ITEMS_ADDON_ID.to_owned())
-            }
             RightPanelTab::Addon(id) if id == addons::TASKS_ADDON_ID => RightPanelTab::Tasks,
             RightPanelTab::Addon(id) if id == addons::PULL_REQUEST_ADDON_ID => {
                 RightPanelTab::PullRequests
@@ -3851,7 +3816,7 @@ impl RightPanel {
         if is_tasks {
             self.selected_task_id = None;
             self.pending_open_task_id = None;
-            if self.task_agent_overlay.take().is_some() {
+            if self.task_agent.take().is_some() {
                 cx.emit(RightPanelEvent::CloseTaskAgent);
             }
         }
@@ -4072,16 +4037,6 @@ impl Render for RightPanel {
                         }
                     }
                 }
-                RightPanelTab::Api => {
-                    match self.ensure_addon_host(addons::API_CLIENT_ADDON_ID, window, cx) {
-                        Some(host) => host.into_any_element(),
-                        None => self.missing_addon_state(
-                            addons::API_CLIENT_ADDON_ID,
-                            "The API panel add-on is not installed.",
-                            cx,
-                        ),
-                    }
-                }
                 #[cfg(feature = "panel-database")]
                 RightPanelTab::Database => self.ensure_database(window, cx).into_any_element(),
                 #[cfg(not(feature = "panel-database"))]
@@ -4090,28 +4045,8 @@ impl Render for RightPanel {
                     "The Database panel is not enabled in this build.",
                 )
                 .into_any_element(),
-                RightPanelTab::Mcp => {
-                    match self.ensure_addon_host(addons::MCP_ADDON_ID, window, cx) {
-                        Some(host) => host.into_any_element(),
-                        None => self.missing_addon_state(
-                            addons::MCP_ADDON_ID,
-                            "The MCP panel add-on is not installed.",
-                            cx,
-                        ),
-                    }
-                }
                 RightPanelTab::Tasks => self.render_tasks_surface(window, cx),
                 RightPanelTab::PullRequests => self.render_pull_request_surface(true, window, cx),
-                RightPanelTab::LinkedItems => {
-                    match self.ensure_addon_host(addons::LINKED_ITEMS_ADDON_ID, window, cx) {
-                        Some(host) => host.into_any_element(),
-                        None => self.missing_addon_state(
-                            addons::LINKED_ITEMS_ADDON_ID,
-                            "The Linked items panel add-on is not installed.",
-                            cx,
-                        ),
-                    }
-                }
                 RightPanelTab::Device => self.ensure_device(window, cx).into_any_element(),
                 RightPanelTab::Addon(id) => {
                     let id = id.clone();
@@ -4180,8 +4115,7 @@ impl RightPanel {
         }
         #[cfg(feature = "panel-mcp")]
         {
-            let is_mcp_surface = (self.tab == RightPanelTab::Mcp
-                || matches!(&self.tab, RightPanelTab::Addon(id) if id == addons::MCP_ADDON_ID))
+            let is_mcp_surface = matches!(&self.tab, RightPanelTab::Addon(id) if id == addons::MCP_ADDON_ID)
                 && matches!(
                     addons::current_mcp_addon_route(&self.addons),
                     addons::McpAddonRoute::Ready(_)
@@ -4465,15 +4399,17 @@ impl RightPanel {
                 if let Some(id) = task_id {
                     self.selected_task_id = Some(*id);
                 }
-                self.task_agent_overlay = Some(TaskAgentOverlayState {
+                // Work resolves while Hub is asked; the app writes what follows. When Hub reports
+                // an active agent (asking, awaiting approval, failed), the app clears it and opens
+                // the thread in the editable Commander chat instead (`ConnApp::open_task_agent`).
+                self.task_agent = Some(TaskAgentPresentation {
                     task_id: *task_id,
+                    thread_id: thread_id.clone(),
                     title: agent_label
                         .clone()
                         .unwrap_or_else(|| "Task agent".to_owned()),
                     detail: agent_role.clone().unwrap_or_default(),
-                    chat: None,
-                    error: None,
-                    history: None,
+                    phase: TaskAgentPresentationPhase::Resolving,
                 });
                 self.sync_surface_visibility(cx);
                 cx.emit(RightPanelEvent::OpenTaskAgent {
@@ -4483,12 +4419,7 @@ impl RightPanel {
                 });
                 cx.notify();
             }
-            web_host_bridge::HostPanelAction::CloseTaskAgent => {
-                self.task_agent_overlay = None;
-                self.sync_surface_visibility(cx);
-                cx.emit(RightPanelEvent::CloseTaskAgent);
-                cx.notify();
-            }
+            web_host_bridge::HostPanelAction::CloseTaskAgent => self.close_task_agent(cx),
             web_host_bridge::HostPanelAction::OpenFleetInstance { instance_id } => {
                 // Re-check what the bridge validated: hot dispatch paths and tests reach here too.
                 if *instance_id <= 0 {
@@ -4546,53 +4477,55 @@ impl RightPanel {
             .into_any_element()
     }
 
-    /// Work: the registered `tasks-addon` page, or the task-agent overlay above it.
+    /// Closes the task agent Work shows, back to the page underneath. One `CloseTaskAgent`
+    /// tells the app to let it go.
+    fn close_task_agent(&mut self, cx: &mut Context<'_, Self>) {
+        self.task_agent = None;
+        self.sync_surface_visibility(cx);
+        cx.emit(RightPanelEvent::CloseTaskAgent);
+        cx.notify();
+    }
+
+    /// The agent's `Tasks` crumb: closes the agent and the selected task, back to the board.
+    fn task_agent_back_to_board(&mut self, cx: &mut Context<'_, Self>) {
+        self.selected_task_id = None;
+        if let Some(host) = self.addon_hosts.get(addons::TASKS_ADDON_ID).cloned() {
+            host.update(cx, |panel, cx| {
+                let rx = panel.invoke_tool_with(
+                    "close_task",
+                    serde_json::json!({}),
+                    web_panel::TOOL_CALL_TIMEOUT,
+                    web_panel::ToolCallContextScope::Any,
+                    cx,
+                );
+                cx.spawn(async move |_, _| {
+                    let _ = rx.await;
+                })
+                .detach();
+            });
+        }
+        self.close_task_agent(cx);
+    }
+
+    /// Work: the registered `tasks-addon` page, or the task agent shown inline in its place.
     fn render_work_surface(
         &mut self,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        if let Some(overlay) = &self.task_agent_overlay {
-            let entity = cx.entity();
-            let on_board_entity = entity.clone();
-            let on_task_entity = entity;
-            return render_task_agent_overlay(
+        if let Some(agent) = &self.task_agent {
+            let board = cx.entity();
+            let task = cx.entity();
+            return mission_control::render_task_agent(
                 &self.tokens,
-                overlay,
-                TaskAgentOverlayCallbacks {
+                agent,
+                TaskAgentCrumbs {
                     on_board: Rc::new(move |_, cx| {
-                        on_board_entity.update(cx, |this, cx| {
-                            this.task_agent_overlay = None;
-                            this.selected_task_id = None;
-                            if let Some(host) =
-                                this.addon_hosts.get(addons::TASKS_ADDON_ID).cloned()
-                            {
-                                host.update(cx, |panel, cx| {
-                                    let rx = panel.invoke_tool_with(
-                                        "close_task",
-                                        serde_json::json!({}),
-                                        web_panel::TOOL_CALL_TIMEOUT,
-                                        web_panel::ToolCallContextScope::Any,
-                                        cx,
-                                    );
-                                    cx.spawn(async move |_, _| {
-                                        let _ = rx.await;
-                                    })
-                                    .detach();
-                                });
-                            }
-                            this.sync_surface_visibility(cx);
-                            cx.emit(RightPanelEvent::CloseTaskAgent);
-                            cx.notify();
-                        });
+                        board.update(cx, |this, cx| this.task_agent_back_to_board(cx));
                     }),
+                    // The task's detail page is still open underneath.
                     on_task: Rc::new(move |_, cx| {
-                        on_task_entity.update(cx, |this, cx| {
-                            this.task_agent_overlay = None;
-                            this.sync_surface_visibility(cx);
-                            cx.emit(RightPanelEvent::CloseTaskAgent);
-                            cx.notify();
-                        });
+                        task.update(cx, |this, cx| this.close_task_agent(cx));
                     }),
                 },
             );
@@ -4812,23 +4745,7 @@ mod right_panel_bridge_tests {
         });
 
         let temp = tempfile::TempDir::new().expect("tempdir");
-        let bundled = temp.path().join("bundled");
-        let pr_dir = bundled.join(addons::PULL_REQUEST_ADDON_ID);
-        std::fs::create_dir_all(pr_dir.join("dist")).expect("mkdir");
-        std::fs::write(pr_dir.join("dist/index.html"), "<!doctype html>").expect("write html");
-        std::fs::write(
-            pr_dir.join("conn-panel.json"),
-            json!({
-                "id": addons::PULL_REQUEST_ADDON_ID,
-                "name": "Pull request",
-                "entry": "dist/index.html",
-                "capabilities": ["api.send"]
-            })
-            .to_string(),
-        )
-        .expect("write manifest");
         let _user = addons::set_test_panels_dir(temp.path().join("user"));
-        let _bundled = addons::set_test_bundled_panels_dir(Some(bundled));
 
         let (conn_a, _ev_a) = conn_client::Connection::start(
             conn_client::ServerConfig {
@@ -4853,7 +4770,14 @@ mod right_panel_bridge_tests {
 
         let window = cx.update(|cx| {
             cx.open_window(gpui_kit::WindowOptions::default(), |window, cx| {
-                let panel = cx.new(|cx| RightPanel::new(tokens.clone(), None, window, cx));
+                let panel = cx.new(|cx| {
+                    let mut panel = RightPanel::new(tokens.clone(), None, window, cx);
+                    // The Pull request panel as the Hub panel registry serves it.
+                    panel.set_addons_for_test(Arc::from(addons::load_hosted_panels_for_test(&[
+                        addons::PULL_REQUEST_ADDON_ID,
+                    ])));
+                    panel
+                });
                 cx.subscribe(&panel, move |_, event: &RightPanelEvent, _| {
                     if matches!(event, RightPanelEvent::SendPrompt(_)) {
                         prompts_clone.fetch_add(1, Ordering::SeqCst);
@@ -5050,13 +4974,13 @@ mod right_panel_bridge_tests {
             conn_ui::theme::apply_kit_theme(&tokens, cx);
         });
         let store = tempfile::tempdir().unwrap();
-        let _bundle = addons::set_test_bundled_panels_dir(Some(addons::stage_bundled_api_client(
-            store.path(),
-        )));
         for responds in [true, false] {
             let (ack, waiting) = tokio::sync::watch::channel(false);
             let (panel, _) = cx.add_window_view(|window, cx| {
                 let mut panel = RightPanel::new(tokens.clone(), None, window, cx);
+                panel.set_addons_for_test(Arc::from(addons::load_hosted_panels_for_test(&[
+                    addons::API_CLIENT_ADDON_ID,
+                ])));
                 let context = panel.web_panel_context_for_addon(addons::API_CLIENT_ADDON_ID);
                 let addon = addons::find_addon(addons::API_CLIENT_ADDON_ID, &panel.addons).unwrap();
                 let mut config = web_panel::WebPanelConfig::for_addon(addon);
@@ -5090,6 +5014,7 @@ mod right_panel_bridge_tests {
                 reqwest::Client::new()
                     .get(format!("{bridge_url}/api/requests"))
                     .bearer_auth(&bridge_token)
+                    .header("Origin", "https://api-addon.orbit.test")
                     .timeout(Duration::from_secs(10))
                     .send()
                     .await
@@ -5340,11 +5265,11 @@ mod right_panel_bridge_tests {
             conn_ui::theme::apply_kit_theme(&tokens, cx);
         });
         let store = tempfile::tempdir().expect("tempdir");
-        let _bundle = addons::set_test_bundled_panels_dir(Some(addons::stage_bundled_api_client(
-            store.path(),
-        )));
         let (panel, _) = cx.add_window_view(|window, cx| {
             let mut panel = RightPanel::new(tokens.clone(), None, window, cx);
+            panel.set_addons_for_test(Arc::from(addons::load_hosted_panels_for_test(&[
+                addons::API_CLIENT_ADDON_ID,
+            ])));
             panel.set_owner(Some(PanelOwner::new("env-a", "thread-a")), cx);
             sync_same_thread(&mut panel, cx);
             let context = panel.web_panel_context_for_addon(addons::API_CLIENT_ADDON_ID);
@@ -5383,6 +5308,7 @@ mod right_panel_bridge_tests {
                 client
                     .get(format!("{bridge_url}/api/requests"))
                     .bearer_auth(&bridge_token)
+                    .header("Origin", "https://api-addon.orbit.test")
                     .send()
                     .await
                     .expect("requests get")

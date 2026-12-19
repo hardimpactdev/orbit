@@ -103,7 +103,7 @@ scripts/bundle-app.sh release --unsigned \
   `CFBundleExecutable=conn-app`, `CFBundleShortVersionString=<version>`,
   `OrbitSourceCommit=<commit>`, and URL schemes `orbit` and `conn` in canonical XML1 `Contents/Info.plist`.
 - Builds and requires both approved helpers (`conn-browser-panel`, `conn-database-helper`) with
-  `--locked --release` and stages bundled web panels through `scripts/stage-panels.sh`.
+  `--locked --release`. It ships no web panels: Orbit hosts them.
 - Stages in a fresh temporary directory, never invokes `codesign` or `security`, omits
   `Contents/_CodeSignature`, rejects symlinks / AppleDouble files / disallowed nested bundles or
   shared libraries, normalizes Unix modes (`0755` directories and the three approved executables,

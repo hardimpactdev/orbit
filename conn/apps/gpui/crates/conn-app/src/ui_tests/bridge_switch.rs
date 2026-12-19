@@ -1,5 +1,5 @@
 //! One bridge switch in the app. Legacy `mcp_connect` / `mcp_call` run through to a result in the
-//! panel registered as `mcp-addon` when it holds the bridge, packaged or not, and every bridged
+//! panel registered as `mcp-addon` when it holds the bridge, and every bridged
 //! host, shown or parked, takes its MCP scope from its owner rather than its panel id.
 
 use std::path::Path;
@@ -50,6 +50,11 @@ fn mount_two_thread_app_at(
 /// The bridge of the page under test, as `setBridge` would hand it to the page.
 static BRIDGE: Mutex<Option<(String, String)>> = Mutex::new(None);
 
+/// The registered address of the MCP page under test.
+const MCP_URL: &str = "https://mcp.orbit.test/";
+/// The origin the MCP page under test runs at.
+const MCP_ORIGIN: &str = "https://mcp.orbit.test";
+
 fn fixture_command() -> String {
     format!(
         "python3 -u {}/../../../../crates/conn-mcp-client/tests/fixtures/bridge_mcp_server.py",
@@ -99,6 +104,7 @@ impl Cdp for McpPage {
                     reqwest::Client::new()
                         .post(format!("{url}/mcp"))
                         .bearer_auth(token)
+                        .header("Origin", MCP_ORIGIN)
                         .json(&body)
                         .send()
                         .await
@@ -121,20 +127,8 @@ impl Cdp for McpPage {
     }
 }
 
-fn write_mcp_panel(dir: &Path) {
-    std::fs::create_dir_all(dir.join("dist")).expect("panel dir");
-    std::fs::write(dir.join("dist/index.html"), "<!doctype html>").expect("entry");
-    std::fs::write(
-        dir.join("conn-panel.json"),
-        r#"{ "id": "mcp-addon", "name": "MCP", "entry": "dist/index.html",
-             "capabilities": ["api.send"],
-             "tools": [ { "name": "connect_server" }, { "name": "call_tool" } ] }"#,
-    )
-    .expect("manifest");
-}
-
-/// `mcp_connect` then `mcp_call` in the shown thread, through the panel's bridge to a real stdio
-/// MCP server, for the packaged MCP panel and for a local registration under `mcp-addon`.
+/// `mcp_connect` then `mcp_call` in the shown thread, through the bridge of the MCP panel the
+/// Hub panel registry serves under `mcp-addon` to a real stdio MCP server.
 #[cfg(feature = "panel-mcp")]
 #[gpui_kit::test]
 async fn legacy_mcp_actions_run_through_to_a_result_in_a_bridged_mcp_addon(
@@ -143,19 +137,10 @@ async fn legacy_mcp_actions_run_through_to_a_result_in_a_bridged_mcp_addon(
     use crate::panels::web_panel::TestPanelPages;
 
     cx.executor().allow_parking();
-    for packaged in [true, false] {
+    {
         let temp = tempfile::TempDir::new().expect("tempdir");
-        let resources = temp.path().join("Conn.app/Contents/Resources/panels");
-        let user = temp.path().join("user-panels");
-        if packaged {
-            write_mcp_panel(&resources.join("mcp-addon"));
-        } else {
-            write_mcp_panel(&user.join("mcp-addon"));
-        }
         let store_file = temp.path().join("mcp.json");
-        let _user = crate::panels::addons::set_test_panels_dir(user);
-        let _bundle =
-            crate::panels::addons::set_test_bundled_panels_dir(packaged.then_some(resources));
+        let _user = crate::panels::addons::set_test_panels_dir(temp.path().join("user-panels"));
         let _store = conn_mcp_client::disk::set_test_store_path(store_file.clone());
 
         let project_root = temp.path().join("project");
@@ -175,7 +160,22 @@ async fn legacy_mcp_actions_run_through_to_a_result_in_a_bridged_mcp_addon(
                 app.select_thread("thread-selected", cx);
             });
         });
+        let fetch = crate::orbit_sync::tests::panel_fetch(
+            1,
+            2,
+            json!([{
+                "id": "mcp-addon", "driver": "orbit", "url": MCP_URL,
+                "capabilities": ["api.send"],
+                "tools": [ { "name": "connect_server" }, { "name": "call_tool" } ]
+            }]),
+        );
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.apply_orbit_profile_fetch_for_test(fetch, cx);
+            })
+        });
         render_frames(cx, window);
+        cx.run_until_parked();
         let addon = cx.read(|cx| {
             let panel = app.read(cx).right_panel_for_test().read(cx);
             let addons = panel.addons_arc();
@@ -185,7 +185,7 @@ async fn legacy_mcp_actions_run_through_to_a_result_in_a_bridged_mcp_addon(
                 .cloned()
                 .expect("mcp-addon registered")
         });
-        assert_eq!(addon.bundled, packaged);
+        assert!(addon.synced && !addon.bundled && addon.root_dir.is_none());
 
         let mut answers = Vec::new();
         for (request_id, body) in [
@@ -219,19 +219,12 @@ async fn legacy_mcp_actions_run_through_to_a_result_in_a_bridged_mcp_addon(
                     .expect("the MCP page is mounted")
             });
             let bridge = cx.read(|cx| host.read(cx).bridge_for_test());
-            assert!(
-                bridge.is_some(),
-                "packaged={packaged}: the page holds the bridge"
-            );
+            assert!(bridge.is_some(), "the page holds the bridge");
             *BRIDGE.lock().unwrap_or_else(PoisonError::into_inner) = bridge;
             cx.update(|cx| host.update(cx, |host, cx| host.page_loaded_for_test(cx)));
             cx.run_until_parked();
             let answer = reply.await.expect("panel response").panel;
-            assert!(
-                answer.ok,
-                "packaged={packaged} {request_id}: {:?}",
-                answer.error
-            );
+            assert!(answer.ok, "{request_id}: {:?}", answer.error);
             answers.push(answer);
         }
         let connected = answers[0].mcp.as_ref().expect("typed connect result");
@@ -239,14 +232,14 @@ async fn legacy_mcp_actions_run_through_to_a_result_in_a_bridged_mcp_addon(
             serde_json::to_string(connected)
                 .expect("connect result")
                 .contains("who"),
-            "packaged={packaged}: {connected:?}"
+            "{connected:?}"
         );
         let called = answers[1].mcp_call.as_ref().expect("typed call result");
         let folder = called.content[0]["text"].as_str().unwrap_or_default();
         assert_eq!(
             Path::new(folder).canonicalize().ok(),
             project_root.canonicalize().ok(),
-            "packaged={packaged}: the program ran in the owner's project folder: {called:?}"
+            "the program ran in the owner's project folder: {called:?}"
         );
         cx.update(|cx| cx.remove_global::<TestPanelPages>());
     }
@@ -294,7 +287,6 @@ async fn every_bridged_host_keeps_its_owners_mcp_scope_shown_or_parked(cx: &mut 
     )
     .expect("manifest");
     let _user = crate::panels::addons::set_test_panels_dir(user);
-    let _bundle = crate::panels::addons::set_test_bundled_panels_dir(None);
     let _store = conn_mcp_client::disk::set_test_store_path(temp.path().join("mcp.json"));
 
     let (window, app) = mount_two_thread_app(cx);

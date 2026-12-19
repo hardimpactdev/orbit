@@ -77,8 +77,8 @@ pub use crate::annotations::{
 };
 pub use crate::queue::{
     ANNOTATIONS_CLAIM, ANNOTATIONS_COMPLETE, ANNOTATIONS_CREATE, ANNOTATIONS_RELEASE,
-    ANNOTATIONS_REMOVE, QueueRequest, QueueRow, claim_change_request, create_annotation, move_down,
-    move_up, reorder_to, send_now,
+    ANNOTATIONS_REMOVE, AnnotationSource, QueueRequest, QueueRow, claim_change_request,
+    create_annotation, create_owned_annotation, move_down, move_up, reorder_to, send_now,
 };
 pub use crate::scheduled::{
     DEFAULT_WEBHOOK_SIGNATURE_HEADER, DEFAULT_WEBHOOK_SIGNATURE_PREFIX,
@@ -101,10 +101,10 @@ pub use crate::drafts::{
 };
 pub use crate::hub_filings::{HubFiling, HubFilings, HubFilingsOrigin, HubProject, HubProjectIcon};
 pub use crate::layout::{
-    BrowserTabId, CHAT_BESIDE_PANEL_MIN_WIDTH, LayoutState, MAIN_CONTENT_MIN_WIDTH, PanelSurface,
-    RIGHT_PANEL_DEFAULT_WIDTH, RIGHT_PANEL_MAX_WIDTH, RIGHT_PANEL_MIN_WIDTH, RightPanelTab,
-    SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, right_panel_max_width,
-    sidebar_max_width,
+    API_ADDON_ID, BrowserTabId, CHAT_BESIDE_PANEL_MIN_WIDTH, LINKED_ITEMS_ADDON_ID, LayoutState,
+    MAIN_CONTENT_MIN_WIDTH, MCP_ADDON_ID, PanelSurface, RIGHT_PANEL_DEFAULT_WIDTH,
+    RIGHT_PANEL_MAX_WIDTH, RIGHT_PANEL_MIN_WIDTH, RightPanelTab, SIDEBAR_DEFAULT_WIDTH,
+    SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, right_panel_max_width, sidebar_max_width,
 };
 pub use crate::mcp_sign_in::McpSignIns;
 pub use crate::orbit_document::{OrbitDocumentRef, orbit_document_header};

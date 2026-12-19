@@ -619,6 +619,77 @@ async fn the_list_filters_on_project_status_and_needs_attention_and_pages(app: A
     );
 }
 
+/// `last_activity_at` and `updated_at` of task `id` as `task:show` and its `task:list` row answer them.
+async fn activity_of(s: &TestState, id: &Value) -> [(Value, Value); 2] {
+    let task = show(s, id).await;
+    let (status, list) = call(s, Method::GET, T, None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let row = list["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == *id)
+        .unwrap()
+        .clone();
+    [task, row].map(|view| (view["last_activity_at"].clone(), view["updated_at"].clone()))
+}
+
+/// Without a workflow, `last_activity_at` on `task:show` and `task:list` is the latest `updated_at` of the task and
+/// its subtasks, compared as times rather than text. A subtask's newer change moves its task's `last_activity_at`, never
+/// its `updated_at`.
+#[laravel::test(app = crate::app::testing)]
+async fn last_activity_at_is_the_latest_change_of_the_task_and_its_subtasks(app: Application) {
+    let (s, project) = ready(&app).await;
+    let (status, body) = create(
+        &s,
+        json!({"project_id": project, "title": "Split", "brief": READY, "subtasks": [
+            {"title": "First", "brief": "**Slice:** the table", "deliverables": command()},
+            {"title": "Second", "brief": "**Slice:** the page", "deliverables": command()},
+        ]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["data"]["id"].clone();
+    let subtasks: Vec<i64> = body["data"]["subtasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(body["data"]["last_activity_at"], body["data"]["updated_at"]);
+    let set = |task: i64, at: &'static str| async move {
+        db::sql("UPDATE tasks SET updated_at = ?2 WHERE id = ?1")
+            .unwrap()
+            .bind(task)
+            .bind(at)
+            .statement()
+            .await
+            .unwrap();
+    };
+
+    // As text, `10:00:00Z` sorts after `10:00:00.500Z`.
+    set(id.as_i64().unwrap(), "2026-12-07 10:00:00+00:00").await;
+    set(subtasks[0], "2026-12-07 09:00:00.000+00:00").await;
+    set(subtasks[1], "2026-12-07 10:00:00.5+00:00").await;
+    for (activity, updated) in activity_of(&s, &id).await {
+        assert_eq!(activity, "2026-12-07T10:00:00.500Z");
+        assert_eq!(updated, "2026-12-07T10:00:00Z");
+    }
+
+    set(subtasks[0], "2026-12-07 10:30:00.250+00:00").await;
+    for (activity, updated) in activity_of(&s, &id).await {
+        assert_eq!(activity, "2026-12-07T10:30:00.250Z");
+        assert_eq!(updated, "2026-12-07T10:00:00Z");
+    }
+
+    // The task's own newer change leads again.
+    set(id.as_i64().unwrap(), "2026-12-07 11:00:00.000+00:00").await;
+    for (activity, updated) in activity_of(&s, &id).await {
+        assert_eq!(activity, "2026-12-07T11:00:00Z");
+        assert_eq!(updated, activity);
+    }
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn task_orchestration_is_a_project_setting_of_the_extension(app: Application) {
     let (s, _) = ready(&app).await;
@@ -771,6 +842,88 @@ async fn tool(s: &TestState, name: &str, arguments: Value) -> (Value, bool) {
         serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap(),
         result["isError"].as_bool().unwrap(),
     )
+}
+
+/// A Backlog draft over HTTP and MCP: its provenance round-trips, an incomplete draft is saved in backlog, concurrent
+/// and sequential retries of one `submission_id` answer one task, a changed request conflicts, and a foreign repository
+/// or a caller without Gateway access is refused with nothing recorded.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn a_backlog_draft_keeps_its_provenance_and_answers_its_retries_once(app: Application) {
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+    let (s, project) = ready(&app).await;
+    let tasks = async || -> i64 {
+        db::sql("SELECT COUNT(*) FROM tasks")
+            .unwrap()
+            .scalar::<i64>()
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    let draft = |submission: uuid::Uuid| {
+        json!({
+            "project_id": project, "title": "Save drafts", "brief": "Draft.",
+            "submission_id": submission, "repo": "acme/shop", "base_ref": "main", "base_commit": SHA,
+            "excluded_changes": ["Leave the checkout pin alone."], "source_link": "conn:thread/0193f6d2",
+        })
+    };
+    let submission = uuid::Uuid::new_v4();
+    let ((first, created), (second, retried)) = tokio::join!(
+        call(&s, Method::POST, T, Some(draft(submission))),
+        call(&s, Method::POST, T, Some(draft(submission))),
+    );
+    assert_eq!(
+        (first, second),
+        (StatusCode::CREATED, StatusCode::CREATED),
+        "{created} {retried}"
+    );
+    let id = created["data"]["id"].clone();
+    assert_eq!(retried["data"]["id"], id);
+    assert_eq!(tasks().await, 1);
+    let task = show(&s, &id).await;
+    assert_eq!(task["status"], "backlog");
+    assert_eq!(task["todo_readiness"]["ready"], false);
+    assert_eq!(task["hub"]["available_actions"], json!(["cancel"]));
+    assert_eq!(
+        task["provenance"],
+        json!({"repo": "acme/shop", "base_ref": "main", "base_commit": SHA,
+            "excluded_changes": ["Leave the checkout pin alone."], "source_link": "conn:thread/0193f6d2"})
+    );
+    // MCP takes the same arguments and the same submission.
+    let (replayed, error) = tool(&s, "task-create", draft(submission)).await;
+    assert!(!error, "{replayed}");
+    assert_eq!(replayed["data"]["id"], id);
+
+    let mut changed = draft(submission);
+    changed["title"] = json!("Another draft");
+    let (status, body) = call(&s, Method::POST, T, Some(changed)).await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "tasks.submission_conflict")
+    );
+    let mut foreign = draft(uuid::Uuid::new_v4());
+    foreign["repo"] = json!("acme/other");
+    let (status, body) = call(&s, Method::POST, T, Some(foreign)).await;
+    assert_eq!(
+        (status, code(&body)),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "tasks.repository_mismatch"
+        )
+    );
+    db::insert_node("guest", "10.44.0.82", &[], chrono::Utc::now())
+        .await
+        .unwrap();
+    db::access::set_address("guest", Some("10.44.0.82"))
+        .await
+        .unwrap();
+    let response = s
+        .app
+        .request(Method::POST, T)
+        .with_ip(std::net::Ipv4Addr::new(10, 44, 0, 82))
+        .json(draft(uuid::Uuid::new_v4()))
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(tasks().await, 1);
 }
 
 async fn assert_recovery(s: &TestState, task: &Value) {

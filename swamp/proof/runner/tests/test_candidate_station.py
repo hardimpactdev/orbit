@@ -1,4 +1,4 @@
-"""Unit tests for the `candidate_station` step: the candidate Station mounted over the pinned one on the proof node."""
+"""Unit tests for the `candidate_station` step: the candidate Station mounted over the approved one on the proof node."""
 import hashlib
 import json
 import shlex
@@ -19,21 +19,35 @@ import steps  # noqa: E402
 from step_ops import candidate_station as station  # noqa: E402
 
 PINNED_SHA = '9191c6445cf1c6e17b4557d176139294a154e5b076964f0933cf80ec70433d08'
+COMMIT = 'c' * 40
+
+
+def identity(sha256=PINNED_SHA, commit=COMMIT, size=42_000_000):
+    """The `station.json` the proof node's agent writes after installing the approved manifest entry."""
+    return json.dumps({'commit': commit, 'sha256': sha256, 'bytes': size})
 
 
 class Fleet:
-    """Records the node commands and the file copies; `have` says whether the node already holds the tarball."""
+    """Records the node commands and the file copies; `have` says whether the node already holds the tarball, and
+    `station` is the node's `station.json` text (None when the node holds no approved Station)."""
 
-    def __init__(self, have=False, fail=None):
+    def __init__(self, have=False, fail=None, station=None):
         self.nodes = {'app-dev': {'instance': 'app-dev', 'name': 'app-dev', 'ip': '10.232.2.12'}}
         self.have = have
         self.fail = fail
+        self.station = identity() if station is None else station
         self.calls = []
+        self.reads = []
         self.puts = []
 
     def sh(self, node, command, timeout=60, stdin_text=None, read=False):
-        self.calls.append((node, command, stdin_text))
         words = shlex.split(command)
+        if words[:2] == ['cat', '--']:
+            self.reads.append((node, words[2], read))
+            if not self.station:
+                return subprocess.CompletedProcess([], 1, '', 'cat: No such file or directory')
+            return subprocess.CompletedProcess([], 0, self.station, '')
+        self.calls.append((node, command, stdin_text))
         if words[:2] == ['bash', '-c'] and words[3:4] == ['install'] and self.fail == 'install':
             return subprocess.CompletedProcess([], 1, '', 'tar: bad archive')
         if words[:2] == ['bash', '-c'] and words[3:4] == ['activate'] and self.fail == 'activate':
@@ -54,35 +68,27 @@ def build(folder, body=b'candidate'):
     return path, digest
 
 
-class PinTest(unittest.TestCase):
-    def test_the_catalog_names_the_pinned_version_and_archive(self):
-        pin = station.pinned(station.CATALOG.read_text())
-        self.assertRegex(pin['version'], r'^\d+\.\d+\.\d+$')
-        self.assertRegex(pin['sha256'], r'^[0-9a-f]{64}$')
+class ApprovedStationTest(unittest.TestCase):
+    def test_the_node_station_json_is_the_proof_identity(self):
+        self.assertEqual(station.approved(identity()),
+                         {'commit': COMMIT, 'sha256': PINNED_SHA, 'bytes': 42_000_000})
 
-    def test_the_pin_is_the_conn_server_entry_and_no_other(self):
-        text = '''tools:
-  other:
-    version: "9.9.9"
-    artifacts:
-      OTHER:
-        sha256: ''' + 'a' * 64 + '''
-  # Each development Instance runs this Conn Server.
-  conn-server:
-    proofs: [agent-execution]
-    version: "0.7.3"
-    artifacts:
-      CONN_SERVER:
-        url: https://example.test/conn-server.tar.gz
-        sha256: ''' + PINNED_SHA + '''
-  claude-code:
-    version: "2.1.346"
-    artifacts:
-      CLAUDE_CODE:
-        sha256: ''' + 'b' * 64 + '\n'
-        self.assertEqual(station.pinned(text), {'version': '0.7.3', 'sha256': PINNED_SHA})
-        with self.assertRaises(steps.Infra):
-            station.pinned('tools:\n  other:\n    version: "1"\n')
+    def test_no_or_an_unverified_identity_fails_closed(self):
+        with self.assertRaisesRegex(steps.Infra, 'no approved Station release'):
+            station.approved('')
+        with self.assertRaisesRegex(steps.Infra, 'no approved Station release'):
+            station.approved('[]')
+        for bad in (identity(sha256='short'), identity(commit='main'), identity(size=0), identity(size=True),
+                    json.dumps({'commit': COMMIT, 'sha256': PINNED_SHA}), identity(sha256=PINNED_SHA.upper())):
+            with self.assertRaisesRegex(steps.Infra, 'not a verified Station identity', msg=bad):
+                station.approved(bad)
+
+    def test_the_catalog_is_no_longer_a_station_source(self):
+        self.assertFalse(hasattr(station, 'CATALOG'))
+        self.assertFalse(hasattr(station, 'pinned'))
+        catalog = station.fleet.CHECKOUT / 'crates' / 'core-yaml' / 'core.yaml'
+        if catalog.is_file():
+            self.assertNotIn('\n  conn-server:\n', catalog.read_text())
 
 
 class TarballTest(unittest.TestCase):
@@ -134,12 +140,9 @@ class SettingsTest(unittest.TestCase):
 
 
 class StepTest(unittest.TestCase):
-    def run_step(self, fleet, args, folder, pin_sha=PINNED_SHA):
+    def run_step(self, fleet, args, folder):
         run = runner.Run(fleet, None, Path(folder) / 'evidence', target='gateway')
-        with patch.object(station, 'CATALOG', Path(folder) / 'core.yaml'), \
-                patch.object(station, 'TARBALL_DIR', Path(folder) / 'tarballs'):
-            (Path(folder) / 'core.yaml').write_text(
-                f'  conn-server:\n    version: "0.7.3"\n    artifacts:\n      CONN_SERVER:\n        sha256: {pin_sha}\n')
+        with patch.object(station, 'TARBALL_DIR', Path(folder) / 'tarballs'):
             return run, station.candidate_station(run, args)
 
     def prepared(self, folder, body=b'candidate'):
@@ -152,7 +155,7 @@ class StepTest(unittest.TestCase):
         self.assertEqual(definition.binds({'as': 'station'}), ('station.sha256',))
         self.assertEqual(definition.required, frozenset({'as'}))
 
-    def test_it_copies_installs_and_mounts_the_candidate_over_the_pinned_version_and_binds_the_digest(self):
+    def test_it_copies_installs_and_mounts_the_candidate_over_the_approved_station_and_binds_the_digest(self):
         with tempfile.TemporaryDirectory() as folder:
             _, digest = self.prepared(folder)
             fleet = Fleet()
@@ -160,6 +163,7 @@ class StepTest(unittest.TestCase):
                 fleet, {'as': 'station', 'provider_instances': {'codex-work': {'driver': 'codex'}}}, folder)
             self.assertEqual(failures, [])
             self.assertEqual(run.names['station.sha256'], digest)
+            self.assertEqual(fleet.reads, [('app-dev', '/var/lib/orbit/agent/station.json', True)])
             self.assertEqual([(node, remote) for node, _, remote in fleet.puts],
                              [('app-dev', f'/opt/orbit-proof-station/{digest}.tar.gz')])
             install = [call for call in fleet.calls if shlex.split(call[1])[3:4] == ['install']]
@@ -170,13 +174,16 @@ class StepTest(unittest.TestCase):
             self.assertEqual(json.loads(words[7]), {'providerInstances': {'codex-work': {'driver': 'codex'}}})
             self.assertEqual(install[0][2], station.WRAPPER)
             activate = [call for call in fleet.calls if shlex.split(call[1])[3:4] == ['activate']]
-            self.assertEqual(shlex.split(activate[0][1])[4:], ['orbit-instances', words[6], '0.7.3'])
+            self.assertEqual(shlex.split(activate[0][1])[4:],
+                             ['orbit-instances', words[6], f'/opt/orbit-runtime/conn-server/{PINNED_SHA}'])
             # The device goes away again when the case ends, and the evidence names what ran.
             self.assertEqual(len(run.background), 1)
             run.background[0].finish()
             self.assertIn('profile device remove default orbit-proof-station', fleet.calls[-1][1])
             evidence = json.loads((run.evidence / 'candidate-station.json').read_text())
-            self.assertEqual((evidence['sha256'], evidence['pinned_version']), (digest, '0.7.3'))
+            self.assertEqual(
+                (evidence['sha256'], evidence['approved_commit'], evidence['approved_sha256'], evidence['approved_bytes']),
+                (digest, COMMIT, PINNED_SHA, 42_000_000))
 
     def test_a_node_that_holds_the_tarball_is_not_sent_it_again(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -194,21 +201,27 @@ class StepTest(unittest.TestCase):
                 self.prepared(folder)
                 fleet = Fleet(fail=fail)
                 run = runner.Run(fleet, None, Path(folder) / 'evidence', target='gateway')
-                with patch.object(station, 'CATALOG', Path(folder) / 'core.yaml'), \
-                        patch.object(station, 'TARBALL_DIR', Path(folder) / 'tarballs'):
-                    (Path(folder) / 'core.yaml').write_text(
-                        f'  conn-server:\n    version: "0.7.3"\n    artifacts:\n      CONN_SERVER:\n        sha256: {PINNED_SHA}\n')
+                with patch.object(station, 'TARBALL_DIR', Path(folder) / 'tarballs'):
                     with self.assertRaises(steps.Infra):
                         station.candidate_station(run, {'as': 'station'})
                 self.assertEqual(len(run.background), 1, fail)
 
-    def test_the_pinned_archive_as_a_candidate_is_refused_before_anything_reaches_the_node(self):
+    def test_the_approved_archive_as_a_candidate_is_refused_before_anything_reaches_the_node(self):
         with tempfile.TemporaryDirectory() as folder:
             _, digest = self.prepared(folder)
-            fleet = Fleet()
+            fleet = Fleet(station=identity(sha256=digest))
             with self.assertRaisesRegex(steps.Infra, 'proves nothing'):
-                self.run_step(fleet, {'as': 'station'}, folder, pin_sha=digest)
+                self.run_step(fleet, {'as': 'station'}, folder)
             self.assertEqual((fleet.calls, fleet.puts), ([], []))
+
+    def test_a_node_without_an_approved_station_fails_closed_before_anything_reaches_it(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.prepared(folder)
+            for text in ('', '{"commit": "main"}'):
+                fleet = Fleet(station=text)
+                with self.assertRaises(steps.Infra):
+                    self.run_step(fleet, {'as': 'station'}, folder)
+                self.assertEqual((fleet.calls, fleet.puts), ([], []))
 
 
 class WrapperTest(unittest.TestCase):

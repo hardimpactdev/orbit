@@ -5,14 +5,12 @@
 enum WorkspaceTab: String, Hashable, CaseIterable {
     case threads
     case tasks
-    case pullRequests
     case panels
 
     var searchPlaceholder: String {
         switch self {
         case .threads: "Search threads"
         case .tasks: "Search tasks"
-        case .pullRequests: "Search pull requests"
         case .panels: "Search panels"
         }
     }

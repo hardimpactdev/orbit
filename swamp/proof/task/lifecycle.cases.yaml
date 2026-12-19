@@ -23,7 +23,10 @@
 # (`a_pull_request_merged_into_another_branch_leaves_the_task_open`); and a macOS task's VM slot freed for the queued
 # start (`a_merged_macos_task_frees_its_vm_slot_for_the_queued_start`). The unsaved-work gate itself, `force: true`,
 # the empty-body compatibility and the safety wake's timeout are proven in crates/ext-tasks against a fake Host
-# (`task_teardown_safety`).
+# (`task_teardown_safety`). A Backlog draft's private source link refused for a caller without Gateway access, read
+# back as null by one, and the whole draft rolled back when its record fails are proven in crates/ext-tasks against a
+# fake Host (`brief::draft::tests`), since every proof caller holds Gateway access; concurrent retries of one
+# `submission_id` are proven in crates/gateway (`a_backlog_draft_keeps_its_provenance_and_answers_its_retries_once`).
 command: task:create
 commands:
   - task:list
@@ -46,6 +49,7 @@ cases:
     covers:
       - "POST /api/v1/tasks creates a backlog task with 201 and todo_readiness metadata"
       - "GET /api/v1/tasks, /tasks/{task}, and /tasks/{task}/agents return task and agent records"
+      - "task:show and every task:list row carry last_activity_at, a time, beside updated_at"
       - "PATCH /api/v1/tasks/{task} updates title and brief while in backlog"
       - "POST /tasks/{task}/start refuses a backlog task with 409 tasks.not_ready and /complete refuses with 409 tasks.not_completable"
       - "POST /tasks/{task}/cancel runs Operation tasks.cancel and transitions the task to cancelled"
@@ -84,6 +88,7 @@ cases:
                 request: none
                 json:
                   - {path: data, type: array, min_len: 1}
+                  - {path: data.0.last_activity_at, type: string, min_len: 1}
           - api:
               method: GET
               path: "tasks/${task_id}"
@@ -92,6 +97,7 @@ cases:
                 request: none
                 json:
                   - {path: data.id, equals: "${task_id}"}
+                  - {path: data.last_activity_at, type: string, min_len: 1}
                   - {path: data.todo_readiness.ready, equals: false}
                   - {path: data.hub.station, equals: unknown}
                   - {path: data.hub.instance_state, equals: unassigned}
@@ -243,6 +249,157 @@ cases:
                   - {path: data.hub.instance_state, equals: unknown}
                   - {path: data.hub.instance_id, is_null: true}
                   - {path: data.hub.available_actions, equals: []}
+
+  - id: backlog-draft-keeps-provenance-and-answers-retries-once
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "POST /api/v1/tasks saves an incomplete Backlog draft with submission_id, base_ref, base_commit, excluded_changes and source_link in backlog with 201, todo_readiness not ready and no start"
+      - "GET /api/v1/tasks/{task} shows the draft's provenance, with the source link, to a caller with Gateway access"
+      - "a retry of the same submission_id and request answers the first task and creates nothing; over MCP task-create too"
+      - "the same submission_id with another request is refused with 409 tasks.submission_conflict"
+      - "a repo other than the Project's repository is refused with 422 tasks.repository_mismatch, and a draft in todo or with a malformed base_commit or source_link with 422 validation_failed"
+    summary: Save a Backlog draft with provenance and a submission ID, retry it, and refuse a reused ID or a foreign repository.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, slug: proof-tasks-draft}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: tasks
+              body:
+                project_id: "${proj.id}"
+                title: Proof Backlog draft
+                brief: Draft.
+                subtasks: [{title: Only subtask, brief: Not folded yet.}]
+                submission_id: 7d1c0f5e-2b4a-4c6e-9f3d-8a2b1c4d5e6f
+                base_ref: main
+                base_commit: 0123456789abcdef0123456789abcdef01234567
+                excluded_changes: [Leave the checkout pin alone.]
+                source_link: "conn:thread/proof-draft"
+              save:
+                data.id: draft_id
+              expect:
+                status: 201
+                request: none
+                json:
+                  - {path: data.status, equals: backlog}
+                  - {path: data.ready_at, is_null: true}
+                  - {path: data.todo_readiness.ready, equals: false}
+                  - {path: data.provenance.base_commit, equals: 0123456789abcdef0123456789abcdef01234567}
+                  - {path: data.provenance.source_link, equals: "conn:thread/proof-draft"}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${draft_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: backlog}
+                  - {path: data.instance_id, is_null: true}
+                  - {path: data.provenance.base_ref, equals: main}
+                  - {path: data.provenance.excluded_changes, equals: [Leave the checkout pin alone.]}
+                  - {path: data.provenance.source_link, equals: "conn:thread/proof-draft"}
+                  - {path: data.hub.available_actions, equals: [cancel]}
+      - act:
+          - api:
+              method: POST
+              path: tasks
+              body:
+                project_id: "${proj.id}"
+                title: Proof Backlog draft
+                brief: Draft.
+                status: backlog
+                subtasks: [{title: Only subtask, brief: Not folded yet.}]
+                submission_id: 7d1c0f5e-2b4a-4c6e-9f3d-8a2b1c4d5e6f
+                base_ref: main
+                base_commit: 0123456789abcdef0123456789abcdef01234567
+                excluded_changes: [Leave the checkout pin alone.]
+                source_link: "conn:thread/proof-draft"
+              expect:
+                status: 201
+                request: none
+                json:
+                  - {path: data.id, equals: "${draft_id}"}
+          - mcp:
+              tool: task-create
+              arguments:
+                project_id: "${proj.id}"
+                title: Proof Backlog draft
+                brief: Draft.
+                subtasks: [{title: Only subtask, brief: Not folded yet.}]
+                submission_id: 7d1c0f5e-2b4a-4c6e-9f3d-8a2b1c4d5e6f
+                base_ref: main
+                base_commit: 0123456789abcdef0123456789abcdef01234567
+                excluded_changes: [Leave the checkout pin alone.]
+                source_link: "conn:thread/proof-draft"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.id, equals: "${draft_id}"}
+          - api:
+              method: POST
+              path: tasks
+              body:
+                project_id: "${proj.id}"
+                title: Another draft
+                brief: Draft.
+                submission_id: 7d1c0f5e-2b4a-4c6e-9f3d-8a2b1c4d5e6f
+              expect: {status: 409, code: tasks.submission_conflict, request: none}
+          - api:
+              method: POST
+              path: tasks
+              body:
+                project_id: "${proj.id}"
+                title: Foreign draft
+                brief: Draft.
+                repo: proof-elsewhere/not-this-project
+              expect: {status: 422, code: tasks.repository_mismatch, request: none}
+          - api:
+              method: POST
+              path: tasks
+              body:
+                project_id: "${proj.id}"
+                title: Malformed draft
+                brief: Draft.
+                status: todo
+                base_ref: main
+                base_commit: 0123456789ABCDEF0123456789ABCDEF01234567
+                source_link: "https://user:token@example.com/thread?id=1"
+              expect: {status: 422, code: validation_failed, request: none}
+        expect:
+          - api:
+              method: GET
+              path: tasks
+              query: {project_id: "${proj.id}"}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, type: array, len: 1}
+                  - {path: data.0.id, equals: "${draft_id}"}
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${draft_id}/cancel"
+              expect:
+                status: 202
+                operation:
+                  - {path: kind, equals: tasks.cancel}
+                  - {path: status, equals: succeeded}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${draft_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: cancelled}
 
   - id: macos-runner-target-is-validated-when-configured
     batch: enrolled-nodes

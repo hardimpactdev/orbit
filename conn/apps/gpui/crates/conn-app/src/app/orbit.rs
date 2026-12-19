@@ -212,6 +212,13 @@ impl ConnApp {
 
     /// Background refresh of the Orbit Nodes & Instances fleet triggered by Orbit NATS notices.
     pub(super) fn refresh_orbit_fleet(&mut self, cx: &mut Context<'_, Self>) {
+        // Tests count the request instead: the Gateway is not there, and a Tokio task finishing
+        // after a `#[gpui::test]` trips the next test's `TestScheduler`.
+        #[cfg(test)]
+        if conn_ui::in_test() {
+            self.orbit.fleet_refreshes_for_test += 1;
+            return;
+        }
         let local_node = self.orbit.node.as_ref().map(|n| n.name.clone());
         cx.spawn(async move |this, cx| {
             let task = crate::live::RT.spawn(crate::orbit_sync::fetch_orbit_fleet(local_node));
@@ -226,6 +233,12 @@ impl ConnApp {
             }
         })
         .detach();
+    }
+
+    /// How many fleet re-reads the app requested in this test.
+    #[cfg(test)]
+    pub(crate) fn fleet_refreshes_for_test(&self) -> usize {
+        self.orbit.fleet_refreshes_for_test
     }
 
     /// Adopt the authoritative saved route only while the same profile is still bound.

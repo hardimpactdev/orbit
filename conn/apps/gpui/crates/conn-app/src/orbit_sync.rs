@@ -481,6 +481,10 @@ pub(crate) struct OrbitSyncState {
     pub(crate) dark_theme_id: String,
     /// The Hub's projects, icons and thread filings for the sidebar.
     pub(crate) project_sync: HubProjectSync,
+    /// Fleet re-reads requested in tests, which never reach the Gateway (an `RT` spawn inside a
+    /// `#[gpui::test]` breaks its `TestScheduler`).
+    #[cfg(test)]
+    pub(crate) fleet_refreshes_for_test: usize,
 }
 
 impl Default for OrbitSyncState {
@@ -531,6 +535,8 @@ impl Default for OrbitSyncState {
             light_theme_id,
             dark_theme_id,
             project_sync: HubProjectSync::default(),
+            #[cfg(test)]
+            fleet_refreshes_for_test: 0,
         }
     }
 }
@@ -2129,24 +2135,25 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn builtin_only_profile_changes_refresh_the_catalog() {
+    fn legacy_builtin_row_changes_refresh_the_catalog_as_unknown_rows() {
         let mut state = OrbitSyncState::default();
         for (version, enabled) in [(7, false), (8, true)] {
-            let items = json!([{"id":"api-addon","driver":"builtin","enabled":enabled}]);
+            // A stale `builtin` row is an unknown driver: it never becomes a web panel or a
+            // disabled id, but a change to it still refreshes the catalog.
+            let items = json!([{"id":"api-addon","driver":"builtin","enabled":enabled,
+                "url":"https://api-addon.test"}]);
             assert!(
                 state
                     .apply_fetch(panel_fetch(1, version, items), Appearance::Dark, false)
                     .panels_changed
             );
             assert!(state.profile_panels.is_empty());
-            assert_eq!(
-                state
-                    .profile_panel_section()
-                    .unwrap()
-                    .disabled_ids()
-                    .contains("api-addon"),
-                !enabled
-            );
+            let section = state.profile_panel_section().unwrap();
+            assert!(section.disabled_ids().is_empty());
+            assert!(matches!(
+                section.items().next(),
+                Some(conn_desktop::orbit::profile::ProfilePanelRow::Unknown(_))
+            ));
         }
     }
 

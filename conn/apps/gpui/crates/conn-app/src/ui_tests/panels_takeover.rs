@@ -1,4 +1,4 @@
-//! A profile registration taking over a packaged web panel's place: what loads, the menu and
+//! A profile registration taking over a reserved web panel's place: what loads, the menu and
 //! shortcuts, host replacement on profile updates, route controls on the Tasks and Pull request
 //! tabs, entry routes, WebMCP tools and saved layouts.
 
@@ -19,19 +19,16 @@ const TASKS_URL: &str = "https://tasks.orbit.test/";
 const PR_URL: &str = "https://pull-requests.orbit.test/";
 const MCP_URL: &str = "https://mcp.orbit.test/";
 
-/// The packaged panels in a temporary app bundle (no Tasks, as `bundled-panels.txt` ships them),
-/// and an empty local panels folder.
+/// An empty local panels folder. The app bundle ships no web panels: each reserved id's place
+/// waits for its Hub panel registration.
 struct Staged {
     _temp: tempfile::TempDir,
-    _bundled: crate::panels::addons::TestBundledPanelsDirGuard,
     _user: crate::panels::addons::TestPanelsDirGuard,
 }
 
 fn stage() -> Staged {
     let temp = tempfile::TempDir::new().expect("tempdir");
-    let bundled = crate::panels::addons::stage_packaged_panels(&temp.path().join("Resources"));
     Staged {
-        _bundled: crate::panels::addons::set_test_bundled_panels_dir(Some(bundled)),
         _user: crate::panels::addons::set_test_panels_dir(temp.path().join("user-panels")),
         _temp: temp,
     }
@@ -158,10 +155,10 @@ fn the_tasks_tab_loads_what_the_profile_row_decides(cx: &mut TestAppContext) {
             true,
         ),
         (
-            "builtin row: no packaged copy to customize",
-            json!([{"id":TASKS_ADDON_ID,"driver":"builtin","name":"Board"}]),
+            "stale builtin row: an unsupported driver, never read as orbit",
+            json!([{"id":TASKS_ADDON_ID,"driver":"builtin","name":"Board","url":TASKS_URL}]),
             None,
-            Some("ships no packaged copy"),
+            Some("with the `builtin` driver, which Conn cannot load"),
             true,
         ),
         (
@@ -259,7 +256,17 @@ fn before_any_profile_the_tasks_tab_waits_and_a_profile_brings_its_panel(cx: &mu
 
 /// The Tasks place's Retry, by accessibility id, is on screen as a button.
 fn press_registration_retry(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle) {
-    let id = "panel-unavailable-retry-tasks-addon";
+    press_registration_retry_for(cx, window, TASKS_ADDON_ID);
+}
+
+/// Panel `addon_id`'s Retry, by accessibility id, is on screen as a button.
+fn press_registration_retry_for(
+    cx: &mut TestAppContext,
+    window: gpui_kit::AnyWindowHandle,
+    addon_id: &str,
+) {
+    // The window's lookups take `'static` ids; each test leaks at most one per reserved id.
+    let id: &'static str = format!("panel-unavailable-retry-{addon_id}").leak();
     cx.update_window(window, |_, w, cx| {
         w.render_frame(cx);
         let retry = w.find(id);
@@ -376,6 +383,83 @@ fn on_a_cold_start_a_local_addon_never_takes_tasks_and_a_retry_recovers_the_regi
     assert_eq!(addon_name(cx), ("Tasks".to_owned(), None));
 }
 
+/// Every hosted panel id: no registration leaves its tab unavailable with a Retry, and a stale
+/// `builtin` row leaves it unavailable as an unsupported driver. Neither loads a packaged copy or
+/// a local folder with the same id; the registration then loads at once.
+#[gpui_kit::test]
+fn every_reserved_panel_without_a_registration_offers_retry_and_never_a_packaged_copy(
+    cx: &mut TestAppContext,
+) {
+    let staged = stage();
+    for id in RESERVED_PANEL_IDS {
+        let local = staged._temp.path().join("user-panels").join(id);
+        std::fs::create_dir_all(local.join("dist")).expect("local panel");
+        std::fs::write(
+            local.join("conn-panel.json"),
+            json!({"id": id, "name": "Hijack", "entry": "dist/index.html",
+                   "capabilities": ["api.send"]})
+            .to_string(),
+        )
+        .expect("manifest");
+        std::fs::write(local.join("dist/index.html"), "<!doctype html>").expect("entry");
+    }
+    let (window, app) = mount(cx);
+    let unavailable = |cx: &mut TestAppContext, id: &str| {
+        cx.read(|cx| {
+            app.read(cx)
+                .right_panel_for_test()
+                .read(cx)
+                .addon_unavailable_for_test(id)
+        })
+    };
+    let mut retries = 0;
+    let mut version = 1;
+    for id in RESERVED_PANEL_IDS {
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.add_right_panel_tab(RightPanelTab::Addon(id.to_owned()), cx);
+            })
+        });
+        for (case, items, message, retry) in [
+            ("no registration", json!([]), "does not register", true),
+            (
+                "stale builtin row",
+                json!([{"id": id, "driver": "builtin"}]),
+                "`builtin` driver, which Conn cannot load",
+                false,
+            ),
+        ] {
+            version += 1;
+            apply_profile(cx, &app, window, version, items);
+            select(cx, &app, RightPanelTab::Addon(id.to_owned()));
+            render_frames(cx, window);
+            assert!(
+                shown_host(cx, &app, id).is_none(),
+                "{id} {case}: no packaged copy, no local page"
+            );
+            let reason = unavailable(cx, id).unwrap_or_else(|| panic!("{id} {case}: a reason"));
+            assert!(reason.contains(message), "{id} {case}: {reason}");
+            if !retry {
+                // The row itself must change: a profile sync cannot fix an unsupported driver.
+                assert!(!reason.contains("Retry"), "{id} {case}: {reason}");
+                continue;
+            }
+            assert!(reason.contains("Retry"), "{id} {case}: {reason}");
+            press_registration_retry_for(cx, window, id);
+            retries += 1;
+            cx.read(|cx| assert_eq!(app.read(cx).panel_registration_retries_for_test(), retries));
+        }
+        let url = format!("https://{id}.orbit.test/");
+        version += 1;
+        apply_profile(cx, &app, window, version, json!([row(id, &url)]));
+        select(cx, &app, RightPanelTab::Addon(id.to_owned()));
+        render_frames(cx, window);
+        let host = shown_host(cx, &app, id).unwrap_or_else(|| panic!("{id}: registration mounts"));
+        assert!(resting(cx, &host).starts_with(url.as_str()), "{id}");
+        assert_eq!(unavailable(cx, id), None, "{id}");
+    }
+}
+
 async fn bridge_answers(bridge: (String, String), origin: String) -> Option<u16> {
     conn_ui::RT
         .spawn(async move {
@@ -477,7 +561,7 @@ async fn hosts_with_live_bridges(
         let bridge = cx
             .read(|cx| host.read(cx).bridge_for_test())
             .expect("the page holds the bridge");
-        // A registered page runs at its own origin; a packaged one at its bridge's.
+        // A registered page runs at its own origin; a static one at its bridge's.
         let page = resting(cx, &host);
         let origin = if page.starts_with("https://") {
             origin_of(&page)
@@ -549,12 +633,11 @@ fn tasks_and_pull_request_tabs_show_working_route_controls_for_a_registration(
     };
     let switcher = |cx: &mut TestAppContext| cx.read(|cx| app.read(cx).route_switcher_for_test(cx));
 
-    // A packaged panel loads its files, and an unregistered Tasks place loads nothing: no route
-    // controls on either tab.
+    // Unregistered Tasks and Pull request places load nothing: no route controls on either tab.
     for tab in [RightPanelTab::Tasks, RightPanelTab::PullRequests] {
         select(cx, &app, tab.clone());
         render_frames(cx, window);
-        assert_eq!(switcher(cx), None, "{tab:?}: packaged");
+        assert_eq!(switcher(cx), None, "{tab:?}: unregistered");
     }
 
     let mut version = 2;
@@ -640,8 +723,7 @@ fn tasks_and_pull_request_tabs_show_working_route_controls_for_a_registration(
         cx.read(|cx| assert_eq!(reset.read(cx).reloads_for_test(), 1, "{tab:?}"));
     }
 
-    // Removing the rows brings the packaged Pull request copy back and leaves Tasks unavailable,
-    // both without route controls.
+    // Removing the rows leaves both places unavailable with a Retry, without route controls.
     version += 1;
     apply_profile(cx, &app, window, version, json!([]));
     for tab in [RightPanelTab::Tasks, RightPanelTab::PullRequests] {
@@ -885,7 +967,7 @@ async fn a_registered_webmcp_panel_starts_hidden_to_list_tools_and_takes_cold_ca
 }
 
 #[gpui_kit::test]
-fn saved_layouts_naming_the_packaged_ids_restore_to_the_registered_panels(cx: &mut TestAppContext) {
+fn saved_layouts_naming_the_reserved_ids_restore_to_the_registered_panels(cx: &mut TestAppContext) {
     let _staged = stage();
     let dir = tempfile::TempDir::new().expect("layout dir");
     let path = dir.path().join("thread-panels.json");

@@ -18,6 +18,7 @@ use laravel::{container::Inject, db::Migrations};
 use orbit_extension::{Api, Caller, Extension, Host, HostResult, Refusal, Registry};
 use serde_json::Value;
 
+mod legacy;
 mod profiles;
 mod sections;
 mod store;

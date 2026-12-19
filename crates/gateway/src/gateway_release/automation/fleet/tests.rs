@@ -39,6 +39,46 @@ const DARWIN_NEXT_TARBALL_DIGEST: &str =
 const DARWIN_NEXT_BINARY_DIGEST: &str =
     "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 const TEST_ASSET_ORIGIN: &str = "https://gateway.orbit";
+/// The unsigned Apple signing input every fake retained macOS build was signed from.
+const DARWIN_SIGNING_INPUT: &str =
+    "9999999999999999999999999999999999999999999999999999999999999999";
+
+/// Promotes a release whose Technician entries are both built at `sha`: the Linux archive with
+/// `linux_digest` and the macOS signing input [`DARWIN_SIGNING_INPUT`]. The promoted manifest is the
+/// only Technician version authority, so a test's selected agent build must be promoted first.
+async fn promote_agent_with(sha: &str, linux_digest: &str) {
+    let active = promoted::Technicians::active().await.ok();
+    if active.as_ref().is_some_and(|technicians| {
+        technicians.linux.built_at == sha && technicians.linux.sha256 == linux_digest
+    }) {
+        return;
+    }
+    promoted_tests::store(&promoted_tests::promoted_manifest_with(&[
+        (promoted::TECHNICIAN_LINUX, sha, linux_digest),
+        (promoted::TECHNICIAN_DARWIN, sha, DARWIN_SIGNING_INPUT),
+    ]))
+    .await;
+}
+
+/// [`promote_agent_with`] the fake Linux archive digest, answering as the agent selection: the
+/// selected build is the promoted one.
+async fn promoted_agent(sha: &str) -> crate::github::Result<Option<String>> {
+    promote_agent_with(sha, DIGEST).await;
+    Ok(Some(sha.to_owned()))
+}
+
+/// `release` as a promoted rollout pins it: carrying its entry's identity.
+fn promoted_release(mut release: Release, platform: Platform) -> Release {
+    release.manifest = Some(Box::new(tools::ReleaseManifest {
+        component: "technician".into(),
+        platform: platform.as_str().into(),
+        binary_sha256: match platform {
+            Platform::LinuxX86_64 => None,
+            Platform::DarwinArm64 => Some(DARWIN_BINARY_DIGEST.into()),
+        },
+    }));
+    release
+}
 
 fn test_origin() -> orbit_gateway_core::release_assets::AssetOrigin {
     orbit_gateway_core::release_assets::AssetOrigin::parse(TEST_ASSET_ORIGIN)
@@ -198,12 +238,16 @@ async fn check(
                 green: gateway_candidate.map(str::to_owned),
             })
         },
-        async |_| Ok(agent_candidate.map(str::to_owned)),
+        async |_| match agent_candidate {
+            Some(sha) => promoted_agent(sha).await,
+            None => Ok(None),
+        },
         async |sha, platform| {
             Ok(match platform {
                 Platform::LinuxX86_64 => ResolvedPin::linux(pin(&sha, DIGEST)),
                 Platform::DarwinArm64 => {
                     ResolvedPin::darwin(pin(&sha, DIGEST), DARWIN_BINARY_DIGEST.into())
+                        .with_signing_input(DARWIN_SIGNING_INPUT.into())
                 }
             })
         },
@@ -285,7 +329,10 @@ async fn rolls_out_combined_agent_only_and_gateway_only_releases(app: Applicatio
     );
     let canary = tool("prod1").await;
     assert_eq!(canary.desired_version.as_deref(), Some(AGENT));
-    assert_eq!(canary.release, Some(pin(AGENT, DIGEST)));
+    assert_eq!(
+        canary.release,
+        Some(promoted_release(pin(AGENT, DIGEST), Platform::LinuxX86_64))
+    );
     assert!(tool("offline").await.release.is_none());
     let id = rollout.operation.id;
     let agent = gateway.bus.agent().unwrap();
@@ -347,7 +394,10 @@ async fn rolls_out_combined_agent_only_and_gateway_only_releases(app: Applicatio
         panic!("Gateway-only release needs a selective fleet converge");
     };
     assert_eq!(gateway_only.operation.input["full"], false);
-    assert_eq!(tool("prod1").await.release, Some(pin(NEXT, DIGEST)));
+    assert_eq!(
+        tool("prod1").await.release,
+        Some(promoted_release(pin(NEXT, DIGEST), Platform::LinuxX86_64))
+    );
     let id = gateway_only.operation.id;
     gateway_only.start(&gateway);
     finish(&gateway, id, db::Status::Succeeded).await;
@@ -530,7 +580,10 @@ async fn busy_admission_leaves_pins_alone_and_canary_failure_pauses_until_resume
                     green: None,
                 })
             },
-            async |_| Ok(Some(AGENT.into())),
+            async |_| {
+                promote_agent_with(AGENT, BAD_DIGEST).await;
+                Ok(Some(AGENT.into()))
+            },
             async |sha, _| Ok(ResolvedPin::linux(pin(&sha, BAD_DIGEST))),
         )
         .await
@@ -577,10 +630,7 @@ async fn busy_admission_leaves_pins_alone_and_canary_failure_pauses_until_resume
     );
     assert_eq!(data["fleet"]["last_rolled_out_agent_sha"], Value::Null);
     // Same commit remains paused until resumed (only a strictly newer green commit auto-heals).
-    assert!(matches!(
-        check(&gateway, GATEWAY, None, Some(AGENT)).await,
-        Work::Idle
-    ));
+    assert!(matches!(bad_tick().await, Work::Idle));
 
     let (status, body) = call(
         &gateway,
@@ -610,7 +660,7 @@ async fn missing_asset_origin_fails_without_admitting_a_converge_or_changing_pin
                 green: None,
             })
         },
-        async |_| Ok(Some(AGENT.into())),
+        async |_| promoted_agent(AGENT).await,
         async |sha, platform| {
             gateway_release::agent_assets::rollout_pin(
                 &release.source,
@@ -625,13 +675,19 @@ async fn missing_asset_origin_fails_without_admitting_a_converge_or_changing_pin
     .await
     .unwrap();
     assert!(matches!(result, Work::Idle));
-    let attempt = state().await.unwrap().latest.unwrap();
-    assert_eq!(attempt.status, Status::Failed);
+    // The promoted Linux pin cannot be resolved, so the preflight blocks before any pin moves.
+    assert!(state().await.unwrap().latest.is_none());
+    let tick = super::super::state().await.unwrap().last_tick.unwrap();
+    assert_eq!(tick.result, super::super::TickResult::Failed);
     assert_eq!(
-        attempt.error_code.as_deref(),
-        Some("gateway.agent_assets_disabled")
+        tick.error_code.as_deref(),
+        Some(promoted::TECHNICIAN_BLOCKED)
     );
-    assert!(attempt.operation_id.is_none());
+    let message = tick.message.unwrap_or_default();
+    assert!(
+        message.contains("gateway.agent_assets_disabled"),
+        "{message}"
+    );
     assert!(db::running_operations().await.unwrap().is_empty());
     assert!(tool("prod1").await.release.is_none());
 }
@@ -644,7 +700,8 @@ fn platform_resolved_pin(sha: &str, platform: Platform) -> ResolvedPin {
     let release = platform_pin(sha, platform);
     match platform {
         Platform::LinuxX86_64 => ResolvedPin::linux(release),
-        Platform::DarwinArm64 => ResolvedPin::darwin(release, DARWIN_BINARY_DIGEST.into()),
+        Platform::DarwinArm64 => ResolvedPin::darwin(release, DARWIN_BINARY_DIGEST.into())
+            .with_signing_input(DARWIN_SIGNING_INPUT.into()),
     }
 }
 
@@ -670,7 +727,7 @@ async fn agent_pass(
                 green: None,
             })
         },
-        async |_| Ok(Some(AGENT.into())),
+        async |_| promoted_agent(AGENT).await,
         async |sha, platform| {
             resolved.lock().unwrap().push(platform);
             if platform == Platform::DarwinArm64 && !darwin_built {
@@ -745,7 +802,11 @@ async fn rollout_resolves_each_platform_once_and_pins_its_nodes(app: Application
     ] {
         let tool = tool(name).await;
         assert_eq!(tool.desired_version.as_deref(), Some(AGENT), "{name}");
-        assert_eq!(tool.release, Some(platform_pin(AGENT, platform)), "{name}");
+        assert_eq!(
+            tool.release,
+            Some(promoted_release(platform_pin(AGENT, platform), platform)),
+            "{name}"
+        );
     }
     let updates = macos_updates().await;
     assert_eq!(
@@ -762,50 +823,54 @@ async fn rollout_resolves_each_platform_once_and_pins_its_nodes(app: Application
     );
 }
 
-/// Before the first promotion there is no promoted macOS entry to require, so the latest green
-/// commit still reaches Linux when it has no macOS build.
+/// Without a promotion there is no Technician version authority: a selected build is never rolled
+/// out on either platform, and the refusal names the missing promotion.
 #[laravel::test(app = testing)]
-async fn before_the_first_promotion_a_commit_without_a_macos_build_rolls_out_to_linux_only(
-    app: Application,
-) {
+async fn without_a_promotion_no_technician_pin_moves_on_any_platform(app: Application) {
     record_serving().await;
     let gateway = gateway_state(&app).await;
     change(Change::Enable).await.unwrap();
     node(&gateway, "prod1", &[], true).await;
     mac(&gateway, "mac1", true).await;
-    let Work::Fleet(rollout) = agent_pass(&gateway, false, &Mutex::new(Vec::new())).await else {
-        panic!("Linux nodes still roll out without a macOS build");
-    };
-    assert_eq!(
-        tool("prod1").await.release,
-        Some(platform_pin(AGENT, Platform::LinuxX86_64))
-    );
-    let skipped = tool("mac1").await;
-    assert!(skipped.desired_version.is_none());
-    assert!(skipped.release.is_none());
+    let work = tick(
+        &gateway,
+        || Some(GATEWAY.to_owned()),
+        async |_, _| {
+            Ok(Inspection {
+                head: AGENT.into(),
+                green: None,
+            })
+        },
+        async |_| Ok(Some(AGENT.into())),
+        async |_, _| -> ApiResult<ResolvedPin> { panic!("no pin is resolved without a promotion") },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(work, Work::Idle), "{work:?}");
+    for name in ["prod1", "mac1"] {
+        let tool = tool(name).await;
+        assert!(tool.desired_version.is_none(), "{name}");
+        assert!(tool.release.is_none(), "{name}");
+    }
     assert!(macos_updates().await.is_empty());
-    let id = rollout.operation.id;
-    rollout.start(&gateway);
-    finish(&gateway, id, db::Status::Succeeded).await;
-    let mut heartbeat = gateway.presence.online_heartbeat("prod1").unwrap();
-    heartbeat.runtime_version = Some(AGENT.into());
-    gateway.presence.test_put(heartbeat, Utc::now());
-
-    // The skipped macOS agent starts no further rollout for the same commit.
-    assert!(matches!(
-        agent_pass(&gateway, false, &Mutex::new(Vec::new())).await,
-        Work::Idle
-    ));
+    assert!(db::running_operations().await.unwrap().is_empty());
+    let fleet = state().await.unwrap();
+    assert!(fleet.latest.is_none());
+    assert_eq!(fleet.last_rolled_out_agent_sha, None);
+    let tick = super::super::state().await.unwrap().last_tick.unwrap();
+    assert_eq!(tick.result, super::super::TickResult::Failed);
     assert_eq!(
-        state().await.unwrap().last_rolled_out_agent_sha.as_deref(),
-        Some(AGENT)
+        tick.error_code.as_deref(),
+        Some(promoted::TECHNICIAN_BLOCKED)
     );
+    let message = tick.message.unwrap_or_default();
+    assert!(message.contains(promoted::RELEASE_MISSING), "{message}");
 }
 
 /// The promoted Technician entries: Linux rebuilt at `SOURCE`, macOS carried from `OLDER`.
 async fn promote() -> promoted::Technicians {
     promoted_tests::store(&promoted_tests::promoted_manifest()).await;
-    promoted::Technicians::active().await.unwrap().unwrap()
+    promoted::Technicians::active().await.unwrap()
 }
 
 /// What a resolver returns for the promoted entries: the Linux archive with the entry digest and the
@@ -1098,7 +1163,9 @@ async fn a_retained_macos_build_signed_from_another_input_blocks_both_platforms(
         &Mutex::new(None),
         |sha, platform| {
             Ok(match platform {
-                Platform::DarwinArm64 => platform_resolved_pin(sha, platform),
+                Platform::DarwinArm64 => {
+                    ResolvedPin::darwin(platform_pin(sha, platform), DARWIN_BINARY_DIGEST.into())
+                }
                 Platform::LinuxX86_64 => promoted_pin(&technicians, sha, platform),
             })
         },
@@ -1257,17 +1324,18 @@ async fn latest_tool_update(node_name: &str, sha: &str) -> Operation {
 }
 
 #[laravel::test(app = testing_with_darwin_origin)]
-async fn darwin_not_ready_defers_darwin_without_pausing_linux_then_rechecks_after_signing(
+async fn darwin_not_ready_blocks_every_platform_without_pausing_then_rechecks_after_signing(
     app: Application,
 ) {
     record_serving().await;
     let gateway = gateway_state(&app).await;
     change(Change::Enable).await.unwrap();
-    node(&gateway, "prod1", &[], true).await;
     register_baseline_mac(&gateway, CANARY_MAC_HOST).await;
     register_baseline_mac(&gateway, SIGNING_HOST).await;
 
-    // 1. DARWIN_ASSET_NOT_READY (retryable=true): Darwin deferred only; Linux rolls out normally!
+    // 1. DARWIN_ASSET_NOT_READY (retryable=true) for the promoted macOS entry: no pin moves on any
+    //    platform, nothing pauses, and signing reconciles for the promoted macOS commit.
+    let signed_for = Mutex::new(None);
     let work = tick_with_signing(
         &gateway,
         || Some(GATEWAY.to_owned()),
@@ -1277,20 +1345,25 @@ async fn darwin_not_ready_defers_darwin_without_pausing_linux_then_rechecks_afte
                 green: None,
             })
         },
-        async |_| Ok(Some(AGENT.into())),
+        async |_| promoted_agent(AGENT).await,
         async |sha, platform| match platform {
             Platform::DarwinArm64 => Err(darwin_not_ready_err("missing", true)),
             Platform::LinuxX86_64 => Ok(platform_resolved_pin(&sha, platform)),
         },
         async |_| Ok(MigrationEligibility::Eligible),
-        async |_, _| panic!("Linux fleet rollout runs before signing on this tick"),
+        async |target, _| {
+            *signed_for.lock().unwrap() = Some(target);
+            Ok(macos_auto::ReconcileOutcome::Idle)
+        },
         async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
     )
     .await
     .unwrap();
-    let Work::Fleet(rollout) = work else {
-        panic!("Linux must roll out even when Darwin signed archive is not ready");
-    };
+    assert!(!matches!(work, Work::Fleet(_)), "{work:?}");
+    assert_eq!(
+        signed_for.into_inner().unwrap(),
+        Some(Some(AGENT.to_owned()))
+    );
     assert!(!super::super::is_paused().await.unwrap());
     assert_eq!(
         tool(CANARY_MAC_HOST).await.desired_version.as_deref(),
@@ -1300,14 +1373,8 @@ async fn darwin_not_ready_defers_darwin_without_pausing_linux_then_rechecks_afte
         tool(SIGNING_HOST).await.desired_version.as_deref(),
         Some(TRUSTED_BASELINE_SIGNER_COMMIT)
     );
-    let id = rollout.operation.id;
-    rollout.start(&gateway);
-    finish(&gateway, id, db::Status::Succeeded).await;
-    let mut prod_hb = gateway.presence.online_heartbeat("prod1").unwrap();
-    prod_hb.runtime_version = Some(AGENT.into());
-    gateway.presence.test_put(prod_hb, Utc::now());
 
-    // 2. Linux is now current; Darwin still not ready -> signing runs and returns RecheckFleet
+    // 2. Darwin still not ready -> signing runs and returns RecheckFleet
     //    -> automation explicitly returns Work::Recheck so Darwin immediately rolls out!
     let signing_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let signing_ran_cb = Arc::clone(&signing_ran);
@@ -1320,7 +1387,7 @@ async fn darwin_not_ready_defers_darwin_without_pausing_linux_then_rechecks_afte
                 green: None,
             })
         },
-        async |_| Ok(None),
+        async |_| promoted_agent(AGENT).await,
         async |_, platform| {
             assert_eq!(platform, Platform::DarwinArm64);
             Err(darwin_not_ready_err("missing", true))
@@ -1351,7 +1418,7 @@ async fn darwin_not_ready_defers_darwin_without_pausing_linux_then_rechecks_afte
                 green: None,
             })
         },
-        async |_| Ok(None),
+        async |_| promoted_agent(AGENT).await,
         async |_, _| Err(darwin_not_ready_err("corrupt", false)),
         async |_| Ok(MigrationEligibility::Eligible),
         async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
@@ -1372,7 +1439,7 @@ async fn darwin_not_ready_defers_darwin_without_pausing_linux_then_rechecks_afte
                 green: None,
             })
         },
-        async |_| Ok(None),
+        async |_| promoted_agent(AGENT).await,
         async |sha, platform| Ok(platform_resolved_pin(&sha, platform)),
         async |_| Ok(MigrationEligibility::Ineligible),
         async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
@@ -1398,7 +1465,7 @@ async fn darwin_not_ready_defers_darwin_without_pausing_linux_then_rechecks_afte
                 green: None,
             })
         },
-        async |_| Ok(None),
+        async |_| promoted_agent(AGENT).await,
         async |sha, platform| Ok(platform_resolved_pin(&sha, platform)),
         async |_| Ok(MigrationEligibility::RetryableError),
         async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
@@ -1540,7 +1607,7 @@ async fn initial_two_pass_migration_sequences_nick_before_mini_and_subsequent_up
                         green: None,
                     })
                 },
-                async |_| Ok(Some(target_sha.into())),
+                async |_| promoted_agent(target_sha).await,
                 async |sha, platform| {
                     let (tarball, binary) = if sha == AGENT {
                         (DIGEST, DARWIN_BINARY_DIGEST)
@@ -1550,7 +1617,8 @@ async fn initial_two_pass_migration_sequences_nick_before_mini_and_subsequent_up
                     let release = test_origin().pin(&sha, platform, tarball.into());
                     Ok(match platform {
                         Platform::LinuxX86_64 => ResolvedPin::linux(release),
-                        Platform::DarwinArm64 => ResolvedPin::darwin(release, binary.into()),
+                        Platform::DarwinArm64 => ResolvedPin::darwin(release, binary.into())
+                            .with_signing_input(DARWIN_SIGNING_INPUT.into()),
                     })
                 },
                 async |_| Ok(MigrationEligibility::Eligible),
@@ -1682,7 +1750,7 @@ async fn active_ci_polar_and_signing_work_defer_macos_swaps_until_clear(app: App
                     green: None,
                 })
             },
-            async |_| Ok(Some(AGENT.into())),
+            async |_| promoted_agent(AGENT).await,
             async |sha, platform| Ok(platform_resolved_pin(&sha, platform)),
             async |_| Ok(MigrationEligibility::Eligible),
             async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
@@ -1790,7 +1858,7 @@ async fn unlocked_waiting_polar_op_allows_macos_update_while_locked_polar_blocks
                     green: None,
                 })
             },
-            async |_| Ok(Some(AGENT.into())),
+            async |_| promoted_agent(AGENT).await,
             async |sha, platform| Ok(platform_resolved_pin(&sha, platform)),
             async |_| Ok(MigrationEligibility::Eligible),
             async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
@@ -2444,7 +2512,7 @@ async fn agent_tick(gateway: &AppState, agent_sha: &str) -> Work {
                 green: None,
             })
         },
-        async |_| Ok(Some(agent_sha.into())),
+        async |_| promoted_agent(agent_sha).await,
         async |sha, _| Ok(ResolvedPin::linux(pin(&sha, DIGEST))),
     )
     .await
@@ -3072,7 +3140,7 @@ async fn a_superseding_release_or_changed_pin_invalidates_the_deferred_retry(app
                 green: None,
             })
         },
-        async |_| Ok(Some(NEXT.into())),
+        async |_| promoted_agent(NEXT).await,
         async |sha, _| Ok(ResolvedPin::linux(pin(&sha, DIGEST))),
     )
     .await
@@ -3666,6 +3734,7 @@ async fn darwin_app_bundle_gate_blocks_pre_capable_mac_without_pausing_linux_and
             ),
             DARWIN_BINARY_DIGEST.into(),
         )
+        .with_signing_input(DARWIN_SIGNING_INPUT.into())
     };
     assert!(app_bundle_pin().is_app_bundle());
 
@@ -3686,7 +3755,7 @@ async fn darwin_app_bundle_gate_blocks_pre_capable_mac_without_pausing_linux_and
                 green: None,
             })
         },
-        async |_| Ok(Some(AGENT.into())),
+        async |_| promoted_agent(AGENT).await,
         async |_, _| Ok(app_bundle_pin()),
         async |_| Ok(MigrationEligibility::Eligible),
         async |running| {
@@ -3712,7 +3781,7 @@ async fn darwin_app_bundle_gate_blocks_pre_capable_mac_without_pausing_linux_and
                 green: None,
             })
         },
-        async |_| Ok(Some(AGENT.into())),
+        async |_| promoted_agent(AGENT).await,
         async |_, _| Ok(app_bundle_pin()),
         async |_| Ok(MigrationEligibility::Eligible),
         async |_| Ok(MigrationEligibility::RetryableError),
@@ -3742,7 +3811,7 @@ async fn darwin_app_bundle_gate_blocks_pre_capable_mac_without_pausing_linux_and
                 green: None,
             })
         },
-        async |_| Ok(Some(AGENT.into())),
+        async |_| promoted_agent(AGENT).await,
         async |_, _| Ok(app_bundle_pin()),
         async |_| Ok(MigrationEligibility::Eligible),
         async |_| {
@@ -3846,7 +3915,7 @@ async fn darwin_app_bundle_gate_blocks_pre_capable_mac_without_pausing_linux_and
                 green: None,
             })
         },
-        async |_| Ok(Some(AGENT.into())),
+        async |_| promoted_agent(AGENT).await,
         async |_, _| Ok(app_bundle_pin()),
         async |_| Ok(MigrationEligibility::Eligible),
         async |running| {
@@ -3929,12 +3998,13 @@ async fn fleet_macos_update_queues_in_fifo_behind_shared_reader_and_defers_pin_u
                 green: None,
             })
         },
-        async |_| Ok(Some(AGENT.into())),
+        async |_| promoted_agent(AGENT).await,
         async |sha, _| {
             Ok(ResolvedPin::darwin(
                 test_origin().pin(&sha, Platform::DarwinArm64, DIGEST.into()),
                 DARWIN_BINARY_DIGEST.into(),
-            ))
+            )
+            .with_signing_input(DARWIN_SIGNING_INPUT.into()))
         },
         async |_| Ok(MigrationEligibility::Eligible),
         async |_| Ok(MigrationEligibility::Eligible),
@@ -4142,7 +4212,7 @@ async fn mac_pass(gateway: &AppState, green: Option<&str>) -> Work {
                 green: green.map(str::to_owned),
             })
         },
-        async |_| Ok(Some(AGENT.into())),
+        async |_| promoted_agent(AGENT).await,
         async |sha, platform| Ok(platform_resolved_pin(&sha, platform)),
         async |_| Ok(MigrationEligibility::Eligible),
         async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),

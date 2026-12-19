@@ -269,7 +269,9 @@ def gateway_inventory_input(path: str, root: Path) -> bool:
     return scanned and any(under(path, folder) for folder in caller_roots(root))
 
 
-BUNDLED_PANELS = "conn/apps/gpui/panels/bundled-panels.txt"
+# Hosted web panel packages: one folder per panel with its own package.json. Orbit serves them;
+# none ships inside Commander.app, so each is checked on its own (Bun typecheck, test, build).
+PANELS_DIR = "conn/apps/gpui/panels"
 # Independent pinned Chromium (CEF) runtime descriptor; drives the Required checks authorization
 # marker when the pin changes (separate GitHub release asset, never packed per-app).
 CHROMIUM_PIN = "conn/apps/gpui/scripts/chromium-pin.json"
@@ -663,7 +665,6 @@ class Selection:
     typescript: bool = False  # contracts/typescript/check.sh, in the panels lane (Node and Bun)
     decode_check: bool = False  # standalone; the server checks already run it
     panels: set[str] = field(default_factory=set)  # folders under conn/
-    bundle: bool = False
     panel_starter: bool = False
     overlay: bool = False  # the annotation overlay browser tests (node + Chrome)
     conn_docs: bool = False
@@ -699,7 +700,6 @@ class Selection:
             "conn_typescript": self.typescript,
             "conn_decode_check": self.decode_check,
             "conn_panels": json.dumps(sorted(self.panels), separators=(",", ":")),
-            "conn_bundle": self.bundle,
             "conn_panel_starter": self.panel_starter,
             "conn_overlay": self.overlay,
             "conn_docs": self.conn_docs,
@@ -728,7 +728,7 @@ class Selection:
             jobs.add("conn-server-checks")
         if self.server_release:
             jobs.add("conn-server-ci")
-        if (self.gateway_api or self.contracts or self.typescript or self.decode_check or self.panels or self.bundle
+        if (self.gateway_api or self.contracts or self.typescript or self.decode_check or self.panels
                 or self.panel_starter or self.overlay or self.conn_docs):
             jobs.add("conn-checks")
         if self.ios:
@@ -737,9 +737,9 @@ class Selection:
 
 
 def panel_folders(root: Path) -> list[str]:
-    """Bundled panels, relative to conn/."""
-    lines = (root / BUNDLED_PANELS).read_text().splitlines()
-    return [line.split("#")[0].strip() for line in lines if line.split("#")[0].strip()]
+    """Every hosted panel package (a folder under PANELS_DIR with a package.json), relative to conn/."""
+    return sorted(manifest.parent.relative_to(root / "conn").as_posix()
+                  for manifest in (root / PANELS_DIR).glob("*/package.json"))
 
 
 def everything(root: Path, reason: str, *, clean: bool = False) -> Selection:
@@ -747,7 +747,7 @@ def everything(root: Path, reason: str, *, clean: bool = False) -> Selection:
     return Selection(
         orbit_paths=set(), core={""}, gpui=True, gpui_scripts=True, server=True, server_packages={""},
         server_release=True, gateway_api=True, contracts=True, typescript=True, decode_check=False,
-        panels=set(panel_folders(root)), bundle=True, panel_starter=True, overlay=True, conn_docs=True,
+        panels=set(panel_folders(root)), panel_starter=True, overlay=True, conn_docs=True,
         ios=True, ios_rust=True, tooling=True, macos_ipc=True, static_php=True, gateway_inventory=True,
         full=[reason], clean=clean,
     )
@@ -774,7 +774,6 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
     seeds: set[str] = set()  # package folders
     own: set[str] = set()  # package folders whose own tests read a changed file: their check, not their dependents'
     whole: set[str] = set()  # workspace keys
-    bundled = None
     surfaced: list[str] = []  # paths that matched a rule which must select a check
 
     for path in sorted(paths):
@@ -798,7 +797,7 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
                 result.gpui_scripts = True
             elif scope == "conn-checks":
                 result.gateway_api = result.contracts = result.typescript = result.decode_check = True
-                result.bundle = result.panel_starter = result.overlay = result.conn_docs = True
+                result.panel_starter = result.overlay = result.conn_docs = True
                 result.panels.update(panel_folders(root))
             elif scope == "conn-ios":
                 result.ios = True
@@ -925,7 +924,7 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
         if path in CONN_ALL:
             whole.update(ws.key for ws in CONN_WORKSPACES)
             result.panels.update(panel_folders(root))
-            result.bundle = result.panel_starter = result.overlay = result.conn_docs = True
+            result.panel_starter = result.overlay = result.conn_docs = True
             result.ios = result.ios_rust = result.server = True
             result.server_packages.add("")
             hit = True
@@ -961,26 +960,12 @@ def select(paths: set[str], root: Path, graphs=None) -> Selection:
             # Their suite only: never the server workspace, its dependents or its builds.
             result.release_tools = True
             hit = True
-        if path.startswith("conn/apps/gpui/panels/"):
-            if bundled is None:
-                bundled = panel_folders(root)
-            rel = path.removeprefix("conn/")
-            for panel in bundled:
-                if rel.startswith(panel + "/"):
-                    result.panels.add(panel)
-            if path == BUNDLED_PANELS:
-                result.panels.update(bundled)
-            elif not any(rel.startswith(panel + "/") for panel in bundled):
-                # A panel that is not bundled (or a new one): check it if it is a package.
-                parts = PurePosixPath(rel).parts
-                if len(parts) > 4 and (root / "conn" / Path(*parts[:4]) / "package.json").exists():
-                    result.panels.add("/".join(parts[:4]))
-            result.bundle = True
-            hit = True
-        if path == "conn/apps/gpui/scripts/stage-panels.sh":
-            result.panels.update(bundled if bundled is not None else panel_folders(root))
-            result.bundle = True
-            result.gpui_scripts = True
+        if path.startswith(PANELS_DIR + "/"):
+            # A file of a hosted panel package checks that package; one outside every package
+            # (a panel without package.json, such as nodes-relay) has no Bun check of its own.
+            parts = PurePosixPath(path.removeprefix("conn/")).parts
+            if len(parts) > 4 and (root / "conn" / Path(*parts[:4]) / "package.json").exists():
+                result.panels.add("/".join(parts[:4]))
             hit = True
         if path in GPUI_SCRIPTS:
             result.gpui_scripts = True

@@ -30,6 +30,8 @@ pub struct ProfilePanelsSection {
     rows: Vec<Box<RawValue>>,
 }
 
+/// The row's `driver`. A row whose driver is not listed here, including a legacy `builtin`
+/// row, decodes as [`ProfilePanelRow::Unknown`] and is carried through edits unchanged.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(
     tag = "driver",
@@ -37,7 +39,6 @@ pub struct ProfilePanelsSection {
     rename_all_fields = "camelCase"
 )]
 pub enum PanelDriver {
-    Builtin,
     Orbit {
         url: Option<String>,
         #[serde(alias = "preview_url")]
@@ -54,16 +55,12 @@ pub enum PanelDriver {
 impl PanelDriver {
     /// The row's own valid `url` and `dev.url`, in that order. A `previewUrl` is never one.
     fn registered_urls(&self) -> impl Iterator<Item = &str> {
-        let (url, dev_url) = match self {
-            Self::Orbit { url, dev, .. } => (
-                url.as_deref(),
-                dev.as_ref()
-                    .and_then(|dev| dev.get("url"))
-                    .and_then(Value::as_str),
-            ),
-            Self::Builtin => (None, None),
-        };
-        [url, dev_url]
+        let Self::Orbit { url, dev, .. } = self;
+        let dev_url = dev
+            .as_ref()
+            .and_then(|dev| dev.get("url"))
+            .and_then(Value::as_str);
+        [url.as_deref(), dev_url]
             .into_iter()
             .flatten()
             .map(str::trim)
@@ -86,9 +83,7 @@ impl PanelDriver {
     }
 
     fn preview_url(&self) -> Option<&str> {
-        let Self::Orbit { preview_url, .. } = self else {
-            return None;
-        };
+        let Self::Orbit { preview_url, .. } = self;
         preview_url
             .as_deref()
             .map(str::trim)
@@ -96,15 +91,11 @@ impl PanelDriver {
     }
 
     fn is_known(&self) -> bool {
-        match self {
-            Self::Builtin => true,
-            // A declared URL still identifies an editable profile row even if Conn cannot load it.
-            Self::Orbit { url, .. } => {
-                url.as_deref().is_some_and(|url| !url.trim().is_empty())
-                    || self.default_url().is_some()
-                    || self.preview_url().is_some()
-            }
-        }
+        let Self::Orbit { url, .. } = self;
+        // A declared URL still identifies an editable profile row even if Conn cannot load it.
+        url.as_deref().is_some_and(|url| !url.trim().is_empty())
+            || self.default_url().is_some()
+            || self.preview_url().is_some()
     }
 }
 
@@ -166,7 +157,7 @@ pub enum ProfilePanelEdit {
 }
 
 impl ProfilePanelEdit {
-    fn field(&self, driver: &PanelDriver) -> Result<(&'static str, Option<Value>), ProfileError> {
+    fn field(&self) -> Result<(&'static str, Option<Value>), ProfileError> {
         let field = match self {
             Self::Name(s) => ("name", s.clone().map(Value::String)),
             Self::Icon(s) => ("icon", s.clone().map(Value::String)),
@@ -180,19 +171,13 @@ impl ProfilePanelEdit {
                     map.clone().filter(|m| !m.is_empty()).map(Value::Object),
                 ));
             }
-            Self::Tools(tools) if matches!(driver, PanelDriver::Orbit { .. }) => {
+            Self::Tools(tools) => {
                 return Ok(("tools", Some(Value::Array(tools.clone()))));
             }
-            Self::Url(s) if matches!(driver, PanelDriver::Orbit { .. }) && !s.trim().is_empty() => {
-                ("url", Some(Value::String(s.clone())))
-            }
-            Self::PreviewUrl(s) if matches!(driver, PanelDriver::Orbit { .. }) => {
-                ("previewUrl", s.clone().map(Value::String))
-            }
-            Self::OrbitProject(s) if matches!(driver, PanelDriver::Orbit { .. }) => {
-                ("orbitProject", s.clone().map(Value::String))
-            }
-            _ => return Err(invalid("panels item driver")),
+            Self::Url(s) if !s.trim().is_empty() => ("url", Some(Value::String(s.clone()))),
+            Self::Url(_) => return Err(invalid("panels item url")),
+            Self::PreviewUrl(s) => ("previewUrl", s.clone().map(Value::String)),
+            Self::OrbitProject(s) => ("orbitProject", s.clone().map(Value::String)),
         };
         let (key, value) = field;
         let normalized = value.map(|v| gateway_value(&v));
@@ -289,10 +274,7 @@ impl ProfilePanelsSection {
                 let ProfilePanelRow::Known(item) = decode_item(raw) else {
                     return None;
                 };
-                if !item.enabled
-                    || !matches!(item.driver, PanelDriver::Orbit { .. })
-                    || !seen.insert(item.id.clone())
-                {
+                if !item.enabled || !seen.insert(item.id.clone()) {
                     return None;
                 }
                 orbit_descriptor(raw, &item).filter(|panel| is_valid_panel_url(&panel.url))
@@ -329,7 +311,7 @@ impl ProfilePanelsSection {
         let ProfilePanelRow::Known(item) = decode_item(row) else {
             return Err(invalid("panels item driver"));
         };
-        let (key, value) = edit.field(&item.driver)?;
+        let (key, value) = edit.field()?;
         if key == "previewUrl" {
             return edit_preview_url(row, &item.driver, value);
         }
@@ -364,9 +346,6 @@ fn edit_preview_url(
 }
 
 fn orbit_descriptor(raw: &RawValue, item: &PanelItem) -> Option<OrbitPanelDescriptor> {
-    let PanelDriver::Orbit { .. } = item.driver else {
-        return None;
-    };
     let mut row: Map<String, Value> = serde_json::from_str(raw.get()).ok()?;
     let preview = item.driver.preview_url();
     // With no loadable route, retain the raw URL so an upsert can still repair the row. A

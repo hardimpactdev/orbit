@@ -43,11 +43,11 @@ curl -s -X PATCH "$GATEWAY/api/v1/conn/profiles/default/settings" \
 
 ### Panels
 
-The `panels` value is `{"schema": 2, "items": [...]}`, with at most 64 rows and 128 KiB in total. Each row has a unique `id` (1 to 64 lowercase letters, digits and hyphens) and a `driver`, `builtin` or `orbit`. Optional `name`, `icon`, `enabled`, `needsProject`, `order` and `settings` keep their types, and fields Conn adds beyond these round-trip as sent.
+The `panels` value is `{"schema": 2, "items": [...]}`, with at most 64 rows and 128 KiB in total. Each row has a unique `id` (1 to 64 lowercase letters, digits and hyphens) and `driver: "orbit"`. Optional `name`, `icon`, `enabled`, `needsProject`, `order` and `settings` keep their types, and fields Conn adds beyond these round-trip as sent.
 
-A `builtin` row names one of Conn's own panels and carries no `url`, `previewUrl`, `orbitProject`, `environmentId`, `tools` or `dev`.
+Conn no longer ships built-in panels, so a row with `driver: "builtin"` is refused with `422 validation.failed` on its `driver`. The Gateway never reads it as an Orbit row and never adds a URL or grant to it: remove the row and send the patch again. The Gateway removed such rows from stored profiles once, as it started, and advanced each changed profile's `panels` section and document version, so a client holding the old `panels` version gets `409` and reads the section again.
 
-A row with `driver: "orbit"` is a web panel registered with Orbit:
+Each row is a web panel registered with Orbit:
 
 | Field | Rule |
 | --- | --- |

@@ -125,8 +125,8 @@ pub struct Settings {
     /// `None` until a Gateway sends a set: the node then serves the default PHP minor alone.
     pub runtimes: Option<orbit_proto::runtimes::NodeRuntimes>,
     /// The dynamic Conn Server ("Station") identity persisted under `<state>/station.json` after a
-    /// successful install, or staged in memory during `app-dev` converge. `None` falls back to
-    /// embedded `pins::CONN_SERVER`.
+    /// successful install, or staged in memory during `app-dev` converge. `None` installs no Station:
+    /// there is no embedded fallback, so a new Instance fails with `conn.station_release_missing`.
     pub station: Option<orbit_proto::station::StationIdentity>,
     /// Ephemeral presigned HTTPS download URL for [`Self::station`]. Held in memory only, never
     /// persisted to disk, and redacted in `Debug`.

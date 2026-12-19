@@ -16,7 +16,14 @@
 //! read end it with an error. None of them wakes the Instance or reaches its Station. A row
 //! without a task never guesses one from its thread id: it opens an awake machine as before and
 //! refuses an asleep or gone one ([`ConnApp::passive_link_blocked`]).
+//!
+//! Active agents (slice 5C-5): when Hub's `Live` answer says the agent asks for input, awaits
+//! approval or failed, the page closes and the thread opens in the editable Commander chat on
+//! its own environment ([`ConnApp::open_remote_child`]), so the user can answer it. The main chat
+//! goes by thread id alone, so a thread whose id also names a thread on another environment, or
+//! a machine Orbit's cached fleet does not list awake, stays on the read-only page.
 
+use conn_desktop::orbit::tasks::AgentState;
 use conn_desktop::orbit::{
     AgentLinkDisposition, AgentLinkError, AgentLinkErrorKind, AgentLinkHistory,
     AgentLinkHistoryReason, AgentLinkHistoryState, AgentLinkRevocation, AgentLinkRevocationReason,
@@ -27,12 +34,16 @@ use gpui_kit::{AppContext as _, Context, Entity, Task, Window};
 use super::ConnApp;
 use super::thread_links::LinkEnvironment;
 use crate::chat::ChatView;
+use crate::panels::TaskAgentPresentationPhase;
 
 /// The agent conversation the Tasks panel shows.
 pub(super) struct TaskAgentView {
     /// The Orbit target it runs on, or the primary environment's id.
     pub(super) environment: String,
     pub(super) thread: String,
+    /// The thread as the Tasks panel asked for it. With `task_id` it keys every write to the
+    /// panel's [`crate::panels::TaskAgentPresentation`], even after Hub names the live thread.
+    requested_thread: String,
     /// The task the Tasks panel opened it from, when it named one.
     task_id: Option<i64>,
     /// The page's read-only chat.
@@ -80,9 +91,10 @@ pub(crate) struct TaskAgentSnapshot {
     pub(crate) resolving: bool,
     /// The task the page was opened for.
     pub(crate) task_id: Option<i64>,
-    /// The terminal error the Tasks panel's overlay draws in place of the conversation.
+    /// The refusal Mission Control's Work draws in place of the conversation (only a
+    /// `Refused` presentation).
     pub(crate) overlay_error: Option<String>,
-    /// Whether the overlay draws the conversation (it has a chat and no terminal error).
+    /// Whether Work draws the conversation (only a `ReadOnly` presentation).
     pub(crate) shows_conversation: bool,
 }
 
@@ -125,16 +137,14 @@ impl ConnApp {
         self.task_agent = Some(TaskAgentView {
             environment,
             thread: thread_id.to_owned(),
+            requested_thread: thread_id.to_owned(),
             task_id,
             chat,
             phase: TaskAgentPhase::Resolving,
             resolve: None,
             generation,
         });
-        self.right_panel.update(cx, |panel, cx| {
-            panel.set_task_agent_error(None, cx);
-            panel.set_task_agent_history(None, cx);
-        });
+        // Work already shows this request resolving (the panel wrote it when the page asked).
         // Whatever the last page held is let go while this one resolves.
         self.sync_linked_environments(cx);
         self.sync_open_threads(cx);
@@ -196,6 +206,12 @@ impl ConnApp {
             Ok(AgentLinkDisposition::Live(link)) => {
                 // Hub vouched for this Station and thread just now.
                 let environment = self.task_agent_environment_of(&link.environment_id);
+                if link.state.is_some_and(opens_in_commander_chat)
+                    && self.commander_chat_can_open(&environment, &link.thread_id)
+                {
+                    self.open_task_agent_in_commander_chat(&environment, &link.thread_id, cx);
+                    return;
+                }
                 if let Some(view) = self.task_agent.as_mut() {
                     view.environment = environment.clone();
                     view.thread = link.thread_id;
@@ -224,7 +240,45 @@ impl ConnApp {
         }
     }
 
-    /// Opens the page's conversation: the chat goes to the overlay, and its machine is held and
+    /// Whether an active agent's thread (`thread_id` on `environment`, as Hub just confirmed it
+    /// live) can open in the editable Commander chat. The main chat goes by thread id alone, so
+    /// it opens only when that id names nothing on another environment; a machine Orbit's
+    /// cached fleet still lists asleep or does not list is left to the read-only page as well,
+    /// which re-reads the fleet and never wakes it.
+    fn commander_chat_can_open(&self, environment: &str, thread_id: &str) -> bool {
+        let primary = self.primary_environment_id();
+        if self.shell.find_thread(thread_id).is_some() {
+            let owner = self
+                .linked_environment_of_thread(thread_id)
+                .unwrap_or(&primary);
+            if owner != environment {
+                return false;
+            }
+        }
+        environment == primary
+            || self.linked_connection(environment).is_some()
+            || self
+                .orbit
+                .fleet
+                .find_by_server_id(environment)
+                .is_some_and(|target| target.is_awake())
+    }
+
+    /// Opens an active agent's thread in the editable Commander chat: the read-only page closes
+    /// and the main chat selects the thread on its own environment, connecting that machine
+    /// through Orbit when it is not yet (never waking it).
+    fn open_task_agent_in_commander_chat(
+        &mut self,
+        environment: &str,
+        thread_id: &str,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.close_task_agent(cx);
+        self.open_remote_child(environment, thread_id, cx);
+        cx.notify();
+    }
+
+    /// Opens the page's conversation: Work draws its read-only chat, and its machine is held and
     /// connected (never woken).
     fn open_live_task_agent(&mut self, cx: &mut Context<'_, Self>) {
         let primary = self.primary_environment_id();
@@ -234,11 +288,7 @@ impl ConnApp {
         view.phase = TaskAgentPhase::Live;
         let environment = view.environment.clone();
         let chat = view.chat.clone();
-        self.right_panel.update(cx, |panel, cx| {
-            panel.set_task_agent_chat(Some(chat), cx);
-            panel.set_task_agent_error(None, cx);
-            panel.set_task_agent_history(None, cx);
-        });
+        self.present_task_agent(Some(TaskAgentPresentationPhase::ReadOnly(chat)), cx);
         if environment != primary && self.linked_connection(&environment).is_none() {
             self.link_child_environment(&environment, cx);
         } else {
@@ -262,15 +312,14 @@ impl ConnApp {
             chat.set_thread(None, None, |_| crate::chat::SenderView::default(), cx);
             chat.set_connection(None, cx);
         });
-        let (error, history) = match phase {
-            TaskAgentPhase::History(message) => (None, Some(message)),
-            TaskAgentPhase::Ended(message) => (Some(message), None),
-            TaskAgentPhase::Resolving | TaskAgentPhase::Live => (None, None),
+        let shown = match phase {
+            TaskAgentPhase::History(notice) => TaskAgentPresentationPhase::History(notice),
+            TaskAgentPhase::Ended(message) => TaskAgentPresentationPhase::Refused(message),
+            TaskAgentPhase::Resolving | TaskAgentPhase::Live => {
+                TaskAgentPresentationPhase::Resolving
+            }
         };
-        self.right_panel.update(cx, |panel, cx| {
-            panel.set_task_agent_error(error, cx);
-            panel.set_task_agent_history(history, cx);
-        });
+        self.present_task_agent(Some(shown), cx);
         self.sync_linked_environments(cx);
         self.sync_open_threads(cx);
         cx.notify();
@@ -278,14 +327,33 @@ impl ConnApp {
 
     /// Closes the Tasks panel's agent page: its thread and, when nothing else needs it, its
     /// machine are let go.
+    /// When Work still shows it (an editable Commander chat took it over), Work clears it in
+    /// the same update, so it never stays resolving.
     pub(crate) fn close_task_agent(&mut self, cx: &mut Context<'_, Self>) {
-        if self.task_agent.take().is_none() {
+        if self.task_agent.is_none() {
             return;
         }
-        self.right_panel
-            .update(cx, |panel, cx| panel.set_task_agent_chat(None, cx));
+        self.present_task_agent(None, cx);
+        self.task_agent = None;
         self.sync_linked_environments(cx);
         self.sync_open_threads(cx);
+    }
+
+    /// Writes `phase` (or `None`) to what Mission Control's Work shows for this page, keyed on
+    /// the request the panel opened. Work drops it when it closed the agent or opened another,
+    /// so a late reply never brings a closed agent back.
+    fn present_task_agent(
+        &self,
+        phase: Option<TaskAgentPresentationPhase>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(view) = self.task_agent.as_ref() else {
+            return;
+        };
+        let (task_id, thread) = (view.task_id, view.requested_thread.clone());
+        self.right_panel.update(cx, |panel, cx| {
+            panel.set_task_agent_presentation(task_id, &thread, phase, cx);
+        });
     }
 
     /// The machine the agent page shows `thread_id` from (for [`Self::linked_demand`] and the
@@ -375,11 +443,13 @@ impl ConnApp {
     pub(crate) fn task_agent_snapshot(&self, cx: &gpui_kit::App) -> Option<TaskAgentSnapshot> {
         let view = self.task_agent.as_ref()?;
         let chat = view.chat.read(cx);
-        let (overlay_error, shows_conversation) = self
+        let shown = self
             .right_panel
             .read(cx)
-            .task_agent_overlay_state()
-            .unwrap_or_default();
+            .task_agent_presentation()
+            .filter(|shown| shown.is_request(view.task_id, &view.requested_thread));
+        let overlay_error = shown.and_then(|shown| shown.refusal().map(str::to_owned));
+        let shows_conversation = shown.is_some_and(|shown| shown.shows_conversation());
         Some(TaskAgentSnapshot {
             environment: view.environment.clone(),
             thread: view.thread.clone(),
@@ -401,6 +471,23 @@ impl ConnApp {
         })
     }
 
+    /// Test helper: the Gateway refuses the session of `environment_id` with `status`, as
+    /// pairing the agent page's machine reports it.
+    #[cfg(test)]
+    pub(crate) fn refuse_task_agent_session_for_test(
+        &mut self,
+        environment_id: &str,
+        status: u16,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let error = conn_desktop::orbit::ProfileError::Gateway {
+            code: "node_access.required".to_owned(),
+            message: "Access required.".to_owned(),
+            status,
+        };
+        self.task_agent_session_refused(environment_id, &error, cx)
+    }
+
     /// Test helper: the agent page's machine and thread.
     #[cfg(test)]
     pub(crate) fn task_agent_for_test(&self) -> Option<(String, String)> {
@@ -408,6 +495,13 @@ impl ConnApp {
             .as_ref()
             .map(|view| (view.environment.clone(), view.thread.clone()))
     }
+}
+
+/// Whether Hub's state of an agent makes it one the user acts on now, so its thread opens in
+/// the editable Commander chat rather than the read-only page: it asks for input, awaits
+/// approval, or failed. A working, idle or finished agent stays on the read-only page.
+fn opens_in_commander_chat(state: AgentState) -> bool {
+    state.needs_attention() || state == AgentState::Failed
 }
 
 /// The page's words for a refused session, when the refusal is final: the Gateway denied this

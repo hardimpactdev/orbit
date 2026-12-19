@@ -14,7 +14,7 @@ struct ThreadView: View {
     /// task agent's identity it names. The workspace resolves it Hub-first.
     let onOpenLink: (ThreadLink) -> Void
     let onTemplate: (String) -> Void
-    /// Opens a pull request's record, as the Pull requests tab does.
+    /// Opens a pull request's native record (`PullRequestRecord`).
     let onOpenPullRequest: (FfiThreadPullRequest) -> Void
     @State private var setup: FfiWorktreeSetup?
 
@@ -112,11 +112,12 @@ struct ThreadView: View {
     /// confirm). A stale card's draft stays; it comes back once the core confirms it.
     static func offeredRequests(open: FfiThreadSnapshot?, shown: FfiThreadSnapshot?,
                                 interactive: Bool) -> (approvals: [FfiPendingApproval], question: FfiPendingQuestion?) {
-        guard interactive, let shown else { return ([], nil) }
-        let approvals = shown.pendingApprovals.filter { !shown.openState.staleRequestEntryIds.contains($0.entryId) }
-        guard approvals.isEmpty, let open, let question = open.pendingQuestion,
-              !open.openState.staleRequestEntryIds.contains(question.entryId) else { return (approvals, nil) }
-        return (approvals, question)
+        TaskAgentChat.offer(
+            interactive: interactive, shownApprovals: shown?.pendingApprovals,
+            isStaleApproval: { approval in shown?.openState.staleRequestEntryIds.contains(approval.entryId) ?? true },
+            openQuestion: open?.pendingQuestion,
+            isStaleQuestion: { question in open?.openState.staleRequestEntryIds.contains(question.entryId) ?? true }
+        )
     }
 
     /// The open thread's goal and activity as the core decided them.

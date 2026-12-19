@@ -66,7 +66,7 @@ pub const PANEL_MENU: &str = "superhero/panel-menu.svg";
 pub const PANEL_BOTTOM: &str = "superhero/panel-bottom.svg";
 /// Superhero concept path for `PanelRight` (right panel toggle in `PanelLayoutControls`).
 pub const SIDEBAR_RIGHT: &str = "superhero/sidebar-right.svg";
-/// Superhero concept path for `GitPullRequestArrow` (Pull Requests button in `WorkspaceRail`).
+/// Superhero concept path for `GitPullRequestArrow` (pull request rows in the thread details card).
 pub const PULL_REQUEST: &str = "superhero/pull-request.svg";
 
 /// Creates a 16px chrome icon tinted with `color`.

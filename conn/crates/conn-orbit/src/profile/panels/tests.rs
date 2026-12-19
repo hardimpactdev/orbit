@@ -19,14 +19,8 @@ fn one_edit_preserves_the_rest_of_the_wire_document_byte_for_byte() {
     let wire = WIRE.trim_end();
     let mut section = ProfilePanelsSection::from_json(wire).unwrap();
     let rows: Vec<_> = section.items().collect();
-    assert!(matches!(
-        &rows[0],
-        ProfilePanelRow::Known(PanelItem {
-            driver: PanelDriver::Builtin,
-            enabled: true,
-            ..
-        })
-    ));
+    // A legacy `builtin` row is no longer a known driver; it survives edits as an unknown row.
+    assert!(matches!(&rows[0], ProfilePanelRow::Unknown(raw) if raw.get().contains("builtin")));
     assert!(matches!(
         &rows[1],
         ProfilePanelRow::Known(PanelItem {
@@ -255,8 +249,11 @@ async fn descriptor_edits_preserve_the_only_preview_and_can_repair_an_unusable_u
 
 #[test]
 fn invalid_rows_survive_and_limits_do_not_truncate() {
-    let rows = json!([{"id":"legacy","url":"https://default.test"},{"id":"Bad","driver":"builtin"},
-        {"id":"no-url","driver":"orbit"},{"driver":"builtin"},{"id":"w","driver":"builtin","order":0.5}]);
+    let rows = json!([{"id":"legacy","url":"https://default.test"},
+        {"id":"Bad","driver":"orbit","url":"https://bad.test"},{"id":"no-url","driver":"orbit"},
+        {"driver":"orbit","url":"https://no-id.test"},
+        {"id":"w","driver":"orbit","url":"https://w.test","order":0.5},
+        {"id":"files","driver":"builtin","url":"https://files.test"}]);
     let section = parse_profile_panels(&json!({"schema":1,"items":rows})).unwrap();
     let wire: Value =
         serde_json::from_str(profile_panels_to_wire(&section).unwrap().get()).unwrap();
@@ -464,10 +461,8 @@ fn disabled_panel_ids_survive_descriptor_projection() {
         {"id":"active","driver":"orbit","url":"https://active.test"}
     ]}))
     .unwrap();
-    assert_eq!(
-        section.disabled_ids(),
-        HashSet::from(["radar".into(), "files".into()])
-    );
+    // A legacy `builtin` row is unknown, so it is neither decoded nor counted as disabled.
+    assert_eq!(section.disabled_ids(), HashSet::from(["radar".into()]));
     assert_eq!(section.orbit_descriptors().len(), 1);
     assert_eq!(section.orbit_descriptors()[0].id, "active");
 }
@@ -520,7 +515,7 @@ fn registered_origins_come_from_url_and_dev_url_never_from_a_preview_route() {
         {"id":"dev","driver":"orbit","dev":{"url":"http://localhost:5173/"},"previewUrl":"http://localhost:5173/feature"},
         {"id":"both","driver":"orbit","url":"https://panel.orbit","dev":{"url":"http://127.0.0.1:5199"},"previewUrl":"https://elsewhere.orbit"},
         {"id":"invalid","driver":"orbit","url":"http://panel.internal","previewUrl":"https://preview.orbit"},
-        {"id":"builtin","driver":"builtin"}
+        {"id":"builtin","driver":"builtin","url":"https://builtin.orbit"}
     ]}))
     .unwrap();
     let origins: BTreeMap<_, _> = section
@@ -548,7 +543,10 @@ fn registered_origins_come_from_url_and_dev_url_never_from_a_preview_route() {
         set(&["http://127.0.0.1:5199", "https://panel.orbit"])
     );
     assert_eq!(origins["invalid"], set(&[]));
-    assert_eq!(origins["builtin"], set(&[]));
+    assert!(
+        !origins.contains_key("builtin"),
+        "a legacy builtin row registers nothing"
+    );
 
     // The decoder still loads each row's route, so a preview on a registered origin keeps working.
     let routes: BTreeMap<_, _> = section
@@ -640,7 +638,7 @@ async fn upserting_a_descriptor_writes_and_keeps_webmcp() {
 }
 
 #[test]
-fn panels_hold_builtin_and_orbit_panels_with_distinct_ids() {
+fn legacy_builtin_rows_stay_unknown_beside_orbit_panels_with_distinct_ids() {
     let section = ProfilePanelsSection::from_json(
         &json!({
             "schema": 2,
@@ -655,18 +653,14 @@ fn panels_hold_builtin_and_orbit_panels_with_distinct_ids() {
     )
     .unwrap();
     let rows: Vec<_> = section.items().collect();
-    assert!(matches!(
-        &rows[0],
-        ProfilePanelRow::Known(PanelItem {
-            driver: PanelDriver::Builtin,
-            ..
-        })
-    ));
+    assert!(
+        matches!(&rows[0], ProfilePanelRow::Unknown(raw) if raw.get().contains(r#""kept":true"#))
+    );
     let descriptors = section.orbit_descriptors();
     assert_eq!(
         descriptors.len(),
         1,
-        "builtin rows and repeated ids are not web panels"
+        "legacy builtin rows and repeated ids are not web panels"
     );
     assert_eq!(descriptors[0].id, "tasks");
     assert_eq!(descriptors[0].orbit_project.as_deref(), Some("orbit"));

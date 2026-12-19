@@ -187,25 +187,6 @@ final class CoreStore {
         return created
     }
 
-    func hubListPullRequests<T: Decodable>(
-        state: String? = "open",
-        project: String? = nil,
-        query: String? = nil,
-        limit: UInt32? = 50,
-        cursor: String? = nil,
-        as: T.Type
-    ) async throws -> T {
-        let orbit = try orbitCore()
-        let raw = try await orbit.listPullRequestsJson(
-            state: state,
-            project: project,
-            query: query,
-            limit: limit,
-            cursor: cursor
-        )
-        return try JSONDecoder().decode(T.self, from: Data(raw.utf8))
-    }
-
     func hubResolveProjectSlug(repository: String, number: Int, host: String?) async throws -> String {
         struct LookupEntry: Decodable { let projectSlug: String?; let projectId: String }
         struct LookupEnvelope: Decodable { let entry: LookupEntry }
@@ -246,11 +227,6 @@ final class CoreStore {
             changeType: nil
         )
         return try JSONDecoder().decode(DataEnvelope<T>.self, from: Data(raw.utf8)).data
-    }
-
-    func hubRefreshPullRequests(project: String? = nil) async {
-        guard let orbit = try? orbitCore() else { return }
-        _ = try? await orbit.refreshPullRequestsJson(project: project)
     }
 
     func hubPostPullRequestWrite(
@@ -1435,21 +1411,32 @@ final class CoreStore {
     private func apply(_ result: Result<FfiAgentLinkDisposition, Error>, to pending: PendingThreadLink, generation: UInt64) {
         switch result {
         case let .success(disposition):
-            switch disposition {
-            case let .live(live):
-                let link = ThreadLink(environmentId: live.environmentId, threadId: live.threadId, taskId: live.taskId,
-                                      agentId: live.agentId, attemptId: pending.link.attemptId)
-                follow(PendingThreadLink(link: link, push: pending.push), disposition: disposition)
-            case .notTaskAgent:
-                follow(pending, disposition: disposition)
-            case let .history(history):
-                agentLinkNotice = .history(history, id: generation, push: pending.push)
-            case let .revoked(revocation):
+            // `TaskAgentChat.route` decides; only an opened thread may connect its environment.
+            switch (TaskAgentChat.route(Self.answer(disposition), for: pending), disposition) {
+            case let (.open(opened), _):
+                follow(opened, disposition: disposition)
+            case let (.history(push), .history(history)):
+                agentLinkNotice = .history(history, id: generation, push: push)
+            case let (.refuse, .revoked(revocation)):
                 pendingThreadLink = nil
                 agentLinkNotice = .revoked(revocation, id: generation)
+            case (.history, _), (.refuse, _):
+                // `route` maps history and revocation only from those answers.
+                pendingThreadLink = nil
             }
         case let .failure(error):
             agentLinkNotice = .error(error, link: pending, id: generation)
+        }
+    }
+
+    /// Hub's answer as `TaskAgentChat` reads it.
+    static func answer(_ disposition: FfiAgentLinkDisposition) -> TaskAgentChat.Answer {
+        switch disposition {
+        case let .live(live):
+            .live(environmentId: live.environmentId, threadId: live.threadId, taskId: live.taskId, agentId: live.agentId)
+        case .notTaskAgent: .notTaskAgent
+        case .history: .history
+        case .revoked: .revoked
         }
     }
 

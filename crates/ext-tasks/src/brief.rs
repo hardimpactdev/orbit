@@ -7,6 +7,8 @@
 //! `Slice` section and no `<Owner:` marker. A `command` deliverable on the task, or on every open subtask, proves the
 //! work, unless the task brief has a `Proof` section with a list item.
 
+pub(crate) mod draft;
+
 use std::collections::BTreeMap;
 
 use orbit_extension::Refusal;

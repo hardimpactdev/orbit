@@ -529,7 +529,6 @@ async fn annotation_resolve_target_checks_the_current_registered_panel(app: Appl
     set_panels(
         &app,
         json!([
-            {"id": "files", "driver": "builtin"},
             {"id": "ludix", "driver": "orbit", "name": "Ludix", "orbitProject": "ludix",
              "orbitProjectId": ludix_project, "url": "https://ludix.test/"},
             {"id": "treadmill", "driver": "orbit", "name": "Treadmill", "orbitProject": "treadmill",
@@ -582,7 +581,7 @@ async fn annotation_resolve_target_checks_the_current_registered_panel(app: Appl
         .await,
         "stale",
     );
-    // A built-in or unknown panel registers nothing.
+    // An unknown panel, such as a former built-in one, registers nothing.
     for id in ["files", "absent"] {
         quiet(&panel(DEV_PEER_IP, id, None).await, "unresolved");
     }

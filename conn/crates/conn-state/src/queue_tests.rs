@@ -258,9 +258,8 @@ fn reorder_moves_rows() {
     ));
 }
 
-#[test]
-fn create_sends_no_thread() {
-    let capture = crate::build_device_annotation_capture(
+fn device_capture() -> AnnotationCapture {
+    crate::build_device_annotation_capture(
         "ann-9".to_owned(),
         "Fix it".to_owned(),
         "iPhone".to_owned(),
@@ -271,12 +270,48 @@ fn create_sends_no_thread() {
             viewport_w: 100.0,
             viewport_h: 100.0,
         },
-    );
-    let (method, payload) = create_annotation("proj-1", capture).rpc().expect("RPC");
+    )
+}
+
+#[test]
+fn create_sends_no_thread() {
+    let (method, payload) = create_annotation("proj-1", device_capture())
+        .rpc()
+        .expect("RPC");
     assert_eq!(method, "annotations.create");
     assert_eq!(payload["projectId"], json!("proj-1"));
     assert_eq!(payload["annotation"]["id"], json!("ann-9"));
     // Annotations queue nowhere: a create names no thread.
+    assert!(payload.get("threadId").is_none(), "{payload}");
+    assert!(payload.get("sourceThreadId").is_none(), "{payload}");
+    assert!(payload.get("sourceDraftId").is_none(), "{payload}");
+}
+
+#[test]
+fn a_thread_owned_create_sends_only_its_source_thread() {
+    let owner = AnnotationSource::Thread(THREAD.to_owned());
+    let (method, payload) = create_owned_annotation("proj-1", device_capture(), owner)
+        .rpc()
+        .expect("RPC");
+    assert_eq!(method, "annotations.create");
+    assert_eq!(payload["projectId"], json!("proj-1"));
+    assert_eq!(payload["annotation"]["id"], json!("ann-9"));
+    assert_eq!(payload["sourceThreadId"], json!(THREAD));
+    assert!(payload.get("sourceDraftId").is_none(), "{payload}");
+    // The legacy `threadId` stays unset: Station ignores it.
+    assert!(payload.get("threadId").is_none(), "{payload}");
+}
+
+#[test]
+fn a_draft_owned_create_sends_only_its_source_draft() {
+    let owner = AnnotationSource::Draft("draft-7".to_owned());
+    let (method, payload) = create_owned_annotation("proj-1", device_capture(), owner)
+        .rpc()
+        .expect("RPC");
+    assert_eq!(method, "annotations.create");
+    assert_eq!(payload["projectId"], json!("proj-1"));
+    assert_eq!(payload["sourceDraftId"], json!("draft-7"));
+    assert!(payload.get("sourceThreadId").is_none(), "{payload}");
     assert!(payload.get("threadId").is_none(), "{payload}");
 }
 

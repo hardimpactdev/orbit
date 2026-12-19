@@ -723,7 +723,7 @@ mod tests {
         assert!(!out.to_string().contains("secret"), "{out}");
 
         // Station step change detection covers fetch, unpack, and current symlink flip of the
-        // digest-keyed install and of the embedded fallback an existing Instance may keep.
+        // digest-keyed install and of any other folder `current` is moved to.
         let s = crate::executor::roles::tests::settings("orbit");
         let digest = "b".repeat(64);
         assert!(roles::runtime::station_step_changed(
@@ -740,11 +740,7 @@ mod tests {
         ));
         assert!(roles::runtime::station_step_changed(
             &s,
-            &[format!(
-                "link /opt/orbit-runtime/conn-server/current -> {}",
-                roles::pins::CONN_SERVER_VERSION
-            )
-            .as_str()]
+            &["link /opt/orbit-runtime/conn-server/current -> 0.7.5"]
         ));
         assert!(!roles::runtime::station_step_changed(
             &s,
@@ -791,7 +787,7 @@ mod tests {
             |s, role, steps, _| {
                 assert_eq!(role, "app-dev");
                 *planned_station.borrow_mut() = s.station.clone();
-                // Must plan Station A, never silently downgrade to embedded pins::CONN_SERVER_VERSION.
+                // Must plan Station A, never silently drop the persisted pin.
                 assert!(steps.iter().any(|st| matches!(
                     st,
                     roles::Step::RuntimeStation { id, .. } if id == &pin_a.sha256
@@ -914,6 +910,84 @@ mod tests {
         assert_eq!(ctx.roles.read_persisted_station(), Some(pin_b.clone()));
         assert_eq!(*reconciled_healed.borrow(), Some(pin_b.clone()));
         assert_eq!(out["state"]["station"], pin_b.digest());
+
+        std::fs::remove_dir_all(&ctx.roles.state).unwrap();
+    }
+
+    /// Without an approved Station from the Gateway's promoted release (no `station` in the order and no
+    /// `<state>/station.json`), `app-dev` plans no Station at all, never an embedded version, and both a new and an
+    /// existing Instance on the cold node fail closed with the named missing-release error.
+    #[test]
+    fn station_converge_fails_closed_without_promotion() {
+        use roles::runtime::StationUse;
+
+        let ctx = ctx();
+        assert_eq!(ctx.roles.read_persisted_station(), None);
+        let bun = orbit_proto::runtimes::bun().default;
+        let planned = std::cell::RefCell::new(None);
+        let reconciled = std::cell::RefCell::new(None);
+        let out = converge_with_hooks(
+            &ctx,
+            &json!({"roles": ["app-dev"], "runtimes": {"php": ["8.5"], "bun": [bun]}}),
+            || Ok(()),
+            |_, _| unreachable!(),
+            |_, _| Ok(()),
+            |s, role, steps, _| {
+                assert_eq!(role, "app-dev");
+                assert_eq!(s.station, None);
+                *planned.borrow_mut() = Some(steps.to_vec());
+                role::record_applied(s, role, &roles::check::plan_digest(steps))?;
+                Ok(vec![])
+            },
+            observe,
+            |_, s, _, station_changed| {
+                assert!(!station_changed, "no Station was installed");
+                *reconciled.borrow_mut() = Some(s.station.clone());
+                Ok(Default::default())
+            },
+        )
+        .unwrap();
+        let steps = planned.borrow_mut().take().expect("app-dev planned");
+        assert!(
+            !steps.iter().any(|st| matches!(
+                st,
+                roles::Step::FetchStation { .. } | roles::Step::RuntimeStation { .. }
+            )),
+            "no Station install without an approved release: {steps:?}"
+        );
+        assert!(!steps.iter().any(|st| matches!(
+            st,
+            roles::Step::Link { path, .. } if path.ends_with("/conn-server/current")
+        )));
+        assert!(!steps.iter().any(|st| matches!(
+            st,
+            roles::Step::Fetch { url, .. } if url.contains("conn-server")
+        )));
+        let keep = steps
+            .iter()
+            .find_map(|st| match st {
+                roles::Step::RuntimePrune { keep, .. } => Some(keep),
+                _ => None,
+            })
+            .expect("prune");
+        assert_eq!(keep.conn_server, None);
+        assert_eq!(*reconciled.borrow(), Some(None));
+        assert!(out["state"].get("station").is_none(), "{out}");
+        assert_eq!(ctx.roles.read_persisted_station(), None);
+
+        // The `conn` phase installs nothing either: an explicit missing-release error for both uses. A prefix of its
+        // own keeps a real runtime folder on the test host out of it.
+        let mut s = ctx.roles.effective();
+        s.prefix = "orbit-station-fails-closed".into();
+        for purpose in [StationUse::NewInstance, StationUse::ExistingInstance] {
+            let err = roles::runtime::ensure_host_station(&s, purpose).unwrap_err();
+            assert!(err.starts_with("conn.station_release_missing:"), "{err}");
+        }
+        assert!(
+            !std::path::Path::new(&roles::runtime::root(&s))
+                .join(roles::runtime::station::DIR_NAME)
+                .exists()
+        );
 
         std::fs::remove_dir_all(&ctx.roles.state).unwrap();
     }

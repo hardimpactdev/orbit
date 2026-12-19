@@ -227,10 +227,13 @@ pub(super) enum Seen {
     Subscribe(String),
     /// An interrupt that ends a project's `annotations.subscribe` stream.
     Cancel(String),
-    /// `annotations.create` for a project, and the thread it named (none since claims).
+    /// `annotations.create` for a project, the legacy thread it named (none since claims), and
+    /// the thread or draft it said made the pin (`sourceThreadId`, `sourceDraftId`).
     Create {
         project: String,
         thread: Option<String>,
+        source_thread: Option<String>,
+        source_draft: Option<String>,
     },
     /// `annotations.claim` of one annotation for a thread.
     Claim {
@@ -256,8 +259,12 @@ pub(super) enum Seen {
         thread: String,
         ids: Vec<String>,
     },
-    /// `orchestration.launchThread` of a new thread.
-    Launch(String),
+    /// `orchestration.launchThread` of a new thread, and the draft it launches
+    /// (`sourceDraftId`).
+    Launch {
+        thread: String,
+        source_draft: Option<String>,
+    },
 }
 
 /// How a loopback server answers `orchestration.dispatchCommand`.
@@ -383,7 +390,12 @@ fn spawn_server(
                                 }
                                 "orchestration.launchThread" => {
                                     let thread = text("threadId");
-                                    let _ = seen.send(Seen::Launch(thread.clone()));
+                                    let _ = seen.send(Seen::Launch {
+                                        thread: thread.clone(),
+                                        source_draft: payload["sourceDraftId"]
+                                            .as_str()
+                                            .map(str::to_owned),
+                                    });
                                     let _ = out_tx.send(ok(req.id, json!({"threadId": thread})));
                                 }
                                 "annotations.subscribe" => {
@@ -396,9 +408,13 @@ fn spawn_server(
                                         .as_str()
                                         .unwrap_or("created")
                                         .to_owned();
+                                    let source =
+                                        |key: &str| payload[key].as_str().map(str::to_owned);
                                     let _ = seen.send(Seen::Create {
                                         project: project.clone(),
                                         thread,
+                                        source_thread: source("sourceThreadId"),
+                                        source_draft: source("sourceDraftId"),
                                     });
                                     let created = conn_contract::to_json(
                                         &conn_contract::AnnotationCreateResult {
@@ -704,12 +720,34 @@ fn capture(id: &str, comment: &str) -> conn_contract::AnnotationCapture {
     conn_contract::from_json(capture_json(id, comment)).expect("a capture decodes")
 }
 
+/// `annotations.create` in the fixture project of a pin made in thread `thread`: it names the
+/// thread as `sourceThreadId` and leaves the legacy `threadId` unset.
+fn created_in_thread(thread: &str) -> Seen {
+    Seen::Create {
+        project: PROJECT.to_owned(),
+        thread: None,
+        source_thread: Some(thread.to_owned()),
+        source_draft: None,
+    }
+}
+
+/// `annotations.create` in the fixture project of a pin made in new-thread draft `draft`.
+fn created_in_draft(draft: &str) -> Seen {
+    Seen::Create {
+        project: PROJECT.to_owned(),
+        thread: None,
+        source_thread: None,
+        source_draft: Some(draft.to_owned()),
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Creating a pin.
 // ---------------------------------------------------------------------------------------------
 
 /// An annotation action owned by a thread's browser tab is saved in that thread's project and
-/// queues nowhere: `annotations.create` names no thread, and no run joins the pile.
+/// queues nowhere: `annotations.create` names the thread only as the pin's `sourceThreadId`,
+/// never the legacy `threadId`, and no run joins the pile.
 #[gpui_kit::test]
 fn a_pin_in_a_threads_browser_tab_is_saved_without_a_thread(cx: &mut TestAppContext) {
     let (mounted, seen) = mount_with_server(
@@ -742,11 +780,8 @@ fn a_pin_in_a_threads_browser_tab_is_saved_without_a_thread(cx: &mut TestAppCont
     let created = wait_for(cx, &seen, &mut log, |e| matches!(e, Seen::Create { .. }));
     assert_eq!(
         created,
-        Seen::Create {
-            project: PROJECT.to_owned(),
-            thread: None,
-        },
-        "annotations.create names no thread: a thread claims the pin"
+        created_in_thread(THREAD),
+        "annotations.create names the thread that made the pin, and no legacy thread"
     );
     for _ in 0..60 {
         render_frames(cx, mounted.window);
@@ -817,10 +852,7 @@ fn a_pin_on_a_files_diagram_is_saved_in_the_shown_threads_project(cx: &mut TestA
     let created = wait_for(cx, &seen, &mut log, |e| matches!(e, Seen::Create { .. }));
     assert_eq!(
         created,
-        Seen::Create {
-            project: PROJECT.to_owned(),
-            thread: None,
-        },
+        created_in_thread(THREAD),
         "annotations.create goes to the project of the thread whose files the panel shows"
     );
     for _ in 0..40 {
@@ -964,7 +996,8 @@ fn open_draft_browser(cx: &mut TestAppContext, mounted: &Mounted) -> conn_state:
     })
 }
 
-/// A new-thread draft's pins are saved in its project without a thread, and its launch queues
+/// A new-thread draft's pins are saved in its project with its `sourceDraftId`, and its launch
+/// names the same `sourceDraftId` so Station moves them onto the new thread. The launch queues
 /// nothing: no `annotations.enqueue`. A draft cannot claim, as it has no thread yet.
 #[gpui_kit::test]
 fn draft_pins_are_saved_and_its_launch_queues_nothing(cx: &mut TestAppContext) {
@@ -974,6 +1007,10 @@ fn draft_pins_are_saved_and_its_launch_queues_nothing(cx: &mut TestAppContext) {
         CreateMode::Accept(Duration::ZERO),
     );
     let tab = open_draft_browser(cx, &mounted);
+    let draft = mounted
+        .app
+        .read_with(cx, |app, _| app.open_draft_id_for_test())
+        .expect("a draft is open");
 
     let mut log = Vec::new();
     mounted.app.update(cx, |app, cx| {
@@ -989,10 +1026,8 @@ fn draft_pins_are_saved_and_its_launch_queues_nothing(cx: &mut TestAppContext) {
     wait_for(cx, &seen, &mut log, |e| matches!(e, Seen::Create { .. }));
     assert_eq!(
         annotation_calls(&log),
-        vec![Seen::Create {
-            project: PROJECT.to_owned(),
-            thread: None,
-        }],
+        vec![created_in_draft(&draft)],
+        "the pin names its draft as `sourceDraftId`"
     );
 
     // Claim from the draft's panel: there is no thread to hold it, so nothing is sent.
@@ -1015,15 +1050,21 @@ fn draft_pins_are_saved_and_its_launch_queues_nothing(cx: &mut TestAppContext) {
     mounted.app.update(cx, |app, cx| {
         app.send_prompt("Build the page".to_owned(), cx)
     });
-    wait_for(cx, &seen, &mut log, |e| matches!(e, Seen::Launch(_)));
+    let launched = wait_for(cx, &seen, &mut log, |e| matches!(e, Seen::Launch { .. }));
+    let Seen::Launch { source_draft, .. } = launched else {
+        unreachable!("wait_for returns the launch");
+    };
+    assert_eq!(
+        source_draft.as_deref(),
+        Some(draft.as_str()),
+        "the launch names the same `sourceDraftId` as the draft's pins, so Station moves them \
+         onto the new thread"
+    );
     log.extend(quiet(cx, &seen));
     let calls = annotation_calls(&log);
     assert_eq!(
         calls,
-        vec![Seen::Create {
-            project: PROJECT.to_owned(),
-            thread: None,
-        }],
+        vec![created_in_draft(&draft)],
         "the launch queues nothing and nothing claims the pin"
     );
 }
@@ -1594,10 +1635,6 @@ fn pins_go_to_the_owning_threads_environment_for_a_shared_project_id(cx: &mut Te
     on_primary.extend(quiet(cx, &primary));
     on_mini.extend(quiet(cx, &mini));
 
-    let create = Seen::Create {
-        project: PROJECT.to_owned(),
-        thread: None,
-    };
     let claim = |thread: &str| Seen::Claim {
         project: PROJECT.to_owned(),
         id: "capture-1".to_owned(),
@@ -1609,14 +1646,221 @@ fn pins_go_to_the_owning_threads_environment_for_a_shared_project_id(cx: &mut Te
     };
     assert_eq!(
         annotation_calls(&on_primary),
-        vec![create.clone(), claim(THREAD), remove.clone()],
+        vec![created_in_thread(THREAD), claim(THREAD), remove.clone()],
         "the primary server hears only its own thread's pin"
     );
     assert_eq!(
         annotation_calls(&on_mini),
-        vec![create, claim("thread-mini"), remove],
+        vec![
+            created_in_thread("thread-mini"),
+            claim("thread-mini"),
+            remove
+        ],
         "mini hears only its own thread's pin"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Who sees a pin.
+// ---------------------------------------------------------------------------------------------
+
+/// A waiting pin made in thread `thread`.
+fn thread_pin(id: &str, thread: &str) -> AnnotationRecord {
+    AnnotationRecord {
+        source_thread_id: Some(thread.to_owned()),
+        ..record(id, AnnotationStatus::Todo, false)
+    }
+}
+
+/// A waiting pin made in new-thread draft `draft`.
+fn draft_pin(id: &str, draft: &str) -> AnnotationRecord {
+    AnnotationRecord {
+        source_draft_id: Some(draft.to_owned()),
+        ..record(id, AnnotationStatus::Todo, false)
+    }
+}
+
+/// A thread sees its own pins and the project's legacy, ownerless ones, never a sibling
+/// thread's or a draft's. Switching to a sibling of the same project recomputes the list from
+/// the same subscription: the sibling sees its pins, and the legacy ones still show.
+#[gpui_kit::test]
+fn annotation_queue_a_thread_sees_its_own_and_legacy_pins_never_a_siblings(
+    cx: &mut TestAppContext,
+) {
+    let mounted = mount(cx);
+    let records = vec![
+        thread_pin("own", THREAD),
+        thread_pin("sibling", OTHER_THREAD),
+        record("legacy", AnnotationStatus::Todo, false),
+        draft_pin("unsent", "draft-elsewhere"),
+    ];
+    mounted.app.update(cx, |app, cx| {
+        app.set_annotations_for_test(PROJECT, records, cx);
+    });
+    settle_timeline(cx, mounted.window);
+    assert_eq!(panel_annotations(cx, &mounted), ["own", "legacy"]);
+
+    mounted.show(cx, OTHER_THREAD, ThreadState::new(OTHER_THREAD));
+    assert_eq!(
+        panel_annotations(cx, &mounted),
+        ["sibling", "legacy"],
+        "the sibling sees its own pins and the legacy one, not the first thread's"
+    );
+
+    mounted.show(cx, THREAD, kitchen_sink_thread());
+    assert_eq!(panel_annotations(cx, &mounted), ["own", "legacy"]);
+}
+
+/// A claim held by a sibling's hidden pin does not make that sibling a shown claim holder.
+#[gpui_kit::test]
+fn annotation_queue_a_hidden_siblings_claim_names_no_claimer(cx: &mut TestAppContext) {
+    let mounted = mount(cx);
+    let mut held = thread_pin("held", OTHER_THREAD);
+    held.status = AnnotationStatus::InProgress;
+    held.claimed_by_thread_id = Some(OTHER_THREAD.to_owned());
+    mounted.app.update(cx, |app, cx| {
+        app.set_annotations_for_test(PROJECT, vec![held], cx);
+    });
+    settle_timeline(cx, mounted.window);
+    let claimers = mounted.app.read_with(cx, |app, cx| {
+        app.right_panel_for_test()
+            .read(cx)
+            .annotation_claimers_for_test()
+    });
+    assert!(panel_annotations(cx, &mounted).is_empty());
+    assert!(
+        claimers.is_empty(),
+        "no claimer of a pin that does not show: {claimers:?}"
+    );
+}
+
+/// An open new-thread draft sees its own pins and the legacy ones, never a thread's or another
+/// draft's.
+#[gpui_kit::test]
+fn annotation_queue_a_draft_sees_its_own_and_legacy_pins(cx: &mut TestAppContext) {
+    let mounted = mount(cx);
+    open_draft_browser(cx, &mounted);
+    let draft = mounted
+        .app
+        .read_with(cx, |app, _| app.open_draft_id_for_test())
+        .expect("a draft is open");
+    let records = vec![
+        draft_pin("mine", &draft),
+        draft_pin("other-draft", "draft-elsewhere"),
+        thread_pin("thread", THREAD),
+        record("legacy", AnnotationStatus::Todo, false),
+    ];
+    mounted.app.update(cx, |app, cx| {
+        app.set_annotations_for_test(PROJECT, records, cx);
+    });
+    settle_timeline(cx, mounted.window);
+    assert_eq!(panel_annotations(cx, &mounted), ["mine", "legacy"]);
+}
+
+/// With neither a thread nor a draft open the panel has no owner: the pin is refused with the
+/// not-connected reason, and no ownerless `annotations.create` is sent.
+#[gpui_kit::test]
+fn annotation_queue_a_pin_without_an_owner_is_never_sent(cx: &mut TestAppContext) {
+    let (mounted, seen) = mount_with_server(
+        cx,
+        DispatchReply::Accept,
+        CreateMode::Accept(Duration::ZERO),
+    );
+    let mut log = Vec::new();
+    wait_for(cx, &seen, &mut log, |e| {
+        *e == Seen::Subscribe(PROJECT.to_owned())
+    });
+    mounted
+        .app
+        .update(cx, |app, cx| app.clear_thread_for_test(cx));
+    settle_timeline(cx, mounted.window);
+    let replied: std::rc::Rc<std::cell::RefCell<Vec<Result<String, String>>>> =
+        std::rc::Rc::default();
+    let sink = replied.clone();
+    mounted.app.update(cx, |app, cx| {
+        app.annotation_action_for_test(
+            None,
+            AnnotationAction::Create {
+                capture: capture("orphan", "Nobody owns this"),
+                reply: Some(CreateReply::new(move |result, _| {
+                    sink.borrow_mut().push(result.map(|record| record.id));
+                })),
+            },
+            cx,
+        );
+    });
+    settle_timeline(cx, mounted.window);
+    assert_eq!(
+        *replied.borrow(),
+        vec![Err(
+            "Could not save the annotation: not connected.".to_owned()
+        )]
+    );
+    log.extend(quiet(cx, &seen));
+    let calls = annotation_calls(&log);
+    assert!(calls.is_empty(), "no ownerless create: {calls:?}");
+}
+
+/// Two environments share a project id and thread ids can collide across them: each thread
+/// sees only its own environment's pins that it made, plus that environment's legacy ones.
+#[gpui_kit::test]
+fn annotation_queue_linked_environments_sharing_a_project_id_scope_pins_by_owner(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let mounted = mount(cx);
+    mounted.app.update(cx, |app, cx| {
+        app.add_linked_shell_for_test("mini", "mini", mini_shell(), cx);
+        app.connect_linked_for_test(
+            "mini",
+            server_config(url::Url::parse("http://127.0.0.1:9").expect("a URL")),
+            cx,
+        );
+    });
+    let snapshot = |records: Vec<AnnotationRecord>| conn_client::ClientEvent::Annotations {
+        project_id: PROJECT.to_owned(),
+        annotations: records,
+    };
+    let primary = |cx: &mut TestAppContext| {
+        let records = vec![
+            thread_pin("p-own", THREAD),
+            thread_pin("p-mini-named", "thread-mini"),
+            record("p-legacy", AnnotationStatus::Todo, false),
+        ];
+        mounted.app.update(cx, |app, cx| {
+            app.apply_event_for_test(snapshot(records), cx)
+        });
+        settle_timeline(cx, mounted.window);
+    };
+    let linked = |cx: &mut TestAppContext| {
+        let records = vec![
+            thread_pin("m-own", "thread-mini"),
+            thread_pin("m-selected-named", THREAD),
+            record("m-legacy", AnnotationStatus::Todo, false),
+        ];
+        mounted.app.update(cx, |app, cx| {
+            app.apply_linked_event_for_test("mini", snapshot(records), cx);
+        });
+        settle_timeline(cx, mounted.window);
+    };
+
+    primary(cx);
+    linked(cx);
+    assert_eq!(panel_annotations(cx, &mounted), ["p-own", "p-legacy"]);
+
+    select_mini(cx, &mounted);
+    primary(cx);
+    linked(cx);
+    assert_eq!(
+        panel_annotations(cx, &mounted),
+        ["m-own", "m-legacy"],
+        "mini's thread sees its own pins on mini, never the primary's thread-mini pin"
+    );
+
+    mounted.show(cx, THREAD, kitchen_sink_thread());
+    linked(cx);
+    primary(cx);
+    assert_eq!(panel_annotations(cx, &mounted), ["p-own", "p-legacy"]);
 }
 
 // ---------------------------------------------------------------------------------------------

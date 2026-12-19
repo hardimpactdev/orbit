@@ -36,7 +36,7 @@ use axum::{
 };
 use conn_contract::{SubscribeShellInput, from_json, to_json};
 use conn_engine::{
-    Engine,
+    Engine, directory,
     task_history::{TASK_HISTORY_DEFAULT_LIMIT, TASK_HISTORY_MAX_LIMIT, TaskHistoryPage},
 };
 use serde_json::{Value, json};
@@ -269,36 +269,84 @@ async fn children(
     )
 }
 
-/// One checkout to read: a project's root or a thread's worktree.
+/// One checkout to read: a project's root, a thread's bound folder or a thread's worktree.
 #[derive(Default)]
 struct Checkout {
     project_id: Value,
     thread_ids: Vec<String>,
+    /// A thread is bound to this folder: it is read only while the path still resolves to
+    /// exactly itself ([`directory::verify_folder`]), as a turn there would be started.
+    bound: bool,
 }
 
-/// The checkouts [`Engine::work_checkouts`] names, sorted by path: project roots and the
-/// worktree of every live or archived thread. Deleted threads are not read.
+impl Checkout {
+    fn add_thread(&mut self, id: &str) {
+        if !self.thread_ids.iter().any(|known| known == id) {
+            self.thread_ids.push(id.to_owned());
+        }
+    }
+}
+
+/// The thread's folder binding when it is well formed ([`directory::resolve`]), whatever its
+/// `worktreePath` says.
+fn bound_folder(thread: &Value) -> Option<String> {
+    let path = thread[directory::FOLDER_FIELD].as_str()?;
+    let binding = json!({"worktreePath": null, "folderPath": path});
+    directory::resolve(&binding, None)
+        .ok()?
+        .folder()
+        .map(str::to_owned)
+}
+
+/// The key of a stored project root or worktree path: an absolute path in the form a folder
+/// binding stores ([`directory::resolve`]), so a root saved as `/srv/workspace/` and a folder
+/// bound as `/srv/workspace` are one checkout. Separators are collapsed and `.` parts dropped;
+/// `..` is kept, as it cannot be resolved without the disk. Any other path is kept as stored.
+fn checkout_key(path: &str) -> Option<String> {
+    if path.is_empty() {
+        return None;
+    }
+    let parsed = std::path::Path::new(path);
+    if !parsed.is_absolute() {
+        return Some(path.to_owned());
+    }
+    let normal: std::path::PathBuf = parsed.components().collect();
+    Some(
+        normal
+            .to_str()
+            .map_or_else(|| path.to_owned(), str::to_owned),
+    )
+}
+
+/// The checkouts [`Engine::work_checkouts`] names, sorted by path: project roots, and the bound
+/// folder and the worktree of every live or archived thread. Deleted threads are not read. A
+/// rowless thread's folder has no project unless a project row has that root; a thread that
+/// names both a folder and a worktree is listed under each, since either may hold its work.
 fn checkouts(shell: &Value) -> BTreeMap<String, Checkout> {
     let mut out: BTreeMap<String, Checkout> = BTreeMap::new();
     let projects = shell["projects"].as_array().into_iter().flatten();
     for project in projects {
-        if let Some(root) = project["workspaceRoot"].as_str().filter(|r| !r.is_empty()) {
-            out.entry(root.to_owned()).or_default().project_id = project["id"].clone();
+        if let Some(root) = project["workspaceRoot"].as_str().and_then(checkout_key) {
+            out.entry(root).or_default().project_id = project["id"].clone();
         }
     }
     let threads = shell["threads"].as_array().into_iter().flatten();
     for thread in threads {
-        let (Some(path), Some(id)) = (
-            thread["worktreePath"].as_str().filter(|p| !p.is_empty()),
-            thread["id"].as_str(),
-        ) else {
+        let Some(id) = thread["id"].as_str() else {
             continue;
         };
-        let entry = out.entry(path.to_owned()).or_default();
-        if entry.project_id.is_null() {
-            entry.project_id = thread["projectId"].clone();
+        if let Some(folder) = bound_folder(thread) {
+            let entry = out.entry(folder).or_default();
+            entry.bound = true;
+            entry.add_thread(id);
         }
-        entry.thread_ids.push(id.to_owned());
+        if let Some(path) = thread["worktreePath"].as_str().and_then(checkout_key) {
+            let entry = out.entry(path).or_default();
+            if entry.project_id.is_null() {
+                entry.project_id = thread["projectId"].clone();
+            }
+            entry.add_thread(id);
+        }
     }
     out
 }
@@ -320,20 +368,34 @@ async fn work(State(state): State<AppState>, headers: HeaderMap) -> Response {
 }
 
 /// The `/work` answer for the first `limit` checkouts. When some were left out and none of the
-/// listed ones is dirty, the top state is `unknown`: an unread checkout may hold work.
+/// listed ones is dirty, the top state is `unknown`: an unread checkout may hold work. A bound
+/// folder that no longer resolves to exactly its path (gone, or replaced by a link) is not read
+/// through: its row has no work, `reason: "folder_unavailable"`, and the state is `unknown`.
 async fn read_work(all: BTreeMap<String, Checkout>, limit: usize) -> Value {
     let truncated = all.len() > limit;
     let (mut dirty, mut unknown) = (false, truncated);
     let mut rows = Vec::new();
     for (path, checkout) in all.into_iter().take(limit) {
-        let (work, reason) = match conn_vcs::work::unpushed_work(std::path::Path::new(&path)).await
-        {
+        let unavailable =
+            checkout.bound && directory::verify_folder_async(path.clone()).await.is_err();
+        let read = if unavailable {
+            Err(None)
+        } else {
+            conn_vcs::work::unpushed_work(std::path::Path::new(&path))
+                .await
+                .map_err(Some)
+        };
+        let (work, reason) = match read {
             Ok(Some(work)) => {
                 dirty |= work.state == conn_vcs::work::WorkState::Dirty;
                 (serde_json::to_value(&work).unwrap_or(Value::Null), None)
             }
             Ok(None) => (Value::Null, Some("not_a_repository")),
-            Err(error) => {
+            Err(None) => {
+                unknown = true;
+                (Value::Null, Some("folder_unavailable"))
+            }
+            Err(Some(error)) => {
                 eprintln!("conn-server: orbit work read failed: {error}");
                 unknown = true;
                 (Value::Null, Some("git_failed"))
