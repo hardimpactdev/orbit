@@ -45,7 +45,7 @@ sequenceDiagram
     else only waiting
       G->>T: Take a last usage reading<br/>every agent of the task
       %%> What it does:
-      %%> - usage is read while the task instance is still awake, so completing or cancelling a parked task needs no wake to read it; it is read before the task lock is taken, and a round that started since fails the check under the lock, so a parked task's agents did no work after the reading
+      %%> - usage is read while the task instance is still awake, so completing or cancelling a parked task needs no wake to read it (its one safety wake reads only its unsaved work, see `task/complete`); it is read before the task lock is taken, and a round that started since fails the check under the lock, so a parked task's agents did no work after the reading
       G->>I: Put the task instance to sleep<br/>instance.sleep · freeze only · asked for by tasks
       %%> What it does:
       %%> - parking lets go of the task lock once the sleep Operation is recorded and waits for the sleep without it: nothing holds the task lock while it waits on a node, so GitHub deliveries, `task:start`, `task:cancel`, `task:complete` and `task:request-changes` go on meanwhile

@@ -19,6 +19,7 @@ import type {
   TaskEvidence,
   TaskHistory,
   UsageTokens,
+  HubAttentionReason,
   HubTaskState,
   HubUnrecognized,
   InsightsPeriod,
@@ -623,6 +624,37 @@ export function decodeTaskHistoryPage(
 
 const ACTIVE_AGENT_STATES = new Set(["working", "asking_for_input", "awaiting_approval"]);
 
+/** Longest attention message the panel shows; Hub's are one plain sentence. */
+export const ATTENTION_MESSAGE_MAX = 280;
+
+/**
+ * Hub's `attention_message` as the panel shows it: Hub's safe plain-language text (never a raw
+ * provider error, by the `task-agent-list` contract), on one line, without control characters and
+ * at most `ATTENTION_MESSAGE_MAX` characters. `null` when blank or not text.
+ */
+export function attentionMessageText(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const text = raw.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!text) return null;
+  return text.length > ATTENTION_MESSAGE_MAX ? `${text.slice(0, ATTENTION_MESSAGE_MAX - 1).trimEnd()}…` : text;
+}
+
+/**
+ * An agent's `attention_reason` and `attention_message`. A known reason is kept typed; a word this
+ * version does not name is kept as `raw_attention_reason`, so it still shows as an attention. The
+ * message only stands with a reason: without one the agent needs no attention.
+ */
+function decodeAgentAttention(item: Json): Pick<TaskAgent, "attention_reason" | "raw_attention_reason" | "attention_message"> {
+  const word = typeof item.attention_reason === "string" && item.attention_reason.trim() ? item.attention_reason : null;
+  if (word === null) return { attention_reason: null, raw_attention_reason: null, attention_message: null };
+  const known = word in ATTENTION_REASON_KIND;
+  return {
+    attention_reason: known ? (word as HubAttentionReason) : null,
+    raw_attention_reason: known ? null : word,
+    attention_message: attentionMessageText(item.attention_message),
+  };
+}
+
 function normalizeTaskAgents(rawList: unknown[]): TaskAgent[] {
   const rows: Array<{ agent: TaskAgent; hasExplicitCurrent: boolean; hasExplicitAttempt: boolean }> = [];
   for (const item of rawList) {
@@ -662,6 +694,7 @@ function normalizeTaskAgents(rawList: unknown[]): TaskAgent[] {
         model: typeof item.model === "string" ? item.model : null,
         effort: typeof item.effort === "string" ? item.effort : null,
         state: typeof item.state === "string" ? item.state : null,
+        ...decodeAgentAttention(item),
         conn,
       },
     });
@@ -704,17 +737,24 @@ export function decodeTaskAgents(body: unknown): TaskAgent[] | null {
 }
 
 /**
- * Merges agents fetched from `GET /api/v1/tasks/{task}/agents` into a decoded task detail when
- * `GET /api/v1/tasks/{task}` did not embed them.
+ * Gives a decoded task detail the agents `GET /api/v1/tasks/{task}/agents` answered. A successful
+ * read is authoritative, an empty list included: it replaces whatever the detail embedded, so an
+ * agent that moved on stops flagging the task. `null` (the read failed or was off the contract)
+ * keeps the detail's own agents. A `per_task_group` (or legacy `shared`) implementer names the
+ * shared mode when the detail does not.
  */
-export function mergeTaskDetailAgents(detail: TaskDetail, agents: TaskAgent[]): TaskDetail {
-  if (detail.agents.length > 0 || agents.length === 0) return detail;
+export function mergeTaskDetailAgents(detail: TaskDetail, agents: TaskAgent[] | null): TaskDetail {
+  if (agents === null) return detail;
   let execution = detail.execution ?? null;
   if (!execution?.implementer_mode) {
-    const hasShared = agents.some((a) => a.role === "implementer" && a.scope === "shared");
-    const hasPerSubtask = agents.some((a) => a.role === "implementer" && a.scope === "per_subtask");
+    const implementers = agents.filter((a) => a.role === "implementer");
+    const hasSubtasks = detail.subtasks.length > 0;
+    // One implementer for the whole task group works every subtask; with no subtasks it is
+    // simply the task's implementer.
+    const hasShared = implementers.some((a) => a.scope === "shared" || (a.scope === "per_task_group" && hasSubtasks));
+    const hasPerSubtask = implementers.some((a) => a.scope === "per_subtask");
     if (hasShared) execution = { ...execution, implementer_mode: "shared" };
-    else if (hasPerSubtask && detail.subtasks.length > 0) execution = { ...execution, implementer_mode: "per_subtask" };
+    else if (hasPerSubtask && hasSubtasks) execution = { ...execution, implementer_mode: "per_subtask" };
   }
   return { ...detail, execution, agents };
 }

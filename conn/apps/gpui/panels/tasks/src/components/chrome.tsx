@@ -13,6 +13,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { type ProjectIconColor, projectIconCssColor } from "@/lib/board";
+import type { AttentionItem } from "@/lib/detail";
 import { DISPLAY_STYLE, type DisplayStatus } from "@/lib/status";
 import { Icon, type IconName } from "./Icon";
 
@@ -109,6 +110,45 @@ export function StatusIndicator({
         <Icon name={glyph} size={size} className={style.turns ? "tasks-turn" : undefined} style={{ color }} />
       </span>
     </Tooltip>
+  );
+}
+
+/**
+ * The task's attention as chips beside its title: one per kind ("Needs approval", "Needs
+ * answer", "Failed", "Blocked", "Waiting"), counted when several agents hold it, so sibling
+ * questions and failures show side by side. Each chip's accessible label and tooltip name every
+ * holder and its plain-language reason. Draws nothing when nothing needs attention.
+ */
+export function AttentionBadges({ items, label = "Needs attention" }: { items: AttentionItem[]; label?: string }) {
+  if (items.length === 0) return null;
+  const groups: Array<{ title: string; status: DisplayStatus; items: AttentionItem[] }> = [];
+  for (const item of items) {
+    const group = groups.find((g) => g.title === item.indicator.title);
+    if (group) group.items.push(item);
+    else groups.push({ title: item.indicator.title, status: item.indicator, items: [item] });
+  }
+  return (
+    <ul aria-label={label} className="m-0 mt-[8px] flex list-none flex-wrap items-center gap-[6px] p-0">
+      {groups.map((group) => {
+        const style = DISPLAY_STYLE[group.status.state];
+        const text = group.items.length > 1 ? `${group.title} (${group.items.length})` : group.title;
+        const described = group.items.map((item) => item.label).join("; ");
+        return (
+          <Tooltip key={group.title} text={described}>
+            <li
+              aria-label={described}
+              data-attention-badge={group.status.state}
+              className="flex h-6 items-center gap-1 rounded-full border border-shell-divider bg-shell-control pr-2.5 pl-2 text-ui"
+            >
+              {style.glyph ? <Icon name={style.glyph} size={12} style={{ color: style.color }} /> : null}
+              <span aria-hidden className="text-foreground">
+                {text}
+              </span>
+            </li>
+          </Tooltip>
+        );
+      })}
+    </ul>
   );
 }
 

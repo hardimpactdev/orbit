@@ -216,9 +216,10 @@ impl Git {
                 }
                 self.verify(&serde_json::from_value(params.clone()).unwrap())
             }
-            action::INSTANCE_DESTROY | action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => {
-                Ok(json!({}))
-            }
+            // `{}` is no `task.work` reply, so the fake answers Station's clean read of the task checkout.
+            action::INSTANCE_DESTROY
+            | action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS
+            | rpc::kind::TASK_WORK => Ok(json!({})),
             // A published task that only waits parks its task instance (`task/park-and-wake`): freeze only.
             action::INSTANCE_SLEEP_FROZEN => Ok(json!({"sleep": "frozen", "plan": "ready"})),
             _ => panic!("unexpected task order {kind}"),

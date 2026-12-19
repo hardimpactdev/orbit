@@ -477,6 +477,20 @@ impl Call for TaskMetrics {
     type Reply = TaskMetricsReply;
 }
 
+/// Reads Station's unsaved-work snapshot of a task Instance (`GET /api/orbit/work`) with a
+/// read-only session. It never wakes the Instance. The reply keeps every checkout row as Station
+/// sent it: a `not_a_repository` row or an empty list is not reported as clean work. It holds at
+/// most [`crate::conn::MAX_WORK_BYTES`] of Station's JSON, so it fits one NATS message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskWork {
+    pub instance_id: u64,
+}
+
+impl Call for TaskWork {
+    const KIND: &'static str = kind::TASK_WORK;
+    type Reply = crate::conn::Work;
+}
+
 /// The largest [`TaskHistory::limit`]: Conn Server's `TASK_HISTORY_MAX_LIMIT`.
 pub const TASK_HISTORY_MAX_LIMIT: u32 = 500;
 /// The page size a [`TaskHistory`] call asks Conn for when it names no limit.
@@ -617,6 +631,7 @@ pub mod kind {
     pub const TASK_TURN: &str = "task:turn";
     pub const TASK_METRICS: &str = "task.metrics";
     pub const TASK_RECEIPT: &str = "task.receipt";
+    pub const TASK_WORK: &str = "task.work";
     pub const TASK_HISTORY: &str = "task.history";
     pub const DOCKER_PROCESS_STATE: &str = "process.docker_state";
     pub const CADDY_METRICS_DISCOVERY: &str = "metrics.caddy_discovery";
@@ -636,6 +651,7 @@ pub mod kind {
         TASK_TURN,
         TASK_METRICS,
         TASK_RECEIPT,
+        TASK_WORK,
         TASK_HISTORY,
         DOCKER_PROCESS_STATE,
         CADDY_METRICS_DISCOVERY,
@@ -670,6 +686,13 @@ pub trait Handler: Send + Sync + 'static {
         _: TaskReceipt,
     ) -> impl Future<Output = Result<crate::conn::ReceiptFile, String>> + Send {
         std::future::ready(Err("rpc.unknown: no task.receipt handler".into()))
+    }
+
+    fn task_work(
+        &self,
+        _: TaskWork,
+    ) -> impl Future<Output = Result<crate::conn::Work, String>> + Send {
+        std::future::ready(Err("rpc.unknown: no task.work handler".into()))
     }
 
     fn task_history(
@@ -809,6 +832,10 @@ async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload:
         kind::TASK_RECEIPT => {
             let call = decode!(TaskReceipt);
             encode(&Answer::from(handler.task_receipt(call).await))
+        }
+        kind::TASK_WORK => {
+            let call = decode!(TaskWork);
+            encode(&Answer::from(handler.task_work(call).await))
         }
         kind::TASK_HISTORY => {
             let call = decode!(TaskHistory);
@@ -1051,6 +1078,64 @@ mod tests {
             crate::conn::ReceiptFile::Present("\u{1}".repeat(crate::conn::MAX_RECEIPT_BYTES));
         let answer = serde_json::to_vec(&Answer::Ok(worst)).unwrap();
         assert!(answer.len() < 1024 * 1024, "{}", answer.len());
+    }
+
+    /// Station's `/work` rows keep their meaning: an unread or non-repository checkout stays
+    /// unread, never clean, and a state this agent does not know reads as unknown.
+    #[test]
+    fn a_task_work_reply_keeps_unread_checkouts_and_unknown_states() {
+        use crate::conn::{CheckoutState, Work, WorkSummary};
+        let call: TaskWork = serde_json::from_value(json!({"instance_id": 7})).unwrap();
+        assert_eq!(call.instance_id, 7);
+        assert!(kind::ALL.contains(&TaskWork::KIND));
+
+        let station = json!({
+            "readAt": "2026-12-18T10:00:00.000Z",
+            "state": "clean",
+            "truncated": false,
+            "checkouts": [
+                {"path": "/srv/workspace", "projectId": "p1", "threadIds": [], "reason": null,
+                 "work": {"state": "dirty", "branch": "task-1", "headCommit": "abc",
+                          "hasRemote": true, "hasUpstream": false, "aheadOfUpstream": 0,
+                          "behindUpstream": 0, "stashes": 0, "newerField": 1,
+                          "unpushed": {"count": 2, "head": 2, "truncated": false,
+                                       "branches": [{"name": "task-1", "count": 2}],
+                                       "commits": [{"sha": "abc", "subject": "wip"}]},
+                          "uncommitted": {"files": 1, "insertions": 3, "deletions": 0,
+                                          "paths": ["new.txt"], "truncated": false}}},
+                {"path": "/srv/other", "projectId": null, "threadIds": ["t1"],
+                 "work": null, "reason": "not_a_repository"},
+                {"path": "/srv/third", "projectId": "p1", "threadIds": [],
+                 "work": {"state": "conflicted"}, "reason": null}
+            ]
+        });
+        let work: Work = serde_json::from_value(station).unwrap();
+        assert_eq!(work.state, WorkSummary::Clean);
+        let dirty = work.checkouts[0].work.as_ref().unwrap();
+        assert_eq!(dirty.state, CheckoutState::Dirty);
+        assert_eq!(dirty.unpushed.commits[0].subject, "wip");
+        assert_eq!(dirty.uncommitted.paths, ["new.txt"]);
+        assert!(work.checkouts[1].work.is_none());
+        assert_eq!(work.checkouts[1].project_id, None);
+        assert_eq!(
+            work.checkouts[1].reason.as_deref(),
+            Some("not_a_repository")
+        );
+        assert_eq!(
+            work.checkouts[2].work.as_ref().unwrap().state,
+            CheckoutState::Unknown
+        );
+
+        // The answer round-trips through the call's reply type.
+        let again: Work = serde_json::from_value(serde_json::to_value(&work).unwrap()).unwrap();
+        assert_eq!(again, work);
+
+        let other: Work = serde_json::from_value(json!({
+            "readAt": "x", "state": "something_new", "checkouts": [], "truncated": true
+        }))
+        .unwrap();
+        assert_eq!(other.state, WorkSummary::Unknown);
+        assert!(other.truncated && other.checkouts.is_empty());
     }
 
     #[test]

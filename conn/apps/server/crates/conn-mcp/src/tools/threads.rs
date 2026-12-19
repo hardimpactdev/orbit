@@ -110,10 +110,10 @@ pub(super) async fn list(cx: &Cx<'_>, args: &Args) -> ToolResult {
         ));
     };
     let shell = cx.shell().await?;
+    // A named project needs a row, or a live thread bound to a folder that passes its check.
     if let (Some(id), Some(_)) = (&project_id, str_arg(args, "projectId"))
-        && !shell["projects"]
-            .as_array()
-            .is_some_and(|p| p.iter().any(|p| p["id"] == id.as_str()))
+        && !super::rowless::has_row(&shell, &json!(id))
+        && !super::rowless::known_without_row(&shell, id).await
     {
         return Err(fail("invalid_request", "The project was not found."));
     }
@@ -360,7 +360,8 @@ fn items_within_budget(
 
 /// `searchThreads` (`ThreadSearch.ts`): title hits first, then message hits from the
 /// engine's index (one per thread, outside the title hits), with a fifth of the slots kept
-/// for messages. Candidates are the project's active, listed threads.
+/// for messages. Candidates are the project's active, listed threads, and the active threads
+/// of a project with no row that are bound to a folder that passes its check.
 pub(super) async fn search(cx: &Cx<'_>, args: &Args) -> ToolResult {
     let raw = str_arg(args, "query").unwrap_or_default().trim();
     // `OrchestrationSearchThreadsInput.query`: trimmed, 2 to 200 UTF-16 units.
@@ -392,6 +393,8 @@ pub(super) async fn search(cx: &Cx<'_>, args: &Args) -> ToolResult {
         .filter(|p| p["deletedAt"].is_null())
         .map(|p| (&p["id"], p["title"].as_str().unwrap_or_default()))
         .collect();
+    // A thread of a project with no row stays a candidate while its folder passes its check.
+    let rowless = super::rowless::verified_rowless_threads(&shell).await;
     // `titleCandidates`: not deleted or archived, not a subagent or side chat, in a live project.
     let mut candidates: Vec<&Value> = shell["threads"]
         .as_array()
@@ -400,7 +403,10 @@ pub(super) async fn search(cx: &Cx<'_>, args: &Args) -> ToolResult {
         .filter(|t| t["deletedAt"].is_null() && t["archivedAt"].is_null())
         .filter(|t| t["lineage"]["relationshipToParent"] != "subagent")
         .filter(|t| t["lineage"]["sideChat"] != true)
-        .filter(|t| live_projects.iter().any(|(id, _)| *id == &t["projectId"]))
+        .filter(|t| {
+            live_projects.iter().any(|(id, _)| *id == &t["projectId"])
+                || t["id"].as_str().is_some_and(|id| rowless.contains(id))
+        })
         .filter(|t| project_id.as_deref().is_none_or(|id| t["projectId"] == id))
         .collect();
     // Like the clients: what the user last wrote, else when the thread began, newest first.
@@ -870,12 +876,28 @@ pub(super) async fn launch(cx: &Cx<'_>, args: &Args) -> ToolResult {
     if let Some(strategy) = args.get("workspaceStrategy")
         && strategy["type"] == "existing_worktree"
     {
-        let root = super::worktree::project(cx, &json!({"projectId": project_id}))
-            .await
-            .map_err(|_| fail("invalid_request", "The project was not found."))?["workspaceRoot"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
+        // A reused worktree belongs to a project's checkout. A project known only through a
+        // folder-bound thread has none: it launches with `existing_folder` instead.
+        let root = match super::worktree::project(cx, &json!({"projectId": project_id})).await {
+            Ok(project) => project["workspaceRoot"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            Err(_) => {
+                let shell = cx.shell().await?;
+                return Err(fail(
+                    "invalid_request",
+                    if super::rowless::known_without_row(&shell, &project_id).await {
+                        format!(
+                            "Project {project_id} has no checkout on this server, so it has no \
+                             worktree to reuse. Use workspaceStrategy existing_folder."
+                        )
+                    } else {
+                        "The project was not found.".to_owned()
+                    },
+                ));
+            }
+        };
         assert_project_worktree(&root, strategy["worktreePath"].as_str().unwrap_or_default())
             .await?;
     }
