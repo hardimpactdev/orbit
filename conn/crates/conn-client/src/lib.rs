@@ -85,6 +85,12 @@ pub struct FetchDeadlines {
     pub download: std::time::Duration,
 }
 
+/// Returns `true` for a full SHA-1 (40) or SHA-256 (64) hex commit hash.
+#[must_use]
+pub fn is_full_commit_sha(sha: &str) -> bool {
+    matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// `fut`, or a [`ClientError::Connection`] timeout once `deadline` passes. Needs a Tokio
 /// runtime.
 async fn within<T>(
@@ -533,6 +539,39 @@ impl Connection {
             )
         })
         .await
+    }
+
+    /// Reads the full old and new contents of one pull request file at an exact revision
+    /// (`pullRequests.diffFileContents`).
+    ///
+    /// The read is always revision-bound: `base_sha` and `head_sha` must both be full 40- or
+    /// 64-character hex commit hashes. Station then answers for that pair or reports that the
+    /// pull request changed; it never substitutes the current revision.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Rpc`] with a `PullRequestOperationError` before any request when
+    /// the pair is missing, partial or abbreviated, and otherwise any transport, codec or typed
+    /// RPC error (`PullRequestsActivityError`) from [`Self::call`].
+    pub async fn pull_request_diff_file_contents(
+        &self,
+        input: conn_contract::PullRequestDiffFileContentsInput,
+    ) -> Result<conn_contract::ReviewDiffFileContentsResult, ClientError> {
+        const TAG: &str = "pullRequests.diffFileContents";
+        let pinned = input.base_sha.as_deref().is_some_and(is_full_commit_sha)
+            && input.head_sha.as_deref().is_some_and(is_full_commit_sha);
+        if !pinned {
+            // Shaped like a server failure exit, so callers decode one form.
+            return Err(ClientError::Rpc(serde_json::json!([{
+                "_tag": "Fail",
+                "error": {
+                    "_tag": "PullRequestOperationError",
+                    "operation": TAG,
+                    "detail": "A pull request diff needs the full 40- or 64-character baseSha and headSha.",
+                },
+            }])));
+        }
+        self.call(TAG, &input).await
     }
 
     async fn post_json<
@@ -1447,6 +1486,150 @@ mod tests {
             saw_interrupt,
             "client must send Interrupt when cancel_stream is called"
         );
+
+        conn.close();
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+        Ok(())
+    }
+
+    fn file_contents_input(
+        base: &str,
+        head: Option<&str>,
+    ) -> conn_contract::PullRequestDiffFileContentsInput {
+        conn_contract::PullRequestDiffFileContentsInput {
+            project_id: "p1".to_owned(),
+            host: Some("github.com".to_owned()),
+            expected_account_id: Some("acct-1".to_owned()),
+            allow_stale: None,
+            repository: "nckrtl/conn".to_owned(),
+            number: 715,
+            commit: None,
+            change_type: conn_contract::ReviewDiffChangeType::RenameChanged,
+            old_path: "src/old.rs".to_owned(),
+            new_path: "src/new.rs".to_owned(),
+            base_sha: Some(base.to_owned()),
+            head_sha: head.map(str::to_owned),
+        }
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::panic_in_result_fn,
+        reason = "test uses assert! for diffs while propagating setup errors with ?"
+    )]
+    async fn pull_request_diff_file_contents_binds_the_full_revision_pair()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (seen_tx, mut seen_rx) = mpsc::unbounded_channel::<(String, Value)>();
+        let server_task = tokio::spawn(async move {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
+                return;
+            };
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let Ok(frames) = conn_ws::decode_client_message(&text) else {
+                    continue;
+                };
+                for frame in frames {
+                    let FromClient::Request(req) = frame else {
+                        continue;
+                    };
+                    let _ = seen_tx.send((req.tag.clone(), req.payload.clone()));
+                    let exit = if req.payload["headSha"] == json!("b".repeat(40)) {
+                        Exit::fail(json!({
+                            "_tag": "PullRequestOperationError",
+                            "operation": "diffFileContents",
+                            "detail": "The pull request changed. Reload it first.",
+                        }))
+                    } else {
+                        Exit::success(json!({ "oldContents": "a\n", "newContents": "b\n" }))
+                    };
+                    let reply = FromServer::Exit {
+                        request_id: req.id,
+                        exit,
+                    };
+                    let _ = ws
+                        .send(Message::Text(encode_server_frame(&reply).into()))
+                        .await;
+                }
+            }
+        });
+
+        let config = ServerConfig {
+            http_base_url: url::Url::parse(&format!("http://{addr}"))?,
+            credential: Credential::Bearer("test-bearer".to_owned()),
+        };
+        let (conn, mut events) = Connection::start_with_options(
+            config,
+            &tokio::runtime::Handle::current(),
+            StartOptions {
+                protocol: ProtocolPreference::JsonWsV2,
+                ..StartOptions::default()
+            },
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(ClientEvent::Status(ConnectionStatus::Connected))) =
+                tokio::time::timeout(Duration::from_secs(1), events.recv()).await
+            {
+                break;
+            }
+        }
+
+        let base = "0123456789abcdef0123456789abcdef01234567";
+        let head = "f".repeat(64);
+        // Partial or abbreviated pairs never reach Station.
+        for input in [
+            file_contents_input(base, None),
+            file_contents_input("0123456", Some(&head)),
+            file_contents_input(base, Some(&"f".repeat(41))),
+            file_contents_input(&"g".repeat(40), Some(&head)),
+        ] {
+            let error = conn
+                .pull_request_diff_file_contents(input)
+                .await
+                .expect_err("an unpinned read is refused");
+            assert!(
+                matches!(&error, ClientError::Rpc(v) if v[0]["error"]["_tag"] == "PullRequestOperationError"),
+                "{error:?}"
+            );
+        }
+
+        let contents = conn
+            .pull_request_diff_file_contents(file_contents_input(base, Some(&head)))
+            .await?;
+        assert_eq!(contents.old_contents, "a\n");
+        assert_eq!(contents.new_contents, "b\n");
+        let (tag, payload) = tokio::time::timeout(Duration::from_secs(5), seen_rx.recv())
+            .await?
+            .ok_or("no request")?;
+        assert_eq!(tag, "pullRequests.diffFileContents");
+        assert_eq!(payload["baseSha"], json!(base));
+        assert_eq!(payload["headSha"], json!(head));
+        assert_eq!(payload["changeType"], json!("rename-changed"));
+        assert_eq!(payload["oldPath"], json!("src/old.rs"));
+        assert_eq!(payload["newPath"], json!("src/new.rs"));
+        assert_eq!(payload["expectedAccountId"], json!("acct-1"));
+        assert!(
+            seen_rx.try_recv().is_err(),
+            "the refused reads sent nothing"
+        );
+
+        // A moved pull request comes back as its typed error.
+        let changed = conn
+            .pull_request_diff_file_contents(file_contents_input(base, Some(&"b".repeat(40))))
+            .await
+            .expect_err("a changed revision fails");
+        assert!(
+            matches!(&changed, ClientError::Rpc(v) if v[0]["error"]["detail"].as_str().is_some_and(|d| d.contains("changed"))),
+            "{changed:?}"
+        );
+
+        assert!(is_full_commit_sha(base) && is_full_commit_sha(&head));
+        assert!(!is_full_commit_sha("abc1234") && !is_full_commit_sha(""));
 
         conn.close();
         let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
