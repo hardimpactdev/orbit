@@ -183,6 +183,11 @@ sequenceDiagram
       %%> - reconciles or enrolls host exporters, preserves external, Docker, and disabled selections, and logs failures without changing node convergence results
       %%> - when Docker is reachable, creates or repairs a missing, stopped, or failed cAdvisor Process with the private WireGuard `/healthz` Docker `HEALTHCHECK`, while leaving an already active running cAdvisor Process and its stored spec unchanged (use `metrics:exporter:enable` to reconcile a running cAdvisor whose spec differs)
     end
+    opt Each successful Linux task node, with Tasks enabled
+      Note over GW: Tasks post-converge hook<br/>retry deferred task wakes in the background
+      %%> - starts deferred task wakes, then queued Linux task starts, after the Operation ends; deferred wakes claim freed task slots first
+      %%> - the Operation does not wait for them: a wake's `instance.wake` queues behind this Operation's node locks
+    end
     alt every item passes
       %% path: succeeded
       Note over GW: Finish Operation<br/>status: succeeded

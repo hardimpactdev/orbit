@@ -1139,6 +1139,22 @@ impl Host for Fake {
                 "Another request holds this extension resource.",
             ));
         }
+        // A task's wake lock is real here, as in `lock`.
+        if key.starts_with("wake:") {
+            let lock = Arc::clone(
+                self.wake_locks
+                    .lock()
+                    .unwrap()
+                    .entry(key.to_owned())
+                    .or_default(),
+            );
+            return lock.try_lock_owned().map(HostLock::new).map_err(|_| {
+                Refusal::conflict(
+                    "extension.busy",
+                    "Another request holds this extension resource.",
+                )
+            });
+        }
         Ok(HostLock::new(()))
     }
 
@@ -3484,6 +3500,40 @@ async fn failed_wake_does_not_self_spawn_duplicate_wake(_app: Application) {
         attention(&tasks::find(group.id).await.unwrap()),
         Some(AttentionReason::WakeFailed)
     );
+}
+
+/// A second admission of a task whose wake already runs, such as the deferred-wake retry a fleet `node.converge`'s hook
+/// starts while that wake's `instance.wake` waits behind the converge, leaves the admission count before it waits for
+/// the running wake: `settled_claims` answers at once, and the second admission finds nothing left to wake.
+#[laravel::test(app = app)]
+async fn settled_claims_never_waits_behind_a_running_wake(_app: Application) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    let fake = fake("asleep").await;
+    *fake.node_task_slots.lock().unwrap() = Some(1);
+    *fake.awake_task_copies.lock().unwrap() = 0;
+    // The running wake's node wake waits, as one queued behind a fleet converge does.
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.gate.lock().unwrap() = Some(Arc::clone(&gate));
+
+    feedback_round(&fake.host(), &group).await;
+    wake::settled_claims().await;
+    assert_eq!(wake_operations(&fake), 1);
+    assert!(tasks_store::wake_requested(group.id).await.unwrap());
+
+    wake::wake_deferred(&fake.host()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), wake::settled_claims())
+        .await
+        .expect("settled_claims waited behind the running wake");
+    assert_eq!(wake_operations(&fake), 1, "the running wake is not doubled");
+
+    gate.notify_one();
+    woken(&fake).await;
+    wake::settled_claims().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
+    assert_eq!(wake_operations(&fake), 1);
+    assert_eq!(fake.power(), "awake");
 }
 
 #[test]
