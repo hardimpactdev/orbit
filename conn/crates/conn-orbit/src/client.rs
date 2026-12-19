@@ -269,7 +269,7 @@ impl OrbitTasksClient {
     /// Inventory hydrates display metadata and, only when Hub confirmed awake + ready + usable,
     /// supplies the non-empty Conn environment ID. It never overwrites authoritative Hub facts
     /// or establishes readiness on its own.
-    async fn hydrate_workspaces(&self, tasks: &mut [super::tasks::TaskSummary]) {
+    pub(crate) async fn hydrate_workspaces(&self, tasks: &mut [super::tasks::TaskSummary]) {
         use super::tasks::{PowerState, TaskNode, TaskPower, TaskWorkspace};
         let needs_instance = |task: &super::tasks::TaskSummary| {
             task.workspace.is_none() && task.instance_id.is_some()
