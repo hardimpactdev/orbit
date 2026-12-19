@@ -40,7 +40,7 @@ use crate::app::ConnApp;
 use crate::icons;
 use crate::panels::chrome::ConnTooltipExt as _;
 use crate::shell::MACOS_TRAFFIC_LIGHTS_INSET_PX;
-use crate::sidebar::render_project_favicon;
+use crate::sidebar::ThreadProject;
 use crate::theme::{hsla, hsla_alpha};
 
 /// `sm:h-7 sm:min-w-7` (`28px`) for `Toggle size="sm"` and `SidebarTrigger`.
@@ -72,6 +72,30 @@ pub(crate) struct ChatHeaderProps<'a> {
     pub(crate) geometry: &'a ShellGeometry,
 }
 
+/// The project identity the header shows for `thread`, the same [`ThreadProject`] its sidebar
+/// row shows, and the Conn project a click opens a draft in. The draft target is the thread's
+/// own Conn project whatever identity is shown, so a Hub filing never changes where a new
+/// thread starts.
+#[must_use]
+pub(crate) fn header_project<'a>(
+    shell: &'a ShellState,
+    thread: Option<conn_state::thread_details::ThreadRecord<'a>>,
+) -> (ThreadProject<'a>, Option<&'a str>) {
+    let Some(thread) = thread else {
+        return (ThreadProject::None, None);
+    };
+    let conn_project = shell.project_for_thread(thread.id(), thread.project_id());
+    let shown = match thread {
+        conn_state::thread_details::ThreadRecord::Listed(row) => {
+            ThreadProject::of(shell, row, conn_project)
+        }
+        conn_state::thread_details::ThreadRecord::Open(_) => {
+            conn_project.map_or(ThreadProject::None, ThreadProject::Conn)
+        }
+    };
+    (shown, conn_project.map(|p| p.id.as_str()))
+}
+
 /// Renders the 44px transparent chat header matching real Conn.
 #[must_use]
 pub(crate) fn render_chat_header(
@@ -95,8 +119,7 @@ pub(crate) fn render_chat_header(
     let active_thread = layout.selected_thread_id.as_deref().and_then(|id| {
         conn_state::thread_details::ThreadRecord::resolve(shell, props.timeline, id)
     });
-    let active_project =
-        active_thread.and_then(|t| shell.project_for_thread(t.id(), t.project_id()));
+    let (header_project, draft_target) = header_project(shell, active_thread);
 
     let thread_title = if draft_project_id.is_some() {
         "New thread"
@@ -191,36 +214,42 @@ pub(crate) fn render_chat_header(
         .overflow_hidden()
         .text_size(px(BREADCRUMB_FONT_SIZE_PX));
 
-    if let Some(project) = active_project {
-        let project_id = project.id.clone();
+    // The project identity is the sidebar row's ([`ThreadProject`]): the Hub's Orbit Project
+    // wherever it files the thread. A click opens a draft in the Conn project the thread lives
+    // in, whatever identity is shown.
+    if let Some(label) = header_project.label() {
+        let label = label.to_owned();
+        let mut chip = div()
+            .id("header-project-chip")
+            .test_support()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .flex_shrink_0()
+            .max_w(px(160.0))
+            .overflow_hidden()
+            .rounded(px(4.0))
+            .font_weight(gpui_kit::FontWeight::MEDIUM)
+            .text_color(muted);
+        if let Some(project_id) = draft_target {
+            let project_id = project_id.to_owned();
+            chip = chip
+                .a11y_button("header.project", format!("New thread in {label}"))
+                .cursor_pointer()
+                .hover(move |s| s.text_color(fg))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |app, _, window, cx| {
+                    app.open_project_draft(project_id.clone(), Some(window), cx);
+                }))
+                .conn_tooltip(format!("New thread in {label}"), tokens);
+        } else {
+            chip = chip.a11y_group("header.project", label.clone());
+        }
         breadcrumb = breadcrumb
             .child(
-                div()
-                    .id("header-project-chip")
-                    .a11y_button("header.project", format!("New thread in {}", project.title))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .flex_shrink_0()
-                    .max_w(px(160.0))
-                    .overflow_hidden()
-                    .rounded(px(4.0))
-                    .cursor_pointer()
-                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                    .text_color(muted)
-                    .hover(move |s| s.text_color(fg))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(move |app, _, window, cx| {
-                        app.open_project_draft(project_id.clone(), Some(window), cx);
-                    }))
-                    .conn_tooltip(format!("New thread in {}", project.title), tokens)
-                    .child(render_project_favicon(
-                        project,
-                        BREADCRUMB_FAVICON_PX,
-                        tokens,
-                    ))
-                    .child(div().min_w_0().truncate().child(project.title.clone())),
+                chip.child(header_project.favicon(BREADCRUMB_FAVICON_PX, tokens))
+                    .child(div().min_w_0().truncate().child(label)),
             )
             .child(div().flex_shrink_0().text_color(separator_color).child("/"));
     }

@@ -264,3 +264,196 @@ fn thread_details_panel_persists_open_and_closed_state_across_thread_switches(
         "clicking sidebar row must switch back to thread-selected"
     );
 }
+
+/// What the header and the selected thread's sidebar row show, as faces.
+fn header_and_row_faces(
+    cx: &mut TestAppContext,
+    app: &gpui_kit::Entity<crate::app::ConnApp>,
+    id: &str,
+) -> (
+    conn_desktop::orbit::ProjectIconFace,
+    conn_desktop::orbit::ProjectIconFace,
+) {
+    cx.read(|cx| {
+        let app = app.read(cx);
+        let shell = app.shell();
+        let row = shell.find_thread(id).expect("thread");
+        let sidebar =
+            crate::sidebar::ThreadProject::of(shell, row, shell.project(&row.project_id)).face();
+        let record = conn_state::thread_details::ThreadRecord::resolve(shell, None, id);
+        let (header, _) = crate::header::header_project(shell, record);
+        (header.face(), sidebar)
+    })
+}
+
+fn render(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle) {
+    for _ in 0..2 {
+        let _ = cx.update_window(window, |_, w, cx| w.render_frame(cx));
+        cx.run_until_parked();
+    }
+}
+
+fn orbit_hq(
+    cx: &mut TestAppContext,
+    app: &gpui_kit::Entity<crate::app::ConnApp>,
+    name: &str,
+    icon: serde_json::Value,
+) -> serde_json::Value {
+    let env = cx.read(|cx| app.read(cx).primary_environment_id_for_test());
+    super::sidebar::project_sync_json(
+        &env,
+        &[(12, "orbit", name, icon)],
+        &[("thread-selected", 12)],
+    )
+}
+
+/// The header renders the Hub Project identity the sidebar row renders, icon and fallback alike,
+/// while its click still opens a draft in the thread's own Conn project.
+#[gpui_kit::test]
+fn header_shows_the_hub_project_identity_the_sidebar_row_shows(cx: &mut TestAppContext) {
+    let (window, app) = mount_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.set_thread_for_test("thread-selected".to_owned(), kitchen_sink_thread(), cx);
+        });
+    });
+    render(cx, window);
+    assert!(super::labelled(cx, window, "New thread in conn-gpui"));
+    let (header, row) = header_and_row_faces(cx, &app, "thread-selected");
+    assert_eq!(header, row, "no Hub snapshot: both show the Conn project");
+
+    let hub = std::sync::Arc::new(crate::app::project_sync_tests::ScriptedHub::default());
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.install_project_sync_for_test(std::sync::Arc::clone(&hub));
+        });
+    });
+    hub.push_json(&orbit_hq(
+        cx,
+        &app,
+        "Orbit HQ",
+        serde_json::json!({"kind": "emoji", "emoji": "🛰"}),
+    ));
+    cx.update(|cx| app.update(cx, |app, cx| app.run_project_sync_for_test(cx)));
+    render(cx, window);
+    assert!(super::labelled(cx, window, "New thread in Orbit HQ"));
+    assert!(!super::labelled(cx, window, "New thread in conn-gpui"));
+    let (header, row) = header_and_row_faces(cx, &app, "thread-selected");
+    assert_eq!(
+        header,
+        conn_desktop::orbit::ProjectIconFace::Emoji("🛰".to_owned())
+    );
+    assert_eq!(header, row);
+
+    // The Hub cleared the icon: both fall back to the shared monogram of its name.
+    hub.push_json(&orbit_hq(cx, &app, "Orbit HQ", serde_json::Value::Null));
+    cx.update(|cx| app.update(cx, |app, cx| app.run_project_sync_for_test(cx)));
+    render(cx, window);
+    let (header, row) = header_and_row_faces(cx, &app, "thread-selected");
+    assert_eq!(
+        header,
+        conn_desktop::orbit::project_icon_face("Orbit HQ", "orbit", None)
+    );
+    assert_eq!(header, row);
+
+    // Opening a draft from the header is independent of the identity shown.
+    super::click_row(cx, window, "New thread in Orbit HQ", MouseButton::Left);
+    assert_eq!(
+        cx.read(|cx| app
+            .read(cx)
+            .open_draft_for_test()
+            .map(|(_, project)| project)),
+        Some("proj-parity".to_owned())
+    );
+}
+
+/// A cold start shows the confirmed Hub and account's cached identity in the header and the
+/// sidebar alike, a live read replaces it, and a refusal or another account clears it.
+#[gpui_kit::test]
+fn header_cold_start_shows_the_cached_identity_until_withdrawn(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (window, app) = mount_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.set_thread_for_test("thread-selected".to_owned(), kitchen_sink_thread(), cx);
+        });
+    });
+    let cache = || conn_desktop::orbit::ProjectIdentityCache::new(dir.path());
+    // A previous run confirmed nick on the Hub and recorded Orbit HQ.
+    let hub = std::sync::Arc::new(crate::app::project_sync_tests::ScriptedHub::default());
+    hub.push_json(&orbit_hq(cx, &app, "Orbit HQ", serde_json::Value::Null));
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.install_project_sync_with_cache_for_test(std::sync::Arc::clone(&hub), cache());
+            app.confirm_account_for_test("https://gateway.orbit", "nick", cx);
+            app.run_project_sync_for_test(cx);
+        });
+    });
+    render(cx, window);
+    assert!(super::labelled(cx, window, "New thread in Orbit HQ"));
+
+    // The Hub refuses the profile fetch: the identity goes, from the header too.
+    cx.update(|cx| app.update(cx, |app, cx| app.refuse_profile_fetch_for_test(cx)));
+    render(cx, window);
+    assert!(super::labelled(cx, window, "New thread in conn-gpui"));
+
+    // A cold start: nothing cached shows before the Hub confirms the Hub and account.
+    let hub = std::sync::Arc::new(crate::app::project_sync_tests::ScriptedHub::default());
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.install_project_sync_with_cache_for_test(std::sync::Arc::clone(&hub), cache());
+        });
+    });
+    render(cx, window);
+    assert!(super::labelled(cx, window, "New thread in conn-gpui"));
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.confirm_account_for_test("https://gateway.orbit", "nick", cx);
+        });
+    });
+    render(cx, window);
+    assert!(
+        super::labelled(cx, window, "New thread in Orbit HQ"),
+        "cached"
+    );
+    assert!(cx.read(|cx| {
+        app.read(cx)
+            .shell()
+            .hub_filings()
+            .is_some_and(conn_state::HubFilings::is_cached)
+    }));
+    let (header, row) = header_and_row_faces(cx, &app, "thread-selected");
+    assert_eq!(header, row);
+
+    // A transient failure keeps it; the live read replaces it.
+    hub.push(Err(conn_desktop::orbit::GatewayError::Network(
+        "down".to_owned(),
+    )));
+    cx.update(|cx| app.update(cx, |app, cx| app.run_project_sync_for_test(cx)));
+    render(cx, window);
+    assert!(super::labelled(cx, window, "New thread in Orbit HQ"));
+    hub.push_json(&orbit_hq(cx, &app, "Orbit Hub", serde_json::Value::Null));
+    cx.update(|cx| app.update(cx, |app, cx| app.run_project_sync_for_test(cx)));
+    render(cx, window);
+    assert!(
+        super::labelled(cx, window, "New thread in Orbit Hub"),
+        "live"
+    );
+    assert!(cx.read(|cx| {
+        app.read(cx)
+            .shell()
+            .hub_filings()
+            .is_some_and(|f| !f.is_cached())
+    }));
+
+    // Another account: its predecessor's identity goes at once.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.confirm_account_for_test("https://gateway.orbit", "beast", cx);
+        });
+    });
+    render(cx, window);
+    assert!(super::labelled(cx, window, "New thread in conn-gpui"));
+}
