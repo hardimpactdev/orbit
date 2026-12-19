@@ -1,6 +1,6 @@
 # Proof cases for Slice 5 `node` family: `node:role:relocate` (`node.role_relocate`).
 # Ported from archived Orbit contract specs
-# and aligned with crates/gateway/src/api/node_relocate.rs & operations/relocate/ (websocket, ingress, app-dev, app-prod, database, nats, vpn).
+# and aligned with crates/gateway/src/api/node_relocate.rs & operations/relocate/ (websocket, ingress, app-dev, app-prod, database, nats, vpn, dns).
 command: node:role:relocate
 chart: node/role-relocate
 target: app-prod
@@ -65,10 +65,10 @@ cases:
       - {name: app-dev-same-source-and-target, node: app-dev, role: app-dev, body: {force: true, from: app-dev}}
       - {name: database-missing-force, node: app-prod, role: database, body: {from: app-dev}}
       - {name: vpn-missing-force, node: app-prod, role: vpn, body: {}}
-      - {name: dns-not-relocatable, node: app-prod, role: dns, body: {force: true}}
+      - {name: dns-missing-force, node: app-prod, role: dns, body: {}}
     summary: >-
-      Missing force (also for app-dev, database and vpn), unknown role, a protected role with no relocation (dns),
-      unknown body keys, or wrong source (also an app-dev source that is the target) returns 422 validation.failed.
+      Missing force (also for app-dev, database, vpn and dns), unknown role, unknown body keys, or wrong source (also
+      an app-dev source that is the target) returns 422 validation.failed.
     act:
       - api:
           method: POST
@@ -92,6 +92,25 @@ cases:
       - api:
           method: POST
           path: nodes/app-prod/roles/nats/relocate
+          body: "${body}"
+          expect: {status: 422, code: validation.failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: dns-validation-refused
+    batch: enrolled-nodes
+    covers: [refused, validation, dns]
+    variants:
+      - {name: missing-force, body: {}}
+      - {name: unknown-body-field, body: {force: true, role: dns}}
+      - {name: source-does-not-hold-role, body: {force: true, from: app-prod}}
+    summary: >-
+      Relocating private DNS without force, with an unknown body key, or from a node that holds no dns role returns
+      422 validation.failed before anything is staged: no Operation, and the dns node keeps serving.
+    act:
+      - api:
+          method: POST
+          path: nodes/app-prod/roles/dns/relocate
           body: "${body}"
           expect: {status: 422, code: validation.failed, request: none}
     expect:
@@ -153,7 +172,7 @@ cases:
             code: validation.failed
             request: none
             json:
-              - {path: error.details.role.0, equals: "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn."}
+              - {path: error.details.role.0, equals: "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn, dns."}
       - api:
           method: POST
           path: nodes/app-prod/roles/gateway/relocate
@@ -163,7 +182,7 @@ cases:
             code: validation.failed
             request: none
             json:
-              - {path: error.details.role.0, equals: "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn."}
+              - {path: error.details.role.0, equals: "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn, dns."}
       - api:
           method: POST
           path: nodes/app-prod/roles/gateway/relocate
@@ -173,7 +192,7 @@ cases:
             code: validation.failed
             request: none
             json:
-              - {path: error.details.role.0, equals: "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn."}
+              - {path: error.details.role.0, equals: "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn, dns."}
       - mcp:
           tool: node-role-relocate
           arguments: {node: app-prod, role: gateway, force: true}
@@ -184,7 +203,7 @@ cases:
             request: none
             json:
               - {path: status, equals: 422}
-              - {path: error.details.role.0, equals: "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn."}
+              - {path: error.details.role.0, equals: "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn, dns."}
       - mcp:
           tool: node-role-relocate
           arguments: {node: app-prod, role: gateway, force: false}
@@ -195,7 +214,7 @@ cases:
             request: none
             json:
               - {path: status, equals: 422}
-              - {path: error.details.role.0, equals: "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn."}
+              - {path: error.details.role.0, equals: "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn, dns."}
     expect:
       - unchanged: {since: act, what: [operations]}
       - api:

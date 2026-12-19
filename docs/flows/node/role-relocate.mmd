@@ -17,6 +17,9 @@ sequenceDiagram
   else vpn hub cannot move
     G-->>C: 409 or 422 with no Operation
     Note over G: Imported peers (vpn.imported_peers_present), keyed operator devices (vpn.unmanaged_peers_present), no converged VPN, not the one active hub, offline or mixed-version peer, or a running VPN change
+  else dns cannot move
+    G-->>C: 409 or 422 with no Operation
+    Note over G: Not the one active dns Node, no converged VPN, offline Node or peer, Technician without dns.converge, no verified orbit-dns build, a running vpn or dns change, or a dns_server_override pinned to the source's WireGuard or LAN address (dns.override_pinned)
   else database server cannot move
     G-->>C: 409 or 422 with no Operation
     Note over G: Inactive or busy server, offline Node, no private destination address, port in use, or busy Instance
@@ -43,6 +46,13 @@ sequenceDiagram
       G->>T: Switch to the hub, then the source and every peer switch
       G->>T: Read fresh handshakes and traffic from every peer
       T-->>G: Hub carries the VPN
+    else dns
+      Note over S: The source keeps answering every query until the cutover
+      G->>T: Install dns with its orbit-dns pin (role.add)
+      G->>T: Save the whole zone at its WireGuard and LAN addresses (dns.converge), digest checked
+      G->>T: Hand port 53 to orbit-dns.service (role.add), serving or handed_over
+      G->>T: Publish the zone again (dns.converge)
+      T-->>G: orbit-dns answers the zone over UDP and TCP on every address
     else other roles
       G->>T: Install role with destination settings
     end
@@ -155,6 +165,14 @@ sequenceDiagram
         G->>S: Retire the old hub (vpn.hub_retire), dns role and resolver stay
         G->>G: Delete the source vpn row
         Note over T: A failed confirmation or retirement leaves the target active, a new request continues
+      else dns
+        Note over G: One transaction makes the source removing and the target active, at most one active dns, and fails while a node pins the source's listener
+        loop each managed peer
+          G->>G: Resend its peer input, resolver at the target unless a valid override stays
+        end
+        G->>S: Retire orbit-dns.service and withdraw its zone (role.remove dns), vpn untouched
+        G->>G: Delete the source dns row
+        Note over S: A failed resolver convergence or removal leaves the target active and the source removing or failed, never active, a new request continues
       else nats
         G->>S: Retire the fenced broker, whose role row the cutover already moved
       else other roles
@@ -162,7 +180,7 @@ sequenceDiagram
         S-->>G: Removal result
       end
     else preparation fails
-      G->>T: Clean up destination preparation (vpn: roll back every staged switch)
+      G->>T: Clean up destination preparation (vpn: roll back every staged switch, dns: role.remove dns on the target)
       Note over S: Source role stays active, and every agent's nats switch rolls back
     end
     C->>G: GET /api/v1/operations/{id}

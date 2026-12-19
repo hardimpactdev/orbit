@@ -31,8 +31,10 @@ import {
   failedReadEffect,
   publishListRead,
   readTaskDetail,
+  readTaskHistory,
   readTaskList,
   runTaskAction,
+  settleHistory,
 } from "@/lib/loading";
 import { hydrateTaskWorkspaces } from "@/lib/omega";
 import { buildTasksTools } from "@/lib/tools";
@@ -43,6 +45,7 @@ import type {
   InsightId,
   InsightsPeriod,
   TaskDetail,
+  TaskHistoryState,
   TaskInsights,
   TaskLane,
   TaskSummary,
@@ -110,6 +113,8 @@ export function App() {
   const [openSeq, setOpenSeq] = useState(0);
   const [detail, setDetail] = useState<TaskDetail | null>(null);
   const [detailError, setDetailError] = useState<TasksError | null>(null);
+  /** The open task's history availability, read on its own so it never holds up the detail. */
+  const [history, setHistory] = useState<TaskHistoryState | null>(null);
   const [expandedSubtasks, setExpandedSubtasks] = useState<ReadonlySet<number>>(() => new Set());
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   /** The task action in flight, its open prompt, and the last one's answer. */
@@ -125,6 +130,7 @@ export function App() {
   const listReady = useRef(deferred());
   const insightsReqIdRef = useRef(0);
   const detailReqIdRef = useRef(0);
+  const historyReqIdRef = useRef(0);
 
   const selectedTaskId = navigation?.taskId ?? null;
   const stateRef = useRef({ bridge, context, tasks, listLoaded, insights, settings, query, selectedTaskId, detail });
@@ -164,8 +170,10 @@ export function App() {
         setDetail(null);
         setDetailError(result.error);
         stateRef.current.detail = null;
-        // An in-flight detail read must not bring the revoked task back.
+        // An in-flight detail or history read must not bring the revoked task back.
         detailReqIdRef.current += 1;
+        historyReqIdRef.current += 1;
+        setHistory(null);
       }
       settle(effect.clearTasks ? [] : null);
       return;
@@ -214,7 +222,11 @@ export function App() {
     const stale = () => reqId !== detailReqIdRef.current || stateRef.current.selectedTaskId !== taskId;
     const fail = (error: TasksError) => {
       const effect = failedReadEffect(error, { quiet, hasData: stateRef.current.detail?.id === taskId });
-      if (effect.clearData) setDetail(null);
+      if (effect.clearData) {
+        setDetail(null);
+        historyReqIdRef.current += 1;
+        setHistory(null);
+      }
       if (effect.showError) setDetailError(error);
     };
     // Reads only: opening a task wakes nothing.
@@ -228,9 +240,37 @@ export function App() {
     setDetailError(null);
   }, []);
 
+  /**
+   * Reads the open task's history availability. Non-blocking: the detail and its retained
+   * evidence show whatever this read does. A task already archived reads nothing. An answer for
+   * a task no longer open, overtaken by a newer read, or read before an archive is not shown.
+   */
+  const loadHistory = useCallback(async (taskId: number, archivedAt: string | null) => {
+    const activeBridge = stateRef.current.bridge;
+    if (!activeBridge) return;
+    const request = { seq: ++historyReqIdRef.current, taskId };
+    setHistory((prev) =>
+      archivedAt ? prev : prev && prev.taskId === taskId && prev.status !== "failed" ? prev : { taskId, status: "loading" },
+    );
+    const answer = await readTaskHistory((path) => gatewayAnswer(activeBridge, path), taskId, archivedAt);
+    const shown = stateRef.current.detail;
+    const settled = settleHistory(
+      request,
+      {
+        seq: historyReqIdRef.current,
+        selectedTaskId: stateRef.current.selectedTaskId,
+        archivedAt: shown?.id === taskId ? shown.archived_at : null,
+      },
+      answer,
+    );
+    if (settled) setHistory(settled);
+  }, []);
+
   const openTask = useCallback((taskId: number) => {
     if (stateRef.current.selectedTaskId !== taskId) {
       setDetail(null);
+      setHistory(null);
+      historyReqIdRef.current += 1;
       setExpandedSubtasks(new Set());
     }
     setNavigation({ taskId, subtaskId: null, tab: "brief" });
@@ -243,10 +283,12 @@ export function App() {
   }, []);
 
   const showBoard = useCallback(() => {
-    // A detail read still in flight must not reopen the task.
+    // A detail or history read still in flight must not reopen the task.
     detailReqIdRef.current += 1;
+    historyReqIdRef.current += 1;
     setNavigation(null);
     setDetail(null);
+    setHistory(null);
     setDetailError(null);
     setActionNotice(null);
     setActionPrompt(null);
@@ -292,7 +334,11 @@ export function App() {
         setDetailError(null);
       } else {
         const effect = failedReadEffect(run.refreshed.error, { quiet: true, hasData: true });
-        if (effect.clearData) setDetail(null);
+        if (effect.clearData) {
+          setDetail(null);
+          historyReqIdRef.current += 1;
+          setHistory(null);
+        }
         if (effect.showError) setDetailError(run.refreshed.error);
       }
       setActionResult(run.outcome);
@@ -421,6 +467,15 @@ export function App() {
     if (bridge && selectedTaskId !== null) void loadTaskDetail(selectedTaskId, false);
   }, [bridge, loadTaskDetail, openSeq, selectedTaskId]);
 
+  // History availability loads once the open task's detail names its `archived_at`: on open, on a
+  // reopen, and again when the task is archived. Quiet detail refreshes read no history.
+  const shownDetail = detail && detail.id === selectedTaskId ? detail : null;
+  const historyTaskId = shownDetail?.id ?? null;
+  const historyArchivedAt = shownDetail?.archived_at ?? null;
+  useEffect(() => {
+    if (bridge && historyTaskId !== null) void loadHistory(historyTaskId, historyArchivedAt);
+  }, [bridge, loadHistory, openSeq, historyTaskId, historyArchivedAt]);
+
   useEffect(() => {
     if (bridge) void loadInsights(settings.insightPeriod);
   }, [bridge, loadInsights, settings.insightPeriod]);
@@ -473,6 +528,7 @@ export function App() {
         }
         onOpenPullRequest={(url) => void openPullRequest(url)}
         onOpenAgent={(open) => void openAgent(open)}
+        history={history}
         actions={{
           offered: detail?.id === navigation.taskId ? offeredActions(detail.hub) : [],
           pending: pendingAction,
