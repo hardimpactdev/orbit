@@ -24,6 +24,7 @@ mod popup;
 mod profile;
 #[cfg(any(target_os = "macos", test))]
 mod profile_lock;
+mod request_policy;
 mod trace;
 mod wheel;
 
@@ -37,6 +38,7 @@ pub use load_error::{
 };
 pub use popup::NewTabRequest;
 pub use profile::{BrowserProfile, PANEL_PROFILE_PREFIX, ProfileStatus, panel_profile_dir};
+pub use request_policy::{RequestKind, RequestPolicy};
 pub use trace::{LOG_PATH as TRACE_LOG_PATH, trace};
 pub use wheel::{WheelAccumulator, WheelPhase};
 
@@ -854,17 +856,48 @@ impl BrowserView {
         url: &str,
         profile: &BrowserProfile,
     ) -> Result<Self, WebError> {
+        Self::create_with_policy(bounds, scale, url, profile, None)
+    }
+
+    /// [`Self::create`], with the page held to `policy` from its first request: Chromium asks it
+    /// about every navigation, redirect, subresource, fetch/XHR and WebSocket handshake of the
+    /// page (and of its service and shared workers, in a panel profile) and cancels each one it
+    /// refuses before it leaves. Only web panels pass a policy; `None` is an ordinary view.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create`].
+    pub fn create_with_policy(
+        bounds: Rect,
+        scale: f32,
+        url: &str,
+        profile: &BrowserProfile,
+        policy: Option<std::sync::Arc<dyn RequestPolicy>>,
+    ) -> Result<Self, WebError> {
         #[cfg(target_os = "macos")]
         {
-            let inner = mac::view::MacBrowserView::create(bounds, scale, url, profile)?;
+            let inner = mac::view::MacBrowserView::create(bounds, scale, url, profile, policy)?;
             Ok(Self { inner })
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (bounds, scale, url, profile);
+            let _ = (bounds, scale, url, profile, policy);
             Err(WebError::Unsupported(
                 "enable the `cef` feature on macOS to create a BrowserView",
             ))
+        }
+    }
+
+    /// The network policy the view was made with, if any ([`Self::create_with_policy`]).
+    #[must_use]
+    pub fn request_policy(&self) -> Option<std::sync::Arc<dyn RequestPolicy>> {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.request_policy()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
         }
     }
 
@@ -1160,8 +1193,8 @@ impl BrowserView {
 
     /// Holds the main frame to `origin` (`scheme://host[:port]`): every main-frame navigation
     /// and redirect off it is cancelled before it commits, and a user's click on such a link
-    /// goes to [`Self::on_open_tab`] instead. Subframes and subresources are not affected.
-    /// `None` lifts the hold.
+    /// goes to [`Self::on_open_tab`] instead. Subframes and subresources are not affected (a
+    /// view's [`RequestPolicy`] holds those). `None` lifts the hold.
     pub fn set_navigation_origin(&self, origin: Option<String>) {
         #[cfg(target_os = "macos")]
         self.inner.set_navigation_origin(origin);

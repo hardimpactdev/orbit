@@ -24,8 +24,8 @@ use std::time::Duration;
 use conn_theme::Tokens;
 use conn_web::{
     BrowserProfile, BrowserView, HiddenMode, LoadOutcome, LoadReport, LoadSignal, LoadStamp,
-    PageFailure, PageLoadState, ProfileStatus, Rect as WebRect, WebError, WebRuntime,
-    WebRuntimeState,
+    PageFailure, PageLoadState, ProfileStatus, Rect as WebRect, RequestPolicy, WebError,
+    WebRuntime, WebRuntimeState,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -73,10 +73,20 @@ pub(super) enum SurfacePhase {
     ProfileUnavailable(String),
 }
 
+/// A view's network policy, as the surface hands it to Chromium.
+pub type SurfaceRequestPolicy = Option<Arc<dyn RequestPolicy>>;
+
 /// Stands in for Chromium in tests: a surface counts the runtime as running and asks this for
-/// each view instead of [`BrowserView::create`]. Tests see which profile a view was asked in.
+/// each view instead of [`BrowserView::create_with_policy`]. Tests see which profile a view was
+/// asked in, and the network policy it was asked with.
 #[cfg(any(test, feature = "test-support"))]
-pub struct TestViewOpener(pub Rc<dyn Fn(&BrowserProfile) -> Result<BrowserView, WebError>>);
+#[expect(
+    clippy::type_complexity,
+    reason = "a test stand-in for one call; naming the closure type adds nothing"
+)]
+pub struct TestViewOpener(
+    pub Rc<dyn Fn(&BrowserProfile, &SurfaceRequestPolicy) -> Result<BrowserView, WebError>>,
+);
 
 #[cfg(any(test, feature = "test-support"))]
 impl gpui_kit::Global for TestViewOpener {}
@@ -98,24 +108,25 @@ fn runtime_running(cx: &gpui_kit::App) -> bool {
     WebRuntime::global().state() == WebRuntimeState::Running
 }
 
-/// Opens the page's view in `profile`, or a test's stand-in for it. `Ok(None)` while Chromium
-/// is still loading the profile from disk.
+/// Opens the page's view in `profile`, held to `policy` from its first request, or a test's
+/// stand-in for it. `Ok(None)` while Chromium is still loading the profile from disk.
 fn open_view(
     rect: WebRect,
     scale: f32,
     url: &str,
     profile: &BrowserProfile,
+    policy: &SurfaceRequestPolicy,
     cx: &gpui_kit::App,
 ) -> Result<Option<BrowserView>, WebError> {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(opener) = cx.try_global::<TestViewOpener>() {
-        return (opener.0)(profile).map(Some);
+        return (opener.0)(profile, policy).map(Some);
     }
     let _ = cx;
     if WebRuntime::global().open_profile(profile)? == ProfileStatus::Opening {
         return Ok(None);
     }
-    BrowserView::create(rect, scale, url, profile).map(Some)
+    BrowserView::create_with_policy(rect, scale, url, profile, policy.clone()).map(Some)
 }
 
 /// A signed URL: a secret, so it never prints.
@@ -205,6 +216,8 @@ pub struct IsolatedSurface {
     hidden_mode: Rc<Cell<HiddenMode>>,
     /// The only origin the page's main frame may load (a web panel's); `None` leaves it open.
     navigation_origin: Rc<RefCell<Option<String>>>,
+    /// The network policy the view is made with: a web panel's, `None` for every other page.
+    request_policy: Rc<RefCell<SurfaceRequestPolicy>>,
     /// Optional document-start script hook (used by web panels for the WebMCP bootstrap).
     document_start_script: Rc<RefCell<Option<DocumentStartHook>>>,
     /// The browser profile the page runs in: a web panel's own, or the shared one.
@@ -345,6 +358,7 @@ impl IsolatedSurface {
             view_while_hidden: Rc::new(Cell::new(false)),
             hidden_mode: Rc::new(Cell::new(HiddenMode::Suspend)),
             navigation_origin: Rc::new(RefCell::new(None)),
+            request_policy: Rc::new(RefCell::new(None)),
             document_start_script: Rc::new(RefCell::new(None)),
             profile: BrowserProfile::Shared,
             profile_wait: Rc::new(Cell::new(None)),
@@ -422,6 +436,7 @@ impl IsolatedSurface {
             view_while_hidden: Rc::new(Cell::new(false)),
             hidden_mode: Rc::new(Cell::new(HiddenMode::Suspend)),
             navigation_origin: Rc::new(RefCell::new(None)),
+            request_policy: Rc::new(RefCell::new(None)),
             document_start_script: Rc::new(RefCell::new(None)),
             profile,
             profile_wait: Rc::new(Cell::new(None)),
@@ -495,6 +510,20 @@ impl IsolatedSurface {
             view.on_document_start(move |url| hook_clone(url));
         }
         *self.document_start_script.borrow_mut() = Some(hook);
+    }
+
+    /// Holds the page to `policy` from its first request: Chromium cancels every navigation,
+    /// redirect, subresource, fetch/XHR, WebSocket and popup the policy refuses before it
+    /// leaves. Only web panels set one. Call before the view is made; a view that exists keeps
+    /// the policy it was made with, so this takes effect on the next view.
+    pub fn set_request_policy(&mut self, policy: Arc<dyn RequestPolicy>) {
+        *self.request_policy.borrow_mut() = Some(policy);
+    }
+
+    /// The network policy the page's view is made with.
+    #[must_use]
+    pub fn request_policy(&self) -> SurfaceRequestPolicy {
+        self.request_policy.borrow().clone()
     }
 
     /// Holds the page's main frame to `origin`: Chromium cancels every navigation and redirect
@@ -771,6 +800,7 @@ impl IsolatedSurface {
         let hidden_mode = self.hidden_mode.clone();
         let applied_hidden = self.applied_hidden.clone();
         let navigation_origin = self.navigation_origin.clone();
+        let request_policy = self.request_policy.clone();
         let document_start_script = self.document_start_script.clone();
         let profile = self.profile.clone();
         let profile_wait = self.profile_wait.clone();
@@ -789,7 +819,8 @@ impl IsolatedSurface {
             }
             let rect = last_bounds.get().unwrap_or(bounds);
             let scale = last_scale.get().max(1.0);
-            let opened = open_view(rect, scale, &page_url, &profile, cx);
+            let policy = request_policy.borrow().clone();
+            let opened = open_view(rect, scale, &page_url, &profile, &policy, cx);
             if !matches!(opened, Ok(None)) {
                 profile_wait.set(None);
             }

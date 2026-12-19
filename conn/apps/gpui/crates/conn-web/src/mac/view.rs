@@ -42,6 +42,8 @@ type OpenTabCallback = Arc<dyn Fn(crate::NewTabRequest) + Send + Sync>;
 pub(crate) type OpenTabSlot = Arc<Mutex<Option<OpenTabCallback>>>;
 /// The origin a view's main frame is held to, shared with the request handler.
 pub(crate) type NavigationOriginSlot = Arc<Mutex<Option<String>>>;
+/// The network policy a view was made with (a web panel's); fixed for the view's life.
+pub(crate) type SharedRequestPolicy = Option<Arc<dyn crate::RequestPolicy>>;
 
 /// Ref-counted CEF `Browser` handle marshaled onto `ThreadId::UI` for CDP dispatch.
 struct SendBrowser(Browser);
@@ -142,6 +144,8 @@ struct Shared {
     on_open_tab: OpenTabSlot,
     /// The only origin the main frame may load, for a view held to one (a web panel).
     navigation_origin: NavigationOriginSlot,
+    /// What the page may load at all, for a view made with a policy (a web panel).
+    request_policy: SharedRequestPolicy,
     /// When the last `load_url` was called, and how many paints came since (trace only).
     load_began: Mutex<Option<std::time::Instant>>,
     paints_since_load: AtomicU32,
@@ -333,12 +337,18 @@ impl MacBrowserView {
         scale: f32,
         url: &str,
         profile: &crate::BrowserProfile,
+        policy: SharedRequestPolicy,
     ) -> Result<Self, WebError> {
         if super::host::state() != WebRuntimeState::Running {
             return Err(WebError::NotRunning);
         }
         // First, so a profile that cannot be opened opens no view at all.
         let mut context = super::profile::request_context(profile)?;
+        // The page's workers send requests with no browser; in a panel's own profile they are
+        // held to the same policy as the page.
+        if let Some(policy) = &policy {
+            super::profile::hold_workers_to(profile, policy.clone());
+        }
 
         let width = (bounds.width.max(1.0).round() as i32).max(1);
         let height = (bounds.height.max(1.0).round() as i32).max(1);
@@ -373,6 +383,7 @@ impl MacBrowserView {
             on_context_menu: Mutex::new(None),
             on_open_tab: Arc::new(Mutex::new(None)),
             navigation_origin: Arc::new(Mutex::new(None)),
+            request_policy: policy.clone(),
             load_began: Mutex::new(None),
             paints_since_load: AtomicU32::new(0),
             load_error: Mutex::new(None),
@@ -406,6 +417,7 @@ impl MacBrowserView {
                 shared.toolbar_response.clone(),
                 shared.on_open_tab.clone(),
                 shared.navigation_origin.clone(),
+                policy,
             ),
             ViewJsDialogHandler::new(shared.clone()),
             ViewDialogHandler::new(shared.clone()),
@@ -676,6 +688,10 @@ impl MacBrowserView {
         if let Ok(mut slot) = self.shared.on_open_tab.lock() {
             *slot = Some(Arc::new(callback));
         }
+    }
+
+    pub(crate) fn request_policy(&self) -> SharedRequestPolicy {
+        self.shared.request_policy.clone()
     }
 
     pub(crate) fn set_navigation_origin(&self, origin: Option<String>) {
