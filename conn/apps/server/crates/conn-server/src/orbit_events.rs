@@ -141,7 +141,8 @@ impl Tracker {
             event
         };
 
-        let run = text(row, "latestRunId");
+        // A missing or blank run is no run: nothing names it until the shell knows it.
+        let run = text(row, "latestRunId").filter(|run| !run.trim().is_empty());
         let status = text(row, "status").unwrap_or("idle");
         if let Some(run) = run
             && matches!(status, "starting" | "running" | "waiting")
@@ -154,7 +155,8 @@ impl Tracker {
         }
 
         // Every open request on its own: one wait when it opens, one resolution when it is
-        // answered or dropped. Which request the shell shows does not matter.
+        // answered or dropped. Which request the shell shows does not matter. A wait names its
+        // run, so a request opened before the shell knows the run is announced once it does.
         let open = open_requests(row);
         for previous in std::mem::take(&mut seen.waiting) {
             if open.iter().any(|request| request.id == previous) {
@@ -166,6 +168,7 @@ impl Tracker {
             events.push(Value::Object(event));
         }
         for request in open {
+            let Some(run) = run else { break };
             if seen.waiting.contains(&request.id) {
                 continue;
             }
@@ -332,6 +335,80 @@ mod tests {
         assert_eq!(types(&events), ["input_resolved"]);
         assert_eq!(events[0]["requestId"], "q1");
         assert!(tracker.observe(&hidden_answered, false, NOW).is_empty());
+    }
+
+    #[test]
+    fn a_wait_without_a_run_is_held_until_the_run_is_known() {
+        let q1 = json!({"id": "q1", "kind": "user_input", "createdAt": "2026-12-07T09:01:00.000Z"});
+        let a1 = json!({"id": "a1", "kind": "command", "createdAt": "2026-12-07T09:02:00.000Z"});
+        for missing in [Value::Null, json!(""), json!("  ")] {
+            let mut tracker = Tracker::new();
+            let mut unknown = row("running", Some("r1"));
+            unknown["latestRunId"] = missing.clone();
+            unknown["pendingRuntimeRequest"] = q1.clone();
+            unknown["openRequests"] = json!([q1, a1]);
+            assert!(
+                tracker.observe(&unknown, false, NOW).is_empty(),
+                "no start and no wait without a run: {missing}"
+            );
+            assert!(tracker.observe(&unknown, false, NOW).is_empty());
+
+            // The run becomes known: it starts, and both open requests wait on their own.
+            let mut known = unknown.clone();
+            known["latestRunId"] = json!("r1");
+            let events = tracker.observe(&known, false, NOW);
+            assert_eq!(
+                types(&events),
+                ["turn_started", "waiting_for_input", "waiting_for_input"]
+            );
+            assert_eq!(events[0]["runId"], "r1");
+            assert_eq!(events[1]["requestId"], "q1");
+            assert_eq!(events[1]["runId"], "r1");
+            assert_eq!(events[2]["requestId"], "a1");
+            assert_eq!(events[2]["runId"], "r1");
+            assert!(tracker.observe(&known, false, NOW).is_empty(), "no repeat");
+
+            // One resolves on its own; the other stays open.
+            let mut one = known.clone();
+            one["openRequests"] = json!([a1]);
+            let events = tracker.observe(&one, false, NOW);
+            assert_eq!(types(&events), ["input_resolved"]);
+            assert_eq!(events[0]["requestId"], "q1");
+        }
+    }
+
+    #[test]
+    fn a_request_answered_before_its_run_is_known_says_nothing() {
+        let mut tracker = Tracker::new();
+        let q1 = json!({"id": "q1", "kind": "user_input"});
+        let mut unknown = row("running", None);
+        unknown["pendingRuntimeRequest"] = q1.clone();
+        unknown["openRequests"] = json!([q1]);
+        assert!(tracker.observe(&unknown, false, NOW).is_empty());
+        let events = tracker.observe(&row("running", Some("r1")), false, NOW);
+        assert_eq!(types(&events), ["turn_started"]);
+    }
+
+    #[test]
+    fn a_reconnect_replays_open_waits_once_their_run_is_known() {
+        let q1 = json!({"id": "q1", "kind": "user_input"});
+        let a1 = json!({"id": "a1", "kind": "command"});
+        let mut both = row("running", Some("r1"));
+        both["pendingRuntimeRequest"] = q1.clone();
+        both["openRequests"] = json!([q1, a1]);
+        let mut first = Tracker::new();
+        assert_eq!(first.observe(&both, false, NOW).len(), 3);
+
+        // A new connection starts from the current state.
+        let mut replay = Tracker::new();
+        let events = replay.observe(&both, true, NOW);
+        assert_eq!(
+            types(&events),
+            ["turn_started", "waiting_for_input", "waiting_for_input"]
+        );
+        assert!(events.iter().all(|e| e["initial"] == true));
+        assert_eq!(events[1]["eventId"], "t1:waiting_for_input:q1");
+        assert_eq!(events[2]["eventId"], "t1:waiting_for_input:a1");
     }
 
     #[test]
