@@ -44,7 +44,8 @@ pub(super) fn own_exe() -> io::Result<PathBuf> {
 /// Linux activates versions by flipping `<root>/current -> <version>`.
 pub(super) const ACTIVATION_MODE: runtime::ActivationMode = runtime::ActivationMode::Versioned;
 
-/// Linux checks the tarball's digest only.
+/// Linux has no code signature to check: the tarball's digest, and for a manifest pin its component, platform and
+/// executable digest, are checked before this runs (`tarball::ReleaseInput::check_manifest`, `check_binary`).
 pub(super) fn verify_binary(_binary: &Path) -> Result<(), ToolError> {
     Ok(())
 }

@@ -793,6 +793,7 @@ fn release(
             sha256: artifact.sha256.into(),
             source: source.into(),
             unit: None,
+            manifest: None,
         }),
     };
     let system = orbit_host::NodeSystem::new();

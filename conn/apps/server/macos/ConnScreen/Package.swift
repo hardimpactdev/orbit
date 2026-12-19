@@ -13,8 +13,18 @@ let package = Package(
         .executable(name: "ConnScreen", targets: ["ConnScreen"]),
     ],
     targets: [
+        // Declarations of CoreGraphics' private virtual display classes (no code of its own).
+        .target(
+            name: "CGVirtualDisplayPrivate",
+            path: "Sources/CGVirtualDisplayPrivate",
+            linkerSettings: [
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("Foundation"),
+            ]
+        ),
         .executableTarget(
             name: "ConnScreen",
+            dependencies: ["CGVirtualDisplayPrivate"],
             path: "Sources/ConnScreen",
             linkerSettings: [
                 .linkedFramework("AppKit"),

@@ -85,7 +85,8 @@ pub struct WebPanelConfig {
     /// its `previewUrl` route override). When empty, [`Self::effective_capabilities`] falls back
     /// to `external_url`'s origin (or loopback when served from `static_root`).
     pub registered_origins: HashSet<String>,
-    /// The saved-requests file, for the trusted API Client only (never from a manifest).
+    /// This panel's saved-requests file, keyed by its registration id. The host sets it from the
+    /// registration's bridge grant (never from a manifest path); the bridge drops it without one.
     pub requests_store: Option<std::path::PathBuf>,
 }
 
@@ -211,12 +212,12 @@ impl WebPanelConfig {
             None => self.switch(),
             Some(external) => self.effective_capabilities(external),
         };
-        // Saved requests never reach a remote origin.
-        let requests_store = if remote {
-            None
-        } else {
-            self.requests_store.clone()
-        };
+        // Saved requests reach only a panel that holds the bridge at its registered origin; the
+        // bridge serves them to that origin alone (`requests_origin`).
+        let requests_store = self
+            .requests_store
+            .clone()
+            .filter(|_| super::web_host_bridge::bridge_enabled(&capabilities));
         let allowed_origins = self
             .credential_origin(None)
             .filter(|_| !capabilities.is_empty())
@@ -276,23 +277,50 @@ impl WebPanelConfig {
     }
 }
 
-/// Only the API Client that ships in the app bundle, at its configured origin, reads and writes
-/// the saved requests; user, profile and Orbit panels with the same id do not.
+/// The saved-requests file of a panel whose registration grants the bridge switch at its
+/// registered origin, keyed by the panel's canonical registration id; `None` without the grant.
+///
+/// One switch grants the whole bridge, so any bridged registered panel (packaged, profile or
+/// hosted) may keep saved requests. Each id has its own file, so a local add-on that shares a
+/// display name with another panel never reads that panel's requests; `api-addon` keeps the
+/// API Client's existing file.
 fn trusted_requests_store(addon: &PanelAddon) -> Option<std::path::PathBuf> {
     #[cfg(feature = "panel-api")]
-    if addon.bundled
-        && !addon.synced
-        && addon.manifest.id == super::addons::API_CLIENT_ADDON_ID
+    if addon.placeholder.is_none()
         && addon
             .bridge_capabilities()
             .iter()
             .any(|cap| cap == CAPABILITY_API_SEND)
     {
-        return conn_api_client::store::default_store_path();
+        return conn_api_client::store::default_store_path()
+            .and_then(|api| requests_store_for_id(&api, &addon.manifest.id));
     }
     #[cfg(not(feature = "panel-api"))]
     let _ = addon;
     None
+}
+
+/// `api-addon`'s saved requests stay in `api_store`; every other registration id gets
+/// `panel-requests/<id>.json` beside it. An id that is not a valid registration id gets none.
+#[cfg(feature = "panel-api")]
+fn requests_store_for_id(api_store: &std::path::Path, id: &str) -> Option<std::path::PathBuf> {
+    // A registration id (`[a-z0-9-]`, at most 64 bytes) is a safe file name: no dot, no slash.
+    let file_safe = (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if !file_safe {
+        return None;
+    }
+    if id == super::addons::API_CLIENT_ADDON_ID {
+        return Some(api_store.to_path_buf());
+    }
+    Some(
+        api_store
+            .parent()?
+            .join("panel-requests")
+            .join(format!("{id}.json")),
+    )
 }
 
 /// Active thread/project context pushed to `window.__connPanel.setContext(...)`.
@@ -964,7 +992,8 @@ pub enum WebPanelEvent {
     PageChanged,
     /// A WebMCP tool called `client.requestUserInteraction(...)` asking Conn to surface the tab.
     FocusRequested,
-    /// The docked debug toolbar on `api-addon` asked to run a SQL query in the Database panel.
+    /// The user clicked "Open in Database" on the docked debug toolbar of a bridged panel: the
+    /// Database panel shows the SQL without running it.
     #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
     OpenQuery(String),
     /// The docked debug toolbar asked to open a source file (relative to the project root) in
@@ -1105,7 +1134,7 @@ pub struct WebPanelHost {
     /// task above is cancelled first, so whichever sender drops last finds no waiting receiver to
     /// wake.
     _host_action_tx: Option<tokio::sync::mpsc::Sender<super::web_host_bridge::HostPanelAction>>,
-    /// Docked native debug toolbar for the trusted bundled API Client (`api-addon`).
+    /// Docked native debug toolbar for a panel that holds the bridge switch.
     #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
     laravel_toolbar: Option<Entity<WebToolbar>>,
     #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
@@ -1191,8 +1220,9 @@ impl WebPanelHost {
         let mut api_response_tx = None;
         let bridge = if config.needs_bridge() {
             let mut bridge_config = config.bridge_config();
+            // The toolbar's response feed follows the bridge grant, like saved requests.
             #[cfg(all(feature = "panel-api", feature = "panel-web-toolbar"))]
-            if bridge_config.requests_store.is_some() {
+            if super::web_host_bridge::bridge_enabled(&bridge_config.capabilities) {
                 let (tx, rx) = tokio::sync::mpsc::channel(32);
                 api_response_tx = Some(tx.clone());
                 bridge_config.api_response_tx = Some(tx);
@@ -1978,8 +2008,8 @@ impl WebPanelHost {
         self.bridge.as_ref().and_then(|b| b.nodes.clone())
     }
 
-    /// Remove agent control immediately. Only an API page with a saved-request store
-    /// keeps its surface and bridge until the page acknowledges its last write.
+    /// Remove agent control immediately. Only a page that has used its saved requests keeps its
+    /// surface and bridge until it acknowledges its last write; other panels close at once.
     pub fn tab_closed(&mut self, cx: &mut Context<'_, Self>) {
         self.tab_open = false;
         self.detach_preview();
@@ -2004,7 +2034,7 @@ impl WebPanelHost {
                 match futures::future::select(flush, timeout).await {
                     futures::future::Either::Left((Ok(reply), _))
                         if reply.pointer("/result/value") == Some(&Value::Bool(true)) => {}
-                    _ => log::warn!("API panel closed without acknowledging its saved requests"),
+                    _ => log::warn!("panel closed without acknowledging its saved requests"),
                 }
                 drop((surface, bridge, closing));
             })
@@ -2396,6 +2426,10 @@ impl Render for WebPanelHost {
             .into_any_element()
     }
 }
+
+#[cfg(all(test, feature = "panel-api", feature = "panel-web-toolbar"))]
+#[path = "web_panel_requests_tests.rs"]
+mod requests_toolbar_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3272,7 +3306,7 @@ mc.registerTool({{
     }
 
     #[test]
-    fn bridge_config_scopes_nodes_by_id_and_preserves_saved_requests() {
+    fn bridge_config_scopes_nodes_by_id_and_keeps_saved_requests_for_bridged_panels() {
         let store = std::path::PathBuf::from("/tmp/requests.json");
         for id in ["orbit", "api", "other", "orbit-other", "Orbit"] {
             for (url, requests, origin) in [
@@ -3284,7 +3318,7 @@ mc.registerTool({{
                 ),
                 (
                     Some("https://orbit-panel.test/panel"),
-                    None,
+                    Some(store.clone()),
                     Some("https://orbit-panel.test"),
                 ),
             ] {

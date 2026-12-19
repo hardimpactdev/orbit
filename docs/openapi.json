@@ -3730,6 +3730,32 @@
                       }
                     ],
                     "description": "Optional. The Project's first icon, which answers with `icon_revision` 1. `null` or omitted means none. A retry with another icon is `409 project.identity_conflict`."
+                  },
+                  "external_domains": {
+                    "type": "array",
+                    "maxItems": 100,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 253
+                    },
+                    "description": "External website hostnames whose annotation captures belong to the Project, matched exactly: no wildcard or suffix rule. Each is a hostname of at least two DNS labels (ASCII; send an internationalized name in its punycode `xn--` form) with no scheme, credentials, port, path, query, fragment or trailing dot, and not an IP address. Stored lowercase, sorted, each once. Another Project may declare the same hostname; annotation target resolution then answers `ambiguous`. Optional; omitted means none. Each refused value is reported under `external_domains.<index>`. A retry with other values is `409 project.identity_conflict`.",
+                    "example": [
+                      "shop.example.com"
+                    ]
+                  },
+                  "app_bundle_ids": {
+                    "type": "array",
+                    "maxItems": 100,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 255
+                    },
+                    "description": "Native application bundle IDs whose annotation captures belong to the Project, matched exactly: a reverse-DNS identifier of at least two dot-separated segments of ASCII letters, digits and hyphens, at most 255 bytes, with no wildcard. Stored lowercase, sorted, each once. Another Project may declare the same bundle ID; annotation target resolution then answers `ambiguous`. Optional; omitted means none. Each refused value is reported under `app_bundle_ids.<index>`. A retry with other values is `409 project.identity_conflict`.",
+                    "example": [
+                      "com.acme.shop"
+                    ]
                   }
                 }
               }
@@ -4052,6 +4078,26 @@
                     "type": "integer",
                     "minimum": 0,
                     "description": "Required with `icon`, and refused without it: the `icon_revision` the client last read. A stale revision is `409 project.icon_revision_conflict`, even when the icon sent matches the stored one; the error's `details.icon_revision` is the current revision. The icon and the update's other fields change together or not at all."
+                  },
+                  "external_domains": {
+                    "type": "array",
+                    "maxItems": 100,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 253
+                    },
+                    "description": "External website hostnames whose annotation captures belong to the Project, matched exactly: no wildcard or suffix rule. Each is a hostname of at least two DNS labels (ASCII; send an internationalized name in its punycode `xn--` form) with no scheme, credentials, port, path, query, fragment or trailing dot, and not an IP address. Stored lowercase, sorted, each once. Another Project may declare the same hostname; annotation target resolution then answers `ambiguous`. Replaces the stored list; `[]` clears it and omitting it keeps it. Each refused value is reported under `external_domains.<index>`. Not accepted with a generic Project's conversion."
+                  },
+                  "app_bundle_ids": {
+                    "type": "array",
+                    "maxItems": 100,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 255
+                    },
+                    "description": "Native application bundle IDs whose annotation captures belong to the Project, matched exactly: a reverse-DNS identifier of at least two dot-separated segments of ASCII letters, digits and hyphens, at most 255 bytes, with no wildcard. Stored lowercase, sorted, each once. Another Project may declare the same bundle ID; annotation target resolution then answers `ambiguous`. Replaces the stored list; `[]` clears it and omitting it keeps it. Each refused value is reported under `app_bundle_ids.<index>`. Not accepted with a generic Project's conversion."
                   }
                 }
               }
@@ -4806,11 +4852,11 @@
     "/api/v1/annotations/resolve-target": {
       "post": {
         "operationId": "annotation-resolve-target",
-        "summary": "Resolve a captured origin to its annotation target",
+        "summary": "Resolve a captured origin, native app or panel to its annotation target",
         "tags": [
           "Annotations"
         ],
-        "description": "Resolves the canonical HTTPS origin a browser surface (Chrome through Annotator, or Commander Browser) captured to the Orbit Project and Instance it may annotate. The Route records alone decide: the origin's own active app Route on an active Instance (`direct`), or exactly one active standard public custom proxy whose upstream is `https://HOST` or `https://HOST:443` for such a Route (`public_proxy`). Restricted, GitHub webhook, Mailpit, private and plain-HTTP proxies, proxy chains and cycles never resolve, and neither does the Instance's own `domain` field, a suffix or a name guess. A running Route change that touches the match answers `ambiguous`. The lookup, the Project's access and the Instance's own scope (its node and its worker node) are read in one transaction. `stale` comes only after the caller may read the target. Only `resolved` carries identifiers; every other outcome carries nothing else. `surface` and `expected_target` never grant access. A sleeping Instance stays asleep; nothing contacts the website or a node, and no Operation starts. HTTP only, never an MCP tool. Activity keeps no origin, input or target.",
+        "description": "Resolves what a capture surface captured to the Orbit Project, and the Instance when there is one, that the caller may annotate. Chrome (through Annotator) and Commander Browser send a canonical HTTPS `origin`; a native app capture sends its `app_bundle_id`; a registered Conn panel sends its `panel_id`. For an origin the Route records decide first and are final: the origin's own active app Route on an active Instance (`direct`), or exactly one active standard public custom proxy whose upstream is `https://HOST` or `https://HOST:443` for such a Route (`public_proxy`). Restricted, GitHub webhook, Mailpit, private and plain-HTTP proxies, proxy chains and cycles never resolve, and neither does the Instance's own `domain` field, a suffix or a name guess. A running Route change that touches the match answers `ambiguous`. Only when no Route serves the host, the one Project that declares it exactly in `external_domains` answers (`external_domain`). A bundle ID matches the one Project that declares it exactly, case-insensitively, in `app_bundle_ids` (`app_bundle_id`). A panel ID matches the enabled Orbit panel registered now in the Conn profile the calling node is bound to, and the Project its `orbitProject` slug names (`panel`); an `orbitProjectId` that names another Project answers `ambiguous`. Two Projects declaring one value answer `ambiguous`; the Gateway never picks one. External-domain, bundle-ID and panel targets name the Project alone, with `instance_id` null. The lookup, the Project's access and, for an Instance, its own scope (its node and its worker node) are read in one transaction. `stale` comes only after the caller may read the target. Only `resolved` carries identifiers; every other outcome carries nothing else. `surface`, `app_bundle_id`, `panel_id` and `expected_target` never grant access. A sleeping Instance stays asleep; nothing contacts the website or a node, and no Operation starts. HTTP only, never an MCP tool. Activity keeps no origin, input or target.",
         "requestBody": {
           "required": true,
           "content": {
@@ -29947,6 +29993,8 @@
           "mail",
           "icon",
           "icon_revision",
+          "external_domains",
+          "app_bundle_ids",
           "created_at",
           "updated_at"
         ],
@@ -30070,6 +30118,26 @@
             "type": "integer",
             "minimum": 0,
             "description": "How many icon changes the Project has accepted, clears included; 0 for a Project that never had one. Send it as `expected_icon_revision` with an icon change."
+          },
+          "external_domains": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "External website hostnames whose annotation captures belong to the Project, matched exactly: no wildcard or suffix rule. Each is a hostname of at least two DNS labels (ASCII; send an internationalized name in its punycode `xn--` form) with no scheme, credentials, port, path, query, fragment or trailing dot, and not an IP address. Stored lowercase, sorted, each once. Another Project may declare the same hostname; annotation target resolution then answers `ambiguous`. Empty when the Project declares none.",
+            "example": [
+              "shop.example.com"
+            ]
+          },
+          "app_bundle_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Native application bundle IDs whose annotation captures belong to the Project, matched exactly: a reverse-DNS identifier of at least two dot-separated segments of ASCII letters, digits and hyphens, at most 255 bytes, with no wildcard. Stored lowercase, sorted, each once. Another Project may declare the same bundle ID; annotation target resolution then answers `ambiguous`. Empty when the Project declares none.",
+            "example": [
+              "com.acme.shop"
+            ]
           }
         }
       },
@@ -37683,24 +37751,37 @@
         "type": "object",
         "additionalProperties": false,
         "required": [
-          "origin",
           "surface"
         ],
-        "description": "A captured origin and the surface that captured it. Never capture contents, a screenshot or selected text.",
+        "description": "The lookup context a capture surface sends: exactly one of `origin` (`chrome`, `commander_browser`), `app_bundle_id` (`native_app`) or `panel_id` (`conn_panel`), as its `surface` requires; the others must be missing. Never capture contents, a screenshot, selected text or a full URL.",
         "properties": {
           "origin": {
             "type": "string",
             "maxLength": 261,
-            "description": "A canonical HTTPS origin: `https://` and a lowercase host name of at least two labels of letters, digits and `-`, with no port, credentials, path, query, fragment, IP address or wildcard.",
+            "description": "Required for `chrome` and `commander_browser`, and refused otherwise. A canonical HTTPS origin: `https://` and a lowercase host name of at least two labels of letters, digits and `-`, with no port, credentials, path, query, fragment, IP address or wildcard.",
             "example": "https://ludix.test"
+          },
+          "app_bundle_id": {
+            "type": "string",
+            "maxLength": 255,
+            "description": "Required for `native_app`, and refused otherwise. The captured app's reverse-DNS bundle ID: at least two dot-separated segments of letters, digits and `-`. Matched exactly against the Projects' `app_bundle_ids` after lowercasing; no wildcard.",
+            "example": "com.acme.desk"
+          },
+          "panel_id": {
+            "type": "string",
+            "pattern": "^[a-z0-9-]{1,64}$",
+            "description": "Required for `conn_panel`, and refused otherwise. The Conn panel ID; it must name an enabled Orbit panel registered now in the calling node's Conn profile.",
+            "example": "tasks"
           },
           "surface": {
             "type": "string",
             "enum": [
               "chrome",
-              "commander_browser"
+              "commander_browser",
+              "native_app",
+              "conn_panel"
             ],
-            "description": "The surface that captured the origin. It never grants access."
+            "description": "The surface that captured the target. It chooses which lookup field is sent and never grants access."
           },
           "expected_target": {
             "type": [
@@ -37755,15 +37836,22 @@
                     "type": "integer"
                   },
                   "instance_id": {
-                    "type": "integer"
+                    "type": [
+                      "integer",
+                      "null"
+                    ],
+                    "description": "The Instance for `direct` and `public_proxy`; null for a Project-only target."
                   },
                   "route": {
                     "type": "string",
                     "enum": [
                       "direct",
-                      "public_proxy"
+                      "public_proxy",
+                      "external_domain",
+                      "app_bundle_id",
+                      "panel"
                     ],
-                    "description": "`direct`: the origin's own app Route. `public_proxy`: one active public custom proxy in front of that Route."
+                    "description": "`direct`: the origin's own app Route. `public_proxy`: one active public custom proxy in front of that Route. `external_domain`: a Project's declared external domain, when no Route serves the host. `app_bundle_id`: a Project's declared bundle ID. `panel`: the Project of a registered Conn panel."
                   }
                 }
               }
@@ -37784,7 +37872,7 @@
                   "stale",
                   "unauthorized"
                 ],
-                "description": "`unresolved`: no supported Route serves the origin. `ambiguous`: more than one Route could answer, or a Route change is running. `stale`: the target the caller may read differs from `expected_target`. `unauthorized`: the caller may not read the target."
+                "description": "`unresolved`: nothing supported matches the lookup. `ambiguous`: more than one Route or Project could answer, or a Route change is running. `stale`: the target the caller may read differs from `expected_target`. `unauthorized`: the caller may not read the target."
               }
             }
           }

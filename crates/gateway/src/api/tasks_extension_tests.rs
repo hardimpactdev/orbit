@@ -2283,7 +2283,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
             assert_eq!(record["scope"], "per_subtask");
             assert_eq!(
                 record["conn"]["link"],
-                format!("conn://thread/env-{instance}/agent-{instance}")
+                format!("orbit://thread/env-{instance}/agent-{instance}")
             );
             let (listed, error) = tool(&s, "task-agent-list", json!({"task": task})).await;
             assert!(!error, "{listed}");

@@ -31,10 +31,11 @@ sequenceDiagram
     %%> - before the first complete reconciliation the list is empty, or a source is `unknown` with `last_reconciled_at: null`
     %%> - purely additive: the events and readiness fields below keep their meaning; how the Hub keeps the summary current is in `ci/actions-observe`
     alt registered App, events observed
-      Note over G: Compare observed events<br/>with six required events
+      Note over G: Compare observed events<br/>with eleven required events
       %%> Required events:
-      %%> - `push`, `check_suite`, `check_run`, `status`, `release`, `pull_request`
-      %%> - `pull_request` lets Orbit record that a task's pull request merged
+      %%> - `push`, `check_suite`, `check_run`, `status`, `release`, `pull_request`, `merge_group`, `pull_request_review`, `pull_request_review_comment`, `pull_request_review_thread`, `issue_comment`
+      %%> - `pull_request` lets Orbit record that a task's pull request merged; `merge_group` reports merge queue evictions; the review and comment events keep pull request feedback live
+      %%> - the App manifest subscribes a new App to exactly these events
       %%> Readiness:
       %%> - `missing_events` lists each required event absent from the observed `events`
       %%> - `webhook_events_ok` is `true` only when `missing_events` is empty
@@ -42,16 +43,16 @@ sequenceDiagram
       %% deviation: returns { "data": ... } without meta wrapper — standard single-record API envelope
       G-->>C: 200 registered App<br/>events · webhook_events_ok · missing_events
     else registered App, events not yet observed
-      Note over G: No observation yet<br/>all six required events missing
+      Note over G: No observation yet<br/>all eleven required events missing
       %%> Readiness:
       %%> - `events: null`, `webhook_events_ok: false`
-      %%> - `missing_events` lists all six required events
+      %%> - `missing_events` lists all eleven required events
       G-->>C: 200 registered App<br/>events null · webhook_events_ok false
     else pending registration only
-      Note over G: Pending registration<br/>all six required events missing
+      Note over G: Pending registration<br/>all eleven required events missing
       %%> What it does:
       %%> - returns `status: "pending"` with null identity fields, `webhook_configured: false`, `installations: []`, `installations_status: "unknown"`, and `observed_at: null`
-      %%> - `events: null`, `webhook_events_ok: false`, and `missing_events` lists all six required events
+      %%> - `events: null`, `webhook_events_ok: false`, and `missing_events` lists all eleven required events
       G-->>C: 200 pending<br/>events null · webhook_events_ok false
     else neither exists
       %% deviation: 404 github.app_missing when unconfigured — standard single-record API envelope

@@ -24,6 +24,23 @@ pub struct Release {
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
+    /// The promoted release manifest entry this pin was taken from (`technician`, `linux-x86_64`), which the agent
+    /// checks before activating the binary. Pins from before it, and manual pins, have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<Box<ReleaseManifest>>,
+}
+
+/// A pin's promoted release manifest entry identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseManifest {
+    /// The entry's component, such as `technician`.
+    pub component: String,
+    /// The entry's platform, such as `linux-x86_64` or `darwin-arm64`.
+    pub platform: String,
+    /// The SHA-256 of the executable the archive unpacks, distinct from the archive's own `sha256`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -936,4 +953,47 @@ pub async fn delete_repository(id: i64) -> Result<()> {
         .delete()
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod release_tests {
+    use serde_json::json;
+
+    use super::{Release, ReleaseManifest};
+
+    #[test]
+    fn a_stored_pin_without_manifest_identity_still_decodes_and_encodes_unchanged() {
+        let stored =
+            json!({"url": "https://x/a.tar.gz", "sha256": "a".repeat(64), "source": "orbit-agent"});
+        let release: Release = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(release.manifest, None);
+        assert_eq!(serde_json::to_value(&release).unwrap(), stored);
+    }
+
+    #[test]
+    fn a_manifest_pin_round_trips_and_unknown_fields_stay_refused() {
+        let release = Release {
+            url: "https://x/a.tar.gz".into(),
+            sha256: "a".repeat(64),
+            source: "orbit-agent".into(),
+            unit: None,
+            manifest: Some(Box::new(ReleaseManifest {
+                component: "technician".into(),
+                platform: "linux-x86_64".into(),
+                binary_sha256: Some("b".repeat(64)),
+            })),
+        };
+        let value = serde_json::to_value(&release).unwrap();
+        assert_eq!(value["manifest"]["platform"], "linux-x86_64");
+        assert_eq!(
+            serde_json::from_value::<Release>(value.clone()).unwrap(),
+            release
+        );
+        let mut unknown = value.clone();
+        unknown["manifest"]["extra"] = json!(1);
+        assert!(serde_json::from_value::<Release>(unknown).is_err());
+        let mut unknown = value;
+        unknown["extra"] = json!(1);
+        assert!(serde_json::from_value::<Release>(unknown).is_err());
+    }
 }

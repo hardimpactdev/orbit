@@ -436,6 +436,8 @@ impl ::std::convert::TryFrom<::std::string::String> for OperationStatus {
 ///`Project`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct Project {
+    ///Native application bundle IDs whose annotation captures belong to the Project, matched exactly: a reverse-DNS identifier of at least two dot-separated segments of ASCII letters, digits and hyphens, at most 255 bytes, with no wildcard. Stored lowercase, sorted, each once. Another Project may declare the same bundle ID; annotation target resolution then answers `ambiguous`. Empty when the Project declares none.
+    pub app_bundle_ids: ::std::vec::Vec<::std::string::String>,
     ///Unique three-letter uppercase Project code.
     pub code: ::std::string::String,
     ///UTC timestamp when the Project was created.
@@ -443,6 +445,8 @@ pub struct Project {
     ///Default Git branch name, or null when unset or generic.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub default_branch: ::std::option::Option<::std::string::String>,
+    ///External website hostnames whose annotation captures belong to the Project, matched exactly: no wildcard or suffix rule. Each is a hostname of at least two DNS labels (ASCII; send an internationalized name in its punycode `xn--` form) with no scheme, credentials, port, path, query, fragment or trailing dot, and not an IP address. Stored lowercase, sorted, each once. Another Project may declare the same hostname; annotation target resolution then answers `ambiguous`. Empty when the Project declares none.
+    pub external_domains: ::std::vec::Vec<::std::string::String>,
     ///The Project's shared icon, or null when it has none.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub icon: ::std::option::Option<ProjectIcon>,

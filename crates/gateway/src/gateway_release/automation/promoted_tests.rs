@@ -422,3 +422,66 @@ async fn the_fleet_linux_technician_pin_refuses_a_digest_that_is_not_the_promote
         .await
         .unwrap();
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn both_technician_entries_come_from_one_snapshot_at_their_own_commits(_app: Application) {
+    assert_eq!(Technicians::active().await.unwrap(), None);
+    let digest = store(&promoted_manifest()).await;
+    let technicians = Technicians::active().await.unwrap().unwrap();
+    assert_eq!(technicians.release, digest);
+    // Linux was rebuilt by this release; macOS is the carried entry, at the commit it was built at.
+    assert_eq!(technicians.linux.built_at, SOURCE);
+    assert_eq!(technicians.linux.origin, Origin::Built);
+    assert_eq!(technicians.darwin.built_at, OLDER);
+    assert_eq!(technicians.darwin.origin, Origin::Carried);
+    assert_eq!(
+        (
+            technicians.darwin.component.as_str(),
+            technicians.darwin.platform.as_str()
+        ),
+        ("technician", "darwin-arm64")
+    );
+    assert_ne!(technicians.linux.sha256, technicians.darwin.sha256);
+}
+
+#[test]
+fn a_technician_entry_for_another_platform_or_component_or_without_a_build_is_refused() {
+    let release = PromotedRelease::read(&promoted_manifest()).unwrap();
+    assert!(Technicians::of(&release).is_ok());
+
+    let mut wrong_platform = release.clone();
+    wrong_platform
+        .artifacts
+        .get_mut(TECHNICIAN_DARWIN)
+        .unwrap()
+        .platform = "linux-x86_64".into();
+    let refused = Technicians::of(&wrong_platform).unwrap_err();
+    assert!(refused.contains("not technician darwin-arm64"), "{refused}");
+
+    let mut wrong_component = release.clone();
+    wrong_component
+        .artifacts
+        .get_mut(TECHNICIAN_LINUX)
+        .unwrap()
+        .component = "station".into();
+    let refused = Technicians::of(&wrong_component).unwrap_err();
+    assert!(refused.contains("not technician linux-x86_64"), "{refused}");
+
+    let mut unbuilt = release.clone();
+    unbuilt
+        .artifacts
+        .get_mut(TECHNICIAN_DARWIN)
+        .unwrap()
+        .built_at
+        .clear();
+    let refused = Technicians::of(&unbuilt).unwrap_err();
+    assert!(refused.contains("no full build commit"), "{refused}");
+
+    let mut missing = release;
+    missing.artifacts.remove(TECHNICIAN_DARWIN);
+    let refused = Technicians::of(&missing).unwrap_err();
+    assert!(
+        refused.contains("does not list technician-darwin-arm64"),
+        "{refused}"
+    );
+}

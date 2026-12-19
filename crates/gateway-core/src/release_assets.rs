@@ -153,6 +153,7 @@ impl AssetOrigin {
             sha256: digest,
             source: source.into(),
             unit: None,
+            manifest: None,
         }
     }
 

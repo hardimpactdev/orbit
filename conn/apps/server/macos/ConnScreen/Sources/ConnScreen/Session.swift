@@ -27,7 +27,7 @@ final class Session: VideoSink, @unchecked Sendable {
     init(fd: Int32, id: Int, onEnd: @escaping (Session) -> Void) {
         self.id = id
         self.queue = DispatchQueue(label: "com.nckrtl.conn-screen.session.\(id)", qos: .userInteractive)
-        self.pipeline = VideoPipeline(queue: queue)
+        self.pipeline = VideoPipeline(queue: queue, owner: id)
         self.onEnd = onEnd
         pipeline.sink = self
         connection = Connection(
@@ -71,11 +71,21 @@ final class Session: VideoSink, @unchecked Sendable {
     // MARK: VideoSink
 
     func pipelineSend(_ message: HelperMessage) {
+        // Pointer coordinates are normalized to the display this epoch captures.
+        if case let .config(config) = message {
+            input.displayID = config.displayID
+        }
         connection?.sendJSON(message)
     }
 
     func pipelineSend(_ kind: Connection.Kind, frame: Data) {
         connection?.send(kind, frame: frame)
+    }
+
+    func pipelineDisplayWillChange() {
+        // Nothing stays held across a layout change: a drag or key aimed at the old display
+        // would otherwise finish on the new one.
+        input.releaseAll()
     }
 
     // MARK: Messages
@@ -104,9 +114,9 @@ final class Session: VideoSink, @unchecked Sendable {
     private func handle(_ message: ClientMessage) {
         guard !ended else { return }
         switch message {
-        case let .configure(maxWidth, maxHeight, fps):
+        case let .configure(request):
             input.releaseAll()
-            pipeline.reconfigure(maxWidth: maxWidth, maxHeight: maxHeight, fps: fps)
+            pipeline.reconfigure(request)
         case .requestKeyframe:
             pipeline.requestKeyframe()
         case let .pointer(event):
@@ -140,8 +150,14 @@ final class Session: VideoSink, @unchecked Sendable {
     }
 
     /// Input from another epoch was aimed at another geometry: release everything, drop it,
-    /// and say so (at most each 500 ms, since a burst usually follows).
+    /// and say so (at most each 500 ms, since a burst usually follows). While the display
+    /// changes, every epoch is about to be stale: input is dropped quietly until the new
+    /// `config` is out.
     private func acceptEpoch(_ epoch: UInt64) -> Bool {
+        guard pipeline.acceptsInput else {
+            input.releaseAll()
+            return false
+        }
         guard epoch != pipeline.epoch else { return true }
         input.releaseAll()
         let now = DispatchTime.now().uptimeNanoseconds
@@ -198,7 +214,7 @@ final class Session: VideoSink, @unchecked Sendable {
             screenLocked: Permissions.screenLocked(),
             secureInput: Permissions.secureInput(),
             controlGranted: false,
-            display: MainDisplay.current()?.info
+            display: DisplayGeometry.main()?.info
         )
     }
 }
