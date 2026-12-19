@@ -8,6 +8,9 @@ use orbit_proto::instance_check::Commit;
 
 /// GitHub's dequeue reason for a pull request someone took out of the queue by hand.
 const MANUAL: &str = "MANUAL";
+/// The reason a destroyed merge group gives when it took the pull request out of the queue, until the pull request's
+/// own dequeue names a more specific one.
+const GROUP_DEQUEUED: &str = "dequeued";
 /// The failure recorded when GitHub evicts a pull request for red CI without naming the check.
 pub(super) const MERGE_QUEUE_CHECK: &str = "merge_queue";
 
@@ -39,8 +42,9 @@ impl PullState {
     }
 
     /// Why `head` must not join the queue: GitHub evicted it from the queue for red CI, which a green head would only
-    /// repeat, or took it out by hand. A new commit clears both. A red check on the head itself holds nothing here:
-    /// admission reads live checks, so a rerun that turns them green admits it.
+    /// repeat, took it out by hand, or destroyed its merge group without its dequeue having said why yet. A new commit
+    /// clears each. A red check on the head itself holds nothing here: admission reads live checks, so a rerun that
+    /// turns them green admits it.
     pub(super) fn hold(&self, head: &Commit) -> Option<Refusal> {
         if self.evicted_for_ci(head) {
             return Some(Refusal::conflict(
@@ -58,6 +62,19 @@ impl PullState {
                 "tasks.pr_merge.manually_dequeued",
                 format!(
                     "Head {} was taken out of the merge queue by hand. Push a new commit or queue it yourself.",
+                    head.as_str()
+                ),
+            ));
+        }
+        if self.sha.as_deref() == Some(head.as_str())
+            && self.reason.as_deref() == Some(GROUP_DEQUEUED)
+        {
+            return Some(Refusal::conflict(
+                "tasks.pr_merge.dequeue_pending",
+                format!(
+                    "GitHub destroyed the merge group of head {} and has not yet said why it left the merge queue. \
+                     Its pull request dequeue event decides; a new commit or reopening the pull request also ends the \
+                     wait.",
                     head.as_str()
                 ),
             ));
@@ -450,6 +467,29 @@ mod tests {
             assert_eq!(hold.code, "tasks.pr_merge.failed_check");
             assert!(hold.message.contains(reason), "{}", hold.message);
             assert!(!hold.message.contains("rerun"), "{}", hold.message);
+        }
+
+        // A destroyed group seen before the dequeue holds the head until the dequeue names its reason, which then
+        // decides alone.
+        for (reason, held) in [
+            ("CI_TIMEOUT", Some("tasks.pr_merge.failed_check")),
+            ("MANUAL", Some("tasks.pr_merge.manually_dequeued")),
+            ("QUEUE_CLEARED", None),
+        ] {
+            remove(project, 5).await.unwrap();
+            record_group(project, 5, &y, Some(&group), Some("dequeued"))
+                .await
+                .unwrap();
+            let state = observe(project, 5, &y).await.unwrap();
+            assert_eq!(
+                state.hold(&y).unwrap().code,
+                "tasks.pr_merge.dequeue_pending"
+            );
+            assert!(state.hold(&x).is_none());
+            record_dequeue(project, 5, &y, Some(reason)).await.unwrap();
+            let state = read(project, 5).await.unwrap();
+            assert_eq!(state.group_sha.as_deref(), Some(group.as_str()));
+            assert_eq!(state.hold(&y).map(|hold| hold.code), held);
         }
 
         // A group that merged records nothing.

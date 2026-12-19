@@ -767,6 +767,87 @@ async fn a_red_ci_eviction_waits_for_its_destroyed_group_before_an_eviction_roun
     .await;
 }
 
+/// GitHub may deliver the destroyed merge group before the pull request's dequeue: the head stays out of the queue until
+/// the dequeue names its reason, which then decides alone. No queue request is sent in between.
+#[tokio::test]
+async fn a_destroyed_group_before_its_dequeue_holds_the_head_until_the_reason_arrives() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), any_round_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let tasks = feedback_group(&s, &github).await.map(|(task, _)| task);
+        {
+            let mut github = github.lock().unwrap();
+            github.commits.insert(GROUP, vec![failure("lint")]);
+            github.logs =
+                BTreeMap::from([("lint", Ok("error: lint failed in the group\n".into()))]);
+        }
+        let dequeued = |number: u64, reason: &str| {
+            json!({"action": "dequeued", "reason": reason,
+                "pull_request": {"number": number, "head": {"sha": HEAD}}})
+        };
+        let destroyed = |number: u64| {
+            json!({"action": "destroyed", "reason": "dequeued", "merge_group": {
+                "head_ref": format!("refs/heads/gh-readonly-queue/main/pr-{number}-0123"),
+                "base_ref": "refs/heads/main", "head_sha": GROUP
+            }})
+        };
+        let enqueues = |number: u64| {
+            github
+                .lock()
+                .unwrap()
+                .enqueues
+                .iter()
+                .filter(|&&pr| pr == number)
+                .count()
+        };
+
+        for (number, &task) in (61..).zip(&tasks) {
+            deliver_signed(&s, "merge_group", &destroyed(number)).await;
+            rounds_settled(&app, &[task]).await;
+            assert_eq!(enqueues(number), 0, "pr {number}");
+            assert!(subtasks(&s, task).await.is_empty());
+            assert_eq!(
+                admission_refusal(&s, task).await,
+                "tasks.pr_merge.dequeue_pending"
+            );
+        }
+        // A tick keeps waiting for the dequeue.
+        tick().await;
+        rounds_settled(&app, &tasks).await;
+        assert!(github.lock().unwrap().enqueues.is_empty());
+
+        // Red CI: the group's failing checks start the head's round, and the head stays out.
+        deliver_signed(&s, "pull_request", &dequeued(61, "CI_FAILURE")).await;
+        rounds_settled(&app, &[tasks[0]]).await;
+        assert_eq!(enqueues(61), 0);
+        let work = subtasks(&s, tasks[0]).await;
+        assert_eq!(work.len(), 1, "{work:?}");
+        let brief = work[0]["brief"].as_str().unwrap();
+        assert!(
+            brief.contains(&format!("CI failed on merge queue group {GROUP}")),
+            "{brief}"
+        );
+
+        // By hand: held as a manual dequeue.
+        deliver_signed(&s, "pull_request", &dequeued(62, "MANUAL")).await;
+        rounds_settled(&app, &[tasks[1]]).await;
+        assert_eq!(enqueues(62), 0);
+        assert_eq!(
+            admission_refusal(&s, tasks[1]).await,
+            "tasks.pr_merge.manually_dequeued"
+        );
+
+        // A reason that holds nothing releases the green head into the queue once.
+        deliver_signed(&s, "pull_request", &dequeued(63, "QUEUE_CLEARED")).await;
+        rounds_settled(&app, &[tasks[2]]).await;
+        assert_eq!(enqueues(63), 1);
+        assert_eq!(enqueues(61) + enqueues(62), 0);
+        assert!(subtasks(&s, tasks[1]).await.is_empty());
+    })
+    .await;
+}
+
 /// A timeout eviction whose destroyed group shows no failing check starts the eviction round once the group is read,
 /// and the green head stays out of the queue until a new commit.
 #[tokio::test]
