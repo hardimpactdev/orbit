@@ -2903,6 +2903,11 @@ mod task_agent_hub_first {
             let app = app.read(cx);
             assert_eq!(app.selected_thread_for_test(), Some("thread-selected"));
             assert_eq!(app.waking_instance_for_test(), None, "no wake");
+            assert_eq!(
+                app.fleet_refreshes_for_test(),
+                1,
+                "one passive fleet re-read"
+            );
         });
         hub.assert_passive();
     }
