@@ -283,11 +283,6 @@ export type ViewerRead =
 
 const UNKNOWN_ATTEMPT = "Orbit has no kept conversation for this attempt.";
 
-/** The path of one attempt's history: `attempt` is the conversation row ID (`attempts[].id`). */
-export function historyAttemptPath(taskId: number, attemptId: number): string {
-  return `/tasks/${taskId}/history?attempt=${attemptId}`;
-}
-
 /**
  * Reads one attempt's history with its content. `403 node_access.required` is an access denial and
  * `404 not_found` (an unknown attempt, or one of another task) reads as unavailable; neither is an
@@ -303,7 +298,8 @@ export async function readHistoryAttempt(
   }
   let res: GatewayAnswer;
   try {
-    res = await get(historyAttemptPath(taskId, attemptId));
+    // `attempt` is the conversation row ID (`attempts[].id`), never `agent_id` or an ordinal.
+    res = await get(`/tasks/${taskId}/history?attempt=${attemptId}`);
   } catch (err) {
     return { status: "failed", message: `The Orbit Gateway did not answer: ${err instanceof Error ? err.message : String(err)}` };
   }

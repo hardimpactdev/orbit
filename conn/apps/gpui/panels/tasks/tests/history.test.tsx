@@ -21,7 +21,6 @@ import {
   type ViewerState,
   agentRoute,
   decodeHistoryContentPage,
-  historyAttemptPath,
   instanceRemoved,
   openAgent,
   readHistoryAttempt,
@@ -257,7 +256,6 @@ describe("the targeted attempt read", () => {
       return ok(page([attempt(2, 41, "complete")]));
     }, TASK_ID, 2);
     expect(paths).toEqual([`/tasks/${TASK_ID}/history?attempt=2`]);
-    expect(historyAttemptPath(TASK_ID, 2)).toBe(paths[0]!);
     expect(read.status).toBe("loaded");
     if (read.status === "loaded") {
       expect(read.attempt.id).toBe(2);
