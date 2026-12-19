@@ -26,6 +26,19 @@ curl -s -X POST "$GATEWAY/api/v1/tasks" \
         "source_link": "conn:thread/0193f6d2" }'
 ```
 
+Save and start the same draft (the same request with `"start": true`), safe to retry:
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/tasks" \
+  -H "Content-Type: application/json" \
+  -d '{ "project_id": 7, "title": "Add health endpoint", "brief": "Draft.",
+        "submission_id": "0193f6d2-7a41-7c3e-9a55-3f1c2b7d8e90", "start": true,
+        "repo": "acme/shop", "base_ref": "main",
+        "base_commit": "0123456789abcdef0123456789abcdef01234567",
+        "excluded_changes": ["Leave the deploy config alone."],
+        "source_link": "conn:thread/0193f6d2" }'
+```
+
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
@@ -36,6 +49,8 @@ curl -s -X POST "$GATEWAY/api/v1/tasks" \
 - **Source link**: A source link holds only letters, digits and `. _ ~ : / -`, so it carries no credentials, query tokens or transcript text, and it authorizes nothing. Saving a draft with a source link needs Gateway access, so a task instance cannot submit one (`403 node_access.required`).
 - **Repository**: A `repo` other than the Project's GitHub repository, compared without case, is refused `422 tasks.repository_mismatch`.
 - **Retries**: `submission_id` is a non-nil UUID the caller picks once per draft. It is scoped to the calling node. A retry with the same request, sequential or concurrent, answers `201` with the task the first request created and creates nothing. The same `submission_id` with another request is refused `409 tasks.submission_conflict`, and its `details.task_id` names the first task. Omitted, `task:create` behaves as before.
+- **Save and start**: `start: true` needs a `submission_id`. In one transaction it saves the draft (or finds the task its `submission_id` already created), reserves the task's Instance name and records `start_requested_at`, which the task returns. The task stays in `backlog` with no `ready_at`, and nothing starts it: neither a [`task:start`](/api/task/start) resume nor a Gateway restart selects a `backlog` task, so its start waits for its brief review and the move to `todo`. A failure records none of it. A task that has left `backlog` records no start.
+- **Save, then Save and start**: `start` is not part of the request a retry must repeat. Save and Save and start of one `submission_id` answer the same task, in either order and however often they are retried, and a later Save does not withdraw a requested start.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-create` when `tasks` is enabled.
 
 ## Error codes

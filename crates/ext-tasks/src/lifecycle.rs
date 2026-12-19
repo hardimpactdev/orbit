@@ -381,6 +381,14 @@ async fn check_startable(host: &dyn Host, task: &Row) -> HostResult<()> {
 
 /// Reserves the task's Instance name, unless it has one, and records its requested start.
 async fn queue_start(id: i64) -> HostResult<()> {
+    record_start_request(id).await
+}
+
+/// Reserves the task's Instance name, unless it has one, and records `start_requested_at`, keeping the first request's
+/// time, in the caller's transaction. It changes neither the task's status nor its `ready_at` and spawns nothing:
+/// [`enter_todo`] adds those, while a Backlog Save and start (`crate::brief::draft::start`) records the request alone,
+/// which no resume or queue selects until the task is in `todo`.
+pub(crate) async fn record_start_request(id: i64) -> HostResult<()> {
     if store::task_instance(id).await?.is_none() {
         store::reserve_instance(id, &instance_name(id)).await?;
     }
@@ -1015,6 +1023,7 @@ async fn provision(
                 name,
                 instance_id: None,
                 requested: false,
+                requested_at: None,
                 waiting: None,
                 start_policy: None,
                 host: None,

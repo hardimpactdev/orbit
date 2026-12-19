@@ -622,3 +622,62 @@ async fn brief_review_restart_sweep_skips_an_unapproved_todo_task(_app: Applicat
     assert!(tasks_store::task_instance(pending).await.unwrap().is_none());
     assert!(tasks::find(pending).await.unwrap().attention.is_none());
 }
+
+#[laravel::test(app = app)]
+async fn a_saved_and_started_backlog_task_stays_in_backlog_across_a_gateway_restart(
+    _app: Application,
+) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    tasks_store::sql(
+        "INSERT OR IGNORE INTO projects (id, name, slug, code, source_access)
+         VALUES (1, 'p', 'p', 'PPP', 'github_app')",
+    )
+    .unwrap()
+    .statement()
+    .await
+    .unwrap();
+    let caller = orbit_extension::Caller::Node("operator".into());
+    let created = tasks::create(
+        Some(tasks::Reader {
+            host: &*host,
+            caller: &caller,
+        }),
+        &json!({
+            "project_id": 1,
+            "title": "Work",
+            "brief": "Fix checkout",
+            "deliverables": [{"id": "look", "type": "review", "description": "Reads well."}],
+            "submission_id": "0193f6d2-7a41-7c3e-9a55-3f1c2b7d8e91",
+            "start": true,
+        }),
+    )
+    .await
+    .unwrap();
+    let id = created["id"].as_i64().unwrap();
+    assert_eq!(created["status"], "backlog");
+    assert_eq!(created["ready_at"], serde_json::Value::Null);
+    assert!(created["start_requested_at"].is_string(), "{created}");
+    // Even an approved brief does not let a restart dispatch it: only the move to todo queues its start.
+    crate::brief_review::approve_for_test(id).await;
+
+    // The Gateway's start: flag stranded tasks, queue unqueued todo tasks, resume requested starts, reconcile turns.
+    crate::lifecycle::flag_stranded(&*host).await.unwrap();
+    crate::lifecycle::queue_unqueued(&*host).await.unwrap();
+    crate::lifecycle::resume_waiting(&host, None, crate::lifecycle::Claim::Try)
+        .await
+        .unwrap();
+    crate::lifecycle::starts_settled().await;
+    reconcile(&host).await.unwrap();
+
+    let row = tasks::find(id).await.unwrap();
+    assert_eq!((row.status.as_str(), row.ready_at), ("backlog", None));
+    assert!(row.attention.is_none());
+    let binding = tasks_store::task_instance(id).await.unwrap().unwrap();
+    assert!(binding.requested && binding.instance_id.is_none());
+    assert!(store::workflow(id).await.unwrap().is_none());
+    assert!(
+        fake.operation_inputs().is_empty(),
+        "no tasks.provision Operation started"
+    );
+}

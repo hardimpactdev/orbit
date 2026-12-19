@@ -62,6 +62,7 @@ async fn count(table: &'static str) -> i64 {
         "tasks" => "SELECT COUNT(*) FROM tasks",
         "task_provenance" => "SELECT COUNT(*) FROM task_provenance",
         "task_submissions" => "SELECT COUNT(*) FROM task_submissions",
+        "task_instances" => "SELECT COUNT(*) FROM task_instances",
         _ => unreachable!(),
     };
     sql(query).unwrap().scalar::<i64>().await.unwrap().unwrap()
@@ -288,6 +289,160 @@ async fn an_ordinary_create_is_unchanged(_app: Application) {
         .unwrap();
     assert_eq!(created["provenance"], Value::Null);
     assert_eq!(count("task_submissions").await, 0);
+}
+
+/// The draft as Save and start sends it.
+fn started() -> Value {
+    let mut body = draft();
+    body["start"] = json!(true);
+    body
+}
+
+async fn start_requested_at(id: i64) -> Option<chrono::DateTime<Utc>> {
+    store::task_instance(id)
+        .await
+        .unwrap()
+        .and_then(|binding| binding.requested_at)
+}
+
+#[laravel::test(app = crate::workflow::wake_tests::app)]
+async fn save_and_start_records_the_start_and_keeps_the_draft_in_backlog(_app: Application) {
+    project().await;
+    let created = submit("operator", &started()).await.unwrap();
+    let id = created["id"].as_i64().unwrap();
+    assert_eq!(created["status"], "backlog");
+    assert_eq!(created["ready_at"], Value::Null);
+    let binding = store::task_instance(id).await.unwrap().unwrap();
+    assert!(binding.requested && binding.instance_id.is_none());
+    assert_eq!(
+        created["start_requested_at"],
+        crate::tasks::time(binding.requested_at)
+    );
+    // No resume or queue selects a backlog task: the start waits for the move to todo.
+    assert_eq!(
+        store::requested_starts(None).await.unwrap(),
+        Vec::<i64>::new()
+    );
+    assert_eq!(store::unqueued_todo().await.unwrap(), Vec::<i64>::new());
+    let row = store::get(id).await.unwrap().unwrap();
+    assert_eq!((row.status.as_str(), row.ready_at), ("backlog", None));
+}
+
+#[laravel::test(app = crate::workflow::wake_tests::app)]
+async fn save_then_save_and_start_and_their_retries_are_one_task(_app: Application) {
+    project().await;
+    // Save first: no start.
+    let saved = submit("operator", &draft()).await.unwrap();
+    let id = saved["id"].as_i64().unwrap();
+    assert_eq!(saved["start_requested_at"], Value::Null);
+    assert!(store::task_instance(id).await.unwrap().is_none());
+
+    // Save and start of the same submission: the same task, now with its start recorded.
+    let started_once = submit("operator", &started()).await.unwrap();
+    assert_eq!(started_once["id"].as_i64(), Some(id));
+    assert_eq!(started_once["status"], "backlog");
+    let first = start_requested_at(id).await.expect("a requested start");
+
+    // A lost-reply retry of Save and start, and a late Save, keep the first request and add nothing.
+    for body in [started(), draft()] {
+        let again = submit("operator", &body).await.unwrap();
+        assert_eq!(again["id"].as_i64(), Some(id));
+        assert_eq!(start_requested_at(id).await, Some(first));
+    }
+    assert_eq!(count("tasks").await, 2, "the task and its one subtask");
+    assert_eq!(count("task_submissions").await, 1);
+    assert_eq!(count("task_provenance").await, 1);
+    assert_eq!(count("task_instances").await, 1);
+
+    // Save and start first, then Save: also one task, and the start stays requested.
+    let mut other = started();
+    other["submission_id"] = json!("0193f6d2-7a41-7c3e-9a55-3f1c2b7d8e99");
+    other["title"] = json!("Another draft");
+    let second = submit("operator", &other).await.unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    other["start"] = json!(false);
+    assert_eq!(
+        submit("operator", &other).await.unwrap()["id"].as_i64(),
+        Some(second)
+    );
+    assert!(start_requested_at(second).await.is_some());
+
+    // A changed request under the same ID still conflicts, whichever action it asks for.
+    let mut changed = started();
+    changed["title"] = json!("Changed");
+    let refused = submit("operator", &changed).await.unwrap_err();
+    assert_eq!(
+        (refused.status, refused.code),
+        (409, "tasks.submission_conflict")
+    );
+}
+
+#[laravel::test(app = crate::workflow::wake_tests::app)]
+async fn save_and_start_records_no_start_on_a_task_that_left_backlog(_app: Application) {
+    project().await;
+    let id = submit("operator", &draft()).await.unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    sql("UPDATE tasks SET status = 'cancelled' WHERE id = ?1")
+        .unwrap()
+        .bind(id)
+        .statement()
+        .await
+        .unwrap();
+    let again = submit("operator", &started()).await.unwrap();
+    assert_eq!(again["id"].as_i64(), Some(id));
+    assert!(store::task_instance(id).await.unwrap().is_none());
+}
+
+#[laravel::test(app = crate::workflow::wake_tests::app)]
+async fn a_failed_start_request_rolls_the_whole_save_and_start_back(_app: Application) {
+    project().await;
+    sql("CREATE TRIGGER refuse_start BEFORE UPDATE OF start_requested_at ON task_instances BEGIN SELECT RAISE(ABORT, 'refused'); END")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    let refused = submit("operator", &started()).await.unwrap_err();
+    assert_eq!(refused.status, 500);
+    for table in [
+        "tasks",
+        "task_provenance",
+        "task_submissions",
+        "task_instances",
+    ] {
+        assert_eq!(count(table).await, 0, "{table}");
+    }
+    sql("DROP TRIGGER refuse_start")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    let created = submit("operator", &started()).await.unwrap();
+    assert!(
+        start_requested_at(created["id"].as_i64().unwrap())
+            .await
+            .is_some()
+    );
+}
+
+#[laravel::test(app = crate::workflow::wake_tests::app)]
+async fn save_and_start_needs_a_submission_id_and_a_boolean(_app: Application) {
+    project().await;
+    let mut anonymous = started();
+    anonymous.as_object_mut().unwrap().remove("submission_id");
+    let refused = submit("operator", &anonymous).await.unwrap_err();
+    assert!(refused.details.unwrap()["fields"]["start"].is_array());
+    let mut text = draft();
+    text["start"] = json!("yes");
+    let refused = submit("operator", &text).await.unwrap_err();
+    assert!(refused.details.unwrap()["fields"]["start"].is_array());
+    let mut todo = started();
+    todo["status"] = json!("todo");
+    todo["subtasks"] = json!([{"title": "a", "brief": "x"}, {"title": "b", "brief": "x"}]);
+    let refused = submit("operator", &todo).await.unwrap_err();
+    assert!(refused.details.unwrap()["fields"]["status"].is_array());
+    assert_eq!(count("tasks").await, 0);
 }
 
 #[test]
