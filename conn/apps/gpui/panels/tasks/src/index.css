@@ -316,3 +316,17 @@ body,
     animation: none;
   }
 }
+
+/* The iPhone's WebKit host (`data-platform="mobile"`): taps act at once without the grey flash,
+   text fields stay at 16px so focusing one never zooms the page, and the home indicator never
+   covers the last row. */
+main[data-platform="mobile"] {
+  -webkit-tap-highlight-color: transparent;
+  padding-bottom: env(safe-area-inset-bottom);
+}
+main[data-platform="mobile"] :is(button, [role="listitem"], [role="tab"]) {
+  touch-action: manipulation;
+}
+main[data-platform="mobile"] :is(input, textarea) {
+  font-size: 16px;
+}

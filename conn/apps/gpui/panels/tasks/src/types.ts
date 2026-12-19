@@ -8,6 +8,24 @@ export interface ConnPanelBridgeConfig {
   token: string;
 }
 
+/**
+ * The iPhone host's `window.webkit.messageHandlers.connPanel` handler (`PanelBridge.swift`). The
+ * page posts a request object and WebKit settles the promise with the host's reply, or rejects it
+ * with the host's refusal text.
+ */
+export interface ConnWebKitMessageHandler {
+  postMessage: (message: unknown) => Promise<unknown> | unknown;
+}
+
+/**
+ * How this page reaches its Conn host: the Mac loopback bridge (`/api/send`, `/conn/host-action`,
+ * `/conn/events`), or the iPhone WebKit message handler. The iPhone carries no URL or token: the
+ * host binds every message to the panel's registration, origin and grant generation itself.
+ */
+export type ConnPanelHost =
+  | ({ kind: "loopback" } & ConnPanelBridgeConfig)
+  | { kind: "webkit"; handler: ConnWebKitMessageHandler };
+
 export interface ConnPanelContext {
   ownerKey: string;
   threadId: string | null;
@@ -38,6 +56,7 @@ declare global {
     };
   }
   interface Window {
+    webkit?: { messageHandlers?: { connPanel?: ConnWebKitMessageHandler } };
     __connPanel?: {
       setBridge: (bridge: ConnPanelBridgeConfig) => void;
       setTheme: (theme: ConnPanelTheme) => void;
