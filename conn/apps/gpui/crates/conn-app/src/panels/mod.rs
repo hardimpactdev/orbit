@@ -4948,6 +4948,23 @@ mod right_panel_bridge_tests {
                     .insert(addons::API_CLIENT_ADDON_ID.into(), host);
                 panel
             });
+            // The page reads its saved requests, so its close waits for its last write.
+            let (bridge_url, bridge_token) = panel.read_with(cx, |panel, cx| {
+                panel.addon_hosts[addons::API_CLIENT_ADDON_ID]
+                    .read(cx)
+                    .bridge_for_test()
+                    .expect("api bridge")
+            });
+            conn_ui::RT.block_on(async {
+                reqwest::Client::new()
+                    .get(format!("{bridge_url}/api/requests"))
+                    .bearer_auth(&bridge_token)
+                    .timeout(Duration::from_secs(10))
+                    .send()
+                    .await
+                    .and_then(reqwest::Response::error_for_status)
+                    .expect("saved requests read");
+            });
             let surface = panel.update(cx, |panel, cx| {
                 let surface = panel.addon_hosts[addons::API_CLIENT_ADDON_ID]
                     .read(cx)
