@@ -8,7 +8,7 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use super::{Agent, AgentState, Role, Workflow};
 use crate::{
-    model::{AgentScope, TaskStatus},
+    model::{AgentScope, AttentionReason, TaskStatus},
     receipt::{Delivery, Review},
     store::{sql, ts},
 };
@@ -69,7 +69,7 @@ pub(super) async fn agent_for(
     let (selection, _) = crate::roles::effective(task, project, role).await?;
     sql("INSERT INTO task_agents (task_id, scope_id, role, scope, provider, model, effort, state, created_at)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'idle', ?8)
-            ON CONFLICT (task_id, scope_id, role) DO UPDATE SET state = 'idle'
+            ON CONFLICT (task_id, scope_id, role) DO UPDATE SET state = 'idle', attention_reason = NULL, attention_message = NULL
             RETURNING id")?
         .bind(task)
         .bind(scope_id)
@@ -86,7 +86,8 @@ pub(super) async fn agent_for(
 
 pub(super) async fn agent(id: i64) -> HostResult<Agent> {
     let rows = sql("SELECT a.id, a.scope_id, a.role, a.scope, a.provider, a.model, a.effort, a.state,
-                           a.environment_id, a.conversation_id, a.created_at, a.usage, a.line_diff, t.status
+                           a.environment_id, a.conversation_id, a.created_at, a.usage, a.line_diff, t.status,
+                a.attention_reason, a.attention_message
                     FROM task_agents a JOIN tasks t ON t.id = a.scope_id WHERE a.id = ?1")?
         .bind(id)
         .select_one()
@@ -98,7 +99,8 @@ pub(super) async fn agent(id: i64) -> HostResult<Agent> {
 pub(crate) async fn agents(task: i64, work: Option<i64>) -> HostResult<Vec<Agent>> {
     sql(
         "SELECT a.id, a.scope_id, a.role, a.scope, a.provider, a.model, a.effort, a.state,
-                a.environment_id, a.conversation_id, a.created_at, a.usage, a.line_diff, t.status
+                a.environment_id, a.conversation_id, a.created_at, a.usage, a.line_diff, t.status,
+                a.attention_reason, a.attention_message
          FROM task_agents a JOIN tasks t ON t.id = a.scope_id
          WHERE a.task_id = ?1 AND (?2 IS NULL OR a.scope_id = ?2 OR a.scope = 'per_task_group')
          ORDER BY a.id",
@@ -159,7 +161,7 @@ pub(crate) fn metric<T: DeserializeOwned>(
 
 /// Records `agent`'s accepted turn: its current conversation, and that conversation's lasting record.
 pub(super) async fn accept(agent: i64, accepted: &AcceptedTaskTurn) -> HostResult<()> {
-    sql("UPDATE task_agents SET state = 'working', environment_id = ?2, conversation_id = ?3 WHERE id = ?1")?
+    sql("UPDATE task_agents SET state = 'working', attention_reason = NULL, attention_message = NULL, environment_id = ?2, conversation_id = ?3 WHERE id = ?1")?
         .bind(agent)
         .bind(&accepted.environment_id)
         .bind(&accepted.thread_id)
@@ -198,8 +200,9 @@ pub(super) async fn new_conversation(agent: i64) -> HostResult<()> {
     Ok(())
 }
 
+/// Sets the agent's state. The agent no longer holds an attention reason: [`attend`] sets one with its state.
 pub(super) async fn state(agent: i64, state: AgentState) -> HostResult<()> {
-    sql("UPDATE task_agents SET state = ?2 WHERE id = ?1")?
+    sql("UPDATE task_agents SET state = ?2, attention_reason = NULL, attention_message = NULL WHERE id = ?1")?
         .bind(agent)
         .bind(state.as_str())
         .statement()
@@ -208,13 +211,52 @@ pub(super) async fn state(agent: i64, state: AgentState) -> HostResult<()> {
     Ok(())
 }
 
+/// Sets the agent's state with the attention reason it holds and its safe plain-language message.
+pub(super) async fn attend(
+    agent: i64,
+    state: AgentState,
+    reason: AttentionReason,
+    message: Option<&str>,
+) -> HostResult<()> {
+    sql("UPDATE task_agents SET state = ?2, attention_reason = ?3, attention_message = ?4 WHERE id = ?1")?
+        .bind(agent)
+        .bind(state.as_str())
+        .bind(reason.as_str())
+        .bind(message)
+        .statement()
+        .await
+        .map_err(crate::database_error)?;
+    Ok(())
+}
+
+/// The attention one of the task's agents still holds, the most recently created agent's first.
+pub(super) async fn agent_attention(
+    task: i64,
+) -> HostResult<Option<(AttentionReason, Option<String>)>> {
+    let Some(row) = sql("SELECT attention_reason, attention_message FROM task_agents
+         WHERE task_id = ?1 AND attention_reason IS NOT NULL ORDER BY id DESC LIMIT 1")?
+    .bind(task)
+    .select_one()
+    .await
+    .map_err(crate::database_error)?
+    else {
+        return Ok(None);
+    };
+    let reason: String = row.try_get(0).map_err(crate::database_error)?;
+    let reason = reason.parse().map_err(invalid_record)?;
+    Ok(Some((
+        reason,
+        row.try_get(1).map_err(crate::database_error)?,
+    )))
+}
+
 pub(crate) async fn stop(task: i64) -> HostResult<()> {
     sql("DELETE FROM task_workflows WHERE task_id = ?1")?
         .bind(task)
         .statement()
         .await
         .map_err(crate::database_error)?;
-    sql("UPDATE task_agents SET state = 'stopped' WHERE task_id = ?1
+    sql("UPDATE task_agents SET state = 'stopped', attention_reason = NULL, attention_message = NULL WHERE task_id = ?1
          AND state IN ('idle', 'working', 'asking_for_input', 'awaiting_approval')")?
     .bind(task)
     .statement()

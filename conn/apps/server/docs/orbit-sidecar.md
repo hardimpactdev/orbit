@@ -59,7 +59,7 @@ Fields on every thread event:
 | `type` | Extra fields | When |
 | --- | --- | --- |
 | `turn_started` | `runId` | The thread's latest run is starting, running or capturing its result. |
-| `waiting_for_input` | `kind` (`approval` or `input`), `requestId`, `runId` | The run waits on an approval, a question or a secret. |
+| `waiting_for_input` | `kind` (`approval` or `input`), `requestId`, `runId` | The run waits on an approval, a question or a secret. `runId` is always set: a request that opens before its run is known is announced once the run is. |
 | `input_resolved` | `requestId` | That request was answered or dropped. |
 | `turn_finished` | `runId` | The run completed with nothing pending. A run whose completion a Monitor holds back is not finished yet. |
 | `turn_failed` | `runId`, `errorClass`, `errorCode` | The run failed. No error message is sent. |

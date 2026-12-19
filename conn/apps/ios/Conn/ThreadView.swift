@@ -326,7 +326,7 @@ struct ThreadView: View {
     private var feedRows: [FeedRow] {
         let _ = BodyCount.tick("ThreadView.feed")
         var rows: [FeedRow] = []
-        let linkProject: @MainActor (String) -> String? = { [store] in store.linkProjectTitle(threadId: $0) }
+        let linkProject: @MainActor (String) -> ProjectIdentity? = { [store] in store.linkProject(threadId: $0) }
         // Thread links in messages (`t3-thread://v2/…`, `conn://thread/…`) open in the app; other
         // links go to the system.
         let openURL = OpenURLAction { [onOpenThread] url in

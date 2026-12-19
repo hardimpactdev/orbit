@@ -29,6 +29,8 @@ import {
   type GatewaySend,
   failedListReadEffect,
   failedReadEffect,
+  isCurrentReply,
+  projectKeyOf,
   publishListRead,
   readTaskDetail,
   readTaskHistory,
@@ -36,6 +38,7 @@ import {
   runTaskAction,
   settleHistory,
 } from "@/lib/loading";
+import { openTaskInFleet } from "@/lib/fleet";
 import { hydrateTaskWorkspaces } from "@/lib/omega";
 import { buildTasksTools } from "@/lib/tools";
 import type {
@@ -151,7 +154,9 @@ export function App() {
   const loadTasks = useCallback(async (quiet: boolean) => {
     const activeBridge = stateRef.current.bridge;
     if (!activeBridge) return;
-    const reqId = ++listReqIdRef.current;
+    const ticket = { seq: ++listReqIdRef.current, project: projectKeyOf(stateRef.current.context) };
+    const stale = () =>
+      !isCurrentReply(ticket, { seq: listReqIdRef.current, project: projectKeyOf(stateRef.current.context) });
     const hadTasks = stateRef.current.tasks.length > 0;
     if (!quiet && !hadTasks) setListLoaded(false);
     // React state for the render, and the snapshot the WebMCP tools read right away.
@@ -161,7 +166,7 @@ export function App() {
       publishListRead(stateRef.current, next, listReady.current.resolve);
     };
     const result = await readTaskList((path) => gatewayAnswer(activeBridge, path));
-    if (reqId !== listReqIdRef.current) return;
+    if (stale()) return;
     if (!result.ok) {
       const effect = failedListReadEffect(result.error, { quiet, hasData: stateRef.current.tasks.length > 0 });
       if (effect.showError) setListError(result.error);
@@ -180,7 +185,7 @@ export function App() {
     }
     // Omega links Instances by ID; read their workspaces best-effort.
     const hydrated = await hydrateTaskWorkspaces(result.tasks, (path) => gatewayJson(activeBridge, path));
-    if (reqId !== listReqIdRef.current) return;
+    if (stale()) return;
     setListError(null);
     setNowMs(Date.now());
     settle(hydrated);
@@ -217,9 +222,12 @@ export function App() {
   const loadTaskDetail = useCallback(async (taskId: number, quiet: boolean) => {
     const activeBridge = stateRef.current.bridge;
     if (!activeBridge) return;
-    const reqId = ++detailReqIdRef.current;
+    const ticket = { seq: ++detailReqIdRef.current, project: projectKeyOf(stateRef.current.context) };
     if (!quiet) setDetailError(null);
-    const stale = () => reqId !== detailReqIdRef.current || stateRef.current.selectedTaskId !== taskId;
+    // A reply for another task, overtaken by a newer read, or read before a Project switch is dropped.
+    const stale = () =>
+      !isCurrentReply(ticket, { seq: detailReqIdRef.current, project: projectKeyOf(stateRef.current.context) }) ||
+      stateRef.current.selectedTaskId !== taskId;
     const fail = (error: TasksError) => {
       const effect = failedReadEffect(error, { quiet, hasData: stateRef.current.detail?.id === taskId });
       if (effect.clearData) {
@@ -402,6 +410,25 @@ export function App() {
     }
   }, []);
 
+  /**
+   * Shows the open task's bound Instance in Mission Control's Fleet (`openFleetInstance`).
+   * Navigation only; sent only while the shown task still offers exactly that Instance, and a
+   * refusal (an older Conn, a stale Instance) is shown without opening anything else.
+   */
+  const openFleet = useCallback(async (instanceId: number) => {
+    const activeBridge = stateRef.current.bridge;
+    const taskId = stateRef.current.selectedTaskId;
+    if (!activeBridge || taskId === null) return;
+    const shown = stateRef.current.detail;
+    setActionNotice(null);
+    const outcome = await openTaskInFleet(
+      (action) => dispatchHostAction(activeBridge, { ...action }),
+      shown?.id === taskId ? shown : null,
+      instanceId,
+    );
+    if (!outcome.ok && stateRef.current.selectedTaskId === taskId) setActionNotice(outcome.message);
+  }, []);
+
   const buildTools = useCallback(
     (): WebMcpTool[] =>
       buildTasksTools({
@@ -462,6 +489,21 @@ export function App() {
       clearInterval(insightsPoll);
     };
   }, [bridge, loadInsights, loadTaskDetail, loadTasks]);
+
+  // A Project switch drops every read still in flight for the old Project and reads again.
+  const projectKey = projectKeyOf(context);
+  const shownProjectKey = useRef(projectKey);
+  useEffect(() => {
+    if (shownProjectKey.current === projectKey) return;
+    shownProjectKey.current = projectKey;
+    listReqIdRef.current += 1;
+    detailReqIdRef.current += 1;
+    setActionNotice(null);
+    if (!bridge) return;
+    void loadTasks(true);
+    const selected = stateRef.current.selectedTaskId;
+    if (selected !== null) void loadTaskDetail(selected, true);
+  }, [bridge, loadTaskDetail, loadTasks, projectKey]);
 
   useEffect(() => {
     if (bridge && selectedTaskId !== null) void loadTaskDetail(selectedTaskId, false);
@@ -528,6 +570,7 @@ export function App() {
         }
         onOpenPullRequest={(url) => void openPullRequest(url)}
         onOpenAgent={(open) => void openAgent(open)}
+        onOpenFleetInstance={(instanceId) => void openFleet(instanceId)}
         history={history}
         actions={{
           offered: detail?.id === navigation.taskId ? offeredActions(detail.hub) : [],

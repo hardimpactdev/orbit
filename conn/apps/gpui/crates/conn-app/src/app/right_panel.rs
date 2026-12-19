@@ -427,9 +427,12 @@ impl ConnApp {
             ProfilePanels::NotLoaded
         });
         self.panel_route_overrides.retain(|id, _| {
-            addons
-                .iter()
-                .any(|addon| &addon.manifest.id == id && !addon.bundled && !addon.synced)
+            addons.iter().any(|addon| {
+                &addon.manifest.id == id
+                    && !addon.bundled
+                    && !addon.synced
+                    && addon.placeholder.is_none()
+            })
         });
         crate::panels::addons::apply_route_overrides(&mut addons, &self.panel_route_overrides);
         let shared: std::sync::Arc<[_]> = addons.into();
@@ -474,6 +477,9 @@ impl ConnApp {
             return gpui_kit::Task::ready(Err(format!("Add-on panel '{id}' is not installed.")));
         };
         let id = addon.manifest.id.as_str();
+        if let Some(reason) = addon.unavailable_reason() {
+            return gpui_kit::Task::ready(Err(reason));
+        }
 
         let normalized = match next_url {
             None => None,
@@ -867,6 +873,7 @@ impl ConnApp {
             || self.image_viewer.is_some()
             || self.thread_menu.is_some()
             || self.sidebar_filter_menu_open
+            || self.project_icon_editor.is_some()
             || self.chat.read(cx).model_picker_open(cx)
     }
 

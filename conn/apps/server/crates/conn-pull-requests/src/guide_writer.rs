@@ -792,7 +792,7 @@ impl Panel {
             state_dir.join("statev2.sqlite"),
         ];
         let (detail, stored) = tokio::join!(
-            self.fresh_detail(&project, &client, &lookup),
+            self.fresh_detail(&client, &lookup),
             guides::load_with_app(
                 self.laravel_app.as_ref(),
                 paths,
@@ -819,7 +819,7 @@ impl Panel {
         // newer head's run.
         let (run_id, claimed, started) = {
             let _owner = self.guide_runs.ownership.lock().await;
-            let latest = self.fresh_detail(&project, &client, &lookup).await?;
+            let latest = self.fresh_detail(&client, &lookup).await?;
             if latest.get("headSha").and_then(Value::as_str) != Some(head.as_str()) {
                 return Err(operation_error(
                     "generateReviewGuide",

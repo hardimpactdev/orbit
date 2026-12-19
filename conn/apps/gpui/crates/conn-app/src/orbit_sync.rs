@@ -174,6 +174,16 @@ pub(crate) fn authorization_withdrawn(error: &ProfileError) -> bool {
     )
 }
 
+/// The Gateway a [`HubProjectSync`] reads and writes the Hub's Projects through.
+#[derive(Clone)]
+struct HubGateway(Arc<dyn conn_desktop::orbit::GatewayTransport>);
+
+impl std::fmt::Debug for HubGateway {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HubGateway").finish_non_exhaustive()
+    }
+}
+
 /// The Hub's projects, icons and thread filings (`GET /api/v1/project-sync`), as the sidebar
 /// and header read them. Wraps [`CachedProjectSync`], which applies only a whole valid snapshot
 /// and records it for the confirmed Hub and account, so a cold start shows that scope's cached
@@ -186,6 +196,8 @@ pub(crate) fn authorization_withdrawn(error: &ProfileError) -> bool {
 pub(crate) struct HubProjectSync {
     /// The reader for the current Hub identity, once one was started.
     reader: Option<CachedProjectSync>,
+    /// The Gateway the reader reads through; Project icon writes go through it too.
+    transport: Option<HubGateway>,
     /// The Orbit Node this reader reads for; a different Node is another Hub identity.
     identity: Option<i64>,
     /// The Hub and account the last profile fetch confirmed.
@@ -203,10 +215,12 @@ impl HubProjectSync {
     /// Gateway client cannot be built (or, in tests, none was installed).
     pub(crate) fn reader(&mut self) -> Option<ProjectSyncReader> {
         if self.reader.is_none() && !cfg!(test) {
-            let gateway = conn_desktop::orbit::OrbitGateway::new().ok()?;
+            let gateway: Arc<dyn conn_desktop::orbit::GatewayTransport> =
+                Arc::new(conn_desktop::orbit::OrbitGateway::new().ok()?);
             let cache = OrbitSessionStore::project_identity_cache_dir()
                 .map_or_else(ProjectIdentityCache::memory_only, ProjectIdentityCache::new);
-            self.reader = Some(CachedProjectSync::new(Arc::new(gateway), cache));
+            self.reader = Some(CachedProjectSync::new(Arc::clone(&gateway), cache));
+            self.transport = Some(HubGateway(gateway));
         }
         self.reader.clone().map(|sync| ProjectSyncReader {
             sync,
@@ -228,9 +242,30 @@ impl HubProjectSync {
         transport: Arc<dyn conn_desktop::orbit::GatewayTransport>,
         cache: ProjectIdentityCache,
     ) {
-        self.reader = Some(CachedProjectSync::new(transport, cache));
+        self.reader = Some(CachedProjectSync::new(Arc::clone(&transport), cache));
+        self.transport = Some(HubGateway(transport));
         self.confirmed = None;
         self.generation += 1;
+    }
+
+    /// The client a Project icon write goes through: the Gateway of the current Hub identity,
+    /// with the generation it was started under. `None` when no Gateway can be built.
+    pub(crate) fn icon_writer(
+        &mut self,
+    ) -> Option<(conn_desktop::orbit::OrbitProjectsClient, u64)> {
+        if self.transport.is_none() {
+            self.reader()?;
+        }
+        let transport = Arc::clone(&self.transport.as_ref()?.0);
+        Some((
+            conn_desktop::orbit::OrbitProjectsClient::new(transport),
+            self.generation,
+        ))
+    }
+
+    /// The generation answers are read under: bumped by every new Hub identity.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// The Orbit Node the profile fetch reported. A different one than the reader was read for
@@ -262,6 +297,7 @@ impl HubProjectSync {
         }
         if !cfg!(test) {
             self.reader = None;
+            self.transport = None;
         }
         self.confirmed = None;
         self.last_changes = None;
@@ -374,6 +410,7 @@ pub(crate) fn hub_filings_of(
         slug: project.slug.clone(),
         name: project.name.clone(),
         icon: project.icon.as_ref().and_then(hub_icon_of),
+        icon_revision: Some(project.icon_revision),
     });
     let filings = snapshot
         .filings

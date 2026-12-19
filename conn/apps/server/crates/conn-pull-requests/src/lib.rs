@@ -7,8 +7,11 @@ use conn_source_control::{
     cache::TtlCache,
     hosts::{DiscoveryContext, Endpoints, Environment},
     pull_requests::{
-        Client, Error, Lookup, actions, create, listing,
+        Client, Error, Lookup, actions, create,
+        diff::DiffRequest,
+        listing,
         normalize::{array, text},
+        revision::Revision,
         run_action,
     },
     registry,
@@ -136,46 +139,15 @@ struct ReadKey {
     repo: String,
     number: Option<u32>,
     input: String,
-    /// An unpinned diff's held `updatedAt`, so each PR revision has its own key.
+    /// An unpinned diff's `base...head` comparison, so a push to either side, the base
+    /// branch included, gets its own key and no stale entry can answer it.
     revision: Option<String>,
 }
 
-/// T3's `DETAIL_CACHE_CAPACITY`, which bounds `lastGoodSummary`.
-const READING_CAPACITY: usize = 128;
 /// T3's `DIFF_CACHE_CAPACITY`.
 const DIFF_CACHE_CAPACITY: usize = 128;
 /// T3's `DIFF_CACHE_PATCH_BUDGET_BYTES`, counted as UTF-16 bytes there.
 const DIFF_PATCH_BUDGET_BYTES: usize = 32 * 1024 * 1024;
-
-/// T3's `PullRequestReading`: the parts of a summary that `supersedesReading` compares.
-struct Reading {
-    merged: bool,
-    updated: String,
-    observed: u64,
-}
-impl Reading {
-    fn of(value: &Value, observed: u64) -> Option<Self> {
-        Some(Self {
-            merged: value.get("state").and_then(Value::as_str) == Some("merged"),
-            updated: value.get("updatedAt")?.as_str()?.to_owned(),
-            observed,
-        })
-    }
-    /// `supersedesReading`: a merged PR stays merged, then the newer `updatedAt` wins, then
-    /// the later observation.
-    fn supersedes(&self, current: Option<&Self>) -> bool {
-        let Some(current) = current else {
-            return true;
-        };
-        if current.merged && !self.merged {
-            return false;
-        }
-        if self.updated != current.updated {
-            return self.updated > current.updated;
-        }
-        self.observed >= current.observed
-    }
-}
 
 /// T3's diff cache weighs an entry by its patch's UTF-16 bytes. Twice the UTF-8 length is
 /// the same for ASCII patches and never less otherwise.
@@ -209,8 +181,6 @@ pub struct Panel {
     child_env: Vec<(&'static str, std::ffi::OsString)>,
     credentials: Mutex<VecDeque<(Client, u64)>>,
     next_scope: AtomicU64,
-    /// T3's `lastGoodSummary` for each credential's PRs, least recently recorded first.
-    readings: Mutex<VecDeque<(ReadKey, Reading)>>,
     refreshes: watch::Sender<u64>,
     linked: watch::Sender<u64>,
     monitor: OnceCell<tokio::task::JoinHandle<()>>,
@@ -324,7 +294,6 @@ impl Panel {
             child_env: Vec::new(),
             credentials: Mutex::new(VecDeque::new()),
             next_scope: AtomicU64::new(1),
-            readings: Mutex::new(VecDeque::new()),
             refreshes: watch::channel(0).0,
             linked: watch::channel(0).0,
             monitor: OnceCell::new(),
@@ -358,7 +327,6 @@ impl Panel {
             child_env,
             credentials: Mutex::new(VecDeque::new()),
             next_scope: AtomicU64::new(1),
-            readings: Mutex::new(VecDeque::new()),
             refreshes: watch::channel(0).0,
             linked: watch::channel(0).0,
             monitor: OnceCell::new(),
@@ -1176,7 +1144,7 @@ impl Panel {
         } else {
             Value::Null
         };
-        let detail = self.fresh_detail(&project, &client, &lookup).await?;
+        let detail = self.fresh_detail(&client, &lookup).await?;
         Ok(json!({"guide":guide,"run":run,"currentHeadSha":detail.get("headSha")}))
     }
     async fn report_state(&self, input: &Value) -> Result<Value, Failure> {
@@ -1293,55 +1261,12 @@ impl Panel {
             ..ReadKey::default()
         }
     }
-    /// T3's `lastGoodSummary.record` behind `shouldReplaceHeldSummary`: a reading that
-    /// supersedes the held one becomes the most recent entry. A late, older reading is
-    /// dropped while the newer one is held; once that PR has been evicted, it is recorded.
-    fn record_reading(&self, pull_request: ReadKey, value: &Value, observed: u64) {
-        let Some(next) = Reading::of(value, observed) else {
-            return;
-        };
-        let mut held = self.readings.lock().unwrap_or_else(PoisonError::into_inner);
-        let current = held.iter().position(|(key, _)| *key == pull_request);
-        let previous = current.and_then(|index| held.get(index));
-        if !next.supersedes(previous.map(|(_, reading)| reading)) {
-            return;
-        }
-        if let Some(index) = current {
-            held.remove(index);
-        }
-        if held.len() >= READING_CAPACITY {
-            held.pop_front();
-        }
-        held.push_back((pull_request, next));
-    }
-    /// An uncached host detail read that still records the reading it saw, as T3 routes
-    /// the guide's reads through PR detail.
-    async fn fresh_detail(
-        &self,
-        project: &Project,
-        client: &Client,
-        lookup: &Lookup,
-    ) -> Result<Value, Failure> {
-        let observed = conn_support::time::now_ms();
-        let detail = client
+    /// An uncached host detail read, as T3 routes the guide's reads through PR detail.
+    async fn fresh_detail(&self, client: &Client, lookup: &Lookup) -> Result<Value, Failure> {
+        client
             .detail(lookup)
             .await
-            .map_err(|error| host_error(&error, "detail"))?;
-        self.record_reading(
-            self.pull_request_key(client, project, lookup),
-            &detail,
-            observed,
-        );
-        Ok(detail)
-    }
-    /// `lastGoodSummary.peek(...)?.updatedAt`.
-    fn held_update(&self, pull_request: &ReadKey) -> Option<String> {
-        self.readings
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .find(|(key, _)| key == pull_request)
-            .map(|(_, reading)| reading.updated.clone())
+            .map_err(|error| host_error(&error, "detail"))
     }
     fn forget_reads(&self) {
         self.cache.invalidate_all();
@@ -1351,9 +1276,7 @@ impl Panel {
         let (project, client, lookup) = self.reference_client(method, input).await?;
         let pull_request = self.pull_request_key(&client, &project, &lookup);
         if method == "diff" {
-            return self
-                .read_diff(input, pull_request, &project, &client, &lookup)
-                .await;
+            return self.read_diff(input, pull_request, &client, &lookup).await;
         }
         // T3 reads unpinned contents uncached, so expansion matches the head the diff shows.
         if method == "diffFileContents" && input.get("commit").is_none_or(Value::is_null) {
@@ -1383,25 +1306,41 @@ impl Panel {
             )
             .await
     }
-    /// T3's `readDiff`: the branch diff is keyed on the held summary's `updatedAt`, so it
-    /// moves on with each push; a pinned commit's diff never changes and keeps its key.
+    /// The diff cache, keyed by immutable identity: a named commit, or the `base...head`
+    /// pair the pull request compares now. That pair is read first and checked against the
+    /// cursor's and the caller's, so a cache hit never answers a changed comparison; a miss
+    /// reads the page and confirms the pair again (`Client::diff_at`).
     async fn read_diff(
         &self,
         input: &Value,
         pull_request: ReadKey,
-        project: &Project,
         client: &Client,
         lookup: &Lookup,
     ) -> Result<Value, Failure> {
-        let pinned = input.get("commit").is_some_and(|commit| !commit.is_null());
+        let request = DiffRequest::of(input).map_err(|error| host_error(&error, "diff"))?;
+        let revision = match request.commit {
+            Some(_) => None,
+            None => {
+                let revision = client
+                    .revision(lookup)
+                    .await
+                    .map_err(|error| host_error(&error, "diff"))?;
+                revision
+                    .require(request.pin.as_ref())
+                    .map_err(|error| host_error(&error, "diff"))?;
+                Some(revision)
+            }
+        };
+        // The pair is in the key already, so a caller that names it shares the entry.
+        let mut keyed = input.clone();
+        if let Some(fields) = keyed.as_object_mut() {
+            fields.remove("baseSha");
+            fields.remove("headSha");
+        }
         let key = ReadKey {
             method: "diff".into(),
-            input: input.to_string(),
-            revision: if pinned {
-                None
-            } else {
-                self.held_update(&pull_request)
-            },
+            input: keyed.to_string(),
+            revision: revision.as_ref().map(Revision::key),
             ..pull_request
         };
         let read = self
@@ -1409,10 +1348,15 @@ impl Panel {
             .get_with(
                 key,
                 |result| match result {
-                    Ok(_) => Duration::from_secs(if pinned { 600 } else { 60 }),
+                    Ok(_) => Duration::from_secs(600),
                     Err(_) => Duration::ZERO,
                 },
-                || self.load_read("diff", input, project, client, lookup),
+                || async {
+                    client
+                        .diff_at(lookup, &request, revision.as_ref())
+                        .await
+                        .map_err(|error| host_error(&error, "diff"))
+                },
             )
             .await;
         self.diffs
@@ -1453,13 +1397,6 @@ impl Panel {
         if method == "checks" {
             return Ok(
                 json!({"state":value.get("state"),"checks":value.get("checks"),"observedAt":observed}),
-            );
-        }
-        if matches!(method, "summary" | "detail") {
-            self.record_reading(
-                self.pull_request_key(client, project, lookup),
-                &value,
-                observed,
             );
         }
         if matches!(method, "summary" | "preview" | "detail") {
