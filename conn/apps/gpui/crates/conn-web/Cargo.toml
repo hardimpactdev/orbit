@@ -56,6 +56,9 @@ name = "cef_profile_isolation"
 [[example]]
 name = "cef_load_errors"
 
+[[example]]
+name = "cef_hidden"
+
 [[test]]
 name = "early_malloc_zone"
 harness = false

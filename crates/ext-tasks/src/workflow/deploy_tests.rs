@@ -509,6 +509,106 @@ async fn only_a_full_merge_commit_into_the_default_branch_is_recorded(_app: Appl
     .await;
 }
 
+async fn external_commit(task: i64) -> bool {
+    tasks_store::sql("SELECT external_commit = 1 FROM tasks WHERE id = ?1")
+        .unwrap()
+        .bind(task)
+        .scalar::<bool>()
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// A backlog task of Project 1 that published pull request `number` at [`HEAD`], so its merge only records.
+async fn backlog_publication(number: u64) -> i64 {
+    let id = merged_task(None).await;
+    tasks_store::sql(
+        "UPDATE tasks SET status = 'backlog', merged_at = NULL, ended_at = NULL WHERE id = ?1",
+    )
+    .unwrap()
+    .bind(id)
+    .statement()
+    .await
+    .unwrap();
+    tasks_store::sql(
+        "INSERT INTO task_publications (task_id, pull_request, published_at) VALUES (?1, ?2, ?3)",
+    )
+    .unwrap()
+    .bind(id)
+    .bind(
+        json!({"number": number, "url": "https://github.com/acme/shop/pull/1", "commit": HEAD})
+            .to_string(),
+    )
+    .bind(tasks_store::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+    id
+}
+
+async fn merge_at(number: u64, head: Option<&str>) {
+    crate::merged::PullRequests
+        .merged(
+            1,
+            number,
+            Some("main".to_owned()),
+            head.map(commit),
+            None,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+}
+
+#[laravel::test(app = app)]
+async fn a_merged_head_orbit_never_produced_records_an_outside_commit(_app: Application) {
+    fake("awake").await;
+    let (published, delivered, pushed, unknown) = (
+        backlog_publication(1).await,
+        backlog_publication(2).await,
+        backlog_publication(3).await,
+        backlog_publication(4).await,
+    );
+    // An agent delivered `LATER` on the second task: Orbit produced it too.
+    tasks_store::sql(
+        "INSERT INTO task_agents (task_id, scope_id, role, scope, provider, model, effort, state, created_at)
+         VALUES (?1, ?1, 'implementer', 'per_task_group', 'codex', 'm', 'high', 'done', ?2)",
+    )
+    .unwrap()
+    .bind(delivered)
+    .bind(tasks_store::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+    tasks_store::sql(
+        "INSERT INTO task_handoffs (task_id, work_id, agent_id, run_id, kind, commit_sha, receipt, created_at)
+         SELECT ?1, ?1, id, 'run', 'delivery', ?2, '{}', ?3 FROM task_agents WHERE task_id = ?1",
+    )
+    .unwrap()
+    .bind(delivered)
+    .bind(LATER)
+    .bind(tasks_store::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+
+    merge_at(1, Some(HEAD)).await;
+    merge_at(2, Some(LATER)).await;
+    // A head no publication, delivery or conflict round recorded: someone pushed to the branch.
+    merge_at(3, Some(BASELINE)).await;
+    // A delivery without its head says nothing about who pushed it.
+    merge_at(4, None).await;
+    for (task, outside) in [
+        (published, false),
+        (delivered, false),
+        (pushed, true),
+        (unknown, false),
+    ] {
+        assert!(tasks::find(task).await.unwrap().merged_at.is_some());
+        assert_eq!(external_commit(task).await, outside, "task {task}");
+    }
+}
+
 #[laravel::test(app = app)]
 async fn a_merge_webhook_after_its_release_settled_is_verified(_app: Application) {
     let fake = fake("awake").await;

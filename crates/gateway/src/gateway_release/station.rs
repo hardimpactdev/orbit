@@ -16,7 +16,7 @@
 //!   dispatch time; raw SigV4 query signatures are NEVER persisted to SQLite (`operations`,
 //!   `operation_steps`, `activities`) or emitted in logs.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, Read as _};
 use std::path::{Component, Path, PathBuf};
@@ -26,6 +26,7 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use chrono::{DateTime, TimeDelta, Utc};
+use orbit_gateway_core::converge::{StationRollout, station_rollout};
 use orbit_gateway_core::db::{self, Status, activities::NewActivity};
 #[cfg(test)]
 use orbit_gateway_core::locks::ResourceKind;
@@ -70,6 +71,9 @@ const BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
 const BUSY_RETRY_DELAY: Duration = Duration::from_secs(30);
 /// Retry delay after a transient GitHub or S3 error.
 const SOURCE_ERROR_RETRY_DELAY: Duration = Duration::from_secs(60);
+/// Delay before re-reading a node whose Station rollout waits on the Technician: a deferred Conn
+/// Server, or a fresh report that cannot show the Station.
+const OBSERVE_RETRY_DELAY: Duration = Duration::from_secs(60);
 
 /// Process-local single-flight coordinator for background Linux Station sync & rollout.
 ///
@@ -766,11 +770,34 @@ pub(crate) struct ReconcileReport {
     pub skipped_busy: Vec<String>,
     pub skipped_offline: Vec<String>,
     pub skipped_backoff: Vec<String>,
+    /// Nodes whose host runs the active Station while a running Instance's Conn Server still
+    /// waits for an idle restart onto it.
+    pub deferred: Vec<String>,
+    /// Nodes whose fresh report cannot show the Station (an unreadable install or an unknown state).
+    pub skipped_unknown: Vec<String>,
+    /// Where each eligible `app-dev` node stands against the active Station this pass.
+    pub states: BTreeMap<String, StationRollout>,
     pub retry_after: Option<Duration>,
     pub errors: Vec<String>,
     /// The active release was not promoted because a selected or carried-forward retained
     /// artifact is not fetchable from S3.
     pub promotion_refused: bool,
+}
+
+impl ReconcileReport {
+    /// Whether the active Station has reached every eligible `app-dev` node: each is verified
+    /// current, with no running Instance deferred on an older Station. A matching host digest alone
+    /// never completes the rollout.
+    pub fn complete(&self) -> bool {
+        self.active_commit.is_some()
+            && !self.promotion_refused
+            && self.states.values().all(|s| *s == StationRollout::Current)
+    }
+
+    /// How many eligible nodes are in `state`.
+    fn count(&self, state: StationRollout) -> usize {
+        self.states.values().filter(|s| **s == state).count()
+    }
 }
 
 fn current_time(fixed_now: Option<DateTime<Utc>>) -> DateTime<Utc> {
@@ -854,7 +881,11 @@ async fn reconcile_once(
             errors = ?report.errors,
             "linux station sync completed with non-fatal warnings"
         );
-    } else if report.mirrored_commit.is_some() || !report.admitted_operations.is_empty() {
+    } else if report.mirrored_commit.is_some()
+        || !report.admitted_operations.is_empty()
+        || !report.deferred.is_empty()
+        || !report.skipped_unknown.is_empty()
+    {
         tracing::info!(
             active_commit = ?report.active_commit,
             mirrored_commit = ?report.mirrored_commit,
@@ -862,6 +893,13 @@ async fn reconcile_once(
             skipped_converged = report.skipped_converged.len(),
             skipped_busy = report.skipped_busy.len(),
             skipped_offline = report.skipped_offline.len(),
+            current = report.count(StationRollout::Current),
+            deferred = report.count(StationRollout::Deferred),
+            missing = report.count(StationRollout::Missing),
+            outdated = report.count(StationRollout::Outdated),
+            failed = report.count(StationRollout::Failed),
+            unknown = report.count(StationRollout::Unknown),
+            rollout_complete = report.complete(),
             "linux station sync completed"
         );
     }
@@ -1178,17 +1216,39 @@ where
         let observed = gateway
             .node_states
             .fresh(&node.name, current_time(fixed_now));
-        if observed
-            .as_ref()
-            .and_then(|s| s.station.as_deref())
-            .is_some_and(|digest| digest == target_digest)
-        {
-            backoff
-                .lock()
-                .expect("station backoff lock")
-                .clear_node(&node.name);
-            report.skipped_converged.push(node.name);
-            continue;
+        let station = station_rollout(&target_digest, observed.as_ref());
+        report.states.insert(node.name.clone(), station);
+        match station {
+            StationRollout::Current => {
+                backoff
+                    .lock()
+                    .expect("station backoff lock")
+                    .clear_node(&node.name);
+                report.skipped_converged.push(node.name);
+                continue;
+            }
+            // The host runs the active Station; the Technician restarts each busy or unprobed
+            // Conn Server on its own idle sweep, never on a converge, so Hub only watches.
+            StationRollout::Deferred => {
+                backoff
+                    .lock()
+                    .expect("station backoff lock")
+                    .clear_node(&node.name);
+                report.deferred.push(node.name);
+                merge_retry(&mut report.retry_after, OBSERVE_RETRY_DELAY);
+                continue;
+            }
+            // A fresh report that cannot show the Station gives a converge nothing to compare;
+            // without a fresh report the converge below refreshes it, as before.
+            StationRollout::Unknown if observed.is_some() => {
+                report.skipped_unknown.push(node.name);
+                merge_retry(&mut report.retry_after, OBSERVE_RETRY_DELAY);
+                continue;
+            }
+            StationRollout::Unknown
+            | StationRollout::Missing
+            | StationRollout::Outdated
+            | StationRollout::Failed => {}
         }
 
         if !gateway.presence.is_online(&node.name) {
@@ -1220,16 +1280,17 @@ where
                     continue;
                 }
                 Ok(Some(op)) => {
-                    // Operation finished, yet `observed.station` still does not match
-                    // `target_digest` (either the converge failed, or an older pre-PR-#363 agent
-                    // succeeded while ignoring `params.station`). Apply exponential backoff so Hub
-                    // never spin-loops converging the node.
+                    // Operation finished, yet the node is still missing, outdated or failed
+                    // against `target_digest` (the converge or an Instance restart failed, or an
+                    // older pre-PR-#363 agent succeeded while ignoring `params.station`). Apply
+                    // exponential backoff so Hub never spin-loops converging the node.
                     if op.status == Status::Succeeded {
                         tracing::debug!(
                             node = %node.name,
                             operation_id = %op.id,
                             commit = %identity.commit,
-                            "station converge succeeded without advancing NodeState.station; applying backoff"
+                            station = station.as_str(),
+                            "station converge succeeded without making the node's Station current; applying backoff"
                         );
                     }
                     let delay = backoff
@@ -1440,6 +1501,9 @@ mod tests {
     };
     use orbit_proto::action;
     use orbit_proto::state::{NodeState, RoleState};
+    use orbit_proto::station::{
+        InstanceStation, InstanceStationState, StationInstall, StationObservation,
+    };
     use serde_json::json;
     use sha2::{Digest as _, Sha256};
 
@@ -1559,6 +1623,16 @@ mod tests {
         station_digest: Option<String>,
         now: DateTime<Utc>,
     ) {
+        record_node_observation(state, node, station_digest, None, now);
+    }
+
+    fn record_node_observation(
+        state: &crate::api::tests::TestState,
+        node: &str,
+        station_digest: Option<String>,
+        station_observation: Option<StationObservation>,
+        now: DateTime<Utc>,
+    ) {
         state.node_states.record(
             NodeState {
                 apt_auto_upgrades_disabled: None,
@@ -1590,6 +1664,7 @@ mod tests {
                 pki: None,
                 runtimes: None,
                 station: station_digest,
+                station_observation,
                 bridge_address: None,
                 apt_repositories: Default::default(),
                 firewall: Some(orbit_proto::firewall::FirewallState {
@@ -2131,6 +2206,337 @@ mod tests {
         .await;
         assert_eq!(r4.admitted_operations.len(), 1);
         let _ = finished(&state, &r4.admitted_operations[0].1.to_string()).await;
+    }
+
+    fn observation(
+        install: StationInstall,
+        active: &str,
+        instances: &[(u64, InstanceStationState, &str)],
+    ) -> StationObservation {
+        StationObservation {
+            install,
+            active: Some(active.to_owned()),
+            instances: instances
+                .iter()
+                .map(|(id, state, target)| {
+                    (
+                        *id,
+                        InstanceStation {
+                            state: *state,
+                            target: Some((*target).to_owned()),
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// Runs one rollout pass at `at` against the already active publication, with no discovery.
+    async fn rollout_pass(
+        state: &crate::api::tests::TestState,
+        backoff: &Mutex<RolloutBackoff>,
+        at: DateTime<Utc>,
+    ) -> ReconcileReport {
+        reconcile_with(
+            state,
+            backoff,
+            Some(at),
+            async |_| Ok(None),
+            async |_, _| unreachable!(),
+            |_| async { unreachable!() },
+            async |_| Ok(()),
+            async |_| Ok(true),
+        )
+        .await
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn rollout_separates_station_states_and_never_completes_while_instances_are_deferred(
+        app: Application,
+    ) {
+        use orbit_gateway_core::converge::StationRollout as R;
+
+        let state = test_state(&app).await;
+        let now = Utc::now();
+        let commit = commit_sha(0xa1);
+        seed_s3_storage_config("https://s3.nl-ams1.upcloudobjects.com").await;
+        let active = seed_station_publication(&commit, '1', 2048, now).await;
+        let target = active.station_identity().unwrap().digest();
+        let release = active.archive_sha256.clone();
+        let older = "9".repeat(64);
+        let older_digest = StationIdentity {
+            commit: commit_sha(0xb2),
+            sha256: older.clone(),
+            bytes: 2048,
+        }
+        .digest();
+
+        let nodes = [
+            "dev-current",
+            "dev-legacy",
+            "dev-deferred",
+            "dev-probe",
+            "dev-unavailable",
+            "dev-missing",
+            "dev-outdated",
+            "dev-mismatched",
+            "dev-failed",
+            "dev-stale",
+        ];
+        for node in nodes {
+            insert_node_with_roles(node, "linux", &[("app-dev", "active")]).await;
+        }
+        // Only the nodes Hub must not converge are online, so no converge is admitted.
+        for node in [
+            "dev-current",
+            "dev-legacy",
+            "dev-deferred",
+            "dev-probe",
+            "dev-unavailable",
+        ] {
+            crate::presence::test_seen(node, "0.1.0", now)
+                .await
+                .unwrap();
+        }
+        let current = |instances: &[(u64, InstanceStationState, &str)]| {
+            Some(observation(StationInstall::Current, &release, instances))
+        };
+        record_node_observation(
+            &state,
+            "dev-current",
+            Some(target.clone()),
+            current(&[(1, InstanceStationState::Current, &release)]),
+            now,
+        );
+        // An older Technician: no observation, judged by its verified digest alone.
+        record_node_state(&state, "dev-legacy", Some(target.clone()), now);
+        // Mixed: the host digest matches, one Instance is current and another still busy.
+        record_node_observation(
+            &state,
+            "dev-deferred",
+            Some(target.clone()),
+            current(&[
+                (1, InstanceStationState::Current, &release),
+                (2, InstanceStationState::DeferredBusy, &release),
+            ]),
+            now,
+        );
+        record_node_observation(
+            &state,
+            "dev-probe",
+            Some(target.clone()),
+            current(&[(3, InstanceStationState::DeferredProbeFailed, &release)]),
+            now,
+        );
+        record_node_observation(
+            &state,
+            "dev-unavailable",
+            Some(target.clone()),
+            Some(observation(StationInstall::Unavailable, &release, &[])),
+            now,
+        );
+        record_node_observation(
+            &state,
+            "dev-missing",
+            None,
+            Some(StationObservation {
+                install: StationInstall::Missing,
+                active: None,
+                instances: BTreeMap::new(),
+            }),
+            now,
+        );
+        // Desired/actual mismatch: the node verified and runs an older Station.
+        record_node_observation(
+            &state,
+            "dev-outdated",
+            Some(older_digest),
+            Some(observation(StationInstall::Current, &older, &[])),
+            now,
+        );
+        // The verified digest matches, but the host actually runs another release.
+        record_node_observation(
+            &state,
+            "dev-mismatched",
+            Some(target.clone()),
+            Some(observation(StationInstall::Mismatched, &older, &[])),
+            now,
+        );
+        // The idle restart onto the active Station failed.
+        record_node_observation(
+            &state,
+            "dev-failed",
+            Some(target.clone()),
+            current(&[(4, InstanceStationState::Failed, &release)]),
+            now,
+        );
+        // A matching digest reported too long ago proves nothing.
+        record_node_observation(
+            &state,
+            "dev-stale",
+            Some(target.clone()),
+            current(&[]),
+            now - TimeDelta::seconds(orbit_proto::state::STATE_FRESH_SECS + 1),
+        );
+
+        let backoff = Mutex::new(RolloutBackoff::default());
+        let r1 = rollout_pass(&state, &backoff, now).await;
+        assert!(r1.errors.is_empty(), "{:?}", r1.errors);
+        assert!(r1.admitted_operations.is_empty());
+        let expected = BTreeMap::from([
+            ("dev-current".to_owned(), R::Current),
+            ("dev-legacy".to_owned(), R::Current),
+            ("dev-deferred".to_owned(), R::Deferred),
+            ("dev-probe".to_owned(), R::Deferred),
+            ("dev-unavailable".to_owned(), R::Unknown),
+            ("dev-missing".to_owned(), R::Missing),
+            ("dev-outdated".to_owned(), R::Outdated),
+            ("dev-mismatched".to_owned(), R::Outdated),
+            ("dev-failed".to_owned(), R::Failed),
+            ("dev-stale".to_owned(), R::Unknown),
+        ]);
+        assert_eq!(r1.states, expected);
+        // Nodes are visited in name order.
+        assert_eq!(r1.skipped_converged, vec!["dev-current", "dev-legacy"]);
+        assert_eq!(r1.deferred, vec!["dev-deferred", "dev-probe"]);
+        assert_eq!(r1.skipped_unknown, vec!["dev-unavailable"]);
+        // Missing, outdated, failed and stale nodes still want a converge; they are offline here.
+        assert_eq!(
+            r1.skipped_offline,
+            vec![
+                "dev-failed",
+                "dev-mismatched",
+                "dev-missing",
+                "dev-outdated",
+                "dev-stale"
+            ]
+        );
+        assert_eq!(r1.retry_after, Some(OBSERVE_RETRY_DELAY));
+        assert!(!r1.complete());
+
+        // Only deferred Instances remain: the host digest matches everywhere, yet the rollout is
+        // not complete until each deferred Conn Server restarts.
+        for node in [
+            "dev-unavailable",
+            "dev-missing",
+            "dev-outdated",
+            "dev-mismatched",
+            "dev-failed",
+            "dev-stale",
+        ] {
+            record_node_state(&state, node, Some(target.clone()), now);
+        }
+        let r2 = rollout_pass(&state, &backoff, now).await;
+        assert!(
+            r2.states
+                .values()
+                .all(|s| matches!(s, R::Current | R::Deferred))
+        );
+        assert_eq!(r2.deferred, vec!["dev-deferred", "dev-probe"]);
+        assert!(!r2.complete());
+
+        // Deferred recovery: the Technician's idle sweep restarts both Conn Servers.
+        record_node_observation(
+            &state,
+            "dev-deferred",
+            Some(target.clone()),
+            current(&[
+                (1, InstanceStationState::Current, &release),
+                (2, InstanceStationState::Current, &release),
+            ]),
+            now,
+        );
+        record_node_observation(&state, "dev-probe", Some(target.clone()), current(&[]), now);
+        let r3 = rollout_pass(&state, &backoff, now).await;
+        assert!(r3.deferred.is_empty());
+        assert_eq!(r3.retry_after, None);
+        assert_eq!(r3.skipped_converged.len(), nodes.len());
+        assert!(r3.complete());
+    }
+
+    /// A Technician whose converge installs the pinned Station but whose idle restart of
+    /// Instance 5's Conn Server keeps failing.
+    fn with_failed_restart_station_agent() -> Application {
+        crate::app::testing_with(|state| {
+            let agent = crate::bus::fake::Agent::new(|kind, params| match kind {
+                action::NODE_CONVERGE => {
+                    let identity = params
+                        .get("station")
+                        .and_then(|v| serde_json::from_value::<StationPin>(v.clone()).ok())
+                        .map(|pin| pin.identity)
+                        .expect("station pin");
+                    Ok(json!({
+                        "roles": {"app-dev": {"status": "converged"}},
+                        "state": {
+                            "node": "dev-restart",
+                            "observed_at": Utc::now(),
+                            "roles": {"app-dev": {"planned": "p", "applied": "p", "drift": []}},
+                            "tools": {},
+                            "settings": "s",
+                            "role_settings": orbit_proto::RoleSettings::default().digest(),
+                            "station": identity.digest(),
+                            "station_observation": {
+                                "install": "current",
+                                "active": identity.sha256,
+                                "instances": {"5": {"state": "failed", "target": identity.sha256}},
+                            },
+                        }
+                    }))
+                }
+                action::ROUTE_CADDY_CONVERGE => Ok(json!({"applied": true})),
+                other => panic!("unexpected action {other}"),
+            });
+            state.bus = Arc::new(
+                crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+            );
+        })
+    }
+
+    #[laravel::test(app = with_failed_restart_station_agent)]
+    async fn rollout_backs_off_a_node_whose_instance_restart_keeps_failing(app: Application) {
+        let state = test_state(&app).await;
+        let agent = state.bus.agent().expect("fake agent");
+        let now = Utc::now();
+        let commit = commit_sha(0xc3);
+        seed_s3_storage_config("https://s3.nl-ams1.upcloudobjects.com").await;
+        let active = seed_station_publication(&commit, '3', 2048, now).await;
+        let target = active.station_identity().unwrap().digest();
+        let release = active.archive_sha256.clone();
+        insert_node_with_roles("dev-restart", "linux", &[("app-dev", "active")]).await;
+        db::record_seal_key("dev-restart", &agent.seal_key("dev-restart"))
+            .await
+            .unwrap();
+        crate::presence::test_seen("dev-restart", "0.1.0", now)
+            .await
+            .unwrap();
+        // The host digest matches, but the idle restart of Instance 5 failed.
+        record_node_observation(
+            &state,
+            "dev-restart",
+            Some(target),
+            Some(observation(
+                StationInstall::Current,
+                &release,
+                &[(5, InstanceStationState::Failed, &release)],
+            )),
+            now,
+        );
+
+        let backoff = Mutex::new(RolloutBackoff::default());
+        let r1 = rollout_pass(&state, &backoff, now).await;
+        assert_eq!(
+            r1.states["dev-restart"],
+            orbit_gateway_core::converge::StationRollout::Failed
+        );
+        assert_eq!(r1.admitted_operations.len(), 1, "{:?}", r1.errors);
+        let _ = finished(&state, &r1.admitted_operations[0].1.to_string()).await;
+
+        // The converge finished, yet the Instance still reports the failed restart: back off.
+        let r2 = rollout_pass(&state, &backoff, now + TimeDelta::seconds(5)).await;
+        assert!(r2.admitted_operations.is_empty());
+        assert_eq!(r2.skipped_backoff, vec!["dev-restart"]);
+        assert_eq!(r2.retry_after, Some(BACKOFF_INITIAL));
+        assert!(!r2.complete());
     }
 
     fn seed_station_publication(

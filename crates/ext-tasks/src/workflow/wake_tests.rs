@@ -48,7 +48,7 @@ pub(super) struct CheckCall {
 
 /// A Host whose one task instance sleeps or is awake. Each step that needs the task instance refuses while it sleeps.
 #[derive(Default)]
-pub(super) struct Fake {
+pub(crate) struct Fake {
     pub(super) power: Mutex<&'static str>,
     /// An `instance.sleep` still runs: the power reads awake until it ends, and nothing reaches the task instance.
     sleeping: Mutex<bool>,

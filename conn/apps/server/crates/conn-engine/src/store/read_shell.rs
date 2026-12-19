@@ -112,7 +112,9 @@ impl StoreRead<'_> {
 
     /// What worktree cleanup weighs (T3 `storageCleanup.ts`): the shells of live and archived
     /// threads, and deleted threads that had a worktree and a branch, each
-    /// with its project's root as `workspaceRoot`.
+    /// with its project's root as `workspaceRoot`, or `null` when this server has no row for
+    /// its project. Such a thread stays in the list, so cleanup keeps its worktree and says
+    /// why, instead of never seeing it.
     pub(crate) fn cleanup_threads(&self) -> StoreResult<(Vec<Value>, Vec<Value>)> {
         let mut stmt = self
             .conn
@@ -128,21 +130,21 @@ impl StoreRead<'_> {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT p.workspace_root, t.thread FROM threads t JOIN projects p ON p.id = t.project_id
+                "SELECT p.workspace_root, t.thread FROM threads t LEFT JOIN projects p ON p.id = t.project_id
                  WHERE t.deleted = 1 AND json_extract(t.thread, '$.worktreePath') IS NOT NULL
                    AND json_extract(t.thread, '$.branch') IS NOT NULL ORDER BY t.rowid",
             )
             .map_err(err)?;
         let deleted = keyed_rows(
             stmt.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(err)?,
         )?
         .into_iter()
         .map(|(root, thread)| {
             let mut thread = cleanup_fields(thread);
-            thread["workspaceRoot"] = Value::String(root);
+            thread["workspaceRoot"] = root.map_or(Value::Null, Value::String);
             thread
         })
         .collect();
