@@ -539,21 +539,15 @@ export async function hubShowPullRequestView<T = unknown>(
   bridge: ConnPanelBridgeConfig,
   projectSlug: string,
   number: number,
-  view: "detail" | "activity" | "diff" | "file_contents",
+  view: "detail" | "activity" | "diff",
   query?: {
     commit?: string | null;
     cursor?: string | null;
-    old_path?: string | null;
-    new_path?: string | null;
-    change_type?: string | null;
   },
 ): Promise<HubPullRequestViewResponse<T>> {
   const qs = new URLSearchParams({ view });
   if (query?.commit) qs.set("commit", query.commit);
   if (query?.cursor) qs.set("cursor", query.cursor);
-  if (query?.old_path) qs.set("old_path", query.old_path);
-  if (query?.new_path) qs.set("new_path", query.new_path);
-  if (query?.change_type) qs.set("change_type", query.change_type);
   return orbitGatewayRequest<HubPullRequestViewResponse<T>>(
     bridge,
     "GET",
@@ -577,7 +571,8 @@ export async function hubPullRequestWrite<T = unknown>(
   bridge: ConnPanelBridgeConfig,
   projectSlug: string,
   number: number,
-  endpoint: "actions" | "comment" | "review" | "reply" | "resolution" | "reaction" | "edit",
+  // Review replies, resolutions and verdicts are written from Conn's native Code view, not here.
+  endpoint: "actions" | "comment" | "reaction" | "edit",
   payload: Record<string, unknown>,
 ): Promise<T> {
   return orbitGatewayRequest<T>(

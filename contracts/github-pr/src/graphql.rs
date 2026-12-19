@@ -196,6 +196,7 @@ pub mod installation {
       headRefName
       headRefOid
       baseRefName
+      baseRefOid
       createdAt
       updatedAt
       closedAt

@@ -10,7 +10,8 @@ pub mod protocol;
 
 pub use client::{
     CLOSE_HELPER_GONE, CLOSE_REVOKED, SCREEN_STATUS_TIMEOUT, ScreenClientError, ScreenClientEvent,
-    ScreenCloseReason, ScreenCommandSender, ScreenSendError, ScreenSession, ScreenStatusResponse,
-    connect_screen, decode_ws_message, fetch_screen_status, screen_ws_url,
+    ScreenCloseReason, ScreenCommandSender, ScreenProbeOutcome, ScreenProbeRejection,
+    ScreenSendError, ScreenSession, ScreenStatusResponse, connect_screen, decode_ws_message,
+    fetch_screen_status, screen_ws_url,
 };
 pub use protocol::*;

@@ -1,21 +1,23 @@
-import { type CSSProperties, Fragment, useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Counts } from "@/components/Counts";
 import { LoadingRow } from "@/components/EmptyState";
 import { Icon, Tool } from "@/components/Icon";
 import { ReviewThreadBody } from "@/components/ReviewThread";
-import type { CodeFileEntry, DiffHunk, ParsedDiffFile } from "@/lib/diff";
-import { highlightLanguage, highlightLine } from "@/lib/highlight";
+import type { CodeFileEntry } from "@/lib/diff";
 import type {
   IssueReactionContent,
+  PullRequestDiffSide,
   PullRequestFileViewedState,
   PullRequestReviewThread,
+  ReviewDiffChangeType,
 } from "@/types";
 
-export interface FileDiffState {
-  status: "idle" | "loading" | "loaded" | "error";
-  diff?: ParsedDiffFile;
-  fullContentsLoaded?: boolean;
-  error?: string;
+/** Where in a changed file to open native Code, and the panel's scroll offset to return to. */
+export interface CodeOpenRequest {
+  file: CodeFileEntry;
+  line: number | null;
+  side: PullRequestDiffSide | null;
+  scrollTop: number | null;
 }
 
 interface CodeTabProps {
@@ -24,16 +26,16 @@ interface CodeTabProps {
   filesError: string | null;
   viewedStates: Record<string, PullRequestFileViewedState>;
   canToggleViewed: boolean;
-  diffsByPath: Record<string, FileDiffState>;
   selectedPath: string | null;
   reviewThreads: PullRequestReviewThread[];
-  canReply: boolean;
-  canResolve: boolean;
   reactionsEnabled: boolean;
-  onSelectFile: (path: string, opts?: { forceFullContents?: boolean }) => void;
+  /**
+   * Opens a file (and line) in Conn's native Code view. Absent when the host does not declare
+   * the handoff; the action is then hidden, never left to fail.
+   */
+  onOpenInCode?: (request: CodeOpenRequest) => void;
+  onSelectFile: (path: string) => void;
   onToggleViewed: (path: string, viewed: boolean) => void;
-  onReplyThread: (threadId: string, body: string) => Promise<void>;
-  onResolveThread: (threadId: string, resolved: boolean) => Promise<void>;
   onToggleReaction: (subjectId: string | null, content: IssueReactionContent, reacted: boolean) => void;
   onOpenExternal: (url: string) => void;
 }
@@ -41,19 +43,23 @@ interface CodeTabProps {
 /** A file list filter appears once a pull request changes more files than fit at a glance. */
 const FILE_FILTER_THRESHOLD = 6;
 
-/** Whether lines are hidden above `hunk`, so its `@@` header carries information. */
-function hunkHasGap(hunk: DiffHunk, previous: DiffHunk | undefined): boolean {
-  if (!previous) return hunk.oldStart > 1 || hunk.newStart > 1;
-  return hunk.oldStart > previous.oldStart + previous.oldCount;
+const CHANGE_LABELS: Record<ReviewDiffChangeType, string> = {
+  change: "Modified",
+  "rename-pure": "Renamed",
+  "rename-changed": "Renamed",
+  new: "Added",
+  deleted: "Deleted",
+};
+
+/** Whether the host diff reported this file, so its change type and paths are known. */
+export function isHandoffFile(file: CodeFileEntry): boolean {
+  return file.hasHostCounts;
 }
 
-/** Line-number gutter width: the lab's `3ch`, wider for 3+ digit line numbers. */
-export function lineGutterCh(diff: ParsedDiffFile): number {
-  let max = 0;
-  for (const hunk of diff.hunks) {
-    max = Math.max(max, hunk.oldStart + hunk.oldCount, hunk.newStart + hunk.newCount);
-  }
-  return Math.max(3, String(max).length + 1);
+/** The scroll offset of the panel's scroll container around `element`. */
+function scrollTopAround(element: HTMLElement | null): number | null {
+  const scroller = element?.closest?.(".pr-scroll");
+  return scroller instanceof HTMLElement ? scroller.scrollTop : null;
 }
 
 export function CodeTab({
@@ -62,22 +68,18 @@ export function CodeTab({
   filesError,
   viewedStates,
   canToggleViewed,
-  diffsByPath,
   selectedPath,
   reviewThreads,
-  canReply,
-  canResolve,
   reactionsEnabled,
+  onOpenInCode,
   onSelectFile,
   onToggleViewed,
-  onReplyThread,
-  onResolveThread,
   onToggleReaction,
   onOpenExternal,
 }: CodeTabProps) {
   const [filter, setFilter] = useState("");
   const [treeOpen, setTreeOpen] = useState(true);
-  const [wrap, setWrap] = useState(false);
+  const sectionRef = useRef<HTMLElement>(null);
 
   const threadsByFile = useMemo(() => {
     const map = new Map<string, PullRequestReviewThread[]>();
@@ -106,7 +108,7 @@ export function CodeTab({
   );
 
   if (loadingFiles && files.length === 0) {
-    return <LoadingRow label="Loading diff…" />;
+    return <LoadingRow label="Loading changed files…" />;
   }
   if (filesError && files.length === 0) {
     return <p className="pr-detail-unavailable">{filesError}</p>;
@@ -115,139 +117,21 @@ export function CodeTab({
     return <p className="pr-detail-unavailable">No changed files.</p>;
   }
 
-  const activeDiffState: FileDiffState | null = activeFile
-    ? (diffsByPath[activeFile.path] ??
-      (activeFile.patch ? { status: "loaded", diff: activeFile.patch } : { status: "idle" }))
-    : null;
   const activeThreads = activeFile ? (threadsByFile.get(activeFile.path) ?? []) : [];
   const activeViewed = activeFile ? viewedStates[activeFile.path] === "viewed" : false;
+  const canOpenActive = Boolean(onOpenInCode && activeFile && isHandoffFile(activeFile));
 
-  const threadProps = {
-    showPath: false,
-    canReply,
-    canResolve,
-    reactionsEnabled,
-    onReplyThread,
-    onResolveThread,
-    onToggleReaction,
-    onOpenExternal,
-  };
-
-  const renderPatch = () => {
-    if (!activeFile || !activeDiffState) return null;
-    const attached = new Set<string>();
-    const diff = activeDiffState.diff;
-    let content;
-    if (activeDiffState.status === "loading") {
-      content = <LoadingRow label="Loading file diff…" />;
-    } else if (activeDiffState.status === "error") {
-      content = <div className="pr-detail-patch-note">{activeDiffState.error}</div>;
-    } else if (diff?.isBinary) {
-      content = <div className="pr-detail-patch-note">Binary file changed.</div>;
-    } else if (diff && diff.hunks.length > 0) {
-      const language = highlightLanguage(activeFile.path);
-      content = (
-        <div className="pr-detail-patch-inner">
-          {diff.hunks.map((hunk, hunkIdx) => (
-            <Fragment key={`${hunk.header}-${hunkIdx}`}>
-              {hunkHasGap(hunk, diff.hunks[hunkIdx - 1]) && (
-                <div className="pr-detail-hunk">{hunk.header}</div>
-              )}
-              {hunk.lines.map((line, lineIdx) => {
-                const matching = activeThreads.filter((thread) => {
-                  if (thread.line == null) return false;
-                  if (thread.side === "left") return line.oldLine === thread.line;
-                  return line.newLine === thread.line;
-                });
-                for (const t of matching) attached.add(t.id);
-                const sign = line.kind === "added" ? "+" : line.kind === "deleted" ? "-" : " ";
-                return (
-                  <Fragment key={lineIdx}>
-                    <div className="pr-detail-line" data-change={sign}>
-                      <span aria-hidden="true">{line.oldLine ?? ""}</span>
-                      <span aria-hidden="true">{line.newLine ?? ""}</span>
-                      <span aria-hidden="true">{sign}</span>
-                      <code>
-                        {line.text
-                          ? highlightLine(line.text, language).map((token, i) =>
-                              token.kind ? (
-                                <span key={i} className={`hljs-${token.kind}`}>
-                                  {token.text}
-                                </span>
-                              ) : (
-                                <Fragment key={i}>{token.text}</Fragment>
-                              ),
-                            )
-                          : " "}
-                      </code>
-                    </div>
-                    {matching.length > 0 && (
-                      <div className="pr-inline-threads">
-                        {matching.map((thread) => (
-                          <div key={thread.id} className="pr-inline-thread">
-                            <ReviewThreadBody thread={thread} {...threadProps} />
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </Fragment>
-                );
-              })}
-            </Fragment>
-          ))}
-        </div>
-      );
-    } else {
-      content = (
-        <div className="pr-detail-patch-note">
-          <span>
-            {activeDiffState.fullContentsLoaded
-              ? "No textual changes in this file."
-              : "Patch withheld or empty for this file."}
-          </span>
-          {!activeDiffState.fullContentsLoaded && (
-            <button
-              type="button"
-              className="pr-pill"
-              data-size="small"
-              onClick={() => onSelectFile(activeFile.path, { forceFullContents: true })}
-            >
-              Load full file contents
-            </button>
-          )}
-        </div>
-      );
-    }
-    const unattached = activeThreads.filter((t) => !attached.has(t.id));
-    const gutter = diff ? lineGutterCh(diff) : 3;
-    return (
-      <>
-        <div
-          className="pr-detail-patch"
-          aria-label={`Diff for ${activeFile.path}`}
-          role="region"
-          tabIndex={0}
-          data-wrap={wrap}
-          style={{ "--pr-ln": `${gutter}ch` } as CSSProperties}
-        >
-          {content}
-        </div>
-        {unattached.length > 0 && (
-          <div className="pr-inline-threads">
-            <h4>{attached.size > 0 ? "Other review threads on this file" : "Review threads on this file"}</h4>
-            {unattached.map((thread) => (
-              <div key={thread.id} className="pr-inline-thread">
-                <ReviewThreadBody thread={thread} {...threadProps} />
-              </div>
-            ))}
-          </div>
-        )}
-      </>
-    );
+  const open = (file: CodeFileEntry, thread?: PullRequestReviewThread) => {
+    onOpenInCode?.({
+      file,
+      line: thread?.line ?? null,
+      side: thread?.line ? thread.side : null,
+      scrollTop: scrollTopAround(sectionRef.current),
+    });
   };
 
   return (
-    <section className="pr-detail-code-section" aria-label="Pull request code">
+    <section ref={sectionRef} className="pr-detail-code-section" aria-label="Pull request code">
       <div className="pr-detail-toolbar">
         <strong>
           {files.length} changed {files.length === 1 ? "file" : "files"}
@@ -263,12 +147,6 @@ export function CodeTab({
             label="Show changed file list"
             aria-pressed={treeOpen}
             onClick={() => setTreeOpen(!treeOpen)}
-          />
-          <Tool
-            icon="wrap-lines"
-            label="Wrap diff lines"
-            aria-pressed={wrap}
-            onClick={() => setWrap(!wrap)}
           />
         </div>
       </div>
@@ -295,14 +173,13 @@ export function CodeTab({
               const unresolved = (threadsByFile.get(file.path) ?? []).filter(
                 (t) => !t.isResolved,
               ).length;
-              const loadedDiff = diffsByPath[file.path]?.diff ?? file.patch;
-              const adds = file.hasHostCounts ? file.additions : (loadedDiff?.additions ?? 0);
-              const dels = file.hasHostCounts ? file.deletions : (loadedDiff?.deletions ?? 0);
+              const adds = file.hasHostCounts ? file.additions : (file.patch?.additions ?? 0);
+              const dels = file.hasHostCounts ? file.deletions : (file.patch?.deletions ?? 0);
               return (
                 <button
                   key={file.path}
                   type="button"
-                  aria-label={`View diff for ${file.path}`}
+                  aria-label={`Show ${file.path}`}
                   title={file.path}
                   aria-pressed={file.path === activeFile?.path}
                   onClick={() => onSelectFile(file.path)}
@@ -331,7 +208,7 @@ export function CodeTab({
             <>
               <div className="pr-detail-file-head">
                 <strong>{activeFile.path}</strong>
-                {activeDiffState?.diff?.approximate && <small>Approximate diff</small>}
+                {activeFile.hasHostCounts && <small>{CHANGE_LABELS[activeFile.changeType]}</small>}
                 {canToggleViewed && (
                   <label>
                     <input
@@ -343,7 +220,45 @@ export function CodeTab({
                   </label>
                 )}
               </div>
-              {renderPatch()}
+              <div className="pr-detail-patch-note">
+                {activeFile.changeType.startsWith("rename") && activeFile.oldPath !== activeFile.path && (
+                  <span>Renamed from {activeFile.oldPath}.</span>
+                )}
+                {activeFile.patch?.isBinary && <span>Binary file.</span>}
+                {canOpenActive ? (
+                  <button
+                    type="button"
+                    className="pr-pill"
+                    data-size="small"
+                    data-variant="primary"
+                    onClick={() => open(activeFile)}
+                  >
+                    <Icon name="file-code" />
+                    Open in Code
+                  </button>
+                ) : (
+                  <span>Review this file's changes in Conn's Code view.</span>
+                )}
+              </div>
+              {activeThreads.length > 0 && (
+                <div className="pr-inline-threads">
+                  <h4>Review threads on this file</h4>
+                  {activeThreads.map((thread) => (
+                    <div key={thread.id} className="pr-inline-thread">
+                      <ReviewThreadBody
+                        thread={thread}
+                        showPath={false}
+                        reactionsEnabled={reactionsEnabled}
+                        onOpenInCode={
+                          canOpenActive && thread.line ? () => open(activeFile, thread) : undefined
+                        }
+                        onToggleReaction={onToggleReaction}
+                        onOpenExternal={onOpenExternal}
+                      />
+                    </div>
+                  ))}
+                </div>
+              )}
             </>
           ) : (
             <p className="pr-detail-unavailable">No changed files.</p>

@@ -3,13 +3,18 @@ import XCTest
 
 @MainActor
 extension XCUIApplication {
-    /// The workspace's bottom-toolbar switcher (`WorkspaceRootView.workspaceSwitcher`): a segmented
-    /// control whose segments are labelled Threads, Tasks, Pull requests and Search. The bottom
-    /// toolbar hides while searching, so the switcher only exists outside search.
-    var workspaceSwitcher: XCUIElement { segmentedControls["workspace.switcher"] }
+    /// The workspace's native tab bar (`WorkspaceRootView`'s `TabView`): Threads, Tasks, Pull
+    /// requests, Panels and the Search tab. It shows on every root screen, Tasks included, and a
+    /// pushed screen covers it.
+    var workspaceTabBar: XCUIElement { tabBars.firstMatch }
 
-    /// One segment of the switcher, by its accessibility label.
-    func workspaceSegment(_ label: String) -> XCUIElement { workspaceSwitcher.buttons[label] }
+    /// One tab bar button, by its label.
+    func workspaceTab(_ label: String) -> XCUIElement { workspaceTabBar.buttons[label] }
+
+    /// The first inbox thread row.
+    var firstInboxThread: XCUIElement {
+        buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'inbox.thread.'")).firstMatch
+    }
 
     /// What the Tasks tab answers with: the hosted `tasks-addon` (its reload button, loading or
     /// load error) or why the registration cannot open.
@@ -110,7 +115,7 @@ final class ConnSpikeUITests: XCTestCase {
         saveScreenshot(named: "home\(themeSuffix)", dir: screensDir)
 
         // 2b. Search mode
-        let searchButton = app.workspaceSegment("Search").firstMatch
+        let searchButton = app.workspaceTab("Search").firstMatch
         if searchButton.waitForExistence(timeout: 5) {
             searchButton.tap()
             RunLoop.current.run(until: Date().addingTimeInterval(0.5))
@@ -123,7 +128,7 @@ final class ConnSpikeUITests: XCTestCase {
         }
 
         // 2c. Tasks tab: the hosted Tasks panel, or why its registration cannot open.
-        let tasksTab = app.workspaceSegment("Tasks").firstMatch
+        let tasksTab = app.workspaceTab("Tasks").firstMatch
         if tasksTab.waitForExistence(timeout: 5) {
             tasksTab.tap()
             XCTAssertTrue(
@@ -136,7 +141,7 @@ final class ConnSpikeUITests: XCTestCase {
         }
 
         // 2d. Pull requests tab
-        let prsTab = app.workspaceSegment("Pull requests").firstMatch
+        let prsTab = app.workspaceTab("Pull requests").firstMatch
         if prsTab.waitForExistence(timeout: 5) {
             prsTab.tap()
             RunLoop.current.run(until: Date().addingTimeInterval(0.5))
@@ -144,7 +149,7 @@ final class ConnSpikeUITests: XCTestCase {
         }
 
         // Return to Threads tab
-        let threadsTab = app.workspaceSegment("Threads").firstMatch
+        let threadsTab = app.workspaceTab("Threads").firstMatch
         if threadsTab.waitForExistence(timeout: 5) {
             threadsTab.tap()
             RunLoop.current.run(until: Date().addingTimeInterval(0.4))
@@ -486,9 +491,9 @@ final class ConnSpikeUITests: XCTestCase {
         capture("excerpt")
     }
 
-    /// The bottom toolbar's segmented switcher moves between Threads, Tasks and Pull requests, its
-    /// Search segment swaps the toolbar for the search field, and Back from a result returns to it.
-    func testWorkspaceToolbarSwitcher() throws {
+    /// The native tab bar moves between Threads, Tasks and Pull requests, its Search tab shows the
+    /// search field above the bar, and Back from a result returns to it.
+    func testWorkspaceTabBar() throws {
         let env = ProcessInfo.processInfo.environment
         guard let gateway = env["CONN_TEST_TASK_GATEWAY"], !gateway.isEmpty else {
             throw XCTSkip("Set CONN_TEST_TASK_GATEWAY to a Gateway holding an isolated, seeded server's session")
@@ -497,33 +502,32 @@ final class ConnSpikeUITests: XCTestCase {
         let app = XCUIApplication()
         launchThroughGateway(app, gateway)
 
-        let switcher = app.workspaceSwitcher
-        XCTAssertTrue(switcher.waitForExistence(timeout: 25))
-        let threads = app.workspaceSegment("Threads")
-        let tasks = app.workspaceSegment("Tasks")
-        let pullRequests = app.workspaceSegment("Pull requests")
-        let search = app.workspaceSegment("Search")
-        XCTAssertTrue(threads.isSelected)
-        XCTAssertTrue(tasks.isHittable && pullRequests.isHittable && search.isHittable)
-        // The segmented control's glass thumb follows a drag from one segment to another.
-        let center = CGVector(dx: 0.5, dy: 0.5)
-        threads.coordinate(withNormalizedOffset: center).press(forDuration: 0.35,
-            thenDragTo: tasks.coordinate(withNormalizedOffset: center), withVelocity: .slow, thenHoldForDuration: 0.2)
+        let tabBar = app.workspaceTabBar
+        XCTAssertTrue(tabBar.waitForExistence(timeout: 25))
+        let threads = app.workspaceTab("Threads")
+        let tasks = app.workspaceTab("Tasks")
+        let pullRequests = app.workspaceTab("Pull requests")
+        let panels = app.workspaceTab("Panels")
+        let search = app.workspaceTab("Search")
+        XCTAssertTrue(threads.wait(for: \.isSelected, toEqual: true, timeout: 5), "a launch opens on Threads")
+        XCTAssertTrue(tasks.isHittable && pullRequests.isHittable && panels.isHittable && search.isHittable)
+
+        tasks.tap()
         XCTAssertTrue(tasks.wait(for: \.isSelected, toEqual: true, timeout: 5))
         XCTAssertTrue(app.hostedTasksAnswer.waitForExistence(timeout: 10))
         XCTAssertFalse(app.nativeTaskRow.exists)
+        XCTAssertTrue(threads.isHittable, "the Tasks panel must leave the tab bar reachable")
+        XCTAssertTrue(app.buttons["workspace.settingsButton"].isHittable && app.buttons["inbox.newThreadButton"].isHittable)
 
         pullRequests.tap()
-        XCTAssertTrue(pullRequests.isSelected)
+        XCTAssertTrue(pullRequests.wait(for: \.isSelected, toEqual: true, timeout: 5))
         search.tap()
         let field = app.textFields["workspace.searchField"]
         XCTAssertTrue(field.waitForExistence(timeout: 5))
         XCTAssertEqual(field.placeholderValue, "Search pull requests")
-        // Search hides the bottom toolbar; the field and its cancel button take its place.
-        XCTAssertTrue(switcher.waitForNonExistence(timeout: 5))
         let cancel = app.buttons["workspace.cancelSearch"]
         cancel.tap()
-        XCTAssertTrue(switcher.waitForExistence(timeout: 5))
+        XCTAssertTrue(field.waitForNonExistence(timeout: 5))
         XCTAssertTrue(pullRequests.wait(for: \.isSelected, toEqual: true, timeout: 5))
 
         threads.tap()
@@ -536,17 +540,95 @@ final class ConnSpikeUITests: XCTestCase {
         XCTAssertTrue(row.waitForExistence(timeout: 15))
         row.tap()
         XCTAssertTrue(app.descendants(matching: .any)["thread.composer"].waitForExistence(timeout: 10))
-        XCTAssertFalse(switcher.exists || field.exists || cancel.exists)
+        XCTAssertFalse(tabBar.isHittable || field.exists || cancel.exists, "a pushed thread covers the root screen")
         XCTAssertFalse(app.buttons["workspace.settingsButton"].exists || app.buttons["inbox.newThreadButton"].exists)
         app.navigationBars.buttons["Back"].tap()
         XCTAssertTrue(field.waitForExistence(timeout: 5))
         XCTAssertEqual(field.value as? String, threadTitle)
         XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5), "Back should restore results without reopening the keyboard")
         XCTAssertTrue(cancel.isHittable, "Cancel must be reachable after returning from a result")
-        XCTAssertFalse(switcher.exists, "The toolbar stays hidden while the results show")
         cancel.tap()
-        XCTAssertTrue(switcher.waitForExistence(timeout: 5))
         XCTAssertTrue(threads.wait(for: \.isSelected, toEqual: true, timeout: 5))
+    }
+
+    /// Tasks never traps the user: from the hosted Tasks panel the tab bar returns to Threads, a
+    /// thread opens, and Back lands on Threads with the tab bar.
+    func testTasksToThreadsAndBack() throws {
+        guard let gateway = ProcessInfo.processInfo.environment["CONN_TEST_TASK_GATEWAY"], !gateway.isEmpty else {
+            throw XCTSkip("Set CONN_TEST_TASK_GATEWAY to a Gateway holding an isolated, seeded server's session")
+        }
+        let app = XCUIApplication()
+        launchThroughGateway(app, gateway)
+        let tasks = app.workspaceTab("Tasks")
+        XCTAssertTrue(tasks.waitForExistence(timeout: 25))
+        tasks.tap()
+        XCTAssertTrue(app.hostedTasksAnswer.waitForExistence(timeout: 15))
+
+        let threads = app.workspaceTab("Threads")
+        XCTAssertTrue(threads.isHittable, "the Tasks panel must not cover the tab bar")
+        threads.tap()
+        XCTAssertTrue(threads.wait(for: \.isSelected, toEqual: true, timeout: 5))
+        let row = app.firstInboxThread
+        XCTAssertTrue(row.waitForExistence(timeout: 15))
+        row.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["thread.composer"].waitForExistence(timeout: 10))
+        app.navigationBars.buttons["Back"].tap()
+        XCTAssertTrue(app.workspaceTabBar.waitForExistence(timeout: 5))
+        XCTAssertTrue(threads.wait(for: \.isSelected, toEqual: true, timeout: 5))
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+    }
+
+    /// A cold launch left on Tasks with a saved push of the Tasks panel opens on Threads with the
+    /// tab bar; the saved panel route is never pushed full-screen.
+    func testColdLaunchNeverReopensTrappedInTasks() throws {
+        guard let gateway = ProcessInfo.processInfo.environment["CONN_TEST_TASK_GATEWAY"], !gateway.isEmpty else {
+            throw XCTSkip("Set CONN_TEST_TASK_GATEWAY to a Gateway holding an isolated, seeded server's session")
+        }
+        let app = XCUIApplication()
+        launchThroughGateway(app, gateway, arguments: ["--test-saved-route=panel:tasks-addon"])
+        let threads = app.workspaceTab("Threads")
+        XCTAssertTrue(threads.waitForExistence(timeout: 25), "the tab bar shows on launch")
+        XCTAssertTrue(threads.wait(for: \.isSelected, toEqual: true, timeout: 5), "a launch opens on Threads")
+        XCTAssertFalse(app.buttons["panel.reload"].exists, "the Tasks panel is not pushed")
+        XCTAssertFalse(app.navigationBars.buttons["Back"].exists)
+        app.terminate()
+
+        // A test-chosen Tasks tab with the same saved route: the embedded panel and the tab bar.
+        launchThroughGateway(app, gateway, arguments: ["--test-selected-tab=tasks", "--test-saved-route=panel:tasks-addon"])
+        let tasks = app.workspaceTab("Tasks")
+        XCTAssertTrue(tasks.waitForExistence(timeout: 25))
+        XCTAssertTrue(tasks.wait(for: \.isSelected, toEqual: true, timeout: 5))
+        XCTAssertTrue(app.hostedTasksAnswer.waitForExistence(timeout: 15))
+        XCTAssertFalse(app.buttons["panel.reload"].exists, "the Tasks panel is not pushed")
+        XCTAssertTrue(threads.isHittable)
+        threads.tap()
+        XCTAssertTrue(threads.wait(for: \.isSelected, toEqual: true, timeout: 5))
+    }
+
+    /// A task agent opened from the Tasks panel pushes its native thread; Back returns to Tasks
+    /// with the tab bar. `CONN_TEST_TASK_AGENT_LABEL` names the panel's agent control.
+    func testTaskAgentBackReturnsToTasks() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let gateway = env["CONN_TEST_TASK_GATEWAY"], !gateway.isEmpty,
+              let agentLabel = env["CONN_TEST_TASK_AGENT_LABEL"], !agentLabel.isEmpty else {
+            throw XCTSkip("Set CONN_TEST_TASK_GATEWAY and CONN_TEST_TASK_AGENT_LABEL to a Gateway whose Tasks panel lists an agent")
+        }
+        let app = XCUIApplication()
+        launchThroughGateway(app, gateway, arguments: ["--test-selected-tab=tasks"])
+        let tasks = app.workspaceTab("Tasks")
+        XCTAssertTrue(tasks.waitForExistence(timeout: 25))
+        XCTAssertTrue(tasks.wait(for: \.isSelected, toEqual: true, timeout: 5))
+        let agent = app.webViews.descendants(matching: .any)
+            .matching(NSPredicate(format: "label CONTAINS[c] %@", agentLabel)).firstMatch
+        XCTAssertTrue(agent.waitForExistence(timeout: 30), "the Tasks panel lists the agent")
+        agent.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["thread.composer"].waitForExistence(timeout: 20), "openTaskAgent pushes the native thread")
+        XCTAssertFalse(app.workspaceTabBar.isHittable, "the pushed thread covers the tab bar")
+        app.navigationBars.buttons["Back"].tap()
+        XCTAssertTrue(tasks.waitForExistence(timeout: 5))
+        XCTAssertTrue(tasks.wait(for: \.isSelected, toEqual: true, timeout: 5))
+        XCTAssertTrue(app.hostedTasksAnswer.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.workspaceTab("Threads").isHittable)
     }
 
     func testWorkspaceRecords() async throws {
@@ -576,7 +658,7 @@ final class ConnSpikeUITests: XCTestCase {
             XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
         }
         try await mode("normal")
-        let threads = app.workspaceSegment("Threads")
+        let threads = app.workspaceTab("Threads")
         let ready = threads.waitForExistence(timeout: 25)
         if !ready { capture("workspace-failure") }
         XCTAssertTrue(ready)
@@ -584,8 +666,8 @@ final class ConnSpikeUITests: XCTestCase {
         let firstThread = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'inbox.thread.'")).firstMatch
         XCTAssertTrue(firstThread.waitForExistence(timeout: 15))
         capture("threads")
-        app.workspaceSegment("Search").tap()
-        capture("bottom-search")
+        app.workspaceTab("Search").tap()
+        capture("tab-search")
         app.buttons["workspace.cancelSearch"].tap()
         app.buttons["Filter threads"].tap()
         capture("thread-list-populated-filter")
@@ -675,12 +757,12 @@ final class ConnSpikeUITests: XCTestCase {
         app.navigationBars.buttons.firstMatch.tap()
         // The Tasks tab hosts the registered Tasks panel; a missing, disabled or unbound
         // registration says why instead. It reads no native task board.
-        app.workspaceSegment("Tasks").tap()
+        app.workspaceTab("Tasks").tap()
         XCTAssertTrue(app.hostedTasksAnswer.waitForExistence(timeout: 15))
         XCTAssertFalse(app.nativeTaskRow.exists)
         XCTAssertFalse(app.buttons["tasks.laneMenu"].exists, "the native lane menu is gone")
         capture(app.descendants(matching: .any)["tasks.unavailable"].exists ? "tasks-unavailable" : "tasks")
-        app.workspaceSegment("Pull requests").tap()
+        app.workspaceTab("Pull requests").tap()
         let pr = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'pr.row.'")).firstMatch
         XCTAssertTrue(pr.waitForExistence(timeout: 40), "The test server should list at least one open pull request")
         app.buttons["Filter pull requests"].tap()
@@ -759,7 +841,7 @@ final class ConnSpikeUITests: XCTestCase {
             app.navigationBars.buttons.firstMatch.tap()
             try await mode("empty")
             threads.tap()
-            app.workspaceSegment("Pull requests").tap()
+            app.workspaceTab("Pull requests").tap()
             XCTAssertTrue(app.staticTexts["No pull requests"].waitForExistence(timeout: 12))
             capture("pull-requests-empty")
             try await mode("normal")
@@ -839,7 +921,7 @@ final class ConnSpikeUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["Not connected"].exists)
         XCTAssertFalse(alert.exists)
         XCTAssertTrue(row.exists)
-        app.workspaceSegment("Pull requests").tap()
+        app.workspaceTab("Pull requests").tap()
         XCTAssertTrue(app.buttons["pr.row.hardimpactdev/hauzer.140"].waitForExistence(timeout: 15))
     }
 
@@ -1240,13 +1322,14 @@ final class ConnSpikeUITests: XCTestCase {
             }
         }
 
-        // SwiftUI hosts the switcher inside one UIToolbar item, where XCUITest cannot hit its
-        // buttons; the Swift app falls back to their place on the bar (402pt-wide phone).
-        func barTap(_ keys: [String], swiftX: CGFloat) -> Bool {
-            if tap(app, keys) { return true }
-            guard !expo else { return false }
-            app.coordinate(withNormalizedOffset: CGVector(dx: swiftX, dy: 0.936)).tap()
-            return true
+        // The Swift app's tabs are native tab bar buttons; Settings and New chat sit in its
+        // navigation bar. The Expo reference keeps its own labels.
+        func barTap(_ keys: [String], swiftX _: CGFloat) -> Bool {
+            if !expo, let label = keys.last {
+                let tab = app.tabBars.buttons[label].firstMatch
+                if tab.exists && tab.isHittable { tab.tap(); return true }
+            }
+            return tap(app, keys)
         }
         if barTap(["workspace.tab.tasks", "Tasks"], swiftX: 0.43) { settle(3); capture("tasks") }
         if barTap(["workspace.tab.pullRequests", "Pull requests"], swiftX: 0.57) {
@@ -1298,9 +1381,9 @@ final class ConnSpikeUITests: XCTestCase {
     }
 
     /// Writes the running app's accessibility tree to `CONN_DUMP_PATH` (layout debugging).
-    /// The workspace bar is one bottom-toolbar row: settings circle, segmented switcher, new-thread
-    /// circle, level and not overlapping.
-    func testWorkspaceBarRowLayout() throws {
+    /// The workspace's native tab bar sits at the bottom of every root tab, below the Tasks panel,
+    /// with Settings and New chat in the navigation bar above.
+    func testWorkspaceTabBarLayout() throws {
         guard let gateway = ProcessInfo.processInfo.environment["CONN_TEST_TASK_GATEWAY"], !gateway.isEmpty else {
             throw XCTSkip("Set CONN_TEST_TASK_GATEWAY to a Gateway holding an isolated, seeded server's session")
         }
@@ -1308,12 +1391,12 @@ final class ConnSpikeUITests: XCTestCase {
         let app = XCUIApplication()
         launchThroughGateway(app, gateway)
 
-        let switcher = app.workspaceSwitcher
-        XCTAssertTrue(switcher.waitForExistence(timeout: 25))
+        let tabBar = app.workspaceTabBar
+        XCTAssertTrue(tabBar.waitForExistence(timeout: 25))
         let settings = app.buttons["workspace.settingsButton"]
         let newThread = app.buttons["inbox.newThreadButton"]
-        let tabs = ["Threads", "Tasks", "Pull requests"].map { app.workspaceSegment($0) }
-        let search = app.workspaceSegment("Search")
+        let tabs = ["Threads", "Tasks", "Pull requests", "Panels"].map { app.workspaceTab($0) }
+        let search = app.workspaceTab("Search")
         XCTAssertTrue(settings.waitForExistence(timeout: 5) && newThread.exists)
 
         func capture(_ name: String) {
@@ -1323,11 +1406,9 @@ final class ConnSpikeUITests: XCTestCase {
             add(shot)
         }
 
-        func checkRow(_ name: String) {
-            // The pill is the segmented switcher itself, a bottom-toolbar item between the circles.
-            let b = switcher.frame
-            let s = settings.frame, n = newThread.frame
-            let named = [("settings", s), ("pill", b), ("new", n)] + (tabs + [search]).map { ($0.label, $0.frame) }
+        func checkLayout(_ name: String) {
+            let bar = tabBar.frame, s = settings.frame, n = newThread.frame
+            let named = [("tabBar", bar), ("settings", s), ("new", n)] + (tabs + [search]).map { ($0.label, $0.frame) }
             let report = named
                 .map { "\($0.0): x \($0.1.minX)–\($0.1.maxX) y \($0.1.minY)–\($0.1.maxY) h \($0.1.height)" }
                 .joined(separator: "\n")
@@ -1335,40 +1416,34 @@ final class ConnSpikeUITests: XCTestCase {
             note.name = name + "-frames"
             note.lifetime = .keepAlways
             add(note)
-            XCTAssertEqual(s.minY, b.minY, accuracy: 1, name + " settings minY\n" + report)
-            XCTAssertEqual(s.maxY, b.maxY, accuracy: 1, name + " settings maxY\n" + report)
-            XCTAssertEqual(n.minY, b.minY, accuracy: 1, name + " new minY\n" + report)
-            XCTAssertEqual(n.maxY, b.maxY, accuracy: 1, name + " new maxY\n" + report)
-            XCTAssertEqual(s.height, b.height, accuracy: 1, name + " height\n" + report)
-            XCTAssertEqual(n.height, b.height, accuracy: 1, name + " height\n" + report)
-            XCTAssertLessThanOrEqual(s.maxX, b.minX, name + " settings overlaps bar\n" + report)
-            XCTAssertLessThanOrEqual(b.maxX, n.minX, name + " new overlaps bar\n" + report)
+            XCTAssertGreaterThan(bar.midY, app.frame.midY, name + " tab bar is not at the bottom\n" + report)
+            XCTAssertLessThan(s.maxY, bar.minY, name + " settings is not above the tab bar\n" + report)
+            XCTAssertLessThan(n.maxY, bar.minY, name + " new chat is not above the tab bar\n" + report)
             for tab in tabs + [search] {
                 XCTAssertTrue(tab.isHittable, name + " " + tab.label + " is not hittable")
-                XCTAssertTrue(b.insetBy(dx: -1, dy: -1).contains(tab.frame), name + " " + tab.label + " is outside the bar")
             }
-            XCTAssertTrue(settings.isHittable && newThread.isHittable, name + " circles are not hittable")
+            XCTAssertTrue(settings.isHittable && newThread.isHittable, name + " header buttons are not hittable")
         }
 
         for appearance in ["light", "dark"] {
             XCUIDevice.shared.appearance = appearance == "dark" ? .dark : .light
-            for (name, tab) in zip(["threads", "tasks", "pullRequests"], tabs) {
+            for (name, tab) in zip(["threads", "tasks", "pullRequests", "panels"], tabs) {
                 tab.tap()
                 XCTAssertTrue(tab.wait(for: \.isSelected, toEqual: true, timeout: 5))
                 RunLoop.current.run(until: Date().addingTimeInterval(1))
-                checkRow(appearance + "-" + name)
-                capture(appearance + "-inbox-tab-" + name)
+                checkLayout(appearance + "-" + name)
+                capture(appearance + "-tab-" + name)
             }
             search.tap()
             XCTAssertTrue(app.textFields["workspace.searchField"].waitForExistence(timeout: 5))
             RunLoop.current.run(until: Date().addingTimeInterval(1))
-            capture(appearance + "-inbox-tab-search")
+            capture(appearance + "-tab-search")
             app.buttons["workspace.cancelSearch"].tap()
-            XCTAssertTrue(tabs[2].wait(for: \.isSelected, toEqual: true, timeout: 5))
+            XCTAssertTrue(tabs[3].wait(for: \.isSelected, toEqual: true, timeout: 5))
             tabs[0].tap()
         }
 
-        // Both circles still act.
+        // Both header buttons still act.
         newThread.tap()
         XCTAssertTrue(app.descendants(matching: .any)["thread.composer"].waitForExistence(timeout: 10)
             || app.navigationBars.buttons["Back"].waitForExistence(timeout: 10))
@@ -1599,7 +1674,7 @@ final class ConnSpikeUITests: XCTestCase {
         XCTAssertEqual(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'inbox.thread.'")).count, 1)
         let searchQueries = env["CONN_ARCHIVED_CHILD"] == "1" ? [] : ["Artifact child", "child-only-branch"]
         for query in searchQueries {
-            app.workspaceSegment("Search").tap()
+            app.workspaceTab("Search").tap()
             let search = app.textFields.matching(NSPredicate(format: "placeholderValue == %@", "Search threads")).firstMatch
             XCTAssertTrue(search.waitForExistence(timeout: 5))
             search.tap()

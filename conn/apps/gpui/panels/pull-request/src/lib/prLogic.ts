@@ -5,7 +5,6 @@ import type {
   PullRequestDetail,
   PullRequestMergeMethod,
   PullRequestReviewThread,
-  PullRequestReviewVerdict,
   PullRequestUpdateMethod,
   ResolvedPullRequestTarget,
   ThreadProjectionResponse,
@@ -237,18 +236,6 @@ export function summarizeChecks(checks: PullRequestCheck[]): ChecksSummary {
   return summary;
 }
 
-export function availableReviewVerdicts(detail: PullRequestDetail): PullRequestReviewVerdict[] {
-  const cap = new Set(
-    (detail.capabilities.review.verdicts ?? []).filter(
-      (v): v is PullRequestReviewVerdict => v !== null,
-    ),
-  );
-  const perms = (detail.viewerPermissions.verdicts ?? []).filter(
-    (v): v is PullRequestReviewVerdict => v !== null,
-  );
-  return perms.filter((v) => cap.has(v));
-}
-
 export function availableActions(detail: PullRequestDetail): Set<PullRequestAction> {
   const cap = new Set(
     (detail.capabilities.actions ?? []).filter((a): a is PullRequestAction => a !== null),
@@ -282,22 +269,6 @@ export function availableUpdateMethods(detail: PullRequestDetail): PullRequestUp
     (m): m is PullRequestUpdateMethod => m !== null,
   );
   return perms.filter((m) => cap.has(m));
-}
-
-export function canSubmitReview(
-  verdict: PullRequestReviewVerdict,
-  body: string,
-  provider: string,
-): boolean {
-  const trimmed = body.trim();
-  if (verdict === "approve") return true;
-  if (verdict === "comment") return trimmed.length > 0;
-  // GitHub, Forgejo, and Gitea require a review comment body when requesting changes.
-  const lower = provider.toLowerCase();
-  if (lower.includes("github") || lower.includes("forgejo") || lower.includes("gitea")) {
-    return trimmed.length > 0;
-  }
-  return true;
 }
 
 export function buildFixFailingChecksPrompt(

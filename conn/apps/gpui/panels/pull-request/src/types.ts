@@ -40,7 +40,13 @@ export interface ConnPanelTheme {
 }
 
 export interface ConnPanelContext {
+  /** An opaque key for the owner's panels. Never parse it: it is not an environment id. */
   ownerKey: string;
+  /**
+   * The Station environment that owns the panel (Mac `WebPanelContext.environmentId`). A host
+   * that sends it declares the native Code handoff; `null` or absent means it must not be sent.
+   */
+  environmentId?: string | null;
   threadId?: string | null;
   projectId?: string | null;
   workspaceRoot?: string | null;
@@ -251,6 +257,8 @@ export interface PullRequestDetail {
   headBranch: string;
   headRepositoryNameWithOwner?: string | null;
   headSha?: string | null;
+  /** The base commit the pull request is compared against (Hub `baseRefOid`). */
+  baseSha?: string | null;
   baseBranch: string;
   createdAt: string;
   updatedAt: string;
