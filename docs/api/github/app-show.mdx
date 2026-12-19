@@ -35,8 +35,8 @@ curl -sS "https://gateway.orbit/api/v1/github/app" \
 | --- | --- |
 | `webhook_configured` | The Gateway stores a signing secret. |
 | `events` | The last list of event subscriptions GitHub reported, or `null` before an observation. |
-| `webhook_events_ok` | The observed list includes all six required events: `push`, `check_suite`, `check_run`, `status`, `release`, and `pull_request`. `pull_request` lets Orbit record that a task's pull request merged. |
-| `missing_events` | Required events absent from the observed list. Before an observation, and for a pending registration, this lists all six. |
+| `webhook_events_ok` | The observed list includes all eleven required events: `push`, `check_suite`, `check_run`, `status`, `release`, `pull_request`, `merge_group`, `pull_request_review`, `pull_request_review_comment`, `pull_request_review_thread`, and `issue_comment`. `pull_request` lets Orbit record that a task's pull request merged. |
+| `missing_events` | Required events absent from the observed list. Before an observation, and for a pending registration, this lists all eleven. |
 
 | Actions observation field | Meaning |
 | --- | --- |

@@ -36,7 +36,7 @@ const RECORDED: [&str; 10] = [
     "tasks.pr_merge.dependency_waiting",
 ];
 
-/// Whether a red CI eviction recorded without its merge group starts the head's veto round on this read.
+/// Whether a red CI eviction recorded without its merge group starts the head's eviction round on this read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Veto {
     /// A tick, a publication or a destroyed group: any group GitHub names is recorded by now.
@@ -428,7 +428,7 @@ pub(super) async fn reconcile_pull(
 }
 
 /// [`reconcile_pull`] for a delivery, whose `veto` says whether a red CI eviction recorded without its merge group
-/// starts the head's veto round now.
+/// starts the head's eviction round now.
 async fn reconcile_delivery(
     host: &Arc<dyn Host>,
     reviews: &Arc<dyn TaskReviews>,
@@ -511,23 +511,21 @@ async fn reconcile_task(
         // A merge may let the next task of a dependency group into the queue.
         return admit_task(host, reviews, repository, task, pull, None).await;
     }
-    // A pull request closed unmerged keeps its veto: reopened on the same head, it stays out.
+    // A pull request closed unmerged keeps what was recorded for its head; only reopening it ends a dequeue's hold.
     if pull.state != "open" {
         state::closed(project, number).await?;
         return Ok(false);
     }
     let head = commit(&pull.head.sha)?;
-    let mut recorded = state::observe(project, number, &head).await?;
+    let recorded = state::observe(project, number, &head).await?;
     record_named(project, number, &head, named).await?;
-    // A failure the delivery named on the live head vetoes it from now on, though a rerun may already show it green.
-    // On a ready pull request it is also the task's first CI result unless one was kept before; a draft's CI is not.
+    // A failure the delivery named on the live head is recorded, though a rerun may already show it green. On a ready
+    // pull request it is also the task's first CI result unless one was kept before; a draft's CI is not.
     if let Some((commit, failed)) = named
         && *commit == head
+        && !pull.draft
     {
-        recorded = state::read(project, number).await?;
-        if !pull.draft {
-            state::record_first_ci(task, project, number, &head, FirstCi::Failed(failed)).await?;
-        }
+        state::record_first_ci(task, project, number, &head, FirstCi::Failed(failed)).await?;
     }
 
     // A confirmed conflict comes first, with or without `auto_merge`, and needs no CI read: a task under repair is
@@ -576,9 +574,7 @@ async fn reconcile_task(
         }
         // A task waiting for shared repairs keeps that refusal through a read that settles nothing.
         if !acted
-            && (red.is_err()
-                || !ci.green()
-                || recorded.failed_sha.as_deref() == Some(head.as_str()))
+            && (red.is_err() || !ci.green() || recorded.evicted_for_ci(&head))
             && reviews.admission_refusal(task).await?.as_deref() == Some(super::repairs::MAIN_RED)
         {
             return Ok(false);
@@ -592,8 +588,9 @@ async fn reconcile_task(
     Ok(admit_task(host, reviews, repository, task, pull, ci).await? || acted)
 }
 
-/// Red CI on the task's published head, or, when the head is settled green, on the merge group GitHub evicted it from for
-/// `CI_FAILURE` or `CI_TIMEOUT`, or the failure recorded on it before a rerun turned it green.
+/// Red CI on the task's published head, or, when the head is settled green but GitHub evicted it from its merge queue
+/// for `CI_FAILURE` or `CI_TIMEOUT`, on the merge group it destroyed. A green head GitHub never evicted is not red,
+/// whatever failed on it before a rerun.
 async fn red_ci(
     repository: &Repository,
     pull: &PullRequest,
@@ -602,23 +599,32 @@ async fn red_ci(
     ci: &Ci,
     veto: Veto,
 ) -> HostResult<Red> {
+    // Only a settled green head: a rerun still running may yet fail on the head itself.
+    let evicted = ci.green() && recorded.evicted_for_ci(&ci.head);
     let group = match recorded.evicted_group(&ci.head) {
-        // Only a settled green head: a rerun still running may yet fail on the head itself.
-        Some(group) if ci.green() => Some(Ci::read(repository, commit(group)?).await?),
+        Some(group) if evicted => Some(Ci::read(repository, commit(group)?).await?),
         _ => None,
     };
-    // An eviction's veto waits for the destroyed group, which names the checks that failed, until a tick reads it.
-    let deferred =
-        veto == Veto::Later && recorded.failed_check.as_deref() == Some(state::MERGE_QUEUE_CHECK);
-    let (checked, read) = match (&group, recorded.failed_sha.as_deref()) {
-        (Some(group), _) => (Checked::Group(&group.head), group),
-        (None, _) if ci.failure().is_some() => (Checked::Head, ci),
-        // A failure a rerun turned green still vetoes the head: one round asks for a new commit, never a rerun.
-        (None, Some(failed)) if failed == ci.head.as_str() && ci.green() && !deferred => (
-            Checked::Vetoed(recorded.failed_check.as_deref().unwrap_or("unknown")),
+    let (checked, read) = match (&group, evicted) {
+        (Some(group), _)
+            if super::red_ci::failing(
+                &group.runs,
+                &group.statuses,
+                Checked::Group(&group.head),
+            )
+            .is_some() =>
+        {
+            (Checked::Group(&group.head), group)
+        }
+        // A delivery waits for the destroyed group, which names the checks that failed, until a tick reads it.
+        (None, true) if veto == Veto::Later => return Ok(Red::Not),
+        // No failing group check to read: one round asks for a new commit, never a rerun.
+        (_, true) => (
+            Checked::Evicted(recorded.reason.as_deref().unwrap_or("CI_FAILURE")),
             ci,
         ),
-        (None, _) => return Ok(Red::Not),
+        _ if ci.failure().is_some() => (Checked::Head, ci),
+        _ => return Ok(Red::Not),
     };
     super::red_ci::checks(RedCi {
         task,
@@ -847,7 +853,7 @@ async fn reconcile_standalone(
     if pull.merged {
         state::remove(project, number).await?;
     }
-    // A pull request closed unmerged keeps its veto: reopened on the same head, it stays out.
+    // A pull request closed unmerged keeps what was recorded for its head; only reopening it ends a dequeue's hold.
     if pull.merged || pull.state != "open" {
         state::closed(project, number).await?;
         return Ok(false);

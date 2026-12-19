@@ -14,7 +14,7 @@ use orbit_proto::instance_check::Commit;
 use super::{
     Repository, TASKS, connected_repository, enabled, github_error, queued,
     repairs::{self, Shared},
-    resolve_services,
+    resolve_services, state,
 };
 use crate::github::{CheckRun, CommitStatus, PullRequest};
 
@@ -84,9 +84,9 @@ pub(super) enum Checked<'a> {
     /// The merge group GitHub evicted the green head from for `CI_FAILURE` or `CI_TIMEOUT`: GitHub already decided,
     /// so a check that never finished counts as failing.
     Group(&'a Commit),
-    /// The published head is green after a rerun, yet this check's recorded failure on it vetoes it: a rerun never
-    /// clears a failure, so only a new commit does. Its job log may be the rerun's, so none is read.
-    Vetoed(&'a str),
+    /// The published head is green, yet GitHub evicted it from its merge queue for this reason, `CI_FAILURE` or
+    /// `CI_TIMEOUT`, and no failing merge group check is there to read: only a new commit gets it queued again.
+    Evicted(&'a str),
 }
 
 /// Red CI read for one published task pull request.
@@ -164,8 +164,8 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
     if !admits {
         return Ok(Red::Round(false));
     }
-    // A vetoed head's own failure is not shared with the base branch: its checks there are not read.
-    let shared = if let Checked::Vetoed(_) = red.checked {
+    // An eviction names no check to compare with the base branch: its checks there are not read.
+    let shared = if let Checked::Evicted(_) = red.checked {
         Shared::Own
     } else {
         let refusal = reviews.admission_refusal(red.task).await?;
@@ -231,16 +231,15 @@ async fn published(
 
 /// The failing checks, once every GitHub Actions run and commit status settled and one failed. On an evicted merge
 /// group a check that never finished fails too.
-fn failing<'a>(
+pub(super) fn failing<'a>(
     runs: &'a [CheckRun],
     statuses: &'a [CommitStatus],
     checked: Checked<'a>,
 ) -> Option<Vec<Failing<'a>>> {
-    // No job: its log may be a rerun's, so none is read.
-    if let Checked::Vetoed(name) = checked {
+    if let Checked::Evicted(reason) = checked {
         return Some(vec![Failing {
-            name,
-            conclusion: "failure",
+            name: state::MERGE_QUEUE_CHECK,
+            conclusion: reason,
             job: None,
             details: None,
         }]);
@@ -295,11 +294,11 @@ fn summary(red: &RedCi<'_>, failing: &[Failing<'_>]) -> String {
             group.as_str(),
             red.head.as_str()
         ),
-        Checked::Vetoed(check) => format!(
-            "Check {check} failed on the published head {head} before a later rerun turned its live checks green. \
-             Under repository policy a rerun cannot clear a recorded failure, so this head cannot join the merge \
-             queue. Diagnose the original failure of {check} and deliver a new commit with the fix:\n",
-            head = red.head.as_str()
+        Checked::Evicted(reason) => format!(
+            "GitHub removed published head {} from its merge queue ({reason}), and no failing merge-group check was \
+             available to inspect. Merge {}, verify checks pass, and deliver a new commit:\n",
+            red.head.as_str(),
+            red.base_branch
         ),
     };
     let start = body.len();

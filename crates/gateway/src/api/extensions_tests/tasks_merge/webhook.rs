@@ -209,7 +209,7 @@ async fn tasks_webhook_requires_authorship_opt_in_and_green_ci_on_the_approved_h
         );
         github.lock().unwrap().pulls.insert(61, pull.clone());
 
-        // Red CI on the head vetoes it for good: the check turning green on the same head changes nothing.
+        // Red CI on the head keeps it out of the queue while its live checks are red.
         github.lock().unwrap().failing_ci = true;
         accepted(
             &s,
@@ -220,19 +220,12 @@ async fn tasks_webhook_requires_authorship_opt_in_and_green_ci_on_the_approved_h
         .await;
         assert_eq!(
             admission_refusal(&s, task).await,
-            "tasks.pr_merge.failed_check"
+            "tasks.pr_merge.ci_not_green"
         );
         github.lock().unwrap().failing_ci = false;
-        let status = json!({"state": "success", "sha": HEAD, "branches": [{"name": BRANCH}]});
-        accepted(&s, "status", &status, "ignored").await;
-        accepted(&s, "check_suite", &ready, "ignored").await;
-        assert_eq!(
-            admission_refusal(&s, task).await,
-            "tasks.pr_merge.failed_check"
-        );
         assert!(operations("tasks.pr_merge").await.is_empty());
 
-        // A new reviewed head clears the veto, and is admitted once its own CI is green.
+        // A new reviewed head is admitted once its own CI is green.
         approve(task, MOVED).await;
         publication(task, 61, MOVED).await;
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(MOVED);

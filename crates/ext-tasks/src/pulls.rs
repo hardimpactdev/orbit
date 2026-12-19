@@ -1,6 +1,6 @@
 //! Tasks' reactions to its pull requests on GitHub (`task/publish-and-merge`): one level-triggered reconciliation of each
-//! task pull request ([`reactive`]), trusted reviewer feedback and red CI rounds ([`red_ci`]), the vetoes and holds it
-//! remembers between reads ([`state`]), the shared repairs of a red base branch ([`repairs`]) and queue admission.
+//! task pull request ([`reactive`]), trusted reviewer feedback and red CI rounds ([`red_ci`]), the failures and holds
+//! it remembers between reads ([`state`]), the shared repairs of a red base branch ([`repairs`]) and queue admission.
 //!
 //! Every reaction needs only the Tasks extension. Queue admission also needs the Factory's [`TaskMergePolicy`]: the
 //! Project's `auto_merge` and its declared dependency groups.

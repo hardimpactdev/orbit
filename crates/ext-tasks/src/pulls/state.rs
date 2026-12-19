@@ -11,50 +11,49 @@ const MANUAL: &str = "MANUAL";
 /// The failure recorded when GitHub evicts a pull request for red CI without naming the check.
 pub(super) const MERGE_QUEUE_CHECK: &str = "merge_queue";
 
-/// The recorded facts of one pull request.
+/// The recorded dequeue of one pull request. Its head's first red check is recorded too, as audit evidence only:
+/// admission reads live checks, so a rerun that turns them green admits the head.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(super) struct PullState {
-    /// The head whose first red check vetoes queue admission.
-    pub failed_sha: Option<String>,
-    /// That check's name.
-    pub failed_check: Option<String>,
     /// The head GitHub last took out of its merge queue.
-    pub dequeued_sha: Option<String>,
+    pub sha: Option<String>,
     /// GitHub's reason for that dequeue.
-    pub dequeued_reason: Option<String>,
+    pub reason: Option<String>,
     /// The merge group GitHub last destroyed with the pull request in it.
-    pub dequeued_group_sha: Option<String>,
+    pub group_sha: Option<String>,
 }
 
 impl PullState {
+    /// Whether GitHub took `head` out of its merge queue for `CI_FAILURE` or `CI_TIMEOUT`.
+    pub(super) fn evicted_for_ci(&self, head: &Commit) -> bool {
+        self.sha.as_deref() == Some(head.as_str())
+            && matches!(self.reason.as_deref(), Some("CI_FAILURE" | "CI_TIMEOUT"))
+    }
+
     /// The merge group GitHub destroyed when it evicted `head` for red CI, which then failed there rather than on the
     /// head itself.
     pub(super) fn evicted_group(&self, head: &Commit) -> Option<&str> {
-        (self.dequeued_sha.as_deref() == Some(head.as_str())
-            && matches!(
-                self.dequeued_reason.as_deref(),
-                Some("CI_FAILURE" | "CI_TIMEOUT")
-            ))
-        .then_some(self.dequeued_group_sha.as_deref())
-        .flatten()
+        self.evicted_for_ci(head)
+            .then_some(self.group_sha.as_deref())
+            .flatten()
     }
 
-    /// Why `head` must not join the queue: its first red check, which a rerun never clears, or a manual dequeue of the
-    /// same head. A new commit clears both.
+    /// Why `head` must not join the queue: GitHub evicted it from the queue for red CI, which a green head would only
+    /// repeat, or took it out by hand. A new commit clears both. A red check on the head itself holds nothing here:
+    /// admission reads live checks, so a rerun that turns them green admits it.
     pub(super) fn hold(&self, head: &Commit) -> Option<Refusal> {
-        if self.failed_sha.as_deref() == Some(head.as_str()) {
+        if self.evicted_for_ci(head) {
             return Some(Refusal::conflict(
                 "tasks.pr_merge.failed_check",
                 format!(
-                    "Check {} failed on head {}. A rerun does not clear it: push a new commit.",
-                    self.failed_check.as_deref().unwrap_or("unknown"),
-                    head.as_str()
+                    "GitHub removed head {} from the merge queue ({}). Queuing it again would repeat that: push a new \
+                     commit.",
+                    head.as_str(),
+                    self.reason.as_deref().unwrap_or("CI_FAILURE"),
                 ),
             ));
         }
-        if self.dequeued_sha.as_deref() == Some(head.as_str())
-            && self.dequeued_reason.as_deref() == Some(MANUAL)
-        {
+        if self.sha.as_deref() == Some(head.as_str()) && self.reason.as_deref() == Some(MANUAL) {
             return Some(Refusal::conflict(
                 "tasks.pr_merge.manually_dequeued",
                 format!(
@@ -93,8 +92,7 @@ pub(super) async fn read(project: i64, pull: u64) -> HostResult<PullState> {
     let row = default_connection()
         .map_err(database_error)?
         .query(
-            "SELECT failed_sha, failed_check, dequeued_sha, dequeued_reason, dequeued_group_sha
-             FROM task_pull_state WHERE project_id = ?1 AND pull_request = ?2",
+            "SELECT dequeued_sha, dequeued_reason, dequeued_group_sha FROM task_pull_state WHERE project_id = ?1 AND pull_request = ?2",
         )
         .bind(project)
         .bind(number(pull)?)
@@ -106,11 +104,9 @@ pub(super) async fn read(project: i64, pull: u64) -> HostResult<PullState> {
     };
     let column = |index| row.try_get::<Option<String>>(index).map_err(database_error);
     Ok(PullState {
-        failed_sha: column(0)?,
-        failed_check: column(1)?,
-        dequeued_sha: column(2)?,
-        dequeued_reason: column(3)?,
-        dequeued_group_sha: column(4)?,
+        sha: column(0)?,
+        reason: column(1)?,
+        group_sha: column(2)?,
     })
 }
 
@@ -148,8 +144,7 @@ pub(super) async fn observe(project: i64, pull: u64, head: &Commit) -> HostResul
     read(project, pull).await
 }
 
-/// Records that pull request `pull` is closed, merged or not. What was recorded for its head stays: a red check still
-/// vetoes the head if the pull request reopens on it.
+/// Records that pull request `pull` is closed, merged or not. What was recorded for its head stays.
 pub(super) async fn closed(project: i64, pull: u64) -> HostResult<()> {
     execute(
         default_connection()
@@ -237,8 +232,8 @@ pub(super) async fn record_first_ci(
     .await
 }
 
-/// Records GitHub's dequeue of `head` with its reason. An eviction for red CI also vetoes the head, as a red check
-/// would.
+/// Records GitHub's dequeue of `head` with its reason. An eviction for red CI also records the head's first failure,
+/// unless one is recorded already, so audits see the evicted head as red.
 pub(super) async fn record_dequeue(
     project: i64,
     pull: u64,
@@ -316,7 +311,7 @@ pub(super) async fn record_group(
     .await
 }
 
-/// Ends a manual dequeue's hold: the pull request was reopened, a fresh request to queue it. A failure veto stays.
+/// Ends a dequeue's hold: the pull request was reopened, a fresh request to queue it. The recorded failure stays.
 pub(super) async fn release_dequeue(project: i64, pull: u64) -> HostResult<()> {
     execute(
         default_connection()
@@ -332,7 +327,7 @@ pub(super) async fn release_dequeue(project: i64, pull: u64) -> HostResult<()> {
     .await
 }
 
-/// Forgets a pull request that merged. One closed unmerged keeps its row, so reopening the same head keeps its veto.
+/// Forgets a pull request that merged. One closed unmerged keeps its row, so its first red check stays recorded.
 pub(super) async fn remove(project: i64, pull: u64) -> HostResult<()> {
     execute(
         default_connection()
@@ -375,8 +370,28 @@ mod tests {
         1
     }
 
+    /// The recorded first failure: its check and whether it has a time.
+    async fn failure(project: i64) -> (Option<String>, Option<String>, bool) {
+        let row = default_connection()
+            .unwrap()
+            .query(
+                "SELECT failed_sha, failed_check, failed_at IS NOT NULL FROM task_pull_state
+                 WHERE project_id = ?1 AND pull_request = 5",
+            )
+            .bind(project)
+            .select_one()
+            .await
+            .unwrap()
+            .unwrap();
+        (
+            row.try_get(0).unwrap(),
+            row.try_get(1).unwrap(),
+            row.try_get::<i64>(2).unwrap() == 1,
+        )
+    }
+
     #[laravel::test(app = crate::tests::app)]
-    async fn the_first_failure_on_a_head_vetoes_it_until_a_new_head(_app: Application) {
+    async fn the_first_failure_on_a_head_is_kept_as_evidence_without_holding_it(_app: Application) {
         let project = project().await;
         let (x, y) = (commit('a'), commit('b'));
         record_failure(project, 5, &x, &check("lint"))
@@ -388,17 +403,22 @@ mod tests {
         // A late failure of another head never replaces the live head's.
         record_failure(project, 5, &y, &check("old")).await.unwrap();
         let state = observe(project, 5, &x).await.unwrap();
-        assert_eq!(state.failed_check.as_deref(), Some("lint"));
-        assert_eq!(state.hold(&x).unwrap().code, "tasks.pr_merge.failed_check");
+        assert_eq!(
+            failure(project).await,
+            (Some(x.as_str().to_owned()), Some("lint".to_owned()), true)
+        );
+        // Admission reads live checks: a rerun that turns them green admits the head.
+        assert!(state.hold(&x).is_none());
 
-        // A new head clears the veto.
+        // A new head clears the evidence.
         let state = observe(project, 5, &y).await.unwrap();
         assert_eq!(state, PullState::default());
+        assert_eq!(failure(project).await, (None, None, false));
         assert!(state.hold(&y).is_none());
     }
 
     #[laravel::test(app = crate::tests::app)]
-    async fn dequeues_hold_a_manual_head_and_veto_a_red_eviction(_app: Application) {
+    async fn dequeues_hold_a_manual_head_and_a_red_eviction(_app: Application) {
         let project = project().await;
         let (x, y, group) = (commit('a'), commit('b'), commit('c'));
         record_dequeue(project, 5, &x, Some("MANUAL"))
@@ -409,20 +429,28 @@ mod tests {
             .await
             .unwrap();
         let state = read(project, 5).await.unwrap();
-        assert_eq!(state.dequeued_reason.as_deref(), Some("MANUAL"));
-        assert_eq!(state.dequeued_group_sha.as_deref(), Some(group.as_str()));
+        assert_eq!(state.reason.as_deref(), Some("MANUAL"));
+        assert_eq!(state.group_sha.as_deref(), Some(group.as_str()));
         assert_eq!(
             state.hold(&x).unwrap().code,
             "tasks.pr_merge.manually_dequeued"
         );
 
-        record_dequeue(project, 5, &y, Some("CI_FAILURE"))
-            .await
-            .unwrap();
-        let state = observe(project, 5, &y).await.unwrap();
-        assert_eq!(state.failed_check.as_deref(), Some("merge_queue"));
-        assert_eq!(state.dequeued_group_sha, None);
-        assert_eq!(state.hold(&y).unwrap().code, "tasks.pr_merge.failed_check");
+        assert!(!state.evicted_for_ci(&x));
+
+        for reason in ["CI_FAILURE", "CI_TIMEOUT"] {
+            remove(project, 5).await.unwrap();
+            record_dequeue(project, 5, &y, Some(reason)).await.unwrap();
+            let state = observe(project, 5, &y).await.unwrap();
+            assert_eq!(failure(project).await.1.as_deref(), Some("merge_queue"));
+            assert_eq!(state.group_sha, None);
+            assert!(state.evicted_for_ci(&y));
+            assert!(!state.evicted_for_ci(&x));
+            let hold = state.hold(&y).unwrap();
+            assert_eq!(hold.code, "tasks.pr_merge.failed_check");
+            assert!(hold.message.contains(reason), "{}", hold.message);
+            assert!(!hold.message.contains("rerun"), "{}", hold.message);
+        }
 
         // A group that merged records nothing.
         remove(project, 5).await.unwrap();

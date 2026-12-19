@@ -1249,17 +1249,7 @@ async fn an_observer_error_leaves_startup_and_github_app_show_working() {
     assert_eq!(show["status"], "registered");
     assert_eq!(show["events"], Value::Null);
     assert_eq!(show["webhook_events_ok"], false);
-    assert_eq!(
-        show["missing_events"],
-        json!([
-            "push",
-            "check_suite",
-            "check_run",
-            "status",
-            "release",
-            "pull_request"
-        ])
-    );
+    assert_eq!(show["missing_events"], json!(crate::db::github::APP_EVENTS));
     assert_eq!(
         show["actions_observation"],
         json!([{
@@ -1305,7 +1295,7 @@ async fn github_app_show_reports_the_observation_summary_per_source() {
     );
     // The readiness fields keep their meaning beside it.
     assert_eq!(show["webhook_events_ok"], false);
-    assert_eq!(show["missing_events"].as_array().unwrap().len(), 6);
+    assert_eq!(show["missing_events"].as_array().unwrap().len(), 11);
 }
 
 #[laravel::test(app = testing)]
