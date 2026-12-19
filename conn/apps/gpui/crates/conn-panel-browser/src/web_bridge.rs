@@ -1563,6 +1563,7 @@ mod tests {
             let context = crate::web_panel::WebPanelContext {
                 settings: None,
                 owner_key: "linked:B".into(),
+                environment_id: None,
                 thread_id: Some("B".into()),
                 project_id: Some("linked:p".into()),
                 #[cfg(feature = "panel-api")]
@@ -1595,6 +1596,7 @@ mod tests {
             let linked_general = crate::web_panel::WebPanelContext {
                 settings: None,
                 owner_key: "linked:G".into(),
+                environment_id: None,
                 thread_id: Some("G".into()),
                 project_id: None,
                 workspace_root: None,
@@ -1609,6 +1611,7 @@ mod tests {
             let unresolved = crate::web_panel::WebPanelContext {
                 settings: None,
                 owner_key: "local:U".into(),
+                environment_id: None,
                 thread_id: Some("U".into()),
                 project_id: None,
                 workspace_root: None,

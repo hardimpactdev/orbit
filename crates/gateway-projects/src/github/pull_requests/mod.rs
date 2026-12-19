@@ -607,6 +607,7 @@ pub async fn fetch_pr_detail(
     let detail = json!({
         "summary": summary_obj,
         "headSha": trimmed(raw.get("headRefOid")),
+        "baseSha": trimmed(raw.get("baseRefOid")),
         "createdAt": trimmed(raw.get("createdAt")),
         "body": text(raw, "body"),
         "labels": labels(raw.get("labels").unwrap_or(&Value::Null)),
