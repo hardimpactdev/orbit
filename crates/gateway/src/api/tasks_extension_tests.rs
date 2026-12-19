@@ -1880,9 +1880,10 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                     ))
                     .with_code("action.unknown"));
                 }
-                action::INSTANCE_DESTROY | action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => {
-                    json!({})
-                }
+                // `{}` is no `task.work` reply, so the fake answers Station's clean read of the task checkout.
+                action::INSTANCE_DESTROY
+                | action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS
+                | rpc::kind::TASK_WORK => json!({}),
                 _ => panic!("unexpected task order {kind}"),
             })
         });
