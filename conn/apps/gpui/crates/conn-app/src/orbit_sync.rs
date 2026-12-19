@@ -67,14 +67,33 @@ pub(crate) struct ConfirmedHubAccount {
 impl ConfirmedHubAccount {
     /// The scope a successful `/conn/me` answer from `hub` confirmed. `None` when the answer
     /// names no node: nothing is confirmed then.
+    ///
+    /// The Hub identity is the Gateway origin plus the Orbit Node id that answer carried, when
+    /// the Hub sent one. [`HubProjectSync::set_identity`] counts a new Node id as a new Hub, and
+    /// the origin alone never changes, so the id keeps a replaced Hub's cache file from ever
+    /// being read back for its successor, in this process or the next.
     #[must_use]
     pub(crate) fn of(hub: &str, confirmed_node: &OrbitNode) -> Option<Self> {
         let hub = hub.trim();
         let account = confirmed_node.name.trim();
-        (!hub.is_empty() && !account.is_empty()).then(|| Self {
-            hub: hub.to_owned(),
+        if hub.is_empty() || account.is_empty() {
+            return None;
+        }
+        let hub = match confirmed_node.id {
+            0 => hub.to_owned(),
+            id => format!("{hub}#node={id}"),
+        };
+        Some(Self {
+            hub,
             account: account.to_owned(),
         })
+    }
+
+    fn scope(&self) -> conn_desktop::orbit::CacheScope {
+        conn_desktop::orbit::CacheScope {
+            hub_identity: self.hub.clone(),
+            account_identity: self.account.clone(),
+        }
     }
 
     /// The scope a successful answer from the live Gateway confirmed.
@@ -216,7 +235,17 @@ impl HubProjectSync {
         }
         self.generation += 1;
         if let Some(reader) = &self.reader {
-            reader.with_cache(ProjectIdentityCache::reset);
+            let replaced_scope = self.confirmed.as_ref().map(ConfirmedHubAccount::scope);
+            reader.with_cache(|cache| {
+                // The replaced Hub's file goes too, while the cache still holds its scope (a
+                // fetch for the new Hub may already have confirmed the new one: that stays).
+                if let Ok(ticket) = cache.ticket()
+                    && Some(ticket.scope()) == replaced_scope.as_ref()
+                {
+                    let _ = cache.revoke(&ticket);
+                }
+                cache.reset();
+            });
         }
         if !cfg!(test) {
             self.reader = None;
@@ -1371,8 +1400,12 @@ pub(crate) mod tests {
     }
 
     fn who(hub: &str, account: &str) -> ConfirmedHubAccount {
+        who_on_node(hub, account, 0)
+    }
+
+    fn who_on_node(hub: &str, account: &str, node_id: i64) -> ConfirmedHubAccount {
         let node = OrbitNode {
-            id: 0,
+            id: node_id,
             name: account.to_owned(),
             wireguard_ip: String::new(),
             profile: None,
@@ -1574,6 +1607,74 @@ pub(crate) mod tests {
         assert!(!authorization_withdrawn(&ProfileError::Unreachable(
             "down".to_owned()
         )));
+    }
+
+    /// A replaced Hub (a new Orbit Node id behind the same Gateway origin and node name) never
+    /// shows its predecessor's cached identity: not after the replacement, not in a fresh process.
+    #[test]
+    fn orbit_filing_hub_replacement_never_rehydrates_the_old_hubs_identity() {
+        let gateway = "https://gateway.orbit";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hub = Arc::new(ScriptedHub::default());
+        let mut sync = sync_with(&hub, ProjectIdentityCache::new(dir.path()));
+        assert!(!sync.set_identity(1));
+        sync.confirm(&who_on_node(gateway, "nick", 1));
+        hub.push_json(&body(&[("t1", 7)], &rocket()));
+        shown(run(&mut sync));
+
+        // The Hub is replaced: Node 2, same origin, same node name.
+        assert!(sync.set_identity(2));
+        assert!(sync.filings().is_none());
+        assert!(
+            matches!(
+                sync.confirm(&who_on_node(gateway, "nick", 2)),
+                ProjectSyncApplied::Kept
+            ),
+            "the new Hub has no cache of its own yet"
+        );
+        assert!(sync.filings().is_none());
+        // Its first read fails transiently: still nothing of the old Hub's.
+        hub.push(Err(conn_desktop::orbit::GatewayError::Network(
+            "down".to_owned(),
+        )));
+        assert!(matches!(run(&mut sync), ProjectSyncApplied::Kept));
+        assert!(sync.filings().is_none());
+
+        // A fresh process on the new Hub finds nothing to show either.
+        let mut fresh = sync_with(
+            &Arc::new(ScriptedHub::default()),
+            ProjectIdentityCache::new(dir.path()),
+        );
+        assert!(!fresh.set_identity(2));
+        assert!(matches!(
+            fresh.confirm(&who_on_node(gateway, "nick", 2)),
+            ProjectSyncApplied::Kept
+        ));
+        assert!(fresh.filings().is_none());
+        // And the old Hub's file was revoked on replacement, not just shadowed.
+        let mut old = sync_with(
+            &Arc::new(ScriptedHub::default()),
+            ProjectIdentityCache::new(dir.path()),
+        );
+        assert!(matches!(
+            old.confirm(&who_on_node(gateway, "nick", 1)),
+            ProjectSyncApplied::Kept
+        ));
+    }
+
+    /// The Hub identity a confirmation carries changes with the Node id the Hub assigned.
+    #[test]
+    fn orbit_filing_scope_carries_the_hub_assigned_node_id() {
+        let gateway = "https://gateway.orbit";
+        assert_ne!(
+            who_on_node(gateway, "nick", 1),
+            who_on_node(gateway, "nick", 2)
+        );
+        assert_eq!(who_on_node(gateway, "nick", 0).hub, gateway);
+        assert_eq!(
+            who_on_node(gateway, "nick", 2).hub,
+            "https://gateway.orbit#node=2"
+        );
     }
 
     #[test]
