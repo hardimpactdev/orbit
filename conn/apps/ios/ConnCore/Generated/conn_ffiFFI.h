@@ -1500,6 +1500,11 @@ RustBuffer uniffi_conn_ffi_fn_func_question_set_custom_answer(RustBuffer pending
 RustBuffer uniffi_conn_ffi_fn_func_question_toggle_option(RustBuffer pending, RustBuffer question_id, RustBuffer drafts, RustBuffer value, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_MAP_REVIEW_COORDINATES
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_MAP_REVIEW_COORDINATES
+RustBuffer uniffi_conn_ffi_fn_func_map_review_coordinates(RustBuffer patch, RustBuffer request, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_BUILTIN_THEMES
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_BUILTIN_THEMES
 RustBuffer uniffi_conn_ffi_fn_func_builtin_themes(RustCallStatus *_Nonnull out_status
@@ -1923,6 +1928,12 @@ uint16_t uniffi_conn_ffi_checksum_func_question_set_custom_answer(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_QUESTION_TOGGLE_OPTION
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_QUESTION_TOGGLE_OPTION
 uint16_t uniffi_conn_ffi_checksum_func_question_toggle_option(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_MAP_REVIEW_COORDINATES
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_MAP_REVIEW_COORDINATES
+uint16_t uniffi_conn_ffi_checksum_func_map_review_coordinates(void
     
 );
 #endif
