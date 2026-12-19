@@ -40,7 +40,17 @@ async fn settle(
     result: impl FnOnce(Option<&'static str>) -> HostResult<Checked>,
 ) -> (PendingCheck, task_checks::Run, HostResult<Option<Refusal>>) {
     if let Some(id) = operation {
-        record_check(task, id).await.unwrap();
+        // Only the recorded Operation matters here; `record_check` also publishes, which needs the Gateway's outbox.
+        let mut workflow = store::workflow(task).await.unwrap().unwrap();
+        let Step::Checking {
+            operation: recorded,
+            ..
+        } = &mut workflow.step
+        else {
+            panic!("the task is not checking");
+        };
+        *recorded = Some(id);
+        store::save(task, &workflow).await.unwrap();
     }
     let pending = pending_check(task).await.unwrap().expect("a pending check");
     let refusal = check::refusal(task, &pending).await.unwrap();

@@ -468,7 +468,7 @@ class ApiDrift(unittest.TestCase):
     """api-drift reads operations.txt's three kinds: generated, `contract` (defined in
     contracts/gateway-operations) and `unsupported`."""
 
-    def drift(self, listed, served, defined=("operation-show",), pin=True, inventory=None):
+    def drift(self, listed, served, defined=("operation-show",), pin=True, inventory=None, test_pin=True):
         import contextlib
         import hashlib
         import io
@@ -483,6 +483,8 @@ class ApiDrift(unittest.TestCase):
             (root / "docs/openapi.json").write_bytes(doc)
             digest = hashlib.sha256(doc).hexdigest() if pin else "0" * 64
             (api / "openapi.source").write_text(f'document = "../../../../../docs/openapi.json"\nsha256 = "{digest}"\n')
+            (api / "tests").mkdir()
+            (api / "tests/openapi.sha256").write_text((hashlib.sha256(doc).hexdigest() if test_pin else "1" * 64) + "\n")
             (api / "operations.txt").write_text(listed)
             src = root / "contracts/gateway-operations/src"
             src.mkdir(parents=True)
@@ -535,6 +537,15 @@ class ApiDrift(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("pin is not the sha256", out)
         self.assertIn("dev/regenerate-gateway-api-pins.sh", out)
+
+    def test_a_stale_generated_test_pin_fails(self):
+        # openapi.source is current, but the generated tests/openapi.sha256 still names an older document.
+        code, out = self.drift("a\n", ["a"], test_pin=False)
+        self.assertEqual(code, 1, out)
+        self.assertIn("tests/openapi.sha256 is not the sha256 of the document", out)
+        self.assertIn("dev/regenerate-gateway-api-pins.sh", out)
+        self.assertNotIn("conn-gateway-api's pin is not", out)
+        self.assertIn(f"tests/openapi.sha256 {'1' * 64}", out)
 
     def test_the_real_list_keeps_the_historical_46(self):
         import io
@@ -1622,6 +1633,111 @@ class LocalSteps(unittest.TestCase):
         steps, info = selected("conn/docs/index.mdx", "docs/index.mdx")
         self.assertEqual({g for g, _ in steps}, {"conn-docs", "orbit-docs"})
         self.assertEqual(info["orbit_releases"], [])
+
+
+class TaskCheckProfile(unittest.TestCase):
+    """--task-check, monorepo/task-check.sh's profile: the steps hosted CI runs on parallel runners are skipped
+    with a reason; every other step, and plan and run without the flag, are unchanged."""
+
+    GATEWAY_API = "contracts/check-gateway-api.sh (served document to generated client, negatives)"
+    PIN_DIFF = ("docs/openapi.json", "conn/apps/server/crates/conn-gateway-api/openapi.source",
+                "conn/apps/server/crates/conn-gateway-api/tests/openapi.sha256", "crates/gateway/src/app.rs")
+
+    def profiled(self, *paths):
+        steps, _ = check.plan(list(paths), graphs=GRAPHS, workspace=WORKSPACE)
+        check.task_check_profile(steps)
+        kept = {(s.group, s.label) for s in steps if not s.deferred}
+        deferred = {(s.group, s.label) for s in steps if s.deferred}
+        self.assertEqual({s.deferred for s in steps if s.deferred} - {check.DEFERRED_REASON}, set())
+        return kept, deferred
+
+    def test_an_openapi_and_pin_diff_defers_the_gateway_api_script_only(self):
+        kept, deferred = self.profiled(*self.PIN_DIFF)
+        self.assertEqual(deferred, {("api-contract", self.GATEWAY_API)})
+        self.assertTrue({("api-contract", "operations against docs/openapi.json"),
+                         ("orbit", "fmt"), ("orbit", "clippy"), ("orbit", "test")} <= kept, kept)
+        # A pin-only OpenAPI change selects no Conn Server check to defer.
+        self.assertFalse(any(g == "conn-server" for g, _ in kept | deferred))
+
+    def test_a_conn_server_diff_defers_flows_and_the_musl_build_and_keeps_rust(self):
+        kept, deferred = self.profiled("conn/apps/server/src/main.rs")
+        self.assertEqual(deferred, {("conn-server", "tools/check.sh --group flows"),
+                                    ("conn-server", "musl release build")})
+        self.assertIn(("conn-server", "tools/check.sh --group rust"), kept)
+
+    def test_a_change_to_only_the_deferred_script_still_runs_checks(self):
+        kept, deferred = self.profiled("contracts/check-gateway-api.sh")
+        self.assertEqual(deferred, {("api-contract", self.GATEWAY_API)})
+        self.assertIn(("api-contract", "operations against docs/openapi.json"), kept)
+
+    def test_plan_and_run_without_the_flag_are_unchanged(self):
+        for paths in (self.PIN_DIFF, ("conn/apps/server/src/main.rs",)):
+            with self.subTest(paths=paths):
+                steps, info = check.plan(list(paths), graphs=GRAPHS, workspace=WORKSPACE)
+                self.assertFalse(any(s.deferred for s in steps))
+                self.assertNotIn("deferred", info)
+        out = self.cli("plan", "--paths", *self.PIN_DIFF)
+        self.assertNotIn("deferred", out)
+        self.assertIn(f"    [api-contract] {self.GATEWAY_API}", out)
+        out = self.cli("plan", "--task-check", "--paths", *self.PIN_DIFF)
+        self.assertIn(f"SKIP ({check.DEFERRED_REASON})  [api-contract] {self.GATEWAY_API}", out)
+        self.assertIn('"deferred": [', out)
+
+    def cli(self, *argv):
+        import contextlib
+        import io
+        with contextlib.redirect_stdout(io.StringIO()) as out, patch.object(sys, "argv", ["check.py", *argv]):
+            self.assertEqual(check.main(), 0)
+        return out.getvalue()
+
+    def fake_steps(self):
+        # The deferred programs' folder is `monorepo`, where neither script exists: run without the flag, they
+        # are missing tools (setup failures), never the real 30-minute scripts.
+        return [
+            check.Step("api-contract", "drift", ".", ["true"]),
+            check.Step("api-contract", "script", "monorepo", ["contracts/check-gateway-api.sh"]),
+            check.Step("conn-server", "rust", ".", ["true"]),
+            check.Step("conn-server", "flows", "monorepo", ["tools/check.sh", "--group", "flows"]),
+            check.Step("conn-server", "musl", "monorepo", ["cargo", "build-musl-release"], needs="musl-gcc"),
+        ]
+
+    def strict_run(self, steps, task_check=True):
+        import contextlib
+        import io
+        import tempfile
+        argv = ["check.py", "run", "--strict", "--paths", "x"] + (["--task-check"] if task_check else [])
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()) as out, \
+                patch.object(check, "plan", return_value=(steps, {})), \
+                patch.object(sys, "argv", [*argv, "--report", f"{directory}/r.json"]):
+            code = check.main()
+            document = json.loads(Path(f"{directory}/r.json").read_text())
+        return code, out.getvalue(), document
+
+    def test_run_reports_deferred_steps_as_skipped_with_their_reason(self):
+        code, out, document = self.strict_run(self.fake_steps())
+        self.assertEqual(code, 0, out)
+        self.assertEqual({k: document[k] for k in ("status", "exit_code", "failures")},
+                         {"status": "passed", "exit_code": 0, "failures": {"check": 0, "setup": 0}})
+        self.assertEqual([(r["step"], r["result"], r.get("reason")) for r in document["steps"]], [
+            ("drift", "passed", None), ("script", "skipped", check.DEFERRED_REASON), ("rust", "passed", None),
+            ("flows", "skipped", check.DEFERRED_REASON), ("musl", "skipped", check.DEFERRED_REASON)])
+        self.assertIn(f"SKIP  [conn-server] flows: {check.DEFERRED_REASON}", out)
+        self.assertIn("2 passed, 0 inapplicable (platform or live), 3 deferred to hosted CI, 0 failed", out)
+        # Without the flag the same steps are run as before: here, three missing tools.
+        code, out, document = self.strict_run(self.fake_steps(), task_check=False)
+        self.assertEqual((code, document["failures"]), (2, {"check": 0, "setup": 3}), out)
+        self.assertFalse(any(r["result"] == "skipped" for r in document["steps"]))
+
+    def test_strict_failures_and_the_zero_executed_guard_hold(self):
+        failing = check.Step("orbit", "test", ".", ["sh", "-c", "exit 3"])
+        code, out, document = self.strict_run([failing, *self.fake_steps()[1:2]])
+        self.assertEqual((code, document["status"]), (1, "check_failure"), out)
+        # Only deferred steps: nothing executed, a setup failure, never a pass.
+        code, out, document = self.strict_run([s for s in self.fake_steps() if s.label in ("script", "flows")])
+        self.assertEqual((code, document["status"]), (2, "setup_failure"), out)
+        self.assertEqual([(r["step"], r["result"]) for r in document["steps"]],
+                         [("script", "skipped"), ("flows", "skipped"), ("executed", "failed")])
+        self.assertIn("no check step ran", out)
 
 
 class VerifyImport(unittest.TestCase):

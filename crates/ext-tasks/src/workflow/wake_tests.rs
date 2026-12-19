@@ -262,6 +262,29 @@ impl Fake {
             .collect()
     }
 
+    /// Records an Operation of `kind` that already ended as `status` with `error_code`, as one a restart left behind.
+    pub(super) fn ended_operation(
+        &self,
+        kind: &str,
+        status: OperationStatus,
+        error_code: Option<&str>,
+    ) -> Uuid {
+        let id = Uuid::new_v4();
+        self.operations.lock().unwrap().push(Run {
+            facts: OperationFacts {
+                id,
+                kind: kind.into(),
+                node: "dev".into(),
+                status,
+                error: error_code.map(str::to_owned),
+                error_code: error_code.map(str::to_owned),
+            },
+            input: Value::Null,
+            job: None,
+        });
+        id
+    }
+
     fn find(&self, id: Uuid) -> Option<OperationFacts> {
         self.operations
             .lock()
@@ -1281,13 +1304,6 @@ impl TaskMergeQueue for MergeQueue {
 
     fn start(&self, _task: i64, _pull_request: u64) -> BoxFuture<'_, HostResult<OperationFacts>> {
         unreachable!("start")
-    }
-
-    fn start_dependency_merge(
-        &self,
-        _tasks: Vec<i64>,
-    ) -> BoxFuture<'_, HostResult<OperationFacts>> {
-        unreachable!("start_dependency_merge")
     }
 }
 
@@ -3641,6 +3657,9 @@ mod conflict_tests;
 
 #[path = "retry_tests.rs"]
 mod retry_tests;
+
+#[path = "check_interruption_tests.rs"]
+mod check_interruption_tests;
 
 #[path = "deploy_tests.rs"]
 mod deploy_tests;

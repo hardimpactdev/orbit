@@ -320,11 +320,6 @@ pub trait TaskMergeQueue: Send + Sync + 'static {
 
     /// Starts a `tasks.pr_merge` Operation. Its success means GitHub accepted the enqueue.
     fn start(&self, task: i64, pull_request: u64) -> BoxFuture<'_, HostResult<OperationFacts>>;
-
-    /// Starts a `tasks.dependency_merge` Operation for a complete group in dependency order.
-    /// Each invocation skips the confirmed merged prefix and acts on at most one PR.
-    /// Invoke again on a relevant GitHub event to advance the group.
-    fn start_dependency_merge(&self, tasks: Vec<i64>) -> BoxFuture<'_, HostResult<OperationFacts>>;
 }
 
 /// The merge queue policy the Factory owns: whether a Project admits pull requests to GitHub's merge queue

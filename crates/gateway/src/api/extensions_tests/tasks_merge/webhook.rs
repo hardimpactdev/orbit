@@ -331,11 +331,12 @@ async fn tasks_webhook_advances_dependency_group_on_confirmed_merges() {
     app.scope(async || {
         let s = state(&app).await;
         let tasks = group(&s, &github, Some(SECRET)).await.map(|(task, _)| task);
+        register(&app, &tasks).await.unwrap();
         github.lock().unwrap().failing_ci = true;
-        let registered = advance(&app, &tasks).await;
+        assert!(advance(&app, tasks[0]).await.is_none());
         assert_eq!(
-            registered.error_code.as_deref(),
-            Some("tasks.pr_merge.ci_not_green")
+            admission_refusal(&s, tasks[0]).await,
+            "tasks.pr_merge.ci_not_green"
         );
         github.lock().unwrap().failing_ci = false;
 
@@ -344,7 +345,6 @@ async fn tasks_webhook_advances_dependency_group_on_confirmed_merges() {
         let leader = completed_check("check_suite", 61, HEAD);
         accepted(&s, "check_suite", &leader, "scheduled").await;
         let op = operations("tasks.dependency_merge").await.remove(0);
-        assert_ne!(op.id, registered.id);
         assert_eq!(
             settled(&app, op.id, tasks[0]).await.status,
             db::Status::Succeeded

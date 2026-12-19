@@ -152,7 +152,7 @@ class TaskCheckTests(unittest.TestCase):
             "mac": [*user, "/opt/homebrew/bin", "/opt/homebrew/sbin", *MAC_SYSTEM_PATH.split(":")],
         }
         for name, inherited in launchers.items():
-            for mode, expected in (((), "run --strict"), (("--plan",), "plan")):
+            for mode, expected in (((), "run --strict --task-check"), (("--plan",), "plan --task-check")):
                 with self.subTest(launcher=name, mode=expected):
                     code, out, seen = self.run_check(*mode, mac=name == "mac", nats="nats://127.0.0.1:4222")
                     self.assertEqual((code, seen), (0, f"{expected} --diff {self.first}..{self.second}"), out)
@@ -183,9 +183,9 @@ class TaskCheckTests(unittest.TestCase):
         self.git("update-ref", "refs/remotes/origin/main", self.first)
         code, out, seen = self.run_check()
         self.assertEqual(code, 0, out)
-        self.assertEqual(seen, f"run --strict --diff {self.first}..{self.second}")
+        self.assertEqual(seen, f"run --strict --task-check --diff {self.first}..{self.second}")
         code, out, seen = self.run_check("--plan")
-        self.assertEqual((code, seen), (0, f"plan --diff {self.first}..{self.second}"), out)
+        self.assertEqual((code, seen), (0, f"plan --task-check --diff {self.first}..{self.second}"), out)
 
     def test_a_missing_remote_main_fails_even_with_a_local_branch_of_that_name(self):
         # A resumed task branch has only its own remote branch; neither it nor a local `origin/main`
@@ -208,7 +208,7 @@ class TaskCheckTests(unittest.TestCase):
 
     def test_a_pinned_base_must_be_a_full_known_commit_id(self):
         code, out, seen = self.run_check(base=self.first)
-        self.assertEqual((code, seen), (0, f"run --strict --diff {self.first}..{self.second}"), out)
+        self.assertEqual((code, seen), (0, f"run --strict --task-check --diff {self.first}..{self.second}"), out)
         for base, message in ((self.first[:12], "full 40-character commit id"), ("main", "full 40-character"),
                               ("f" * 40, "is not a commit in this clone"),
                               (self.first + "\nrm -rf /", "full 40-character")):
@@ -249,7 +249,7 @@ class TaskCheckTests(unittest.TestCase):
                  if any((Path(d) / n).exists() for d in ("/usr/local/bin", "/usr/bin", "/bin", "/opt/homebrew/bin"))]
         if newer:
             code, out, seen = self.run_check(mac=True)
-            self.assertEqual((code, seen), (0, f"run --strict --diff {self.first}..{self.second}"), out)
+            self.assertEqual((code, seen), (0, f"run --strict --task-check --diff {self.first}..{self.second}"), out)
             nested, selected, shim, mode = (self.repo / "monorepo/check.py.python").read_text().splitlines()
             self.assertEqual(nested, f"True {selected}")
             self.assertNotEqual(Path(selected).parent, self.home / ".cargo/bin")
@@ -292,13 +292,13 @@ class TaskCheckTests(unittest.TestCase):
             with self.subTest(mac=mac):
                 code, out, seen = self.run_check("--report", str(report), mac=mac)
                 self.assertEqual((code, seen),
-                                 (0, f"run --strict --diff {self.first}..{self.second} --report {report}"), out)
+                                 (0, f"run --strict --task-check --diff {self.first}..{self.second} --report {report}"), out)
                 self.assertEqual(json.loads(report.read_text()), {"stub": 0})
         # A relative path is the caller's: the launcher starts in the `docs` application folder, and the
         # documented command changes to the checkout first.
         code, out, seen = self.run_check("--report", "rel.json")
         self.assertEqual((code, seen),
-                         (0, f"run --strict --diff {self.first}..{self.second} --report {self.repo / 'rel.json'}"), out)
+                         (0, f"run --strict --task-check --diff {self.first}..{self.second} --report {self.repo / 'rel.json'}"), out)
 
     def test_check_py_exit_codes_pass_through(self):
         self.git("update-ref", "refs/remotes/origin/main", self.first)

@@ -19,9 +19,11 @@
 # `~/.cargo/bin`, `~/.bun/bin`), then Orbit's runtime, the system and Homebrew, each folder once and only absolute ones. It selects Python 3.11+ explicitly
 # (a Mac's /usr/bin/python3 is older) and puts a private `python3` link to it first on PATH, so every step and nested
 # tool that runs bare python3 uses it. It requires git, cargo, rustup and node, resolves the base with checked
-# assignments, and runs `monorepo/check.py run --strict` on base's merge base..HEAD. The strict run fails a missing
-# tool, an empty selection or a run where no step executed, and reports platform and live steps as inapplicable,
-# never as passed. A task check never replaces CI's hosted Required checks.
+# assignments, and runs `monorepo/check.py run --strict --task-check` on base's merge base..HEAD. The strict run fails
+# a missing tool, an empty selection or a run where no step executed, and reports platform and live steps as
+# inapplicable, never as passed. --task-check skips, as `skipped` with its reason, the multi-target, release and
+# negative-proof steps hosted CI runs on its parallel runners (check.py's TASK_CHECK_DEFERRED). A task check never
+# replaces CI's hosted Required checks.
 set -euo pipefail
 
 usage() { printf 'usage: %s [--plan | --report <file>]\n' "$0" >&2; exit 2; }
@@ -122,11 +124,11 @@ export PATH="$shim:$PATH"
 printf 'task-check: %s..%s (merge base of %s %s and HEAD; %s)\n' "$merge" "$head" "$source" "$base" "$python"
 status=0
 if [ "$mode" = plan ]; then
-  "$python" -I monorepo/check.py plan --diff "$merge..$head" || status=$?
+  "$python" -I monorepo/check.py plan --task-check --diff "$merge..$head" || status=$?
 else
   # A stale report never stands for this run: check.py fills the emptied file.
   if [ -n "$report" ]; then : >"$report" || { r=$report; report=""; fail "cannot write the report $r"; }; fi
-  "$python" -I monorepo/check.py run --strict --diff "$merge..$head" ${report:+--report "$report"} || status=$?
+  "$python" -I monorepo/check.py run --strict --task-check --diff "$merge..$head" ${report:+--report "$report"} || status=$?
 fi
 case "$status" in
   0 | 1 | 2) ;;
