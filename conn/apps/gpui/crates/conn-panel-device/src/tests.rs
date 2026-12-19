@@ -160,8 +160,9 @@ fn dead_connection(
     )
 }
 
-/// A runtime that is never driven: its connections queue every call and stream, and nothing
-/// wakes the panel's tasks from another thread, which the test scheduler rejects.
+/// A runtime no other thread drives: its connections queue every call and stream until a test
+/// runs it on its own thread, so nothing wakes the panel's tasks from another thread, which the
+/// test scheduler rejects.
 fn idle_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -215,6 +216,57 @@ fn a_new_connection_subscribes_again_and_leaves_finding_devices(cx: &mut TestApp
     assert!(!cx.update(|cx| panel.read(cx).loading_for_test()));
     let shown = labels(cx, window);
     assert!(!shown.iter().any(|l| l == "Finding devices…"), "{shown:?}");
+    rt.shutdown_background();
+}
+
+#[gpui_kit::test]
+fn replies_from_a_connection_the_panel_left_change_nothing(cx: &mut TestAppContext) {
+    let rt = idle_runtime();
+    let (_window, panel) = mount(cx);
+    let (a, _a_events) = dead_connection(&rt);
+    let (b, _b_events) = dead_connection(&rt);
+
+    // On A: a host form is open mid-save, and `device.list` is in flight.
+    let a_epoch = cx.update(|cx| {
+        panel.update(cx, |p, cx| {
+            p.set_connection(Some(a.clone()), cx);
+            p.host_config = Some(super::HostConfigScreen::Overview);
+            p.host_saving = true;
+            p.host_error = Some("A's error".to_owned());
+            p.connection_epoch
+        })
+    });
+
+    // A -> B: A's host forms, which may hold its tokens, close and B's `device.list` starts.
+    cx.update(|cx| {
+        panel.update(cx, |p, cx| {
+            p.set_connection(Some(b.clone()), cx);
+            assert_ne!(p.connection_epoch, a_epoch);
+            assert!(p.host_config.is_none() && !p.host_saving && p.host_error.is_none());
+            assert!(p.list_pending, "device.list asks B");
+        });
+    });
+
+    // A fails its queued `device.list` now: B neither shows A's error nor stops waiting.
+    a.close();
+    rt.block_on(async { tokio::time::sleep(std::time::Duration::from_millis(50)).await });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        let p = panel.read(cx);
+        assert_eq!(p.state_error, None, "A's failure stays off B");
+        assert!(p.list_pending, "B's own device.list still decides");
+        assert!(p.loading_for_test());
+    });
+
+    // B -> A: the same connection again is a new epoch, so A's older replies stay dropped.
+    cx.update(|cx| {
+        panel.update(cx, |p, cx| {
+            let b_epoch = p.connection_epoch;
+            p.set_connection(Some(a.clone()), cx);
+            assert_ne!(p.connection_epoch, b_epoch);
+            assert_ne!(p.connection_epoch, a_epoch);
+        });
+    });
     rt.shutdown_background();
 }
 
@@ -288,8 +340,9 @@ fn vm_candidate(rt: &tokio::runtime::Runtime) -> super::ScreenCandidate {
         label: "mac-vm-1".to_owned(),
         host: Some("studio".to_owned()),
         server_environment_id: Some("env-mac-vm-1".to_owned()),
-        connection,
+        connection: Some(connection),
         current: false,
+        kind: super::ScreenCandidateKind::Instance,
     }
 }
 
@@ -308,12 +361,14 @@ fn lists_mac_vms_and_opens_one_without_device_chrome(cx: &mut TestAppContext) {
         panel.update(cx, |p, cx| {
             p.vm.entries = vec![super::vm_stream::VmEntry {
                 candidate: candidate.clone(),
-                status: conn_client::screen::ScreenStatusResponse {
-                    available: true,
-                    enabled: true,
-                    socket_present: true,
-                    protocol_version: Some(1),
-                },
+                outcome: super::vm_stream::VmProbeOutcome::Usable(
+                    conn_client::screen::ScreenStatusResponse {
+                        available: true,
+                        enabled: true,
+                        socket_present: true,
+                        protocol_version: Some(1),
+                    },
+                ),
             }];
             cx.notify();
         });
@@ -620,4 +675,87 @@ fn the_open_vm_closes_when_its_target_leaves_or_changes(cx: &mut TestAppContext)
     hand(cx, Vec::new());
     assert!(!selected(cx), "a removed VM closes");
     rt.shutdown_background();
+}
+
+#[gpui_kit::test]
+fn find_vms_with_zero_candidates_shows_no_mac_vms_found(cx: &mut TestAppContext) {
+    let (window, panel) = mount(cx);
+    apply(cx, &panel, state("ready", 1));
+    cx.update(|cx| panel.update(cx, |p, cx| p.set_visible(true, cx)));
+
+    // Before clicking Find VMs with zero candidates, the footer offers Find VMs and no empty
+    // card clutters the panel.
+    let before = labels(cx, window);
+    assert!(
+        before.iter().any(|l| l == "Find VMs"),
+        "footer shows Find VMs: {before:?}"
+    );
+    assert!(
+        !before.iter().any(|l| l == "No Mac VMs found on your nodes"),
+        "empty notice stays hidden until Find VMs runs: {before:?}"
+    );
+
+    // Clicking Find VMs with zero candidates ends in the visible empty state.
+    cx.update(|cx| panel.update(cx, |p, cx| p.vm_find(cx)));
+    let after = labels(cx, window);
+    assert!(
+        after.iter().any(|l| l == "Virtual Machines"),
+        "section stays visible after Find VMs: {after:?}"
+    );
+    assert!(
+        after.iter().any(|l| l == "No Mac VMs found on your nodes"),
+        "shows empty state after Find VMs: {after:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn rejected_and_connecting_instances_render_their_short_reasons(cx: &mut TestAppContext) {
+    let (window, panel) = mount(cx);
+    apply(cx, &panel, state("ready", 1));
+    cx.update(|cx| panel.update(cx, |p, cx| p.set_visible(true, cx)));
+    let pending_candidate = |key: &str, label: &str| super::ScreenCandidate {
+        key: key.to_owned(),
+        label: label.to_owned(),
+        host: Some("studio".to_owned()),
+        server_environment_id: Some(key.to_owned()),
+        connection: None,
+        current: false,
+        kind: super::ScreenCandidateKind::Instance,
+    };
+    cx.update(|cx| {
+        panel.update(cx, |p, cx| {
+            p.vm.entries = vec![
+                super::vm_stream::VmEntry {
+                    candidate: pending_candidate("env-connecting", "task-538"),
+                    outcome: super::vm_stream::VmProbeOutcome::Connecting,
+                },
+                super::vm_stream::VmEntry {
+                    candidate: pending_candidate("env-off", "task-539"),
+                    outcome: super::vm_stream::VmProbeOutcome::Rejected(
+                        conn_client::screen::ScreenProbeRejection::ScreenSharingOff,
+                    ),
+                },
+                super::vm_stream::VmEntry {
+                    candidate: pending_candidate("env-unauth", "task-540"),
+                    outcome: super::vm_stream::VmProbeOutcome::Rejected(
+                        conn_client::screen::ScreenProbeRejection::NotAuthorized,
+                    ),
+                },
+            ];
+            cx.notify();
+        });
+    });
+    let shown = labels(cx, window);
+    assert!(
+        shown.iter().any(|l| l == "task-538 · Connecting…"),
+        "{shown:?}"
+    );
+    assert!(
+        shown.iter().any(|l| l == "task-539 · Screen sharing off"),
+        "{shown:?}"
+    );
+    assert!(
+        shown.iter().any(|l| l == "task-540 · Not authorized"),
+        "{shown:?}"
+    );
 }

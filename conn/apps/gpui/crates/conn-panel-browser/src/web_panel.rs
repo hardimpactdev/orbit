@@ -346,7 +346,12 @@ pub struct WebPanelContext {
     pub requests_scope: Option<conn_api_client::store::ApiProjectScope>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub settings: Option<Map<String, Value>>,
+    /// An opaque key for the owner's panels. Never parse it: it is not an environment id.
     pub owner_key: String,
+    /// The Station environment that owns the panel: the one a host action such as
+    /// `openPullRequestCode` must name as its `environmentId`. `None` when no environment is
+    /// known yet; a page must then not send environment-bound actions.
+    pub environment_id: Option<String>,
     pub thread_id: Option<String>,
     pub project_id: Option<String>,
     pub workspace_root: Option<String>,
@@ -1360,6 +1365,11 @@ impl WebPanelHost {
             .map(|(bridge, url)| (url, bridge.token()));
         let (target_url, attach_bridge_credentials) = config.resolve_target_url(bridge_parts);
         let config_bridge_origin = config.credential_origin(bridge_url_owned.as_deref());
+        // The page reaches its exact mounted origin and its own bridge, and nothing else: Chromium
+        // refuses every other request before it leaves.
+        let network_policy: Arc<dyn conn_web::RequestPolicy> = Arc::new(
+            PanelNetworkPolicy::for_panel(&config, bridge_url_owned.as_deref()),
+        );
         let ax_id = format!("web-panel-{}", config.id);
         let panel_id = config.id.clone();
         let annotator_id = format!("web-panel.{}.{}", config.id, cx.entity_id().as_u64());
@@ -1400,8 +1410,10 @@ impl WebPanelHost {
                     bridge.as_ref().map(WebBridge::token),
                 ),
             );
-            // The panel never leaves the origin it was made with, whatever it clicks or follows.
+            // The panel never leaves the origin it was made with, whatever it clicks or follows,
+            // and its page loads nothing beyond that origin and its bridge.
             surface.set_navigation_origin(expected_origin);
+            surface.set_request_policy(network_policy);
             surface.set_console_prefix(webmcp_console_prefix);
             surface.set_document_start_script(move |url| {
                 let origin = bootstrap_origin.as_deref()?;
@@ -1999,6 +2011,12 @@ impl WebPanelHost {
         }
     }
 
+    /// The context the page last received (or will receive) in `setContext`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn context_for_test(&self) -> &WebPanelContext {
+        &self.context
+    }
+
     /// The bridge address and token, as the page receives them in `setBridge`.
     #[cfg(any(test, feature = "test-support"))]
     pub fn bridge_for_test(&self) -> Option<(String, String)> {
@@ -2441,6 +2459,10 @@ impl Render for WebPanelHost {
     }
 }
 
+#[path = "web_panel_network_policy.rs"]
+pub mod network_policy;
+pub use network_policy::{PanelNetworkPolicy, PanelRequestKind};
+
 #[cfg(all(test, feature = "panel-api", feature = "panel-web-toolbar"))]
 #[path = "web_panel_requests_tests.rs"]
 mod requests_toolbar_tests;
@@ -2466,7 +2488,7 @@ mod tests {
         let mut ctx = crate::shots::context();
         let tokens = crate::shots::tokens_for("dark-ocean");
         ctx.update(|cx| {
-            cx.set_global(TestViewOpener(Rc::new(move |profile| {
+            cx.set_global(TestViewOpener(Rc::new(move |profile, _| {
                 recorder.borrow_mut().push(profile.clone());
                 Err(WebError::Profile("the disk is read-only".to_owned()))
             })));
@@ -2488,6 +2510,7 @@ mod tests {
                 #[cfg(feature = "panel-api")]
                 requests_scope: None,
                 owner_key: "env:thread".to_owned(),
+                environment_id: None,
                 thread_id: Some("thread".to_owned()),
                 project_id: None,
                 workspace_root: None,
@@ -2546,7 +2569,7 @@ mod tests {
         let mut ctx = crate::shots::context();
         let tokens = crate::shots::tokens_for("dark-ocean");
         ctx.update(|cx| {
-            cx.set_global(TestViewOpener(Rc::new(|_| {
+            cx.set_global(TestViewOpener(Rc::new(|_, _| {
                 Err(WebError::Profile("the disk is read-only".to_owned()))
             })));
         });
@@ -2622,6 +2645,99 @@ mod tests {
         });
     }
 
+    /// A web panel's view is asked for with the panel's own network policy, from its first
+    /// request: its exact mounted origin, and nothing at another loopback port or host. Every other
+    /// surface (an embedded document here; Browser tabs make their views without a surface) is
+    /// asked for with no policy at all, so its page loads as it always did.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_panel_view_is_made_with_the_panel_network_policy() {
+        use crate::isolated_surface::{IsolatedSurface, SurfaceRequestPolicy, TestViewOpener};
+        use conn_web::{RequestKind, WebError};
+        use gpui_kit::test::TestWindowExt as _;
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let asked = Rc::new(RefCell::new(Vec::<SurfaceRequestPolicy>::new()));
+        let recorder = asked.clone();
+        let mut ctx = crate::shots::context();
+        let tokens = crate::shots::tokens_for("dark-ocean");
+        ctx.update(|cx| {
+            cx.set_global(TestViewOpener(Rc::new(move |_, policy| {
+                recorder.borrow_mut().push(policy.clone());
+                Err(WebError::Profile("stand-in".to_owned()))
+            })));
+        });
+        let host_tokens = tokens.clone();
+        let (window, _host) =
+            crate::shots::open(&mut ctx, &tokens, (480.0, 320.0), move |w, cx| {
+                let config = WebPanelConfig {
+                    id: "probe".to_owned(),
+                    label: "Probe".to_owned(),
+                    external_url: Some("http://127.0.0.1:5199/app".to_owned()),
+                    is_preview_route: false,
+                    static_root: None,
+                    capabilities: Vec::new(),
+                    registered_origins: HashSet::new(),
+                    requests_store: None,
+                    orbit_route: None,
+                };
+                WebPanelHost::new(
+                    config,
+                    host_tokens,
+                    WebPanelContext::default(),
+                    conn_ui::chrome::CardClip::default(),
+                    w,
+                    cx,
+                )
+            });
+        for _ in 0..3 {
+            ctx.update_window(window, |_, w, cx| w.render_frame(cx))
+                .expect("render");
+        }
+        let panel = asked
+            .borrow()
+            .first()
+            .cloned()
+            .expect("the panel asked for a view")
+            .expect("the panel view carries a policy");
+        assert!(panel.allows(RequestKind::Navigation, "http://127.0.0.1:5199/route"));
+        assert!(panel.allows(RequestKind::Subresource, "http://127.0.0.1:5199/a.js"));
+        for (kind, url) in [
+            (RequestKind::Fetch, "http://127.0.0.1:5200/api"),
+            (RequestKind::Subresource, "https://cdn.example.test/a.js"),
+            (RequestKind::WebSocket, "ws://127.0.0.1:5200/"),
+            (RequestKind::Navigation, "http://localhost:5199/"),
+            (RequestKind::Popup, "http://127.0.0.1:5199/"),
+        ] {
+            assert!(!panel.allows(kind, url), "{kind:?} {url}");
+        }
+
+        asked.borrow_mut().clear();
+        let doc_tokens = tokens.clone();
+        let (doc_window, _doc) =
+            crate::shots::open(&mut ctx, &tokens, (480.0, 320.0), move |w, cx| {
+                IsolatedSurface::new(
+                    |_| "<!doctype html><p>doc</p>".to_owned(),
+                    "doc",
+                    "Doc",
+                    doc_tokens,
+                    w,
+                    cx,
+                )
+            });
+        for _ in 0..3 {
+            ctx.update_window(doc_window, |_, w, cx| w.render_frame(cx))
+                .expect("render");
+        }
+        let asked = asked.borrow();
+        assert!(!asked.is_empty(), "the document asked for a view");
+        assert!(
+            asked.iter().all(Option::is_none),
+            "a surface that is not a panel is never held to a policy"
+        );
+    }
+
     #[test]
     fn tool_error_notices_reach_only_the_local_panel_and_carry_no_details() {
         let local = Some("http://127.0.0.1:41234");
@@ -2671,6 +2787,7 @@ mod tests {
     fn a_bound_queued_call_runs_only_in_its_own_thread_and_project() {
         let context = |thread: &str, project: &str| WebPanelContext {
             owner_key: format!("env:{thread}"),
+            environment_id: None,
             thread_id: Some(thread.to_owned()),
             project_id: Some(project.to_owned()),
             workspace_root: Some(format!("/work/{project}")),
@@ -2751,6 +2868,37 @@ mod tests {
             light_payload.get("appearance").and_then(Value::as_str),
             Some("light"),
             "light theme maps to light appearance"
+        );
+    }
+
+    /// `openPullRequestCode` must name the sending panel's environment, so the page gets it
+    /// explicitly in `setContext`, never as something to parse out of the opaque owner key.
+    #[test]
+    fn open_pull_request_code_environment_id_reaches_the_page_context() {
+        let context = WebPanelContext {
+            owner_key: "env-1:thread-42".to_owned(),
+            environment_id: Some("env-1".to_owned()),
+            thread_id: Some("thread-42".to_owned()),
+            ..WebPanelContext::default()
+        };
+        let payload = serde_json::to_value(&context).expect("context serializes");
+        assert_eq!(payload["environmentId"], json!("env-1"));
+        assert_eq!(payload["ownerKey"], json!("env-1:thread-42"));
+        let Some(js) = build_panel_call_js("context", "setContext", &payload) else {
+            panic!("JS call should serialize");
+        };
+        assert!(js.contains("\"environmentId\":\"env-1\""), "{js}");
+
+        // With no known environment the page gets an explicit null: nothing to guess from.
+        let unknown = WebPanelContext {
+            owner_key: "env-1:thread-42".to_owned(),
+            ..WebPanelContext::default()
+        };
+        let payload = serde_json::to_value(&unknown).expect("context serializes");
+        assert_eq!(
+            payload.get("environmentId"),
+            Some(&Value::Null),
+            "present and null, never derived from the owner key"
         );
     }
 
@@ -3735,6 +3883,7 @@ mc.registerTool({{
                     let ctx = WebPanelContext {
                         requests_scope: None,
                         owner_key: "env:thread".to_owned(),
+                        environment_id: None,
                         thread_id: Some("thread".to_owned()),
                         project_id: None,
                         workspace_root: None,
@@ -3868,6 +4017,7 @@ mc.registerTool({{
                         #[cfg(feature = "panel-api")]
                         requests_scope: None,
                         owner_key: "env:thread".to_owned(),
+                        environment_id: None,
                         thread_id: Some("thread".to_owned()),
                         project_id: None,
                         workspace_root: None,
@@ -4014,6 +4164,7 @@ mc.registerTool({{
                         #[cfg(feature = "panel-api")]
                         requests_scope: None,
                         owner_key: "env:thread".to_owned(),
+                        environment_id: None,
                         thread_id: Some("thread".to_owned()),
                         project_id: None,
                         workspace_root: None,

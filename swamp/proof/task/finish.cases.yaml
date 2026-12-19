@@ -45,7 +45,7 @@ cases:
               body:
                 project_id: "${proj.id}"
                 title: Proof finishable interactive task
-                status: todo
+                status: backlog
                 mode: interactive
                 brief: |
                   **Problem:**
@@ -65,6 +65,24 @@ cases:
                 json:
                   - {path: data.mode, equals: interactive}
                   - {path: data.interactive.phase, equals: pending}
+          - api:
+              method: POST
+              path: "tasks/${interactive_id}/brief-reviews"
+              body: {version: 1, verdict: approved, reviewer: proof-brief-reviewer}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.brief_review.state, equals: approved}
+          - api:
+              method: PATCH
+              path: "tasks/${interactive_id}"
+              body: {status: todo}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: todo}
           - api:
               method: POST
               path: "tasks/${automated.id}/finish"

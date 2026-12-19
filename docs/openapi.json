@@ -23146,7 +23146,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Use `project_id` to create a task or `parent_id` to append a subtask. Tasks start in backlog by default. To enter todo, provide task deliverables or at least two subtasks with deliverables and a Slice section on each open subtask. The task brief needs Problem, Expected outcome, and Guardrails sections with list items. Use a command deliverable on the task or each open subtask, or add a Proof section with a list item. Resolve all `<Owner:` markers before moving to todo.",
+        "description": "Use `project_id` to create a task or `parent_id` to append a subtask. Tasks start in backlog by default. To enter todo, provide task deliverables or at least two subtasks with deliverables and a Slice section on each open subtask. The task brief needs Problem, Expected outcome, and Guardrails sections with list items. Use a command deliverable on the task or each open subtask, or add a Proof section with a list item. Resolve all `<Owner:` markers before moving to todo. A new task's brief is version 1 with no verdict, so a task created in todo is refused `409 tasks.brief_review_required`: create it in backlog, approve it with task:brief-review, then move it to todo.",
         "requestBody": {
           "required": true,
           "content": {
@@ -23948,7 +23948,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Starts a todo task. The Operation clones the Project\u2019s development seed, installs receipt tooling, and applies the task model guard. The task becomes running and exposes its Instance ID after provisioning succeeds. After provisioning, the Gateway starts the first implementer agent. Retry a failed provisioning Operation or an unacknowledged agent prompt with this endpoint. For Linux tasks, admission dynamically selects across the Project's active default node and ready/verified same-cluster replicas (preferring lower utilization ratio, more free slots, higher `task_slots`, default node, then node name) using atomic capacity accounting against the awake/creating task Instances on each node (feature Instances and defaults never count); if no candidate node is opted in (`task_instances: true` with `task_slots >= 1`, outside legacy unconfigured default fallback), provisioning fails fast with `instance.no_eligible_task_node`. While the Project's default is creating, refreshing, failed or catching up (`instance.default_seed_in_flight`), or while every opted-in Linux task node is full, offline, or waiting on a ready replica (`instance.task_capacity_reached`), the start waits instead: the Operation succeeds with `result.waiting`, the task stays todo with `start_waiting` (including 1-based FIFO `position` for `instance.task_capacity_reached`), and the Gateway resumes it with the same reserved Instance name when admission may have reopened (default create/deploy/auto-deploy/promote, or post-commit Instance destroy, sleep, failed create, replica verification, Linux `app-dev` node online, node task settings enable/raise, or Gateway startup), draining Linux capacity waits in FIFO order without head-of-line blocking across Projects. Any other failure ends the wait and is not retried. A task whose runner is a macOS node takes one of the node's VM slots (`max_concurrent_vms`, default `2`); with none free, or with starts queued ahead, it waits in the node's first-in, first-out queue with `start_waiting.code` `instance.vm_limit_reached` and its place in `start_waiting.position`. A task that ends or is cancelled and whose VM is gone, a failed clone, or a higher cap starts the oldest queued start, never a timer; a host that refuses the VM at its own limit puts the start back at its original place. An interactive task (`mode: interactive`) with a macOS runner always starts on it and never falls back to a Linux Instance. Without a macOS runner, an interactive task of a web-serving Project starts on a restricted Linux copy of the Project's development default, placed, counted and queued exactly like every other Linux task copy, and serves a private HTTPS preview at `https://{reserved name}.{private suffix}` once the copy is active and its Route is live; any other Project is refused `422 tasks.macos_runner_required`. When its first turn completes, an interactive task pauses in interactive idle until `task:turn` or `task:finish`.",
+        "description": "Starts a todo task. The Operation clones the Project\u2019s development seed, installs receipt tooling, and applies the task model guard. The task becomes running and exposes its Instance ID after provisioning succeeds. After provisioning, the Gateway starts the first implementer agent. Retry a failed provisioning Operation or an unacknowledged agent prompt with this endpoint. For Linux tasks, admission dynamically selects across the Project's active default node and ready/verified same-cluster replicas (preferring lower utilization ratio, more free slots, higher `task_slots`, default node, then node name) using atomic capacity accounting against the awake/creating task Instances on each node (feature Instances and defaults never count); if no candidate node is opted in (`task_instances: true` with `task_slots >= 1`, outside legacy unconfigured default fallback), provisioning fails fast with `instance.no_eligible_task_node`. While the Project's default is creating, refreshing, failed or catching up (`instance.default_seed_in_flight`), or while every opted-in Linux task node is full, offline, or waiting on a ready replica (`instance.task_capacity_reached`), the start waits instead: the Operation succeeds with `result.waiting`, the task stays todo with `start_waiting` (including 1-based FIFO `position` for `instance.task_capacity_reached`), and the Gateway resumes it with the same reserved Instance name when admission may have reopened (default create/deploy/auto-deploy/promote, or post-commit Instance destroy, sleep, failed create, replica verification, Linux `app-dev` node online, node task settings enable/raise, or Gateway startup), draining Linux capacity waits in FIFO order without head-of-line blocking across Projects. Any other failure ends the wait and is not retried. A task whose runner is a macOS node takes one of the node's VM slots (`max_concurrent_vms`, default `2`); with none free, or with starts queued ahead, it waits in the node's first-in, first-out queue with `start_waiting.code` `instance.vm_limit_reached` and its place in `start_waiting.position`. A task that ends or is cancelled and whose VM is gone, a failed clone, or a higher cap starts the oldest queued start, never a timer; a host that refuses the VM at its own limit puts the start back at its original place. An interactive task (`mode: interactive`) with a macOS runner always starts on it and never falls back to a Linux Instance. Without a macOS runner, an interactive task of a web-serving Project starts on a restricted Linux copy of the Project's development default, placed, counted and queued exactly like every other Linux task copy, and serves a private HTTPS preview at `https://{reserved name}.{private suffix}` once the copy is active and its Route is live; any other Project is refused `422 tasks.macos_runner_required`. When its first turn completes, an interactive task pauses in interactive idle until `task:turn` or `task:finish`. A todo task starts only under an approval of its current brief version: the start checks it on admission and again in the transaction that binds the task Instance and saves the first turn, so an edit that lands while the copy is made fails the start with `tasks.brief_review_required` and no turn runs. A running or reviewing task's recovery needs no approval.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -24009,7 +24009,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The extension is off, the task is in a different lifecycle state, or another task Operation holds it.",
+            "description": "The extension is off, the task is in a different lifecycle state, another task Operation holds it, or a todo task's current brief version is not approved (`tasks.brief_review_required`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -24466,6 +24466,118 @@
         }
       }
     },
+    "/api/v1/tasks/{task}/brief-reviews": {
+      "parameters": [
+        {
+          "name": "task",
+          "in": "path",
+          "required": true,
+          "description": "The top-level task ID.",
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      ],
+      "post": {
+        "operationId": "task-brief-review",
+        "summary": "Record a brief-review verdict",
+        "tags": [
+          "Tasks"
+        ],
+        "description": "Records a reviewer's verdict on the exact brief version they read. The verdict is stored only while `version` is still the task's current brief version, in one statement, so a verdict on a brief edited after it was read is refused `409 tasks.brief_review_stale` and stores nothing. An approval of the current version lets the task move to todo, queue its start and run its first turn; any later edit records a new version that needs its own approval. `changes_requested` needs `findings`. Reviewer names starting `system:` and `migrated_legacy_todo` are the Gateway's own. One `task.updated` event follows the commit. The verdict starts nothing: move a backlog task to todo with task:update, and start a todo task whose start failed with task:start.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "version",
+                  "verdict",
+                  "reviewer"
+                ],
+                "properties": {
+                  "version": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "The brief version reviewed: `brief_review.version` as the reviewer read it."
+                  },
+                  "verdict": {
+                    "type": "string",
+                    "enum": [
+                      "approved",
+                      "changes_requested"
+                    ]
+                  },
+                  "reviewer": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                    "description": "Who reviewed it, such as the brief-review agent's role and run."
+                  },
+                  "findings": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 8000,
+                    "description": "What the reviewer found. Required with `changes_requested`."
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The task, as `task:show` returns it, with its new `brief_review`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Task"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "The extension is off (`extension.disabled`), the record is a subtask (`tasks.not_a_task`), or `version` is not the task's current brief version (`tasks.brief_review_stale`; `details.current_version` names it).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid task ID or body (`validation_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/tasks/{task}/request-changes": {
       "parameters": [
         {
@@ -24890,7 +25002,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Returns the record for a task or subtask. Backlog tasks include `todo_readiness`. A read never pulls metrics: agents\u2019 usage and line diff are the values stored at the last workflow checkpoint. Read those metrics with task:agent:list. The read adds `evidence`: the Gateway's own checks, the delivery and review receipts, every blocking finding, and the agents' conversations with their summed usage, all from stored records.",
+        "description": "Returns the record for a task or subtask. Backlog tasks include `todo_readiness`. Top-level tasks include `brief_review`, the current brief version and its review. A read never pulls metrics: agents\u2019 usage and line diff are the values stored at the last workflow checkpoint. Read those metrics with task:agent:list. The read adds `evidence`: the Gateway's own checks, the delivery and review receipts, every blocking finding, and the agents' conversations with their summed usage, all from stored records.",
         "responses": {
           "200": {
             "description": "The task or subtask.",
@@ -24990,7 +25102,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Update a task\u2019s title and brief in backlog, or move it between backlog and todo. Moving to todo checks readiness. Set the task\u2019s own deliverables in backlog or todo. A subtask\u2019s title, brief, deliverables, and position can change in backlog or while the subtask is still in todo and its task is open.",
+        "description": "Update a task\u2019s title and brief in backlog, or move it between backlog and todo. Moving to todo checks readiness. Set the task\u2019s own deliverables in backlog or todo. A subtask\u2019s title, brief, deliverables, and position can change in backlog or while the subtask is still in todo and its task is open. Each change to the task's title, brief or own deliverables, or to a subtask, records a new brief version that no earlier verdict covers. Moving to todo also needs an approval of the current brief version (`409 tasks.brief_review_required`), so an edit and a move in one request are refused.",
         "requestBody": {
           "required": true,
           "content": {
@@ -25122,7 +25234,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The extension is off or the requested fields are locked.",
+            "description": "The extension is off, the requested fields are locked, or moving to todo finds no approval of the current brief version (`tasks.brief_review_required`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -35975,6 +36087,7 @@
           "instance_id",
           "subtasks",
           "todo_readiness",
+          "brief_review",
           "ready_at",
           "start_waiting",
           "archived_at"
@@ -36124,7 +36237,10 @@
                 "type": "null"
               }
             ],
-            "description": "Readiness is present while the task is in backlog."
+            "description": "Readiness is present while the task is in backlog. Its last issue is `tasks.brief_review_required` while the current brief version is not approved."
+          },
+          "brief_review": {
+            "$ref": "#/components/schemas/TaskBriefReview"
           },
           "ready_at": {
             "type": [
@@ -36546,6 +36662,82 @@
                 }
               }
             }
+          }
+        }
+      },
+      "TaskBriefReview": {
+        "type": "object",
+        "required": [
+          "version",
+          "state",
+          "verdict"
+        ],
+        "properties": {
+          "version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "The task's current brief version. Every material edit of the task's title, brief, own deliverables or subtasks records the next version."
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "approved",
+              "changes_requested"
+            ],
+            "description": "The latest verdict on the current version, or `pending` when it has none. A verdict on an older version never counts."
+          },
+          "verdict": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TaskBriefVerdict"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The latest verdict on the current version."
+          }
+        },
+        "description": "The task's current brief version and its review. A task enters todo, queues its start and runs its first turn only while `state` is `approved`."
+      },
+      "TaskBriefVerdict": {
+        "type": "object",
+        "required": [
+          "version",
+          "verdict",
+          "reviewer",
+          "findings",
+          "created_at"
+        ],
+        "properties": {
+          "version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "verdict": {
+            "type": "string",
+            "enum": [
+              "approved",
+              "changes_requested"
+            ]
+          },
+          "reviewer": {
+            "type": "string",
+            "description": "Who gave the verdict. `system:create_ready` and `system:github_feedback` are the Gateway's own approvals of briefs it wrote, and `migrated_legacy_todo` the approval of a task already in todo when brief review was introduced."
+          },
+          "findings": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
           }
         }
       },

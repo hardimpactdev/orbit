@@ -15,7 +15,6 @@ import { useEffect, useState } from "react";
 import { applyTheme } from "@/bridge";
 import { DetailView } from "@/components/DetailView";
 import { InboxView } from "@/components/InboxView";
-import type { FileDiffState } from "@/components/CodeTab";
 import { type CodeFileEntry, parseUnifiedDiff } from "@/lib/diff";
 import type {
   DetailTab,
@@ -583,7 +582,6 @@ export function PreviewFixture() {
     SAMPLE_CODE_FILES[0]?.path ?? null,
   );
   const [viewedStates, setViewedStates] = useState<Record<string, "viewed" | "unviewed">>({});
-  const [diffsByPath] = useState<Record<string, FileDiffState>>({});
 
   useEffect(() => {
     const restore = installMockFetch();
@@ -607,7 +605,6 @@ export function PreviewFixture() {
         loadingCodeFiles={false}
         codeFilesError={null}
         viewedStates={viewedStates}
-        diffsByPath={diffsByPath}
         selectedFilePath={selectedPath}
         reviewerCandidates={[
           { kind: "user", id: "alex", login: "alex", isRequested: false },
@@ -631,9 +628,6 @@ export function PreviewFixture() {
         onLoadLabels={() => {}}
         onToggleLabel={async () => {}}
         onAddComment={async () => {}}
-        onReplyThread={async () => {}}
-        onResolveThread={async () => {}}
-        onSubmitReview={async () => {}}
         onToggleReaction={() => {}}
         onSelectFile={(path) => setSelectedPath(path)}
         onJumpToFile={(path) => {

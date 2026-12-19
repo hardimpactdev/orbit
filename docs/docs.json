@@ -480,6 +480,7 @@
               "api/task/cancel",
               "api/task/complete",
               "api/task/archive",
+              "api/task/brief-review",
               "api/task/history",
               "api/task/request-changes",
               "api/task/resolve-conflicts",

@@ -575,6 +575,7 @@ async fn waiting_start() -> i64 {
     .await
     .unwrap();
     tasks_store::reserve_instance(id, NAME).await.unwrap();
+    crate::brief_review::approve_for_test(id).await;
     tasks_store::request_start(id, Utc::now()).await.unwrap();
     tasks_store::wait(
         id,

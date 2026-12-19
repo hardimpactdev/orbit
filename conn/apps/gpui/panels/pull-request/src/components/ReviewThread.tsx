@@ -1,4 +1,3 @@
-import { useState } from "react";
 import { Icon } from "@/components/Icon";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { ReactionsBar } from "@/components/ReactionsBar";
@@ -9,12 +8,13 @@ export interface ReviewThreadProps {
   thread: PullRequestReviewThread;
   /** Shows the `path:line` link (Timeline); the Code tab omits it. */
   showPath: boolean;
-  canReply: boolean;
-  canResolve: boolean;
   reactionsEnabled: boolean;
   onJumpToFile?: (path: string) => void;
-  onReplyThread: (threadId: string, body: string) => Promise<void>;
-  onResolveThread: (threadId: string, resolved: boolean) => Promise<void>;
+  /**
+   * Opens the thread's line in Conn's native Code view. Absent when the host does not declare
+   * the handoff: replying, resolving and drafting review comments happen there, not here.
+   */
+  onOpenInCode?: (thread: PullRequestReviewThread) => void;
   onToggleReaction: (
     subjectId: string | null,
     content: IssueReactionContent,
@@ -23,36 +23,16 @@ export interface ReviewThreadProps {
   onOpenExternal: (url: string) => void;
 }
 
-/** One review thread: its location and state, comments with reactions, a reply field. */
+/** One review thread, read-only: its location and state, and its comments with reactions. */
 export function ReviewThreadBody({
   thread,
   showPath,
-  canReply,
-  canResolve,
   reactionsEnabled,
   onJumpToFile,
-  onReplyThread,
-  onResolveThread,
+  onOpenInCode,
   onToggleReaction,
   onOpenExternal,
 }: ReviewThreadProps) {
-  const [draft, setDraft] = useState("");
-  const [busy, setBusy] = useState(false);
-
-  const submitReply = async () => {
-    const body = draft.trim();
-    if (!body) return;
-    setBusy(true);
-    try {
-      await onReplyThread(thread.id, body);
-      setDraft("");
-    } catch {
-      // App.tsx surfaces the error notice; keep the draft for a retry.
-    } finally {
-      setBusy(false);
-    }
-  };
-
   const location = `${thread.path}${thread.line ? `:${thread.line}` : ""}`;
   return (
     <>
@@ -61,7 +41,7 @@ export function ReviewThreadBody({
           <button
             type="button"
             className="pr-thread-path"
-            title={`Open ${location} in Code`}
+            title={`Show ${thread.path} in the changed files`}
             onClick={() => onJumpToFile?.(thread.path)}
           >
             {location}
@@ -75,21 +55,15 @@ export function ReviewThreadBody({
             Resolved
           </span>
         )}
-        {canResolve && thread.canResolve !== false && (
+        {onOpenInCode && (
           <button
             type="button"
             className="pr-thread-resolve"
-            disabled={busy}
-            onClick={async () => {
-              setBusy(true);
-              try {
-                await onResolveThread(thread.id, !thread.isResolved);
-              } finally {
-                setBusy(false);
-              }
-            }}
+            aria-label={`Open ${location} in Code`}
+            onClick={() => onOpenInCode(thread)}
           >
-            {thread.isResolved ? "Unresolve" : "Resolve"}
+            <Icon name="file-code" />
+            Open in Code
           </button>
         )}
       </div>
@@ -105,34 +79,6 @@ export function ReviewThreadBody({
           />
         </div>
       ))}
-      {canReply && (
-        <div className="pr-thread-reply">
-          <input
-            type="text"
-            className="pr-field"
-            aria-label={`Reply to ${location}`}
-            placeholder="Reply…"
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                void submitReply();
-              }
-            }}
-          />
-          <button
-            type="button"
-            className="tool"
-            title="Send reply"
-            aria-label="Send reply"
-            disabled={busy || !draft.trim()}
-            onClick={() => void submitReply()}
-          >
-            <Icon name={busy ? "spinner" : "send"} className={busy ? "pr-spin" : undefined} />
-          </button>
-        </div>
-      )}
     </>
   );
 }

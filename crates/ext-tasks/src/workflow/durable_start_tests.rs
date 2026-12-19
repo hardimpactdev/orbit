@@ -42,6 +42,7 @@ async fn task(status: &str, name: &str) -> i64 {
     .await
     .unwrap();
     tasks_store::reserve_instance(id, name).await.unwrap();
+    crate::brief_review::approve_for_test(id).await;
     id
 }
 
@@ -446,4 +447,178 @@ async fn a_follow_up_turn_refused_for_its_credential_is_sent_by_replaying_task_t
     assert_eq!(outcome.request_id, request);
     assert_eq!(*fake.request_ids.lock().unwrap(), [request]);
     assert!(fake.prompts.lock().unwrap()[0].starts_with("PROOF-EDIT-B"));
+}
+
+const SLICE: &str = "**Slice:** the checkout page";
+
+/// A `todo` task of two subtasks with its start requested, its brief approved as it stands: a start that is about to
+/// bind its copy.
+async fn queued_group() -> (i64, i64) {
+    let id = task("todo", NAME).await;
+    let mut subtasks = Vec::new();
+    for position in 1..=2 {
+        subtasks.push(
+            tasks_store::insert(
+                &tasks_store::New {
+                    project_id: 1,
+                    parent: Some((id, position)),
+                    title: "Part",
+                    brief: SLICE,
+                    status: "todo",
+                    deliverables: Some(&[crate::deliverable::Deliverable::Review {
+                        id: "look".into(),
+                        description: "Reads well.".into(),
+                    }]),
+                    issue: None,
+                    pr_mode: None,
+                    runner: None,
+                    mode: None,
+                    ready_at: None,
+                },
+                Utc::now(),
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    crate::brief_review::approve_for_test(id).await;
+    tasks_store::request_start(id, Utc::now()).await.unwrap();
+    (id, subtasks[1])
+}
+
+#[laravel::test(app = app)]
+async fn brief_review_dispatch_race_blocks_unapproved_edit(_app: Application) {
+    let _fake = fake("awake").await;
+    let (id, subtask) = queued_group().await;
+    // Admission passes: the current brief version is approved.
+    let group = tasks::find(id).await.unwrap();
+    crate::lifecycle::check_start(&group, None).await.unwrap();
+    let read = crate::brief_review::state(id)
+        .await
+        .unwrap()
+        .version
+        .unwrap();
+
+    // While the copy is being made, a subtask edit commits: a new brief version no one approved.
+    tasks::update(
+        subtask,
+        &json!({"brief": format!("{SLICE}, with the totals")}),
+    )
+    .await
+    .unwrap();
+    let review = crate::brief_review::state(id).await.unwrap();
+    assert_eq!((review.version, review.approved()), (Some(read + 1), false));
+
+    // The durable dispatch boundary refuses: no Instance is bound, no first turn is saved, the task stays todo.
+    let refused = crate::lifecycle::bind(id, INSTANCE, "{}")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (refused.status, refused.code),
+        (409, "tasks.brief_review_required")
+    );
+    assert_eq!(refused.details.unwrap()["version"], read + 1);
+    let group = tasks::find(id).await.unwrap();
+    assert_eq!(group.status, "todo");
+    assert!(group.started_at.is_none());
+    let binding = tasks_store::task_instance(id).await.unwrap().unwrap();
+    assert_eq!(binding.instance_id, None);
+    assert!(store::workflow(id).await.unwrap().is_none());
+    // A retried start is refused on admission too.
+    assert_eq!(
+        crate::lifecycle::check_start(&group, None)
+            .await
+            .unwrap_err()
+            .code,
+        "tasks.brief_review_required"
+    );
+
+    // An approval of the old version stays stale; one of the edited version lets the same start bind and save its turn.
+    let stale = crate::brief_review::submit(
+        id,
+        crate::brief_review::VerdictSubmission {
+            version: read,
+            verdict: crate::brief_review::BriefVerdict::Approved,
+            reviewer: "brief-reviewer".into(),
+            findings: None,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(stale.code, "tasks.brief_review_stale");
+    crate::brief_review::submit(
+        id,
+        crate::brief_review::VerdictSubmission {
+            version: read + 1,
+            verdict: crate::brief_review::BriefVerdict::Approved,
+            reviewer: "brief-reviewer".into(),
+            findings: None,
+        },
+    )
+    .await
+    .unwrap();
+    crate::lifecycle::bind(id, INSTANCE, "{}").await.unwrap();
+    assert_eq!(tasks::find(id).await.unwrap().status, "running");
+    let (_, prompt) = pending(id).await;
+    assert!(prompt.contains("Implement the requested work."), "{prompt}");
+}
+
+#[laravel::test(app = app)]
+async fn brief_review_running_task_recovery_needs_no_fresh_approval(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let (id, subtask) = queued_group().await;
+    crate::lifecycle::bind(id, INSTANCE, "{}").await.unwrap();
+    // A todo subtask of a running task still changes: the brief moves to a version no one approved.
+    tasks::update(subtask, &json!({"title": "Part, renamed"}))
+        .await
+        .unwrap();
+    assert!(!crate::brief_review::state(id).await.unwrap().approved());
+
+    // Recovery of the running task goes on: its start is admitted and the saved first turn is resent after a restart.
+    let group = tasks::find(id).await.unwrap();
+    crate::lifecycle::check_start(&group, Some(INSTANCE))
+        .await
+        .unwrap();
+    let (request_id, _) = pending(id).await;
+    reconcile(&host).await.unwrap();
+    assert_eq!(*fake.request_ids.lock().unwrap(), [request_id]);
+}
+
+#[laravel::test(app = app)]
+async fn brief_review_restart_sweep_skips_an_unapproved_todo_task(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let approved = task("todo", NAME).await;
+    let pending = task("todo", "task-2-copy").await;
+    for id in [approved, pending] {
+        tasks_store::sql("DELETE FROM task_instances WHERE task_id = ?1")
+            .unwrap()
+            .bind(id)
+            .statement()
+            .await
+            .unwrap();
+    }
+    // `pending` was edited after its approval.
+    tasks_store::sql("UPDATE tasks SET title = 'Edited' WHERE id = ?1")
+        .unwrap()
+        .bind(pending)
+        .statement()
+        .await
+        .unwrap();
+    tasks::transaction(async { crate::brief_review::record(pending, Utc::now()).await })
+        .await
+        .unwrap();
+
+    crate::lifecycle::queue_unqueued(&*host).await.unwrap();
+    let requested = |id| async move {
+        tasks_store::task_instance(id)
+            .await
+            .unwrap()
+            .is_some_and(|binding| binding.requested)
+    };
+    assert!(requested(approved).await);
+    // The unapproved task waits for its review: unqueued, unreserved and unflagged.
+    assert!(tasks_store::task_instance(pending).await.unwrap().is_none());
+    assert!(tasks::find(pending).await.unwrap().attention.is_none());
 }

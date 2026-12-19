@@ -59,6 +59,9 @@ name = "cef_load_errors"
 [[example]]
 name = "cef_hidden"
 
+[[example]]
+name = "cef_origin_lock"
+
 [[test]]
 name = "early_malloc_zone"
 harness = false

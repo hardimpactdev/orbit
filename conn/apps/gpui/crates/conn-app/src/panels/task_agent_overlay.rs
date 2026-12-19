@@ -30,13 +30,16 @@ pub(super) struct TaskAgentOverlayState {
     /// The terminal error the page shows in place of the conversation (the Gateway refused the
     /// agent's machine). No row of the thread draws while it is set.
     pub(super) error: Option<String>,
+    /// Hub keeps only history for this link (the Instance is asleep, gone or not ready): the
+    /// page says so in place of the conversation and points at the task's history viewer.
+    pub(super) history: Option<String>,
 }
 
 impl TaskAgentOverlayState {
     /// Whether the page draws its read-only conversation: it has one and no terminal error.
     #[cfg(any(test, feature = "automation"))]
     pub(super) fn shows_conversation(&self) -> bool {
-        self.chat.is_some() && self.error.is_none()
+        self.chat.is_some() && self.error.is_none() && self.history.is_none()
     }
 }
 
@@ -47,6 +50,7 @@ impl std::fmt::Debug for TaskAgentOverlayState {
             .field("title", &self.title)
             .field("has_chat", &self.chat.is_some())
             .field("error", &self.error)
+            .field("history", &self.history)
             .finish()
     }
 }
@@ -167,6 +171,37 @@ pub(super) fn render_task_agent_overlay(
         });
 
     let body = match (state.error.clone(), state.chat.clone()) {
+        // Hub keeps only history: the page says why and where to read it, never the thread.
+        (None, _) if state.history.is_some() => {
+            let notice = state.history.clone().unwrap_or_default();
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(PAD_X_PX))
+                .child(
+                    h_flex()
+                        .id("tasks-agent-history")
+                        .a11y(
+                            gpui_kit::Role::Status,
+                            "panel.tasks.agent.history",
+                            notice.clone(),
+                        )
+                        .test_support()
+                        .max_w(px(420.0))
+                        .gap(px(8.0))
+                        .items_center()
+                        .text_size(px(UI_TEXT_PX))
+                        .line_height(px(UI_LINE_HEIGHT_PX))
+                        .text_color(muted)
+                        .child(superhero_icon("superhero/clock.svg", 16.0, muted))
+                        .child(div().min_w_0().child(notice)),
+                )
+                .into_any_element()
+        }
         // A refusal is final: the page says why and draws nothing of the thread.
         (Some(error), _) => {
             let destructive = to_hsla(tokens.destructive);
@@ -284,6 +319,7 @@ mod tests {
                     detail: "coder".to_owned(),
                     chat: Some(chat),
                     error,
+                    history: None,
                 },
             }
         });

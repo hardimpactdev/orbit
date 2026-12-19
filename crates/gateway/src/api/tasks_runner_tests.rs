@@ -408,8 +408,10 @@ async fn entering_todo_refuses_a_structural_runner_problem_and_flags_an_offline_
         "project_id": project, "title": "Fix", "status": "todo", "brief": super::READY, "deliverables": command(),
     });
 
-    // No default_branch: refused on create and on the move from backlog, and nothing is created or reserved.
-    let (status, body) = create(&s, ready_body.clone()).await;
+    // No default_branch: refused on create and on the move from backlog, and nothing is created or reserved. A
+    // structural problem is refused before the brief review, so a create in todo answers it, not
+    // `tasks.brief_review_required`.
+    let (status, body) = call(&s, Method::POST, T, Some(ready_body.clone())).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(code(&body), "validation.failed");
     let mut backlog = ready_body.clone();
@@ -427,7 +429,7 @@ async fn entering_todo_refuses_a_structural_runner_problem_and_flags_an_offline_
     // A runner on a node that is not macOS is refused too.
     branch_from_main().await;
     db::node_settings::set_platform(MAC, "linux").await.unwrap();
-    let (status, body) = create(&s, ready_body.clone()).await;
+    let (status, body) = call(&s, Method::POST, T, Some(ready_body.clone())).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(code(&body), "validation.failed");
     assert_eq!(body["error"]["details"]["node"], MAC);

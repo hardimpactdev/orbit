@@ -347,7 +347,7 @@ describe("iPhone concurrency and credentials", () => {
   test("requests carry no credential: no Authorization, cookie or token, only the bridge fields", async () => {
     harness.respond = () => reply(200, { data: { ok: true } });
     await hubListPullRequests(WEBKIT, { state: "all" });
-    await hubPullRequestWrite(WEBKIT, "hauzer", 140, "review", { verdict: "approve", body: "" });
+    await hubPullRequestWrite(WEBKIT, "hauzer", 140, "comment", { body: "Thanks" });
     for (const req of harness.posted) {
       expect(Object.keys(req).every((k) => ["method", "url", "headers", "body", "bodyBase64", "timeoutMs"].includes(k))).toBe(true);
       const headerNames = Object.keys(req.headers ?? {}).map((h) => h.toLowerCase());
@@ -414,7 +414,7 @@ describe("Station-only extras degrade on iPhone", () => {
     expect(render(true, "code")).toContain("Viewed");
     const mobileCode = render(false, "code");
     expect(mobileCode).not.toMatch(/type="checkbox"/);
-    // The web Code tab stays until 6F-6.
+    // The Code tab keeps the changed-file list; code review itself opens natively (6F-6).
     expect(mobileCode).toContain("changed file");
     expect(mobileCode).toContain("src/price.ts");
   });

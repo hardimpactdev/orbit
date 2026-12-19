@@ -298,6 +298,9 @@ pub(super) struct LinkedEnvironments {
     directory_scans: u64,
     /// Counts the [`EnvironmentSet`]s made, so a pump of a replaced set stops.
     set_epoch: u64,
+    /// Last-seen state of [`ConnApp::device_screen_discovery_active`], so panel transitions
+    /// trigger [`ConnApp::sync_linked_environments`] without recursing through `sync_chat`.
+    device_discovery_active: bool,
 }
 
 /// What the thread link directory was built from, besides the rows' titles: a change to any of
@@ -742,6 +745,13 @@ impl ConnApp {
             super::thread_links::LinkEnvironment::Unknown => environment.to_owned(),
         };
         let environment = environment.as_str();
+        // A passive open never wakes an asleep Instance or reaches for a gone one: it says why
+        // and opens nothing, not even a saved copy.
+        if let Some(message) = self.passive_link_blocked(environment) {
+            self.clear_pending_child(cx);
+            self.show_child_error(message, cx);
+            return;
+        }
         if self.shell.find_thread(child).is_some() {
             let owner = self.linked_environment_of_thread(child).unwrap_or(&primary);
             if owner != environment {
@@ -754,7 +764,7 @@ impl ConnApp {
                 });
                 return;
             }
-            // Its saved copy opens now; its environment connects (and wakes) to bring it live,
+            // Its saved copy opens now; its (awake) environment connects to bring it live,
             // unless the user switched it off.
             if environment != primary
                 && self.linked_connection(environment).is_none()
@@ -838,20 +848,56 @@ impl ConnApp {
 
     /// Connects a child's environment for the user's click: the click (and then the open thread)
     /// is a reason to hold it ([`Self::linked_demand`]), so the plan pairs it through Orbit now,
-    /// even when a recent attempt failed, and wakes a sleeping Instance. It never changes the
-    /// user's own links in Settings › Connections.
+    /// even when a recent attempt failed. It never wakes an asleep Instance (a passive open is no
+    /// Wake; the planner skips asleep Instances) and never changes the user's own links in
+    /// Settings › Connections.
     pub(super) fn link_child_environment(&mut self, environment: &str, cx: &mut Context<'_, Self>) {
-        let Some(target) = self.orbit.fleet.find_by_server_id(environment).cloned() else {
+        if self.orbit.fleet.find_by_server_id(environment).is_none() {
             return;
-        };
+        }
         self.linked.pair_attempted_at_ms.remove(environment);
         self.linked.pair_failures.remove(environment);
-        if let Some(instance_id) = target.instance_id()
-            && !target.is_awake()
-        {
-            self.wake_orbit_instance(instance_id, environment.to_owned(), cx);
-        }
         self.sync_linked_environments(cx);
+    }
+
+    /// Why a passive link open (a thread link, a subagent receipt, an agent row without a task)
+    /// must not reach `environment` now, or `None` when it may: the primary, a connected
+    /// environment and an awake Orbit target pass. An Instance Orbit lists asleep, and an
+    /// environment a complete Orbit inventory no longer lists, are refused with words that say
+    /// so: such an open never wakes the Instance and never contacts the gone Station.
+    pub(super) fn passive_link_blocked(&self, environment: &str) -> Option<String> {
+        if environment == self.primary_environment_id()
+            || self.linked_connection(environment).is_some()
+        {
+            return None;
+        }
+        match self.orbit.fleet.find_by_server_id(environment) {
+            Some(target) if !target.is_awake() => Some(format!(
+                "{} is asleep. Wake it in Mission Control to open this thread.",
+                target.display_title()
+            )),
+            Some(_) => None,
+            // Gone: this device knew it as an Instance, and Orbit's complete Instance inventory
+            // no longer has it.
+            None => (self
+                .orbit
+                .fleet
+                .instance_environment_ids
+                .as_ref()
+                .is_some_and(|ids| !ids.contains(environment))
+                && (self
+                    .orbit
+                    .sessions
+                    .instance_server_ids
+                    .contains(environment)
+                    || self
+                        .linked
+                        .settings
+                        .instances
+                        .iter()
+                        .any(|id| id == environment)))
+            .then(|| format!("{environment} is no longer in Orbit, so this thread can’t open.")),
+        }
     }
 
     /// Drops a waiting subagent open once the user leaves the thread it was clicked from, so
@@ -952,6 +998,12 @@ impl ConnApp {
         }
     }
 
+    /// Test helper: the Instance a wake is in flight for.
+    #[cfg(test)]
+    pub(crate) fn waking_instance_for_test(&self) -> Option<i64> {
+        self.orbit.waking_instance_id
+    }
+
     /// Test helper: reports `status` for a linked environment, as its connection would.
     #[cfg(test)]
     pub(crate) fn set_linked_status_for_test(
@@ -985,6 +1037,12 @@ impl ConnApp {
     #[cfg(test)]
     pub(crate) fn linked_demand_for_test(&self) -> HashSet<String> {
         self.linked_demand()
+    }
+
+    /// Test helper: screen candidates currently handed to the Device panel.
+    #[cfg(test)]
+    pub(crate) fn screen_candidates_for_test(&self) -> Vec<conn_panel_device::ScreenCandidate> {
+        self.screen_candidates()
     }
 
     /// Test helper: the machines background work needs now.
@@ -1369,17 +1427,39 @@ impl ConnApp {
         }
     }
 
-    /// Environments the Device panel may probe for a Mac VM screen: the primary server and
-    /// every connected, awake linked Orbit environment, each with its own connection. The
-    /// panel keeps the ones whose `GET /api/screen/status` says available and enabled.
+    /// Whether the Devices panel is open on screen, giving "device screen discovery" demand for
+    /// awake Instances on granted macOS nodes.
+    pub(super) fn device_screen_discovery_active(&self) -> bool {
+        self.layout.right_panel_open
+            && !self.visible_right_panel_tabs().is_empty()
+            && self.right_panel_surface().kind() == conn_state::RightPanelTab::Device
+    }
+
+    /// Re-plans linked environments whenever the Devices panel opens or closes so macOS VM
+    /// discovery connections start on open and release as soon as the panel closes.
+    pub(super) fn sync_device_screen_discovery(&mut self, cx: &mut Context<'_, Self>) {
+        let active = self.device_screen_discovery_active();
+        if active == self.linked.device_discovery_active {
+            return;
+        }
+        self.linked.device_discovery_active = active;
+        self.sync_linked_environments(cx);
+    }
+
+    /// Environments the Device panel may probe for a Mac VM screen: the primary server, every
+    /// connected, awake linked Orbit environment (excluding Instances on known non-macOS nodes),
+    /// and every awake Instance on a granted macOS node currently demanded by device screen
+    /// discovery while it is still connecting.
     pub(super) fn screen_candidates(&self) -> Vec<conn_panel_device::ScreenCandidate> {
         let current = self.context_environment();
         let mut candidates = Vec::new();
+        let mut seen_keys = HashSet::new();
         if let (Some(connection), Some(url), Some(ConnectionStatus::Connected)) = (
             self.connection.clone(),
             self.server_url.clone(),
             self.status.as_ref(),
         ) {
+            seen_keys.insert(url.clone());
             candidates.push(conn_panel_device::ScreenCandidate {
                 key: url,
                 label: self
@@ -1388,8 +1468,9 @@ impl ConnApp {
                     .unwrap_or_else(|| "Primary server".to_owned()),
                 host: self.orbit.node.as_ref().map(|n| n.name.clone()),
                 server_environment_id: self.server_config.environment_id().map(str::to_owned),
-                connection,
+                connection: Some(connection),
                 current: current.is_none(),
+                kind: conn_panel_device::ScreenCandidateKind::Host,
             });
         }
         for (id, connection, connected) in self.linked_links() {
@@ -1400,6 +1481,20 @@ impl ConnApp {
             if target.is_some_and(|t| !t.is_awake()) {
                 continue;
             }
+            let is_instance = target.map_or_else(
+                || self.orbit.sessions.instance_server_ids.contains(&id),
+                conn_desktop::orbit::OrbitServerTarget::is_instance,
+            );
+            // Skip Instances hosted on a known non-macOS node (e.g. Linux task containers) so
+            // they do not clutter the Virtual Machines list when connected for a thread.
+            if is_instance
+                && target
+                    .and_then(|t| t.node_name())
+                    .and_then(|node| self.orbit.fleet.node_platform(node))
+                    .is_some_and(|platform| !platform.eq_ignore_ascii_case("macos"))
+            {
+                continue;
+            }
             let label = self
                 .linked
                 .origins()
@@ -1407,6 +1502,7 @@ impl ConnApp {
                 .map(str::to_owned)
                 .or_else(|| target.map(|t| t.label.clone()))
                 .unwrap_or_else(|| id.clone());
+            seen_keys.insert(id.clone());
             candidates.push(conn_panel_device::ScreenCandidate {
                 host: target.and_then(|t| t.node_name()).map(str::to_owned),
                 server_environment_id: self
@@ -1418,8 +1514,34 @@ impl ConnApp {
                 current: current.as_deref() == Some(id.as_str()),
                 key: id,
                 label,
-                connection,
+                connection: Some(connection),
+                kind: if is_instance {
+                    conn_panel_device::ScreenCandidateKind::Instance
+                } else {
+                    conn_panel_device::ScreenCandidateKind::Host
+                },
             });
+        }
+        if self.device_screen_discovery_active() {
+            let primary_id = self.primary_environment_id();
+            for target in self.orbit.fleet.screen_discovery_instances() {
+                if target.server_id == primary_id
+                    || self.linked.settings.disabled.contains(&target.server_id)
+                    || seen_keys.contains(&target.server_id)
+                {
+                    continue;
+                }
+                seen_keys.insert(target.server_id.clone());
+                candidates.push(conn_panel_device::ScreenCandidate {
+                    key: target.server_id.clone(),
+                    label: target.label.clone(),
+                    host: target.node_name().map(str::to_owned),
+                    server_environment_id: Some(target.server_id.clone()),
+                    connection: None,
+                    current: current.as_deref() == Some(target.server_id.as_str()),
+                    kind: conn_panel_device::ScreenCandidateKind::Instance,
+                });
+            }
         }
         candidates
     }
@@ -1917,6 +2039,13 @@ impl ConnApp {
         {
             demand.insert(viewed.to_owned());
         }
+        // Device screen discovery: while the Devices panel is open, connect awake Instances on
+        // granted macOS nodes so their screens can be probed and viewed without opting them in.
+        if self.device_screen_discovery_active() {
+            for target in self.orbit.fleet.screen_discovery_instances() {
+                demand.insert(target.server_id.clone());
+            }
+        }
         demand
     }
 
@@ -2409,6 +2538,7 @@ impl ConnApp {
     /// Brings the linked connections in line with the Orbit fleet. Call after the fleet or the
     /// primary connection changed.
     pub(super) fn sync_linked_environments(&mut self, cx: &mut Context<'_, Self>) {
+        self.linked.device_discovery_active = self.device_screen_discovery_active();
         self.push_mission_control_fleet(cx);
         if self.apply_unlisted_environments() {
             cx.notify();
@@ -2481,6 +2611,7 @@ impl ConnApp {
             self.sync_chat(cx);
             cx.notify();
         }
+        self.sync_screen_candidates(cx);
     }
 
     /// Reconnects the saved environments the plan names. Each opens only once the Hub confirms

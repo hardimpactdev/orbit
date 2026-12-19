@@ -534,6 +534,15 @@ async fn interactive_mac_task_end_to_end_incremental_edits_mcp_conn_relay_and_ex
         let task_id = created_task["data"]["id"].as_i64().unwrap();
         assert_eq!(created_task["data"]["mode"], "interactive");
         assert_eq!(created_task["data"]["interactive"]["phase"], "pending");
+        // Its brief is approved through MCP `task-brief-review`, as a reviewer would.
+        let (reviewed, is_err) = tool(
+            &s,
+            "task-brief-review",
+            json!({"task": task_id, "version": 1, "verdict": "approved", "reviewer": "test-reviewer"}),
+        )
+        .await;
+        assert!(!is_err, "{reviewed}");
+        assert_eq!(reviewed["data"]["brief_review"]["state"], "approved");
         db::sql("UPDATE tasks SET status = 'todo' WHERE id = ?1")
             .unwrap()
             .bind(task_id)

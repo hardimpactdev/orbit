@@ -17,7 +17,7 @@ mod vm_screen;
 mod vm_stream;
 mod workspace;
 
-pub use self::vm_stream::ScreenCandidate;
+pub use self::vm_stream::{ScreenCandidate, ScreenCandidateKind};
 
 use conn_ui::a11y::ConnA11yExt as _;
 use gpui_kit::TestSupportExt as _;
@@ -109,6 +109,9 @@ pub struct DevicePanel {
     probed_once: bool,
     stream_id: Option<StreamId>,
     stream_generation: u64,
+    /// Bumped by each [`Self::set_connection`] that starts over. Replies to calls made before
+    /// it are dropped, also when the same connection comes back (A -> B -> A).
+    connection_epoch: u64,
     list_pending: bool,
     /// The last `device.list` failure or timeout, cleared by the next call that succeeds.
     list_error: Option<String>,
@@ -243,6 +246,7 @@ impl DevicePanel {
             probed_once: false,
             stream_id: None,
             stream_generation: 0,
+            connection_epoch: 0,
             list_pending: false,
             list_error: None,
             applied_revision: None,
@@ -975,6 +979,7 @@ impl DevicePanel {
             old.cancel_stream(stream_id);
         }
         self.connection = connection;
+        self.connection_epoch = self.connection_epoch.wrapping_add(1);
         self.workspace_root = None;
         self.thread_id = None;
         self.loaded = false;
@@ -984,6 +989,16 @@ impl DevicePanel {
         self.list_error = None;
         self.retrying_host_id = None;
         self.setup_pending = None;
+        self.setup_error = None;
+        // The host forms may hold another server's tokens; its saved hosts are not this one's.
+        self.host_config = None;
+        self.host_saving = false;
+        self.host_error = None;
+        self.saved_hosts = self
+            .server_config
+            .settings()
+            .map(SavedHostConfigs::from_settings)
+            .unwrap_or_default();
         self.operation = None;
         self.active_target = None;
         self.clear_detail();
@@ -991,13 +1006,6 @@ impl DevicePanel {
         self.sync_stream_session(cx);
         self.sync_event_log_stream(cx);
         cx.notify();
-    }
-
-    /// Whether `conn` is still the panel's connection, so a reply it sent applies here.
-    fn is_current(&self, conn: &Connection) -> bool {
-        self.connection
-            .as_ref()
-            .is_some_and(|current| current.same_connection(conn))
     }
 
     pub fn set_tokens(&mut self, tokens: Tokens, cx: &mut Context<'_, Self>) {
@@ -1322,6 +1330,7 @@ impl DevicePanel {
         cx.notify();
 
         let timer = cx.background_executor().timer(DEVICE_LIST_TIMEOUT);
+        let epoch = self.connection_epoch;
         cx.spawn(async move |this, cx| {
             let call = conn.call::<list::Payload, list::Success>("device.list", &payload);
             let res = match futures::future::select(std::pin::pin!(call), timer).await {
@@ -1334,7 +1343,7 @@ impl DevicePanel {
                 )),
             };
             let _ = this.update(cx, |panel, cx| {
-                if !panel.is_current(&conn) {
+                if panel.connection_epoch != epoch {
                     return;
                 }
                 panel.list_pending = false;
@@ -1472,12 +1481,13 @@ impl DevicePanel {
             agent_access_enabled,
             onboarding_completed,
         };
+        let epoch = self.connection_epoch;
         cx.spawn(async move |this, cx| {
             let res = conn
                 .call::<configure::Payload, configure::Success>("device.configure", &payload)
                 .await;
             let _ = this.update(cx, |panel, cx| {
-                if !panel.is_current(&conn) {
+                if panel.connection_epoch != epoch {
                     return;
                 }
                 panel.setup_pending = None;
@@ -1555,12 +1565,13 @@ impl DevicePanel {
             platform: device.platform,
             boot: None,
         };
+        let epoch = self.connection_epoch;
         cx.spawn(async move |this, cx| {
             let res = conn
                 .call::<open::Payload, open::Success>("device.open", &payload)
                 .await;
             let _ = this.update(cx, |panel, cx| {
-                if !panel.is_current(&conn) {
+                if panel.connection_epoch != epoch {
                     return;
                 }
                 match res {
@@ -1603,11 +1614,15 @@ impl DevicePanel {
             device_id: device.id,
             platform: device.platform,
         };
+        let epoch = self.connection_epoch;
         cx.spawn(async move |this, cx| {
             let res = conn
                 .call::<shutdown::Payload, shutdown::Success>("device.shutdown", &payload)
                 .await;
             let _ = this.update(cx, |panel, cx| {
+                if panel.connection_epoch != epoch {
+                    return;
+                }
                 match res {
                     Ok(()) => {
                         panel.settle_operation(nonce, None);
@@ -1659,11 +1674,15 @@ impl DevicePanel {
             device_id: Some(target.device_id.clone()),
             shutdown: Some(power_off),
         };
+        let epoch = self.connection_epoch;
         cx.spawn(async move |this, cx| {
             let res = conn
                 .call::<close::Payload, close::Success>("device.close", &payload)
                 .await;
             let _ = this.update(cx, |panel, cx| {
+                if panel.connection_epoch != epoch {
+                    return;
+                }
                 match res {
                     Ok(()) => {
                         panel.state.sessions.retain(|s| {
@@ -1728,11 +1747,15 @@ impl DevicePanel {
         }
         cx.notify();
 
+        let epoch = self.connection_epoch;
         cx.spawn(async move |this, cx| {
             let res = conn
                 .call::<test_host::Payload, test_host::Success>("device.testHost", &payload)
                 .await;
             let _ = this.update(cx, |panel, cx| {
+                if panel.connection_epoch != epoch {
+                    return;
+                }
                 if let Some(HostConfigScreen::Ssh(form)) = &mut panel.host_config
                     && form.id == host_id
                 {
@@ -1774,11 +1797,15 @@ impl DevicePanel {
         }
         cx.notify();
 
+        let epoch = self.connection_epoch;
         cx.spawn(async move |this, cx| {
             let res = conn
                 .call::<eas_account::Payload, eas_account::Success>("device.easAccount", &payload)
                 .await;
             let _ = this.update(cx, |panel, cx| {
+                if panel.connection_epoch != epoch {
+                    return;
+                }
                 if let Some(HostConfigScreen::Eas(form)) = &mut panel.host_config
                     && form.id == host_id
                 {
@@ -1817,6 +1844,7 @@ impl DevicePanel {
         }
         cx.notify();
 
+        let epoch = self.connection_epoch;
         cx.spawn(async move |this, cx| {
             let res = conn
                 .call::<simlock_identity::Payload, simlock_identity::Success>(
@@ -1825,6 +1853,9 @@ impl DevicePanel {
                 )
                 .await;
             let _ = this.update(cx, |panel, cx| {
+                if panel.connection_epoch != epoch {
+                    return;
+                }
                 if let Some(HostConfigScreen::Simlock(form)) = &mut panel.host_config
                     && form.id == host_id
                 {
@@ -1937,6 +1968,7 @@ impl DevicePanel {
             patch,
             provider_instance_mutation: None,
         };
+        let epoch = self.connection_epoch;
         cx.spawn(async move |this, cx| {
             let res = conn
                 .call::<update_settings::Payload, update_settings::Success>(
@@ -1945,6 +1977,9 @@ impl DevicePanel {
                 )
                 .await;
             let _ = this.update(cx, |panel, cx| {
+                if panel.connection_epoch != epoch {
+                    return;
+                }
                 panel.host_saving = false;
                 match res {
                     Ok(settings) => {
