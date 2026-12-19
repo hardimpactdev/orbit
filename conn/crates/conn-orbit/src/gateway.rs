@@ -29,6 +29,8 @@ pub const PATH_NOT_ALLOWED: &str = "That Gateway path is not allowed.";
 pub const QUERY_NOT_ALLOWED: &str = "That Gateway query is not allowed.";
 /// The message for a call that ran past its time limit.
 pub const TIMED_OUT: &str = "The Orbit Gateway did not answer in time.";
+/// The message for a `task:create` call without a JSON object body.
+pub const TASK_CREATE_BODY_REQUIRED: &str = "A task-create request needs a JSON object body.";
 
 /// The HTTP methods the Gateway client may use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -445,12 +447,28 @@ pub fn checked_url_with_base(base: &Url, request: &GatewayRequest) -> Result<Url
     if !is_allowed_conn_query(request) {
         return Err(GatewayError::QueryNotAllowed);
     }
+    if is_task_create(request) && !is_json_object(request.body.as_deref()) {
+        return Err(GatewayError::InvalidRequest(
+            TASK_CREATE_BODY_REQUIRED.to_owned(),
+        ));
+    }
     let url = if request.root {
         resolve_root_url_with_base(base, request)
     } else {
         resolve_conn_url_with_base(base, &request.path)
     };
     url.ok_or(GatewayError::PathNotAllowed)
+}
+
+/// `task:create`, `POST /api/v1/tasks`: the only task write below `/api/v1` ([`is_root_call`]).
+fn is_task_create(request: &GatewayRequest) -> bool {
+    request.root && request.method == GatewayMethod::Post && request.path == "/tasks"
+}
+
+/// A body that is one JSON object. `task:create` reads its members; the Hub checks them.
+fn is_json_object(body: Option<&str>) -> bool {
+    body.and_then(|body| serde_json::from_str::<serde_json::Value>(body).ok())
+        .is_some_and(|value| value.is_object())
 }
 
 /// Checks the method and path against the appropriate Omega API namespace.
@@ -625,6 +643,9 @@ fn is_root_call(method: GatewayMethod, path: &str) -> bool {
         | (Get, Some(["pull-requests", "lookup"]))
         | (Get, Some(["github", "oauth", "status"]))
         | (Post, Some(["instances"]))
+        // `task:create`, for a Backlog draft and Save and start (`submission.rs`). Its body must
+        // be a JSON object (`checked_url_with_base`); no other task write goes out this way.
+        | (Post, Some(["tasks"]))
         | (Post, Some(["realtime", "auth"]))
         | (Post, Some(["pull-requests", "refresh"]))
         | (Post, Some(["github", "oauth", "start"]))
@@ -831,6 +852,9 @@ mod tests {
                 .at_root()
                 .with_query("project", "conn"),
             GatewayRequest::post("/instances").at_root(),
+            GatewayRequest::post("/tasks")
+                .at_root()
+                .with_body(r#"{"project_id":7,"title":"T","brief":"B"}"#),
             GatewayRequest::post("/instances/42/wake").at_root(),
             GatewayRequest::get("/projects").at_root(),
             GatewayRequest::get("/project-sync").at_root(),
@@ -882,7 +906,21 @@ mod tests {
         }
         for request in [
             GatewayRequest::get("/tasks"),
-            GatewayRequest::post("/tasks").at_root(),
+            GatewayRequest::post("/tasks").with_body("{}"),
+            GatewayRequest::put("/tasks").at_root().with_body("{}"),
+            GatewayRequest::patch("/tasks").at_root().with_body("{}"),
+            GatewayRequest::delete("/tasks").at_root(),
+            GatewayRequest::post("/tasks/42").at_root().with_body("{}"),
+            GatewayRequest::post("/tasks/42/start")
+                .at_root()
+                .with_body("{}"),
+            GatewayRequest::post("/tasks/").at_root().with_body("{}"),
+            GatewayRequest::post("/conn/tasks")
+                .at_root()
+                .with_body("{}"),
+            GatewayRequest::post("/%2e%2e/tasks")
+                .at_root()
+                .with_body("{}"),
             GatewayRequest::get("/environments"),
             GatewayRequest::get("/projects/42/branches"),
             GatewayRequest::post("/project-sync").at_root(),
@@ -946,6 +984,46 @@ mod tests {
                 "{request:?}"
             );
         }
+    }
+
+    #[test]
+    fn admits_task_create_only_with_a_json_object_body() {
+        let create = || GatewayRequest::post("/tasks").at_root();
+        for body in [
+            "{}",
+            r#"{"project_id":7,"title":"T","brief":"B","start":true}"#,
+        ] {
+            let url = checked_url(&create().with_body(body)).expect("allowed");
+            assert_eq!(url.as_str(), "https://gateway.orbit/api/v1/tasks");
+        }
+        let refused = Err(GatewayError::InvalidRequest(
+            TASK_CREATE_BODY_REQUIRED.to_owned(),
+        ));
+        assert_eq!(checked_url(&create()), refused);
+        for body in [
+            "", " ", "null", "[]", "[{}]", "\"x\"", "7", "true", "{", "{}x",
+        ] {
+            assert_eq!(checked_url(&create().with_body(body)), refused, "{body:?}");
+        }
+        // A query never rides along, and the other rules still apply first.
+        assert_eq!(
+            checked_url(&create().with_body("{}").with_query("start", "true")),
+            Err(GatewayError::QueryNotAllowed)
+        );
+        assert!(matches!(
+            checked_url(&create().with_body("{}").with_idempotency_key("bad key")),
+            Err(GatewayError::InvalidRequest(message)) if message != TASK_CREATE_BODY_REQUIRED
+        ));
+        // Other routes keep their own body rules: a bodiless POST elsewhere is still allowed.
+        assert!(checked_url(&GatewayRequest::post("/instances").at_root()).is_ok());
+        assert!(
+            checked_url(
+                &GatewayRequest::post("/realtime/auth")
+                    .at_root()
+                    .with_body("[]")
+            )
+            .is_ok()
+        );
     }
 
     #[test]
