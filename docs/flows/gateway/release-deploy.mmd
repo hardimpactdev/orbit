@@ -50,6 +50,11 @@ sequenceDiagram
     else No Gateway change or verified handover
       G->>G: Select the Agent by the same history and check rules
       G->>D: Verify Linux Agent pin and commit pins with fleet converge when needed
+      %%> When:
+      %%> - a new Gateway or Agent target, an Agent behind or to repin, or an online Node the last successful converge for this target did not reach
+      %%> - a Node that was offline during the rollout, or joined since, is converged on its next presence, planned from its own report; a fleet that stays the same admits nothing
+      %%> What it does:
+      %%> - the automatic fleet converge is never `full`, also for a new Gateway: each Node reconciles only its drifted roles and Tools, and an in-sync role gets no order
       alt A target Node is held by another Operation
         Note over G,D: Admission deferral · status busy · no Operation, no attempt used
         %%> Requirements:

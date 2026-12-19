@@ -557,6 +557,16 @@ fn read_promoted(bytes: &[u8]) -> Verdict<Map<String, Value>> {
     Ok(manifest)
 }
 
+/// The verified machine recipe a promoted release binds: [`RECIPE`] at `revision`, with the SHA-256
+/// of its bytes. The Hub verified both against the candidate's source commit when it promoted it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recipe {
+    /// The commit the recipe was read at: the source commit or an ancestor of it.
+    pub revision: String,
+    /// The SHA-256 of [`RECIPE`]'s bytes at `revision`, lowercase hex.
+    pub sha256: String,
+}
+
 /// A promoted manifest the Hub stored, read for its consumers: the approved entry of every artifact.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PromotedRelease {
@@ -564,6 +574,9 @@ pub struct PromotedRelease {
     pub sha256: String,
     pub version: String,
     pub source_commit: String,
+    /// The verified recipe the release was tested with. A stored manifest without an exact recipe
+    /// reference is refused whole, so a consumer never plans from a missing or altered recipe.
+    pub recipe: Recipe,
     pub artifacts: BTreeMap<String, Artifact>,
     /// Artifact -> (reason, since_commit) for the entries deferred under `PENDING_POLICY`.
     pub pending: BTreeMap<String, (String, String)>,
@@ -584,6 +597,7 @@ impl PromotedRelease {
                 "promoted manifest: the source commit is not a full commit id",
             );
         };
+        let recipe = read_recipe(&manifest["recipe"], "promoted manifest")?;
         let pending = verify_pending(&manifest["pending"], "promoted manifest")?;
         let entries = verify_artifacts(&manifest["artifacts"], "promoted manifest")?;
         let artifacts = entries
@@ -617,6 +631,7 @@ impl PromotedRelease {
             sha256: sha256_hex(bytes),
             version: manifest["version"].as_str().unwrap_or_default().to_owned(),
             source_commit: source,
+            recipe,
             artifacts,
             pending,
         })
@@ -902,16 +917,21 @@ fn verify_source(manifest: &Map<String, Value>, source: &str, facts: &SourceFact
     Ok(())
 }
 
-/// `release_manifest.verified_recipe` and the source binding of `verified_source`: the recipe digest.
-fn verify_recipe(recipe: &Value, facts: &SourceFacts, what: &str) -> Verdict<String> {
+/// The shape of a recipe reference: exactly a full revision, the path [`RECIPE`] and a SHA-256.
+fn read_recipe(recipe: &Value, what: &str) -> Verdict<Recipe> {
     let recipe = object(recipe, Refusal::Recipe, &format!("{what}: recipe"))?;
     let digest = recipe
         .get("sha256")
         .and_then(Value::as_str)
         .filter(|d| is_sha256(d));
-    let (true, Some(digest)) = (
-        exactly(recipe, &["path", "revision", "sha256"]) && is_commit(&recipe["revision"]),
+    let revision = recipe
+        .get("revision")
+        .filter(|r| is_commit(r))
+        .and_then(Value::as_str);
+    let (true, Some(sha256), Some(revision)) = (
+        exactly(recipe, &["path", "revision", "sha256"]),
         digest,
+        revision,
     ) else {
         return refuse(
             Refusal::Recipe,
@@ -924,13 +944,24 @@ fn verify_recipe(recipe: &Value, facts: &SourceFacts, what: &str) -> Verdict<Str
             format!("{what}: recipe path {} is not {RECIPE}", recipe["path"]),
         );
     }
-    if facts.recipe_at_source.as_deref() != Some(digest) || !facts.recipe_revision_is_ancestor {
+    Ok(Recipe {
+        revision: revision.to_owned(),
+        sha256: sha256.to_owned(),
+    })
+}
+
+/// `release_manifest.verified_recipe` and the source binding of `verified_source`: the recipe digest.
+fn verify_recipe(recipe: &Value, facts: &SourceFacts, what: &str) -> Verdict<String> {
+    let recipe = read_recipe(recipe, what)?;
+    if facts.recipe_at_source.as_deref() != Some(recipe.sha256.as_str())
+        || !facts.recipe_revision_is_ancestor
+    {
         return refuse(
             Refusal::Recipe,
             format!("{what}: its recipe reference is not the recipe at its source commit"),
         );
     }
-    Ok(digest.to_owned())
+    Ok(recipe.sha256)
 }
 
 /// The predecessor is exactly the Hub's active promotion; a bootstrap only while it holds none.
