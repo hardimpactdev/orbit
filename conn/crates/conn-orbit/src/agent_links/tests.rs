@@ -707,3 +707,66 @@ async fn agent_links_bare_thread_takes_its_task_only_from_hub_records() {
     assert_eq!(error.reason, AgentLinkErrorReason::Unreachable);
     down.assert_passive();
 }
+
+#[tokio::test]
+async fn agent_links_missing_route_after_task_read_is_not_revoked() {
+    // A Gateway without `task:agent:list` or `task:history` answers `404 not_found`, the code Hub
+    // uses for a missing task. After `task:show` found the task, that 404 fails closed.
+    let not_found = || {
+        (
+            404,
+            json!({ "error": { "code": "not_found", "message": "Not Found" } }),
+        )
+    };
+    for (missing, task_hub) in [
+        ("/tasks/616/agents", awake()),
+        ("/tasks/616/agents", asleep()),
+        ("/tasks/616/history", asleep()),
+    ] {
+        let transport = Recording::new(move |request| {
+            Ok(match request.path.as_str() {
+                path if path == missing => not_found(),
+                "/tasks/616" => (
+                    200,
+                    task("running", task_hub.clone(), json!(77), Value::Null),
+                ),
+                "/tasks/616/agents" => (200, agents(ENV)),
+                _ => (200, default_history()),
+            })
+        });
+        let result = resolve(&transport, &target()).await;
+        let error = match result {
+            Err(error) => error,
+            other => panic!("{missing}: expected a fail-closed error, got {other:?}"),
+        };
+        assert_eq!(error.reason, AgentLinkErrorReason::Gateway, "{missing}");
+        transport.assert_passive();
+    }
+
+    // A link naming its attempt on such a Gateway opens empty history, never revoked.
+    let transport = Recording::new(move |request| {
+        Ok(match request.path.as_str() {
+            "/tasks/616/history" => not_found(),
+            "/tasks/616" => (200, task("running", asleep(), json!(77), Value::Null)),
+            _ => (200, agents(ENV)),
+        })
+    });
+    let history = expect_history(resolve(&transport, &target().with_attempt(3)).await);
+    assert_eq!(history.state, AgentHistoryState::Unavailable);
+    assert_eq!(history.reason, HistoryReason::Asleep);
+    transport.assert_passive();
+
+    // The task read's own 404 still means Hub has no such task.
+    let transport = Recording::new(move |_| Ok(not_found()));
+    let result = resolve(&transport, &target()).await;
+    assert!(
+        matches!(
+            &result,
+            Ok(AgentLinkDisposition::Revoked(AgentLinkRevoked {
+                reason: RevokedReason::TaskNotFound,
+                ..
+            }))
+        ),
+        "{result:?}"
+    );
+}

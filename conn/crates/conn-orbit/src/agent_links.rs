@@ -14,7 +14,8 @@
 //!   states from `GET /api/v1/tasks/{task}/history` (`complete`, `incomplete`, `unavailable`,
 //!   `archived`).
 //! - [`AgentLinkDisposition::Revoked`] when Hub refuses the caller (401 or 403) or no longer has
-//!   the task (404).
+//!   the task (a 404 from `GET /api/v1/tasks/{task}` itself; a 404 from a read below the task
+//!   is an [`AgentLinkError`], since an older Gateway answers it for a route it lacks).
 //! - [`AgentLinkError`] when Hub could not be asked or answered off the contract. It fails closed:
 //!   it never means revoked, and the caller must not fall back to a wake or a Station.
 //!
@@ -288,7 +289,7 @@ impl AgentLinkResolver {
             .is_some_and(|at| !at.is_null());
         let agents = match self.agents(task_id).await {
             Ok(agents) => agents,
-            Err(refusal) => return refusal.settle(Some(task_id)),
+            Err(refusal) => return refusal.after_task().settle(Some(task_id)),
         };
         let owner = owning_agent(&agents, target);
         let live = live_link(&detail, &agents, owner, target, archived);
@@ -330,7 +331,7 @@ impl AgentLinkResolver {
                     // `404 not_found` for an attempt of another task: nothing of this task shows.
                     break;
                 }
-                Err(refusal) => return refusal.settle(Some(task_id)),
+                Err(refusal) => return refusal.after_task().settle(Some(task_id)),
             };
             let page: HistoryPage = serde_json::from_value(json)
                 .map_err(|error| invalid(&format!("task:history: {error}")))?;
@@ -509,6 +510,19 @@ impl AgentLinkResolver {
 }
 
 impl Refusal {
+    /// A refusal of a read below a task `task:show` just found. A 404 there cannot mean the task
+    /// is gone: the Gateway answers `404 not_found` for any path no route serves, such as
+    /// `task:history` on a Gateway older than that route. It fails closed instead of revoking.
+    fn after_task(self) -> Self {
+        match self {
+            Self::Refused(RevokedReason::TaskNotFound, message) => Self::Failed(AgentLinkError {
+                reason: AgentLinkErrorReason::Gateway,
+                message: format!("The Orbit Gateway does not serve this task read ({message})."),
+            }),
+            other => other,
+        }
+    }
+
     /// A refusal revokes the link; a failure stays an error and never implies revoked.
     fn settle(self, task_id: Option<i64>) -> AgentLinkResult {
         match self {
