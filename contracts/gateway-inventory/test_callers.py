@@ -178,9 +178,10 @@ class RealTree(unittest.TestCase):
     def test_the_counts_separate_uses_from_permissions_and_conn_from_orbit(self):
         counts = callers.counts(self.calls, self.other)
         self.assertEqual((counts["allowlist_arms"], counts["use_records_in_shipped_code"],
-                          counts["use_records_test_only"]), (47, 90, 0))
+                          counts["use_records_test_only"]), (47, 91, 0))
         # 2E-26: the tasks panel sends Hub's six offered task actions.
         # 4D-5: the tasks panel reads each open task's history availability (task:history).
+        # 4D-4: the tasks panel's history viewer reads one attempt's content (task:history, again).
         # 6A-4: conn-orbit sets and clears a Hub Project icon (project:update), on its own PATCH arm.
         self.assertEqual(counts["served_ids_called"], 63)
         self.assertEqual(counts["served_ids_called_by"], {"conn": 59, "orbit": 4, "orbit_local": 2})

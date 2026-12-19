@@ -3,6 +3,8 @@ import { bootstrapConnPanel, dispatchHostAction, orbitGatewaySend, subscribeConn
 import { Board } from "@/components/Board";
 import { EmptyState, IconButton, LoadingState } from "@/components/chrome";
 import { type AgentOpen, type DetailNavigation, TaskDetailView } from "@/components/TaskDetailView";
+import { TaskHistoryView } from "@/components/TaskHistoryView";
+import { HistoryViewerSession, openAgent as routeAgentOpen } from "@/lib/historyViewer";
 import {
   type ActionOutcome,
   type ActionPrompt,
@@ -89,6 +91,18 @@ async function gatewayJson(bridge: ConnPanelBridgeConfig, path: string): Promise
   return res.body;
 }
 
+/**
+ * The agent whose kept history the read-only viewer shows. Identity only: the content lives in the
+ * viewer's `HistoryViewerSession`, never here, in the board snapshot WebMCP reads, or in storage.
+ */
+interface HistoryViewerTarget {
+  taskId: number;
+  agentId: number;
+  conn: { environment_id: string; thread_id: string } | null;
+  title: string;
+  detail: string;
+}
+
 /** A promise that settles once, with its resolver. */
 function deferred(): { promise: Promise<void>; resolve: () => void } {
   let resolve: () => void = () => {};
@@ -127,6 +141,11 @@ export function App() {
   /** The attempt whose request ID a retry reuses (`wake`, `request_changes`). */
   const actionAttemptRef = useRef<TaskActionAttempt | null>(null);
   const pendingActionRef = useRef(false);
+  /** The read-only history viewer, when open, and the bump that makes it read again. */
+  const [viewer, setViewer] = useState<HistoryViewerTarget | null>(null);
+  const [viewerEpoch, setViewerEpoch] = useState(0);
+  /** The viewer's transient content; outside `stateRef`, so WebMCP never reaches it. */
+  const viewerSessionRef = useRef<HistoryViewerSession | null>(null);
 
   const listReqIdRef = useRef(0);
   /** Settles when the first board read finishes, for a WebMCP `list_tasks` during cold boot. */
@@ -141,6 +160,21 @@ export function App() {
 
   const setBridgeIfChanged = useCallback((next: ConnPanelBridgeConfig) => {
     setBridge((prev) => (prev && prev.url === next.url && prev.token === next.token ? prev : next));
+  }, []);
+
+  /** Closes the history viewer: its content and any read in flight go at once. */
+  const closeViewer = useCallback(() => {
+    viewerSessionRef.current?.dispose();
+    viewerSessionRef.current = null;
+    setViewer(null);
+  }, []);
+
+  /** An invalidation: the viewer's content is cleared now, then read again. */
+  const invalidateViewer = useCallback(() => {
+    const session = viewerSessionRef.current;
+    if (!session) return;
+    session.invalidate();
+    setViewerEpoch((n) => n + 1);
   }, []);
 
   const updateSettings = useCallback((updater: (prev: BoardSettings) => BoardSettings) => {
@@ -179,6 +213,7 @@ export function App() {
         detailReqIdRef.current += 1;
         historyReqIdRef.current += 1;
         setHistory(null);
+        closeViewer();
       }
       settle(effect.clearTasks ? [] : null);
       return;
@@ -189,7 +224,7 @@ export function App() {
     setListError(null);
     setNowMs(Date.now());
     settle(hydrated);
-  }, []);
+  }, [closeViewer]);
 
   const fetchInsights = useCallback(
     async (activeBridge: ConnPanelBridgeConfig, period: InsightsPeriod): Promise<TaskInsights | null> => {
@@ -234,6 +269,7 @@ export function App() {
         setDetail(null);
         historyReqIdRef.current += 1;
         setHistory(null);
+        closeViewer();
       }
       if (effect.showError) setDetailError(error);
     };
@@ -246,7 +282,7 @@ export function App() {
     }
     setDetail(result.detail);
     setDetailError(null);
-  }, []);
+  }, [closeViewer]);
 
   /**
    * Reads the open task's history availability. Non-blocking: the detail and its retained
@@ -275,6 +311,7 @@ export function App() {
   }, []);
 
   const openTask = useCallback((taskId: number) => {
+    closeViewer();
     if (stateRef.current.selectedTaskId !== taskId) {
       setDetail(null);
       setHistory(null);
@@ -288,9 +325,10 @@ export function App() {
     setActionResult(null);
     setSettingsOpen(false);
     setOpenSeq((n) => n + 1);
-  }, []);
+  }, [closeViewer]);
 
   const showBoard = useCallback(() => {
+    closeViewer();
     // A detail or history read still in flight must not reopen the task.
     detailReqIdRef.current += 1;
     historyReqIdRef.current += 1;
@@ -302,7 +340,7 @@ export function App() {
     setActionPrompt(null);
     setActionResult(null);
     setExpandedSubtasks(new Set());
-  }, []);
+  }, [closeViewer]);
 
   /**
    * Sends one action Hub offers for the open task, then shows Hub's answer: the task re-read
@@ -350,12 +388,13 @@ export function App() {
           setDetail(null);
           historyReqIdRef.current += 1;
           setHistory(null);
+          closeViewer();
         }
         if (effect.showError) setDetailError(run.refreshed.error);
       }
       setActionResult(run.outcome);
     },
-    [loadTasks],
+    [closeViewer, loadTasks],
   );
 
   const pressAction = useCallback(
@@ -395,19 +434,25 @@ export function App() {
     }
   }, []);
 
+  /**
+   * Opens a clicked agent. An agent on a removed task instance opens Hub's read-only history here
+   * in the panel and never sends `openTaskAgent`; a live or sleeping one opens natively.
+   */
   const openAgent = useCallback(async (open: AgentOpen) => {
     const activeBridge = stateRef.current.bridge;
     const taskId = stateRef.current.selectedTaskId;
     if (!activeBridge || taskId === null) return;
     setActionNotice(null);
     try {
-      await dispatchHostAction(activeBridge, {
-        action: "openTaskAgent",
-        environmentId: open.environmentId,
-        threadId: open.threadId,
-        taskId,
-        agentLabel: open.title,
-        agentRole: open.detail,
+      await routeAgentOpen(stateRef.current.detail, taskId, open, {
+        dispatch: (action) => dispatchHostAction(activeBridge, { ...action }),
+        showHistory: (agentId) => {
+          viewerSessionRef.current?.dispose();
+          viewerSessionRef.current = new HistoryViewerSession((path) => gatewayAnswer(activeBridge, path), taskId);
+          const conn =
+            open.environmentId && open.threadId ? { environment_id: open.environmentId, thread_id: open.threadId } : null;
+          setViewer({ taskId, agentId, conn, title: open.title, detail: open.detail });
+        },
       });
     } catch (err) {
       setActionNotice(err instanceof Error ? err.message : String(err));
@@ -478,7 +523,11 @@ export function App() {
         void loadTasks(true);
         const taskId = (data as { taskId?: number }).taskId;
         const selected = stateRef.current.selectedTaskId;
-        if (selected !== null && (taskId === undefined || taskId === selected)) void loadTaskDetail(selected, true);
+        if (selected !== null && (taskId === undefined || taskId === selected)) {
+          // The open history's content goes at once; it is read again only if Hub still has it.
+          invalidateViewer();
+          void loadTaskDetail(selected, true);
+        }
       }
     });
     const listPoll = setInterval(() => {
@@ -492,7 +541,7 @@ export function App() {
       clearInterval(listPoll);
       clearInterval(insightsPoll);
     };
-  }, [bridge, loadInsights, loadTaskDetail, loadTasks]);
+  }, [bridge, invalidateViewer, loadInsights, loadTaskDetail, loadTasks]);
 
   // A Project switch drops every read still in flight for the old Project and reads again.
   const projectKey = projectKeyOf(context);
@@ -503,11 +552,12 @@ export function App() {
     listReqIdRef.current += 1;
     detailReqIdRef.current += 1;
     setActionNotice(null);
+    closeViewer();
     if (!bridge) return;
     void loadTasks(true);
     const selected = stateRef.current.selectedTaskId;
     if (selected !== null) void loadTaskDetail(selected, true);
-  }, [bridge, loadTaskDetail, loadTasks, projectKey]);
+  }, [bridge, closeViewer, loadTaskDetail, loadTasks, projectKey]);
 
   useEffect(() => {
     if (bridge && selectedTaskId !== null) void loadTaskDetail(selectedTaskId, false);
@@ -548,7 +598,24 @@ export function App() {
   );
 
   let body: React.ReactNode;
-  if (navigation) {
+  const viewerSession = viewerSessionRef.current;
+  if (navigation && viewer && viewer.taskId === navigation.taskId && viewerSession && !viewerSession.isDisposed) {
+    const shownTask = detail?.id === navigation.taskId ? detail : null;
+    const agent = shownTask?.agents.find((a) => a.id === viewer.agentId) ?? { id: viewer.agentId, conn: viewer.conn };
+    body = (
+      <TaskHistoryView
+        taskId={viewer.taskId}
+        title={viewer.title}
+        detail={viewer.detail}
+        agent={agent}
+        history={history?.taskId === viewer.taskId ? history : null}
+        archivedAt={shownTask?.archived_at ?? null}
+        session={viewerSession}
+        epoch={viewerEpoch}
+        onClose={closeViewer}
+      />
+    );
+  } else if (navigation) {
     body = (
       <TaskDetailView
         key={navigation.taskId}
@@ -561,10 +628,14 @@ export function App() {
         expandedSubtasks={expandedSubtasks}
         onBack={showBoard}
         onRetry={() => void loadTaskDetail(navigation.taskId, false)}
-        onOpenSubtask={(subtaskId, tab) =>
-          setNavigation((prev) => (prev ? { ...prev, subtaskId, tab: tab ?? "brief" } : prev))
-        }
-        onSetTab={(tab: TasksDetailTab) => setNavigation((prev) => (prev ? { ...prev, tab } : prev))}
+        onOpenSubtask={(subtaskId, tab) => {
+          closeViewer();
+          setNavigation((prev) => (prev ? { ...prev, subtaskId, tab: tab ?? "brief" } : prev));
+        }}
+        onSetTab={(tab: TasksDetailTab) => {
+          closeViewer();
+          setNavigation((prev) => (prev ? { ...prev, tab } : prev));
+        }}
         onToggleSubtask={(id) =>
           setExpandedSubtasks((prev) => {
             const next = new Set(prev);

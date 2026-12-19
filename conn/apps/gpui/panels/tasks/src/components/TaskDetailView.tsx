@@ -43,6 +43,7 @@ import {
   taskWorkspaceRow,
 } from "@/lib/detail";
 import { DASH, formatDiffCount, formatRelativeTimeLabel } from "@/lib/format";
+import { instanceRemoved, viewerAttempts } from "@/lib/historyViewer";
 import { hubEvidenceText, taskBlockers } from "@/lib/hub";
 import type {
   EvidenceCheck,
@@ -72,8 +73,16 @@ export interface DetailNavigation {
 }
 
 export interface AgentOpen {
-  environmentId: string;
-  threadId: string;
+  /** The agent the row names (`TaskAgent.id`): what the read-only history matches first. */
+  agentId: number;
+  /** Its Conn conversation, or `null` when only Hub's kept history can show it. */
+  environmentId: string | null;
+  threadId: string | null;
+  /**
+   * `history` when the task instance is removed: the panel opens Hub's read-only history and never
+   * sends `openTaskAgent`. `native` opens the live (or sleeping) conversation.
+   */
+  via: "native" | "history";
   /** The agent's assignment (its subtask's title, else the task's). */
   title: string;
   /** Its role and model, as the row shows them. */
@@ -929,6 +938,7 @@ function AgentRowView({
   superseded,
   usage,
   history,
+  removed,
   onOpenAgent,
 }: {
   task: TaskDetail;
@@ -940,6 +950,8 @@ function AgentRowView({
   /** This agent's usage summed over its own conversations, when Hub kept any. */
   usage: UsageSum | null;
   history: TaskHistoryState | null;
+  /** The task instance is removed: the row opens Hub's read-only history instead. */
+  removed: boolean;
   onOpenAgent: (open: AgentOpen) => void;
 }) {
   const { title, detail } = agentRowText(task, subtask, row);
@@ -977,15 +989,28 @@ function AgentRowView({
     </>
   );
   const className = `flex min-h-[46px] w-full items-start gap-2 rounded-lg pb-2 ${first ? "" : "pt-2"}`;
-  if (!conversation) {
+  // A removed instance's agent opens its kept history when Hub kept any (or names its thread);
+  // otherwise only an agent with a live or sleeping conversation opens.
+  const opensHistory =
+    removed && (conversation !== null || history?.status === "archived" || viewerAttempts(row.agent, history).length > 0);
+  if (!conversation && !opensHistory) {
     return <li className={className}>{content}</li>;
   }
   return (
     <li className="w-full">
       <button
         type="button"
+        data-agent-opens={opensHistory ? "history" : "native"}
+        aria-description={opensHistory ? "Opens the kept conversation, read-only" : undefined}
         onClick={() =>
-          onOpenAgent({ environmentId: conversation.environment_id, threadId: conversation.thread_id, title, detail })
+          onOpenAgent({
+            agentId: row.agent.id,
+            environmentId: conversation?.environment_id ?? null,
+            threadId: conversation?.thread_id ?? null,
+            via: opensHistory ? "history" : "native",
+            title,
+            detail,
+          })
         }
         className={`${className} cursor-pointer hover:bg-shell-highlight`}
       >
@@ -1005,6 +1030,7 @@ function AgentsList(
 ) {
   const { task, subtask, agents, history } = props;
   const usageById = useMemo(() => agentUsageById(task.evidence), [task.evidence]);
+  const removed = instanceRemoved(task);
   return (
     <div className="flex w-full flex-col gap-6">
       {agents.current.length === 0 ? (
@@ -1021,6 +1047,7 @@ function AgentsList(
               superseded={false}
               usage={usageById.get(row.agent.id) ?? null}
               history={history}
+              removed={removed}
               onOpenAgent={props.onOpenAgent}
             />
           ))}
@@ -1040,6 +1067,7 @@ function AgentsList(
                 superseded
                 usage={usageById.get(row.agent.id) ?? null}
                 history={history}
+                removed={removed}
                 onOpenAgent={props.onOpenAgent}
               />
             ))}
