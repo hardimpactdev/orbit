@@ -277,6 +277,24 @@ async fn check_promoted_station(
     Ok(Some(download))
 }
 
+/// The approved `station-linux-x86_64` build to mirror: its commit while no unpruned publication of
+/// it is retained, otherwise None. The mirror decision follows the promoted entry, never the newest
+/// retained publication: a Hub that mirrored newer latest-green builds before its first promotion
+/// still mirrors an older or carried approved build. A missing or unreadable promotion is an error,
+/// so nothing is mirrored.
+async fn approved_station_to_mirror() -> Result<Option<String>, String> {
+    let approved = promoted::linux_station().await?;
+    let key = ArtifactKey::LinuxStation.as_str();
+    match approved_publication(&key, &approved.built_at).await {
+        Ok(Some(_)) => Ok(None),
+        Ok(None) => Ok(Some(approved.built_at)),
+        Err(err) => Err(format!(
+            "load promoted linux/station publication {}: {err}",
+            approved.built_at
+        )),
+    }
+}
+
 /// The unpruned publication of the Linux Station built at `commit`, if it is retained.
 async fn approved_publication(
     artifact_key: &str,
@@ -917,29 +935,9 @@ async fn reconcile_once(
         gateway,
         backoff,
         None,
-        async |previous| {
-            // The promoted Linux Station only, never an independent newer green build, and nothing
-            // without a promotion. The reader floor still applies.
-            promoted::select(
-                promoted::STATION_LINUX,
-                previous.as_deref(),
-                |_| false,
-                async |head, base| {
-                    time::timeout(
-                        CHECK_TIMEOUT,
-                        release.source.is_same_or_descendant_on_main(
-                            &gateway.github_api,
-                            &head,
-                            &base,
-                        ),
-                    )
-                    .await
-                    .unwrap_or(Err(crate::github::GitHubError::Unavailable))
-                },
-            )
-            .await
-            .map_err(|err| err.to_string())
-        },
+        // The approved Linux Station whenever it is not retained yet, whatever the newest legacy
+        // publication is. The reader floor and the digest and archive checks still apply.
+        async |_| approved_station_to_mirror().await,
         async |commit, staging_dir| {
             let download = release
                 .source
@@ -1128,8 +1126,9 @@ where
         }
     };
 
-    // 1. Discover any newer green Linux Station commit on `builds-main`. A candidate below the
-    //    reader-capable floor is never mirrored, so it can never become active.
+    // 1. Ask which Linux Station to mirror (in production, the approved entry while it is not
+    //    retained). A candidate below the reader-capable floor is never mirrored, so it can never
+    //    become active.
     let previous_commit = active.as_ref().map(|r| r.revision.clone());
     let candidate = match newer_station(previous_commit.clone()).await {
         Ok(Some(commit)) if previous_commit.as_deref() != Some(commit.as_str()) => {
@@ -2919,6 +2918,100 @@ mod tests {
         assert_eq!(report.active_commit.as_deref(), Some(approved.as_str()));
         assert_eq!(report.admitted_operations.len(), 1);
         let _ = finished(&state, &report.admitted_operations[0].1.to_string()).await;
+    }
+
+    #[laravel::test(app = with_station_agent)]
+    async fn an_older_approved_station_behind_a_newer_legacy_publication_is_mirrored_and_rolled_out(
+        app: Application,
+    ) {
+        let state = test_state(&app).await;
+        let agent = state.bus.agent().expect("fake agent");
+        let now = Utc::now();
+        let legacy = commit_sha(0x29);
+        let approved = commit_sha(0x2a);
+        seed_s3_storage_config("https://s3.nl-ams1.upcloudobjects.com").await;
+        insert_node_with_roles("dev-drifted", "linux", &[("app-dev", "active")]).await;
+        db::record_seal_key("dev-drifted", &agent.seal_key("dev-drifted"))
+            .await
+            .unwrap();
+        crate::presence::test_seen("dev-drifted", "0.1.0", now)
+            .await
+            .unwrap();
+        record_node_state(&state, "dev-drifted", None, now);
+        // Before its first promotion the Hub mirrored a newer latest-green Station build.
+        record_unpromoted_publication(&legacy, '9', 2048, now - TimeDelta::hours(1)).await;
+        // The promotion approves an older (or carried) build that is not retained yet.
+        let preview_dir = tempfile::tempdir().unwrap();
+        let preview = valid_station_download(preview_dir.path());
+        promote_station(&approved, &preview.sha256).await;
+        // Without the approved publication nothing is pinned, and never the legacy build.
+        assert_eq!(
+            mint_active_station_pin_at(now, async |_| Ok(true)).await,
+            Err(StationPinError::NotPublished)
+        );
+        assert_eq!(
+            approved_station_to_mirror().await.unwrap().as_deref(),
+            Some(approved.as_str())
+        );
+
+        let backoff = Mutex::new(RolloutBackoff::default());
+        let downloads = StdMutex::new(Vec::new());
+        let report = reconcile_with(
+            &state,
+            &backoff,
+            Some(now),
+            async |previous| {
+                assert_eq!(previous.as_deref(), Some(legacy.as_str()));
+                approved_station_to_mirror().await
+            },
+            async |commit, staging_dir| {
+                downloads.lock().unwrap().push(commit.clone());
+                check_promoted_station(&commit, Some(valid_station_download(&staging_dir))).await
+            },
+            |verified| async move {
+                let paths = ArtifactKey::LinuxStation
+                    .object_paths(&verified.commit, &verified.filename)
+                    .expect("paths");
+                config::record_publication(&NewPublication {
+                    artifact_key: &ArtifactKey::LinuxStation.as_str(),
+                    revision: &verified.commit,
+                    s3_prefix: &paths.prefix,
+                    archive_filename: &verified.filename,
+                    archive_sha256: &verified.sha256,
+                    archive_bytes: verified.bytes,
+                    signing_operation_id: None,
+                    published_at: now,
+                })
+                .await
+                .map_err(|e| e.to_string())
+            },
+            async |_| Ok(()),
+            async |_| Ok(true),
+        )
+        .await;
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(
+            downloads.into_inner().unwrap(),
+            std::slice::from_ref(&approved)
+        );
+        assert_eq!(report.mirrored_commit.as_deref(), Some(approved.as_str()));
+        assert_eq!(report.active_commit.as_deref(), Some(approved.as_str()));
+        assert_eq!(report.admitted_operations.len(), 1);
+        let _ = finished(&state, &report.admitted_operations[0].1.to_string()).await;
+
+        // Once retained it is not mirrored again, and it is the pinned Station.
+        assert_eq!(approved_station_to_mirror().await.unwrap(), None);
+        let pin = mint_active_station_pin_at(now, async |_| Ok(true))
+            .await
+            .unwrap();
+        assert_eq!(pin.identity.commit, approved);
+        assert_eq!(pin.identity.sha256, preview.sha256);
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn nothing_is_mirrored_without_a_promotion(_app: Application) {
+        let err = approved_station_to_mirror().await.unwrap_err();
+        assert!(err.starts_with(promoted::RELEASE_MISSING), "{err}");
     }
 
     #[laravel::test(app = with_station_agent)]
