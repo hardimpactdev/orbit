@@ -77,7 +77,6 @@ pub(crate) mod header;
 use conn_panel_web_toolbar as web_toolbar;
 pub(crate) mod mission_control;
 mod pull_request_review;
-mod task_agent_overlay;
 pub(crate) use conn_panel_terminal as terminal;
 pub(crate) use conn_panel_terminal::target as terminal_target;
 #[cfg(feature = "panel-mcp")]
@@ -110,10 +109,8 @@ use self::device::DevicePanel;
 use self::diff::DiffPanel;
 use self::files::FilesPanel;
 use self::header::{PanelHeaderCallbacks, PanelHeaderProps, render_panel_header};
-use self::mission_control::{MissionControlFleet, MissionControlSection};
-use self::task_agent_overlay::{
-    TaskAgentOverlayCallbacks, TaskAgentOverlayState, render_task_agent_overlay,
-};
+use self::mission_control::{MissionControlFleet, MissionControlSection, TaskAgentCrumbs};
+pub(crate) use self::mission_control::{TaskAgentPresentation, TaskAgentPresentationPhase};
 use self::terminal::TerminalPanel;
 #[cfg(feature = "panel-web-toolbar")]
 use self::web_toolbar::WebToolbarEvent;
@@ -502,8 +499,10 @@ pub struct RightPanel {
     addon_preview_tabs: HashMap<String, Vec<BrowserTabId>>,
     #[cfg(feature = "panel-database")]
     database: Option<Entity<DatabasePanel>>,
-    /// Native read-only ChatView overlay shown over `tasks-addon` while viewing a task agent.
-    task_agent_overlay: Option<TaskAgentOverlayState>,
+    /// The task agent Work shows inline in place of the `tasks-addon` page, which stays mounted
+    /// and hidden underneath. The panel writes only `Resolving` and `None`; `ConnApp` writes
+    /// the rest through [`Self::set_task_agent_presentation`].
+    task_agent: Option<TaskAgentPresentation>,
     /// Last task id requested via [`Self::open_task`], dispatched to `tasks-addon` via WebMCP.
     selected_task_id: Option<i64>,
     /// Pending task id not yet sent to a mounted `tasks-addon` host.
@@ -578,81 +577,38 @@ impl fmt::Debug for RightPanel {
     reason = "binary crate module; public API for orchestrator wiring"
 )]
 impl RightPanel {
-    /// Hands the Tasks surface's native agent overlay the read-only chat (`None` closes it).
-    pub(crate) fn set_task_agent_chat(
+    /// `ConnApp`'s one write to the task agent Work shows: `phase` for the request
+    /// `(task_id, thread_id)`, or `None` to clear it (an editable Commander chat took the agent
+    /// over, or the app let it go). A write for any other request, or after Work closed the
+    /// agent, is dropped, so a late reply never brings a closed agent back. Returns whether it
+    /// applied.
+    pub(crate) fn set_task_agent_presentation(
         &mut self,
-        chat: Option<Entity<crate::chat::ChatView>>,
+        task_id: Option<i64>,
+        thread_id: &str,
+        phase: Option<TaskAgentPresentationPhase>,
         cx: &mut Context<'_, Self>,
-    ) {
-        match chat {
-            Some(chat) => {
-                if let Some(overlay) = &mut self.task_agent_overlay {
-                    overlay.chat = Some(chat);
-                } else {
-                    self.task_agent_overlay = Some(TaskAgentOverlayState {
-                        task_id: self.selected_task_id,
-                        title: "Task agent".to_owned(),
-                        detail: String::new(),
-                        chat: Some(chat),
-                        error: None,
-                        history: None,
-                    });
-                }
-            }
-            None => {
-                self.task_agent_overlay = None;
-            }
+    ) -> bool {
+        let Some(agent) = self
+            .task_agent
+            .as_mut()
+            .filter(|agent| agent.is_request(task_id, thread_id))
+        else {
+            return false;
+        };
+        match phase {
+            Some(phase) => agent.phase = phase,
+            None => self.task_agent = None,
         }
         self.sync_surface_visibility(cx);
         cx.notify();
+        true
     }
 
-    /// Ends the Tasks surface's agent overlay with a terminal `error` in place of its
-    /// conversation (`None` clears it). Nothing happens when no overlay is open.
-    pub(crate) fn set_task_agent_error(
-        &mut self,
-        error: Option<String>,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if let Some(overlay) = &mut self.task_agent_overlay
-            && overlay.error != error
-        {
-            overlay.error = error;
-            cx.notify();
-        }
-    }
-
-    /// Ends the Tasks surface's agent overlay with Hub's history `notice` in place of its
-    /// conversation (`None` clears it): the link is not live and the task's history viewer
-    /// holds what Hub kept. Nothing happens when no overlay is open.
-    pub(crate) fn set_task_agent_history(
-        &mut self,
-        notice: Option<String>,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if let Some(overlay) = &mut self.task_agent_overlay
-            && overlay.history != notice
-        {
-            overlay.history = notice;
-            cx.notify();
-        }
-    }
-
-    /// The history notice the Tasks surface's agent overlay draws, for tests.
-    #[cfg(test)]
-    pub(crate) fn task_agent_overlay_history(&self) -> Option<String> {
-        self.task_agent_overlay
-            .as_ref()
-            .and_then(|overlay| overlay.history.clone())
-    }
-
-    /// The Tasks surface's agent overlay as drawn now: its terminal error, and whether it
-    /// draws its conversation, for the automation hook and tests.
+    /// The task agent Work shows, for the automation hook and tests.
     #[cfg(any(test, feature = "automation"))]
-    pub(crate) fn task_agent_overlay_state(&self) -> Option<(Option<String>, bool)> {
-        self.task_agent_overlay
-            .as_ref()
-            .map(|overlay| (overlay.error.clone(), overlay.shows_conversation()))
+    pub(crate) fn task_agent_presentation(&self) -> Option<&TaskAgentPresentation> {
+        self.task_agent.as_ref()
     }
 
     /// Creates a new [`RightPanel`] entity with the active theme [`Tokens`] and optional
@@ -801,7 +757,7 @@ impl RightPanel {
             addon_preview_tabs: HashMap::new(),
             #[cfg(feature = "panel-database")]
             database: None,
-            task_agent_overlay: None,
+            task_agent: None,
             selected_task_id: None,
             pending_open_task_id: None,
             registration_retry_focus: cx.focus_handle().tab_index(0).tab_stop(true),
@@ -3366,7 +3322,7 @@ impl RightPanel {
     pub fn open_task(&mut self, task_id: i64, cx: &mut Context<'_, Self>) {
         self.selected_task_id = Some(task_id);
         self.mission_control_section = MissionControlSection::Work;
-        if self.task_agent_overlay.take().is_some() {
+        if self.task_agent.take().is_some() {
             cx.emit(RightPanelEvent::CloseTaskAgent);
         }
         if let Some(host) = self.addon_hosts.get(addons::TASKS_ADDON_ID).cloned() {
@@ -3391,11 +3347,10 @@ impl RightPanel {
         cx.notify();
     }
 
-    /// Whether something other than the Work page fills Mission Control: Fleet, or the native
-    /// task-agent overlay. The page stays mounted underneath.
+    /// Whether something other than the Work page fills Mission Control: Fleet, or a task agent
+    /// Work shows inline. The page stays mounted underneath.
     fn tasks_page_covered(&self) -> bool {
-        self.task_agent_overlay.is_some()
-            || self.mission_control_section == MissionControlSection::Fleet
+        self.task_agent.is_some() || self.mission_control_section == MissionControlSection::Fleet
     }
 
     /// Mission Control's shown section.
@@ -3488,16 +3443,12 @@ impl RightPanel {
     }
 
     #[cfg(test)]
-    pub(crate) fn task_agent_overlay_open_for_test(&self) -> bool {
-        self.task_agent_overlay.is_some()
+    pub(crate) fn task_agent_open_for_test(&self) -> bool {
+        self.task_agent.is_some()
     }
 
     #[cfg(test)]
-    pub(crate) fn open_task_agent_overlay_for_test(
-        &mut self,
-        task_id: i64,
-        cx: &mut Context<'_, Self>,
-    ) {
+    pub(crate) fn open_task_agent_for_test(&mut self, task_id: i64, cx: &mut Context<'_, Self>) {
         let action = web_host_bridge::HostPanelAction::OpenTaskAgent {
             environment_id: "env-a".to_owned(),
             thread_id: "t-agent".to_owned(),
@@ -3865,7 +3816,7 @@ impl RightPanel {
         if is_tasks {
             self.selected_task_id = None;
             self.pending_open_task_id = None;
-            if self.task_agent_overlay.take().is_some() {
+            if self.task_agent.take().is_some() {
                 cx.emit(RightPanelEvent::CloseTaskAgent);
             }
         }
@@ -4448,18 +4399,17 @@ impl RightPanel {
                 if let Some(id) = task_id {
                     self.selected_task_id = Some(*id);
                 }
-                // The overlay holds while Hub is asked. When Hub reports an active agent (asking,
-                // awaiting approval, failed), the app closes it and opens the thread in the
-                // editable Commander chat instead (`ConnApp::open_task_agent`).
-                self.task_agent_overlay = Some(TaskAgentOverlayState {
+                // Work resolves while Hub is asked; the app writes what follows. When Hub reports
+                // an active agent (asking, awaiting approval, failed), the app clears it and opens
+                // the thread in the editable Commander chat instead (`ConnApp::open_task_agent`).
+                self.task_agent = Some(TaskAgentPresentation {
                     task_id: *task_id,
+                    thread_id: thread_id.clone(),
                     title: agent_label
                         .clone()
                         .unwrap_or_else(|| "Task agent".to_owned()),
                     detail: agent_role.clone().unwrap_or_default(),
-                    chat: None,
-                    error: None,
-                    history: None,
+                    phase: TaskAgentPresentationPhase::Resolving,
                 });
                 self.sync_surface_visibility(cx);
                 cx.emit(RightPanelEvent::OpenTaskAgent {
@@ -4469,12 +4419,7 @@ impl RightPanel {
                 });
                 cx.notify();
             }
-            web_host_bridge::HostPanelAction::CloseTaskAgent => {
-                self.task_agent_overlay = None;
-                self.sync_surface_visibility(cx);
-                cx.emit(RightPanelEvent::CloseTaskAgent);
-                cx.notify();
-            }
+            web_host_bridge::HostPanelAction::CloseTaskAgent => self.close_task_agent(cx),
             web_host_bridge::HostPanelAction::OpenFleetInstance { instance_id } => {
                 // Re-check what the bridge validated: hot dispatch paths and tests reach here too.
                 if *instance_id <= 0 {
@@ -4532,53 +4477,55 @@ impl RightPanel {
             .into_any_element()
     }
 
-    /// Work: the registered `tasks-addon` page, or the task-agent overlay above it.
+    /// Closes the task agent Work shows, back to the page underneath. One `CloseTaskAgent`
+    /// tells the app to let it go.
+    fn close_task_agent(&mut self, cx: &mut Context<'_, Self>) {
+        self.task_agent = None;
+        self.sync_surface_visibility(cx);
+        cx.emit(RightPanelEvent::CloseTaskAgent);
+        cx.notify();
+    }
+
+    /// The agent's `Tasks` crumb: closes the agent and the selected task, back to the board.
+    fn task_agent_back_to_board(&mut self, cx: &mut Context<'_, Self>) {
+        self.selected_task_id = None;
+        if let Some(host) = self.addon_hosts.get(addons::TASKS_ADDON_ID).cloned() {
+            host.update(cx, |panel, cx| {
+                let rx = panel.invoke_tool_with(
+                    "close_task",
+                    serde_json::json!({}),
+                    web_panel::TOOL_CALL_TIMEOUT,
+                    web_panel::ToolCallContextScope::Any,
+                    cx,
+                );
+                cx.spawn(async move |_, _| {
+                    let _ = rx.await;
+                })
+                .detach();
+            });
+        }
+        self.close_task_agent(cx);
+    }
+
+    /// Work: the registered `tasks-addon` page, or the task agent shown inline in its place.
     fn render_work_surface(
         &mut self,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        if let Some(overlay) = &self.task_agent_overlay {
-            let entity = cx.entity();
-            let on_board_entity = entity.clone();
-            let on_task_entity = entity;
-            return render_task_agent_overlay(
+        if let Some(agent) = &self.task_agent {
+            let board = cx.entity();
+            let task = cx.entity();
+            return mission_control::render_task_agent(
                 &self.tokens,
-                overlay,
-                TaskAgentOverlayCallbacks {
+                agent,
+                TaskAgentCrumbs {
                     on_board: Rc::new(move |_, cx| {
-                        on_board_entity.update(cx, |this, cx| {
-                            this.task_agent_overlay = None;
-                            this.selected_task_id = None;
-                            if let Some(host) =
-                                this.addon_hosts.get(addons::TASKS_ADDON_ID).cloned()
-                            {
-                                host.update(cx, |panel, cx| {
-                                    let rx = panel.invoke_tool_with(
-                                        "close_task",
-                                        serde_json::json!({}),
-                                        web_panel::TOOL_CALL_TIMEOUT,
-                                        web_panel::ToolCallContextScope::Any,
-                                        cx,
-                                    );
-                                    cx.spawn(async move |_, _| {
-                                        let _ = rx.await;
-                                    })
-                                    .detach();
-                                });
-                            }
-                            this.sync_surface_visibility(cx);
-                            cx.emit(RightPanelEvent::CloseTaskAgent);
-                            cx.notify();
-                        });
+                        board.update(cx, |this, cx| this.task_agent_back_to_board(cx));
                     }),
+                    // The task's detail page is still open underneath.
                     on_task: Rc::new(move |_, cx| {
-                        on_task_entity.update(cx, |this, cx| {
-                            this.task_agent_overlay = None;
-                            this.sync_surface_visibility(cx);
-                            cx.emit(RightPanelEvent::CloseTaskAgent);
-                            cx.notify();
-                        });
+                        task.update(cx, |this, cx| this.close_task_agent(cx));
                     }),
                 },
             );

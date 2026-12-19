@@ -1743,11 +1743,14 @@ mod task_agent_empty_cache {
             crate::panels::external_opens::take().is_empty(),
             "nothing opens in the system browser"
         );
-        // The Tasks panel's overlay draws the conversation, with no error.
+        // Mission Control's Work draws the conversation inline, with no error.
         let right_panel = cx.read(|cx| app.read(cx).right_panel_for_test().clone());
         cx.read(|cx| {
             assert_eq!(
-                right_panel.read(cx).task_agent_overlay_state(),
+                right_panel.read(cx).task_agent_presentation().map(|shown| (
+                    shown.refusal().map(str::to_owned),
+                    shown.shows_conversation()
+                )),
                 Some((None, true))
             );
         });
@@ -1909,11 +1912,14 @@ mod task_agent_empty_cache {
         );
         assert!(crate::panels::external_opens::take().is_empty());
 
-        // The overlay draws the error in place of the conversation.
+        // Work draws the refusal in place of the conversation.
         let right_panel = cx.read(|cx| app.read(cx).right_panel_for_test().clone());
         cx.read(|cx| {
             assert_eq!(
-                right_panel.read(cx).task_agent_overlay_state(),
+                right_panel.read(cx).task_agent_presentation().map(|shown| (
+                    shown.refusal().map(str::to_owned),
+                    shown.shows_conversation()
+                )),
                 Some((Some(error.clone()), false))
             );
         });
@@ -2528,7 +2534,7 @@ mod task_agent_hub_first {
         assert!(!page.resolving);
     }
 
-    /// Opens the overlay as the panel does (so its error and history are drawn), then the page.
+    /// Opens the agent as the Tasks page does (so Work draws its phase inline), then the page.
     fn open_from_panel(
         cx: &mut TestAppContext,
         window: gpui_kit::AnyWindowHandle,
@@ -2635,15 +2641,22 @@ mod task_agent_hub_first {
         assert_untouched(cx, &app, ENV);
         hub.assert_passive();
 
-        // The overlay draws the history notice in place of the conversation.
+        // Work draws the history notice in place of the conversation.
         let right_panel = cx.read(|cx| app.read(cx).right_panel_for_test().clone());
         cx.read(|cx| {
             let panel = right_panel.read(cx);
             assert_eq!(
-                panel.task_agent_overlay_history().as_deref(),
+                panel
+                    .task_agent_presentation()
+                    .and_then(crate::panels::TaskAgentPresentation::history),
                 Some(history.as_str())
             );
-            assert_eq!(panel.task_agent_overlay_state(), Some((None, false)));
+            assert_eq!(
+                panel
+                    .task_agent_presentation()
+                    .map(|shown| (shown.refusal(), shown.shows_conversation())),
+                Some((None, false))
+            );
         });
         assert!(crate::ui_tests::labelled(cx, window, &history));
         assert!(!crate::ui_tests::labelled(cx, window, "Agent conversation"));
@@ -2790,8 +2803,8 @@ mod task_agent_hub_first {
                 let app = app.read(cx);
                 assert_eq!(app.task_agent_for_test(), None, "{state}: the page closed");
                 assert!(
-                    !right_panel.read(cx).task_agent_overlay_open_for_test(),
-                    "{state}: no read-only overlay"
+                    !right_panel.read(cx).task_agent_open_for_test(),
+                    "{state}: Work shows no read-only agent"
                 );
                 assert_eq!(app.selected_thread_for_test(), Some(THREAD), "{state}");
                 assert_eq!(
@@ -2835,6 +2848,55 @@ mod task_agent_hub_first {
             let app = app.read(cx);
             assert_eq!(app.selected_thread_for_test(), Some("thread-selected"));
             assert!(app.linked_demand_for_test().contains(ENV));
+            assert_eq!(app.waking_instance_for_test(), None);
+        });
+        hub.assert_passive();
+    }
+
+    /// A refusal of the machine ends a live read-only conversation: Work replaces the agent's
+    /// conversation with the error alone, no row and no composer, and lets the machine go.
+    #[gpui_kit::test]
+    fn task_agent_refusal_replaces_a_live_read_only_conversation(cx: &mut TestAppContext) {
+        const ENV: &str = "env-7d10-refused";
+        const TASK: i64 = 97_101;
+        let (window, app) = mount(cx, ENV, Some(PowerState::Running));
+        let hub = ScriptedHub::live_in(TASK, ENV, THREAD, "working");
+        let _hub = Installed::new(TASK, &hub);
+
+        open_from_panel(cx, window, &app, ENV, TASK);
+        let live = page(cx, &app);
+        assert!(live.shows_conversation, "{live:?}");
+        assert_eq!(live.overlay_error, None);
+        assert!(crate::ui_tests::labelled(cx, window, "Agent conversation"));
+
+        let refused = cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.refuse_task_agent_session_for_test(ENV, 403, cx)
+            })
+        });
+        assert!(refused, "the page's own machine was refused");
+        crate::ui_tests::render_twice(cx, window);
+
+        let page = page(cx, &app);
+        let error = page
+            .overlay_error
+            .clone()
+            .unwrap_or_else(|| panic!("refused: {page:?}"));
+        assert!(error.contains("don’t have access"), "{error}");
+        assert_eq!(page.error.as_deref(), Some(error.as_str()));
+        assert!(!page.shows_conversation);
+        assert!(page.message_ids.is_empty(), "no row: {page:?}");
+        assert!(crate::ui_tests::labelled(cx, window, &error));
+        assert!(
+            !crate::ui_tests::labelled(cx, window, "Agent conversation"),
+            "the refusal replaces the conversation"
+        );
+        cx.read(|cx| {
+            let app = app.read(cx);
+            assert!(
+                !app.linked_demand_for_test().contains(ENV),
+                "the machine is let go"
+            );
             assert_eq!(app.waking_instance_for_test(), None);
         });
         hub.assert_passive();
