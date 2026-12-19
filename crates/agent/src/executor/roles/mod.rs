@@ -745,7 +745,7 @@ pub fn install(role: &str, s: &Settings) -> Vec<Step> {
         // The hub itself comes with `vpn.converge`, which holds the peer list and zone. It drives the kernel's
         // WireGuard over netlink, so the role installs no package.
         "vpn" => Vec::new(),
-        // `<prefix>-dns.service`, which takes port 53 from the agent's in-process server through `dns::handover`.
+        // `<prefix>-dns.service`, which owns port 53; `dns::activate` starts it, never the step runner.
         "dns" => dns::install(s),
         // The fleet's broker from the Hub's sealed config, adopted in place when one already runs.
         "nats" => nats::install(s),
