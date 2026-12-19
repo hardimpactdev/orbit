@@ -79,7 +79,8 @@ pub(crate) fn panel_tab_label<'a>(tab: &'a RightPanelTab, addons: &'a [PanelAddo
         RightPanelTab::Api => "API",
         RightPanelTab::Database => "Database",
         RightPanelTab::Mcp => "MCP",
-        RightPanelTab::Tasks => "Tasks",
+        // Mission Control: Work (`tasks-addon`) and the native Fleet view.
+        RightPanelTab::Tasks => "Mission Control",
         RightPanelTab::PullRequests => "Pull requests",
         RightPanelTab::LinkedItems => "Linked items",
         RightPanelTab::Device => "Device",
@@ -1333,7 +1334,7 @@ mod tests {
                 ("API", "R"),
                 ("Database", "Q"),
                 ("MCP", "I"),
-                ("Tasks", "K"),
+                ("Mission Control", "K"),
                 ("Terminal", "T"),
                 ("Files", "F"),
                 ("Diff", "D"),
@@ -1362,7 +1363,7 @@ mod tests {
             .filter(|item| item.available)
             .map(|item| item.label.as_str())
             .collect();
-        assert_eq!(available, ["Browser", "Tasks"]);
+        assert_eq!(available, ["Browser", "Mission Control"]);
         let pull_requests = items
             .iter()
             .find(|item| item.tab == RightPanelTab::PullRequests)
