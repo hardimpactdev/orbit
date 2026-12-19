@@ -3,9 +3,9 @@
 <!--
   LaunchAgent template for ConnScreen. The installer replaces __APP_PATH__ (the ConnScreen.app
   bundle) and __SOCKET_PATH__ (usually ~/.conn/run/screen.sock, expanded), creates the socket's
-  folder with mode 0700, and loads it with `launchctl bootstrap gui/<uid>`. launchd starts the
-  helper on the first connection and passes it the listening socket. There is no KeepAlive:
-  the next connection starts it again.
+  folder with mode 0700, and loads it with `launchctl bootstrap gui/<uid>`. launchd passes the
+  helper the listening socket. On macOS 27 it starts the helper once at load. There is no
+  KeepAlive: after the helper exits, the next connection starts it again.
 -->
 <plist version="1.0">
 <dict>

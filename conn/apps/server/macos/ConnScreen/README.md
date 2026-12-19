@@ -5,7 +5,9 @@ encodes it as H.264 and serves it on a Unix socket. It also injects keyboard and
 and reads and writes the clipboard. `conn-server` connects to the socket and relays the stream
 to Conn clients on `GET /api/screen/ws`.
 
-Status: proof of concept. It is not yet compiled or tested on a Mac.
+Status: proof of concept. It builds on macOS 27.2 with Swift 6.4. It was tested end to end
+through `GET /api/screen/ws` in a VMPal clone, ad-hoc signed, with launchd activation and with
+`--socket`.
 
 ## Build
 
@@ -59,8 +61,9 @@ released. Capture runs only while a connection is open.
 
 `Resources/com.nckrtl.conn-screen.plist` is a LaunchAgent template. The installer replaces
 `__APP_PATH__` and `__SOCKET_PATH__`, creates the socket folder with mode 0700, and loads the
-agent in the user's GUI session. launchd starts the helper on the first connection. The agent
-has no `KeepAlive`.
+agent in the user's GUI session. The agent has no `KeepAlive`. On macOS 27, launchd starts the
+helper once when it loads the agent, to set up the socket. After the helper exits, the next
+connection starts it again. The helper captures only while a client is connected.
 
 ## Protocol
 
