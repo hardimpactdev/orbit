@@ -424,6 +424,9 @@ impl ConnApp {
                         self.connect_orbit_target(server_id, cx);
                     }
                 }
+                // A start, a realtime reconnect and a profile change all read the profile here:
+                // claims whose task finished meanwhile are restored.
+                self.reconcile_panel_routes(None, cx);
             }
             Err(err) => {
                 if crate::orbit_sync::authorization_withdrawn(&err) {

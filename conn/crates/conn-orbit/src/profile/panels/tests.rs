@@ -38,6 +38,10 @@ fn one_edit_preserves_the_rest_of_the_wire_document_byte_for_byte() {
     assert_eq!(
         profile_panels_to_wire(&section).unwrap().get(),
         wire.replace("https://old.test", "https://new.test")
+            .replace(
+                r#""settings":{"label":"  keep  "}"#,
+                r#""settings":{"label":"  keep  "},"routeGeneration":1"#
+            )
     );
     section
         .edit("radar", &ProfilePanelEdit::PreviewUrl(None))
@@ -45,6 +49,10 @@ fn one_edit_preserves_the_rest_of_the_wire_document_byte_for_byte() {
     assert_eq!(
         profile_panels_to_wire(&section).unwrap().get(),
         wire.replace(r#","previewUrl":"https://old.test""#, "")
+            .replace(
+                r#""settings":{"label":"  keep  "}"#,
+                r#""settings":{"label":"  keep  "},"routeGeneration":2"#
+            )
     );
 }
 
@@ -119,6 +127,8 @@ fn dev_only_panels_keep_their_default_when_switching_and_resetting_previews() {
                 .edit("dev", &ProfilePanelEdit::PreviewUrl(reset))
                 .unwrap();
             let encoded = profile_panels_to_wire(&section).unwrap();
+            // Both manual route edits moved the route generation on.
+            wire["items"][0]["routeGeneration"] = json!(2);
             assert_eq!(serde_json::from_str::<Value>(encoded.get()).unwrap(), wire);
             let decoded = ProfilePanelsSection::from_json(encoded.get()).unwrap();
             let restored = decoded.orbit_descriptors().remove(0);
@@ -187,6 +197,7 @@ fn reset_uses_the_first_loadable_default_even_when_a_preview_is_active() {
         assert_eq!(panel.effective_url(), default);
         assert!(!panel.is_preview_active());
         row.as_object_mut().unwrap().remove("previewUrl");
+        row["routeGeneration"] = json!(1);
         let saved: Value =
             serde_json::from_str(profile_panels_to_wire(&section).unwrap().get()).unwrap();
         assert_eq!(saved["items"][0], row);
@@ -362,7 +373,11 @@ async fn concurrent_writers_reapply_one_field_on_the_new_section_version() {
     let expected = WIRE
         .trim_end()
         .replace("Radar", "Weather")
-        .replace(r#","previewUrl":"https://old.test""#, "");
+        .replace(r#","previewUrl":"https://old.test""#, "")
+        .replace(
+            r#""settings":{"label":"  keep  "}"#,
+            r#""settings":{"label":"  keep  "},"routeGeneration":1"#,
+        );
     assert_eq!(profile_panels_to_wire(&saved).unwrap().get(), expected);
     assert_eq!(
         store.0.lock().unwrap().calls,
@@ -395,7 +410,14 @@ async fn reselecting_a_cached_route_writes_it_over_a_concurrent_change() {
     let store = store.0.lock().unwrap();
     assert_eq!(store.calls, [Get, Get, Patch, Patch, Get, Patch]);
     assert_eq!(store.version, 7);
-    assert_eq!(store.section, WIRE.trim_end());
+    // Each manual route edit moved the generation on; the route itself is the cached one.
+    assert_eq!(
+        store.section,
+        WIRE.trim_end().replace(
+            r#""settings":{"label":"  keep  "}"#,
+            r#""settings":{"label":"  keep  "},"routeGeneration":2"#
+        )
+    );
     assert_eq!(profile_panels_to_wire(&saved).unwrap().get(), store.section);
 }
 
@@ -685,4 +707,439 @@ async fn upserting_a_descriptor_writes_its_numeric_orbit_project_id() {
     let descriptors = saved.profile_panels().unwrap().unwrap().orbit_descriptors();
     assert_eq!(descriptors[0].orbit_project_id, Some(9));
     assert_eq!(descriptors[0].platforms, [OrbitPanelPlatform::Mobile]);
+}
+
+const PREVIEW: &str = "https://task-738.orbit.test/";
+
+fn route_store(items: Value) -> Arc<Gateway> {
+    let store = Gateway::new();
+    store.0.lock().unwrap().section = json!({"schema":2,"items":items}).to_string();
+    store
+}
+
+fn hosted_row() -> Value {
+    json!({"id":"web","driver":"orbit","name":"Web","url":"https://web.example.com/",
+           "orbitProjectId":7,"extra":{"keep":true}})
+}
+
+fn claim_request(task_id: i64) -> PanelRouteClaimRequest {
+    PanelRouteClaimRequest {
+        panel_id: "web".into(),
+        project_id: 7,
+        task_id,
+        preview_url: PREVIEW.into(),
+        observed_generation: None,
+    }
+}
+
+fn saved_rows(store: &Gateway) -> Vec<Value> {
+    let section: Value = serde_json::from_str(&store.0.lock().unwrap().section).unwrap();
+    section["items"].as_array().unwrap().clone()
+}
+
+async fn claimed(client: &OrbitProfileClient, task_id: i64) -> PanelRouteOwner {
+    match client
+        .claim_panel_route(7, &claim_request(task_id))
+        .await
+        .unwrap()
+    {
+        PanelRouteClaim::Claimed { owner, .. } => owner,
+        other => panic!("not claimed: {other:?}"),
+    }
+}
+
+#[test]
+fn malformed_route_owners_read_as_no_owner() {
+    let good = json!({"taskId":1,"routeGeneration":1,"previousRoute":null,
+        "expectedRoute":PREVIEW,"expectedOrigin":"https://task-738.orbit.test"});
+    let mut bad_origin = good.clone();
+    bad_origin["expectedOrigin"] = json!("https://evil.test");
+    let mut bad_previous = good.clone();
+    bad_previous["previousRoute"] = json!("javascript:alert(1)");
+    let mut negative = good.clone();
+    negative["routeGeneration"] = json!(-1);
+    let mut partial = good.clone();
+    partial.as_object_mut().unwrap().remove("expectedRoute");
+    let mut wrong_type = good.clone();
+    wrong_type["taskId"] = json!("1");
+    for owner in [
+        bad_origin,
+        bad_previous,
+        negative,
+        partial,
+        wrong_type,
+        json!(null),
+        json!("owner"),
+        json!([1]),
+        json!({}),
+    ] {
+        let mut row = hosted_row();
+        row["routeOwner"] = owner.clone();
+        row["routeGeneration"] = json!("x");
+        let section = parse_profile_panels(&json!({"schema":2,"items":[row]})).unwrap();
+        let panel = section.hosted_panel("web", 7).expect("row still loads");
+        assert_eq!(panel.route_owner, None, "{owner}");
+        assert_eq!(panel.route_generation, 0);
+        assert!(section.route_owners().is_empty());
+        assert_eq!(section.orbit_descriptors().len(), 1);
+    }
+    let mut row = hosted_row();
+    row["routeOwner"] = good;
+    row["routeGeneration"] = json!(1);
+    let section = parse_profile_panels(&json!({"schema":2,"items":[row]})).unwrap();
+    assert_eq!(section.route_owners().len(), 1);
+    assert_eq!(section.route_owners()[0].1.previous_route, None);
+}
+
+#[test]
+fn hosted_panels_resolve_only_by_exact_id_and_numeric_project() {
+    let mut disabled = hosted_row();
+    disabled["id"] = json!("off");
+    disabled["enabled"] = json!(false);
+    let mut other = hosted_row();
+    other["id"] = json!("other");
+    other["orbitProjectId"] = json!(8);
+    let mut slug = hosted_row();
+    slug["id"] = json!("slug");
+    slug["orbitProjectId"] = json!("7");
+    slug["orbitProject"] = json!("seven");
+    let mut dup_a = hosted_row();
+    dup_a["id"] = json!("dup");
+    let dup_b = dup_a.clone();
+    let preview_only =
+        json!({"id":"pv","driver":"orbit","previewUrl":"https://p.test","orbitProjectId":7});
+    let mut second = hosted_row();
+    second["id"] = json!("docs");
+    second.as_object_mut().unwrap().remove("name");
+    let section = parse_profile_panels(&json!({"schema":2,"items":[
+        hosted_row(), disabled, other, slug, dup_a, dup_b, preview_only, second,
+        {"id":"web2","driver":"hologram","orbitProjectId":7}
+    ]}))
+    .unwrap();
+    let web = section.hosted_panel("web", 7).unwrap();
+    assert_eq!(
+        (web.title.as_str(), web.current_url()),
+        ("Web", "https://web.example.com/")
+    );
+    for (id, project) in [
+        ("web", 8),
+        ("Web", 7),
+        (" web", 7),
+        ("off", 7),
+        ("other", 7),
+        ("slug", 7),
+        ("dup", 7),
+        ("pv", 7),
+        ("web2", 7),
+        ("web", 0),
+    ] {
+        assert_eq!(section.hosted_panel(id, project), None, "{id} {project}");
+    }
+    let listed: Vec<_> = section
+        .hosted_panels(7)
+        .into_iter()
+        .map(|panel| (panel.panel_id, panel.title))
+        .collect();
+    assert_eq!(
+        listed,
+        [("web".into(), "Web".into()), ("docs".into(), "docs".into())]
+    );
+}
+
+#[tokio::test]
+async fn claim_then_restore_round_trips_the_route_and_keeps_other_rows() {
+    let unknown = json!({"id":"future","driver":"hologram","bits":1});
+    let mut previewed = hosted_row();
+    previewed["previewUrl"] = json!("https://staging.example.com/");
+    let store = route_store(json!([unknown.clone(), previewed.clone()]));
+    let client = OrbitProfileClient::new(store.clone());
+
+    let owner = claimed(&client, 42).await;
+    assert_eq!(
+        owner,
+        PanelRouteOwner {
+            task_id: 42,
+            route_generation: 1,
+            previous_route: Some("https://staging.example.com/".into()),
+            expected_route: PREVIEW.into(),
+            expected_origin: "https://task-738.orbit.test".into(),
+        }
+    );
+    let rows = saved_rows(&store);
+    assert_eq!(rows[0], unknown);
+    assert_eq!(rows[1]["previewUrl"], PREVIEW);
+    assert_eq!(rows[1]["routeGeneration"], 1);
+    assert_eq!(rows[1]["extra"], json!({"keep":true}));
+    assert_eq!(
+        rows[1]["routeOwner"],
+        json!({"taskId":42,"routeGeneration":1,"previousRoute":"https://staging.example.com/",
+               "expectedRoute":PREVIEW,"expectedOrigin":"https://task-738.orbit.test"})
+    );
+    assert!(rows[1]["routeOwner"].get("panelId").is_none());
+
+    let restored = client.restore_panel_route(7, "web", &owner).await.unwrap();
+    assert!(matches!(restored, PanelRouteRestore::Restored(_)));
+    let rows = saved_rows(&store);
+    let mut expected = previewed;
+    expected["routeGeneration"] = json!(2);
+    assert_eq!(rows[1], expected);
+    assert_eq!(rows[0], unknown);
+
+    // A route that was the default comes back without a `previewUrl`.
+    let owner = claimed(&client, 43).await;
+    assert_eq!(owner.route_generation, 3);
+    client
+        .set_panel_preview_url(7, "web", None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(saved_rows(&store)[1].get("routeOwner").is_none());
+    let owner = claimed(&client, 44).await;
+    assert_eq!(owner.previous_route, None);
+    client.restore_panel_route(7, "web", &owner).await.unwrap();
+    let row = &saved_rows(&store)[1];
+    assert!(row.get("previewUrl").is_none());
+    assert!(row.get("routeOwner").is_none());
+    assert_eq!(row["routeGeneration"], 6);
+}
+
+#[tokio::test]
+async fn claims_refuse_ineligible_or_superseded_rows_without_writing() {
+    use GatewayMethod::Get;
+    let mut disabled = hosted_row();
+    disabled["id"] = json!("off");
+    disabled["enabled"] = json!(false);
+    let store = route_store(json!([hosted_row(), disabled]));
+    let client = OrbitProfileClient::new(store.clone());
+    let cases = [
+        ("missing", 7, None, PanelRouteRefusal::MissingPanel),
+        ("off", 7, None, PanelRouteRefusal::Disabled),
+        ("web", 8, None, PanelRouteRefusal::NotEligible),
+        ("web", 7, Some(3), PanelRouteRefusal::Superseded),
+    ];
+    for (panel, project, observed, reason) in cases {
+        let request = PanelRouteClaimRequest {
+            panel_id: panel.into(),
+            project_id: project,
+            observed_generation: observed,
+            ..claim_request(1)
+        };
+        assert_eq!(
+            client.claim_panel_route(7, &request).await.unwrap(),
+            PanelRouteClaim::Refused(reason)
+        );
+    }
+    assert_eq!(store.0.lock().unwrap().calls, [Get, Get, Get, Get]);
+}
+
+/// A gateway whose first PATCH conflicts after another writer changed the section.
+struct Racing {
+    inner: Arc<Gateway>,
+    race: Mutex<Option<String>>,
+}
+
+impl GatewayTransport for Racing {
+    fn send(&self, req: GatewayRequest) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+        Box::pin(async move {
+            if req.method == GatewayMethod::Patch
+                && let Some(section) = self.race.lock().unwrap().take()
+            {
+                let mut store = self.inner.0.lock().unwrap();
+                store.section = section;
+                store.version += 1;
+            }
+            self.inner.send(req).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_claim_rechecks_eligibility_on_the_reread_after_a_conflict() {
+    use GatewayMethod::{Get, Patch};
+    let store = route_store(json!([hosted_row()]));
+    let mut disabled = hosted_row();
+    disabled["enabled"] = json!(false);
+    let racing = Arc::new(Racing {
+        inner: store.clone(),
+        race: Mutex::new(Some(
+            json!({"schema":2,"items":[disabled.clone()]}).to_string(),
+        )),
+    });
+    let client = OrbitProfileClient::new(racing);
+    assert_eq!(
+        client
+            .claim_panel_route(7, &claim_request(1))
+            .await
+            .unwrap(),
+        PanelRouteClaim::Refused(PanelRouteRefusal::Disabled)
+    );
+    assert_eq!(store.0.lock().unwrap().calls, [Get, Patch, Get]);
+    assert_eq!(saved_rows(&store), [disabled]);
+
+    // A conflicting unrelated change is kept and the claim lands on the newer section.
+    let store = route_store(json!([hosted_row()]));
+    let mut renamed = hosted_row();
+    renamed["name"] = json!("Renamed");
+    let racing = Arc::new(Racing {
+        inner: store.clone(),
+        race: Mutex::new(Some(json!({"schema":2,"items":[renamed]}).to_string())),
+    });
+    let client = OrbitProfileClient::new(racing);
+    claimed(&client, 1).await;
+    assert_eq!(store.0.lock().unwrap().calls, [Get, Patch, Get, Patch]);
+    let row = &saved_rows(&store)[0];
+    assert_eq!(
+        (row["name"].as_str(), row["previewUrl"].as_str()),
+        (Some("Renamed"), Some(PREVIEW))
+    );
+}
+
+#[tokio::test]
+async fn exhausted_conflicts_leave_routes_unchanged_and_are_retryable() {
+    use GatewayMethod::{Get, Patch};
+    let store = route_store(json!([hosted_row()]));
+    let client = OrbitProfileClient::new(store.clone());
+    let owner = claimed(&client, 1).await;
+    let before = store.0.lock().unwrap().section.clone();
+    store.0.lock().unwrap().always_conflict = true;
+    store.0.lock().unwrap().calls.clear();
+    assert_eq!(
+        client.claim_panel_route(7, &claim_request(2)).await,
+        Err(ProfileError::VersionConflict)
+    );
+    assert_eq!(
+        client.restore_panel_route(7, "web", &owner).await,
+        Err(ProfileError::VersionConflict)
+    );
+    let calls = [Get, Patch, Get, Patch, Get, Patch];
+    assert_eq!(store.0.lock().unwrap().calls, [calls, calls].concat());
+    assert_eq!(store.0.lock().unwrap().section, before);
+    // The caller kept the claim; the next reconcile restores it.
+    store.0.lock().unwrap().always_conflict = false;
+    assert!(matches!(
+        client.restore_panel_route(7, "web", &owner).await.unwrap(),
+        PanelRouteRestore::Restored(_)
+    ));
+}
+
+#[tokio::test]
+async fn a_restore_never_clobbers_a_newer_claim_with_the_same_route() {
+    let store = route_store(json!([hosted_row()]));
+    let client = OrbitProfileClient::new(store.clone());
+    let first = claimed(&client, 1).await;
+    client.restore_panel_route(7, "web", &first).await.unwrap();
+    // Same task, same URL, later generation: the stale claim must not restore it (ABA).
+    let second = claimed(&client, 1).await;
+    assert_eq!(second.route_generation, 3);
+    let before = store.0.lock().unwrap().section.clone();
+    assert_eq!(
+        client.restore_panel_route(7, "web", &first).await.unwrap(),
+        PanelRouteRestore::NotOwner
+    );
+    assert_eq!(store.0.lock().unwrap().section, before);
+    // Another task claiming over a live claim keeps the original route to come back to.
+    let third = claimed(&client, 2).await;
+    assert_eq!(third.previous_route, None);
+    assert_eq!(
+        client.restore_panel_route(7, "web", &second).await.unwrap(),
+        PanelRouteRestore::NotOwner
+    );
+    assert!(matches!(
+        client.restore_panel_route(7, "web", &third).await.unwrap(),
+        PanelRouteRestore::Restored(_)
+    ));
+    assert!(saved_rows(&store)[0].get("previewUrl").is_none());
+}
+
+#[tokio::test]
+async fn a_restore_skips_a_route_a_legacy_writer_changed() {
+    use GatewayMethod::Get;
+    let store = route_store(json!([hosted_row()]));
+    let client = OrbitProfileClient::new(store.clone());
+    let owner = claimed(&client, 1).await;
+    // An older client rewrites `previewUrl` but keeps the owner it does not know.
+    let mut row = saved_rows(&store)[0].clone();
+    row["previewUrl"] = json!("https://elsewhere.example.com/");
+    store.0.lock().unwrap().section = json!({"schema":2,"items":[row]}).to_string();
+    store.0.lock().unwrap().calls.clear();
+    assert_eq!(
+        client.restore_panel_route(7, "web", &owner).await.unwrap(),
+        PanelRouteRestore::NotOwner
+    );
+    assert_eq!(store.0.lock().unwrap().calls, [Get]);
+    assert_eq!(
+        saved_rows(&store)[0]["previewUrl"],
+        "https://elsewhere.example.com/"
+    );
+}
+
+#[tokio::test]
+async fn a_restore_drops_missing_or_disabled_rows_without_writing() {
+    use GatewayMethod::Get;
+    let store = route_store(json!([hosted_row()]));
+    let client = OrbitProfileClient::new(store.clone());
+    let owner = claimed(&client, 1).await;
+    let mut row = saved_rows(&store)[0].clone();
+    row["enabled"] = json!(false);
+    for items in [json!([row]), json!([])] {
+        store.0.lock().unwrap().section = json!({"schema":2,"items":items}).to_string();
+        store.0.lock().unwrap().calls.clear();
+        assert_eq!(
+            client.restore_panel_route(7, "web", &owner).await.unwrap(),
+            PanelRouteRestore::Dropped
+        );
+        assert_eq!(store.0.lock().unwrap().calls, [Get]);
+        assert_eq!(saved_rows(&store), items.as_array().unwrap().clone());
+    }
+}
+
+#[tokio::test]
+async fn manual_route_edits_supersede_a_task_claim() {
+    let mut other = hosted_row();
+    other["id"] = json!("docs");
+    let store = route_store(json!([hosted_row(), other.clone()]));
+    let client = OrbitProfileClient::new(store.clone());
+    let owner = claimed(&client, 1).await;
+    client
+        .set_panel_preview_url(7, "web", Some("https://manual.example.com/".into()))
+        .await
+        .unwrap()
+        .unwrap();
+    let rows = saved_rows(&store);
+    assert!(rows[0].get("routeOwner").is_none());
+    assert_eq!(rows[0]["routeGeneration"], 2);
+    assert_eq!(rows[0]["extra"], json!({"keep":true}));
+    assert_eq!(rows[1], other);
+    assert_eq!(
+        client.restore_panel_route(7, "web", &owner).await.unwrap(),
+        PanelRouteRestore::NotOwner
+    );
+    assert_eq!(
+        saved_rows(&store)[0]["previewUrl"],
+        "https://manual.example.com/"
+    );
+
+    // An in-memory edit of the cached section supersedes the same way.
+    let owner = claimed(&client, 2).await;
+    let base = client.settings(7).await.unwrap();
+    client
+        .edit_profile_panel(base, "web", &ProfilePanelEdit::PreviewUrl(None))
+        .await
+        .unwrap()
+        .unwrap();
+    let row = &saved_rows(&store)[0];
+    assert!(row.get("routeOwner").is_none() && row.get("previewUrl").is_none());
+    assert_eq!(row["routeGeneration"], owner.route_generation + 1);
+    // Edits of other properties leave a claim in place.
+    let owner = claimed(&client, 3).await;
+    let base = client.settings(7).await.unwrap();
+    client
+        .edit_profile_panel(base, "web", &ProfilePanelEdit::Name(Some("Site".into())))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        client.restore_panel_route(7, "web", &owner).await.unwrap(),
+        PanelRouteRestore::Restored(_)
+    ));
 }
