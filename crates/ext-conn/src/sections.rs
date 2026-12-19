@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use orbit_extension::ProjectFacts;
+use orbit_extension::{ProjectFacts, RegisteredPanel};
 use serde_json::{Map, Value, json};
 
 use crate::validation::{Lookup, Reference, Validator};
@@ -818,10 +818,36 @@ fn panel_tools(v: &mut Validator, path: &str, tools: &[Value]) {
 }
 
 fn is_panel_id(id: &str) -> bool {
-    (1..=64).contains(&id.len())
-        && id
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    orbit_extension::is_panel_id(id)
+}
+
+/// The enabled Orbit panel `panel_id` in a stored settings document, with the Project binding its row holds now. A
+/// built-in panel, a disabled panel, a row without its `orbitProject` slug or with an invalid `orbitProjectId`, and an
+/// unknown ID register nothing, so a removed or changed registration fails closed.
+pub(crate) fn registered_orbit_panel(
+    settings: &Map<String, Value>,
+    panel_id: &str,
+) -> Option<RegisteredPanel> {
+    let item = settings
+        .get(PANELS)?
+        .get("items")?
+        .as_array()?
+        .iter()
+        .find(|item| item.get("id").and_then(Value::as_str) == Some(panel_id))?;
+    if item.get("driver").and_then(Value::as_str) != Some("orbit")
+        || item.get("enabled") == Some(&Value::Bool(false))
+    {
+        return None;
+    }
+    let project_slug = item.get("orbitProject")?.as_str()?.to_owned();
+    let project_id = match item.get("orbitProjectId") {
+        None => None,
+        Some(id) => Some(id.as_i64().filter(|id| *id >= 1)?),
+    };
+    Some(RegisteredPanel {
+        project_slug,
+        project_id,
+    })
 }
 
 fn is_tool_name(name: &str) -> bool {

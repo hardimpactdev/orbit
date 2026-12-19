@@ -27,6 +27,21 @@ pub async fn realtime_profile(node: &str) -> crate::api::ApiResult<Option<i64>> 
     Ok(None)
 }
 
+/// The Orbit panel `panel_id` registered now in the settings `node` shares, through the enabled extensions that own
+/// panel registrations. A disabled extension registers nothing.
+pub async fn registered_panel(
+    node: &str,
+    panel_id: &str,
+) -> crate::api::ApiResult<Option<orbit_extension::RegisteredPanel>> {
+    let enabled = crate::db::extensions::enabled().await?;
+    for extension in enabled.iter().filter_map(|slug| registry().find(slug)) {
+        if let Some(panel) = extension.registered_panel(node, panel_id).await? {
+            return Ok(Some(panel));
+        }
+    }
+    Ok(None)
+}
+
 /// Dispatches database credential invalidations after the SQLite write has committed.
 pub async fn database_credentials_changed(targets: &[DatabaseCredentialTarget]) {
     if targets.is_empty() {

@@ -6,6 +6,9 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::db::projects::ProjectIcon;
 pub use crate::validation::Errors;
+pub use crate::validation::project_target::{
+    MAX_TARGETS, canonical_app_bundle_id, canonical_external_domain,
+};
 
 pub const GITHUB_APP: &str = "github_app";
 pub const GH_CLI: &str = "gh_cli";
@@ -275,6 +278,43 @@ pub fn check_icon(e: &mut Errors, value: &serde_json::Value) -> Option<Option<Pr
         }
         None => Some(Some(icon)),
     }
+}
+
+/// Reads a Project's `external_domains` or `app_bundle_ids`: an array of strings, each turned into its
+/// canonical form by `canonical`. Answers the values sorted with duplicates dropped, so two spellings of
+/// one value are stored once; adds an error per refused value.
+pub fn check_targets(
+    e: &mut Errors,
+    field: &str,
+    value: &serde_json::Value,
+    canonical: fn(&str) -> Result<String, &'static str>,
+) -> Option<Vec<String>> {
+    let Some(items) = value.as_array() else {
+        e.add(field, "must be an array of strings");
+        return None;
+    };
+    if items.len() > MAX_TARGETS {
+        e.add(field, format!("must hold at most {MAX_TARGETS} values"));
+        return None;
+    }
+    let mut values = Vec::with_capacity(items.len());
+    let mut ok = true;
+    for (i, item) in items.iter().enumerate() {
+        match item.as_str().map(canonical) {
+            Some(Ok(value)) => values.push(value),
+            Some(Err(problem)) => {
+                e.add(format!("{field}.{i}"), problem);
+                ok = false;
+            }
+            None => {
+                e.add(format!("{field}.{i}"), "must be a string");
+                ok = false;
+            }
+        }
+    }
+    values.sort_unstable();
+    values.dedup();
+    ok.then_some(values)
 }
 
 #[cfg(test)]

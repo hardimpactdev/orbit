@@ -35,6 +35,10 @@ pub struct Project {
     pub icon: Option<ProjectIcon>,
     /// How many icon changes the Project has accepted, clears included. An icon write names it.
     pub icon_revision: i64,
+    /// The external website hostnames whose captures belong to the Project, canonical and sorted.
+    pub external_domains: Vec<String>,
+    /// The native application bundle IDs whose captures belong to the Project, canonical and sorted.
+    pub app_bundle_ids: Vec<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -69,7 +73,27 @@ fn project_row(r: &Row) -> Result<Project> {
             })
             .transpose()?,
         icon_revision: r.try_get(18)?,
+        external_domains: json(r, 19)?,
+        app_bundle_ids: json(r, 20)?,
     })
+}
+
+/// A `SELECT` of every column [`project_row`] reads, from `projects`, followed by the given clauses. The Project's
+/// `external_domains` and `app_bundle_ids` come from their own tables as sorted JSON arrays.
+macro_rules! select_projects {
+    ($clauses:literal) => {
+        concat!(
+            "SELECT id, name, slug, code, type, repository_url, repository_identity, source_access,
+                default_branch, root, node, created_at, updated_at, instructions, mail, php_version,
+                bun_version, icon, icon_revision,
+                (SELECT json_group_array(domain ORDER BY domain) FROM project_external_domains
+                 WHERE project_id = projects.id),
+                (SELECT json_group_array(bundle_id ORDER BY bundle_id) FROM project_app_bundle_ids
+                 WHERE project_id = projects.id)
+             FROM projects ",
+            $clauses
+        )
+    };
 }
 
 /// A Project icon: Conn's three icon write variants. A favicon stays local to each client.
@@ -155,11 +179,23 @@ impl From<&Project> for ProjectFields {
 
 /// The Project with this id.
 pub async fn get_project_by_id(id: i64) -> Result<Option<Project>> {
-    sql("SELECT id, name, slug, code, type, repository_url, repository_identity, source_access, default_branch, root, node, created_at, updated_at, instructions, mail, php_version, bun_version, icon, icon_revision FROM projects WHERE id = ?1")?.bind(id).select_one().await?.as_ref().map(project_row).transpose()
+    sql(select_projects!("WHERE id = ?1"))?
+        .bind(id)
+        .select_one()
+        .await?
+        .as_ref()
+        .map(project_row)
+        .transpose()
 }
 
 pub async fn get_project(slug: &str) -> Result<Option<Project>> {
-    sql("SELECT id, name, slug, code, type, repository_url, repository_identity, source_access, default_branch, root, node, created_at, updated_at, instructions, mail, php_version, bun_version, icon, icon_revision FROM projects WHERE slug = ?1")?.bind(slug).select_one().await?.as_ref().map(project_row).transpose()
+    sql(select_projects!("WHERE slug = ?1"))?
+        .bind(slug)
+        .select_one()
+        .await?
+        .as_ref()
+        .map(project_row)
+        .transpose()
 }
 
 pub async fn github_app_projects(repository: &str) -> Result<Vec<i64>> {
@@ -200,14 +236,10 @@ pub async fn set_project_pr_actor(
 
 /// Lists GitHub projects configured to use the Hub owner's personal GitHub auth (`pr_actor = 'personal'`).
 pub async fn personal_pr_projects() -> Result<Vec<Project>> {
-    sql(
-        "SELECT id, name, slug, code, type, repository_url, repository_identity, source_access,
-                default_branch, root, node, created_at, updated_at, instructions, mail,
-                php_version, bun_version, icon, icon_revision
-         FROM projects
-         WHERE pr_actor = 'personal' AND repository_identity LIKE 'github.com/%'
-         ORDER BY id",
-    )?
+    sql(select_projects!(
+        "WHERE pr_actor = 'personal' AND repository_identity LIKE 'github.com/%'
+         ORDER BY id"
+    ))?
     .select()
     .await?
     .iter()
@@ -356,6 +388,63 @@ pub async fn set_project_icon(
     Ok(changed > 0)
 }
 
+/// The two lists of values that tie a capture to a Project. Each holds canonical values only
+/// (`validation::project_target`), at most once per Project.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectTarget {
+    ExternalDomain,
+    AppBundleId,
+}
+
+impl ProjectTarget {
+    fn replace_queries(self) -> (&'static str, &'static str) {
+        match self {
+            Self::ExternalDomain => (
+                "DELETE FROM project_external_domains WHERE project_id = ?1",
+                "INSERT INTO project_external_domains (project_id, domain) VALUES (?1, ?2)",
+            ),
+            Self::AppBundleId => (
+                "DELETE FROM project_app_bundle_ids WHERE project_id = ?1",
+                "INSERT INTO project_app_bundle_ids (project_id, bundle_id) VALUES (?1, ?2)",
+            ),
+        }
+    }
+
+    fn holders_query(self) -> &'static str {
+        match self {
+            Self::ExternalDomain => {
+                "SELECT project_id FROM project_external_domains WHERE domain = ?1 ORDER BY project_id"
+            }
+            Self::AppBundleId => {
+                "SELECT project_id FROM project_app_bundle_ids WHERE bundle_id = ?1 ORDER BY project_id"
+            }
+        }
+    }
+}
+
+/// Replaces the Project's values in one target list; an empty list clears it. Run it in the
+/// transaction that writes the rest of the change: it deletes before it inserts.
+pub async fn set_project_targets(id: i64, target: ProjectTarget, values: &[String]) -> Result<()> {
+    let (delete, insert) = target.replace_queries();
+    sql(delete)?.bind(id).update().await?;
+    for value in values {
+        sql(insert)?.bind(id).bind(value).update().await?;
+    }
+    Ok(())
+}
+
+/// Every Project that declares the canonical `value` in the target list, by id. Several Projects
+/// may declare one value; the caller decides what that ambiguity means.
+pub async fn projects_with_target(target: ProjectTarget, value: &str) -> Result<Vec<i64>> {
+    sql(target.holders_query())?
+        .bind(value)
+        .select()
+        .await?
+        .iter()
+        .map(|row| row.try_get(0))
+        .collect()
+}
+
 /// Projects ordered by name, then id, starting after the `(name, id)` position.
 pub async fn list_projects(
     node: Option<&str>,
@@ -363,10 +452,20 @@ pub async fn list_projects(
     limit: usize,
 ) -> Result<Vec<Project>> {
     let (name, id) = after.unzip();
-    sql("SELECT id, name, slug, code, type, repository_url, repository_identity, source_access, default_branch, root, node, created_at, updated_at, instructions, mail, php_version, bun_version, icon, icon_revision FROM projects
-         WHERE (?1 IS NULL OR node = ?1)
+    sql(select_projects!(
+        "WHERE (?1 IS NULL OR node = ?1)
            AND (?2 IS NULL OR name > ?2 OR (name = ?2 AND id > ?3))
-         ORDER BY name, id LIMIT ?4")?.bind(node).bind(name).bind(id).bind(limit as i64).select().await?.iter().map(project_row).collect()
+         ORDER BY name, id LIMIT ?4"
+    ))?
+    .bind(node)
+    .bind(name)
+    .bind(id)
+    .bind(limit as i64)
+    .select()
+    .await?
+    .iter()
+    .map(project_row)
+    .collect()
 }
 
 /// How many Instances the Project has; project:destroy refuses while this is above 0.
@@ -577,5 +676,81 @@ mod tests {
         renamed.name = "Renamed".into();
         let updated = update_project(p.id, &renamed, Utc::now()).await.unwrap();
         assert_eq!((updated.icon, updated.icon_revision), (stored.icon, 3));
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn target_values_are_per_project_shared_across_projects_and_dropped_with_it() {
+        let a = insert_project(&fields("a", "AAA"), Utc::now())
+            .await
+            .unwrap();
+        let b = insert_project(&fields("b", "BBB"), Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            (a.external_domains.clone(), a.app_bundle_ids.clone()),
+            (vec![], vec![])
+        );
+        let domains = vec!["b.example.com".to_owned(), "a.example.com".to_owned()];
+        set_project_targets(a.id, ProjectTarget::ExternalDomain, &domains)
+            .await
+            .unwrap();
+        set_project_targets(b.id, ProjectTarget::ExternalDomain, &domains[..1])
+            .await
+            .unwrap();
+        set_project_targets(a.id, ProjectTarget::AppBundleId, &["com.acme.app".into()])
+            .await
+            .unwrap();
+        // Every read carries the values, sorted.
+        let stored = get_project_by_id(a.id).await.unwrap().unwrap();
+        assert_eq!(stored.external_domains, ["a.example.com", "b.example.com"]);
+        assert_eq!(stored.app_bundle_ids, ["com.acme.app"]);
+        assert_eq!(get_project("a").await.unwrap().unwrap(), stored);
+        // Two Projects may declare one value; a lookup answers both.
+        assert_eq!(
+            projects_with_target(ProjectTarget::ExternalDomain, "b.example.com")
+                .await
+                .unwrap(),
+            [a.id, b.id]
+        );
+        // A Project holds each value once, and only in its canonical form.
+        let c = insert_project(&fields("c", "CCC"), Utc::now())
+            .await
+            .unwrap();
+        let duplicate = vec!["x.example.com".to_owned(), "x.example.com".to_owned()];
+        assert!(
+            set_project_targets(c.id, ProjectTarget::ExternalDomain, &duplicate)
+                .await
+                .is_err()
+        );
+        assert!(
+            set_project_targets(c.id, ProjectTarget::AppBundleId, &["Com.Acme.App".into()])
+                .await
+                .is_err()
+        );
+        // An empty list clears; deleting the Project deletes its values.
+        set_project_targets(a.id, ProjectTarget::AppBundleId, &[])
+            .await
+            .unwrap();
+        assert!(
+            get_project("a")
+                .await
+                .unwrap()
+                .unwrap()
+                .app_bundle_ids
+                .is_empty()
+        );
+        delete_project(a.id).await.unwrap();
+        assert_eq!(
+            projects_with_target(ProjectTarget::ExternalDomain, "b.example.com")
+                .await
+                .unwrap(),
+            [b.id]
+        );
+        assert!(
+            projects_with_target(ProjectTarget::ExternalDomain, "a.example.com")
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }
