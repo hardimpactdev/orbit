@@ -75,6 +75,59 @@ impl ScreenStatusResponse {
     }
 }
 
+/// Outcome of probing a server's `GET /api/screen/status`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScreenProbeOutcome {
+    /// `available && enabled`: ready to open a screen stream.
+    Usable(ScreenStatusResponse),
+    /// The server cannot serve a screen right now.
+    Rejected(ScreenProbeRejection),
+}
+
+/// Why a candidate environment cannot serve a screen right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenProbeRejection {
+    /// The server returned 404 (no screen view route) or could not serve screen status.
+    NoScreenView,
+    /// `GET /api/screen/status` reported `available == false` or `enabled == false`.
+    ScreenSharingOff,
+    /// The server refused credentials or scope (401/403), or no bearer was held.
+    NotAuthorized,
+    /// The status probe did not finish within [`SCREEN_STATUS_TIMEOUT`].
+    TimedOut,
+}
+
+impl ScreenProbeRejection {
+    /// Short user-facing reason shown on a rejected Instance row.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NoScreenView => "No screen view",
+            Self::ScreenSharingOff => "Screen sharing off",
+            Self::NotAuthorized => "Not authorized",
+            Self::TimedOut => "Timed out",
+        }
+    }
+}
+
+impl ScreenProbeOutcome {
+    /// Classifies the result of [`fetch_screen_status`] into a usable status or rejection reason.
+    #[must_use]
+    pub fn from_result(result: Result<ScreenStatusResponse, ScreenClientError>) -> Self {
+        match result {
+            Ok(status) if status.is_usable() => Self::Usable(status),
+            Ok(_) => Self::Rejected(ScreenProbeRejection::ScreenSharingOff),
+            Err(
+                ScreenClientError::Unauthorized
+                | ScreenClientError::Forbidden
+                | ScreenClientError::NoBearer,
+            ) => Self::Rejected(ScreenProbeRejection::NotAuthorized),
+            Err(ScreenClientError::Timeout) => Self::Rejected(ScreenProbeRejection::TimedOut),
+            Err(_) => Self::Rejected(ScreenProbeRejection::NoScreenView),
+        }
+    }
+}
+
 /// Why a status probe or a connection failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ScreenClientError {
@@ -742,6 +795,15 @@ impl Connection {
             .await
     }
 
+    /// [`fetch_screen_status`] on this connection's server, classified into a
+    /// [`ScreenProbeOutcome`]. Safe to await from GPUI.
+    pub async fn probe_screen_status(
+        &self,
+        expected_environment: Option<String>,
+    ) -> ScreenProbeOutcome {
+        ScreenProbeOutcome::from_result(self.fetch_screen_status(expected_environment).await)
+    }
+
     /// [`connect_screen`] on this connection's server, checking `expected_environment` (or,
     /// when `None`, the environment this connection was started for). Safe to await from GPUI;
     /// the socket runs on this connection's runtime.
@@ -1208,5 +1270,66 @@ mod tests {
             .await
             .expect("the server sees the socket go")
             .unwrap();
+    }
+
+    #[test]
+    fn screen_probe_outcome_maps_status_and_errors_to_reasons() {
+        let usable = ScreenStatusResponse {
+            available: true,
+            enabled: true,
+            socket_present: true,
+            protocol_version: Some(1),
+        };
+        assert_eq!(
+            ScreenProbeOutcome::from_result(Ok(usable)),
+            ScreenProbeOutcome::Usable(usable)
+        );
+        for off in [
+            ScreenStatusResponse {
+                available: true,
+                enabled: false,
+                socket_present: false,
+                protocol_version: Some(1),
+            },
+            ScreenStatusResponse {
+                available: false,
+                enabled: false,
+                socket_present: false,
+                protocol_version: Some(1),
+            },
+        ] {
+            assert_eq!(
+                ScreenProbeOutcome::from_result(Ok(off)),
+                ScreenProbeOutcome::Rejected(ScreenProbeRejection::ScreenSharingOff)
+            );
+        }
+        assert_eq!(
+            ScreenProbeOutcome::from_result(Err(ScreenClientError::Unavailable)),
+            ScreenProbeOutcome::Rejected(ScreenProbeRejection::NoScreenView)
+        );
+        for auth in [
+            ScreenClientError::Unauthorized,
+            ScreenClientError::Forbidden,
+            ScreenClientError::NoBearer,
+        ] {
+            assert_eq!(
+                ScreenProbeOutcome::from_result(Err(auth)),
+                ScreenProbeOutcome::Rejected(ScreenProbeRejection::NotAuthorized)
+            );
+        }
+        assert_eq!(
+            ScreenProbeOutcome::from_result(Err(ScreenClientError::Timeout)),
+            ScreenProbeOutcome::Rejected(ScreenProbeRejection::TimedOut)
+        );
+        assert_eq!(ScreenProbeRejection::NoScreenView.label(), "No screen view");
+        assert_eq!(
+            ScreenProbeRejection::ScreenSharingOff.label(),
+            "Screen sharing off"
+        );
+        assert_eq!(
+            ScreenProbeRejection::NotAuthorized.label(),
+            "Not authorized"
+        );
+        assert_eq!(ScreenProbeRejection::TimedOut.label(), "Timed out");
     }
 }

@@ -1072,6 +1072,176 @@ fn a_task_agent_page_holds_its_machine_without_listing_it_and_lets_go_on_close(
     });
 }
 
+#[gpui_kit::test]
+fn device_panel_demands_awake_macos_instances_while_open_and_releases_on_close(
+    cx: &mut TestAppContext,
+) {
+    use conn_desktop::orbit::tasks::PowerState;
+    use conn_desktop::orbit::{OrbitFleet, OrbitServerTarget, OrbitTargetKind, OrbitTargetStatus};
+    use conn_panel_device::ScreenCandidateKind;
+    use conn_state::RightPanelTab;
+
+    let node = |id: &str, name: &str| OrbitServerTarget {
+        server_id: id.to_owned(),
+        label: name.to_owned(),
+        url: format!("http://10.44.0.18:3773/{name}"),
+        server_version: None,
+        registered_by: Some(name.to_owned()),
+        status: OrbitTargetStatus::Registered,
+        cleanup_pending: false,
+        kind: OrbitTargetKind::Node {
+            node_name: name.to_owned(),
+            roles: Vec::new(),
+            is_primary_agent: false,
+        },
+    };
+    let inst = |id: &str, instance_id: i64, node_name: &str, power: PowerState| OrbitServerTarget {
+        server_id: id.to_owned(),
+        label: format!("task-{instance_id}"),
+        url: format!("http://10.44.0.18:38{instance_id}"),
+        server_version: None,
+        registered_by: Some(node_name.to_owned()),
+        status: OrbitTargetStatus::Registered,
+        cleanup_pending: false,
+        kind: OrbitTargetKind::Instance {
+            instance_id,
+            instance_name: format!("task-{instance_id}"),
+            project_id: Some(1),
+            project_name: Some("orbit".to_owned()),
+            project_slug: Some("orbit".to_owned()),
+            node_name: Some(node_name.to_owned()),
+            instance_url: None,
+            power_state: Some(power),
+        },
+    };
+
+    let mut fleet = OrbitFleet::from_targets(
+        vec![
+            node("env-studio", "studio"),
+            node("env-beast", "beast"),
+            inst("env-mac-awake", 538, "studio", PowerState::Running),
+            inst("env-mac-asleep", 539, "studio", PowerState::Stopped),
+            inst("env-linux-awake", 540, "beast", PowerState::Running),
+            inst("env-ungranted-mac", 541, "other-mac", PowerState::Running),
+        ],
+        None,
+    );
+    fleet.registry_nodes = serde_json::from_value(serde_json::json!([
+        {"name": "studio", "host": "10.44.0.18", "wireguard_ip": "10.44.0.18", "online": true, "platform": "macos"},
+        {"name": "beast", "host": "10.44.0.7", "wireguard_ip": "10.44.0.7", "online": true, "platform": "linux"},
+        {"name": "other-mac", "host": "10.44.0.19", "wireguard_ip": "10.44.0.19", "online": true, "platform": "macos"}
+    ]))
+    .expect("registry nodes");
+
+    let (_, app) = mount_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.select_thread("thread-selected", cx);
+            app.set_fleet_for_test(fleet);
+        });
+    });
+
+    // Closed: no Instance is demanded or planned.
+    cx.read(|cx| {
+        let app = app.read(cx);
+        assert!(!app.linked_demand_for_test().contains("env-mac-awake"));
+        assert!(
+            !app.planned_pairings_for_test()
+                .iter()
+                .any(|id| id == "env-mac-awake")
+        );
+    });
+
+    // Open Devices panel: awake Instance on granted macOS node enters demand and the linked plan.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.select_right_panel_tab(RightPanelTab::Device, cx);
+        });
+    });
+    cx.read(|cx| {
+        let app = app.read(cx);
+        let demand = app.linked_demand_for_test();
+        let planned = app.planned_pairings_for_test();
+        assert!(demand.contains("env-mac-awake"), "demand: {demand:?}");
+        assert!(
+            planned.iter().any(|id| id == "env-mac-awake"),
+            "awake macOS instance in plan: {planned:?}"
+        );
+        for excluded in ["env-mac-asleep", "env-linux-awake", "env-ungranted-mac"] {
+            assert!(
+                !demand.contains(excluded),
+                "{excluded} must not be demanded: {demand:?}"
+            );
+            assert!(
+                !planned.iter().any(|id| id == excluded),
+                "{excluded} must not be in plan: {planned:?}"
+            );
+        }
+        assert!(
+            app.linked_instance_settings_for_test().is_empty(),
+            "discovery never flips Settings opt-in"
+        );
+        let candidates = app.screen_candidates_for_test();
+        let mac_vm = candidates
+            .iter()
+            .find(|c| c.key == "env-mac-awake")
+            .expect("demanded macOS instance appears as connecting candidate");
+        assert!(mac_vm.connection.is_none(), "not connected yet");
+        assert_eq!(mac_vm.kind, ScreenCandidateKind::Instance);
+        assert!(
+            !candidates.iter().any(|c| c.key == "env-mac-asleep"),
+            "asleep instance never becomes a candidate"
+        );
+    });
+
+    // Closing the right panel drops discovery demand and removes the Instance from the plan.
+    cx.update(|cx| app.update(cx, |app, cx| app.toggle_right_panel(cx)));
+    cx.read(|cx| {
+        let app = app.read(cx);
+        assert!(!app.linked_demand_for_test().contains("env-mac-awake"));
+        assert!(
+            !app.planned_pairings_for_test()
+                .iter()
+                .any(|id| id == "env-mac-awake")
+        );
+        assert!(
+            !app.screen_candidates_for_test()
+                .iter()
+                .any(|c| c.key == "env-mac-awake")
+        );
+    });
+
+    // Reopening the Devices tab restores demand; switching to Files releases it again.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.select_right_panel_tab(RightPanelTab::Device, cx);
+        });
+    });
+    cx.read(|cx| {
+        assert!(
+            app.read(cx)
+                .planned_pairings_for_test()
+                .iter()
+                .any(|id| id == "env-mac-awake")
+        );
+    });
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.select_right_panel_tab(RightPanelTab::Files, cx);
+        });
+    });
+    cx.read(|cx| {
+        let app = app.read(cx);
+        assert!(!app.linked_demand_for_test().contains("env-mac-awake"));
+        assert!(
+            !app.planned_pairings_for_test()
+                .iter()
+                .any(|id| id == "env-mac-awake")
+        );
+    });
+}
+
 // --- 2B-3: the Tasks panel's agent page on an empty device cache -----------------------------
 //
 // These run the real app on a fresh `threads.sqlite3` in an isolated config directory (never
