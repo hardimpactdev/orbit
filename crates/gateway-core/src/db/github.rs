@@ -12,7 +12,7 @@ pub const WEBHOOK_PATH: &str = "/api/v1/github/webhook";
 pub const CI_RUNNER_LEASE_PATH: &str = "/api/v1/ci/runner-lease";
 
 /// Subscriptions needed by each worker and by the App readiness view. The workers check only their own list; the
-/// view also requires `pull_request`, without which no task merge is recorded.
+/// view requires [`APP_EVENTS`].
 pub const RELEASE_EVENTS: &[&str] = &["check_suite", "check_run", "release"];
 pub const AUTO_DEPLOY_EVENTS: &[&str] = &["push", "check_suite", "check_run", "status"];
 /// Events that keep the Hub pull request projection live without waiting for reconciliation.
@@ -26,6 +26,8 @@ pub const PR_EVENTS: &[&str] = &[
     "pull_request_review_thread",
     "issue_comment",
 ];
+/// Every event Orbit handles: deployments, releases, the merge queue and pull request feedback. The App manifest
+/// subscribes to exactly this list, and the readiness view requires all of it.
 pub const APP_EVENTS: &[&str] = &[
     "push",
     "check_suite",
@@ -33,6 +35,11 @@ pub const APP_EVENTS: &[&str] = &[
     "status",
     "release",
     "pull_request",
+    "merge_group",
+    "pull_request_review",
+    "pull_request_review_comment",
+    "pull_request_review_thread",
+    "issue_comment",
 ];
 
 /// Events GitHub has yet to confirm for this worker.
