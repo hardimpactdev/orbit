@@ -452,7 +452,7 @@ class Regressions(Mutations):
         self.edit(APP, "await orbitGatewaySend(activeBridge, \"GET\", `${ORBIT_BASE}/task-insights",
                   "await orbitGatewayPost(activeBridge, `${ORBIT_BASE}/task-insights")
         self.assertEqual(problems(self.tmp), [
-            f"stale caller row: GET /api/v1/task-insights (tasks panel (bundled)) not found in {APP}",
+            f"stale caller row: GET /api/v1/task-insights (tasks panel (Hub registry)) not found in {APP}",
             f"undocumented Gateway call: ? /api/v1/task-insights via orbitGatewayPost at {APP}:{site}",
             f"boundary changed: the tasks panel has one Gateway send ({BRIDGE}) "
             "matches 2 times, not 1; review the calls it lets through and update callers.json"])
@@ -462,7 +462,7 @@ class Regressions(Mutations):
         # wake POST a GET covers nothing, and the POST is undocumented.
         self.json_row(LOADING, "/api/v1/tasks/{}/wake", method="GET")
         found = problems(self.tmp)
-        self.assertIn("stale caller row: GET /api/v1/tasks/{}/wake (tasks panel (bundled)) not found "
+        self.assertIn("stale caller row: GET /api/v1/tasks/{}/wake (tasks panel (Hub registry)) not found "
                       f"in {LOADING}", found)
         self.assertTrue(any(re.fullmatch(rf"undocumented Gateway call: POST /api/v1/tasks/\{{\}}/wake at {re.escape(LOADING)}:\d+", f)
                             for f in found), found)
@@ -472,7 +472,7 @@ class Regressions(Mutations):
         self.edit(LOADING, 'return send("PATCH", `/tasks/${id}`, { status: "todo" });',
                   'return send("GET", `/tasks/${id}`, { status: "todo" });')
         found = problems(self.tmp)
-        self.assertIn("stale caller row: PATCH /api/v1/tasks/{} (tasks panel (bundled)) not found "
+        self.assertIn("stale caller row: PATCH /api/v1/tasks/{} (tasks panel (Hub registry)) not found "
                       f"in {LOADING}", found)
         self.assertTrue(any(f.startswith(f"{LOADING} has 2 relative sites GET /api/v1/tasks/{{}}") for f in found), found)
         self.assertTrue(any(f.startswith("boundary changed: the tasks panel's six task action sends name their method")
@@ -482,7 +482,7 @@ class Regressions(Mutations):
         self.edit(LOADING, 'return send("POST", `/tasks/${id}/start`, {});',
                   'return send(verb, `/tasks/${id}/start`, {});')
         found = problems(self.tmp)
-        self.assertIn("stale caller row: POST /api/v1/tasks/{}/start (tasks panel (bundled)) not found "
+        self.assertIn("stale caller row: POST /api/v1/tasks/{}/start (tasks panel (Hub registry)) not found "
                       f"in {LOADING}", found)
         self.assertTrue(any(f.startswith("undocumented Gateway call: ? /api/v1/tasks/{}/start via send at ")
                             for f in found), found)

@@ -65,6 +65,11 @@ impl ConnApp {
         self.reload_panel_addons(cx);
     }
 
+    /// How many times a panel place's Retry asked for the Hub panel registration again.
+    pub(crate) fn panel_registration_retries_for_test(&self) -> usize {
+        self.panel_registration_retries
+    }
+
     /// The tab a launcher letter opens.
     pub(crate) fn menu_shortcut_tab_for_test(&self, key: &str) -> Option<RightPanelTab> {
         super::right_panel::resolve_menu_shortcut_tab(key, &self.panel_addons)

@@ -452,6 +452,8 @@ pub(crate) struct ConnApp {
     thread_details: ThreadDetailsState,
     /// Sidebar thread hover flyout (`ThreadHoverCard`).
     pub(crate) thread_hover: ThreadHoverState,
+    /// Retries pressed on a panel place awaiting its Hub panel registration.
+    panel_registration_retries: usize,
     /// Ticks relative times and live elapsed labels (`useNowSecond` / `useNowMinute`).
     _sidebar_clock: Option<gpui_kit::Task<()>>,
     /// The sidebar and the header as cached views (`app/regions.rs`).
@@ -979,6 +981,9 @@ impl ConnApp {
                 crate::panels::RightPanelEvent::OpenTab(tab) => {
                     app.select_right_panel_tab(tab.clone(), cx);
                 }
+                crate::panels::RightPanelEvent::RetryPanelRegistration => {
+                    app.retry_panel_registration(cx);
+                }
                 crate::panels::RightPanelEvent::InsertMention(mention) => {
                     app.chat
                         .update(cx, |chat, cx| chat.insert_mention(mention, window, cx));
@@ -1214,6 +1219,7 @@ impl ConnApp {
             _control_server: None,
             _activation_task: None,
             thread_hover: ThreadHoverState::default(),
+            panel_registration_retries: 0,
             perf_open: None,
             perf_open_pending_chat: false,
             perf_shell_pending: true,
