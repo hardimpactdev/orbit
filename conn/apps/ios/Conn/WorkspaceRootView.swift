@@ -420,7 +420,7 @@ struct WorkspaceRootView: View {
 
     /// `path` with `route` pushed on top: what is beneath, such as the panel, stays for Back.
     static func pushing(_ route: WorkspaceRoute, onto path: [WorkspaceRoute]) -> [WorkspaceRoute] {
-        path.last == route ? path : path + [route]
+        TaskAgentChat.pushing(route, onto: path)
     }
 
     /// Starts or stops following Orbit's realtime notices. Nothing here reads the task board.
@@ -471,10 +471,8 @@ struct WorkspaceRootView: View {
     /// thread, or the panel itself) pushes the panel above it so Back returns there, or stays put
     /// when the panel is already on top; any other opens the Tasks tab.
     static func historyDestination(push: Bool, tab: WorkspaceTab, path: [WorkspaceRoute]) -> (tab: WorkspaceTab, path: [WorkspaceRoute]) {
-        let panel = WorkspaceRoute.panel(PanelsModel.tasksPanelId)
-        guard push else { return (.tasks, []) }
-        if path.isEmpty { return (.tasks, []) }
-        return (tab, pushing(panel, onto: path))
+        TaskAgentChat.historyDestination(push: push, tab: tab, path: path, tasksTab: WorkspaceTab.tasks,
+                                         panel: WorkspaceRoute.panel(PanelsModel.tasksPanelId))
     }
 }
 

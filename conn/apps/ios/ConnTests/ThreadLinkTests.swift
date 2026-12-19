@@ -224,6 +224,90 @@ final class ThreadLinkTests: XCTestCase {
         XCTAssertNil(store.agentLinkNotice, "the old account's answer shows nothing")
     }
 
+    // MARK: A Tasks panel openTaskAgent (5C-6)
+
+    /// The handoff the Tasks panel sends for an agent of task 42.
+    private static let handoff = TaskAgentHandoff(environmentId: "env-panel", threadId: "thread-panel", taskId: 42,
+                                                  agentLabel: "Implementer")
+
+    /// Every live interactive state (`asking`, `awaiting_approval`, `errored`) is `Live` to Hub:
+    /// the chat opens pushed above the panel on the environment and thread Hub confirmed, never
+    /// the panel's, and only after Hub answered.
+    @MainActor
+    func testLiveTaskAgentFromThePanelOpensHubsConversationPushed() async {
+        for state in ["asking", "awaiting_approval", "errored"] {
+            let asked = Calls()
+            let store = makeStore { target in
+                asked.targets.append(target)
+                return .live(link: FfiLiveAgentLink(taskId: 42, agentId: 7, role: .implementer,
+                                                    environmentId: "env-hub-\(state)", threadId: "thread-hub-\(state)"))
+            }
+            store.open(Self.handoff.link, push: true)
+            XCTAssertNil(store.pendingLink, "\(state): nothing opens before Hub answers")
+            XCTAssertTrue(store.linked.isEmpty, "\(state): nothing connects before Hub answers")
+            await settle(store)
+            XCTAssertEqual(asked.targets, [FfiAgentLinkTarget(taskId: 42, agentId: nil, attemptId: nil,
+                                                              environmentId: "env-panel", threadId: "thread-panel")])
+            let pending = store.consumePendingLink()
+            XCTAssertEqual(pending?.link.environmentId, "env-hub-\(state)")
+            XCTAssertEqual(pending?.link.threadId, "thread-hub-\(state)")
+            XCTAssertEqual(pending?.link.taskId, 42)
+            XCTAssertEqual(pending?.link.agentId, 7)
+            XCTAssertEqual(pending?.push, true, "\(state): Back returns to the Tasks panel")
+            XCTAssertNil(store.agentLinkNotice)
+        }
+    }
+
+    /// A sleeping or deleted task's agent opens its retained history: no thread, no linked store,
+    /// so zero wakes and zero Station contact.
+    @MainActor
+    func testSleepingOrDeletedTaskAgentFromThePanelWakesNothing() async {
+        for reason in [FfiAgentLinkHistoryReason.asleep, .gone, .notReady, .staleEnvironment, .noConversation, .notStarted] {
+            let store = makeStore { _ in Self.history(.available, reason: reason) }
+            store.open(Self.handoff.link, push: true)
+            await settle(store)
+            XCTAssertNil(store.pendingLink, "\(reason): no thread opens")
+            XCTAssertTrue(store.linked.isEmpty, "\(reason): nothing connects or wakes")
+            XCTAssertEqual(store.agentLinkNotice?.kind, .history(.available))
+            XCTAssertEqual(store.agentLinkNotice?.push, true, "\(reason): history opens above the panel")
+        }
+    }
+
+    /// A revoked agent link from the panel fails closed: what was pending is cleared, nothing
+    /// connects, and Try again is not offered.
+    @MainActor
+    func testRevokedTaskAgentFromThePanelFailsClosed() async {
+        let answers = Calls()
+        answers.answers = [
+            .live(link: FfiLiveAgentLink(taskId: 42, agentId: 7, role: nil, environmentId: "env-hub", threadId: "thread-hub")),
+            .revoked(revocation: FfiAgentLinkRevocation(taskId: 42, reason: .accessRequired, message: "Access was revoked.")),
+        ]
+        let store = makeStore { _ in answers.answers.removeFirst() }
+        store.open(Self.handoff.link, push: true)
+        await settle(store)
+        XCTAssertNotNil(store.pendingLink)
+        store.open(Self.handoff.link, push: true)
+        await settle(store)
+        XCTAssertNil(store.pendingLink, "the refusal clears the earlier live conversation")
+        XCTAssertTrue(store.linked.isEmpty)
+        XCTAssertEqual(store.agentLinkNotice?.kind, .revoked)
+        XCTAssertNil(store.agentLinkNotice?.retry)
+    }
+
+    /// `CoreStore.answer` hands `TaskAgentChat` exactly what Hub said.
+    @MainActor
+    func testHubAnswersMapOntoTheSharedDecision() {
+        let live = FfiAgentLinkDisposition.live(link: FfiLiveAgentLink(taskId: 42, agentId: nil, role: nil,
+                                                                       environmentId: "env-hub", threadId: "thread-hub"))
+        XCTAssertEqual(CoreStore.answer(live), .live(environmentId: "env-hub", threadId: "thread-hub", taskId: 42, agentId: nil))
+        XCTAssertEqual(CoreStore.answer(.notTaskAgent), .notTaskAgent)
+        XCTAssertEqual(CoreStore.answer(Self.history(.archived)), .history)
+        XCTAssertEqual(CoreStore.answer(.revoked(revocation: FfiAgentLinkRevocation(taskId: 42, reason: .accessRequired, message: ""))),
+                       .revoked)
+        XCTAssertFalse(TaskAgentChat.route(CoreStore.answer(Self.history(.available)),
+                                           for: PendingThreadLink(link: Self.taskLink, push: true)).contactsStation)
+    }
+
     /// History opens the hosted Tasks panel: above the screen it was opened from, or as the tab.
     @MainActor
     func testHistoryOpensTheHostedTasksPanel() {
