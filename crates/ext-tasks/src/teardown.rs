@@ -8,6 +8,10 @@
 //! not read, an unknown state, a truncated list, a missing task checkout, or a read that failed. A held end keeps the
 //! task instance and flags `unsaved_work` with what was found. Nothing is committed, pushed, uploaded or discarded.
 //!
+//! Orbit pushes a task branch from Gateway, so the guest has no remote-tracking ref for it and Station counts its
+//! published commits as unpushed. In a task checkout they count as saved only when HEAD, on its checked-out branch, is
+//! the commit Orbit recorded as published and every unpushed commit on any local branch is one of HEAD's.
+//!
 //! A sleeping task instance is woken at most once per end for this check (doc 331, Option A): the end records its
 //! pending teardown and the spent safety wake, releases the task lock and lets the wake ([`crate::wake`]) run without it,
 //! within [`TEARDOWN_SAFETY_WAKE_TIMEOUT`]. The wake's end takes the task lock again and runs the end once more. A wake
@@ -23,7 +27,8 @@ use chrono::Utc;
 use orbit_extension::{Host, HostResult, Refusal};
 use orbit_proto::{
     INSTANCE_WORKSPACE,
-    conn::{CheckoutState, Work, WorkSummary},
+    conn::{CheckoutState, CheckoutWork, Work, WorkSummary},
+    instance_check::Commit,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -118,9 +123,30 @@ pub(crate) fn expected(binding: &TaskInstance) -> Vec<Vec<&'static str>> {
     }
 }
 
+/// Whether the unpushed commits of a task checkout are all in `saved`, the commit Orbit published: HEAD is `saved` on
+/// a checked-out branch whose unpushed commits Station lists, and no other local branch holds one HEAD does not.
+fn unpushed_saved(checkout: &CheckoutWork, saved: Option<&Commit>) -> bool {
+    let (Some(saved), Some(head), Some(branch)) = (
+        saved,
+        checkout.head_commit.as_deref(),
+        checkout.branch.as_deref(),
+    ) else {
+        return false;
+    };
+    let unpushed = &checkout.unpushed;
+    head.eq_ignore_ascii_case(saved.as_str())
+        && unpushed.count > 0
+        && unpushed.count == unpushed.head
+        && unpushed
+            .branches
+            .iter()
+            .any(|listed| listed.name == branch && listed.count == unpushed.head)
+}
+
 /// Why `work` does not prove that removing the task instance loses nothing: one line per problem, empty when every
 /// expected checkout (each given as the paths it may have) is there and clean and no other checkout holds work.
-pub(crate) fn problems(work: &Work, expected: &[Vec<&str>]) -> Vec<String> {
+/// `saved` is the commit Orbit published for the task, if any (see [`unpushed_saved`]).
+pub(crate) fn problems(work: &Work, expected: &[Vec<&str>], saved: Option<&Commit>) -> Vec<String> {
     let mut out = Vec::new();
     if work.truncated {
         out.push(
@@ -141,6 +167,8 @@ pub(crate) fn problems(work: &Work, expected: &[Vec<&str>]) -> Vec<String> {
         }
     }
     let mut rows_dirty = false;
+    // Station reads a checkout with unpushed commits as dirty, also when they are all saved.
+    let mut explained_dirty = false;
     for row in &work.checkouts {
         let path = &row.path;
         let Some(checkout) = &row.work else {
@@ -151,6 +179,8 @@ pub(crate) fn problems(work: &Work, expected: &[Vec<&str>]) -> Vec<String> {
             ));
             continue;
         };
+        let task_checkout = expected.iter().any(|paths| paths.contains(&path.as_str()));
+        let saved_here = task_checkout && unpushed_saved(checkout, saved);
         let mut found = Vec::new();
         if checkout.uncommitted.files > 0 {
             found.push(format!(
@@ -159,17 +189,21 @@ pub(crate) fn problems(work: &Work, expected: &[Vec<&str>]) -> Vec<String> {
                 listed(&checkout.uncommitted.paths)
             ));
         }
-        if checkout.unpushed.count > 0 {
+        if checkout.unpushed.count > 0 && !saved_here {
             found.push(format!("{} unpushed commit(s)", checkout.unpushed.count));
         }
         if checkout.stashes > 0 {
             found.push(format!("{} stash(es)", checkout.stashes));
         }
-        if checkout.uncommitted.truncated || checkout.unpushed.truncated {
+        if checkout.uncommitted.truncated || (checkout.unpushed.truncated && !saved_here) {
             found.push("more work than Station lists (truncated)".to_owned());
         }
         match checkout.state {
             CheckoutState::Clean if found.is_empty() => continue,
+            CheckoutState::Dirty if found.is_empty() && saved_here => {
+                explained_dirty = true;
+                continue;
+            }
             CheckoutState::Clean | CheckoutState::Dirty => {}
             CheckoutState::Unknown => found.push("an unknown work state".to_owned()),
         }
@@ -181,7 +215,9 @@ pub(crate) fn problems(work: &Work, expected: &[Vec<&str>]) -> Vec<String> {
     }
     match work.state {
         WorkSummary::Unknown => out.push("Station reported the work as unknown".to_owned()),
-        WorkSummary::Dirty if !rows_dirty => out.push("Station reported unsaved work".to_owned()),
+        WorkSummary::Dirty if !rows_dirty && !explained_dirty => {
+            out.push("Station reported unsaved work".to_owned());
+        }
         WorkSummary::Clean | WorkSummary::Dirty => {}
     }
     out
@@ -298,8 +334,12 @@ pub(crate) async fn guard(
             instance_id: u64::try_from(instance)
                 .map_err(|_| Refusal::new(500, "internal", "The task Instance ID is invalid."))?,
         };
+        // Recorded only once the task branch was pushed and its pull request opened or updated.
+        let saved = crate::publish::pull_request(task.id)
+            .await?
+            .map(|pull| pull.commit);
         let problems = match host.task_work(call).await {
-            Ok(work) => problems(&work, &expected(binding)),
+            Ok(work) => problems(&work, &expected(binding), saved.as_ref()),
             Err(error) => vec![format!(
                 "its unsaved work could not be read, so it is unknown ({})",
                 error.message.trim_end().trim_end_matches('.')
