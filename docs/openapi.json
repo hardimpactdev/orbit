@@ -35645,7 +35645,7 @@
             ],
             "minimum": 0,
             "maximum": 1,
-            "description": "Share of merged rows whose first conclusive CI result passed with no feedback fixup, conflict round, failed Project check or commit pushed outside Orbit, of the merged rows with a recorded first CI result. Null when none has one."
+            "description": "Share of merged rows whose first conclusive CI result passed with no feedback fixup, conflict round, failed Project check or commit pushed outside Orbit, of the merged rows with a recorded first CI result, whatever their rework. A draft's CI is not recorded. Null when none has one."
           },
           "wasted_share": {
             "type": [
@@ -35671,7 +35671,7 @@
             ],
             "minimum": 0,
             "maximum": 1,
-            "description": "Share of judged rows that were touchless: merged, with its verified deploy settled or nothing deploying it that Orbit verifies, at a head Orbit produced, and with no succeeded task:start, task:wake, task:turn, task:resolve-conflicts, task:complete, task:request-changes, task:model-set or task:cancel after the task was ready. Only tasks created since Orbit records task Activity targets are judged; a merge still waiting for its deploy is not judged yet. Null when no row is judged; absent from older Gateways."
+            "description": "Share of judged rows that were touchless: merged at a head Orbit produced, with its deploy verified when a Gateway release or the live Instance's automatic deploy ships the Project's merges (its production Instance, or its default when it has none), and with no succeeded task:start, task:wake, task:turn, task:resolve-conflicts, task:complete, task:request-changes, task:model-set or task:cancel after the task was ready. Only tasks created since Orbit records task Activity targets are judged; a merge still waiting for its verified deploy, or with no merge commit recorded to verify it by, is not judged. Null when no row is judged; absent from older Gateways."
           }
         },
         "description": "The numbers of the rows in one window. Medians use the nearest rank."
@@ -35977,7 +35977,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The open task pull request, not merged, whose recorded red check is the oldest; null when there is none."
+                "description": "The open task pull request, not merged, whose recorded red check is the oldest; null when there is none. A pull request closed unmerged is left out."
               }
             }
           },

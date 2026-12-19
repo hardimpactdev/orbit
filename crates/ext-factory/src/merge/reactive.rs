@@ -469,18 +469,21 @@ async fn reconcile_task(
     }
     // A pull request closed unmerged keeps its veto: reopened on the same head, it stays out.
     if pull.state != "open" {
+        state::closed(project, number).await?;
         return Ok(false);
     }
     let head = commit(&pull.head.sha)?;
     let mut recorded = state::observe(project, number, &head).await?;
     record_named(project, number, &head, named).await?;
-    // A failure the delivery named on the live head vetoes it from now on, though a rerun may already show it green,
-    // and is the task's first CI result unless one was kept before.
+    // A failure the delivery named on the live head vetoes it from now on, though a rerun may already show it green.
+    // On a ready pull request it is also the task's first CI result unless one was kept before; a draft's CI is not.
     if let Some((commit, failed)) = named
         && *commit == head
     {
         recorded = state::read(project, number).await?;
-        state::record_first_ci(task, project, number, &head, FirstCi::Failed(failed)).await?;
+        if !pull.draft {
+            state::record_first_ci(task, project, number, &head, FirstCi::Failed(failed)).await?;
+        }
     }
 
     // A confirmed conflict comes first, with or without `auto_merge`, and needs no CI read: a task under repair is
@@ -788,6 +791,7 @@ async fn reconcile_standalone(
     }
     // A pull request closed unmerged keeps its veto: reopened on the same head, it stays out.
     if pull.merged || pull.state != "open" {
+        state::closed(project, number).await?;
         return Ok(false);
     }
     let Some(default) = default_branch(&**host, project).await? else {

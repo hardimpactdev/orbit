@@ -987,7 +987,7 @@ pub struct TaskInsightsDailyItem {
     pub lead_time_ms: ::std::option::Option<i64>,
     ///Rows whose pull request merged.
     pub merged: i64,
-    ///Share of merged rows whose first conclusive CI result passed with no feedback fixup, conflict round, failed Project check or commit pushed outside Orbit, of the merged rows with a recorded first CI result. Null when none has one.
+    ///Share of merged rows whose first conclusive CI result passed with no feedback fixup, conflict round, failed Project check or commit pushed outside Orbit, of the merged rows with a recorded first CI result, whatever their rework. A draft's CI is not recorded. Null when none has one.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub pr_first_pass: ::std::option::Option<f64>,
     ///Median from the first publication of the pull request to its merge, over merged rows with a recorded publication time.
@@ -1004,7 +1004,7 @@ pub struct TaskInsightsDailyItem {
     ///Known tokens of the rows divided by their merged rows with known tokens, rounded down.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub tokens_per_merged_pr: ::std::option::Option<i64>,
-    ///Share of judged rows that were touchless: merged, with its verified deploy settled or nothing deploying it that Orbit verifies, at a head Orbit produced, and with no succeeded task:start, task:wake, task:turn, task:resolve-conflicts, task:complete, task:request-changes, task:model-set or task:cancel after the task was ready. Only tasks created since Orbit records task Activity targets are judged; a merge still waiting for its deploy is not judged yet. Null when no row is judged; absent from older Gateways.
+    ///Share of judged rows that were touchless: merged at a head Orbit produced, with its deploy verified when a Gateway release or the live Instance's automatic deploy ships the Project's merges (its production Instance, or its default when it has none), and with no succeeded task:start, task:wake, task:turn, task:resolve-conflicts, task:complete, task:request-changes, task:model-set or task:cancel after the task was ready. Only tasks created since Orbit records task Activity targets are judged; a merge still waiting for its verified deploy, or with no merge commit recorded to verify it by, is not judged. Null when no row is judged; absent from older Gateways.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub touchless_share: ::std::option::Option<f64>,
     ///Share of known tokens that went to waste: every token of a failed or cancelled row that did not merge, and on a merged row the tokens of the agents of its feedback fixup subtasks. A completed row that did not merge wasted nothing.
@@ -1029,7 +1029,7 @@ pub struct TaskInsightsHourlyItem {
     pub lead_time_ms: ::std::option::Option<i64>,
     ///Rows whose pull request merged.
     pub merged: i64,
-    ///Share of merged rows whose first conclusive CI result passed with no feedback fixup, conflict round, failed Project check or commit pushed outside Orbit, of the merged rows with a recorded first CI result. Null when none has one.
+    ///Share of merged rows whose first conclusive CI result passed with no feedback fixup, conflict round, failed Project check or commit pushed outside Orbit, of the merged rows with a recorded first CI result, whatever their rework. A draft's CI is not recorded. Null when none has one.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub pr_first_pass: ::std::option::Option<f64>,
     ///Median from the first publication of the pull request to its merge, over merged rows with a recorded publication time.
@@ -1046,7 +1046,7 @@ pub struct TaskInsightsHourlyItem {
     ///Known tokens of the rows divided by their merged rows with known tokens, rounded down.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub tokens_per_merged_pr: ::std::option::Option<i64>,
-    ///Share of judged rows that were touchless: merged, with its verified deploy settled or nothing deploying it that Orbit verifies, at a head Orbit produced, and with no succeeded task:start, task:wake, task:turn, task:resolve-conflicts, task:complete, task:request-changes, task:model-set or task:cancel after the task was ready. Only tasks created since Orbit records task Activity targets are judged; a merge still waiting for its deploy is not judged yet. Null when no row is judged; absent from older Gateways.
+    ///Share of judged rows that were touchless: merged at a head Orbit produced, with its deploy verified when a Gateway release or the live Instance's automatic deploy ships the Project's merges (its production Instance, or its default when it has none), and with no succeeded task:start, task:wake, task:turn, task:resolve-conflicts, task:complete, task:request-changes, task:model-set or task:cancel after the task was ready. Only tasks created since Orbit records task Activity targets are judged; a merge still waiting for its verified deploy, or with no merge commit recorded to verify it by, is not judged. Null when no row is judged; absent from older Gateways.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub touchless_share: ::std::option::Option<f64>,
     ///Share of known tokens that went to waste: every token of a failed or cancelled row that did not merge, and on a merged row the tokens of the agents of its feedback fixup subtasks. A completed row that did not merge wasted nothing.
@@ -1060,7 +1060,7 @@ pub struct TaskInsightsOpen {
     pub by_status: ::std::collections::HashMap<::std::string::String, i64>,
     ///Nearest-rank median time since each open task was ready, or created when it never was, by status.
     pub median_age_ms_by_status: ::std::collections::HashMap<::std::string::String, i64>,
-    ///The open task pull request, not merged, whose recorded red check is the oldest; null when there is none.
+    ///The open task pull request, not merged, whose recorded red check is the oldest; null when there is none. A pull request closed unmerged is left out.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub oldest_red_pr: ::std::option::Option<TaskInsightsOpenOldestRedPr>,
     ///Open tasks that need attention, by attention reason.
@@ -1161,7 +1161,7 @@ pub struct TaskInsightsSummary {
     pub lead_time_ms: ::std::option::Option<i64>,
     ///Rows whose pull request merged.
     pub merged: i64,
-    ///Share of merged rows whose first conclusive CI result passed with no feedback fixup, conflict round, failed Project check or commit pushed outside Orbit, of the merged rows with a recorded first CI result. Null when none has one.
+    ///Share of merged rows whose first conclusive CI result passed with no feedback fixup, conflict round, failed Project check or commit pushed outside Orbit, of the merged rows with a recorded first CI result, whatever their rework. A draft's CI is not recorded. Null when none has one.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub pr_first_pass: ::std::option::Option<f64>,
     ///Median from the first publication of the pull request to its merge, over merged rows with a recorded publication time.
@@ -1178,7 +1178,7 @@ pub struct TaskInsightsSummary {
     ///Known tokens of the rows divided by their merged rows with known tokens, rounded down.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub tokens_per_merged_pr: ::std::option::Option<i64>,
-    ///Share of judged rows that were touchless: merged, with its verified deploy settled or nothing deploying it that Orbit verifies, at a head Orbit produced, and with no succeeded task:start, task:wake, task:turn, task:resolve-conflicts, task:complete, task:request-changes, task:model-set or task:cancel after the task was ready. Only tasks created since Orbit records task Activity targets are judged; a merge still waiting for its deploy is not judged yet. Null when no row is judged; absent from older Gateways.
+    ///Share of judged rows that were touchless: merged at a head Orbit produced, with its deploy verified when a Gateway release or the live Instance's automatic deploy ships the Project's merges (its production Instance, or its default when it has none), and with no succeeded task:start, task:wake, task:turn, task:resolve-conflicts, task:complete, task:request-changes, task:model-set or task:cancel after the task was ready. Only tasks created since Orbit records task Activity targets are judged; a merge still waiting for its verified deploy, or with no merge commit recorded to verify it by, is not judged. Null when no row is judged; absent from older Gateways.
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub touchless_share: ::std::option::Option<f64>,
     ///Share of known tokens that went to waste: every token of a failed or cancelled row that did not merge, and on a merged row the tokens of the agents of its feedback fixup subtasks. A completed row that did not merge wasted nothing.

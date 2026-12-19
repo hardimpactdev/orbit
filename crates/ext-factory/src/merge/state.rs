@@ -114,9 +114,17 @@ pub(super) async fn read(project: i64, pull: u64) -> HostResult<PullState> {
     })
 }
 
-/// Clears what was recorded for any head other than the live `head`, then reads what is left.
+/// Clears what was recorded for any head other than the live `head` of the open pull request, then reads what is left.
 pub(super) async fn observe(project: i64, pull: u64, head: &Commit) -> HostResult<PullState> {
     let db = default_connection().map_err(database_error)?;
+    execute(
+        db.query(
+            "UPDATE factory_pull_state SET open = 1 WHERE project_id = ?1 AND pull_request = ?2",
+        )
+        .bind(project)
+        .bind(number(pull)?),
+    )
+    .await?;
     execute(
         db.query(
             "UPDATE factory_pull_state SET failed_sha = NULL, failed_check = NULL, failed_check_id = NULL,
@@ -140,6 +148,19 @@ pub(super) async fn observe(project: i64, pull: u64, head: &Commit) -> HostResul
     )
     .await?;
     read(project, pull).await
+}
+
+/// Records that pull request `pull` is closed, merged or not. What was recorded for its head stays: a red check still
+/// vetoes the head if the pull request reopens on it.
+pub(super) async fn closed(project: i64, pull: u64) -> HostResult<()> {
+    execute(
+        default_connection()
+            .map_err(database_error)?
+            .query("UPDATE factory_pull_state SET open = 0 WHERE project_id = ?1 AND pull_request = ?2")
+            .bind(project)
+            .bind(number(pull)?),
+    )
+    .await
 }
 
 /// Records `check` as the red check on `head`. The first failure stays: a later one, or a rerun, changes nothing, and

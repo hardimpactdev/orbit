@@ -17,6 +17,15 @@
 //!   history goes with it.
 
 mod archive;
+/// The migration that creates `task_attention_events`, for the tests of its backfill.
+#[cfg(test)]
+#[expect(dead_code, reason = "the tests run only its backfill again")]
+#[expect(
+    clippy::duplicate_mod,
+    reason = "the tests read the backfill from the migration itself, which `tasks_migrations` also loads"
+)]
+#[path = "../database/migrations/2026_12_18_950700_create_task_attention_events_and_touchless.rs"]
+mod attention_migration;
 mod brief;
 mod check;
 mod conflict;
@@ -908,6 +917,150 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(attention_events(subtask).await, Vec::new());
+    }
+
+    /// Each event's reason and when it was cleared.
+    async fn attention_clears(task: i64) -> Vec<(String, Option<String>)> {
+        store::sql(
+            "SELECT reason, cleared_at FROM task_attention_events WHERE task_id = ?1 ORDER BY id",
+        )
+        .unwrap()
+        .bind(task)
+        .select()
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| (row.try_get(0).unwrap(), row.try_get(1).unwrap()))
+        .collect()
+    }
+
+    async fn run(statement: &'static str, task: i64, at: &str) {
+        store::sql(statement)
+            .unwrap()
+            .bind(task)
+            .bind(at)
+            .statement()
+            .await
+            .unwrap();
+    }
+
+    #[laravel::test(app = app)]
+    async fn an_ended_task_never_keeps_an_open_attention_event(_app: Application) {
+        laravel::db::default_connection()
+            .unwrap()
+            .query("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')")
+            .statement()
+            .await
+            .unwrap();
+        let ended = "2026-12-18 10:00:00+00:00";
+        let reason =
+            |reason: &str, cleared: Option<&str>| (reason.to_owned(), cleared.map(str::to_owned));
+
+        // An end that leaves the reason in place closes its event at `ended_at`.
+        let only_ended = task(None).await;
+        store::flag(only_ended, AttentionReason::TurnFailed, None, Utc::now())
+            .await
+            .unwrap();
+        run(
+            "UPDATE tasks SET ended_at = ?2, status = 'failed' WHERE id = ?1",
+            only_ended,
+            ended,
+        )
+        .await;
+        assert_eq!(
+            attention_clears(only_ended).await,
+            [reason("turn_failed", Some(ended))]
+        );
+
+        // A new reason in the statement that ends the task is recorded closed at once.
+        let changed = task(None).await;
+        store::flag(changed, AttentionReason::TurnFailed, None, Utc::now())
+            .await
+            .unwrap();
+        run(
+            "UPDATE tasks SET ended_at = ?2, attention_reason = 'check_failed', updated_at = ?2 WHERE id = ?1",
+            changed,
+            ended,
+        )
+        .await;
+        assert_eq!(
+            attention_clears(changed).await,
+            [
+                reason("turn_failed", Some(ended)),
+                reason("check_failed", Some(ended))
+            ]
+        );
+        // So is a reason raised on a task that already ended, and the same reason again opens nothing.
+        run(
+            "UPDATE tasks SET attention_reason = 'agent_question', updated_at = ?2 WHERE id = ?1",
+            changed,
+            ended,
+        )
+        .await;
+        run(
+            "UPDATE tasks SET attention_message = 'again', updated_at = ?2 WHERE id = ?1",
+            changed,
+            ended,
+        )
+        .await;
+        assert_eq!(
+            attention_clears(changed).await.last(),
+            Some(&reason("agent_question", Some(ended)))
+        );
+        assert_eq!(attention_clears(changed).await.len(), 3);
+
+        // A task recorded already ended and flagged gets a closed event.
+        let inserted: i64 = store::sql(
+            "INSERT INTO tasks (project_id, title, brief, status, attention_reason, attention_since, ended_at,
+                                created_at, updated_at)
+             VALUES (1, 't', 'b', 'failed', 'check_failed', ?1, ?1, ?1, ?1) RETURNING id",
+        )
+        .unwrap()
+        .bind(ended)
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            attention_clears(inserted).await,
+            [reason("check_failed", Some(ended))]
+        );
+
+        // The backfill: a flagged open task's event is open, an ended one's closed at its end, a subtask has none.
+        let open = task(None).await;
+        let subtask = task(Some((open, 1))).await;
+        store::flag(open, AttentionReason::AgentQuestion, None, Utc::now())
+            .await
+            .unwrap();
+        run(
+            "UPDATE tasks SET attention_reason = 'approval', updated_at = ?2 WHERE id = ?1",
+            subtask,
+            ended,
+        )
+        .await;
+        store::sql("DELETE FROM task_attention_events")
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+        store::sql(crate::attention_migration::BACKFILL)
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+        assert_eq!(
+            attention_clears(open).await,
+            [reason("agent_question", None)]
+        );
+        assert_eq!(
+            attention_clears(inserted).await,
+            [reason("check_failed", Some(ended))]
+        );
+        assert_eq!(
+            attention_clears(only_ended).await,
+            [reason("turn_failed", Some(ended))]
+        );
+        assert_eq!(attention_clears(subtask).await, Vec::new());
     }
 
     #[laravel::test(app = app)]

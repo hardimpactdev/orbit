@@ -840,3 +840,84 @@ async fn red_ci_on_a_head_the_task_did_not_publish_opens_no_shared_repair() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn red_ci_on_a_draft_is_no_first_ci_result_and_its_promotion_records_the_first() {
+    let github = MockGitHub::default();
+    let app = factory_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = red_ci_task(&s, &github).await;
+        {
+            let mut github = github.lock().unwrap();
+            github.pulls.get_mut(&61).unwrap()["draft"] = json!(true);
+            github.actions = vec![failure("lint")];
+        }
+        // A red check a delivery names on a draft's head is not the task's first CI result.
+        deliver_signed(&s, "check_run", &check_run(HEAD, "failure")).await;
+        crate::extensions::settle_background().await;
+        tick().await;
+        assert_eq!(first_ci(task).await, None);
+
+        // Ready for review and green, its first read records the first result.
+        {
+            let mut github = github.lock().unwrap();
+            github.pulls.get_mut(&61).unwrap()["draft"] = json!(false);
+            github.actions.clear();
+        }
+        tick().await;
+        assert_eq!(
+            first_ci(task).await,
+            Some((HEAD.to_owned(), "passed".to_owned(), None))
+        );
+    })
+    .await;
+}
+
+/// The oldest red task pull request in the open snapshot of `task:insights`, by task.
+async fn oldest_red(s: &TestState) -> Value {
+    let (status, body) = call(s, Method::GET, "/api/v1/task-insights?period=24h", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["data"]["open"]["oldest_red_pr"]["task_id"].clone()
+}
+
+#[tokio::test]
+async fn a_red_pull_request_closed_unmerged_leaves_the_open_snapshot_and_keeps_its_veto() {
+    let github = MockGitHub::default();
+    let app = factory_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = red_ci_task(&s, &github).await;
+        github.lock().unwrap().actions = vec![failure("lint")];
+        accepted(&s, "check_run", &check_run(HEAD, "failure"), "scheduled").await;
+        rounds_settled(&app, &[task]).await;
+        assert_eq!(oldest_red(&s).await, json!(task));
+
+        // Closed unmerged: no longer open work, but its red check stays recorded.
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["state"] = json!("closed");
+        tick().await;
+        // The group's other red pull requests are the open red work now.
+        let oldest = oldest_red(&s).await;
+        assert!(oldest.is_i64() && oldest != json!(task), "{oldest}");
+        let row =
+            db::sql("SELECT failed_sha, open FROM factory_pull_state WHERE pull_request = 61")
+                .unwrap()
+                .select_one()
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            (
+                row.try_get::<String>(0).unwrap(),
+                row.try_get::<i64>(1).unwrap()
+            ),
+            (HEAD.to_owned(), 0)
+        );
+
+        // Reopened on the same head, the veto still holds and the pull request is open red work again.
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["state"] = json!("open");
+        tick().await;
+        assert_eq!(oldest_red(&s).await, json!(task));
+    })
+    .await;
+}

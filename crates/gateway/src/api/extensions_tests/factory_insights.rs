@@ -382,7 +382,7 @@ async fn factory_insights_report_conn_tiles_trends_and_breakdowns(app: Applicati
     )
     .await;
     receipts(fixed, &[(fixed, "review", end)]).await;
-    // Failed: every token is wasted. Its attention flag was cleared since.
+    // Failed: every token is wasted. Its attention flag closed when it ended.
     let failed = task(
         alpha,
         None,
@@ -393,13 +393,6 @@ async fn factory_insights_report_conn_tiles_trends_and_breakdowns(app: Applicati
         Some("check_failed"),
     )
     .await;
-    db::sql("UPDATE tasks SET attention_reason = NULL, attention_message = NULL, updated_at = ?2 WHERE id = ?1")
-        .unwrap()
-        .bind(failed)
-        .bind(db::ts(at(-30)))
-        .statement()
-        .await
-        .unwrap();
     agent(
         failed,
         failed,
@@ -589,12 +582,13 @@ async fn factory_insights_report_conn_tiles_trends_and_breakdowns(app: Applicati
     assert_eq!(oldest["failed_at"], db::ts(at(-40)));
     let age = oldest["age_ms"].as_i64().unwrap();
     assert!((7_240_000..7_240_000 + 600_000).contains(&age), "{age}");
-    // Flags raised in the window: the failed task's, cleared since, and two still open.
+    // Flags raised in the window: only the open red task's is still active; the failed and the cancelled task's
+    // closed when they ended.
     assert_eq!(
         data["attention_causes"],
         json!({
-            "active": {"check_failed": 1, "turn_failed": 1},
-            "cleared": {"check_failed": 1},
+            "active": {"check_failed": 1},
+            "cleared": {"check_failed": 1, "turn_failed": 1},
             "total": {"check_failed": 2, "turn_failed": 1}
         })
     );
@@ -836,6 +830,126 @@ async fn factory_insights_typed_summary_keeps_its_project_contract(app: Applicat
             .await
             .unwrap()
             .is_empty()
+    );
+}
+
+/// An Instance of `project` on node `n`, by `name` and `kind`, deploying automatically or not.
+async fn instance(project: i64, name: &str, kind: &str, auto_deploy: i64) {
+    db::sql(
+        "INSERT INTO instances (project_id, node, name, status, kind, auto_deploy, created_at, updated_at)
+         VALUES (?1, 'n', ?2, 'active', ?3, ?4, 't', 't')",
+    )
+    .unwrap()
+    .bind(project)
+    .bind(name)
+    .bind(kind)
+    .bind(auto_deploy)
+    .statement()
+    .await
+    .unwrap();
+}
+
+/// A Conn conversation `agent` ran, with `tokens` complete tokens.
+async fn conversation(agent: i64, thread: &str, tokens: u64) {
+    db::sql(
+        "INSERT INTO task_agent_conversations (agent_id, environment_id, conversation_id, provider, model, usage)
+         VALUES (?1, 'env', ?2, 'codex', 'm', ?3)",
+    )
+    .unwrap()
+    .bind(agent)
+    .bind(thread)
+    .bind(usage_json(tokens, 0))
+    .statement()
+    .await
+    .unwrap();
+}
+
+/// `task:insights` for `project` over the last 24 hours.
+async fn current(s: &TestState, project: i64) -> Value {
+    report(s, &format!("period=24h&project_id={project}")).await["current"].clone()
+}
+
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn factory_insights_wait_for_automatic_deploys_and_count_each_conversation_once(
+    app: Application,
+) {
+    let s = state(&app).await;
+    enable_factory(&s).await;
+    let now = Utc::now();
+    crate::db::insert_node("n", "ssh.example.com", &[], now)
+        .await
+        .unwrap();
+    let end = now - TimeDelta::hours(2);
+    // A tracked task ready a minute before its merge two hours ago, with no merge commit recorded.
+    let merged = async |project: i64| {
+        let id = task(
+            project,
+            None,
+            "completed",
+            Some(end - TimeDelta::seconds(90)),
+            Some(end),
+            Some(end),
+            None,
+        )
+        .await;
+        ready(id, end - TimeDelta::seconds(60)).await;
+        id
+    };
+
+    // A manual production Instance is what serves, so the automatic default deploys nothing that counts: judged now.
+    let manual = project(&s, "manual-production").await;
+    instance(manual, "production", "production", 0).await;
+    instance(manual, "default", "development", 1).await;
+    merged(manual).await;
+    assert_eq!(current(&s, manual).await["touchless_share"], 1.0);
+    // An automatic production Instance, or an automatic default with no production one, deploys every merge: a merge
+    // waits for its verified deploy, even with no merge commit to verify it by.
+    let production = project(&s, "auto-production").await;
+    instance(production, "production", "production", 1).await;
+    let waiting = merged(production).await;
+    assert_eq!(
+        current(&s, production).await["touchless_share"],
+        Value::Null
+    );
+    db::sql("UPDATE tasks SET deployed_at = ?2, deploy_outcome = 'verified' WHERE id = ?1")
+        .unwrap()
+        .bind(waiting)
+        .bind(db::ts(end + TimeDelta::seconds(30)))
+        .statement()
+        .await
+        .unwrap();
+    let verified = current(&s, production).await;
+    assert_eq!(
+        (&verified["touchless_share"], &verified["deploy_wait_ms"]),
+        (&json!(1.0), &json!(30_000))
+    );
+    let default = project(&s, "auto-default").await;
+    instance(default, "default", "development", 1).await;
+    let failed = merged(default).await;
+    assert_eq!(current(&s, default).await["touchless_share"], Value::Null);
+    db::sql("UPDATE tasks SET deploy_outcome = 'failed' WHERE id = ?1")
+        .unwrap()
+        .bind(failed)
+        .statement()
+        .await
+        .unwrap();
+    assert_eq!(current(&s, default).await["touchless_share"], 0.0);
+
+    // No Instance: judged at once. An operator verb in the very millisecond the task became ready touches it.
+    let plain = project(&s, "plain").await;
+    let untouched = merged(plain).await;
+    let touched = merged(plain).await;
+    operator(touched, "task:wake", end - TimeDelta::seconds(60)).await;
+    // A reviewer replaced in a new conversation keeps both conversations' tokens, each once; its own row holds only
+    // the current one's. An agent with no kept conversation counts its row's usage.
+    let reviewer = agent(untouched, untouched, "reviewer", "m", Usage::Complete(300)).await;
+    conversation(reviewer, "first", 500).await;
+    conversation(reviewer, "second", 300).await;
+    agent(touched, touched, "implementer", "m", Usage::Complete(200)).await;
+    let numbers = current(&s, plain).await;
+    assert_eq!(
+        (&numbers["touchless_share"], &numbers["tokens"]),
+        (&json!(0.5), &json!(1000))
     );
 }
 

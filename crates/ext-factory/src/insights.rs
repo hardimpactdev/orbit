@@ -421,9 +421,11 @@ enum Deploy {
     Verified,
     /// The release with the merge failed or was rolled back.
     Failed,
-    /// The Project deploys what it verifies, and no release has settled with the merge yet.
+    /// The Project deploys its merges, and no release has settled with the merge yet, or none ever can be verified
+    /// because the merge commit is not recorded. A Gateway release deploys the Project, or its live Instance deploys
+    /// automatically: its production Instance, or its default when it has none, as releases are followed.
     Pending,
-    /// Nothing verifies a deploy of the merge: no recorded merge commit, or no Gateway release or automatic deploy.
+    /// Nothing deploys the merge automatically: no Gateway release, and the live Instance does not deploy by itself.
     Untracked,
 }
 
@@ -460,6 +462,10 @@ enum Operator {
     Touched,
 }
 
+/// A task agent: role, model, the latest Conn usage snapshot of each conversation it ran, each once, and whether it
+/// works a feedback fix-up subtask. An agent with no kept conversation has its own row's usage as its only one.
+type Agent = (String, String, Vec<Option<String>>, bool);
+
 /// The facts of a row as SQLite read them, before the report judges them.
 #[derive(Debug, Default)]
 struct Facts {
@@ -476,19 +482,27 @@ struct Facts {
     reworked: bool,
     verdicts: u64,
     reviewed_subtasks: u64,
-    /// The task's agents in order: role, model, Conn usage, and whether it works a feedback fix-up subtask.
-    agents: Vec<(String, String, Option<String>, bool)>,
+    /// The task's agents in order: role, model, the Conn usage of each of its conversations, and whether it works a
+    /// feedback fix-up subtask.
+    agents: Vec<Agent>,
     operator: Operator,
     external_commit: bool,
 }
 
 impl Facts {
     fn row(self) -> Row {
-        // Each agent's known tokens, and whether it worked a feedback fix-up subtask.
+        // Each agent's known tokens, the sum of its conversations with complete usage, and whether it worked a feedback
+        // fix-up subtask. An agent none of whose conversations has complete usage is unknown.
         let known: Vec<(u64, bool)> = self
             .agents
             .iter()
-            .filter_map(|(_, _, usage, fixup)| Some((agent_tokens(usage.as_deref())?, *fixup)))
+            .filter_map(|(_, _, usages, fixup)| {
+                let parts: Vec<u64> = usages
+                    .iter()
+                    .filter_map(|usage| agent_tokens(usage.as_deref()))
+                    .collect();
+                (!parts.is_empty()).then(|| (parts.iter().sum(), *fixup))
+            })
             .collect();
         let tokens = (!known.is_empty()).then(|| known.iter().map(|(tokens, _)| tokens).sum());
         let merged = self.merged.is_some();
@@ -505,14 +519,10 @@ impl Facts {
                 0
             }
         });
-        let first_pass = if !merged {
-            None
-        } else if self.reworked || self.first_ci.as_deref() == Some("failed") {
-            Some(false)
-        } else if self.first_ci.as_deref() == Some("passed") {
-            Some(true)
-        } else {
-            None
+        // Only a merge with a recorded first CI result is judged, whatever rework it had.
+        let first_pass = match (merged, self.first_ci.as_deref()) {
+            (true, Some(outcome)) => Some(outcome == "passed" && !self.reworked),
+            _ => None,
         };
         let touchless = if self.operator == Operator::Untracked || self.ready.is_none() {
             None
@@ -571,12 +581,14 @@ async fn rows(
                        CASE WHEN t.merged_at IS NULL THEN NULL
                             WHEN t.deployed_at IS NOT NULL THEN 'verified'
                             WHEN t.deploy_outcome IN ('failed', 'rolled_back') THEN 'failed'
-                            WHEN t.merge_commit_sha IS NOT NULL
-                                 AND (t.project_id IN (SELECT value FROM json_each(?4))
-                                      OR EXISTS (SELECT 1 FROM instances i
-                                                 WHERE i.project_id = t.project_id
-                                                   AND (i.kind = 'production' OR i.name = 'default')
-                                                   AND i.auto_deploy = 1 AND i.status = 'active'))
+                            WHEN t.project_id IN (SELECT value FROM json_each(?4))
+                                 OR EXISTS (SELECT 1 FROM instances i
+                                            WHERE i.project_id = t.project_id AND i.auto_deploy = 1
+                                              AND i.status = 'active' AND (i.kind = 'production'
+                                                  OR (i.name = 'default' AND NOT EXISTS (
+                                                      SELECT 1 FROM instances x
+                                                      WHERE x.project_id = i.project_id
+                                                        AND x.kind = 'production'))))
                             THEN 'pending' ELSE 'untracked' END AS deploy
                 FROM tasks t LEFT JOIN task_publications p ON p.task_id = t.id
                 WHERE t.parent_id IS NULL AND (?1 IS NULL OR t.project_id = ?1)
@@ -594,18 +606,23 @@ async fn rows(
                     (SELECT count(DISTINCT h.work_id) FROM task_handoffs h
                      WHERE h.task_id = groups.id AND h.kind = 'review'
                        AND coalesce(json_extract(h.receipt, '$.verdict'), '') <> 'blocked'),
-                    (SELECT json_group_array(json_array(a.role, a.model, a.usage, json(CASE WHEN a.fixup THEN 'true' ELSE 'false' END)))
-                     FROM (SELECT role, model, usage,
-                                  scope_id IN (SELECT f.subtask_id FROM task_feedback_fixups f
-                                               WHERE f.task_id = groups.id) AS fixup
-                           FROM task_agents WHERE task_id = groups.id ORDER BY id) a),
+                    (SELECT json_group_array(json_array(a.role, a.model, json(a.usages),
+                                                        json(CASE WHEN a.fixup THEN 'true' ELSE 'false' END)))
+                     FROM (SELECT g.role, g.model,
+                                  CASE WHEN EXISTS (SELECT 1 FROM task_agent_conversations c WHERE c.agent_id = g.id)
+                                       THEN (SELECT json_group_array(c.usage) FROM task_agent_conversations c
+                                             WHERE c.agent_id = g.id)
+                                       ELSE json_array(g.usage) END AS usages,
+                                  g.scope_id IN (SELECT f.subtask_id FROM task_feedback_fixups f
+                                                 WHERE f.task_id = groups.id) AS fixup
+                           FROM task_agents g WHERE g.task_id = groups.id ORDER BY g.id) a),
                     track_touchless = 1,
                     ready_at IS NOT NULL AND EXISTS (
                         SELECT 1 FROM activities v
                         WHERE v.target_type = 'task' AND v.target_id = CAST(groups.id AS TEXT)
                           AND v.command IN (SELECT value FROM json_each(?5))
                           AND v.method <> 'SYSTEM' AND v.http_status BETWEEN 200 AND 299
-                          AND unixepoch(v.created_at, 'subsec') > unixepoch(groups.ready_at, 'subsec')),
+                          AND unixepoch(v.created_at, 'subsec') >= unixepoch(groups.ready_at, 'subsec')),
                     external_commit = 1
              FROM groups
              WHERE at >= ?2 AND at < ?3
@@ -620,9 +637,8 @@ async fn rows(
         .await?;
     rows.iter()
         .map(|row| {
-            let agents: Vec<(String, String, Option<String>, bool)> =
-                serde_json::from_str(&row.try_get::<String>(12)?)
-                    .map_err(|error| laravel::Error::msg(error.to_string()))?;
+            let agents: Vec<Agent> = serde_json::from_str(&row.try_get::<String>(12)?)
+                .map_err(|error| laravel::Error::msg(error.to_string()))?;
             Ok(Facts {
                 at: row.try_get(0)?,
                 end: if row.try_get(1)? {
@@ -903,7 +919,7 @@ async fn open(
              JOIN factory_pull_state s ON s.project_id = t.project_id
                   AND s.pull_request = json_extract(p.pull_request, '$.number')
              WHERE t.parent_id IS NULL AND t.ended_at IS NULL AND t.merged_at IS NULL
-               AND s.failed_at IS NOT NULL AND (?1 IS NULL OR t.project_id = ?1)
+               AND s.open = 1 AND s.failed_at IS NOT NULL AND (?1 IS NULL OR t.project_id = ?1)
              ORDER BY failed, t.id
              LIMIT 1",
         )
@@ -1066,13 +1082,23 @@ mod tests {
     }
 
     /// An implementer agent with `tokens` known tokens on the task's own work.
-    fn agent(tokens: u64) -> (String, String, Option<String>, bool) {
-        ("implementer".into(), "m".into(), Some(usage(tokens)), false)
+    fn agent(tokens: u64) -> Agent {
+        (
+            "implementer".into(),
+            "m".into(),
+            vec![Some(usage(tokens))],
+            false,
+        )
     }
 
     /// An implementer agent with `tokens` known tokens on a feedback fix-up subtask.
-    fn fixup_agent(tokens: u64) -> (String, String, Option<String>, bool) {
-        ("implementer".into(), "m".into(), Some(usage(tokens)), true)
+    fn fixup_agent(tokens: u64) -> Agent {
+        (
+            "implementer".into(),
+            "m".into(),
+            vec![Some(usage(tokens))],
+            true,
+        )
     }
 
     /// A tracked task, ready at 1000 and merged at 5000 with no deploy to verify.
@@ -1143,14 +1169,14 @@ mod tests {
             }),
             Some(false)
         );
+        // No first CI result: not judged, rather than a first pass or a rework, as for a merge before it was recorded.
         assert_eq!(
             first(Facts {
                 reworked: true,
                 ..merged()
             }),
-            Some(false)
+            None
         );
-        // No first CI result: not judged, rather than a first pass.
         assert_eq!(first(merged()), None);
         assert_eq!(
             first(Facts {
@@ -1159,8 +1185,14 @@ mod tests {
             }),
             None
         );
+        // Of the judged merges, one passed and one was reworked; the two without a result are left out.
         let rows = [
             passed().row(),
+            Facts {
+                reworked: true,
+                ..passed()
+            }
+            .row(),
             merged().row(),
             Facts {
                 reworked: true,
@@ -1173,6 +1205,22 @@ mod tests {
             Some(0.5)
         );
         assert_eq!(summary(&[&merged().row()]).pr_first_pass, None);
+    }
+
+    #[test]
+    fn an_agent_counts_each_of_its_conversations_with_complete_usage() {
+        let tokens = |usages: Vec<Option<String>>| {
+            Facts {
+                agents: vec![("reviewer".into(), "m".into(), usages, false)],
+                ..merged()
+            }
+            .row()
+            .tokens
+        };
+        assert_eq!(tokens(vec![Some(usage(500)), Some(usage(300))]), Some(800));
+        // A conversation with no usage yet adds nothing and hides none of the others.
+        assert_eq!(tokens(vec![Some(usage(500)), None]), Some(500));
+        assert_eq!(tokens(vec![None]), None);
     }
 
     #[test]
