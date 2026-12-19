@@ -514,8 +514,8 @@ async fn a_read_only_session_is_refused_for_access_not_version() {
 
 /// (b) Orbit's held session (CLI-issued under `orbit-held-session`), read from the Gateway by
 /// the real resolver: for an Orbit instance and for a task copy, both of which Orbit registers
-/// with an admin session labeled "Orbit Gateway" (`t3-orbit-register`, a copy's
-/// `clone-register`).
+/// with an admin session labeled "Orbit Gateway" (the Technician's host Station registration, a
+/// copy's `clone-register`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_orbit_held_delegate_is_a_subagent_there() {
     for kind in ["instance", "task-copy"] {
