@@ -1,6 +1,6 @@
 [package]
 name = "conn-video"
-description = "Shared H.264 decoding (macOS VideoToolbox), decoded-frame slot and aspect-fit pointer math for Conn's Device and Mac screen views."
+description = "Shared H.264 decoding (macOS VideoToolbox, BGRA or zero-copy 420f surfaces), decoded-frame slots and aspect-fit pointer math for Conn's Device and Mac screen views."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,6 +8,12 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# `SurfaceFrame` holds the decoded `CVPixelBuffer` as the types GPUI's `Window::paint_surface`
+# takes. Same versions GPUI already builds.
+objc2-core-foundation = { version = "=0.3.2", default-features = false, features = ["std"] }
+objc2-core-video = { version = "=0.3.2", default-features = false, features = ["std", "CVBuffer", "CVImageBuffer", "CVPixelBuffer"] }
 
 [lints]
 workspace = true

@@ -7,7 +7,7 @@ to Conn clients on `GET /api/screen/ws`.
 
 Status: proof of concept. It builds on macOS 27.2 with Swift 6.4. It was tested end to end
 through `GET /api/screen/ws` in a VMPal clone, ad-hoc signed, with launchd activation and with
-`--socket`.
+`--socket`, in both display modes.
 
 ## Build
 
@@ -99,9 +99,33 @@ IDR, in that order. Every later IDR, also one forced by `request_keyframe`, foll
 `avcC`, so a client or relay that dropped an `avcC` can decode the next IDR. Input from another
 epoch is dropped and releases all held input.
 
-Capture updates run one at a time. Only the newest `configure` that arrives during an update
-is applied after it, so 1x, 2x, 1x in quick succession ends at 1x. If an update fails, the
-encoder switches to the size the stream still has.
+Capture updates and display changes run one at a time. Only the newest `configure` that
+arrives during one is applied after it, so a panel dragged through many sizes ends at the last
+one, with one `config` for it. If a capture update fails, the encoder switches to the size the
+stream still has.
+
+## Display modes
+
+`configure` picks one of two modes. Both stream at the display's full pixel size, 2x on a
+Retina display, unless `max_width` and `max_height` ask for less.
+
+- **`fixed`** (the default, and what a client that sends no `mode` gets): the Mac's own main
+  display, which the client fits into its view.
+- **`dynamic`**, with `logical_width` and `logical_height`, the client's view in points: a
+  virtual display (`VirtualDisplay.swift`, CoreGraphics' private `CGVirtualDisplay`) of that size
+  at 2x, clamped to 480 to 1920 by 480 to 1500 points in even numbers. The helper makes it the
+  main display at (0, 0), never a mirror, and has every other display mirror it, so the whole
+  desktop, windows already open included, lays itself out for the view. A new size resizes the
+  same display, and the running stream follows it. Switching to `fixed`, or the last client
+  leaving, removes the virtual display, and the main display gets its own mode back.
+
+The helper changes the display off the main thread: there `applySettings` blocks for about
+290 ms. It sends `config` only once the display reports its new size at 2x. `config` carries
+the `mode` in place. Pointer coordinates are normalized to the captured display.
+
+Frames are full-range 4:2:0 (`420f`) with BT.601 coefficients in sRGB. The encoder tags the
+stream the same way, so a client can hand the decoded planes to a renderer that applies the
+BT.601 full-range matrix, as GPUI's `paint_surface` does, with no conversion in between.
 
 `mods` is stateless, but macOS keeps the modifier flags of every posted event in the
 system's flag state. After a key up, a button up or a scroll, the helper releases each flag

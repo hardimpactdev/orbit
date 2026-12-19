@@ -13,7 +13,10 @@
 //! - **Control lease.** One client controls at a time. A client with `terminal:operate` takes
 //!   the lease when it connects or sends `claim_control`; the newest wins. Each change tells
 //!   both clients with a fresh `hello` and sends `release_all` to the helper, so no key or
-//!   button stays held. Input and clipboard messages from any other client are dropped here.
+//!   button stays held. Input and clipboard messages from any other client are dropped here,
+//!   and so is a `configure` that changes the Mac's display (`mode`, `logical_width`,
+//!   `logical_height`): only the controller reshapes the desktop. A `configure` that only
+//!   bounds the encoded size or rate is not input.
 //!   A clipboard reply goes only to the controller that asked for it: one asked for before a
 //!   handoff or a disconnect goes to no one.
 //! - **Backpressure.** Each client has a bounded queue. When it is full, delta frames are
@@ -368,7 +371,8 @@ impl ScreenHub {
                     link.hand_control_to(id);
                 }
             }
-            // A viewer's input is dropped without a word: it may not act on the Mac.
+            // A viewer's input, or a `configure` that would change the display, is dropped
+            // without a word: it may not act on the Mac.
             message if message.needs_control() && !can_control => {}
             message if message.needs_control() && !controls => {
                 queue.push_text(error_text(
@@ -385,6 +389,7 @@ impl ScreenHub {
                 ));
             }
             // Only the controller (or anyone, while no one controls) picks the stream size.
+            // A display change needed the lease above; this is an encoding-only `configure`.
             ScreenClientMessage::Configure { .. } if link.controller.is_some() && !controls => {}
             ScreenClientMessage::RequestKeyframe => link.request_keyframe(),
             ScreenClientMessage::GetClipboard => {
