@@ -559,8 +559,9 @@ fn header_ghost_toggle(
     btn
 }
 
-/// Renders the subtle "Update ready" pill inside the `44px` chat header using the unified
-/// `8px` shell-header corner radius (`SIDEBAR_TOGGLE_RADIUS_PX`) and semantic `info` tokens.
+/// Renders the subtle "Update" capsule inside the `44px` chat header with fully rounded sides
+/// and semantic `info` tokens. A turning arc stands in for the label while the new version
+/// opens, so the pill is a plain 28px circle then.
 fn header_update_ready_pill(
     update: &crate::update_check::AvailableUpdate,
     state: crate::app::HandoverUiState,
@@ -568,24 +569,30 @@ fn header_update_ready_pill(
     cx: &mut Context<'_, ConnApp>,
 ) -> impl gpui_kit::IntoElement {
     use crate::app::HandoverUiState;
-    let (label, ax_label, tooltip) = match state {
+    // `(label, spinner, ax_label, tooltip)`: the spinner replaces the old static refresh icon,
+    // and while only the spinner shows the pill collapses to a 28x28 circle.
+    let (label, spinner, ax_label, tooltip) = match state {
         HandoverUiState::Idle => (
-            "Update ready",
+            Some("Update"),
+            false,
             "Update ready, restart to apply",
             update.tooltip_label(),
         ),
         HandoverUiState::WaitingForAgent => (
-            "Waiting for agent…",
+            Some("Waiting…"),
+            true,
             "Waiting for an agent before updating, click again to update now",
             "Click again to update now".to_owned(),
         ),
         HandoverUiState::Preparing => (
-            "Updating…",
+            None,
+            true,
             "Updating",
             "Opening the new version…".to_owned(),
         ),
         HandoverUiState::Failed => (
-            "Update failed — retry",
+            Some("Retry update"),
+            false,
             "Update failed, click to retry",
             "The new version did not start. Click to try again".to_owned(),
         ),
@@ -597,19 +604,21 @@ fn header_update_ready_pill(
     let icon_color = hsla(tokens.info);
     let text_color = hsla(tokens.foreground);
 
-    div()
+    let spinner_only = spinner && label.is_none();
+
+    let mut pill = div()
         .id("header-update-ready")
         .test_support()
         .a11y_button("header.update-ready", ax_label)
         .flex()
         .flex_row()
         .items_center()
+        .justify_center()
         .gap(px(5.0))
         .h(px(HEADER_CONTROL_BTN_PX))
-        .px(px(9.0))
         .mr(px(2.0))
         .flex_shrink_0()
-        .rounded(px(SIDEBAR_TOGGLE_RADIUS_PX))
+        .rounded_full()
         .bg(pill_bg)
         .border_1()
         .border_color(pill_border)
@@ -623,7 +632,18 @@ fn header_update_ready_pill(
         .on_click(cx.listener(|app, _event, window, cx| {
             app.click_update(window, cx);
         }))
-        .conn_tooltip(tooltip, tokens)
-        .child(icons::concept("superhero/refresh.svg", 13.0, icon_color))
-        .child(label)
+        .conn_tooltip(tooltip, tokens);
+
+    pill = if spinner_only {
+        pill.w(px(HEADER_CONTROL_BTN_PX)).px(px(0.0))
+    } else {
+        pill.px(px(11.0))
+    };
+    if spinner {
+        pill = pill.child(crate::chat::spinner::TurningArc::new(13.0, icon_color));
+    }
+    if let Some(label) = label {
+        pill = pill.child(label);
+    }
+    pill
 }
