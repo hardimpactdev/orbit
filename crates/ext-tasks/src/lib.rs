@@ -694,7 +694,14 @@ mod tests {
         let mut migrations = test_migrations();
         migrations.add(Tasks.migrations());
         Application::configure()
-            .replace_env(Env::from_iter([("APP_ENV", "testing".to_owned())]))
+            .replace_env(Env::from_iter([
+                ("APP_ENV", "testing".to_owned()),
+                // Seals the AI Router credentials a test records.
+                (
+                    "APP_KEY",
+                    laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc),
+                ),
+            ]))
             .with_config(|config, _| {
                 config
                     .database

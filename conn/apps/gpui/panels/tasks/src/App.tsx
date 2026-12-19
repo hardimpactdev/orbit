@@ -11,17 +11,16 @@ import {
   saveBoardSettings,
   tasksErrorNotice,
 } from "@/lib/board";
-import { normalizeTaskDetail } from "@/lib/detail";
 import { decodeTaskInsights, insightsShownFor } from "@/lib/insights";
 import {
   type GatewayAnswer,
   failedListReadEffect,
   failedReadEffect,
   publishListRead,
+  readTaskDetail,
   readTaskList,
-  unreachableError,
 } from "@/lib/loading";
-import { decodeTaskAgents, hydrateTaskWorkspaces, mergeTaskDetailAgents } from "@/lib/omega";
+import { hydrateTaskWorkspaces } from "@/lib/omega";
 import { buildTasksTools } from "@/lib/tools";
 import type {
   BoardSettings,
@@ -187,34 +186,14 @@ export function App() {
       if (effect.clearData) setDetail(null);
       if (effect.showError) setDetailError(error);
     };
-    let res: GatewayAnswer;
-    let agentsRes: GatewayAnswer | null = null;
-    try {
-      const [detailAnswer, agentsAnswer] = await Promise.all([
-        gatewayAnswer(activeBridge, `/tasks/${taskId}`),
-        gatewayAnswer(activeBridge, `/tasks/${taskId}/agents`).catch(() => null),
-      ]);
-      res = detailAnswer;
-      agentsRes = agentsAnswer;
-    } catch (err) {
-      if (!stale()) fail(unreachableError(err));
-      return;
-    }
+    // Reads only: opening a task wakes nothing.
+    const result = await readTaskDetail((path) => gatewayAnswer(activeBridge, path), taskId);
     if (stale()) return;
-    if (res.error || !res.body) {
-      fail({ message: res.error ?? "Could not load the task.", status: res.status, code: res.code });
+    if (!result.ok) {
+      fail(result.error);
       return;
     }
-    const decoded = normalizeTaskDetail(res.body);
-    if (!decoded) {
-      fail({ message: `The Orbit Gateway sent an unexpected /tasks/${taskId} response.`, status: res.status, code: null });
-      return;
-    }
-    const agents = agentsRes && !agentsRes.error && agentsRes.body ? decodeTaskAgents(agentsRes.body) : null;
-    const withAgents = agents ? mergeTaskDetailAgents(decoded, agents) : decoded;
-    const [hydrated] = await hydrateTaskWorkspaces([withAgents], (path) => gatewayJson(activeBridge, path));
-    if (stale()) return;
-    setDetail(hydrated ?? withAgents);
+    setDetail(result.detail);
     setDetailError(null);
   }, []);
 

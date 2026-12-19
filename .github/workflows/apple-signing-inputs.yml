@@ -217,12 +217,6 @@ jobs:
         with:
           clean: true
           persist-credentials: false
-          sparse-checkout: |
-            /conn/apps/server/
-            /contracts/gateway-operations/
-            /contracts/github-pr/
-            /conn/apps/gpui/icons/Conn.icns
-          sparse-checkout-cone-mode: false
 
       - name: Isolate self-hosted work and temp directories
         if: runner.environment != 'github-hosted'
@@ -2123,9 +2117,6 @@ jobs:
         with:
           clean: true
           persist-credentials: false
-          sparse-checkout: |
-            /apps/macos/
-          sparse-checkout-cone-mode: false
 
       - name: Isolate self-hosted work and temp directories
         if: runner.environment != 'github-hosted'

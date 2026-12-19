@@ -178,6 +178,11 @@ async fn node_doctor_surfaces_time_and_dns_observations_without_failing_missing_
     assert_eq!(doctor_legacy["data"]["health"], "healthy");
     assert_eq!(doctor_legacy["data"]["time"], Value::Null);
     assert_eq!(doctor_legacy["data"]["dns"], Value::Null);
+    // An older Technician reports no WireGuard or broker observation: unknown, never failing.
+    for signal in ["wireguard", "broker"] {
+        assert_eq!(doctor_legacy["data"][signal]["status"], "unknown");
+        assert_eq!(doctor_legacy["data"][signal]["reason"], "not_reported");
+    }
 
     // Fresh time + dns observations appear identically over HTTP and MCP, and sub-threshold
     // offset jitter does not trigger node.updated change signals.
@@ -210,10 +215,29 @@ async fn node_doctor_surfaces_time_and_dns_observations_without_failing_missing_
         "problems": [],
         "observed_at": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
     });
+    let stamp = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let wireguard = json!({
+        "interface": "orbit",
+        "interface_state": "up",
+        "peers": [{
+            "public_key": "HUBKEY",
+            "last_handshake_at": (now - TimeDelta::seconds(20)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "rx_bytes": 1024,
+            "tx_bytes": 2048
+        }],
+        "observed_at": stamp
+    });
+    // A Technician that leaks credentials into its target never gets them shown.
+    let broker = json!({
+        "state": "disconnected",
+        "target": "nats://node:SUAsekretseed@10.6.0.1:4222/x?token=sekret",
+        "observed_at": stamp
+    });
     let report: NodeState = serde_json::from_value(json!({
         "node": "beast", "observed_at": now, "roles": {}, "tools": {}, "settings": "",
         "role_settings": orbit_proto::RoleSettings::default().digest(),
-        "time": time, "dns": dns, "reboot_required": false
+        "time": time, "dns": dns, "wireguard": wireguard, "broker": broker,
+        "reboot_required": false
     }))
     .unwrap();
     assert!(state.node_states.record(report.clone(), now));
@@ -246,6 +270,21 @@ async fn node_doctor_surfaces_time_and_dns_observations_without_failing_missing_
     assert_eq!(http["data"]["time"]["service"], "chrony");
     assert_eq!(http["data"]["time"]["source_kind"], "fixed");
     assert_eq!(http["data"]["dns"]["resolver"], "systemd-resolved");
+    // A measured broker disconnect is failing, yet the node stays healthy: observations are never drift.
+    assert_eq!(http["data"]["wireguard"]["status"], "ok");
+    assert_eq!(http["data"]["wireguard"]["peers"][0]["rx_bytes"], 1024);
+    assert_eq!(http["data"]["broker"]["status"], "failing");
+    assert_eq!(http["data"]["broker"]["reason"], "disconnected");
+    assert_eq!(http["data"]["broker"]["target"], "nats://10.6.0.1:4222");
+    assert!(!http.to_string().contains("sekret"), "{http}");
+    assert!(
+        http["data"]["drift"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["family"] != "wireguard" && item["family"] != "broker"),
+        "{http}"
+    );
 
     // Stale report returns null for time and dns.
     state
@@ -255,6 +294,13 @@ async fn node_doctor_surfaces_time_and_dns_observations_without_failing_missing_
         api::tests::call(&state, Method::GET, "/api/v1/nodes/beast/doctor", None).await;
     assert_eq!(stale["data"]["time"], Value::Null);
     assert_eq!(stale["data"]["dns"], Value::Null);
+    // A stale report alone never reads as a broker failure: the disconnect it held is now unknown.
+    for signal in ["wireguard", "broker"] {
+        assert_eq!(stale["data"][signal]["status"], "unknown", "{stale}");
+        assert_eq!(stale["data"][signal]["reason"], "no_report", "{stale}");
+    }
+    assert_eq!(stale["data"]["broker"]["state"], Value::Null);
+    assert_eq!(stale["data"]["health"], "healthy");
 }
 
 #[laravel::test(app = crate::app::testing)]

@@ -16,7 +16,7 @@ use crate::{
 mod reactive;
 mod state;
 
-pub(super) use reactive::reconcile_tick;
+pub(super) use reactive::{reconcile_project_soon, reconcile_tick};
 
 const FACTORY: &str = "factory";
 pub(super) const TASKS: &str = "tasks";
