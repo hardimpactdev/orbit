@@ -102,9 +102,11 @@ async fn rounds(task: i64) -> i64 {
         .unwrap_or(0)
 }
 
-/// One event, as a webhook or a reconciliation tick sends it.
+/// One event, as a webhook or a reconciliation tick sends it after reading a conflict.
 async fn event(fake: &Arc<Fake>, task: i64) -> ConflictCheck {
-    conflict::event(fake.host(), task, 7).await.unwrap()
+    conflict::event(fake.host(), task, 7, Some(false))
+        .await
+        .unwrap()
 }
 
 #[laravel::test(app = app)]
@@ -158,4 +160,29 @@ async fn resolve_conflicts_answers_unknown_mergeability_and_checks_nothing_again
     tokio::task::yield_now().await;
     assert_eq!(reads(&queue), 1);
     assert_eq!(rounds(group.id).await, 0);
+}
+
+#[laravel::test(app = app)]
+async fn a_clean_or_unknown_read_costs_no_conflict_read_and_a_running_round_still_answers(
+    _app: Application,
+) {
+    let group = published_for_a_round().await;
+    let fake = fake("awake").await;
+    let queue = github(Vec::new(), live(Some(false), BASE)).await;
+
+    // The caller's own read shows no conflict: no round can start, so GitHub is not read again.
+    for mergeable in [None, Some(true)] {
+        let check = conflict::event(fake.host(), group.id, 7, mergeable).await;
+        assert_eq!(check.unwrap(), ConflictCheck::None);
+    }
+    assert_eq!(reads(&queue), 0);
+
+    assert_eq!(event(&fake, group.id).await, ConflictCheck::Started);
+    assert_eq!(reads(&queue), 1);
+    // The running round answers from its record, whatever the caller read.
+    for mergeable in [None, Some(true)] {
+        let check = conflict::event(fake.host(), group.id, 7, mergeable).await;
+        assert_eq!(check.unwrap(), ConflictCheck::Repairing);
+    }
+    assert_eq!(reads(&queue), 1);
 }

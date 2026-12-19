@@ -667,3 +667,50 @@ async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_c
     })
     .await;
 }
+
+/// Only a conflict the reconciler's own read shows costs Tasks a second read of GitHub: an unknown mergeability reads no
+/// live target or queue entry, and a running round still keeps its pull request out of the queue.
+#[tokio::test]
+async fn only_a_read_conflict_costs_a_conflict_read_and_a_running_round_still_holds() {
+    let github = MockGitHub::default();
+    let app = merge_app_with(Arc::clone(&github), conflict_node_order, None);
+    app.scope(async || {
+        let s = state(&app).await;
+        let (task, _) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
+        assert_eq!(
+            patch_project(&s, json!({"auto_merge": "off"})).await.0,
+            StatusCode::OK
+        );
+        let conflict_reads = |requests: &[String]| {
+            requests
+                .iter()
+                .filter(|line| line.ends_with("/commits/main") || line.as_str() == "POST /graphql")
+                .count()
+        };
+        requests(&github);
+
+        assert_eq!(signed_sync(&s, &github).await["data"]["handled"], "ignored");
+        assert_eq!(conflict_reads(&requests(&github)), 0);
+        assert_eq!(
+            webhook::admission_refusal(&s, task).await,
+            "tasks.pr_merge.auto_merge_off"
+        );
+
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
+        assert_eq!(
+            signed_sync(&s, &github).await["data"]["handled"],
+            "scheduled"
+        );
+        assert_eq!(conflict_reads(&requests(&github)), 2);
+
+        // GitHub recomputes while the round runs: the round still holds the pull request, without a conflict read.
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = Value::Null;
+        assert_eq!(signed_sync(&s, &github).await["data"]["handled"], "ignored");
+        assert_eq!(conflict_reads(&requests(&github)), 0);
+        assert_eq!(
+            webhook::admission_refusal(&s, task).await,
+            "tasks.pr_merge.conflict"
+        );
+    })
+    .await;
+}

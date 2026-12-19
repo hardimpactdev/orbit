@@ -1023,6 +1023,10 @@ mod tests {
     use super::*;
     use crate::web_bridge::{WebBridge, WebBridgeConfig};
 
+    /// Ceiling (not a sleep) for SSE reads in tests: generous enough for heavily parallel
+    /// test runs, while EOF and deadline-expiry assertions still fail fast on real bugs.
+    const SSE_TEST_DEADLINE: Duration = Duration::from_secs(15);
+
     fn bridged() -> HashSet<String> {
         HashSet::from([CAPABILITY_API_SEND.to_owned()])
     }
@@ -1357,7 +1361,7 @@ mod tests {
 
         async fn read_until_contains(stream: &mut TcpStream, accum: &mut String, needle: &str) {
             let mut chunk = [0u8; 4096];
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            let deadline = tokio::time::Instant::now() + SSE_TEST_DEADLINE;
             while !accum.contains(needle) {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 assert!(
@@ -1643,7 +1647,7 @@ mod tests {
         assert!(resp.contains("no_connection"), "body: {resp}");
 
         async fn read_sse_until(stream: &mut TcpStream, buf: &mut String, needle: &str) {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            let deadline = tokio::time::Instant::now() + SSE_TEST_DEADLINE;
             let mut chunk = [0u8; 1024];
             while !buf.contains(needle) {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());

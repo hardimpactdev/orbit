@@ -10,7 +10,7 @@ use tokio::{sync::Mutex as AsyncMutex, time::Instant};
 
 use super::{
     Credentials, GitHubError, Repository, Result,
-    repository::repository_installation,
+    repository::installation_with_slug,
     token::{CACHE_TTL, CachedToken, Token, mint},
 };
 
@@ -27,6 +27,8 @@ pub enum Permission {
     PullRequestsMinimal,
     /// Pull request file contents expansion (`contents: read` + `pull_requests: read`).
     PullRequestContents,
+    /// The Factory merge driver: checks and statuses read, contents and pull requests write.
+    MergeQueue,
 }
 
 impl Permission {
@@ -47,6 +49,14 @@ impl Permission {
                 ("pull_requests".to_owned(), "read".to_owned()),
                 ("contents".to_owned(), "read".to_owned()),
             ]),
+            Self::MergeQueue => [
+                ("checks", "read"),
+                ("contents", "write"),
+                ("pull_requests", "write"),
+                ("statuses", "read"),
+            ]
+            .map(|(name, level)| (name.to_owned(), level.to_owned()))
+            .into(),
         }
     }
 }
@@ -54,6 +64,8 @@ impl Permission {
 struct Installation {
     app_id: i64,
     id: i64,
+    /// The App's slug, when GitHub named it with the installation; `source_token` entries have none.
+    app_slug: Option<String>,
     valid_until: Instant,
     tokens: HashMap<Permission, CachedToken>,
 }
@@ -84,6 +96,30 @@ impl ReadCache {
         repository: &Repository,
         permission: Permission,
     ) -> Result<(String, i64)> {
+        self.entry_token(api, repository, permission)
+            .await
+            .map(|(token, id, _)| (token, id))
+    }
+
+    /// The Factory merge driver's token with the App's slug. Both are reused while the installation's entry lasts, so
+    /// a reconciliation pass mints at most once per repository instead of once per pull request.
+    pub async fn merge_queue_token(
+        &self,
+        api: &str,
+        repository: &Repository,
+    ) -> Result<(String, String)> {
+        let (token, _, slug) = self
+            .entry_token(api, repository, Permission::MergeQueue)
+            .await?;
+        Ok((token, slug.ok_or(GitHubError::Unavailable)?))
+    }
+
+    async fn entry_token(
+        &self,
+        api: &str,
+        repository: &Repository,
+        permission: Permission,
+    ) -> Result<(String, i64, Option<String>)> {
         let slot = self.slot(key(repository));
         let mut entry = slot.lock().await;
         let credentials = Credentials::stored().await?;
@@ -96,22 +132,24 @@ impl ReadCache {
             }
             _ => {
                 *entry = None;
-                let id = repository_installation(api, &credentials, repository).await?;
+                let (id, app_slug) = installation_with_slug(api, &credentials, repository).await?;
                 entry.insert(Installation {
                     app_id: credentials.app_id,
                     id,
+                    app_slug,
                     valid_until: Instant::now() + CACHE_TTL,
                     tokens: HashMap::new(),
                 })
             }
         };
         let installation_id = installation.id;
+        let app_slug = installation.app_slug.clone();
         if let Some(token) = installation
             .tokens
             .get(&permission)
             .filter(|token| token.usable(Instant::now(), Utc::now()))
         {
-            return Ok((token.secret().to_owned(), installation_id));
+            return Ok((token.secret().to_owned(), installation_id, app_slug));
         }
         let jwt = credentials.jwt()?;
         let token = mint(api, repository, &jwt, installation_id, permission.grant())
@@ -121,7 +159,7 @@ impl ReadCache {
             Ok(token) => {
                 let secret = token.secret().to_owned();
                 installation.tokens.insert(permission, token);
-                Ok((secret, installation_id))
+                Ok((secret, installation_id, app_slug))
             }
             Err(error) => {
                 *entry = None;
@@ -158,6 +196,7 @@ impl ReadCache {
             _ => entry.insert(Installation {
                 app_id,
                 id: installation_id,
+                app_slug: None,
                 valid_until: Instant::now() + CACHE_TTL,
                 tokens: HashMap::new(),
             }),

@@ -230,8 +230,10 @@ impl Extension for Tasks {
                 tick: || Box::pin(retries::scheduled()),
             },
             ScheduledWork {
-                // Read every open task pull request, and with `auto_merge` every open pull request, again: a dropped
-                // webhook or a mergeability GitHub computed later is picked up within two minutes.
+                // Read every open task pull request, and with `auto_merge` every open pull request, again. Webhooks
+                // drive every live change; this safety net picks up a dropped webhook, a mergeability GitHub computed
+                // later or a missed `merge_group.destroyed` within ten minutes, so it spends little of the App's
+                // hourly GitHub rate limit.
                 period: pulls::RECONCILE_PERIOD,
                 tick: || Box::pin(PullRequestReactions.reconcile_tick()),
             },

@@ -1862,7 +1862,7 @@ mod tests {
     #[test]
     fn bundled_panels_dir_sits_in_the_app_bundle_resources() {
         let temp = TempDir::new().expect("tempdir");
-        let contents = temp.path().join("Conn GPUI.app/Contents");
+        let contents = temp.path().join("Commander.app/Contents");
         let exe = contents.join("MacOS/conn-app");
         assert_eq!(
             bundled_panels_dir_for_exe(&exe),

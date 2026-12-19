@@ -32,6 +32,7 @@ pub mod fleet;
 pub mod format;
 pub mod gateway;
 pub mod held_session;
+pub mod hub_identity;
 pub mod insights;
 pub mod linked;
 pub mod monogram;

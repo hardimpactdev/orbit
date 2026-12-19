@@ -17,10 +17,7 @@ use crate::{
     AppState,
     access::{self, Caller, Scope},
     api::{ApiError, ApiResult, defined_answer},
-    db::{
-        instances::status,
-        routes::{self as rdb, DomainBinding},
-    },
+    db::routes::{self as rdb, served},
     validation::domain::normalize_domain,
 };
 
@@ -45,22 +42,6 @@ pub(super) fn domain(query: &[(String, String)]) -> ApiResult<String> {
         (Some((_, value)), None) => normalize_domain(value).ok_or_else(invalid),
         _ => Err(invalid()),
     }
-}
-
-/// The Instance a binding serves, when it is the one safe match: an active app Route on its active, placed, web-serving
-/// Instance's own node.
-pub(super) fn served(bindings: &[DomainBinding]) -> Option<i64> {
-    let [binding] = bindings else {
-        return None;
-    };
-    (binding.route_status == "active"
-        && binding.app_route
-        && binding.same_node
-        && binding.instance_status.as_deref() == Some(status::ACTIVE)
-        && binding.serves_web
-        && binding.placed)
-        .then_some(binding.instance_id)
-        .flatten()
 }
 
 pub(super) async fn resolve(
@@ -91,31 +72,7 @@ pub(super) async fn resolve(
 
 #[cfg(test)]
 mod tests {
-    use super::{domain, served};
-    use crate::db::{instances::status, routes::DomainBinding};
-
-    #[test]
-    fn two_bindings_are_ambiguous() {
-        let binding = DomainBinding {
-            route_status: "active".into(),
-            instance_id: Some(7),
-            app_route: true,
-            same_node: true,
-            instance_status: Some(status::ACTIVE.into()),
-            serves_web: true,
-            placed: true,
-        };
-        assert_eq!(served(std::slice::from_ref(&binding)), Some(7));
-        assert_eq!(served(&[binding.clone(), binding.clone()]), None);
-        assert_eq!(served(&[]), None);
-        assert_eq!(
-            served(&[DomainBinding {
-                placed: false,
-                ..binding
-            }]),
-            None
-        );
-    }
+    use super::domain;
 
     #[test]
     fn the_domain_is_required_once_and_must_be_a_host_name() {

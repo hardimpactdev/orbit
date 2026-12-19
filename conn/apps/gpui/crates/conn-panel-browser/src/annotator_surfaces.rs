@@ -820,7 +820,10 @@ struct HitTestServer {
 }
 
 impl HitTestServer {
-    fn start(registry: Arc<Mutex<SurfaceRegistryInner>>) -> io::Result<Self> {
+    fn start(
+        registry: Arc<Mutex<SurfaceRegistryInner>>,
+        read_timeout: Duration,
+    ) -> io::Result<Self> {
         let token = random_token_hex()?;
         let std_listener = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let port = std_listener.local_addr()?.port();
@@ -842,7 +845,12 @@ impl HitTestServer {
                             Ok((stream, _peer)) => {
                                 let expected = Arc::clone(&shared_token);
                                 let registry = Arc::clone(&registry);
-                                tokio::spawn(handle_connection(stream, expected, registry));
+                                tokio::spawn(handle_connection(
+                                    stream,
+                                    expected,
+                                    registry,
+                                    read_timeout,
+                                ));
                             }
                             Err(_) => {
                                 tokio::time::sleep(Duration::from_millis(25)).await;
@@ -878,6 +886,8 @@ struct SurfaceRegistryInner {
     pid: u32,
     surfaces: HashMap<String, RegisteredSurface>,
     server: Option<HitTestServer>,
+    /// Per-read socket deadline for the hit-test server; production uses [`READ_TIMEOUT`].
+    read_timeout: Duration,
     last_manifest: Option<SurfaceManifest>,
     tmp_seq: u64,
     generation: u64,
@@ -958,12 +968,29 @@ impl SurfaceRegistry {
     /// Creates a registry storing its manifest at `<manifest_dir>/<pid>.json`.
     #[must_use]
     pub fn new(manifest_dir: PathBuf, pid: u32) -> Self {
+        Self::with_read_timeout_inner(manifest_dir, pid, READ_TIMEOUT)
+    }
+
+    /// Creates a registry whose hit-test server allows `read_timeout` per socket read, so
+    /// tests under heavy parallel load are not cut off by the 250 ms production deadline.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_read_timeout(
+        manifest_dir: PathBuf,
+        pid: u32,
+        read_timeout: Duration,
+    ) -> Self {
+        Self::with_read_timeout_inner(manifest_dir, pid, read_timeout)
+    }
+
+    fn with_read_timeout_inner(manifest_dir: PathBuf, pid: u32, read_timeout: Duration) -> Self {
         Self {
             inner: Arc::new(Mutex::new(SurfaceRegistryInner {
                 manifest_dir,
                 pid,
                 surfaces: HashMap::new(),
                 server: None,
+                read_timeout,
                 last_manifest: None,
                 tmp_seq: 0,
                 generation: 0,
@@ -1015,7 +1042,7 @@ impl SurfaceRegistry {
         }
 
         if guard.server.is_none() {
-            match HitTestServer::start(Arc::clone(&self.inner)) {
+            match HitTestServer::start(Arc::clone(&self.inner), guard.read_timeout) {
                 Ok(server) => guard.server = Some(server),
                 Err(err) => {
                     log::warn!("annotator surfaces: could not start hit-test server: {err}");
@@ -1281,11 +1308,11 @@ struct ParsedHead {
     body_prefix: Vec<u8>,
 }
 
-async fn read_request_head(stream: &mut TcpStream) -> Option<ParsedHead> {
+async fn read_request_head(stream: &mut TcpStream, read_timeout: Duration) -> Option<ParsedHead> {
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0_u8; 1024];
     let split_pos = loop {
-        let read = tokio::time::timeout(READ_TIMEOUT, stream.read(&mut chunk))
+        let read = tokio::time::timeout(read_timeout, stream.read(&mut chunk))
             .await
             .ok()?
             .ok()?;
@@ -1341,6 +1368,7 @@ async fn read_exact_body(
     stream: &mut TcpStream,
     prefix: Vec<u8>,
     content_length: usize,
+    read_timeout: Duration,
 ) -> Option<Vec<u8>> {
     if content_length > MAX_BODY_BYTES {
         return None;
@@ -1355,7 +1383,7 @@ async fn read_exact_body(
     while body.len() < content_length {
         let remaining = content_length - body.len();
         let to_read = remaining.min(chunk.len());
-        let read = tokio::time::timeout(READ_TIMEOUT, stream.read(&mut chunk[..to_read]))
+        let read = tokio::time::timeout(read_timeout, stream.read(&mut chunk[..to_read]))
             .await
             .ok()?
             .ok()?;
@@ -1402,8 +1430,9 @@ async fn handle_connection(
     mut stream: TcpStream,
     expected_token: Arc<str>,
     registry: Arc<Mutex<SurfaceRegistryInner>>,
+    read_timeout: Duration,
 ) {
-    let Some(head) = read_request_head(&mut stream).await else {
+    let Some(head) = read_request_head(&mut stream, read_timeout).await else {
         return;
     };
 
@@ -1435,7 +1464,14 @@ async fn handle_connection(
                     &json_error_body("Request payload too large"),
                 )
             } else {
-                match read_exact_body(&mut stream, head.body_prefix, head.content_length).await {
+                match read_exact_body(
+                    &mut stream,
+                    head.body_prefix,
+                    head.content_length,
+                    read_timeout,
+                )
+                .await
+                {
                     None => build_http_response(
                         400,
                         "Bad Request",
@@ -2023,7 +2059,13 @@ mod tests {
         let Ok(tmp) = tempfile::tempdir() else {
             panic!("tempdir should create");
         };
-        let registry = SurfaceRegistry::new(tmp.path().to_path_buf(), 51515);
+        // Parallel test load can delay the first read on the shared 2-worker runtime well past
+        // the 250 ms production deadline; this test checks auth and responses, not that limit.
+        let registry = SurfaceRegistry::with_read_timeout(
+            tmp.path().to_path_buf(),
+            51515,
+            Duration::from_secs(10),
+        );
         let state = SurfaceState::web_panel("api".into(), true, Some("SYNTHETIC_SECRET"));
         let raw_url =
             "http://127.0.0.1:5173/api?bridge=local&token=SYNTHETIC_SECRET&page=2#private";

@@ -2462,7 +2462,10 @@ mod tests {
         let closing = old.begin_requests_close().unwrap();
         let new = open();
         conn_ui::RT.block_on(async {
-            let client = reqwest::Client::builder().timeout(Duration::from_secs(2)).build().unwrap();
+            // reqwest's total timeout starts at `send()`, so a test thread stalled under parallel
+            // load must not turn the pending read below into an early timeout error. A ceiling,
+            // not a sleep: the 50 ms check still proves the read waits for the closing page.
+            let client = reqwest::Client::builder().timeout(Duration::from_secs(15)).build().unwrap();
             let read = client.get(format!("{}/api/requests", new.url())).bearer_auth(new.token()).send();
             tokio::pin!(read);
             assert!(tokio::time::timeout(Duration::from_millis(50), &mut read).await.is_err());
