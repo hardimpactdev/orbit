@@ -142,6 +142,12 @@ pub enum HostPanelAction {
         #[serde(default)]
         background: bool,
     },
+    /// Shows Hub Instance `instance_id` in Mission Control's native Fleet view. Navigation only:
+    /// the host never connects to, wakes or changes the Instance.
+    #[serde(rename_all = "camelCase")]
+    OpenFleetInstance {
+        instance_id: i64,
+    },
 }
 
 /// Live host handles wired into [`super::web_bridge::WebBridge`] for bridged panels.
@@ -298,6 +304,12 @@ pub fn validate_host_action(
         HostPanelAction::OpenTab { url, .. } => {
             if !is_http_or_https_url(url) {
                 return Err((400, "Only http:// and https:// URLs may be opened in a tab"));
+            }
+            Ok(())
+        }
+        HostPanelAction::OpenFleetInstance { instance_id } => {
+            if *instance_id <= 0 {
+                return Err((400, "instanceId must be a positive Hub Instance id"));
             }
             Ok(())
         }
@@ -1011,6 +1023,10 @@ mod tests {
     use super::*;
     use crate::web_bridge::{WebBridge, WebBridgeConfig};
 
+    /// Ceiling (not a sleep) for SSE reads in tests: generous enough for heavily parallel
+    /// test runs, while EOF and deadline-expiry assertions still fail fast on real bugs.
+    const SSE_TEST_DEADLINE: Duration = Duration::from_secs(15);
+
     fn bridged() -> HashSet<String> {
         HashSet::from([CAPABILITY_API_SEND.to_owned()])
     }
@@ -1132,6 +1148,7 @@ mod tests {
                 url: "https://example.com".to_owned(),
                 background: true,
             },
+            HostPanelAction::OpenFleetInstance { instance_id: 42 },
         ];
         for action in &valid {
             assert_eq!(validate_host_action(&bridged, action), Ok(()), "{action:?}");
@@ -1177,6 +1194,8 @@ mod tests {
                 agent_label: None,
                 agent_role: None,
             },
+            HostPanelAction::OpenFleetInstance { instance_id: 0 },
+            HostPanelAction::OpenFleetInstance { instance_id: -3 },
         ];
         for action in &refused {
             assert!(
@@ -1298,6 +1317,39 @@ mod tests {
             })
         );
 
+        // openFleetInstance reaches host_action_rx; a non-positive id never does.
+        let resp = raw_http(
+            port,
+            "POST",
+            "/conn/host-action",
+            &token,
+            Some(&good_origin),
+            Some(r#"{"action":"openFleetInstance","instanceId":42}"#),
+        )
+        .await;
+        assert!(
+            resp.starts_with("HTTP/1.1 200"),
+            "open fleet instance: {resp}"
+        );
+        assert_eq!(
+            action_rx.try_recv().ok(),
+            Some(HostPanelAction::OpenFleetInstance { instance_id: 42 })
+        );
+        let resp = raw_http(
+            port,
+            "POST",
+            "/conn/host-action",
+            &token,
+            Some(&good_origin),
+            Some(r#"{"action":"openFleetInstance","instanceId":0}"#),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 400"), "zero instance id: {resp}");
+        assert!(
+            action_rx.try_recv().is_err(),
+            "a refused action is not queued"
+        );
+
         // SSE stream delivers initial status and subsequent Orbit task invalidations.
         let mut sse = TcpStream::connect(("127.0.0.1", port))
             .await
@@ -1309,7 +1361,7 @@ mod tests {
 
         async fn read_until_contains(stream: &mut TcpStream, accum: &mut String, needle: &str) {
             let mut chunk = [0u8; 4096];
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            let deadline = tokio::time::Instant::now() + SSE_TEST_DEADLINE;
             while !accum.contains(needle) {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 assert!(
@@ -1340,6 +1392,116 @@ mod tests {
         );
 
         drop(bridge);
+    }
+
+    #[test]
+    fn open_fleet_instance_wire_shape_takes_a_positive_hub_instance_id() {
+        let action: HostPanelAction =
+            serde_json::from_str(r#"{"action":"openFleetInstance","instanceId":42}"#)
+                .expect("decodes");
+        assert_eq!(
+            action,
+            HostPanelAction::OpenFleetInstance { instance_id: 42 }
+        );
+        assert_eq!(
+            serde_json::to_value(&action).expect("encodes"),
+            serde_json::json!({"action": "openFleetInstance", "instanceId": 42})
+        );
+        assert_eq!(validate_host_action(&bridged(), &action), Ok(()));
+        assert_eq!(
+            validate_host_action(&older_names(), &action),
+            Err((403, "Missing capability: api.send"))
+        );
+
+        // Only a whole-number Hub id decodes: no missing, string, fractional or snake_case id.
+        for raw in [
+            r#"{"action":"openFleetInstance"}"#,
+            r#"{"action":"openFleetInstance","instanceId":"42"}"#,
+            r#"{"action":"openFleetInstance","instanceId":4.5}"#,
+            r#"{"action":"openFleetInstance","instanceId":null}"#,
+            r#"{"action":"openFleetInstance","instance_id":42}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<HostPanelAction>(raw).is_err(),
+                "refused: {raw}"
+            );
+        }
+        for instance_id in [0, -1, i64::MIN] {
+            assert_eq!(
+                validate_host_action(
+                    &bridged(),
+                    &HostPanelAction::OpenFleetInstance { instance_id }
+                ),
+                Err((400, "instanceId must be a positive Hub Instance id")),
+                "{instance_id}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn open_fleet_instance_reaches_the_host_only_from_the_mounted_origin() {
+        let (action_tx, mut action_rx) = mpsc::channel(8);
+        let bridge = WebBridge::start_with_config(WebBridgeConfig {
+            capabilities: bridged(),
+            host_runtime: Some(HostBridgeRuntime {
+                connection: None,
+                orbit_tasks: None,
+                host_action_tx: Some(action_tx),
+            }),
+            ..WebBridgeConfig::default()
+        })
+        .expect("start bridge");
+        let port = bridge.port();
+        let token = bridge.token().to_owned();
+        let good_origin = bridge.url();
+        let body = Some(r#"{"action":"openFleetInstance","instanceId":7}"#);
+
+        let resp = raw_http(
+            port,
+            "POST",
+            "/conn/host-action",
+            &token,
+            Some("http://127.0.0.1:9999"),
+            body,
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "foreign origin: {resp}");
+        let resp = raw_http(
+            port,
+            "POST",
+            "/conn/host-action",
+            "wrong",
+            Some(&good_origin),
+            body,
+        )
+        .await;
+        assert!(!resp.starts_with("HTTP/1.1 200"), "bad token: {resp}");
+        let resp = raw_http(
+            port,
+            "POST",
+            "/conn/host-action",
+            &token,
+            Some(&good_origin),
+            Some(r#"{"action":"openFleetInstance","instanceId":-7}"#),
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 400"), "negative id: {resp}");
+        assert!(action_rx.try_recv().is_err(), "nothing refused is queued");
+
+        let resp = raw_http(
+            port,
+            "POST",
+            "/conn/host-action",
+            &token,
+            Some(&good_origin),
+            body,
+        )
+        .await;
+        assert!(resp.starts_with("HTTP/1.1 200"), "mounted origin: {resp}");
+        assert_eq!(
+            action_rx.try_recv().ok(),
+            Some(HostPanelAction::OpenFleetInstance { instance_id: 7 })
+        );
     }
 
     #[test]
@@ -1485,7 +1647,7 @@ mod tests {
         assert!(resp.contains("no_connection"), "body: {resp}");
 
         async fn read_sse_until(stream: &mut TcpStream, buf: &mut String, needle: &str) {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            let deadline = tokio::time::Instant::now() + SSE_TEST_DEADLINE;
             let mut chunk = [0u8; 1024];
             while !buf.contains(needle) {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());

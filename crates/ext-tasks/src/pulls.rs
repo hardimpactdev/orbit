@@ -1,25 +1,34 @@
-use std::{collections::BTreeSet, sync::Arc};
+//! Tasks' reactions to its pull requests on GitHub (`task/publish-and-merge`): one level-triggered reconciliation of each
+//! task pull request ([`reactive`]), trusted reviewer feedback and red CI rounds ([`red_ci`]), the vetoes and holds it
+//! remembers between reads ([`state`]), the shared repairs of a red base branch ([`repairs`]) and queue admission.
+//!
+//! Every reaction needs only the Tasks extension. Queue admission also needs the Factory's [`TaskMergePolicy`]: the
+//! Project's `auto_merge` and its declared dependency groups.
+
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, OnceLock},
+};
 
 use futures::future::BoxFuture;
 use orbit_extension::{
     GitHubQueueAccess, Host, HostLock, HostResult, OperationFacts, Refusal,
-    task_merge::{LivePullRequest, MergeEvent, TaskMergeQueue, TaskReviews},
+    task_merge::{LivePullRequest, MergeEvent, TaskMergePolicy, TaskMergeQueue, TaskReviews},
 };
 use orbit_proto::instance_check::Commit;
 
-use crate::{
-    dependency,
-    github::{CheckRun, CommitStatus, Error, PullRequest, RepositoryClient},
-    settings,
-};
+use crate::github::{CheckRun, CommitStatus, Error, PullRequest, Refresh, RepositoryClient};
 
 mod reactive;
+mod red_ci;
+mod repairs;
 mod state;
 
-pub(super) use reactive::{reconcile_project_soon, reconcile_tick};
+pub(crate) use red_ci::TrustedReviewers;
 
+/// The extension that owns [`TaskMergePolicy`].
 const FACTORY: &str = "factory";
-pub(super) const TASKS: &str = "tasks";
+pub(super) const TASKS: &str = crate::SLUG;
 
 /// The GitHub account whose own same-repository pull requests to the default branch count as reviewed: Orbit's owner,
 /// `nckrtl`, matched by the stable account ID of the pull request's author, never by a commit email or display name.
@@ -31,14 +40,55 @@ const GITHUB_ACTIONS_APP_ID: u64 = 15_368;
 /// The aggregate job a repository's GitHub Actions CI reports last, when it has one.
 const REQUIRED_CHECKS: &str = "Required checks";
 
-pub(super) struct Queue;
+/// How often [`PullRequestReactions::reconcile_tick`] runs.
+pub(crate) const RECONCILE_PERIOD: std::time::Duration = std::time::Duration::from_secs(600);
 
-impl TaskMergeQueue for Queue {
+/// The Tasks-owned task merge queue: GitHub deliveries, publications and conflict reads of task pull requests, queue
+/// admission, the periodic reconciliation and the shared repairs of a red base branch.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PullRequestReactions;
+
+impl PullRequestReactions {
+    /// Reads every open task publication, and with `auto_merge` every open pull request of the Project, again: a
+    /// dropped webhook or a mergeability GitHub computed later is picked up on the next tick.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal when the Gateway services or the Project list cannot be read.
+    pub async fn reconcile_tick(self) -> HostResult<()> {
+        reactive::reconcile_tick().await
+    }
+
+    /// Ends the shared repairs whose task finished while the Gateway was down or Tasks was off.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal when the shared repairs cannot be read.
+    pub async fn reconcile_repairs(self) -> HostResult<()> {
+        repairs::reconcile().await
+    }
+
+    /// Ends Project `project`'s shared repairs whose task finished, so a later failure of the same check opens a new one.
+    /// When one ended, the task pull requests that waited for it are read again now, in the background, not at the next
+    /// tick.
+    ///
+    /// # Errors
+    ///
+    /// Returns a refusal when the shared repairs cannot be read or updated.
+    pub async fn finish_repairs(self, host: &dyn Host, project: i64) -> HostResult<()> {
+        if repairs::finish(host, project).await? {
+            reactive::reconcile_project_soon(project);
+        }
+        Ok(())
+    }
+}
+
+impl TaskMergeQueue for PullRequestReactions {
     fn github_event(&self, project: i64, event: MergeEvent) -> BoxFuture<'_, HostResult<usize>> {
         Box::pin(async move {
             match event {
                 MergeEvent::Feedback { number, feedback } => {
-                    crate::feedback::handle(project, number, feedback)
+                    red_ci::handle(project, number, feedback)
                         .await
                         .map(usize::from)
                 }
@@ -125,8 +175,9 @@ impl TaskMergeQueue for Queue {
     fn start_dependency_merge(&self, tasks: Vec<i64>) -> BoxFuture<'_, HostResult<OperationFacts>> {
         Box::pin(async move {
             let (host, reviews) = services().await?;
+            admission_enabled(&*host).await?;
             if tasks.len() < 2 || tasks.iter().collect::<BTreeSet<_>>().len() != tasks.len() {
-                return Err(dependency::invalid_group());
+                return Err(invalid_group());
             }
             let locks = tasks
                 .iter()
@@ -153,10 +204,7 @@ pub(super) async fn resolve_services() -> HostResult<(Arc<dyn Host>, Arc<dyn Tas
     let host = laravel::resolve::<dyn Host>()
         .await
         .map_err(service_error)?;
-    let reviews = laravel::resolve::<dyn TaskReviews>()
-        .await
-        .map_err(service_error)?;
-    Ok((host.into(), reviews.into()))
+    Ok((host.into(), Arc::new(crate::merge::Reviews)))
 }
 
 async fn single(
@@ -166,7 +214,12 @@ async fn single(
     number: u64,
 ) -> HostResult<()> {
     let branch = reviews.branch(host, task).await?.ok_or_else(outside_task)?;
-    if dependency::contains(branch.project, task).await? {
+    if !host_policy(host)
+        .await?
+        .dependency_group(branch.project, task)
+        .await?
+        .is_empty()
+    {
         return Err(Refusal::conflict(
             "tasks.pr_merge.dependency_group",
             "This task pull request must merge in its dependency group.",
@@ -187,13 +240,10 @@ async fn ordered(host: &dyn Host, reviews: &dyn TaskReviews, tasks: &[i64]) -> H
             reviews
                 .merge_target(task)
                 .await?
-                .ok_or_else(dependency::invalid_group)?,
+                .ok_or_else(invalid_group)?,
         );
     }
-    let project = targets
-        .first()
-        .ok_or_else(dependency::invalid_group)?
-        .project;
+    let project = targets.first().ok_or_else(invalid_group)?.project;
     let mut numbers = BTreeSet::new();
     if targets.iter().any(|target| {
         target.project != project
@@ -202,9 +252,12 @@ async fn ordered(host: &dyn Host, reviews: &dyn TaskReviews, tasks: &[i64]) -> H
                 .as_ref()
                 .is_some_and(|pr| pr.number == 0 || !numbers.insert(pr.number))
     }) {
-        return Err(dependency::invalid_group());
+        return Err(invalid_group());
     }
-    dependency::register(project, tasks).await?;
+    host_policy(host)
+        .await?
+        .register_dependency_group(project, tasks.to_vec())
+        .await?;
     let repository = repository(host, project).await?;
 
     // A queue admission is not a merge. Each invocation reads GitHub's confirmed prefix and
@@ -235,11 +288,15 @@ async fn ordered(host: &dyn Host, reviews: &dyn TaskReviews, tasks: &[i64]) -> H
     Ok(())
 }
 
+/// One connection to a Project's repository. A reconciliation pass shares it, so clones share the App bot's account ID
+/// once read.
+#[derive(Clone)]
 pub(super) struct Repository {
     pub(super) github: RepositoryClient,
     pub(super) project: i64,
     pub(super) name: String,
     app_slug: String,
+    bot: Arc<OnceLock<u64>>,
 }
 
 async fn repository(host: &dyn Host, project: i64) -> HostResult<Repository> {
@@ -254,13 +311,33 @@ pub(super) async fn connected_repository(host: &dyn Host, project: i64) -> HostR
         app_slug,
         token,
     } = host.github_queue_access(project).await?;
-    let github = RepositoryClient::new(&api, &name, token.expose()).map_err(github_error)?;
+    // The App bot's account is the App's, so a token minted again after a reinstall keeps the bot ID read with this one.
+    let github = RepositoryClient::new(&api, &name, token.expose())
+        .map_err(github_error)?
+        .with_refresh(Refresh::new(move || Box::pin(refreshed_access(project))));
     Ok(Repository {
         github,
         project,
         name,
         app_slug,
+        bot: Arc::default(),
     })
+}
+
+/// The token of fresh merge-queue access, once GitHub refused the cached one.
+async fn refreshed_access(project: i64) -> Option<String> {
+    let host = laravel::resolve::<dyn Host>().await.ok()?;
+    match host.refresh_github_queue_access(project).await {
+        Ok(access) => Some(access.token.expose().to_owned()),
+        Err(error) => {
+            tracing::warn!(
+                project,
+                code = error.code,
+                "Could not mint merge-queue access again after GitHub refused it"
+            );
+            None
+        }
+    }
 }
 
 /// Who opened a pull request, read from its live author only.
@@ -292,16 +369,13 @@ impl Repository {
     pub(super) async fn pull(&self, number: u64) -> HostResult<PullRequest> {
         let pull = self.pull_any(number).await?;
         if self.author(&pull).await? != Author::App {
-            return Err(Refusal::conflict(
-                "tasks.pr_merge.outside_author",
-                "The Orbit GitHub App did not open this pull request.",
-            ));
+            return Err(outside_author());
         }
         Ok(pull)
     }
 
-    /// Classifies the pull request's author. Only an author that looks like the App bot costs a read, to confirm the
-    /// bot's account ID.
+    /// Classifies the pull request's author. Only an author that looks like the App bot costs a read, once per
+    /// connection, to confirm the bot's account ID.
     pub(super) async fn author(&self, pull: &PullRequest) -> HostResult<Author> {
         if pull.user.kind == "User" && pull.user.id == TRUSTED_AUTHOR_ID {
             return Ok(Author::Trusted);
@@ -309,12 +383,17 @@ impl Repository {
         if !self.looks_like_app(pull) {
             return Ok(Author::Other);
         }
-        let bot = self
-            .github
-            .app_bot(&self.app_slug)
-            .await
-            .map_err(github_error)?;
-        Ok(if bot.id == pull.user.id {
+        let bot = if let Some(&bot) = self.bot.get() {
+            bot
+        } else {
+            let bot = self
+                .github
+                .app_bot(&self.app_slug)
+                .await
+                .map_err(github_error)?;
+            *self.bot.get_or_init(|| bot.id)
+        };
+        Ok(if bot == pull.user.id {
             Author::App
         } else {
             Author::Other
@@ -490,27 +569,94 @@ fn green_ci(runs: &[CheckRun], statuses: &[CommitStatus]) -> bool {
         && statuses.iter().all(|status| status.state == "success")
 }
 
+/// Refuses unless the Tasks extension is enabled: every reaction needs it, and nothing else.
 pub(super) async fn enabled(host: &dyn Host) -> HostResult<()> {
-    for extension in [FACTORY, TASKS] {
-        if !host.extension_enabled(extension).await? {
-            return Err(Refusal::conflict(
-                "extension.disabled",
-                format!("The {extension} extension is disabled."),
-            ));
-        }
+    if !host.extension_enabled(TASKS).await? {
+        return Err(disabled(TASKS));
     }
     Ok(())
 }
 
-async fn auto_merge_enabled(host: &dyn Host, project: i64) -> HostResult<()> {
+/// Refuses unless queue admission can run: Tasks and the Factory, which owns `auto_merge`, are both enabled.
+async fn admission_enabled(host: &dyn Host) -> HostResult<()> {
     enabled(host).await?;
-    if !settings::auto_merge(project).await? {
+    if !host.extension_enabled(FACTORY).await? {
+        return Err(disabled(FACTORY));
+    }
+    Ok(())
+}
+
+fn disabled(extension: &str) -> Refusal {
+    Refusal::conflict(
+        "extension.disabled",
+        format!("The {extension} extension is disabled."),
+    )
+}
+
+/// The Factory's merge queue policy. Refused as `extension.disabled` when the Factory is disabled or not installed.
+async fn host_policy(host: &dyn Host) -> HostResult<Arc<dyn TaskMergePolicy>> {
+    admission_enabled(host).await?;
+    laravel::resolve::<dyn TaskMergePolicy>()
+        .await
+        .map(Into::into)
+        .map_err(|_| disabled(FACTORY))
+}
+
+/// Whether Project `project` admits pull requests to the merge queue: never while the Factory is disabled or not
+/// installed.
+pub(super) async fn auto_merge(host: &dyn Host, project: i64) -> HostResult<bool> {
+    match host_policy(host).await {
+        Ok(policy) => policy.auto_merge(project).await,
+        Err(refusal) if refusal.code == "extension.disabled" => Ok(false),
+        Err(refusal) => Err(refusal),
+    }
+}
+
+/// Every Project with `auto_merge` on; none while the Factory is disabled or not installed.
+pub(super) async fn auto_merge_projects(host: &dyn Host) -> HostResult<Vec<i64>> {
+    match host_policy(host).await {
+        Ok(policy) => policy.auto_merge_projects().await,
+        Err(refusal) if refusal.code == "extension.disabled" => Ok(Vec::new()),
+        Err(refusal) => Err(refusal),
+    }
+}
+
+/// The dependency group `task` belongs to, in merge order; none while the Factory is disabled or not installed.
+pub(super) async fn dependency_group(
+    host: &dyn Host,
+    project: i64,
+    task: i64,
+) -> HostResult<Vec<i64>> {
+    match host_policy(host).await {
+        Ok(policy) => policy.dependency_group(project, task).await,
+        Err(refusal) if refusal.code == "extension.disabled" => Ok(Vec::new()),
+        Err(refusal) => Err(refusal),
+    }
+}
+
+async fn auto_merge_enabled(host: &dyn Host, project: i64) -> HostResult<()> {
+    admission_enabled(host).await?;
+    if !auto_merge(host, project).await? {
         return Err(Refusal::conflict(
             "tasks.pr_merge.auto_merge_off",
             "The Project has auto_merge off.",
         ));
     }
     Ok(())
+}
+
+pub(super) fn invalid_group() -> Refusal {
+    Refusal::conflict(
+        "tasks.dependency_merge.invalid_group",
+        "Supply the complete group of distinct tasks from one Project in dependency order.",
+    )
+}
+
+fn outside_author() -> Refusal {
+    Refusal::conflict(
+        "tasks.pr_merge.outside_author",
+        "The Orbit GitHub App did not open this pull request.",
+    )
 }
 
 fn outside_task() -> Refusal {
@@ -520,7 +666,7 @@ fn outside_task() -> Refusal {
     )
 }
 
-pub(super) fn github_error(error: crate::github::Error) -> Refusal {
+pub(super) fn github_error(error: Error) -> Refusal {
     Refusal::new(502, "tasks.pr_merge.github", error.to_string())
 }
 
@@ -583,23 +729,5 @@ mod tests {
             &[required(Some(GITHUB_ACTIONS_APP_ID)), required(Some(42))],
             &[]
         ));
-    }
-
-    #[test]
-    fn workflow_runs_are_read_from_actions_details_urls() {
-        use crate::github::workflow_run;
-        assert_eq!(
-            workflow_run("https://github.com/o/r/actions/runs/123/job/456"),
-            Some(123)
-        );
-        assert_eq!(
-            workflow_run("https://github.com/o/r/actions/runs/123?pr=1"),
-            Some(123)
-        );
-        assert_eq!(workflow_run("https://ci.example/build/123"), None);
-        assert_eq!(
-            workflow_run("https://github.com/o/r/actions/runs/x/job/1"),
-            None
-        );
     }
 }

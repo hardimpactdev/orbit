@@ -111,17 +111,17 @@ impl Layout {
     }
 
     /// Where a live or archived thread's files are, by the engine's directory resolver: a
-    /// bound folder is checked on disk ([`conn_engine::directory::bound_folder`]).
+    /// bound folder is checked on disk ([`conn_engine::directory::bound_folder`]) and needs no
+    /// project row; a worktree or project-root thread takes its project's root from the shell.
     async fn root_of(&self, thread: &Value) -> Result<Option<String>, String> {
         if let Some(folder) = conn_engine::directory::bound_folder(thread).await? {
             return Ok(Some(folder));
         }
-        let root = thread["projectId"]
-            .as_str()
-            .and_then(|project| self.project_root(project));
-        Ok(conn_engine::directory::resolve(thread, root)?
-            .cwd()
-            .map(str::to_owned))
+        let directory = conn_engine::directory::resolve_with(thread, |project| {
+            Ok::<_, std::convert::Infallible>(self.project_root(project))
+        })
+        .unwrap_or_else(|never| match never {})?;
+        Ok(directory.cwd().map(str::to_owned))
     }
 
     fn project_by_root(&self, cwd: &str) -> Option<&Value> {
@@ -134,35 +134,70 @@ impl Layout {
     }
 
     /// The roots `projects.writeFile` may write in: project roots, live threads' worktrees
-    /// with their projects, and live threads' bound folders as stored. A bound folder is
-    /// checked on disk before it counts ([`KnownRoots::resolve`]).
+    /// with their projects, and live threads' bound folders as stored, with or without a
+    /// project row, by the engine's directory resolver. A bound folder is checked on disk
+    /// before it counts ([`KnownRoots::resolve`]). An archived thread's folder or worktree is
+    /// never written: archived threads are not in the live shell.
     fn known_workspaces(&self) -> KnownRoots {
+        use conn_engine::directory::{ThreadDirectory, resolve_with};
+
         let projects = self
             .projects()
             .filter_map(|p| p["workspaceRoot"].as_str().map(str::to_owned))
             .collect();
-        let threads = || self.shell["threads"].as_array().into_iter().flatten();
-        let worktrees = threads()
-            .filter(|t| !conn_engine::directory::is_bound(t))
-            .filter_map(|t| {
-                let worktree = t["worktreePath"].as_str()?;
-                Some((
-                    self.project_root(t["projectId"].as_str()?)?,
-                    worktree.to_owned(),
-                ))
+        let mut worktrees = Vec::new();
+        let mut folders = Vec::new();
+        for thread in self.shell["threads"].as_array().into_iter().flatten() {
+            let directory = resolve_with(thread, |project| {
+                Ok::<_, std::convert::Infallible>(self.project_root(project))
             })
-            .collect();
-        let folders = threads()
-            .filter_map(|t| match conn_engine::directory::resolve(t, None) {
-                Ok(conn_engine::directory::ThreadDirectory::Folder(path)) => Some(path),
-                _ => None,
-            })
-            .collect();
+            .unwrap_or_else(|never| match never {});
+            match directory {
+                Ok(ThreadDirectory::Folder(path)) => folders.push(path),
+                // A managed worktree counts with its project, which `git worktree list`
+                // must name it for.
+                Ok(ThreadDirectory::Worktree(worktree)) => {
+                    if let Some(root) = worktree.project_root {
+                        worktrees.push((root, worktree.worktree_path));
+                    }
+                }
+                Ok(ThreadDirectory::Project(_)) | Err(_) => {}
+            }
+        }
         KnownRoots {
             projects,
             worktrees,
             folders,
         }
+    }
+
+    /// Whether `cwd` is a project-favicon root this server may serve without a project row:
+    /// it resolves into the bound folder of a live or archived thread
+    /// ([`Engine::bound_folders`]) that passes its disk check. A parent of the folder, a
+    /// sibling, or a link that leads out of it is not.
+    async fn bound_favicon_root(engine: Option<&Arc<dyn Engine>>, cwd: &str) -> bool {
+        let Some(engine) = engine else {
+            return false;
+        };
+        let Ok(folders) = engine.bound_folders().await else {
+            return false;
+        };
+        if folders.is_empty() {
+            return false;
+        }
+        let cwd = cwd.trim().to_owned();
+        tokio::task::spawn_blocking(move || {
+            let Ok(real) = std::fs::canonicalize(&cwd) else {
+                return false;
+            };
+            folders.iter().any(|folder| {
+                real.starts_with(folder)
+                    && std::path::Path::new(folder).parent().is_some()
+                    && conn_engine::directory::verify_folder(folder).is_ok()
+            })
+        })
+        .await
+        .unwrap_or(false)
     }
 }
 
@@ -404,11 +439,16 @@ pub(super) fn register(table: &mut MethodTable, deps: &Deps) {
             if let AssetResource::DraftWorkspaceFile(draft) = &resource {
                 context.workspace_root = Some(draft.cwd.clone());
             } else if let AssetResource::ProjectFavicon(favicon) = &resource {
+                // A project row gives its `faviconPath` override. Without one the cwd must be
+                // a verified bound folder, which is served with no override: the override
+                // lookup is optional only once the root is authorized on its own.
                 let layout = Layout::load(e.as_ref()).await;
-                let Some(project) = layout.project_by_root(&favicon.cwd) else {
+                if let Some(project) = layout.project_by_root(&favicon.cwd) {
+                    context.project_favicon_path =
+                        project["faviconPath"].as_str().map(str::to_owned);
+                } else if !Layout::bound_favicon_root(e.as_ref(), &favicon.cwd).await {
                     return Err(fail(assets::context_not_found(&resource)));
-                };
-                context.project_favicon_path = project["faviconPath"].as_str().map(str::to_owned);
+                }
             } else if let Some(thread_id) = resource_thread(&resource).filter(|_| !absolute_media) {
                 let layout = Layout::load(e.as_ref()).await;
                 context.workspace_root = layout

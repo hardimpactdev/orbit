@@ -716,7 +716,9 @@ const RECHECK_MAX_MS: f64 = 24.0 * 60.0 * 60_000.0;
 const RECHECK_IDLE_DIVISOR: f64 = 12.0;
 const RECHECKS_PER_SWEEP: usize = 4;
 
-/// The threads of one branch in one checkout: one lookup serves them all.
+/// The threads of one branch in one checkout: one lookup serves them all. A thread bound to
+/// its own folder (`folderPath`) is its own checkout: threads in two folders never share a
+/// group, even with the same project, branch and files.
 #[derive(Clone, Debug)]
 pub struct BranchGroup {
     pub key: String,
@@ -735,6 +737,17 @@ impl BranchGroup {
     }
     pub fn worktree_path(&self) -> Option<&str> {
         self.first()["worktreePath"].as_str()
+    }
+    /// The stored folder binding as the shell shows it; `Some("")` for a binding of another
+    /// type, which no check accepts.
+    pub fn folder_path(&self) -> Option<&str> {
+        self.first()["folderPath"].as_str()
+    }
+    /// Whether the group's threads are bound to their own folder, valid or not.
+    pub fn is_bound(&self) -> bool {
+        self.first()
+            .get("folderPath")
+            .is_some_and(|value| !value.is_null())
     }
 }
 
@@ -844,7 +857,12 @@ impl BranchSync {
             {
                 continue;
             }
-            let key = json!([t["projectId"], t["worktreePath"], t["branch"]]).to_string();
+            // The folder joins the key only when bound, so legacy keys stay as they were.
+            let key = match t.get("folderPath").filter(|f| !f.is_null()) {
+                Some(folder) => json!([t["projectId"], t["worktreePath"], t["branch"], folder]),
+                None => json!([t["projectId"], t["worktreePath"], t["branch"]]),
+            }
+            .to_string();
             match groups.iter_mut().find(|g| g.key == key) {
                 Some(group) => group.threads.push(t.clone()),
                 None => groups.push(BranchGroup {
@@ -1189,19 +1207,25 @@ pub fn plan_branch(
         if same_pull_request(saved, &branch_pull_request) {
             continue;
         }
+        let mut expected = json!({
+            "workspaceRoot": project.workspace_root,
+            "branch": thread["branch"],
+            "worktreePath": thread["worktreePath"],
+            "linkedPullRequest": thread.get("linkedPullRequest").cloned().unwrap_or(Value::Null),
+            "branchPullRequest": saved,
+        });
+        // A bound thread's write names its folder, so the engine refuses it for a thread
+        // whose binding is not the one this lookup read.
+        if let Some(folder) = thread.get("folderPath").filter(|f| !f.is_null()) {
+            expected["folderPath"] = folder.clone();
+        }
         plan.commands.push(json!({
             "type": "thread.pull-request.sync",
             "commandId": format!("server:thread-pull-request:{thread_id}:{}", uuid()),
             "threadId": thread_id,
             "projectId": project.id,
             "snapshotSequence": snapshot_sequence,
-            "expected": {
-                "workspaceRoot": project.workspace_root,
-                "branch": thread["branch"],
-                "worktreePath": thread["worktreePath"],
-                "linkedPullRequest": thread.get("linkedPullRequest").cloned().unwrap_or(Value::Null),
-                "branchPullRequest": saved,
-            },
+            "expected": expected,
             "branchPullRequest": branch_pull_request,
         }));
     }

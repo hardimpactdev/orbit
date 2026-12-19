@@ -166,7 +166,7 @@ async fn fixup(task: i64, subtask: i64) {
 /// The first conclusive CI result on `task`'s pull request.
 async fn first_ci(task: i64, project: i64, outcome: &str) {
     db::sql(
-        "INSERT INTO factory_first_ci (task_id, project_id, pull_request, head_sha, outcome, recorded_at)
+        "INSERT INTO task_first_ci (task_id, project_id, pull_request, head_sha, outcome, recorded_at)
          VALUES (?1, ?2, 1, 'head', ?3, ?4)",
     )
     .unwrap()
@@ -454,7 +454,7 @@ async fn factory_insights_report_conn_tiles_trends_and_breakdowns(app: Applicati
     .await;
     published(red, 3, at(-50)).await;
     db::sql(
-        "INSERT INTO factory_pull_state (project_id, pull_request, failed_sha, failed_check, failed_at)
+        "INSERT INTO task_pull_state (project_id, pull_request, failed_sha, failed_check, failed_at)
          VALUES (?1, 3, 'head', 'test', ?2)",
     )
     .unwrap()

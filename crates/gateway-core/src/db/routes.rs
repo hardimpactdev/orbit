@@ -200,11 +200,21 @@ pub async fn set_edge_cache_token(
 
 /// Keeps the projections that decode a Route in the same column order.
 macro_rules! select_routes {
-    ($tail:literal) => {
+    ($($tail:tt)+) => {
         concat!(
             "SELECT routes.id, routes.domain, routes.publication, routes.node, routes.instance_id, routes.web_root, routes.upstream, routes.status, routes.created_at, routes.updated_at, routes.mailpit, routes.restricted_proxy, routes.github_webhook, ec.route_id IS NOT NULL, COALESCE(ec.purge_on_deploy, 0), ec.purge_token FROM routes LEFT JOIN route_edge_caches ec ON ec.route_id = routes.id ",
-            $tail
+            $($tail)+
         )
+    };
+}
+
+/// An active standard public custom proxy Route: public, no Instance, an upstream, and no managed ownership (restricted
+/// proxy policy, GitHub webhook or Mailpit). Public ingress serves it in front of the host its upstream names.
+macro_rules! public_proxy {
+    () => {
+        "routes.status = 'active' AND routes.publication = 'public' AND routes.instance_id IS NULL
+         AND routes.upstream IS NOT NULL AND routes.restricted_proxy IS NULL AND routes.github_webhook = 0
+         AND routes.mailpit = 0"
     };
 }
 
@@ -243,9 +253,9 @@ pub async fn public_proxies_to(domains: &[String]) -> Result<Vec<Route>> {
         return Ok(Vec::new());
     }
     let rows = sql(select_routes!(
-        "WHERE routes.status = 'active' AND routes.publication = 'public' AND routes.instance_id IS NULL
-         AND routes.upstream IS NOT NULL AND routes.restricted_proxy IS NULL AND routes.github_webhook = 0
-         ORDER BY routes.id"
+        "WHERE ",
+        public_proxy!(),
+        " ORDER BY routes.id"
     ))?
     .select()
     .await?;
@@ -558,6 +568,8 @@ pub async fn instance_target(id: i64) -> Result<Option<InstanceTarget>> {
 /// What the Route that binds a host name serves, read in one statement so every fact comes from one view of the records.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DomainBinding {
+    /// The Route's ID.
+    pub route_id: i64,
     /// The Route's status.
     pub route_status: String,
     /// The Instance the Route names, when it is an app Route.
@@ -578,7 +590,7 @@ pub struct DomainBinding {
 /// than one.
 pub async fn bindings(domain: &str) -> Result<Vec<DomainBinding>> {
     let rows = sql(
-        "SELECT r.status, r.instance_id,
+        "SELECT r.id, r.status, r.instance_id,
                 r.upstream IS NULL AND r.restricted_proxy IS NULL AND r.mailpit = 0 AND r.github_webhook = 0,
                 i.id IS NOT NULL AND r.node = i.node,
                 i.status, p.type,
@@ -596,20 +608,181 @@ pub async fn bindings(domain: &str) -> Result<Vec<DomainBinding>> {
     .await?;
     rows.iter()
         .map(|r| {
-            let root: Option<String> = r.try_get(7)?;
+            let root: Option<String> = r.try_get(8)?;
             Ok(DomainBinding {
-                route_status: r.try_get(0)?,
-                instance_id: r.try_get(1)?,
-                app_route: r.try_get::<i64>(2)? != 0,
-                same_node: r.try_get::<i64>(3)? != 0,
-                instance_status: r.try_get(4)?,
-                serves_web: r.try_get::<Option<String>>(5)?.is_some_and(|kind| {
+                route_id: r.try_get(0)?,
+                route_status: r.try_get(1)?,
+                instance_id: r.try_get(2)?,
+                app_route: r.try_get::<i64>(3)? != 0,
+                same_node: r.try_get::<i64>(4)? != 0,
+                instance_status: r.try_get(5)?,
+                serves_web: r.try_get::<Option<String>>(6)?.is_some_and(|kind| {
                     crate::operations::instances::serves_web_at(&kind, root.as_deref())
                 }),
-                placed: r.try_get::<i64>(6)? != 0,
+                placed: r.try_get::<i64>(7)? != 0,
             })
         })
         .collect()
+}
+
+impl DomainBinding {
+    /// The Instance this binding serves as a direct managed website: an active app Route on its active, placed,
+    /// web-serving Instance's own node. A sleeping Instance still counts; nothing here wakes it.
+    pub fn served_instance(&self) -> Option<i64> {
+        (self.route_status == "active"
+            && self.app_route
+            && self.same_node
+            && self.instance_status.as_deref() == Some(crate::db::instances::status::ACTIVE)
+            && self.serves_web
+            && self.placed)
+            .then_some(self.instance_id)
+            .flatten()
+    }
+}
+
+/// The Instance a host's bindings serve when they are the one safe match ([`DomainBinding::served_instance`]). More than
+/// one binding is never a match.
+pub fn served(bindings: &[DomainBinding]) -> Option<i64> {
+    match bindings {
+        [binding] => binding.served_instance(),
+        _ => None,
+    }
+}
+
+/// An active standard public custom proxy Route bound to a host, and the host its upstream forwards to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyForward {
+    pub route_id: i64,
+    /// The upstream's host when the upstream is exactly `https://HOST` or `https://HOST:443` with a valid lowercase host
+    /// name; none for any other upstream (plain HTTP, another port, an address, a path or credentials).
+    pub upstream_domain: Option<String>,
+}
+
+/// `host` when it is already a canonical Route host name: lowercase, at least two DNS labels, no wildcard, and not an
+/// IPv4 address. Nothing is trimmed or rewritten, so a string with anything around the host is refused.
+pub fn exact_host_name(host: &str) -> Option<&str> {
+    (crate::validation::domain::normalize_domain(host).as_deref() == Some(host)
+        && host.parse::<std::net::Ipv4Addr>().is_err())
+    .then_some(host)
+}
+
+/// The upstream host of a supported public proxy upstream: the inverse of what [`public_proxies_to`] matches.
+fn https_upstream_host(upstream: &str) -> Option<String> {
+    let rest = upstream.strip_prefix("https://")?;
+    exact_host_name(rest.strip_suffix(":443").unwrap_or(rest)).map(str::to_owned)
+}
+
+/// The active standard public custom proxy Routes bound to exactly `domain`; at most two, so a caller
+/// can refuse more than one. Restricted proxies, GitHub webhook Routes, Mailpit and private proxies never match.
+pub async fn public_proxies_from(domain: &str) -> Result<Vec<ProxyForward>> {
+    sql(concat!(
+        "SELECT routes.id, routes.upstream FROM routes WHERE routes.domain = ?1 AND ",
+        public_proxy!(),
+        " ORDER BY routes.id LIMIT 2"
+    ))?
+    .bind(domain)
+    .select()
+    .await?
+    .iter()
+    .map(|r| {
+        Ok(ProxyForward {
+            route_id: r.try_get(0)?,
+            upstream_domain: r
+                .try_get::<Option<String>>(1)?
+                .as_deref()
+                .and_then(https_upstream_host),
+        })
+    })
+    .collect()
+}
+
+/// Whether a running Route Operation changes one of `route_ids` or moves a Route onto one of `domains`: while it runs,
+/// two states of the records could answer for the host.
+pub async fn changing(route_ids: &[i64], domains: &[&str]) -> Result<bool> {
+    let ids = serde_json::to_string(route_ids).map_err(|e| laravel::Error::msg(e.to_string()))?;
+    let domains = serde_json::to_string(domains).map_err(|e| laravel::Error::msg(e.to_string()))?;
+    Ok(sql(
+        "SELECT EXISTS (SELECT 1 FROM operations WHERE status = 'running' AND kind LIKE 'route.%'
+             AND (json_extract(params, '$.route_id') IN (SELECT value FROM json_each(?1))
+                  OR json_extract(params, '$.domain') IN (SELECT value FROM json_each(?2))))",
+    )?
+    .bind(ids)
+    .bind(domains)
+    .scalar()
+    .await?
+    .unwrap_or(false))
+}
+
+/// How a host reaches the Instance an annotation target names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetRoute {
+    /// The host's own app Route serves the Instance.
+    Direct,
+    /// An active standard public custom proxy forwards the host to one direct app Route of the Instance.
+    PublicProxy,
+}
+
+/// What a host names for an annotation, from the Route records alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnnotationTarget {
+    /// No direct managed website or supported single-hop public proxy serves the host.
+    Unresolved,
+    /// More than one Route could answer for the host, or a running Route change touches the match.
+    Ambiguous,
+    /// The one Instance the host serves.
+    Instance { id: i64, via: TargetRoute },
+}
+
+/// The Instance a host serves for an annotation: its own direct app Route, or one active standard public custom proxy
+/// whose HTTPS upstream is a direct app Route. A proxy whose upstream is another proxy (a chain or a cycle) or anything
+/// but a served direct app Route does not resolve. Never `instances.domain`, a suffix or a name guess, and never more
+/// than one hop. Run it in the caller's transaction so every read sees one state of the records.
+pub async fn annotation_target(domain: &str) -> Result<AnnotationTarget> {
+    let own = bindings(domain).await?;
+    let binding = match own.as_slice() {
+        [] => return Ok(AnnotationTarget::Unresolved),
+        [binding] => binding,
+        _ => return Ok(AnnotationTarget::Ambiguous),
+    };
+    if let Some(id) = binding.served_instance() {
+        return Ok(if changing(&[binding.route_id], &[domain]).await? {
+            AnnotationTarget::Ambiguous
+        } else {
+            AnnotationTarget::Instance {
+                id,
+                via: TargetRoute::Direct,
+            }
+        });
+    }
+    let proxy = match public_proxies_from(domain).await?.as_slice() {
+        [] => return Ok(AnnotationTarget::Unresolved),
+        [proxy] => proxy.clone(),
+        _ => return Ok(AnnotationTarget::Ambiguous),
+    };
+    let Some(upstream) = proxy.upstream_domain else {
+        return Ok(AnnotationTarget::Unresolved);
+    };
+    let next = bindings(&upstream).await?;
+    let hop = match next.as_slice() {
+        [] => return Ok(AnnotationTarget::Unresolved),
+        [hop] => hop,
+        _ => return Ok(AnnotationTarget::Ambiguous),
+    };
+    // Only a direct app Route ends the hop: a proxy upstream (a chain, or a cycle back to `domain`) does not resolve.
+    let Some(id) = hop.served_instance() else {
+        return Ok(AnnotationTarget::Unresolved);
+    };
+    Ok(
+        if changing(&[proxy.route_id, hop.route_id], &[domain, &upstream]).await? {
+            AnnotationTarget::Ambiguous
+        } else {
+            AnnotationTarget::Instance {
+                id,
+                via: TargetRoute::PublicProxy,
+            }
+        },
+    )
 }
 
 /// Every Route that serves the Instance.
@@ -640,6 +813,188 @@ pub async fn delete(id: i64) -> Result<()> {
 mod tests {
     use super::*;
     use crate::db;
+
+    #[test]
+    fn only_one_served_binding_is_a_match() {
+        let binding = DomainBinding {
+            route_id: 1,
+            route_status: "active".into(),
+            instance_id: Some(7),
+            app_route: true,
+            same_node: true,
+            instance_status: Some(crate::db::instances::status::ACTIVE.into()),
+            serves_web: true,
+            placed: true,
+        };
+        assert_eq!(served(std::slice::from_ref(&binding)), Some(7));
+        assert_eq!(served(&[binding.clone(), binding.clone()]), None);
+        assert_eq!(served(&[]), None);
+        assert_eq!(
+            served(&[DomainBinding {
+                placed: false,
+                ..binding
+            }]),
+            None
+        );
+    }
+
+    #[test]
+    fn only_a_plain_https_host_upstream_is_forwarded() {
+        assert_eq!(
+            https_upstream_host("https://app.test").as_deref(),
+            Some("app.test")
+        );
+        assert_eq!(
+            https_upstream_host("https://app.test:443").as_deref(),
+            Some("app.test")
+        );
+        for unsupported in [
+            "http://app.test",
+            "https://app.test:8443",
+            "https://app.test/",
+            "https://app.test/path",
+            "https://user:pass@app.test",
+            "https://APP.test",
+            "https://10.0.0.9",
+            "https://localhost",
+            "https://app.test?x=1",
+            "https://",
+        ] {
+            assert_eq!(https_upstream_host(unsupported), None, "{unsupported}");
+        }
+    }
+
+    async fn route(
+        domain: &str,
+        instance: Option<i64>,
+        publication: &str,
+        upstream: Option<&str>,
+    ) -> i64 {
+        let id = insert(
+            &NewRoute {
+                domain: domain.into(),
+                publication: publication.into(),
+                node: "web".into(),
+                instance_id: instance,
+                web_root: None,
+                upstream: upstream.map(str::to_owned),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        set_status(id, "active", Utc::now()).await.unwrap();
+        id
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn annotation_targets_follow_direct_routes_and_one_public_proxy_hop() {
+        let now = Utc::now();
+        db::insert_node("web", "h", &[], now).await.unwrap();
+        let app = crate::testing::instance_on("web", "site", "laravel-app", "active").await;
+        let direct = route("site.test", Some(app), "private", None).await;
+        let instance = |via| AnnotationTarget::Instance { id: app, via };
+        assert_eq!(
+            annotation_target("site.test").await.unwrap(),
+            instance(TargetRoute::Direct)
+        );
+        route("www.site.test", None, "public", Some("https://site.test")).await;
+        route(
+            "port.site.test",
+            None,
+            "public",
+            Some("https://site.test:443"),
+        )
+        .await;
+        for host in ["www.site.test", "port.site.test"] {
+            assert_eq!(
+                annotation_target(host).await.unwrap(),
+                instance(TargetRoute::PublicProxy),
+                "{host}"
+            );
+        }
+        // A private proxy, an HTTP upstream, a chain and a cycle never resolve.
+        route(
+            "private.site.test",
+            None,
+            "private",
+            Some("https://site.test"),
+        )
+        .await;
+        route("http.site.test", None, "public", Some("http://site.test")).await;
+        route(
+            "chain.site.test",
+            None,
+            "public",
+            Some("https://www.site.test"),
+        )
+        .await;
+        route(
+            "loop.site.test",
+            None,
+            "public",
+            Some("https://loop.site.test"),
+        )
+        .await;
+        let restricted = route(
+            "managed.site.test",
+            None,
+            "public",
+            Some("https://site.test"),
+        )
+        .await;
+        let policy =
+            orbit_proto::ingress::RestrictedProxy::new(vec!["/hooks".into()], "site.test".into());
+        restrict_proxy(restricted, &policy).await.unwrap();
+        let hook = route("hook.site.test", None, "public", Some("https://site.test")).await;
+        mark_github_webhook(hook).await.unwrap();
+        for host in [
+            "private.site.test",
+            "http.site.test",
+            "chain.site.test",
+            "loop.site.test",
+            "managed.site.test",
+            "hook.site.test",
+            "absent.test",
+        ] {
+            assert_eq!(
+                annotation_target(host).await.unwrap(),
+                AnnotationTarget::Unresolved,
+                "{host}"
+            );
+        }
+        // A running change of the direct Route makes both the host and its proxy ambiguous until it ends.
+        let op = db::Operation {
+            id: uuid::Uuid::new_v4(),
+            node: "web".into(),
+            kind: "route.update".into(),
+            input: serde_json::json!({"route_id": direct, "domain": "renamed.test"}),
+            status: db::Status::Running,
+            result: None,
+            error: None,
+            error_code: None,
+            created_at: now,
+            finished_at: None,
+        };
+        db::insert_operation(&op).await.unwrap();
+        for host in ["site.test", "www.site.test"] {
+            assert_eq!(
+                annotation_target(host).await.unwrap(),
+                AnnotationTarget::Ambiguous,
+                "{host}"
+            );
+        }
+        sql("UPDATE operations SET status = 'failed'")
+            .unwrap()
+            .update()
+            .await
+            .unwrap();
+        assert_eq!(
+            annotation_target("www.site.test").await.unwrap(),
+            instance(TargetRoute::PublicProxy)
+        );
+    }
 
     #[laravel::test(app = crate::testing::testing)]
     async fn a_running_update_reserves_its_candidate_domain() {

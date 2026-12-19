@@ -3778,9 +3778,13 @@ class WorkflowTests(unittest.TestCase):
                 zip_name = f"conn-gpui-{version}-macos-arm64-unsigned.zip"
                 plist_obj = {
                     "CFBundleIdentifier": "com.nckrtl.conn",
+                    "CFBundleName": "Conn GPUI" if mutate == "legacy_bundle_name" else "Commander",
+                    "CFBundleDisplayName": "Commander Dev" if mutate == "dev_display_name" else "Commander",
                     "CFBundleShortVersionString": version,
                     "OrbitSourceCommit": sha,
                 }
+                if mutate == "missing_bundle_name":
+                    del plist_obj["CFBundleName"]
                 if pin_status == "pinned" and mutate != "pinned_missing_cef_keys":
                     plist_obj["OrbitCefVersion"] = sample_cef_version
                     plist_obj["OrbitCefArchiveSha256"] = "0" * 64 if mutate == "pinned_wrong_cef_sha" else sample_cef_sha
@@ -3797,24 +3801,28 @@ class WorkflowTests(unittest.TestCase):
                 elif pin_status == "unpinned-bootstrap" and mutate == "unpinned_extra_cef_key":
                     plist_obj["OrbitCefExtra"] = "unexpected"
                 plist_bytes = plistlib.dumps(plist_obj)
+                # Hub emits only `Commander.app`; the legacy root is a rejection fixture.
+                app = "Conn GPUI.app" if mutate == "legacy_app_root" else "Commander.app"
                 buf = io.BytesIO()
                 with zipfile.ZipFile(buf, "w") as zf:
-                    zf.writestr("Conn GPUI.app/Contents/Info.plist", plist_bytes)
-                    zf.writestr("Conn GPUI.app/Contents/MacOS/conn-app", b"app")
-                    zf.writestr("Conn GPUI.app/Contents/MacOS/conn-browser-panel", b"browser")
+                    zf.writestr(f"{app}/Contents/Info.plist", plist_bytes)
+                    zf.writestr(f"{app}/Contents/MacOS/conn-app", b"app")
+                    zf.writestr(f"{app}/Contents/MacOS/conn-browser-panel", b"browser")
                     if mutate != "missing_cef_helper":
-                        zf.writestr("Conn GPUI.app/Contents/MacOS/conn-cef-helper", b"cef-bin")
+                        zf.writestr(f"{app}/Contents/MacOS/conn-cef-helper", b"cef-bin")
                     if mutate != "missing_cef_renderer":
                         zf.writestr(
-                            "Conn GPUI.app/Contents/MacOS/conn-cef-renderer",
+                            f"{app}/Contents/MacOS/conn-cef-renderer",
                             b"cef-different" if mutate == "mismatched_cef_bytes" else b"cef-bin",
                         )
                     if mutate != "missing_helper":
-                        zf.writestr("Conn GPUI.app/Contents/MacOS/conn-database-helper", b"db")
+                        zf.writestr(f"{app}/Contents/MacOS/conn-database-helper", b"db")
                     if mutate == "extra_macos_bin":
-                        zf.writestr("Conn GPUI.app/Contents/MacOS/rogue", b"rogue")
+                        zf.writestr(f"{app}/Contents/MacOS/rogue", b"rogue")
                     if mutate == "codesig":
-                        zf.writestr("Conn GPUI.app/Contents/_CodeSignature/CodeResources", b"sig")
+                        zf.writestr(f"{app}/Contents/_CodeSignature/CodeResources", b"sig")
+                    if mutate == "stray_top_level_entry":
+                        zf.writestr("README.txt", b"stray")
                 zip_bytes = buf.getvalue()
                 (verified / zip_name).write_bytes(zip_bytes)
                 zip_sha = sha256_bytes(zip_bytes)
@@ -3868,6 +3876,11 @@ class WorkflowTests(unittest.TestCase):
             ("unpinned_extra_cef_key", "unpinned-bootstrap"),
             ("unpinned_empty_release_tag", "unpinned-bootstrap"),
             ("unknown_pin_status", "pinned"),
+            ("legacy_app_root", "pinned"),
+            ("stray_top_level_entry", "pinned"),
+            ("legacy_bundle_name", "pinned"),
+            ("dev_display_name", "pinned"),
+            ("missing_bundle_name", "pinned"),
         ):
             with self.subTest(commander_negative=bad):
                 proc, _ = run_commander(bad, pin_status=status)

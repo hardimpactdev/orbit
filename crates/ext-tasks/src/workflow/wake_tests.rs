@@ -1035,7 +1035,8 @@ impl Host for Fake {
         project: i64,
         commit: BoxFuture<'a, HostResult<bool>>,
     ) -> BoxFuture<'a, HostResult<()>> {
-        unreachable!("commit_project_operation")
+        // A task's end asks Tasks to end the Project's finished shared repairs; the fixture records no Operation.
+        Box::pin(async move { commit.await.map(drop) })
     }
 
     fn cancel_operation(&self, id: Uuid) {

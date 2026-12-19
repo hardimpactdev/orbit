@@ -50,18 +50,18 @@ async fn auto_merge_project(s: &TestState) -> i64 {
 }
 
 pub(super) async fn tick() {
-    let factory = crate::extensions::registry().find("factory").unwrap();
-    let [_, _, reconcile] = factory.scheduled_work() else {
-        panic!("Factory schedules pull request reconciliation third");
+    let tasks = crate::extensions::registry().find("tasks").unwrap();
+    let [_, _, reconcile] = tasks.scheduled_work() else {
+        panic!("Tasks schedules pull request reconciliation third");
     };
-    crate::extensions::schedule::tick("factory", reconcile)
+    crate::extensions::schedule::tick("tasks", reconcile)
         .await
         .unwrap();
 }
 
 async fn pull_state(column: &str) -> Option<String> {
     // The query outlives the call; a test may leak it.
-    let query = format!("SELECT {column} FROM factory_pull_state WHERE pull_request = 76").leak();
+    let query = format!("SELECT {column} FROM task_pull_state WHERE pull_request = 76").leak();
     db::sql(query)
         .unwrap()
         .scalar::<Option<String>>()
@@ -73,7 +73,7 @@ async fn pull_state(column: &str) -> Option<String> {
 #[tokio::test]
 async fn a_trusted_authors_own_pull_request_is_queued_on_green_ci_without_a_task() {
     let github = MockGitHub::default();
-    let app = factory_app(Arc::clone(&github));
+    let app = merge_app(Arc::clone(&github));
     app.scope(async || {
         let s = state(&app).await;
         auto_merge_project(&s).await;
@@ -139,7 +139,7 @@ async fn a_trusted_authors_own_pull_request_is_queued_on_green_ci_without_a_task
 #[tokio::test]
 async fn a_github_app_pull_request_without_a_task_needs_a_trusted_approval_of_its_exact_head() {
     let github = MockGitHub::default();
-    let app = factory_app(Arc::clone(&github));
+    let app = merge_app(Arc::clone(&github));
     app.scope(async || {
         let s = state(&app).await;
         auto_merge_project(&s).await;
@@ -172,7 +172,7 @@ async fn a_github_app_pull_request_without_a_task_needs_a_trusted_approval_of_it
 #[tokio::test]
 async fn dequeues_and_red_checks_hold_a_head_until_a_new_commit() {
     let github = MockGitHub::default();
-    let app = factory_app(Arc::clone(&github));
+    let app = merge_app(Arc::clone(&github));
     app.scope(async || {
         let s = state(&app).await;
         auto_merge_project(&s).await;
@@ -220,7 +220,7 @@ async fn dequeues_and_red_checks_hold_a_head_until_a_new_commit() {
         }});
         assert_eq!(handled(&s, "check_run", &red).await, "ignored");
         assert_eq!(pull_state("failed_check").await.as_deref(), Some("lint"));
-        let run: Option<i64> = db::sql("SELECT failed_run_id FROM factory_pull_state WHERE pull_request = 76")
+        let run: Option<i64> = db::sql("SELECT failed_run_id FROM task_pull_state WHERE pull_request = 76")
             .unwrap()
             .scalar()
             .await
@@ -238,7 +238,7 @@ async fn dequeues_and_red_checks_hold_a_head_until_a_new_commit() {
 #[tokio::test]
 async fn statuses_late_failures_and_reopening_keep_the_veto_of_the_live_head() {
     let github = MockGitHub::default();
-    let app = factory_app(Arc::clone(&github));
+    let app = merge_app(Arc::clone(&github));
     app.scope(async || {
         let s = state(&app).await;
         auto_merge_project(&s).await;
@@ -313,7 +313,7 @@ async fn merged_at(task: i64) -> Option<String> {
 async fn the_tick_admits_a_green_task_pull_request_and_ends_a_task_whose_merge_webhook_was_dropped()
 {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), merge_node_order, None);
+    let app = merge_app_with(Arc::clone(&github), merge_node_order, None);
     app.scope(async || {
         let s = state(&app).await;
         let project = auto_merge_project(&s).await;
@@ -386,7 +386,7 @@ async fn the_tick_admits_a_green_task_pull_request_and_ends_a_task_whose_merge_w
 #[tokio::test]
 async fn an_unknown_mergeability_waits_for_the_next_read_and_a_conflict_dequeue_starts_the_round() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), conflict_node_order, None);
+    let app = merge_app_with(Arc::clone(&github), conflict_node_order, None);
     app.scope(async || {
         let s = state(&app).await;
         let (task, _) = conflict_task(&s, &github, Some(SECRET)).await;
@@ -420,6 +420,184 @@ async fn an_unknown_mergeability_waits_for_the_next_read_and_a_conflict_dequeue_
         );
         tick().await;
         assert_eq!(operations("tasks.resolve_conflicts").await.len(), 1);
+    })
+    .await;
+}
+
+/// The tick spends the App's GitHub rate limit sparingly: one token for the pass, one read of the App bot, and on a pull
+/// request whose CI still runs only its own read and its CI, never a conflict read or a second read for admission.
+#[tokio::test]
+async fn a_tick_reads_each_pending_task_pull_request_once_and_mints_and_reads_the_bot_once() {
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        let project = auto_merge_project(&s).await;
+        let mut tasks = Vec::new();
+        for number in [81, 82, 83] {
+            let branch = format!("task-{number}-d3b88a7cb0954fe7adfe94c539c4aec2");
+            let (task, _) = task(project, &branch, SERVING_NODE).await;
+            publication(task, number, PENDING).await;
+            let mut pull = pull_json(number, &branch);
+            pull["head"]["sha"] = json!(PENDING);
+            github.lock().unwrap().pulls.insert(number, pull);
+            tasks.push(task);
+        }
+        requests(&github);
+
+        let per_pull = |number: u64| {
+            [
+                format!("GET /repos/acme/probe-project/pulls/{number}"),
+                format!("GET /repos/acme/probe-project/commits/{PENDING}/check-runs"),
+                format!("GET /repos/acme/probe-project/commits/{PENDING}/status"),
+            ]
+        };
+        let pass = |first: bool| {
+            let mut expected = Vec::new();
+            if first {
+                expected.push("GET /repos/acme/probe-project/installation".to_owned());
+                expected.push("POST /app/installations/5/access_tokens".to_owned());
+            }
+            for (index, number) in [81, 82, 83].into_iter().enumerate() {
+                let mut reads = per_pull(number).to_vec();
+                if index == 0 {
+                    reads.push("GET /users/orbit-acme[bot]".to_owned());
+                }
+                expected.extend(reads);
+            }
+            expected.push("GET /repos/acme/probe-project/pulls".to_owned());
+            expected
+        };
+        tick().await;
+        let mut first = requests(&github);
+        first.sort();
+        let mut expected = pass(true);
+        expected.sort();
+        assert_eq!(first, expected, "the first pass");
+        for &task in &tasks {
+            assert_eq!(
+                admission_refusal(&s, task).await,
+                "tasks.pr_merge.ci_not_green"
+            );
+        }
+        // The next pass reuses the cached token.
+        tick().await;
+        let mut second = requests(&github);
+        second.sort();
+        let mut expected = pass(false);
+        expected.sort();
+        assert_eq!(second, expected, "the second pass");
+
+        // Merge-queue access is cached: asking again mints nothing.
+        let host = app.resolve::<dyn Host>().await;
+        let access = host.github_queue_access(project).await.unwrap();
+        assert_eq!(access.token.expose(), TOKEN);
+        assert_eq!(access.app_slug, "orbit-acme");
+        assert_eq!(access.repository, "acme/probe-project");
+        assert!(requests(&github).is_empty());
+
+        // A passing job reads nothing; a failed one still does, and so does its suite.
+        let job = |conclusion: &str| {
+            json!({"action": "completed", "check_run": {
+                "head_sha": PENDING, "conclusion": conclusion, "pull_requests": [{"number": 81}]
+            }})
+        };
+        for conclusion in ["success", "skipped", "neutral"] {
+            assert_eq!(handled(&s, "check_run", &job(conclusion)).await, "ignored");
+        }
+        assert!(requests(&github).is_empty());
+        handled(&s, "check_run", &job("failure")).await;
+        assert!(!requests(&github).is_empty());
+        let suite = json!({"action": "completed", "check_suite": {
+            "head_sha": PENDING, "conclusion": "success", "pull_requests": [{"number": 81}]
+        }});
+        handled(&s, "check_suite", &suite).await;
+        assert!(!requests(&github).is_empty());
+    })
+    .await;
+}
+
+/// GitHub revokes the cached merge-queue token: Factory mints a new one once, keeps the red check its webhook named
+/// although GitHub already shows the rerun green, and never queues that head. A new token refused again fails the read
+/// after one retry, without a loop.
+#[tokio::test]
+async fn a_refused_merge_queue_token_is_minted_again_once_and_the_named_failure_still_vetoes() {
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        let project = auto_merge_project(&s).await;
+        let branch = "task-76-d3b88a7cb0954fe7adfe94c539c4aec2";
+        let (task, _) = task(project, branch, SERVING_NODE).await;
+        publication(task, 76, HEAD).await;
+        github
+            .lock()
+            .unwrap()
+            .pulls
+            .insert(76, pull_json(76, branch));
+        let host = app.resolve::<dyn Host>().await;
+        assert_eq!(
+            host.github_queue_access(project)
+                .await
+                .unwrap()
+                .token
+                .expose(),
+            TOKEN
+        );
+        github.lock().unwrap().revoked.push(TOKEN);
+        requests(&github);
+        let count =
+            |requests: &[String], line: &str| requests.iter().filter(|l| *l == line).count();
+        let mint = "POST /app/installations/5/access_tokens";
+        let read = "GET /repos/acme/probe-project/pulls/76";
+
+        let red = json!({"action": "completed", "check_run": {
+            "head_sha": HEAD, "conclusion": "failure", "id": 9, "name": "lint",
+            "pull_requests": [{"number": 76}]
+        }});
+        assert_eq!(handled(&s, "check_run", &red).await, "ignored");
+        let delivered = requests(&github);
+        assert_eq!(
+            (count(&delivered, mint), count(&delivered, read)),
+            (1, 2),
+            "{delivered:#?}"
+        );
+        assert_eq!(
+            host.github_queue_access(project)
+                .await
+                .unwrap()
+                .token
+                .expose(),
+            REFRESHED
+        );
+        assert_eq!(pull_state("failed_check").await.as_deref(), Some("lint"));
+        let first: Option<(String, Option<String>)> =
+            db::sql("SELECT outcome, first_check FROM task_first_ci WHERE task_id = ?1")
+                .unwrap()
+                .bind(task)
+                .select_one()
+                .await
+                .unwrap()
+                .map(|row| (row.try_get(0).unwrap(), row.try_get(1).unwrap()));
+        assert_eq!(first, Some(("failed".to_owned(), Some("lint".to_owned()))));
+        assert_eq!(
+            admission_refusal(&s, task).await,
+            "tasks.pr_merge.failed_check"
+        );
+        tick().await;
+        assert_eq!(count(&requests(&github), mint), 0);
+        assert!(github.lock().unwrap().queued.is_empty());
+
+        // The new token refused too: each read is sent again once, then fails.
+        github.lock().unwrap().revoked.push(REFRESHED);
+        tick().await;
+        let refused = requests(&github);
+        assert_eq!(
+            (count(&refused, mint), count(&refused, read)),
+            (2, 2),
+            "{refused:#?}"
+        );
+        assert!(github.lock().unwrap().queued.is_empty());
     })
     .await;
 }

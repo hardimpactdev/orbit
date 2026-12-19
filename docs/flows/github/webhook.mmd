@@ -3,7 +3,8 @@ sequenceDiagram
   %% deviation: new webhook endpoint (`POST /api/v1/github/webhook`) guarded by `X-Hub-Signature-256` instead of `github:app:sync`; reuses the same GitHub installation sync on installation events
   %% command: github:webhook
   %% kind: github.webhook
-  %% not built yet: with `factory` folded into `tasks`, task pull request events go to the tasks extension of each Project that uses the App for that repository, not to Factory's task merge queue; red check conclusions (`failure`, `timed_out`, `cancelled`) and `pull_request` `closed` without a merge are passed on too
+  %% not built yet: passing on a `pull_request` `closed` without a merge
+  %% internal: task pull request events go to the tasks extension's merge queue (`TaskMergeQueue`, `crates/ext-tasks/src/pulls.rs`), the only consumer of each delivery, for each Project that uses the App for that repository, whether or not the `factory` extension is on
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue
@@ -71,6 +72,7 @@ sequenceDiagram
       Note over GW: Match the event to Orbit work<br/>task PRs · automatic deploys · Gateway release
       %%> Task pull requests:
       %%> - `check_suite` and `check_run` (`completed`), `status` (`success`, `failure`, or `error`), `pull_request` (`opened`, `reopened`, `ready_for_review`, `synchronize`, `dequeued` with its reason, or `closed` when merged), and `merge_group` (`checks_requested`, or `destroyed` with its reason) go to the merge queue of each Project that uses the App for that repository; each only starts the reconciliation of the pull requests it concerns, which reads them live (see `task/publish-and-merge`)
+      %%> - a green `check_run` (`success`, `neutral`, or `skipped`) does not: its suite's `check_suite` delivery reads the head once, not once per job
       %%> - a red `check_run` or `status` names its check, which is recorded at once as its head's first failure, so a rerun turned green before the read cannot hide it
       %%> - `pull_request_review` (`submitted` with `changes_requested`) and a `pull_request_review_comment` or `issue_comment` that starts with `/fix` followed by a request can start a fix-up
       %%> Conflict rounds:
