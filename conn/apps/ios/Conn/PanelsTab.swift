@@ -31,12 +31,15 @@ final class PanelsModel {
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private let loader: (@Sendable () async throws -> FfiOrbitBoundProfile?)?
     @ObservationIgnored private let sender: PanelBridgeSend?
+    @ObservationIgnored private let hostActionAuthorizer: PanelHostActionAuthorize?
     private static let projectKey = "panels.projectContext"
 
     /// Tests pass a profile loader and a bridge in place of Orbit.
-    init(loader: (@Sendable () async throws -> FfiOrbitBoundProfile?)? = nil, send: PanelBridgeSend? = nil) {
+    init(loader: (@Sendable () async throws -> FfiOrbitBoundProfile?)? = nil, send: PanelBridgeSend? = nil,
+         authorizeHostAction: PanelHostActionAuthorize? = nil) {
         self.loader = loader
         self.sender = send
+        self.hostActionAuthorizer = authorizeHostAction
         projectContext = (UserDefaults.standard.object(forKey: Self.projectKey) as? NSNumber)?.int64Value
     }
 
@@ -112,6 +115,17 @@ final class PanelsModel {
         return { request in
             guard let orbit else { throw FfiPanelBridgeError.Unavailable }
             return try await orbit.panelBridgeSend(request: request)
+        }
+    }
+
+    /// What authorizes a panel page's host actions (`openTaskAgent`): Rust binds each to the
+    /// registration, profile, bridge grant, route and origin, as it binds a request.
+    var authorizeHostAction: PanelHostActionAuthorize {
+        if let hostActionAuthorizer { return hostActionAuthorizer }
+        let orbit = orbitCore()
+        return { request in
+            guard let orbit else { throw FfiPanelBridgeError.Unavailable }
+            try await orbit.panelBridgeAuthorizeHostAction(request: request)
         }
     }
 
@@ -240,12 +254,15 @@ struct PanelProjectMenu: View {
 ///
 /// A pull request panel may hand its code to the native review (`openPullRequestCode`). The
 /// native view is pushed above this one: the web view, its document and its scroll position stay
-/// as they were, so Back returns to the same place in the panel.
+/// as they were, so Back returns to the same place in the panel. A Tasks panel's authorized
+/// `openTaskAgent` goes to `onTaskAgent`, which pushes the agent's thread the same way.
 struct PanelHostView: View {
     let panelId: String
     @Bindable var model: PanelsModel
     /// The workspace's store; a handoff opens on it or a linked environment it already holds.
     var store: CoreStore?
+    /// Opens an authorized task agent's native thread above this panel; `nil` refuses them.
+    var onTaskAgent: (@MainActor (TaskAgentHandoff) -> Void)?
     @State private var codeHandoff: PullRequestCodeHandoff?
     @Environment(\.connTheme) private var theme
     @State private var loadState: PanelLoadState = .loading
@@ -259,7 +276,9 @@ struct PanelHostView: View {
                         panel: panel, profileId: profileId, send: model.send, reloadToken: reloadToken,
                         onState: { state in Task { @MainActor in loadState = state } },
                         onRegistrationInvalid: { Task { await model.refresh() } },
-                        onPullRequestCode: store == nil ? nil : { @MainActor handoff in codeHandoff = handoff }
+                        onPullRequestCode: store == nil ? nil : { @MainActor handoff in codeHandoff = handoff },
+                        authorizeHostAction: model.authorizeHostAction,
+                        onTaskAgent: onTaskAgent
                     )
                     .ignoresSafeArea(edges: .bottom)
                     overlay

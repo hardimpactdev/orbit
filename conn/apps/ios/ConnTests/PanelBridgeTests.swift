@@ -15,10 +15,12 @@ final class PanelBridgeTests: XCTestCase {
     private var server: PanelTestServer!
     private var plain: PanelTestServer!
     private var recorder: PanelBridgeRecorder!
+    private var actions: PanelHostActionRecorder!
     private var host: PanelWebHost!
 
     override func setUp() async throws {
         recorder = PanelBridgeRecorder()
+        actions = PanelHostActionRecorder()
         plain = try await PanelTestServer(identity: nil) { path, _ in
             .init(body: "<!doctype html><title>plain \(path)</title>")
         }
@@ -26,12 +28,13 @@ final class PanelBridgeTests: XCTestCase {
         server = try await PanelTestServer(identity: "panel-test-leaf") { path, port in
             Self.route(path, port: port, plainPort: plainPort)
         }
-        host = PanelWebHost(send: recorder.send)
+        host = PanelWebHost(send: recorder.send, authorizeHostAction: actions.authorize)
     }
 
     override func tearDown() async throws {
         host?.teardown()
         recorder?.release()
+        actions?.release()
         server?.stop()
         plain?.stop()
         host = nil
@@ -439,7 +442,230 @@ final class PanelBridgeTests: XCTestCase {
         XCTAssertTrue(recorder.requests.isEmpty)
     }
 
+    // MARK: openTaskAgent host action
+
+    /// The Tasks panel's `openTaskAgent`, in the `hostAction` envelope the panel sends on iPhone.
+    nonisolated static func taskAgentMessage(_ overrides: [String: Any] = [:]) -> [String: Any] {
+        var action: [String: Any] = [
+            "action": "openTaskAgent", "environmentId": "env-01J.task:624", "threadId": "thread_9f2c-1",
+            "taskId": 624, "agentLabel": "Implementer",
+        ]
+        for (key, value) in overrides { action[key] = value }
+        return ["hostAction": action]
+    }
+
+    private func errorCode(_ reply: [String: Any]) -> String? {
+        (reply["error"] as? [String: Any])?["code"] as? String
+    }
+
+    /// `"ok"` or the refusal's code: a host action's reply as a `Sendable` value.
+    nonisolated private static func outcome(_ reply: [String: Any]) -> String {
+        reply["ok"] as? Bool == true ? "ok" : ((reply["error"] as? [String: Any])?["code"] as? String ?? "unreadable")
+    }
+
+    func testTaskAgentFromTheGrantedDocumentOpensTheExactThreadAndRevealsNothing() async throws {
+        try await loadApp()
+        var opened: [TaskAgentHandoff] = []
+        host.bridge.onTaskAgent = { opened.append($0) }
+        let answer = try await post(Self.taskAgentMessage())
+        XCTAssertEqual(answer["ok"] as? Bool, true, "\(answer)")
+        let reply = try XCTUnwrap(answer["reply"] as? [String: Any])
+        XCTAssertEqual(reply as NSDictionary, ["ok": true] as NSDictionary, "the page learns only that Conn opened it")
+        XCTAssertTrue(recorder.requests.isEmpty, "a host action never goes through Rust's fetch relay")
+
+        let request = try XCTUnwrap(actions.requests.first)
+        XCTAssertEqual(actions.requests.count, 1)
+        XCTAssertEqual(request.registrationId, "tasks")
+        XCTAssertEqual(request.profileId, 7)
+        XCTAssertEqual(request.route, panel().url)
+        XCTAssertEqual(request.committedOrigin, origin)
+        XCTAssertEqual(request.action, .openTaskAgent(
+            environmentId: "env-01J.task:624", threadId: "thread_9f2c-1", taskId: 624, agentLabel: "Implementer"
+        ))
+        XCTAssertEqual(opened, [TaskAgentHandoff(
+            environmentId: "env-01J.task:624", threadId: "thread_9f2c-1", taskId: 624, agentLabel: "Implementer"
+        )])
+        // The panel keeps its document beneath the native thread.
+        XCTAssertEqual(host.bridge.committedOrigin, origin)
+        XCTAssertEqual(host.webView.url?.absoluteString, panel().url)
+
+        let refused = try await post(Self.taskAgentMessage(["threadId": "../t"]))
+        XCTAssertEqual(refused["ok"] as? Bool, true, "a refusal is an answer, not a rejected promise")
+        let refusal = try XCTUnwrap(refused["reply"] as? [String: Any])
+        XCTAssertEqual(refusal["ok"] as? Bool, false)
+        XCTAssertEqual(errorCode(refusal), "invalid_request")
+        XCTAssertEqual(opened.count, 1)
+        XCTAssertEqual(actions.requests.count, 1, "an invalid ID never reaches Rust")
+    }
+
+    func testTaskAgentAfterNavigationIsRefusedAndNavigatesNowhere() async throws {
+        try await loadApp()
+        var opened = 0
+        host.bridge.onTaskAgent = { _ in opened += 1 }
+        try await navigateMainFrame(to: "/other")
+        try await waitUntil("the main frame to commit /other") { host.webView.url?.path() == "/other" && host.state == .loaded }
+        let answer = try await post(Self.taskAgentMessage())
+        let reply = try XCTUnwrap(answer["reply"] as? [String: Any], "\(answer)")
+        XCTAssertEqual(reply["ok"] as? Bool, false)
+        XCTAssertEqual(errorCode(reply), "not_committed")
+        XCTAssertEqual(opened, 0)
+        XCTAssertTrue(actions.requests.isEmpty)
+    }
+
+    func testTaskAgentChecksGrantGenerationAndRustAuthorization() async throws {
+        let bridge = PanelBridge(send: recorder.send, authorizeHostAction: actions.authorize)
+        let route = URL(string: panel().url)!
+        bridge.attach(panel: panel(), profileId: 7)
+        bridge.documentCommitted(url: route)
+        let registration = try XCTUnwrap(bridge.registration)
+        func code(_ reply: [String: Any]) -> String? { errorCode(reply) }
+
+        var reply = await bridge.hostAction(Self.taskAgentMessage(), registration: registration)
+        XCTAssertEqual(code(reply), "unsupported", "a host that opens no thread refuses every action")
+        XCTAssertTrue(actions.requests.isEmpty)
+
+        var opened: [TaskAgentHandoff] = []
+        bridge.onTaskAgent = { opened.append($0) }
+        reply = await bridge.hostAction(Self.taskAgentMessage(), registration: registration)
+        XCTAssertEqual(reply["ok"] as? Bool, true)
+        XCTAssertEqual(opened.map(\.threadId), ["thread_9f2c-1"])
+
+        // A bridge without Rust's authorizer opens nothing.
+        let unauthorized = PanelBridge(send: recorder.send)
+        unauthorized.attach(panel: panel(), profileId: 7)
+        unauthorized.documentCommitted(url: route)
+        unauthorized.onTaskAgent = { opened.append($0) }
+        reply = await unauthorized.hostAction(Self.taskAgentMessage(), registration: try XCTUnwrap(unauthorized.registration))
+        XCTAssertEqual(code(reply), "unsupported")
+
+        // Payload checks come before Rust.
+        reply = await bridge.hostAction(Self.taskAgentMessage(["action": "openTab"]), registration: registration)
+        XCTAssertEqual(code(reply), "unsupported_action")
+        reply = await bridge.hostAction(Self.taskAgentMessage(["token": "x"]), registration: registration)
+        XCTAssertEqual(code(reply), "invalid_request")
+        XCTAssertEqual(actions.requests.count, 1)
+
+        // Rust refuses the binding (an ungranted registration, a moved route, a foreign origin).
+        actions.fail(with: .BindingRefused(message: "This panel's registration does not enable the Conn bridge."))
+        reply = await bridge.hostAction(Self.taskAgentMessage(), registration: registration)
+        XCTAssertEqual(code(reply), "binding_refused")
+        XCTAssertEqual((reply["error"] as? [String: Any])?["message"] as? String,
+                       "This panel's registration does not enable the Conn bridge.")
+        XCTAssertEqual(bridge.committedOrigin, origin, "a binding refusal keeps the grant")
+
+        // An unregistered panel or a changed profile revokes the grant and reads the panels again.
+        var invalidated = 0
+        bridge.onRegistrationInvalid = { invalidated += 1 }
+        actions.fail(with: .NotRegistered)
+        reply = await bridge.hostAction(Self.taskAgentMessage(), registration: registration)
+        XCTAssertEqual(code(reply), "not_registered")
+        XCTAssertEqual(invalidated, 1)
+        XCTAssertNil(bridge.committedOrigin)
+        reply = await bridge.hostAction(Self.taskAgentMessage(), registration: registration)
+        XCTAssertEqual(code(reply), "revoked", "a revoked document's action never reaches Rust")
+        XCTAssertEqual(opened.count, 1)
+
+        // A revocation while Rust authorizes drops the action: no navigation.
+        actions.fail(with: nil)
+        bridge.documentCommitted(url: route)
+        actions.hold(true)
+        let before = actions.requests.count
+        let pending = Task { @MainActor in
+            Self.outcome(await bridge.hostAction(Self.taskAgentMessage(), registration: registration))
+        }
+        try await waitUntil("the action to reach Rust") { actions.requests.count == before + 1 }
+        bridge.revoke()
+        actions.release()
+        let dropped = await pending.value
+        XCTAssertEqual(dropped, "revoked")
+        XCTAssertEqual(bridge.droppedReplies, 1)
+        XCTAssertEqual(opened.count, 1)
+
+        // A registration change, too.
+        bridge.documentCommitted(url: route)
+        let other = PanelBridge.Registration(panel: panel("/v2"), profileId: 7, origin: origin)
+        reply = await bridge.hostAction(Self.taskAgentMessage(), registration: other)
+        XCTAssertEqual(code(reply), "revoked")
+
+        // Host actions count toward the in-flight cap.
+        actions.hold(true)
+        let start = actions.requests.count
+        var held: [Task<String, Never>] = []
+        for _ in 0..<PanelBridge.maxPending {
+            held.append(Task { @MainActor in
+                Self.outcome(await bridge.hostAction(Self.taskAgentMessage(), registration: registration))
+            })
+        }
+        try await waitUntil("eight actions in flight") { actions.requests.count == start + PanelBridge.maxPending }
+        reply = await bridge.hostAction(Self.taskAgentMessage(), registration: registration)
+        XCTAssertEqual(code(reply), "busy")
+        actions.hold(false)
+        actions.release()
+        for task in held {
+            let outcome = await task.value
+            XCTAssertEqual(outcome, "ok")
+        }
+        XCTAssertEqual(opened.count, 1 + PanelBridge.maxPending)
+        XCTAssertTrue(recorder.requests.isEmpty, "no host action used the fetch relay")
+    }
+
+    func testTaskAgentParsingIsNarrowAndTyped() throws {
+        XCTAssertTrue(TaskAgentHandoff.isHostAction(Self.taskAgentMessage()))
+        XCTAssertFalse(TaskAgentHandoff.isHostAction(["method": "GET", "url": "/x"]))
+        XCTAssertFalse(TaskAgentHandoff.isHostAction(Self.handoffMessage()))
+        let full = try TaskAgentHandoff.parse(Self.taskAgentMessage())
+        XCTAssertEqual(full, TaskAgentHandoff(environmentId: "env-01J.task:624", threadId: "thread_9f2c-1", taskId: 624, agentLabel: "Implementer"))
+        let bare = try TaskAgentHandoff.parse(["hostAction": ["action": "openTaskAgent", "environmentId": "e", "threadId": "t", "taskId": NSNull()]])
+        XCTAssertEqual(bare, TaskAgentHandoff(environmentId: "e", threadId: "t", taskId: nil, agentLabel: nil))
+
+        let long = String(repeating: "a", count: TaskAgentHandoff.maxIdBytes + 1)
+        let invalid: [(String, Any)] = [
+            ("text", "openTaskAgent"),
+            ("not an object", ["hostAction": "openTaskAgent"]),
+            ("extra envelope key", Self.taskAgentMessage().merging(["method": "GET"]) { a, _ in a }),
+            ("extra key", Self.taskAgentMessage(["token": "x"])),
+            ("missing environment", ["hostAction": ["action": "openTaskAgent", "threadId": "t"]]),
+            ("missing thread", ["hostAction": ["action": "openTaskAgent", "environmentId": "e"]]),
+            ("empty", Self.taskAgentMessage(["threadId": ""])),
+            ("padded", Self.taskAgentMessage(["environmentId": " env"])),
+            ("path", Self.taskAgentMessage(["threadId": "../t"])),
+            ("url", Self.taskAgentMessage(["environmentId": "https://evil.test"])),
+            ("query", Self.taskAgentMessage(["threadId": "t?token=x"])),
+            ("long", Self.taskAgentMessage(["threadId": long])),
+            ("unicode", Self.taskAgentMessage(["threadId": "t\u{2011}1"])),
+            ("number id", Self.taskAgentMessage(["threadId": 7])),
+            ("zero task", Self.taskAgentMessage(["taskId": 0])),
+            ("fractional task", Self.taskAgentMessage(["taskId": 1.5])),
+            ("bool task", Self.taskAgentMessage(["taskId": true])),
+            ("string task", Self.taskAgentMessage(["taskId": "624"])),
+            ("blank label", Self.taskAgentMessage(["agentLabel": "  "])),
+            ("long label", Self.taskAgentMessage(["agentLabel": String(repeating: "x", count: TaskAgentHandoff.maxLabelCharacters + 1)])),
+        ]
+        for (name, message) in invalid {
+            XCTAssertThrowsError(try TaskAgentHandoff.parse(message), name) { error in
+                XCTAssertEqual((error as? TaskAgentHandoff.Invalid)?.code, "invalid_request", name)
+            }
+        }
+        XCTAssertThrowsError(try TaskAgentHandoff.parse(Self.taskAgentMessage(["action": "openTab"]))) { error in
+            XCTAssertEqual((error as? TaskAgentHandoff.Invalid)?.code, "unsupported_action")
+        }
+    }
+
     // MARK: conn-ffi wiring
+
+    func testConnFFIRefusesAnInvalidHostActionBeforeReadingTheProfile() async throws {
+        let orbit = try OrbitCore(gatewayUrl: "https://127.0.0.1:9")
+        let request = FfiPanelHostActionRequest(
+            registrationId: "tasks", profileId: 7, route: panel().url, committedOrigin: origin,
+            action: .openTaskAgent(environmentId: "env-1", threadId: "../t", taskId: nil, agentLabel: nil)
+        )
+        do {
+            try await orbit.panelBridgeAuthorizeHostAction(request: request)
+            XCTFail("an invalid thread ID was authorized")
+        } catch let FfiPanelBridgeError.InvalidRequest(message) {
+            XCTAssertFalse(message.isEmpty)
+        }
+    }
 
     func testConnFFIBridgeRefusesAnOutOfBoundsRequestBeforeSending() async throws {
         let orbit = try OrbitCore(gatewayUrl: "https://127.0.0.1:9")

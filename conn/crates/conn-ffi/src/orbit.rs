@@ -10,8 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::orbit_panels::{
-    FfiOrbitPanel, FfiPanelBridgeError, FfiPanelBridgeRequest, FfiPanelBridgeResponse, PanelBridge,
-    bind_panel, check_request_bounds, mobile_panels,
+    FfiOrbitPanel, FfiPanelBridgeError, FfiPanelBridgeRequest, FfiPanelBridgeResponse,
+    FfiPanelHostActionRequest, PanelBridge, bind_panel, bind_registration, check_host_action,
+    check_request_bounds, mobile_panels,
 };
 use conn_orbit::board::{BoardLane, task_card_detail, tasks_board_lanes};
 use conn_orbit::detail::{
@@ -2723,6 +2724,50 @@ impl OrbitCore {
                     .map_err(|_| FfiPanelBridgeError::Unavailable)?;
                 bind_panel(&settings, &request)?;
                 bridge.relay(request).await
+            })
+            .await
+            .map_err(|_| FfiPanelBridgeError::Closed)?
+    }
+
+    /// Authorizes one host action (such as `openTaskAgent`) for an Orbit panel page.
+    ///
+    /// The action's IDs are checked first, then the page is bound exactly as
+    /// [`Self::panel_bridge_send`] binds a request: the profile bound to this device now must be
+    /// `profile_id`, and that profile must register `registration_id` for mobile with the bridge
+    /// grant, the selected `route` and the committed origin. Nothing is sent and nothing wakes
+    /// or connects an environment; the iPhone host acts on the action only after `Ok`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`FfiPanelBridgeError`] for an invalid action, a changed profile, a panel that
+    /// is not registered for mobile, or a binding the guard refuses.
+    pub async fn panel_bridge_authorize_host_action(
+        &self,
+        request: FfiPanelHostActionRequest,
+    ) -> Result<(), FfiPanelBridgeError> {
+        check_host_action(&request)?;
+        let client = self.profile_client();
+        let feed = Arc::clone(&self.profile_channels);
+        self.runtime_handle
+            .spawn(async move {
+                let me = feed
+                    .read_me(&client)
+                    .await
+                    .map_err(|_| FfiPanelBridgeError::Unavailable)?;
+                let profile = me.profile.ok_or(FfiPanelBridgeError::ProfileChanged)?;
+                if profile.id != request.profile_id {
+                    return Err(FfiPanelBridgeError::ProfileChanged);
+                }
+                let settings = client
+                    .settings(profile.id)
+                    .await
+                    .map_err(|_| FfiPanelBridgeError::Unavailable)?;
+                bind_registration(
+                    &settings,
+                    &request.registration_id,
+                    &request.route,
+                    &request.committed_origin,
+                )
             })
             .await
             .map_err(|_| FfiPanelBridgeError::Closed)?

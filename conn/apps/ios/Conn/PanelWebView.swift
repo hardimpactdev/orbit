@@ -67,8 +67,8 @@ final class PanelWebHost: NSObject, WKNavigationDelegate, WKUIDelegate {
     var onState: ((PanelLoadState) -> Void)?
     private var committed = false
 
-    init(send: @escaping PanelBridgeSend) {
-        bridge = PanelBridge(send: send)
+    init(send: @escaping PanelBridgeSend, authorizeHostAction: PanelHostActionAuthorize? = nil) {
+        bridge = PanelBridge(send: send, authorizeHostAction: authorizeHostAction)
         let configuration = WKWebViewConfiguration()
         configuration.websiteDataStore = .nonPersistent()
         configuration.preferences.javaScriptCanOpenWindowsAutomatically = false
@@ -119,6 +119,7 @@ final class PanelWebHost: NSObject, WKNavigationDelegate, WKUIDelegate {
         bridge.detach()
         bridge.onRegistrationInvalid = nil
         bridge.onPullRequestCode = nil
+        bridge.onTaskAgent = nil
         webView.configuration.userContentController.removeScriptMessageHandler(forName: PanelBridge.handlerName, contentWorld: .page)
         webView.stopLoading()
         webView.navigationDelegate = nil
@@ -280,14 +281,21 @@ struct PanelWebView: UIViewRepresentable {
     /// The panel asked to show a pull request's code natively. The web view stays alive beneath
     /// the native code, so Back returns to the same document at the same position.
     var onPullRequestCode: (@MainActor (PullRequestCodeHandoff) -> Void)?
+    /// Rust authorizes each host action the page sends; `nil` refuses them all.
+    var authorizeHostAction: PanelHostActionAuthorize?
+    /// The panel asked to open a task agent's native thread and Rust authorized it. As for code,
+    /// the web view stays alive beneath the thread, so Back returns to the same document.
+    var onTaskAgent: (@MainActor (TaskAgentHandoff) -> Void)?
 
     final class Coordinator {
         let host: PanelWebHost
         var reloadToken = 0
-        @MainActor init(send: @escaping PanelBridgeSend) { host = PanelWebHost(send: send) }
+        @MainActor init(send: @escaping PanelBridgeSend, authorizeHostAction: PanelHostActionAuthorize?) {
+            host = PanelWebHost(send: send, authorizeHostAction: authorizeHostAction)
+        }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator(send: send) }
+    func makeCoordinator() -> Coordinator { Coordinator(send: send, authorizeHostAction: authorizeHostAction) }
 
     func makeUIView(context: Context) -> WKWebView {
         let host = context.coordinator.host
@@ -302,6 +310,7 @@ struct PanelWebView: UIViewRepresentable {
         host.onState = onState
         host.bridge.onRegistrationInvalid = onRegistrationInvalid
         host.bridge.onPullRequestCode = onPullRequestCode
+        host.bridge.onTaskAgent = onTaskAgent
         host.webView.accessibilityLabel = panel.name
         host.load(panel: panel, profileId: profileId)
         if context.coordinator.reloadToken != reloadToken {
