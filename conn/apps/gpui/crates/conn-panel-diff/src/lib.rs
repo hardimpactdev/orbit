@@ -43,10 +43,15 @@ use conn_ui::icons::superhero_icon;
 
 pub mod chat_fence;
 pub mod pull_request;
+pub mod review_threads;
 
 pub use pull_request::{
     InvalidPullRequestSource, PullRequestContentsFuture, PullRequestContentsLoader,
     PullRequestDiffError, PullRequestDiffSource,
+};
+pub use review_threads::{
+    PullRequestThreadsLoader, PullRequestThreadsStation, ReviewThreadError, ReviewThreadLayout,
+    ReviewThreadsState,
 };
 
 const FILE_LIST_WIDTH_PX: f32 = 216.0;
