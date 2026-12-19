@@ -88,10 +88,23 @@ export interface OrbitGatewayResult<T> {
   code: string | null;
 }
 
-export async function orbitGatewayGet<T = unknown>(
+/** The methods the panel sends to the Gateway: reads, and Hub's offered task actions. */
+export type OrbitGatewayMethod = "GET" | "POST" | "PATCH";
+
+/**
+ * The panel's one way to the Gateway: one request through the bridge's `/api/send` (the panel's
+ * `api.send` grant). `body` is sent as JSON; leave it out (or `null`) to send no body at all, as
+ * `task:complete` and `task:cancel` expect. The Gateway decides what the caller may do: nothing
+ * here grants or checks a permission.
+ */
+export async function orbitGatewaySend<T = unknown>(
   bridge: ConnPanelBridgeConfig,
+  method: OrbitGatewayMethod,
   url: string,
+  body: unknown = null,
 ): Promise<OrbitGatewayResult<T>> {
+  const headers = [{ name: "Accept", value: "application/json" }];
+  if (body !== null) headers.push({ name: "Content-Type", value: "application/json" });
   const res = await fetch(`${bridge.url}/api/send`, {
     method: "POST",
     headers: {
@@ -99,10 +112,10 @@ export async function orbitGatewayGet<T = unknown>(
       Authorization: `Bearer ${bridge.token}`,
     },
     body: JSON.stringify({
-      method: "GET",
+      method,
       url,
-      headers: [{ name: "Accept", value: "application/json" }],
-      body: null,
+      headers,
+      body: body === null ? null : JSON.stringify(body),
     }),
   });
   if (!res.ok) {

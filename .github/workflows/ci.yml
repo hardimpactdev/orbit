@@ -48,6 +48,7 @@ jobs:
   plan:
     name: Plan
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     # Read only on GitHub resources; `id-token: write` mints a short-lived OIDC JWT solely for
     # Orbit Gateway's atomic runner lease endpoint (`tools/ci-plan/lease_runners.py`).
     permissions:
@@ -117,32 +118,35 @@ jobs:
       runner_conn_gpui_core: ${{ steps.linux_lease.outputs.runner_conn_gpui_core }}
       runner_conn_ios_bindings: ${{ steps.linux_lease.outputs.runner_conn_ios_bindings }}
     steps:
-      # GitHub HTTPS outages can outlast actions/checkout's own ~36s of fetch retries, so
-      # retry the whole checkout twice more after 30s and 60s; the last attempt fails the job.
+      # GitHub HTTPS hangs can stall git-remote-https for 5+ minutes without exiting,
+      # so bound each checkout attempt to 1 minute and retry on both failure and timeout/cancel.
       - name: Checkout (attempt 1)
         id: plan_checkout_1
         continue-on-error: true
+        timeout-minutes: 1
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
           persist-credentials: false
       - name: Wait before checkout attempt 2
-        if: steps.plan_checkout_1.outcome == 'failure'
-        run: sleep 30
+        if: steps.plan_checkout_1.outcome == 'failure' || steps.plan_checkout_1.outcome == 'cancelled'
+        run: sleep 15
       - name: Checkout (attempt 2)
         id: plan_checkout_2
-        if: steps.plan_checkout_1.outcome == 'failure'
+        if: steps.plan_checkout_1.outcome == 'failure' || steps.plan_checkout_1.outcome == 'cancelled'
         continue-on-error: true
+        timeout-minutes: 1
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
           persist-credentials: false
       - name: Wait before checkout attempt 3
-        if: steps.plan_checkout_2.outcome == 'failure'
-        run: sleep 60
+        if: steps.plan_checkout_2.outcome == 'failure' || steps.plan_checkout_2.outcome == 'cancelled'
+        run: sleep 30
       - name: Checkout (attempt 3)
         id: plan_checkout_3
-        if: steps.plan_checkout_2.outcome == 'failure'
+        if: steps.plan_checkout_2.outcome == 'failure' || steps.plan_checkout_2.outcome == 'cancelled'
+        timeout-minutes: 1
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
@@ -501,10 +505,26 @@ jobs:
           tool: cargo-audit
       - name: Audit locked dependencies
         run: |
-          options=()
+          set -euo pipefail
+          advisory_db="${RUNNER_TEMP}/rustsec-advisory-db"
+          # cargo-audit's built-in git fetch uses a single unretried 20s request; pre-clone
+          # with bounded retries so transient GitHub hiccups do not evict merge-queue runs.
+          for attempt in 1 2 3; do
+            rm -rf -- "$advisory_db"
+            if timeout 60 git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=15 \
+              clone --depth 1 --quiet https://github.com/RustSec/advisory-db.git "$advisory_db"; then
+              break
+            fi
+            if [[ "$attempt" -eq 3 ]]; then
+              echo "::error::Failed to clone RustSec/advisory-db.git after 3 attempts"
+              exit 1
+            fi
+            sleep "$((attempt * 10))"
+          done
+          options=(--db "$advisory_db" --no-fetch)
           # The affected AVX-512 backend in dalek 4.1.3 builds only on nightly.
           if [[ "$(rustc --version)" == "rustc 1.100.1 "* &&
-                "$(cargo tree --workspace --locked --target all -i curve25519-dalek --depth 0 --prefix none)" == "curve25519-dalek v4.1.3" ]]; then
+                "$(cargo tree --workspace --locked --target all -i curve25519-dalek --depth 0 --prefix none 2>/dev/null || true)" == "curve25519-dalek v4.1.3" ]]; then
             options+=(--ignore RUSTSEC-2026-0620)
           fi
           cargo audit "${options[@]}"
@@ -1208,34 +1228,37 @@ jobs:
     if: always()
     needs: [plan, lint, rust, rust-clippy, nats, macos-agent, macos-ipc, docs, swamp, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios, station-linux]
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 8
     outputs:
       run_attempt: ${{ steps.verify_checks.outputs.run_attempt }}
     steps:
-      # GitHub HTTPS outages can outlast actions/checkout's own ~36s of fetch retries, so
-      # retry the whole checkout twice more after 30s and 60s; the last attempt fails the job.
+      # GitHub HTTPS hangs can stall git-remote-https for 5+ minutes without exiting,
+      # so bound each checkout attempt to 1 minute and retry on both failure and timeout/cancel.
       - name: Checkout (attempt 1)
         id: verdict_checkout_1
         continue-on-error: true
+        timeout-minutes: 1
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Wait before checkout attempt 2
-        if: steps.verdict_checkout_1.outcome == 'failure'
-        run: sleep 30
+        if: steps.verdict_checkout_1.outcome == 'failure' || steps.verdict_checkout_1.outcome == 'cancelled'
+        run: sleep 15
       - name: Checkout (attempt 2)
         id: verdict_checkout_2
-        if: steps.verdict_checkout_1.outcome == 'failure'
+        if: steps.verdict_checkout_1.outcome == 'failure' || steps.verdict_checkout_1.outcome == 'cancelled'
         continue-on-error: true
+        timeout-minutes: 1
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Wait before checkout attempt 3
-        if: steps.verdict_checkout_2.outcome == 'failure'
-        run: sleep 60
+        if: steps.verdict_checkout_2.outcome == 'failure' || steps.verdict_checkout_2.outcome == 'cancelled'
+        run: sleep 30
       - name: Checkout (attempt 3)
         id: verdict_checkout_3
-        if: steps.verdict_checkout_2.outcome == 'failure'
+        if: steps.verdict_checkout_2.outcome == 'failure' || steps.verdict_checkout_2.outcome == 'cancelled'
+        timeout-minutes: 1
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -1782,32 +1805,35 @@ jobs:
     if: always()
     needs: [plan, lint, rust, rust-clippy, nats, macos-agent, macos-ipc, docs, swamp, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios, station-linux, verdict, release-binaries, release-agent-darwin, publish, apple-signing-inputs]
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
-      # GitHub HTTPS outages can outlast actions/checkout's own ~36s of fetch retries, so
-      # retry the whole checkout twice more after 30s and 60s; the last attempt fails the job.
+      # GitHub HTTPS hangs can stall git-remote-https for 5+ minutes without exiting,
+      # so bound each checkout attempt to 1 minute and retry on both failure and timeout/cancel.
       - name: Checkout (attempt 1)
         id: required_checkout_1
         continue-on-error: true
+        timeout-minutes: 1
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Wait before checkout attempt 2
-        if: steps.required_checkout_1.outcome == 'failure'
-        run: sleep 30
+        if: steps.required_checkout_1.outcome == 'failure' || steps.required_checkout_1.outcome == 'cancelled'
+        run: sleep 15
       - name: Checkout (attempt 2)
         id: required_checkout_2
-        if: steps.required_checkout_1.outcome == 'failure'
+        if: steps.required_checkout_1.outcome == 'failure' || steps.required_checkout_1.outcome == 'cancelled'
         continue-on-error: true
+        timeout-minutes: 1
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Wait before checkout attempt 3
-        if: steps.required_checkout_2.outcome == 'failure'
-        run: sleep 60
+        if: steps.required_checkout_2.outcome == 'failure' || steps.required_checkout_2.outcome == 'cancelled'
+        run: sleep 30
       - name: Checkout (attempt 3)
         id: required_checkout_3
-        if: steps.required_checkout_2.outcome == 'failure'
+        if: steps.required_checkout_2.outcome == 'failure' || steps.required_checkout_2.outcome == 'cancelled'
+        timeout-minutes: 1
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false

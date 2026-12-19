@@ -170,7 +170,11 @@ pub(crate) fn restore_isolated(tx: &Tx<'_>, thread: &Value, scope: &Value) -> St
                 .iter()
                 .filter_map(|s| s["cwd"].as_str().map(str::to_owned)),
         );
-        if other["worktreePath"].is_null() {
+        // A thread bound to its own folder works there, never in its project's root: the
+        // bindings above already weighed that folder, so it needs no project row. Any other
+        // thread without a worktree works in its project's root, and one whose project is
+        // unknown could work anywhere.
+        if other["worktreePath"].is_null() && !crate::directory::is_bound(&other) {
             match tx.project_any(other["projectId"].as_str().unwrap_or_default())? {
                 Some(project) => {
                     if let Some(root) = project["workspaceRoot"].as_str() {

@@ -31,6 +31,9 @@ use orbit_proto::{
 };
 use sha2::{Digest, Sha256};
 
+use orbit_proto::station::{StationInstall, StationObservation};
+
+use crate::executor::roles::runtime::ActiveStation;
 use crate::executor::roles::{self, Settings, check};
 use crate::executor::{
     firewall,
@@ -95,6 +98,8 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
             (r.clone(), state)
         })
         .collect();
+    let (station, station_observation) =
+        observe_station_at(Path::new(&roles::runtime::root(s)), s.station.as_ref());
     NodeState {
         apt_auto_upgrades_disabled: Some(crate::host_maintenance::apt_auto_upgrades_disabled()),
         fleet_root_ca_sha256: Some(fleet_root_ca::observed_sha256(&Files::system(), &s.prefix)),
@@ -120,7 +125,8 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         role_settings: Some(s.role_settings_digest()),
         pki: s.pki.as_ref().map(orbit_proto::pki::NodePki::digest),
         runtimes: Some(s.runtimes().digest()),
-        station: observed_station(s),
+        station,
+        station_observation: Some(station_observation),
         bridge_address: bridge_address(s),
         firewall: firewall::observe(s),
         wireguard_peer: orbit_agent_vpn::observe(s.wireguard_interface(), &s.prefix),
@@ -286,20 +292,66 @@ fn broker_target(url: &str) -> Option<String> {
 /// Truthfully reports the active Station identity digest only when `<state>/station.json` holds
 /// a valid identity AND `<runtime_root>/conn-server/current` resolves to that identity's archive digest
 /// folder on disk with all required Station files present.
-pub(crate) fn observed_station(s: &Settings) -> Option<String> {
-    observed_station_at(Path::new(&roles::runtime::root(s)), s.station.as_ref())
-}
-
+#[cfg(test)]
 fn observed_station_at(
     runtime_root: &Path,
     station: Option<&orbit_proto::station::StationIdentity>,
 ) -> Option<String> {
-    let identity = station?;
-    if identity.validate().is_err() {
-        return None;
+    observe_station_at(runtime_root, station).0
+}
+
+/// The host Station as [`NodeState::station`] and [`NodeState::station_observation`] report it: the verified
+/// identity's digest only when it is the complete active install, and the install state with the release ID
+/// `current` actually names. The observation's `instances` are left for [`with_instance_stations`].
+fn observe_station_at(
+    runtime_root: &Path,
+    station: Option<&orbit_proto::station::StationIdentity>,
+) -> (Option<String>, StationObservation) {
+    let verified = station.filter(|identity| identity.validate().is_ok());
+    let (install, active) = match roles::runtime::inspect_active_station(runtime_root) {
+        ActiveStation::Missing => (StationInstall::Missing, None),
+        ActiveStation::Corrupt => (StationInstall::Corrupt, None),
+        ActiveStation::Unavailable => (StationInstall::Unavailable, None),
+        ActiveStation::Active { id, .. } => {
+            let install = if verified.is_some_and(|identity| identity.sha256 == id) {
+                StationInstall::Current
+            } else {
+                StationInstall::Mismatched
+            };
+            (install, Some(id))
+        }
+    };
+    let digest = verified
+        .filter(|_| install == StationInstall::Current)
+        .map(orbit_proto::station::StationIdentity::digest);
+    (
+        digest,
+        StationObservation {
+            install,
+            active,
+            instances: BTreeMap::new(),
+        },
+    )
+}
+
+/// Adds the reconciliation outcome of each running Instance's Conn Server, which only the running Technician knows,
+/// to `state`'s Station observation. Only outcomes from a container run that is still current are reported.
+pub(crate) fn with_instance_stations(
+    state: NodeState,
+    stations: &orbit_agent::conn_guest::DeferredStationSet,
+) -> NodeState {
+    with_instance_stations_using(state, stations, crate::executor::instance::running_since)
+}
+
+pub(crate) fn with_instance_stations_using(
+    mut state: NodeState,
+    stations: &orbit_agent::conn_guest::DeferredStationSet,
+    running_since: impl FnMut(&str, &str) -> Result<Option<String>, String>,
+) -> NodeState {
+    if let Some(observation) = state.station_observation.as_mut() {
+        observation.instances = stations.observations(running_since);
     }
-    let (active_id, _) = roles::runtime::active_station(runtime_root)?;
-    (active_id == identity.sha256).then(|| identity.digest())
+    state
 }
 
 fn instance_power(s: &Settings) -> Result<BTreeMap<u64, orbit_proto::PowerState>, String> {
@@ -392,7 +444,7 @@ fn content(state: &NodeState) -> String {
         &state.apt_repositories,
         &state.role_settings,
         &state.runtimes,
-        &state.station,
+        (&state.station, &state.station_observation),
         &state.firewall,
         &state.wireguard_peer,
         // Handshake times, byte counters and sampling times advance on every read: only the facts count.
@@ -501,8 +553,9 @@ impl DriftBackoff {
 }
 
 /// Puts the node's state on its key subject `subject` on change and every [`STATE_INTERVAL`]. `changed`
-/// wakes it after an action; `broker` adds the agent's live NATS connection to each read. The DNS resolution probes
-/// run every [`super::dns::PROBE_INTERVAL`] on a heartbeat tick, and a probe whose facts changed wakes a read.
+/// wakes it after an action; `broker` adds the agent's live NATS connection to each read. `stations` holds the Station
+/// reconciliation outcome of each running Instance. The DNS resolution probes run every
+/// [`super::dns::PROBE_INTERVAL`] on a heartbeat tick, and a probe whose facts changed wakes a read.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     js: async_nats::jetstream::Context,
@@ -512,6 +565,7 @@ pub async fn run(
     key: SessionKey,
     changed: Arc<tokio::sync::Notify>,
     running: crate::executor::bus::Running,
+    stations: Arc<orbit_agent::conn_guest::DeferredStationSet>,
     broker: Broker,
 ) {
     let settings = Arc::new(settings);
@@ -562,8 +616,9 @@ pub async fn run(
         }
         let (s, n, k, b) = (settings.clone(), node.clone(), key.clone(), broker.clone());
         let resolution = probes.latest();
+        let st = stations.clone();
         let state = match tokio::task::spawn_blocking(move || {
-            let mut state = observe(&s, &n, &k);
+            let mut state = with_instance_stations(observe(&s, &n, &k), &st);
             state.broker = Some(b.observe(chrono::Utc::now()));
             state.dns_resolution = resolution;
             state
@@ -829,8 +884,15 @@ mod tests {
             bytes: 2048,
         };
 
+        let install = |station: Option<&orbit_proto::station::StationIdentity>| {
+            let observation = observe_station_at(&root, station).1;
+            (observation.install, observation.active)
+        };
+
         // Nothing installed on disk -> None even if station.json has an identity.
         assert_eq!(observed_station_at(&root, Some(&identity)), None);
+        assert_eq!(install(Some(&identity)), (StationInstall::Missing, None));
+        assert_eq!(install(None), (StationInstall::Missing, None));
 
         // Install complete Station tree under `<root>/conn-server/<sha256>`.
         let dir = root.join("conn-server").join(&digest);
@@ -854,23 +916,142 @@ mod tests {
 
         // Still None until `current` symlink points to the digest folder.
         assert_eq!(observed_station_at(&root, Some(&identity)), None);
+        assert_eq!(install(Some(&identity)), (StationInstall::Missing, None));
 
-        symlink(&digest, root.join("conn-server/current")).unwrap();
+        // A `current` that is not a link, or links outside the release folders, is corrupt, not missing.
+        let current = root.join("conn-server/current");
+        fs::create_dir(&current).unwrap();
+        assert_eq!(install(Some(&identity)), (StationInstall::Corrupt, None));
+        fs::remove_dir(&current).unwrap();
+        symlink(format!("../{digest}"), &current).unwrap();
+        assert_eq!(install(Some(&identity)), (StationInstall::Corrupt, None));
+        fs::remove_file(&current).unwrap();
+
+        symlink(&digest, &current).unwrap();
         assert_eq!(
             observed_station_at(&root, Some(&identity)),
             Some(identity.digest())
         );
+        assert_eq!(
+            install(Some(&identity)),
+            (StationInstall::Current, Some(digest.clone()))
+        );
 
-        // If `station.json` names a different archive than `current`, report None (drift!).
+        // If `station.json` names a different archive than `current`, report None (drift!), and the release that
+        // is actually active.
         let other = orbit_proto::station::StationIdentity {
             sha256: "c".repeat(64),
             ..identity.clone()
         };
         assert_eq!(observed_station_at(&root, Some(&other)), None);
+        assert_eq!(
+            install(Some(&other)),
+            (StationInstall::Mismatched, Some(digest.clone()))
+        );
+        // No (or an invalid) persisted identity: the active release is not a verified one.
+        assert_eq!(
+            install(None),
+            (StationInstall::Mismatched, Some(digest.clone()))
+        );
+        let invalid = orbit_proto::station::StationIdentity {
+            bytes: 0,
+            ..identity.clone()
+        };
+        assert_eq!(observed_station_at(&root, Some(&invalid)), None);
+        assert_eq!(
+            install(Some(&invalid)),
+            (StationInstall::Mismatched, Some(digest.clone()))
+        );
 
-        // If a required file is removed from disk, report None (truthful drift!).
+        // If a required file is removed from disk, report None (truthful drift!): the install is corrupt.
         fs::remove_file(dir.join("sdk-host/index.mjs")).unwrap();
         assert_eq!(observed_station_at(&root, Some(&identity)), None);
+        assert_eq!(install(Some(&identity)), (StationInstall::Corrupt, None));
+    }
+
+    #[test]
+    fn instance_station_outcomes_join_the_observed_station_only_for_their_container_run() {
+        use orbit_proto::station::{InstanceStation, InstanceStationState};
+
+        let stations = orbit_agent::conn_guest::DeferredStationSet::default();
+        let outcome = |state| {
+            Some(InstanceStation {
+                state,
+                target: Some("0.7.7".into()),
+            })
+        };
+        let run = |r: &str| Some(r.to_owned());
+        // 1: deferred in the run still current. 2: failed, then the container stopped (or hibernated).
+        // 3: failed, then the container restarted. 4: recorded when its run could not be read.
+        // 5: deferred, but the container cannot be read now.
+        stations.observe(
+            "p",
+            "instance-1",
+            outcome(InstanceStationState::DeferredBusy),
+            run("a"),
+        );
+        stations.observe(
+            "p",
+            "instance-2",
+            outcome(InstanceStationState::Failed),
+            run("a"),
+        );
+        stations.observe(
+            "p",
+            "instance-3",
+            outcome(InstanceStationState::Failed),
+            run("a"),
+        );
+        stations.observe(
+            "p",
+            "instance-4",
+            outcome(InstanceStationState::DeferredProbeFailed),
+            None,
+        );
+        stations.observe(
+            "p",
+            "instance-5",
+            outcome(InstanceStationState::DeferredBusy),
+            run("a"),
+        );
+        let containers = |_: &str, name: &str| match name {
+            "instance-1" | "instance-4" => Ok(run("a")),
+            "instance-2" => Ok(None),
+            "instance-3" => Ok(run("b")),
+            _ => Err("incus unreachable".to_owned()),
+        };
+
+        let s = settings("stations");
+        let state = observe(&s, "n1", &SessionKey::new().unwrap());
+        // `observe` reads the host install only; the running Technician adds each Instance's outcome.
+        assert!(
+            state
+                .station_observation
+                .as_ref()
+                .unwrap()
+                .instances
+                .is_empty()
+        );
+        let before = content(&state);
+        let state = with_instance_stations_using(state, &stations, containers);
+        let instances = &state.station_observation.as_ref().unwrap().instances;
+        let states: Vec<_> = instances.iter().map(|(id, o)| (*id, o.state)).collect();
+        assert_eq!(
+            states,
+            [
+                (1, InstanceStationState::DeferredBusy),
+                (4, InstanceStationState::DeferredProbeFailed),
+                // An unreadable container keeps its outcome: a failed read never hides a deferred Conn Server.
+                (5, InstanceStationState::DeferredBusy),
+            ]
+        );
+        // A changed outcome is a changed state, so the observer publishes it.
+        assert_ne!(content(&state), before);
+
+        // The stale outcomes are gone for good, even once the container answers the old run again.
+        let again = stations.observations(|_, _| Ok(run("a")));
+        assert_eq!(again.keys().copied().collect::<Vec<_>>(), [1, 4, 5]);
+        fs::remove_dir_all(&s.state).unwrap();
     }
 
     fn at(rfc3339: &str) -> chrono::DateTime<chrono::Utc> {

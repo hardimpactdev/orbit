@@ -99,6 +99,20 @@ pub fn resolve(thread: &Value, project_root: Option<String>) -> Result<ThreadDir
     })
 }
 
+/// [`resolve`], reading the project root through `project_root` only when the thread is not
+/// bound. A bound thread works in its own folder, so it needs no project row; a missing row
+/// never changes where it works.
+pub fn resolve_with<E>(
+    thread: &Value,
+    project_root: impl FnOnce(&str) -> Result<Option<String>, E>,
+) -> Result<Result<ThreadDirectory, String>, E> {
+    if is_bound(thread) {
+        return Ok(resolve(thread, None));
+    }
+    let root = project_root(thread["projectId"].as_str().unwrap_or_default())?;
+    Ok(resolve(thread, root))
+}
+
 /// The stored path's form: absolute, normalized, no `.` or `..`, no empty part.
 fn check_form(path: &str) -> Result<(), String> {
     let refuse = |why: &str| {

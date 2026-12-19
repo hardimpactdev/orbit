@@ -10,7 +10,7 @@ use crate::{Host, HostResult};
 
 /// Reads task delivery summaries from the Gateway's recorded task history.
 pub trait TaskInsights: Send + Sync + 'static {
-    /// Returns Projects with completion, failure, or merge activity in the half-open UTC window.
+    /// Returns Projects with completion, failure, merge, or `needs_attention` activity in the half-open UTC window.
     ///
     /// # Errors
     ///
@@ -34,7 +34,8 @@ pub struct ProjectTaskInsights {
     pub cycle_time_seconds: TaskCycleTime,
     /// Recorded review receipts for the included task groups, including subtask reviews.
     pub review_rounds: u64,
-    /// Failed task counts by recorded attention reason, with missing reasons counted as `unknown`.
+    /// The `needs_attention` flags of the Project's top-level tasks raised in the window, by reason, whether still open
+    /// or cleared since.
     pub failure_causes: BTreeMap<String, u64>,
 }
 

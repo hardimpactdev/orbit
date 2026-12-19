@@ -346,6 +346,7 @@ mod tests {
         let mut web = Web {
             root: Some("/srv/workspace/public".into()),
             application: "/srv/workspace".into(),
+            serve: crate::executor::instance::render::Serve::Php,
         };
         let config = web_config(&web, "10.0.0.1", Mode::Development).unwrap();
         assert!(classic_web(&config));

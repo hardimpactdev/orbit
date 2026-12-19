@@ -210,27 +210,48 @@ impl NodeStates {
     #[must_use]
     pub fn reported_station_digests(&self) -> BTreeSet<String> {
         let mut digests = BTreeSet::new();
-        for (state, _) in self
-            .reports
-            .read()
-            .expect("node state read lock is not poisoned")
-            .values()
-        {
+        self.for_each_known(|state| {
             if let Some(digest) = state.station.as_ref() {
                 digests.insert(digest.clone());
             }
-        }
-        for (state, _) in self
-            .reported
-            .read()
-            .expect("node state read lock is not poisoned")
-            .values()
-        {
-            if let Some(digest) = state.station.as_ref() {
-                digests.insert(digest.clone());
-            }
-        }
+        });
         digests
+    }
+
+    /// Distinct host Station release IDs known nodes report actually running
+    /// ([`orbit_proto::station::StationObservation::active`]) or last reconciled an Instance's
+    /// Conn Server against ([`orbit_proto::station::InstanceStation::target`]). A pinned release's
+    /// ID is its archive SHA-256, so retention pruning can keep a release a host still runs while
+    /// its verified digest ([`Self::reported_station_digests`]) already names another.
+    #[must_use]
+    pub fn reported_station_releases(&self) -> BTreeSet<String> {
+        let mut releases = BTreeSet::new();
+        self.for_each_known(|state| {
+            let Some(observation) = state.station_observation.as_ref() else {
+                return;
+            };
+            releases.extend(observation.active.iter().cloned());
+            releases.extend(
+                observation
+                    .instances
+                    .values()
+                    .filter_map(|i| i.target.clone()),
+            );
+        });
+        releases
+    }
+
+    /// Calls `f` with every bucket report and converge receipt held for any node, however old.
+    fn for_each_known(&self, mut f: impl FnMut(&NodeState)) {
+        for map in [&self.reports, &self.reported] {
+            for (state, _) in map
+                .read()
+                .expect("node state read lock is not poisoned")
+                .values()
+            {
+                f(state);
+            }
+        }
     }
 }
 
@@ -723,14 +744,15 @@ impl Desired {
     }
 
     /// Whether `role` matches the node's reported role settings, PKI, runtime set, and (for
-    /// `app-dev`) active Linux Station digest.
+    /// `app-dev`) active Linux Station: a converge cannot advance a node whose Station is
+    /// [`StationRollout::Deferred`] or [`StationRollout::Unknown`] ([`StationRollout::needs_converge`]).
     fn role_matches(&self, role: &str, s: &NodeState) -> bool {
         self.settings_match(s)
             && (role != "app-dev"
                 || self
                     .station
                     .as_deref()
-                    .is_none_or(|expected| s.station.as_deref() == Some(expected)))
+                    .is_none_or(|expected| !station_rollout(expected, Some(s)).needs_converge()))
     }
 
     fn fleet_root_ca_hashes<'a>(
@@ -794,6 +816,110 @@ pub async fn station_digest(node: &db::Node) -> db::Result<Option<String>> {
     Ok(active
         .and_then(|record| record.station_identity())
         .map(|identity| identity.digest()))
+}
+
+/// Where one `app-dev` node stands against Hub's active Linux Station, from its fresh report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StationRollout {
+    /// No fresh report, or the report cannot show the Station: the host install could not be read,
+    /// or a newer Technician reported a state this build does not know.
+    Unknown,
+    /// No Station is installed on the host.
+    Missing,
+    /// The host verified, installed or runs a Station other than the active one, or a running
+    /// Instance's Conn Server was last reconciled against another host release.
+    Outdated,
+    /// The host install is corrupt, or reconciling a running Instance's Conn Server failed.
+    Failed,
+    /// The host runs the active Station, but a running Instance's Conn Server waits for its
+    /// active turns to end (or for a working turn probe) before an idle restart onto it.
+    Deferred,
+    /// The host verified and runs the active Station, and no running Instance waits on it. A
+    /// Technician that reports no [`orbit_proto::station::StationObservation`] is current once its
+    /// verified digest matches.
+    Current,
+}
+
+impl StationRollout {
+    /// The word the rollout report and logs use.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::Missing => "missing",
+            Self::Outdated => "outdated",
+            Self::Failed => "failed",
+            Self::Deferred => "deferred",
+            Self::Current => "current",
+        }
+    }
+
+    /// Whether a scoped `app-dev` converge can advance the node. A deferred Conn Server restarts
+    /// on the Technician's own idle sweep, never on a converge, and an unreadable install gives a
+    /// converge nothing to compare.
+    #[must_use]
+    pub fn needs_converge(self) -> bool {
+        matches!(self, Self::Missing | Self::Outdated | Self::Failed)
+    }
+}
+
+/// Classifies `observed` (a fresh report, or `None`) against the active Station digest `target`
+/// ([`orbit_proto::station::StationIdentity::digest`]).
+///
+/// [`NodeState::station`] stays the source of the verified identity; the optional
+/// [`NodeState::station_observation`] adds what the host actually runs and each running
+/// Instance's outcome. An older Technician omits it and is judged by the digest alone.
+#[must_use]
+pub fn station_rollout(target: &str, observed: Option<&NodeState>) -> StationRollout {
+    use orbit_proto::station::{InstanceStationState, StationInstall};
+
+    let Some(state) = observed else {
+        return StationRollout::Unknown;
+    };
+    let verified = state.station.as_deref() == Some(target);
+    let Some(observation) = state.station_observation.as_ref() else {
+        return if verified {
+            StationRollout::Current
+        } else if state.station.is_none() {
+            StationRollout::Missing
+        } else {
+            StationRollout::Outdated
+        };
+    };
+    match observation.install {
+        StationInstall::Missing => return StationRollout::Missing,
+        StationInstall::Corrupt => return StationRollout::Failed,
+        _ if !verified => return StationRollout::Outdated,
+        StationInstall::Unavailable | StationInstall::Unknown => return StationRollout::Unknown,
+        StationInstall::Mismatched => return StationRollout::Outdated,
+        StationInstall::Current => {}
+    }
+    let instances = observation.instances.values();
+    if instances
+        .clone()
+        .any(|i| i.state == InstanceStationState::Failed)
+    {
+        return StationRollout::Failed;
+    }
+    // An outcome recorded against another host release predates the active Station.
+    if instances.clone().any(|i| {
+        i.target
+            .as_ref()
+            .is_some_and(|t| observation.active.as_ref() != Some(t))
+    }) {
+        return StationRollout::Outdated;
+    }
+    if instances.clone().any(|i| i.state.is_deferred()) {
+        return StationRollout::Deferred;
+    }
+    if instances
+        .clone()
+        .any(|i| i.state == InstanceStationState::Unknown)
+    {
+        return StationRollout::Unknown;
+    }
+    StationRollout::Current
 }
 
 /// What a node should have now: every assigned role that is not being removed, and every Tool
@@ -1204,6 +1330,7 @@ mod tests {
             pki: None,
             runtimes: None,
             station: None,
+            station_observation: None,
             bridge_address: None,
             apt_repositories: Default::default(),
             firewall: None,
@@ -1699,13 +1826,192 @@ mod tests {
                 .all(|item| item.matches)
         );
 
-        // 4. NodeStates::reported_station_digests collects digests across known nodes.
+        // 4. A matching digest with a deferred Instance needs no converge: the Technician restarts
+        //    it when idle. A failed Instance restart or a host running another release does.
+        use orbit_proto::station::{
+            InstanceStation, InstanceStationState, StationInstall, StationObservation,
+        };
+        let release = "1".repeat(64);
+        let older_release = "2".repeat(64);
+        let with_instance = |install, active: &str, state, target: &str| StationObservation {
+            install,
+            active: Some(active.to_owned()),
+            instances: BTreeMap::from([(
+                7,
+                InstanceStation {
+                    state,
+                    target: Some(target.to_owned()),
+                },
+            )]),
+        };
+        state.station_observation = Some(with_instance(
+            StationInstall::Current,
+            &release,
+            InstanceStationState::DeferredBusy,
+            &release,
+        ));
+        assert!(plan(&with_station, Some(&state), None, false).is_empty());
+        for drifted in [
+            with_instance(
+                StationInstall::Current,
+                &release,
+                InstanceStationState::Failed,
+                &release,
+            ),
+            with_instance(
+                StationInstall::Mismatched,
+                &older_release,
+                InstanceStationState::Current,
+                &older_release,
+            ),
+        ] {
+            state.station_observation = Some(drifted);
+            assert_eq!(
+                plan(&with_station, Some(&state), None, false).roles,
+                vec!["app-dev"]
+            );
+        }
+
+        // 5. NodeStates collects digests and actual host releases across known nodes.
+        state.station_observation = Some(with_instance(
+            StationInstall::Current,
+            &release,
+            InstanceStationState::DeferredBusy,
+            &older_release,
+        ));
         let states = NodeStates::default();
         states.record(state, Utc::now());
         assert_eq!(
             states.reported_station_digests(),
             BTreeSet::from([desired_digest])
         );
+        assert_eq!(
+            states.reported_station_releases(),
+            BTreeSet::from([release, older_release])
+        );
+    }
+
+    #[test]
+    fn station_rollout_separates_missing_outdated_deferred_failed_current_and_unknown() {
+        use orbit_proto::station::{
+            InstanceStation, InstanceStationState as I, StationInstall as H, StationObservation,
+        };
+
+        let target = "t".repeat(64);
+        let release = "1".repeat(64);
+        let older = "2".repeat(64);
+        let classify = |station: Option<&str>, observation: Option<StationObservation>| {
+            let mut state = observed();
+            state.station = station.map(str::to_owned);
+            state.station_observation = observation;
+            station_rollout(&target, Some(&state))
+        };
+        let host = |install, active: Option<&str>, instances: &[(I, Option<&str>)]| {
+            Some(StationObservation {
+                install,
+                active: active.map(str::to_owned),
+                instances: instances
+                    .iter()
+                    .enumerate()
+                    .map(|(id, (state, t))| {
+                        (
+                            id as u64,
+                            InstanceStation {
+                                state: *state,
+                                target: t.map(str::to_owned),
+                            },
+                        )
+                    })
+                    .collect(),
+            })
+        };
+        let t = Some(target.as_str());
+        let r = Some(release.as_str());
+
+        // No fresh report.
+        assert_eq!(station_rollout(&target, None), StationRollout::Unknown);
+        // Older Technicians: the verified digest alone.
+        assert_eq!(classify(t, None), StationRollout::Current);
+        assert_eq!(classify(None, None), StationRollout::Missing);
+        assert_eq!(classify(Some("other"), None), StationRollout::Outdated);
+        // Host install states.
+        assert_eq!(
+            classify(None, host(H::Missing, None, &[])),
+            StationRollout::Missing
+        );
+        assert_eq!(
+            classify(t, host(H::Corrupt, None, &[])),
+            StationRollout::Failed
+        );
+        assert_eq!(
+            classify(t, host(H::Mismatched, r, &[])),
+            StationRollout::Outdated
+        );
+        assert_eq!(
+            classify(Some("other"), host(H::Current, r, &[])),
+            StationRollout::Outdated
+        );
+        assert_eq!(
+            classify(t, host(H::Unavailable, None, &[])),
+            StationRollout::Unknown
+        );
+        assert_eq!(
+            classify(t, host(H::Unknown, r, &[])),
+            StationRollout::Unknown
+        );
+        // An unreadable host whose verified digest is not the target still needs a converge.
+        assert_eq!(
+            classify(Some("other"), host(H::Unavailable, None, &[])),
+            StationRollout::Outdated
+        );
+        assert_eq!(
+            classify(t, host(H::Current, r, &[])),
+            StationRollout::Current
+        );
+        // Instances.
+        assert_eq!(
+            classify(
+                t,
+                host(H::Current, r, &[(I::Current, r), (I::DeferredBusy, r)])
+            ),
+            StationRollout::Deferred
+        );
+        assert_eq!(
+            classify(t, host(H::Current, r, &[(I::DeferredProbeFailed, r)])),
+            StationRollout::Deferred
+        );
+        assert_eq!(
+            classify(
+                t,
+                host(H::Current, r, &[(I::DeferredBusy, r), (I::Failed, r)])
+            ),
+            StationRollout::Failed
+        );
+        assert_eq!(
+            classify(
+                t,
+                host(H::Current, r, &[(I::Current, Some(older.as_str()))])
+            ),
+            StationRollout::Outdated
+        );
+        assert_eq!(
+            classify(t, host(H::Current, r, &[(I::Unknown, r)])),
+            StationRollout::Unknown
+        );
+        assert_eq!(
+            classify(
+                t,
+                host(H::Current, r, &[(I::Current, r), (I::Current, None)])
+            ),
+            StationRollout::Current
+        );
+
+        assert!(StationRollout::Missing.needs_converge());
+        assert!(StationRollout::Outdated.needs_converge());
+        assert!(StationRollout::Failed.needs_converge());
+        assert!(!StationRollout::Deferred.needs_converge());
+        assert!(!StationRollout::Unknown.needs_converge());
+        assert!(!StationRollout::Current.needs_converge());
     }
 
     fn managed_node() -> db::Node {

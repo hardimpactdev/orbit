@@ -27,6 +27,22 @@ fn repair_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
     }
 }
 
+/// The first conclusive CI result Factory kept for `task`: its head, outcome and first red check.
+async fn first_ci(task: i64) -> Option<(String, String, Option<String>)> {
+    let row =
+        db::sql("SELECT head_sha, outcome, first_check FROM factory_first_ci WHERE task_id = ?1")
+            .unwrap()
+            .bind(task)
+            .select_one()
+            .await
+            .unwrap()?;
+    Some((
+        row.try_get(0).unwrap(),
+        row.try_get(1).unwrap(),
+        row.try_get(2).unwrap(),
+    ))
+}
+
 /// Waits until every red CI round sent so far has run.
 async fn rounds_settled(app: &Application, tasks: &[i64]) {
     for op in operations("tasks.feedback_dispatch").await {
@@ -127,6 +143,14 @@ async fn a_red_ci_brief_shows_bounded_redacted_log_tails_and_notes_a_log_github_
             "{brief}"
         );
         assert_operations_hold_none_of(&[ACTIONS_TOKEN]).await;
+
+        // The first red result on the head is the task's first CI result, and a later green one never replaces it.
+        let (head, outcome, check) = first_ci(task).await.unwrap();
+        assert_eq!((head.as_str(), outcome.as_str()), (HEAD, "failed"));
+        assert!(check.is_some());
+        github.lock().unwrap().actions = vec![("test", "completed", Some("success"))];
+        tick().await;
+        assert_eq!(first_ci(task).await.unwrap().1, "failed");
     })
     .await;
 }
@@ -759,13 +783,19 @@ async fn a_merge_group_eviction_of_a_green_head_starts_one_round_from_the_group_
         deliver_signed(&s, "pull_request", &dequeued).await;
         deliver_signed(&s, "merge_group", &destroyed).await;
         rounds_settled(&app, &[task]).await;
-        // The head is not green yet: its own rerun may still fail, so the group's failure starts nothing.
+        // The head is not green yet: its own rerun may still fail, so the group's failure starts nothing, and the head
+        // has no conclusive CI result.
         assert!(subtasks(&s, task).await.is_empty());
+        assert_eq!(first_ci(task).await, None);
 
         // Once the head settled green, the group's failure starts the head's round.
         github.lock().unwrap().actions.clear();
         tick().await;
         rounds_settled(&app, &[task]).await;
+        assert_eq!(
+            first_ci(task).await,
+            Some((HEAD.to_owned(), "passed".to_owned(), None))
+        );
         let work = subtasks(&s, task).await;
         assert_eq!(work.len(), 1);
         let brief = work[0]["brief"].as_str().unwrap();
@@ -807,6 +837,87 @@ async fn red_ci_on_a_head_the_task_did_not_publish_opens_no_shared_repair() {
             assert!(subtasks(&s, task).await.is_empty());
             assert_ne!(admission_refusal(&s, task).await, MAIN_RED);
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn red_ci_on_a_draft_is_no_first_ci_result_and_its_promotion_records_the_first() {
+    let github = MockGitHub::default();
+    let app = factory_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = red_ci_task(&s, &github).await;
+        {
+            let mut github = github.lock().unwrap();
+            github.pulls.get_mut(&61).unwrap()["draft"] = json!(true);
+            github.actions = vec![failure("lint")];
+        }
+        // A red check a delivery names on a draft's head is not the task's first CI result.
+        deliver_signed(&s, "check_run", &check_run(HEAD, "failure")).await;
+        crate::extensions::settle_background().await;
+        tick().await;
+        assert_eq!(first_ci(task).await, None);
+
+        // Ready for review and green, its first read records the first result.
+        {
+            let mut github = github.lock().unwrap();
+            github.pulls.get_mut(&61).unwrap()["draft"] = json!(false);
+            github.actions.clear();
+        }
+        tick().await;
+        assert_eq!(
+            first_ci(task).await,
+            Some((HEAD.to_owned(), "passed".to_owned(), None))
+        );
+    })
+    .await;
+}
+
+/// The oldest red task pull request in the open snapshot of `task:insights`, by task.
+async fn oldest_red(s: &TestState) -> Value {
+    let (status, body) = call(s, Method::GET, "/api/v1/task-insights?period=24h", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["data"]["open"]["oldest_red_pr"]["task_id"].clone()
+}
+
+#[tokio::test]
+async fn a_red_pull_request_closed_unmerged_leaves_the_open_snapshot_and_keeps_its_veto() {
+    let github = MockGitHub::default();
+    let app = factory_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = red_ci_task(&s, &github).await;
+        github.lock().unwrap().actions = vec![failure("lint")];
+        accepted(&s, "check_run", &check_run(HEAD, "failure"), "scheduled").await;
+        rounds_settled(&app, &[task]).await;
+        assert_eq!(oldest_red(&s).await, json!(task));
+
+        // Closed unmerged: no longer open work, but its red check stays recorded.
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["state"] = json!("closed");
+        tick().await;
+        // The group's other red pull requests are the open red work now.
+        let oldest = oldest_red(&s).await;
+        assert!(oldest.is_i64() && oldest != json!(task), "{oldest}");
+        let row =
+            db::sql("SELECT failed_sha, open FROM factory_pull_state WHERE pull_request = 61")
+                .unwrap()
+                .select_one()
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            (
+                row.try_get::<String>(0).unwrap(),
+                row.try_get::<i64>(1).unwrap()
+            ),
+            (HEAD.to_owned(), 0)
+        );
+
+        // Reopened on the same head, the veto still holds and the pull request is open red work again.
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["state"] = json!("open");
+        tick().await;
+        assert_eq!(oldest_red(&s).await, json!(task));
     })
     .await;
 }

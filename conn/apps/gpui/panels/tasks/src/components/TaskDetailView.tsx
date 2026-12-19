@@ -2,9 +2,10 @@
 // Agents), the Markdown brief, subtask rows and agent rows (native `panels/tasks/detail.rs`,
 // `TaskDetail.tsx`).
 
-import { type ReactNode, useMemo } from "react";
+import { type ReactNode, useId, useMemo, useState } from "react";
 import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { type ActionOutcome, type ActionPrompt, TASK_ACTIONS, type TaskActionName } from "@/lib/actions";
 import { type TasksError, tasksErrorNotice } from "@/lib/board";
 import {
   type AgentRow,
@@ -46,6 +47,24 @@ export interface AgentOpen {
   detail: string;
 }
 
+/**
+ * Hub's offered lifecycle actions for the open task. `offered` comes only from
+ * `hub.available_actions` (`offeredActions`); without `actions` the view is read-only.
+ */
+export interface TaskActionsProps {
+  offered: TaskActionName[];
+  /** The action whose request is in flight; every action waits while one runs. */
+  pending: TaskActionName | null;
+  /** The open confirmation or feedback prompt. */
+  prompt: ActionPrompt | null;
+  /** The last action's answer: done, refused (or stale), or failed. */
+  result: ActionOutcome | null;
+  onPress: (action: TaskActionName) => void;
+  onConfirm: (action: TaskActionName, feedback: string) => void;
+  onDismissPrompt: () => void;
+  onDismissResult: () => void;
+}
+
 export interface TaskDetailViewProps {
   navigation: DetailNavigation;
   detail: TaskDetail | null;
@@ -61,6 +80,7 @@ export interface TaskDetailViewProps {
   onToggleSubtask: (subtaskId: number) => void;
   onOpenPullRequest: (url: string) => void;
   onOpenAgent: (open: AgentOpen) => void;
+  actions?: TaskActionsProps;
 }
 
 function parseHttpUrl(href: string | undefined): string | null {
@@ -220,6 +240,7 @@ function DetailBody(props: TaskDetailViewProps & { detail: TaskDetail; subtask: 
       {/* The title stays fixed under the breadcrumbs; only the content below it scrolls. */}
       <div className="w-full shrink-0 py-[14px]" style={{ paddingInline: DETAIL_PAD_X_PX }}>
         <h1 className="m-0 text-[18px] leading-[24px] font-medium text-foreground [overflow-wrap:anywhere]">{titleText}</h1>
+        {subtask || !props.actions ? null : <TaskActions {...props.actions} />}
       </div>
       <div className="min-h-0 w-full flex-1 overflow-x-hidden overflow-y-auto">
         {subtask ? null : (
@@ -231,6 +252,122 @@ function DetailBody(props: TaskDetailViewProps & { detail: TaskDetail; subtask: 
         <div className="w-full pt-[18px] pb-[32px]" style={{ paddingInline: DETAIL_PAD_X_PX }}>
           {tabBody}
         </div>
+      </div>
+    </div>
+  );
+}
+
+const ACTION_BUTTON =
+  "flex h-7 cursor-pointer items-center justify-center gap-1.5 rounded-md border border-shell-divider-header bg-shell-control px-3 text-ui font-medium text-foreground hover:bg-shell-highlight disabled:cursor-default disabled:opacity-50";
+const DESTRUCTIVE_BUTTON =
+  "flex h-7 cursor-pointer items-center justify-center gap-1.5 rounded-md bg-destructive px-3 text-ui font-medium text-destructive-foreground hover:opacity-90 disabled:cursor-default disabled:opacity-50";
+
+/** The actions Hub offers, their prompts and the last answer. */
+function TaskActions(props: TaskActionsProps) {
+  const { offered, pending, prompt, result } = props;
+  if (offered.length === 0 && !pending && !result) return null;
+  return (
+    <div className="mt-[12px] flex w-full flex-col gap-[8px]">
+      {offered.length > 0 || pending ? (
+        <div role="toolbar" aria-label="Task actions" className="flex flex-wrap items-center gap-[8px]">
+          {offered.map((action) => {
+            const spec = TASK_ACTIONS[action];
+            const running = pending === action;
+            return (
+              <button
+                key={action}
+                type="button"
+                data-action={action}
+                aria-busy={running || undefined}
+                disabled={pending !== null}
+                onClick={() => props.onPress(action)}
+                className={ACTION_BUTTON}
+              >
+                {running ? <Icon name="spinner" size={14} className="text-muted-foreground" /> : null}
+                {running ? spec.pending : spec.label}
+              </button>
+            );
+          })}
+        </div>
+      ) : null}
+      {prompt && offered.includes(prompt.action) ? (
+        <ActionPromptView prompt={prompt} disabled={pending !== null} onConfirm={props.onConfirm} onDismiss={props.onDismissPrompt} />
+      ) : null}
+      {result ? (
+        <div
+          role={result.kind === "done" ? "status" : "alert"}
+          data-action-result={result.kind}
+          className={`flex items-center gap-[8px] rounded-[8px] px-[12px] py-[8px] text-ui ${
+            result.kind === "done" ? "bg-shell-control text-muted-foreground" : "bg-destructive/10 text-destructive-foreground"
+          }`}
+        >
+          <Icon name={result.kind === "done" ? "check" : "error-circle"} size={16} />
+          <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{result.message}</span>
+          <button
+            type="button"
+            aria-label="Dismiss"
+            onClick={props.onDismissResult}
+            className="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded hover:bg-shell-highlight"
+          >
+            <Icon name="close" size={14} />
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function ActionPromptView({
+  prompt,
+  disabled,
+  onConfirm,
+  onDismiss,
+}: {
+  prompt: ActionPrompt;
+  disabled: boolean;
+  onConfirm: (action: TaskActionName, feedback: string) => void;
+  onDismiss: () => void;
+}) {
+  const spec = TASK_ACTIONS[prompt.action];
+  const [feedback, setFeedback] = useState("");
+  const fieldId = useId();
+  const destructive = spec.destructive;
+  return (
+    <div
+      role={destructive ? "alertdialog" : "dialog"}
+      aria-label={spec.label}
+      data-action-prompt={prompt.action}
+      className="flex flex-col gap-[8px] rounded-[8px] border border-shell-divider bg-shell-control px-[12px] py-[10px] text-ui"
+    >
+      {prompt.kind === "feedback" ? (
+        <>
+          <label htmlFor={fieldId} className="text-foreground">
+            What should change?
+          </label>
+          <textarea
+            id={fieldId}
+            value={feedback}
+            rows={3}
+            onChange={(event) => setFeedback(event.target.value)}
+            className="w-full resize-y rounded-md border border-shell-divider bg-background px-2 py-1 text-ui text-foreground"
+          />
+        </>
+      ) : (
+        <p className="m-0 text-foreground">{spec.confirm}</p>
+      )}
+      <div className="flex items-center gap-[8px]">
+        <button
+          type="button"
+          data-confirm={prompt.action}
+          disabled={disabled || (prompt.kind === "feedback" && !feedback.trim())}
+          onClick={() => onConfirm(prompt.action, feedback)}
+          className={destructive ? DESTRUCTIVE_BUTTON : ACTION_BUTTON}
+        >
+          {spec.label}
+        </button>
+        <button type="button" onClick={onDismiss} className={ACTION_BUTTON}>
+          Not now
+        </button>
       </div>
     </div>
   );

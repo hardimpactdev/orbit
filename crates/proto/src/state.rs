@@ -111,6 +111,10 @@ pub struct NodeState {
     /// The [`crate::station::StationIdentity::digest`] of the active Station installed on this node, when pinned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub station: Option<String>,
+    /// The host Station install state, its actual active release and each running Instance's reconciliation outcome,
+    /// from a Technician that reports them. [`Self::station`] stays the digest of the verified active release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub station_observation: Option<crate::station::StationObservation>,
     /// The IPv4 address of the node's Instance bridge (no prefix length), when the node has one. The Gateway compares
     /// it with the bridge address the websocket listener and each database server last bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -322,6 +326,7 @@ mod tests {
             pki: None,
             runtimes: None,
             station: None,
+            station_observation: None,
             bridge_address: None,
             firewall: None,
             instance_power: BTreeMap::new(),
@@ -518,7 +523,71 @@ mod tests {
         s.station = Some(id.digest());
         let report = serde_json::to_value(&s).unwrap();
         assert_eq!(report["station"], id.digest());
+        assert!(report.get("station_observation").is_none());
         assert_eq!(serde_json::from_value::<NodeState>(report).unwrap(), s);
+
+        // An older Technician's report: `station` but no `station_observation`, `known_roles` or `capabilities`.
+        let older: NodeState = serde_json::from_value(serde_json::json!({
+            "node": "n1",
+            "observed_at": "2026-01-01T00:00:00Z",
+            "roles": {},
+            "tools": {},
+            "settings": "s",
+            "station": id.digest(),
+        }))
+        .unwrap();
+        assert_eq!(older.station.as_deref(), Some(id.digest().as_str()));
+        assert_eq!(older.station_observation, None);
+    }
+
+    #[test]
+    fn station_observation_round_trips_and_tolerates_newer_states() {
+        use crate::station::{
+            InstanceStation, InstanceStationState, StationInstall, StationObservation,
+        };
+
+        let mut s = state();
+        s.station_observation = Some(StationObservation {
+            install: StationInstall::Mismatched,
+            active: Some("0.7.7".into()),
+            instances: BTreeMap::from([
+                (
+                    7,
+                    InstanceStation {
+                        state: InstanceStationState::DeferredBusy,
+                        target: Some("0.7.7".into()),
+                    },
+                ),
+                (
+                    8,
+                    InstanceStation {
+                        state: InstanceStationState::Failed,
+                        target: None,
+                    },
+                ),
+            ]),
+        });
+        let mut report = serde_json::to_value(&s).unwrap();
+        assert_eq!(report["station_observation"]["install"], "mismatched");
+        assert_eq!(
+            report["station_observation"]["instances"]["7"],
+            serde_json::json!({"state": "deferred_busy", "target": "0.7.7"})
+        );
+        assert_eq!(
+            serde_json::from_value::<NodeState>(report.clone()).unwrap(),
+            s
+        );
+
+        // States a newer Technician adds decode as unknown instead of failing the whole report.
+        report["station_observation"]["install"] = "quarantined".into();
+        report["station_observation"]["instances"]["7"]["state"] = "draining".into();
+        let back = serde_json::from_value::<NodeState>(report).unwrap();
+        let observation = back.station_observation.unwrap();
+        assert_eq!(observation.install, StationInstall::Unknown);
+        assert_eq!(
+            observation.instances[&7].state,
+            InstanceStationState::Unknown
+        );
     }
 
     fn network_health() -> (WireGuardObservation, BrokerObservation) {
