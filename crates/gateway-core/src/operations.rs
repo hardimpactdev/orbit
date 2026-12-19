@@ -192,7 +192,9 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::DATABASE_REGISTER
         | action::DATABASE_TEST_CLEAN
         | action::DATABASE_DESTROY => database_pool_timeout(1),
-        action::CONN_SESSION_ISSUE | action::CONN_SESSION_REVOKE => CONN_SESSION_ACTION_TIMEOUT,
+        action::CONN_SESSION_ISSUE
+        | action::CONN_HOST_SESSION_ISSUE
+        | action::CONN_SESSION_REVOKE => CONN_SESSION_ACTION_TIMEOUT,
         action::WEBSOCKET_LISTENER
         | action::METRICS_EXPORTER_REMOVE
         | action::INCUS_PEER_CLIENT_IDENTITY
@@ -1869,6 +1871,10 @@ mod tests {
         );
         assert_eq!(
             action_timeout(action::CONN_SESSION_ISSUE),
+            CONN_SESSION_ACTION_TIMEOUT
+        );
+        assert_eq!(
+            action_timeout(action::CONN_HOST_SESSION_ISSUE),
             CONN_SESSION_ACTION_TIMEOUT
         );
         assert_eq!(
