@@ -97,7 +97,12 @@ impl ConnApp {
     /// before relaunching for an update).
     pub(super) fn flush_thread_panels_sync(&mut self, cx: &gpui_kit::App) {
         self.panel_saves.scheduled = None;
-        let Some(path) = self.panel_saves.path.clone() else {
+        let Some(path) = self
+            .panel_saves
+            .path
+            .clone()
+            .filter(|_| crate::handover::saves_allowed())
+        else {
             return;
         };
         let layout = self.current_thread_panels(cx);
@@ -111,7 +116,10 @@ impl ConnApp {
     }
 
     fn schedule_thread_panel_save(&mut self, delay: Duration, cx: &mut Context<'_, Self>) {
-        if self.panel_saves.path.is_none() || self.panel_saves.quitting {
+        if self.panel_saves.path.is_none()
+            || self.panel_saves.quitting
+            || !crate::handover::saves_allowed()
+        {
             return;
         }
         self.panel_saves.scheduled = Some(cx.spawn(async move |this, cx| {
@@ -138,7 +146,7 @@ impl ConnApp {
         let Some(path) = self.panel_saves.path.clone() else {
             return;
         };
-        if self.panel_saves.quitting {
+        if self.panel_saves.quitting || !crate::handover::saves_allowed() {
             return;
         }
         if self.panel_saves.in_flight.is_some() {
@@ -199,7 +207,11 @@ impl ConnApp {
     ) -> impl std::future::Future<Output = ()> + use<> {
         self.panel_saves.quitting = true;
         self.panel_saves.scheduled = None;
-        let path = self.panel_saves.path.clone();
+        let path = self
+            .panel_saves
+            .path
+            .clone()
+            .filter(|_| crate::handover::saves_allowed());
         let latest = path.as_ref().map(|_| self.current_thread_panels(cx));
         let in_flight = self
             .panel_saves

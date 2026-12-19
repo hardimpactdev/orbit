@@ -48,19 +48,25 @@ impl ConnApp {
         {
             return;
         }
+        // A handover guest reads files but serves no agent panel until it takes over.
+        let guest = crate::handover::waiting();
         if let Some(old) = self.files_subscription.take()
             && !next
                 .as_ref()
                 .is_some_and(|new| new.connection.same_connection(&old.connection))
         {
-            old.connection
-                .subscribe_panel_requests(Some(self.device_name()));
+            if guest {
+                old.connection.unsubscribe_panel_requests();
+            } else {
+                old.connection
+                    .subscribe_panel_requests(Some(self.device_name()));
+            }
         }
         if let Some(next) = &next {
             next.connection.subscribe_files_thread(
                 Some(self.device_name()),
                 Some(next.thread.clone()),
-                false,
+                guest,
             );
         }
         self.files_subscription = next;

@@ -1,0 +1,324 @@
+//! Headless tests for the app's side of an update handover (`handover_flow.rs`): what a quiet
+//! guest leaves alone until it takes over, what an outgoing app stops writing once it handed
+//! over, and how an "Update ready" click waits for an agent's panel request.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use conn_theme::Tokens;
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, Bounds, Entity, Point, TestAppContext, WindowBounds,
+    WindowOptions, px, size,
+};
+
+use super::{ConnApp, HandoverUiState};
+use crate::handover::{self, AgentCallGuard, Go, TestHandover};
+use crate::session_state::SessionState;
+use crate::theme::apply_kit_theme;
+
+fn mount(
+    cx: &mut TestAppContext,
+    session_path: Option<PathBuf>,
+) -> (AnyWindowHandle, Entity<ConnApp>) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        let theme = crate::live::default_theme();
+        let tokens = Tokens::derive(&theme);
+        apply_kit_theme(&tokens, cx);
+        crate::app::register_keybindings(cx);
+        let bounds = Bounds::new(Point::default(), size(px(1280.0), px(800.0)));
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            ..Default::default()
+        };
+        let Ok(opened) = gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| {
+                ConnApp::new_with_session_state_for_test(
+                    theme.id,
+                    tokens,
+                    SessionState::default(),
+                    session_path,
+                    None,
+                    window,
+                    cx,
+                )
+            })
+        }) else {
+            panic!("failed to open headless test window");
+        };
+        opened
+    })
+}
+
+/// A connection that never answers.
+fn silent_config() -> conn_client::ServerConfig {
+    conn_client::ServerConfig {
+        http_base_url: url::Url::parse("http://127.0.0.1:9").expect("a url"),
+        credential: conn_client::Credential::Bearer("test-token".to_owned()),
+    }
+}
+
+fn take_over(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    app: &Entity<ConnApp>,
+    go: Option<Go>,
+) {
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| app.take_over(go, window, cx));
+    })
+    .expect("window");
+}
+
+fn change_layout(cx: &mut TestAppContext, app: &Entity<ConnApp>) {
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.layout.sidebar_open = !app.layout.sidebar_open;
+            app.schedule_session_state_save(cx);
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn a_guest_writes_no_session_state_until_it_takes_over(cx: &mut TestAppContext) {
+    let _state = TestHandover::incoming();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("session_state.json");
+    let (window, app) = mount(cx, Some(path.clone()));
+
+    change_layout(cx, &app);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(!path.exists(), "a debounced save waits for the takeover");
+
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| app.flush_session_state_now(Some(window), cx));
+    })
+    .expect("window");
+    let quit = cx.update(|cx| app.update(cx, |app, cx| app.quit_saves(cx)));
+    futures::executor::block_on(quit);
+    assert!(!path.exists(), "a guest's flush and quit write nothing");
+
+    take_over(cx, window, &app, Some(Go::default()));
+    assert!(!handover::waiting());
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| app.flush_session_state_now(Some(window), cx));
+    })
+    .expect("window");
+    assert!(
+        path.exists(),
+        "after the takeover the new copy owns the file"
+    );
+}
+
+#[gpui_kit::test]
+fn an_outgoing_app_writes_nothing_once_it_handed_over(cx: &mut TestAppContext) {
+    let _state = TestHandover::outgoing();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("session_state.json");
+    let (window, app) = mount(cx, Some(path.clone()));
+
+    handover::set_handed_over(true);
+    change_layout(cx, &app);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| app.flush_session_state_now(Some(window), cx));
+    })
+    .expect("window");
+    let quit = cx.update(|cx| app.update(cx, |app, cx| app.quit_saves(cx)));
+    futures::executor::block_on(quit);
+    assert!(
+        !path.exists(),
+        "the session file the new copy reads is never overwritten"
+    );
+
+    // An aborted handover writes again.
+    handover::set_handed_over(false);
+    let quit = cx.update(|cx| app.update(cx, |app, cx| app.session_state_on_quit(cx)));
+    futures::executor::block_on(quit);
+    assert!(path.exists());
+}
+
+#[gpui_kit::test]
+fn a_guest_opens_the_outbox_only_at_takeover(cx: &mut TestAppContext) {
+    let _state = TestHandover::incoming();
+    let (window, app) = mount(cx, None);
+    cx.update(|cx| app.update(cx, |app, cx| app.open_outbox_for_test(cx)));
+    assert!(
+        cx.read(|cx| app.read(cx).sends.store_for_test().is_none()),
+        "the outgoing app may still be sending from it"
+    );
+    take_over(cx, window, &app, None);
+    assert!(
+        cx.read(|cx| app.read(cx).sends.store_for_test().is_some()),
+        "the takeover opens and recovers it"
+    );
+}
+
+#[gpui_kit::test]
+fn a_guest_serves_agent_panels_only_after_it_takes_over(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let _state = TestHandover::incoming();
+    let (window, app) = mount(cx, None);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connect_primary_for_test(silent_config().http_base_url, "primary", cx);
+            app.connect_linked_for_test("env-x", silent_config(), cx);
+        });
+    });
+    assert_eq!(
+        handover::panel_subscriptions(),
+        0,
+        "a guest serves no agent"
+    );
+    let connections = cx.read(|cx| {
+        let app = app.read(cx);
+        app.connection.iter().count() + app.linked_connections().len()
+    });
+    assert_eq!(
+        connections, 2,
+        "the primary and the linked environment connect"
+    );
+
+    take_over(cx, window, &app, Some(Go::default()));
+    assert_eq!(
+        handover::panel_subscriptions(),
+        2,
+        "the takeover subscribes the primary and every linked connection"
+    );
+}
+
+#[gpui_kit::test]
+fn a_normal_launch_serves_agent_panels_on_connect(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let _state = TestHandover::outgoing();
+    let (_window, app) = mount(cx, None);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connect_primary_for_test(silent_config().http_base_url, "primary", cx);
+            app.connect_linked_for_test("env-x", silent_config(), cx);
+        });
+    });
+    assert_eq!(handover::panel_subscriptions(), 2);
+}
+
+fn click(cx: &mut TestAppContext, window: AnyWindowHandle, app: &Entity<ConnApp>) {
+    cx.update_window(window, |_, window, cx| {
+        app.update(cx, |app, cx| app.click_update(window, cx));
+    })
+    .expect("window");
+}
+
+fn ui_state(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> (HandoverUiState, usize) {
+    cx.read(|cx| {
+        let app = app.read(cx);
+        (app.handover.state, app.handover.starts)
+    })
+}
+
+#[gpui_kit::test]
+fn an_update_click_waits_for_the_agent_call_in_flight(cx: &mut TestAppContext) {
+    let _state = TestHandover::outgoing();
+    let (window, app) = mount(cx, None);
+    // No bundle to relaunch here: the fallback restart does nothing in a test.
+    assert!(cx.read(|cx| app.read(cx).running_bundle.is_none()));
+
+    let call = AgentCallGuard::new();
+    click(cx, window, &app);
+    assert_eq!(ui_state(cx, &app), (HandoverUiState::WaitingForAgent, 0));
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.run_until_parked();
+    assert_eq!(
+        ui_state(cx, &app),
+        (HandoverUiState::WaitingForAgent, 0),
+        "it waits while the call runs"
+    );
+
+    drop(call);
+    cx.executor().advance_clock(Duration::from_millis(60));
+    cx.run_until_parked();
+    assert_eq!(ui_state(cx, &app).1, 1, "it starts once the call ended");
+    assert_ne!(ui_state(cx, &app).0, HandoverUiState::WaitingForAgent);
+}
+
+#[gpui_kit::test]
+fn a_second_update_click_stops_waiting_for_the_agent(cx: &mut TestAppContext) {
+    let _state = TestHandover::outgoing();
+    let (window, app) = mount(cx, None);
+    let _call = AgentCallGuard::new();
+    click(cx, window, &app);
+    assert_eq!(ui_state(cx, &app), (HandoverUiState::WaitingForAgent, 0));
+    click(cx, window, &app);
+    assert_eq!(ui_state(cx, &app).1, 1, "the second click starts at once");
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.run_until_parked();
+    assert_eq!(
+        ui_state(cx, &app).1,
+        1,
+        "the cancelled wait starts nothing more"
+    );
+}
+
+#[gpui_kit::test]
+fn an_update_click_without_agent_calls_starts_at_once(cx: &mut TestAppContext) {
+    let _state = TestHandover::outgoing();
+    let (window, app) = mount(cx, None);
+    click(cx, window, &app);
+    assert_eq!(ui_state(cx, &app).1, 1);
+}
+
+#[gpui_kit::test]
+fn a_guest_is_ready_once_its_view_settled(cx: &mut TestAppContext) {
+    let _state = TestHandover::incoming();
+    let (_window, app) = mount(cx, None);
+    let ready = |cx: &mut TestAppContext, elapsed| cx.read(|cx| app.read(cx).guest_ready(elapsed));
+    assert!(
+        ready(cx, handover::LOAD_TIMEOUT),
+        "the load timeout always ends the wait"
+    );
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.shell.synchronized = true;
+            app.pending_restore_thread_id = None;
+            app.layout.selected_thread_id = None;
+        });
+    });
+    assert!(
+        ready(cx, Duration::ZERO),
+        "a synced shell without a thread is ready"
+    );
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.pending_restore_thread_id = Some("t".to_owned())
+        });
+    });
+    assert!(
+        !ready(cx, Duration::ZERO),
+        "the restored thread is not resolved yet"
+    );
+}
+
+#[gpui_kit::test]
+fn a_takeover_with_go_applies_its_view(cx: &mut TestAppContext) {
+    let _state = TestHandover::incoming();
+    let (window, app) = mount(cx, None);
+    take_over(
+        cx,
+        window,
+        &app,
+        Some(Go {
+            active: false,
+            sidebar_scroll_y: Some(-40.0),
+            ..Go::default()
+        }),
+    );
+    assert!(!handover::waiting());
+    assert!(handover::saves_allowed());
+    assert!(
+        !handover::cef_deferred(),
+        "without an outgoing process to wait for, Chromium may start"
+    );
+    // A second GO changes nothing.
+    take_over(cx, window, &app, Some(Go::default()));
+}

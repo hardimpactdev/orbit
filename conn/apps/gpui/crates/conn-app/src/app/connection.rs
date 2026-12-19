@@ -55,7 +55,7 @@ impl ConnApp {
         connection.subscribe_shell_with_idle_subagents();
         connection.subscribe_server_config();
         connection.set_hosts_agent_tabs(crate::runtime_warmup::hosts_agent_tabs());
-        connection.subscribe_panel_requests(Some(device_name));
+        super::handover_flow::serve_agent_panels(&connection, device_name);
         (connection, events)
     }
 

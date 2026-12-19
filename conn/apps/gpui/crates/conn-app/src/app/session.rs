@@ -86,7 +86,7 @@ pub(super) struct SessionSaves {
     /// The main window, to read the focus in the quit hook.
     window: Option<AnyWindowHandle>,
     scheduled: Option<Task<()>>,
-    quitting: bool,
+    pub(super) quitting: bool,
 }
 
 impl SessionSaves {
@@ -115,6 +115,18 @@ impl SessionSaves {
             scheduled: None,
             quitting: false,
         }
+    }
+
+    /// Takes `saved` as what is on disk: an update handover's outgoing app wrote it last.
+    pub(super) fn adopt_written(&mut self, saved: SessionState) {
+        self.latest_window = saved.window.clone();
+        self.last_written = Some(saved.clone());
+        self.last_scheduled = Some(saved);
+    }
+
+    /// Drops the loaded session's view: an update handover applies the live one instead.
+    pub(super) fn drop_pending_view(&mut self) {
+        self.pending_view = None;
     }
 }
 
@@ -233,7 +245,9 @@ impl ConnApp {
     /// thread of the saved environment. Runs as the root renders, before the sidebar lays out, so
     /// the offset is clamped to its real content.
     pub(super) fn apply_restored_view(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        if self.session_saves.pending_view.is_none() {
+        // The new copy of an update handover waits for the outgoing app's live view, and must not
+        // move the keyboard behind its concealed window.
+        if self.session_saves.pending_view.is_none() || crate::handover::waiting() {
             return;
         }
         if self.user_selected_thread {
@@ -253,17 +267,8 @@ impl ConnApp {
         let Some(view) = self.session_saves.pending_view.take() else {
             return;
         };
-        if let Some(selection) = view.selection.filter(|s| {
-            self.layout.selected_thread_id.as_deref() == Some(s.thread_id.as_str())
-                && self.thread_env(&s.thread_id).unwrap_or_default() == s.environment
-        }) {
-            self.chat.update(cx, |chat, cx| {
-                chat.restore_composer_selection(
-                    &selection.thread_id,
-                    selection.start..selection.end,
-                    cx,
-                );
-            });
+        if let Some(selection) = view.selection {
+            self.restore_saved_selection(selection, cx);
         }
         let scrolled = self.sidebar_tree.scroll().offset().y != px(0.0);
         let focused = window
@@ -275,6 +280,27 @@ impl ConnApp {
         if focused {
             self.capture_live_focus(window, cx);
         }
+    }
+
+    /// Restores a saved composer selection, only in the saved thread of the saved environment
+    /// when it shows.
+    pub(super) fn restore_saved_selection(
+        &mut self,
+        selection: SavedSelection,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.layout.selected_thread_id.as_deref() != Some(selection.thread_id.as_str())
+            || self.thread_env(&selection.thread_id).unwrap_or_default() != selection.environment
+        {
+            return;
+        }
+        self.chat.update(cx, |chat, cx| {
+            chat.restore_composer_selection(
+                &selection.thread_id,
+                selection.start..selection.end,
+                cx,
+            );
+        });
     }
 
     /// Scrolls the sidebar to `sidebar_scroll_y` and gives the keyboard to `focus` where it shows.
@@ -332,7 +358,10 @@ impl ConnApp {
     /// Schedules a debounced background save of `session_state.json` when the current state
     /// differs from the last written/scheduled snapshot.
     pub(super) fn schedule_session_state_save(&mut self, cx: &mut Context<'_, Self>) {
-        if self.session_saves.path.is_none() || self.session_saves.quitting {
+        if self.session_saves.path.is_none()
+            || self.session_saves.quitting
+            || !crate::handover::saves_allowed()
+        {
             return;
         }
         let snapshot = self.current_session_state(cx);
@@ -351,7 +380,7 @@ impl ConnApp {
         let Some(path) = self.session_saves.path.clone() else {
             return;
         };
-        if self.session_saves.quitting {
+        if self.session_saves.quitting || !crate::handover::saves_allowed() {
             return;
         }
         let snapshot = self.current_session_state(cx);
@@ -380,7 +409,12 @@ impl ConnApp {
             self.session_saves.latest_window = Some(capture_window_bounds(window, cx));
             self.capture_live_focus(window, cx);
         }
-        let Some(path) = self.session_saves.path.clone() else {
+        let Some(path) = self
+            .session_saves
+            .path
+            .clone()
+            .filter(|_| crate::handover::saves_allowed())
+        else {
             return;
         };
         let snapshot = self.current_session_state(cx);
@@ -413,7 +447,12 @@ impl ConnApp {
         if let Some(handle) = self.session_saves.window {
             let _ = handle.update(cx, |_, window, cx| self.capture_live_focus(window, cx));
         }
-        let path = self.session_saves.path.clone();
+        // After an update handover the new copy owns the file; a guest has nothing to write.
+        let path = self
+            .session_saves
+            .path
+            .clone()
+            .filter(|_| crate::handover::saves_allowed());
         let latest = path.as_ref().map(|_| self.current_session_state(cx));
         let written = self.session_saves.last_written.clone();
         let generation =
@@ -462,7 +501,9 @@ impl ConnApp {
     }
 
     /// Flushes all local screen/draft/sidebar/panel state immediately, spawns a clean detached
-    /// relaunch of the updated `.app` bundle, and quits this process.
+    /// relaunch of the updated `.app` bundle, and quits this process. The "Update ready" pill
+    /// hands over invisibly instead ([`Self::click_update`]) where the window allows, and falls
+    /// back to this.
     pub(crate) fn restart_for_update(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.session_saves.quitting {
             return;

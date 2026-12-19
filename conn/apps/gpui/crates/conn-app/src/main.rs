@@ -13,6 +13,7 @@ pub(crate) use conn_panel_files::editor_settings;
 pub(crate) use conn_ui::file_icons;
 mod fixture;
 pub(crate) use conn_assets::fonts;
+mod handover;
 mod header;
 pub(crate) use conn_ui::icons;
 mod live;
@@ -206,6 +207,13 @@ fn main() {
 
     stderr_log::install();
     panic_log::install();
+    // An update handover's new copy tells the outgoing app it started (`handover.rs`).
+    handover::announce_start();
+    let guest = handover::incoming();
+    // Read now: the outgoing app removes the channel folder once it has quit.
+    let handover_mask = guest
+        .and_then(|incoming| handover::read_file(&incoming.dir, handover::MASK))
+        .and_then(|png| handover::mask_image(&png));
     // Capture the canonical `.app` install path and launch-time commit SHA once at startup,
     // before Orbit's silent `macos.app_install` swap can rename the running bundle on disk.
     let running_bundle = update_check::RunningBundle::detect_at_launch();
@@ -248,7 +256,7 @@ fn main() {
             eprintln!("conn-app: could not initialize HTTP client for remote assets: {error}");
         }
     }
-    application.run(|cx| {
+    application.run(move |cx| {
         gpui_kit::init(cx);
         fonts::register(cx);
         editor_settings::init(cx);
@@ -310,10 +318,16 @@ fn main() {
                 app_owns_titlebar_drag: true,
                 window_min_size: Some(size(px(MIN_WINDOW_WIDTH_PX), px(MIN_WINDOW_HEIGHT_PX))),
                 app_id: Some("conn".into()),
+                // A handover guest renders behind the outgoing window and never takes focus.
+                show: guest.is_none(),
+                focus: guest.is_none(),
                 ..Default::default()
             },
             cx,
             move |window, cx| {
+                if let Some(incoming) = guest {
+                    handover::conceal(window, incoming.frame, incoming.below);
+                }
                 cx.new(|cx| {
                     ConnApp::new_with_boot_state(
                         theme.id,
@@ -330,23 +344,44 @@ fn main() {
             },
         )
         .expect("failed to open Conn main window");
-        // Become the active app with the window in front, as a launched app should.
-        cx.activate(true);
-        // Chromium starts on its first use (a Browser tab, an agent's page, an embedded
-        // document). Only its download and helper apps are prepared now, off the main thread.
-        runtime_warmup::prepare_after_launch();
+        if guest.is_none() {
+            // Become the active app with the window in front, as a launched app should.
+            cx.activate(true);
+            // Chromium starts on its first use (a Browser tab, an agent's page, an embedded
+            // document). Only its download and helper apps are prepared now, off the main
+            // thread. A handover guest prepares them once the old process exits.
+            runtime_warmup::prepare_after_launch();
+        }
         window
             .update(cx, |_, window, cx| {
                 menus::install_main_window(window, cx);
-                window.activate_window();
+                if guest.is_none() {
+                    window.activate_window();
+                }
             })
             .ok();
         let (control_tx, control_rx) =
             tokio::sync::mpsc::unbounded_channel::<conn_desktop::control::IncomingControlRequest>();
-        let control_server = start_desktop_control_socket(control_tx);
+        // The outgoing app still serves the control socket; a guest starts it at takeover.
+        let (control_server, deferred_control) = if guest.is_some() {
+            let start: app::DeferredControl =
+                Box::new(move || start_desktop_control_socket(control_tx));
+            (None, Some(start))
+        } else {
+            (start_desktop_control_socket(control_tx), None)
+        };
         app.update(cx, |app, cx| {
             app.attach_activation_channels(url_rx, control_rx, control_server, window, cx);
         });
+        if let Some(deferred_control) = deferred_control {
+            window
+                .update(cx, |_, window, cx| {
+                    app.update(cx, |app, cx| {
+                        app.begin_quiet_guest(handover_mask, deferred_control, window, cx);
+                    });
+                })
+                .ok();
+        }
         #[cfg(feature = "automation")]
         automation::serve(&app, window, cx);
         #[cfg(not(feature = "automation"))]

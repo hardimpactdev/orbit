@@ -16,6 +16,10 @@ impl ConnApp {
     /// Brings the preview host in line with the tabs of every thread and the connections of
     /// every environment. Cheap when nothing changed.
     pub(super) fn sync_preview_host(&mut self, cx: &mut Context<'_, Self>) {
+        // A handover guest hosts no agent tab until it takes over (`start_deferred_services`).
+        if crate::handover::waiting() {
+            return;
+        }
         let envs = self.preview_envs();
         let panel = self.right_panel.read(cx);
         let mut tabs: Vec<DesiredTab> = self

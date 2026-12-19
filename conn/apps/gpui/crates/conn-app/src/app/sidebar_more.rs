@@ -189,7 +189,11 @@ impl SidebarState {
     }
 
     pub(super) fn save(&self) {
-        let Some(path) = &self.prefs_path else {
+        let Some(path) = self
+            .prefs_path
+            .as_ref()
+            .filter(|_| crate::handover::saves_allowed())
+        else {
             return;
         };
         let json = SidebarPrefs {
@@ -209,6 +213,22 @@ impl SidebarState {
         if let Err(err) = write() {
             eprintln!("sidebar: could not save {}: {err}", path.display());
         }
+    }
+
+    /// Reads the saved shelf choice and widths again (an update handover's outgoing app may
+    /// have changed them after this copy started).
+    pub(super) fn reload_prefs(&mut self) {
+        let Some(prefs) = self
+            .prefs_path
+            .as_deref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .map(|text| SidebarPrefs::from_json(&text))
+        else {
+            return;
+        };
+        self.settled_expanded = prefs.settled_expanded;
+        self.sidebar_width = prefs.sidebar_width;
+        self.right_panel_width = prefs.right_panel_width;
     }
 
     /// The widths kept from the last launch, none for one never dragged.

@@ -35,6 +35,9 @@ pub(crate) mod details_schedules;
 pub(crate) mod details_tasks;
 mod draft_actions;
 mod events;
+mod handover_flow;
+#[cfg(test)]
+mod handover_tests;
 #[cfg(test)]
 mod held_session_tests;
 mod hover_prefetch;
@@ -82,6 +85,7 @@ mod thread_links_tests;
 mod thread_panels;
 mod threads;
 
+pub(crate) use self::handover_flow::{DeferredControl, HandoverUiState};
 pub(crate) use self::sidebar_more::PressMode;
 
 actions!(
@@ -369,6 +373,8 @@ pub(crate) struct ConnApp {
     available_update: Option<crate::update_check::AvailableUpdate>,
     /// Background 30 s polling task checking `<install_path>/Contents/Info.plist`.
     _update_check_task: Option<gpui_kit::Task<()>>,
+    /// An update handover: the "Update ready" click here, or this copy's quiet guest.
+    handover: handover_flow::HandoverSlot,
     /// The interceptor used the keystroke being dispatched; the root's key handler skips it.
     keystroke_consumed: bool,
     /// Where drafts are kept across restarts; `None` keeps them in memory only.
@@ -1163,6 +1169,7 @@ impl ConnApp {
             running_bundle,
             available_update: None,
             _update_check_task: None,
+            handover: handover_flow::HandoverSlot::default(),
             keystroke_consumed: false,
             drafts_path: crate::drafts::drafts_file_path(),
             saved_drafts_json: None,

@@ -143,6 +143,7 @@ impl ConnApp {
                 header_rename: (self.rename_in_header && self.renaming_thread_id.is_some())
                     .then_some(&self.rename_input),
                 available_update: self.available_update.as_ref(),
+                update_state: self.handover.state,
                 tokens: &self.tokens,
                 geometry: &self.geometry,
             },

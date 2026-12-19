@@ -1582,12 +1582,16 @@ impl ConnApp {
     ///
     /// GPUI gives every quit hook 200 ms in total. The two run side by side, so a slow panel
     /// write cannot keep the shells from being written: their writes have no await point.
+    ///
+    /// After an update handover the new copy owns these files, and a guest that quits before
+    /// taking over has nothing of its own to keep: neither writes the shells.
     pub(super) fn quit_saves(
         &mut self,
         cx: &mut Context<'_, Self>,
     ) -> impl std::future::Future<Output = ()> + use<> {
-        let primary = self.save_primary_shell(true);
-        let linked = self.linked_on_quit();
+        let allowed = crate::handover::saves_allowed();
+        let primary = self.save_primary_shell(true).filter(|_| allowed);
+        let linked = self.linked_on_quit(allowed);
         let panels = self.thread_panels_on_quit(cx);
         let session = self.session_state_on_quit(cx);
         async move {
@@ -1602,8 +1606,11 @@ impl ConnApp {
 
     /// Writes the dirty linked shells at quit, at once and in this call. Waits for a write in
     /// flight, so this one lands last.
-    pub(super) fn linked_on_quit(&mut self) -> impl std::future::Future<Output = ()> + use<> {
-        let store = self.linked.store.clone();
+    pub(super) fn linked_on_quit(
+        &mut self,
+        allowed: bool,
+    ) -> impl std::future::Future<Output = ()> + use<> {
+        let store = self.linked.store.clone().filter(|_| allowed);
         let writes = if store.is_some() {
             self.take_linked_shell_writes(true)
         } else {
@@ -2722,7 +2729,7 @@ impl ConnApp {
             },
         );
         connection.set_hosts_agent_tabs(crate::runtime_warmup::hosts_agent_tabs());
-        connection.subscribe_panel_requests(Some(device_name));
+        super::handover_flow::serve_agent_panels(&connection, device_name);
         self.start_engine(&environment_id, connection, cx);
     }
 
@@ -3519,7 +3526,7 @@ mod tests {
                     .saved_at
                     .insert("mini".to_owned(), Instant::now());
                 app.linked.dirty.insert("mini".to_owned());
-                app.linked_on_quit()
+                app.linked_on_quit(true)
             })
         });
         use futures::FutureExt as _;

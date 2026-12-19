@@ -449,6 +449,11 @@ impl ConnApp {
     /// Shows the selected thread's messages on their way, removes the ones its rows now show,
     /// and sends what can go.
     pub(super) fn sync_pending_sends(&mut self, cx: &mut Context<'_, Self>) {
+        // A handover guest leaves the outbox to the outgoing app, which may still be sending
+        // from it; it opens and recovers it at takeover (`start_deferred_services`).
+        if crate::handover::waiting() {
+            return;
+        }
         let account = self.outbox_account();
         self.sends.ensure(&account);
         self.reconcile_outbox();

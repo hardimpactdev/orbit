@@ -492,7 +492,13 @@ impl ConnApp {
             }
         });
         self.drafts.drop_unreachable(|id| with_content.contains(id));
-        let Some(path) = &self.drafts_path else {
+        // A handover guest reads the outgoing app's drafts at takeover; after handing over,
+        // the new copy owns the file.
+        let Some(path) = self
+            .drafts_path
+            .as_ref()
+            .filter(|_| crate::handover::saves_allowed())
+        else {
             return;
         };
         let Some(json) = self
