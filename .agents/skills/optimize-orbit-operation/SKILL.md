@@ -28,6 +28,7 @@ Use the [fan-out guide](../../../dev/fanout/README.md) on an authorized host. Ve
 
 - For independent timing samples, restore and replay setup or demonstrate equivalent starting state. Compare actual stored and live fixtures across arms, including rule contents, order, drift state and pending work. Discard mismatched pairs.
 - Treat wall time after a recorded timestamp as an interval that can include scheduling, persistence and observation delays. Attribute cost only with correlated monotonic spans around the stage itself.
+- For live attribution, emit concise `tracing::info!` summaries or structured receipt `phases`. Production `orbit-agent` defaults to `INFO` with `RUST_LOG` unset (`beast`, `shark`, `nick`, 19 Dec 2026). `tracing::debug!` is invisible there.
 - Match build profile, toolchain, resources, topology, caller, data volume, concurrency, cache policy, warmups and instrumentation. Separate cold, warm, changed, repeat and failure distributions. Use fresh idempotency keys for independent starts where supported. Reserve key reuse for replay tests.
 - Time with a monotonic clock from public submission through verified completion. Correlate by operation ID. Record acceptance, terminal outcome and required independent verification separately. Separate operation latency from proof preparation and reset, readiness, observation and cleanup costs. Follow `docs/guides/follow-an-operation.mdx` for client polling. Bound observer lag with a deadline and short fallback interval for missed events. Measure actual lag and verification overhead separately. Treat differences within observation noise as unresolved. Use correlated internal spans to diagnose smaller differences. Never claim a win from earlier 202, deferred work or faster polling.
 - Overlay each branch's trace on the Mermaid sequence diagram. Mark dispatch, queue waits, locks, durable writes, receipts, readbacks and joins. Check which outputs each successor consumes. Compare observed order and overlap with arrows and `par` branches using causal IDs and local durations across hosts. Investigate unexpected serialization and missing barriers. Count overlapping time once on the longest dependent path. `docs/flows/check.py` checks structure and generated data only. It cannot establish runtime ordering.
@@ -59,15 +60,15 @@ For wins and rejected trials, link evidence to the mechanism, affected path, con
 
 After each merged optimization PR or completed measurement cycle, update the matching report in Orbit Documents under `reports/` before starting the next cycle. Update this skill at the same time only if a durable lesson or rule changed.
 
-## Live baseline · 18 Dec 2026
+## Live baseline · 19 Dec 2026
 
-Remeasure on the target fleet. See Orbit Documents reports 03–05 (docs 337–339) for earlier trials.
+Remeasure on the target fleet. Orbit report 339 records the 25-PR wave.
 
-- **`instance.deploy`** (#380 and `Main deploy ready`) — Median fell from 374.4 to 36.4 s. All sampled deploys used `"from": "published"`.
-- **`instance.replica`** (#416, #431) — Two-hop inner ZFS refresh and a persistent destination root stage cut steady state from 85–117 to 50.6–68.6 s (12/12 succeeded). Pulls previously took 75–107 s combined. Now `root_pull` takes 8.3–19.6 s and `inner_pull` 11.4–19.0 s.
-- **Linux task instance `instance.create`** (#459) — Reusing the seed’s fleet runtime (`kept: "record"`) cut 500–550 s with local Rust builds to 16.7–24.4 s (5/5 succeeded). For restricted Linux task instances, the Gateway sets `base_branch: None` to start at the copied seed’s HEAD only when the default instance tracks the Project default branch, enables `auto_deploy`, names a nonblank `merge_check` and has a valid `seed_commit` with matching `seed_snapshot` (`seed-<commit>`).
-- **`node.converge`** (#472) — Deferring busy instances cut fleet runs from 162–709 s with lock stalls to 23.8–31.5 s.
-- **macOS VMPal** (#387, `nick`) — `instance.create` took 50.1–179.5 s. Check `start` first (27.5–103.4 s), then `conn` (14.0–22.3 s), `home` (0.4–27.7 s) and `checkout` (6.5–23.4 s). `instance.destroy` took 0.9 s.
+- **`instance.replica`** — Shark 27.7–30.8 s (from 108–117 s), Sabre 30.7–37.7 s (from 85–95 s).
+- **Linux task instance `instance.create`** — 14.1–16.4 s (`from: "seed"`, Shark `container` 6.3–6.6 s).
+- **`instance.deploy`** (nested default instance, #380 / #461 / #600) — Dual-binary publish 39.3 s (`fleet` 24.1 s), unchanged 16.6–29.5 s (`fleet` 3.4–6.8 s).
+- **macOS `instance.create`** (`nick`) — Steady state 47.4–53.1 s (`start` 26–27 s, `conn` 16.1–18.1 s, `checkout` 3.3–7.9 s, `home` + `model` 0.3–1.5 s).
+- **Fleet `node.converge`** — 11.8–31.0 s (`*` 20.5 s).
 
 ## Firewall allow pilot · Orbit report 257
 
@@ -107,9 +108,16 @@ When `app-dev` is slow with only `changed: ['caddy load']`, check for an instanc
 
 Walk `Error::source()` before adding retries. `async-nats 0.53.0` wraps TLS handshake errors other than hostname errors as `ConnectErrorKind::Io`. Retry only transient causes such as `TimedOut` and `ConnectionRefused`.
 
-## Replica coalescing and macOS VMPal phases · Orbit report 339
+## Create, deploy and replication · Orbit report 339
 
 Check `phases` on Linux and macOS before changing code. Separate lock contention from container or VM work. Since #387 merged, VMPal emits `{state, seconds}` entries including `lock_wait` and omits skipped `home`, `checkout` and `project` phases.
+
+- **Linux seed selection** (#459) — For restricted Linux task instances, the Gateway sets `base_branch: None` to start at the copied seed’s HEAD only when the default instance tracks the Project default branch, enables `auto_deploy`, names a nonblank `merge_check` and has a valid `seed_commit` with matching `seed_snapshot` (`seed-<commit>`).
+- **Linux replica creates** (#598) — Record runtime selection config once. Let mandatory pre-boot `rebind::rewrite()` publish `node_bound_files()` once.
+- **macOS VMPal** — Prepare the host Git bare mirror and bundle during VM boot. Use RAII scratch directories and join preparation before rollback (#494). Batch `home` and `model` into one `vmpal cp` and one `vmpal exec` (8.1–27.7 s to 0.3–1.5 s, #511). Split `start_conn` so guest `checkout` runs between `restart_conn` and `verify_conn_ready`. Keep VMPal CLI calls serial (#576).
+- **Nested fleet deploy** (#600) — In `orbit-runtime-refresh`, compare both staged digests and running `/proc/<pid>/exe` before restarting `nats-server` or `orbit-gateway`. Matching files alone can hide an interrupted publish. In `fanout-fleet.py`, cache `agent_of(GATEWAY)` and skip redundant work on healthy, already-joined nodes. Preserve `settle()` and all repair paths.
+
+### Replica coalescing and relay cleanup
 
 Look for existing Gateway desired state such as `instances.seed_revision` before adding columns, queues or RPCs. In `db.rs` post-commit hooks, `locks.release(id)` releases `Holder::Operation` holds before follow-ups spawn. A `Holder::Claim` drops with the runner guard. Test both commit orders for the revision update and transfer completion. Check for lost wakeups and retry loops at equal revisions.
 
@@ -120,7 +128,10 @@ In replica `Step::Finish` (#469), always wait for source `finish_migration` befo
 - Use local loopback `type: "migration", mode: "push", refresh: true` over the Unix socket. Repeated restore/prune cycles transferred about 2.6% of full-copy wire bytes. Local `type: "copy", refresh: true` rejects modified Btrfs-on-ZFS stages (`modified since most recent snapshot`) and erases ancestry on snapshot clones.
 - Clone only named snapshots (`<base>/<snap>`, `volume_only: true`). Cloning the tip leaves `@copy-<uuid>` and blocks future refreshes. Never mount or read a Btrfs refresh base directly (`btrfs rescue zero-log`, `dataset is busy`).
 - Native ZFS roots flush in the kernel on snapshot. Btrfs zvols with `zfs.block_mode=true` do not. Run `sync -f <mount>` inside the running container first. Since #407 merged, Orbit runs `sync -f /srv/inner-pool` before nested seed snapshots.
-- For two-hop incremental ZFS refresh of nested `inner` volumes (merged #416), keep the current and previous paired `seed-*` snapshots by creation time. Source and staging need a common ZFS ancestor across deploys.
+- Keep the newest 5 paired `seed-*` snapshots by creation time on nested default instances (2 on ordinary default instances). Pass the optional `inner_base_snapshot` hint on inner `ZfsRefresh` offers to find a common ancestor across deploys. Keep the strict 2-snapshot limit on stage and wire (#416, #493).
+- Forward negotiated `inner_transfer` on `Part::Container` offers. Under the instance lock, Source still validates inner snapshot identity. Skip cloning and snapshotting `inner-<gen>` for `ZfsRefresh`. Stage it lazily on snapshot fallback (#512, `root_offer` fell from 6.5–15.2 s to 0.8–2.1 s).
+- Serialize `migrate_volume` refreshes per live volume on Source. Never run simultaneous `volume_offer` calls on one source stage. Both races reproducibly fail with `fsfreeze --freeze ...: Device or resource busy` (`opt-pr3-lab`). A failed refresh can erase the destination’s previous snapshot.
+- Overlap Destination’s `root_pull` with Source’s `inner_offer` only when `Offer::concurrent_parts` permits it during rolling upgrades. Scope relays, waiters and firewall grants by `(Uuid, Part)` (#580, hid 8.1–27.8 s of `inner_offer` per run).
 - Keep the persistent root stage only on the destination (#431). Refresh from one snapshot with explicit `architecture`, `instance_only: true, refresh: true`, then clone the snapshot explicitly. Incus negotiates `RSYNC` (size and mtime, as in `release/split.rs`) and preserves hard links, UID/GID, xattrs, ACLs, capabilities and `user.orbit.*` config. Refresh removes prior stage snapshots automatically. ZFS retains `@deleted-<uuid>` for active clones.
 - Name root stages `replica-stage-<id>-<12-hex-src>-build`. Include the source node digest in destination stage names to avoid collisions when a default instance moves. End scratch and stage container names in `-build` so non-nested `node.converge` skips file pushes (`roles/instances.rs`).
 - Select stale stages with `NOT EXISTS (... enabled = 1 ...)`. Include `AND r.source=json_extract(g.plan,'$.source')` inside the subquery so moves release old stages. Testing `enabled = 0` leaks stages after node deletion cascades or default instance swaps.
