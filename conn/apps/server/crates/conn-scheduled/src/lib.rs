@@ -179,6 +179,24 @@ pub struct ThreadShell {
     pub project_id: String,
     pub deleted: bool,
     pub archived: bool,
+    /// Why the thread's folder binding cannot be used now: the folder is gone, moved,
+    /// unreadable or the binding is malformed ([`conn_engine::directory::bound_folder`]).
+    /// `None` for an unbound thread or a folder that passes its check.
+    pub folder_refusal: Option<String>,
+}
+
+/// What a project's folder is, as a run's workspace needs it (7D-8c).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectCheckout {
+    /// A live project row whose folder is a Git repository, or one Git cannot read.
+    Git,
+    /// A live project row whose folder is positively no Git repository, Scratch included
+    /// (`isScratchProject || isNonGitProject`).
+    Plain,
+    /// No live project row. Nothing is assumed about the folder: a thread bound to its own
+    /// folder needs no row, and a task that starts new threads keeps its saved strategy and
+    /// fails its run plainly, with no thread launched and no project made.
+    Unknown,
 }
 
 /// A new thread for a run (`ThreadLaunchService.launch`).
@@ -242,9 +260,9 @@ pub trait TaskRunner: Send + Sync + std::fmt::Debug {
     /// Waits for the run of `message_id` to end, at most [`RUN_OUTCOME_WAIT`]
     /// (`recordRunOutcome`).
     fn run_outcome(&self, thread_id: String, message_id: String) -> BoxFuture<'_, RunEnd>;
-    /// `isScratchProject || isNonGitProject`: the project's folder is positively no Git
-    /// repository. An unknown project, or a repository Git cannot read, is `false`.
-    fn is_non_git_project(&self, project_id: String) -> BoxFuture<'_, bool>;
+    /// What the project's folder is. A project with no live row is
+    /// [`ProjectCheckout::Unknown`], never a Git checkout.
+    fn project_checkout(&self, project_id: String) -> BoxFuture<'_, ProjectCheckout>;
 }
 
 /// How the run of a dispatched message ended, as `recordRunOutcome` reads it.
@@ -1369,30 +1387,34 @@ impl ScheduledTasks {
 
     /// A folder that is not a Git repository, Scratch included, cannot hold a worktree: such
     /// a project's worktree strategy runs in the folder (`upsert`). Runs apply it too, so a
-    /// task saved before the rule, or before its folder lost Git, still starts.
+    /// task saved before the rule, or before its folder lost Git, still starts. A project
+    /// with no row keeps its saved strategy: nothing says what its folder is.
     async fn workspace_strategy(
         &self,
         project_id: &str,
         strategy: &OrchestrationV2ThreadLaunchWorkspaceStrategy,
-    ) -> OrchestrationV2ThreadLaunchWorkspaceStrategy {
+    ) -> (
+        OrchestrationV2ThreadLaunchWorkspaceStrategy,
+        ProjectCheckout,
+    ) {
         use conn_contract::OrchestrationV2RunWorkspacePreparationRoot as Root;
+        let checkout = self
+            .inner
+            .runner
+            .project_checkout(project_id.to_owned())
+            .await;
         let worktree = matches!(
             strategy,
             OrchestrationV2ThreadLaunchWorkspaceStrategy::Worktree(_)
         );
-        if worktree
-            && self
-                .inner
-                .runner
-                .is_non_git_project(project_id.to_owned())
-                .await
-        {
-            OrchestrationV2ThreadLaunchWorkspaceStrategy::Root(Root {
+        if worktree && checkout == ProjectCheckout::Plain {
+            let root = OrchestrationV2ThreadLaunchWorkspaceStrategy::Root(Root {
                 r#type: conn_contract::lit::Root,
                 branch: None,
-            })
+            });
+            (root, checkout)
         } else {
-            strategy.clone()
+            (strategy.clone(), checkout)
         }
     }
 
@@ -1414,9 +1436,17 @@ impl ScheduledTasks {
             Some(schedule) => Requested::Schedule(schedule),
             None => Requested::Webhook(webhook::decode(&input)?),
         };
-        let workspace_strategy = self
-            .workspace_strategy(&input.project_id, &input.workspace_strategy)
-            .await;
+        // Only a worktree strategy depends on the folder, so only it is looked up here.
+        let workspace_strategy = if matches!(
+            input.workspace_strategy,
+            OrchestrationV2ThreadLaunchWorkspaceStrategy::Worktree(_)
+        ) {
+            self.workspace_strategy(&input.project_id, &input.workspace_strategy)
+                .await
+                .0
+        } else {
+            input.workspace_strategy.clone()
+        };
         let now = self.now();
         let id = match (&input.id, &input.command_id) {
             (Some(id), _) => id.clone(),
@@ -1585,6 +1615,10 @@ impl ScheduledTasks {
                 "That thread belongs to a different project.",
                 Some(task_id),
             )),
+            Some(ThreadShell {
+                folder_refusal: Some(refusal),
+                ..
+            }) => Err(TaskError::new(refusal, Some(task_id))),
             Some(_) => Ok(()),
         }
     }
@@ -1865,7 +1899,14 @@ impl ScheduledTasks {
             }
         }
         let dispatched = match (&active.thread_id, strategy) {
-            (None, Some(strategy)) => {
+            // No project row: a new thread has no project folder to start in, and none is
+            // made or guessed. A thread bound to its own folder needs a bound task instead.
+            (None, Some((_, ProjectCheckout::Unknown))) => Err(format!(
+                "Project {} was not found on this server, so this task cannot start a new \
+                 thread. Bind the task to a thread that works in the project's folder.",
+                active.project_id
+            )),
+            (None, Some((strategy, _))) => {
                 let launched = self
                     .inner
                     .runner

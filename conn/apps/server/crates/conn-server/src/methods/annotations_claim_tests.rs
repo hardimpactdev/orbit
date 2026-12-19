@@ -349,3 +349,205 @@ async fn a_deleted_thread_releases_its_claims() {
     assert!(record.get("claimedByThreadId").is_none(), "{record}");
     f.close().await;
 }
+
+/// Annotations of a project this server has no row for, reached through a live thread bound
+/// to its own folder (7D-8c). Unknown ids, a gone folder, an archived binding and a foreign
+/// thread stay refused; tombstones, claims and screenshots work as with a row.
+mod rowless {
+    use super::*;
+    use crate::methods::rowless_fixture_tests::{ROWLESS, Rowless};
+
+    struct Rig {
+        rowless: Rowless,
+        app: AppHandle,
+        annotations: Annotations,
+        table: MethodTable,
+        state: std::path::PathBuf,
+    }
+
+    impl Rig {
+        async fn new(name: &str) -> Self {
+            let rowless = Rowless::new(&format!("annotations-{name}"));
+            let state = rowless.dir.join("state");
+            std::fs::create_dir_all(&state).unwrap();
+            let app = AppHandle::boot_with_options(&state, None, None)
+                .await
+                .expect("boot app");
+            let annotations = Annotations::new(
+                app.clone(),
+                &state,
+                Arc::new(SystemClock),
+                Arc::new(EngineProjects(rowless.engine())),
+            );
+            let mut table = MethodTable::new();
+            register(
+                &mut table,
+                &Deps {
+                    features: crate::feature_ports::ServerFeatures {
+                        annotations: Some(annotations.clone()),
+                        ..Default::default()
+                    },
+                    engine: Some(rowless.engine()),
+                    ..Deps::default()
+                },
+            );
+            Self {
+                rowless,
+                app,
+                annotations,
+                table,
+                state,
+            }
+        }
+
+        fn folder(&self, name: &str) -> String {
+            let path = self.rowless.path(name);
+            std::fs::create_dir_all(&path).unwrap();
+            path
+        }
+
+        async fn call(&self, method: &str, input: Value) -> Result<Value, Failure> {
+            let Some(Handler::Unary(handler)) = self.table.get(method) else {
+                panic!("{method} is not registered");
+            };
+            handler(CallContext::default(), input).await
+        }
+
+        async fn create(&self, project: &str, id: &str) -> Result<Value, Failure> {
+            self.call(
+                "annotations.create",
+                json!({"projectId": project, "annotation": {"id": id, "comment": "Fix it",
+                    "screenshot": format!("data:image/png;base64,{}",
+                        conn_support::base64::encode(b"png bytes"))}}),
+            )
+            .await
+        }
+
+        async fn close(self) {
+            drop(self.table);
+            self.rowless.engine.shutdown().await;
+            self.app.shutdown().await;
+        }
+    }
+
+    fn not_found(result: Result<Value, Failure>, project: &str) {
+        match result {
+            Err(Failure::Fail(error)) => assert_eq!(
+                error,
+                json!({"_tag": "AnnotationProjectNotFoundError", "projectId": project})
+            ),
+            other => panic!("expected the project to be unknown, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rowless_bound_folder_annotations_work_through_a_live_bound_thread() {
+        let rig = Rig::new("positive").await;
+        let work = rig.folder("work");
+        rig.rowless.launch("t-bound", "Bound", &work, "hello").await;
+
+        let created = rig.create(ROWLESS, "a").await.expect("create");
+        assert_eq!(created["annotation"]["number"], 1, "{created}");
+        assert_eq!(created["annotation"]["hasScreenshot"], true, "{created}");
+        rig.create(ROWLESS, "b").await.expect("create b");
+
+        // The screenshot stays inside the project's own folder under the annotations root.
+        let shot = rig
+            .annotations
+            .screenshot_path(ROWLESS, "a".into())
+            .await
+            .unwrap()
+            .expect("a screenshot");
+        let root = std::fs::canonicalize(rig.state.join("annotations/project_rowless")).unwrap();
+        let shot = std::fs::canonicalize(shot).unwrap();
+        assert!(shot.starts_with(&root), "{}", shot.display());
+        assert_eq!(std::fs::read(&shot).unwrap(), b"png bytes");
+        assert!(!shot.starts_with(&work), "nothing is written in the folder");
+
+        // The claim is held by the bound thread; complete finishes it.
+        let claimed = rig
+            .call(
+                "annotations.claim",
+                json!({"projectId": ROWLESS, "id": "a", "threadId": "t-bound"}),
+            )
+            .await
+            .expect("claim");
+        assert_eq!(claimed["annotation"]["claimedByThreadId"], "t-bound");
+        let done = rig
+            .call(
+                "annotations.complete",
+                json!({"projectId": ROWLESS, "id": "a", "summary": "Done"}),
+            )
+            .await
+            .expect("complete");
+        assert_eq!(done["annotation"]["status"], "done");
+
+        // A removed id stays a tombstone, and numbers are not reused.
+        rig.call(
+            "annotations.remove",
+            json!({"projectId": ROWLESS, "ids": ["b"]}),
+        )
+        .await
+        .expect("remove");
+        assert_eq!(
+            failure(rig.create(ROWLESS, "b").await),
+            json!({"_tag": "AnnotationRemovedError", "id": "b"})
+        );
+        let next = rig.create(ROWLESS, "c").await.expect("create c");
+        assert_eq!(next["annotation"]["number"], 3);
+        rig.rowless.assert_no_project_made().await;
+        rig.close().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rowless_bound_folder_annotations_refuse_unknown_gone_archived_and_foreign() {
+        let rig = Rig::new("negative").await;
+        let work = rig.folder("work");
+        let other = rig.folder("other");
+        rig.rowless.launch("t-bound", "Bound", &work, "hello").await;
+        rig.create(ROWLESS, "a").await.expect("create");
+
+        // An id no row and no binding names.
+        not_found(rig.create("project:unknown", "x").await, "project:unknown");
+
+        // A thread bound to another project cannot hold this project's claim.
+        let foreign = json!({
+            "commandId": "launch-foreign", "threadId": "t-foreign",
+            "projectId": "project:elsewhere", "title": "Foreign",
+            "modelSelection": {"instanceId": "claudeAgent", "model": "claude-haiku-4-5"},
+            "runtimeMode": "full-access", "interactionMode": "default",
+            "workspaceStrategy": {"type": "existing_folder", "folderPath": other},
+            "initialMessage": {"messageId": "m-foreign", "text": "hello", "attachments": []},
+        });
+        rig.rowless.engine.launch_thread(foreign).await.unwrap();
+        let refused = failure(
+            rig.call(
+                "annotations.claim",
+                json!({"projectId": ROWLESS, "id": "a", "threadId": "t-foreign"}),
+            )
+            .await,
+        );
+        assert_eq!(refused["_tag"], "AnnotationInvalidError", "{refused}");
+
+        // The only binding's folder is gone: the project is unknown again, data kept.
+        let moved = rig.rowless.path("moved");
+        std::fs::rename(&work, &moved).unwrap();
+        not_found(rig.create(ROWLESS, "b").await, ROWLESS);
+        not_found(
+            rig.call(
+                "annotations.claim",
+                json!({"projectId": ROWLESS, "id": "a", "threadId": "t-bound"}),
+            )
+            .await,
+            ROWLESS,
+        );
+        std::fs::rename(&moved, &work).unwrap();
+        rig.create(ROWLESS, "b").await.expect("restored folder");
+
+        // An archived thread's binding does not admit writes.
+        rig.rowless.archive("t-bound").await;
+        not_found(rig.create(ROWLESS, "c").await, ROWLESS);
+        rig.rowless.assert_no_project_made().await;
+        rig.close().await;
+    }
+}

@@ -507,6 +507,39 @@ and `cargo test -p conn-engine rowless_pr_links_` (a write for another folder re
 cursor, counts, search and archived reads without a project row). The existing
 `link_sync::`, `directory_binding::`, `older_settled` and link sweep tests stay green.
 
+## Scheduled tasks and annotations without a project row (Phase 7D-8c part 1, 2026-12-19)
+
+A thread bound to its own folder can now schedule work and use annotations when this server
+has no project row for it. A binding admits only its own project and only while its folder
+passes its disk check. No project row is made, no folder is guessed, and an id that only a
+caller names stays unknown.
+
+- `schedule_task` (create) accepts a project with no row only for a task bound to the caller's
+  own folder-bound thread (`bindToCurrentThread`, the default for the caller's project).
+  Binding, on create or update, checks the caller's folder first (`directory::bound_folder`).
+  A gone or moved folder refuses with its own error. A client outside a thread, an unbound
+  thread, a thread of another project, or a task that would start new threads gets
+  "Project … was not found." A bound task's workspace stays `root`, with the thread's own model.
+- `conn-scheduled` asks the runner for a `ProjectCheckout` (`Git`, `Plain`, `Unknown`)
+  instead of `is_non_git_project`. A project with no row is `Unknown`, never a Git checkout. It
+  keeps its saved strategy. Its new-thread run fails plainly without a launch. `ThreadShell`
+  carries `folder_refusal`: a new binding to a thread whose folder fails its check is refused,
+  and a bound run fails with the folder's error before anything queues. Live-thread and
+  same-project checks are unchanged.
+- `EngineProjects` (annotations, wired in `serve.rs`) admits a project with no row when a live
+  thread of that project (not archived, not deleted) is bound to a folder that passes its disk
+  check. Unbound, archived, deleted, foreign and gone bindings leave it unknown
+  (`AnnotationProjectNotFoundError`); the stored annotations stay. Removed-id tombstones, claim
+  ownership and screenshot containment are unchanged: the store still keys them by project id
+  under its own state folder and writes nothing in the bound folder.
+
+Proof: `cargo test -p conn-scheduled rowless_bound_folder_` (bind, update and run on a real
+engine and `/mcp`; unknown, foreign, unbound, missing-folder and new-thread refusals),
+`cargo test -p conn-app-services a_rowless_project_needs_a_live_verified_folder_binding`, and
+`cargo test -p conn-server annotations::claim_tests::rowless` (create, claim, complete,
+tombstone and screenshot path; unknown project, foreign thread, moved folder and archived
+thread refused). The remaining `conn-mcp` tools are part 2.
+
 ## Launch in an existing folder on by default (Phase 2G-8, 2026-12-18)
 
 Station now launches threads in an existing folder. `EngineConfig::new` sets `folder_launch` to

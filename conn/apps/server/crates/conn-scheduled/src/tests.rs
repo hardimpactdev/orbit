@@ -19,8 +19,8 @@ use conn_app_db::AppHandle;
 use conn_app_services::{clock::TestClock, secrets::SecretRequests};
 
 use super::{
-    Config, Failure, LaunchRequest, RunEnd, ScheduledTasks, SendError, SendRequest, TaskRunner,
-    ThreadShell, UpsertInput,
+    Config, Failure, LaunchRequest, ProjectCheckout, RunEnd, ScheduledTasks, SendError,
+    SendRequest, TaskRunner, ThreadShell, UpsertInput,
     schedule::{format_iso, parse_iso},
 };
 
@@ -87,8 +87,15 @@ impl TaskRunner for Fake {
     fn run_outcome(&self, thread: String, message: String) -> BoxFuture<'_, RunEnd> {
         (self.outcome)(thread, message)
     }
-    fn is_non_git_project(&self, project: String) -> BoxFuture<'_, bool> {
-        (self.non_git)(project)
+    fn project_checkout(&self, project: String) -> BoxFuture<'_, ProjectCheckout> {
+        let non_git = (self.non_git)(project);
+        Box::pin(async move {
+            if non_git.await {
+                ProjectCheckout::Plain
+            } else {
+                ProjectCheckout::Git
+            }
+        })
     }
 }
 
@@ -97,6 +104,7 @@ pub(super) fn shell(project: &str) -> Option<ThreadShell> {
         project_id: project.to_owned(),
         deleted: false,
         archived: false,
+        folder_refusal: None,
     })
 }
 
@@ -1196,6 +1204,7 @@ async fn a_first_run_whose_thread_was_deleted_before_binding_removes_the_task() 
                 project_id: "project:test".into(),
                 deleted: true,
                 archived: false,
+                folder_refusal: None,
             })
         }),
         ..Fake::default()
@@ -1267,6 +1276,7 @@ async fn the_destination_thread_is_checked_only_when_it_changes() {
                     project_id: project.into(),
                     deleted,
                     archived,
+                    folder_refusal: None,
                 })
             };
             match thread.as_str() {
@@ -1431,6 +1441,7 @@ async fn signed_service(
                 project_id: "project:test".into(),
                 deleted: false,
                 archived: false,
+                folder_refusal: None,
             })
         }),
         ..Fake::default()
@@ -1684,6 +1695,7 @@ async fn a_fresh_session_task_launches_one_thread_then_starts_each_later_run_fre
                 project_id: "project:test".into(),
                 deleted: false,
                 archived: false,
+                folder_refusal: None,
             })
         }),
         ..Fake::default()
@@ -4101,7 +4113,7 @@ async fn stop_drains_started_delivery_while_cancelling_second_queued_delivery() 
 
 #[tokio::test]
 async fn stop_abort_after_permit_during_pre_dispatch_settles_delivery_and_releases_replay_key() {
-    // Sub-case A: abort during pre-dispatch workspace lookup (`is_non_git_project`) AFTER permit
+    // Sub-case A: abort during pre-dispatch workspace lookup (`project_checkout`) AFTER permit
     // acquisition and `mark_running`, BEFORE runner `launch`.
     {
         let env = Env::new("stop-abort-pre-dispatch-ws", "2026-04-01T00:00:00.000Z");
