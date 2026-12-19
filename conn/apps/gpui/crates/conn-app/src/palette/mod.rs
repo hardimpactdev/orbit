@@ -692,6 +692,7 @@ fn action_icon(action: &PaletteAction) -> IconName {
         PaletteAction::ToggleSidebar => IconName::PanelLeft,
         PaletteAction::ToggleRightPanel => IconName::PanelRight,
         PaletteAction::OpenPanel(tab) => right_panel_tab_icon(tab),
+        PaletteAction::OpenFleet => right_panel_tab_icon(&RightPanelTab::Tasks),
         PaletteAction::SelectProject(_) => IconName::Folder,
         PaletteAction::OpenSettings => IconName::Settings,
     }

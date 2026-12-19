@@ -14,6 +14,27 @@ impl ConnApp {
         self.select_right_panel_tab(RightPanelTab::Tasks, cx);
     }
 
+    /// Opens Mission Control on `section`. Work keeps its route and selected task.
+    pub(crate) fn open_mission_control(
+        &mut self,
+        section: crate::panels::mission_control::MissionControlSection,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.right_panel.update(cx, |panel, cx| {
+            panel.set_mission_control_section(section, cx)
+        });
+        self.select_right_panel_tab(RightPanelTab::Tasks, cx);
+    }
+
+    /// Hands the latest Hub inventory to Mission Control's Fleet view. Display only: nothing here
+    /// connects to, wakes or changes an Instance.
+    pub(crate) fn push_mission_control_fleet(&mut self, cx: &mut Context<'_, Self>) {
+        let fleet =
+            crate::panels::mission_control::MissionControlFleet::from_fleet(&self.orbit.fleet);
+        self.right_panel
+            .update(cx, |panel, cx| panel.set_mission_control_fleet(fleet, cx));
+    }
+
     /// Toggles the top-right Thread Details card and loads its data when it opens.
     pub(crate) fn toggle_thread_details(
         &mut self,
