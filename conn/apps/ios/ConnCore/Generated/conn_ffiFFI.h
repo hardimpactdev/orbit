@@ -1215,6 +1215,11 @@ void uniffi_conn_ffi_fn_method_connsession_background(uint64_t ptr, RustCallStat
 void uniffi_conn_ffi_fn_method_connsession_close_thread(uint64_t ptr, RustBuffer thread_id, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_CONFIRMED_ACCOUNT
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_CONFIRMED_ACCOUNT
+RustBuffer uniffi_conn_ffi_fn_method_connsession_confirmed_account(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_CONNECT_ENVIRONMENT
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_CONNECT_ENVIRONMENT
 void uniffi_conn_ffi_fn_method_connsession_connect_environment(uint64_t ptr, RustBuffer environment_id, RustCallStatus *_Nonnull out_status
@@ -2660,6 +2665,12 @@ uint16_t uniffi_conn_ffi_checksum_method_connsession_background(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_CLOSE_THREAD
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_CLOSE_THREAD
 uint16_t uniffi_conn_ffi_checksum_method_connsession_close_thread(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_CONFIRMED_ACCOUNT
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_CONFIRMED_ACCOUNT
+uint16_t uniffi_conn_ffi_checksum_method_connsession_confirmed_account(void
     
 );
 #endif

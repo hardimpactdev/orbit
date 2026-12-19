@@ -356,6 +356,87 @@ final class PanelBridgeTests: XCTestCase {
         }
     }
 
+    // MARK: Native pull request code handoff
+
+    /// The canonical `openPullRequestCode` message, as Desktop (`6F-4`) accepts it.
+    nonisolated static func handoffMessage(_ overrides: [String: Any] = [:]) -> [String: Any] {
+        var message: [String: Any] = [
+            "action": "openPullRequestCode", "repository": "acme/widgets", "number": 42,
+            "baseSha": String(repeating: "a", count: 40), "headSha": String(repeating: "b", count: 64),
+            "environmentId": "env-1", "host": "github.com", "expectedAccountId": "user-1",
+            "path": "src/new.rs", "oldPath": "src/old.rs", "line": 12, "side": "right", "scrollTop": 480,
+        ]
+        for (key, value) in overrides { message[key] = value }
+        return message
+    }
+
+    func testHandoffFromTheGrantedDocumentOpensNativeCodeAndRevealsNothing() async throws {
+        try await loadApp()
+        var opened: [PullRequestCodeHandoff] = []
+        host.bridge.onPullRequestCode = { opened.append($0) }
+        let answer = try await post(Self.handoffMessage())
+        XCTAssertEqual(answer["ok"] as? Bool, true, "\(answer)")
+        XCTAssertEqual(answer["reply"] as? [String: Bool], ["opened": true], "the page learns only that Conn opened the code")
+        XCTAssertTrue(recorder.requests.isEmpty, "a handoff never goes through Rust's fetch relay")
+        let handoff = try XCTUnwrap(opened.first)
+        XCTAssertEqual(opened.count, 1)
+        XCTAssertEqual(handoff.repository, "acme/widgets")
+        XCTAssertEqual(handoff.number, 42)
+        XCTAssertEqual(handoff.revision.baseSha, String(repeating: "a", count: 40))
+        XCTAssertEqual(handoff.revision.headSha, String(repeating: "b", count: 64))
+        XCTAssertEqual(handoff.environmentId, "env-1")
+        XCTAssertEqual(handoff.path, "src/new.rs")
+        XCTAssertEqual(handoff.side, .right)
+        XCTAssertEqual(handoff.scrollTop, 480)
+
+        // The panel keeps its document while the native code is shown.
+        XCTAssertEqual(host.bridge.committedOrigin, origin)
+        XCTAssertEqual(host.webView.url?.absoluteString, panel().url)
+
+        let partial = try await post(Self.handoffMessage(["headSha": "bbbbbbb"]))
+        XCTAssertEqual(partial["ok"] as? Bool, false)
+        XCTAssertEqual(opened.count, 1, "a partial revision never opens")
+    }
+
+    /// Subframes are refused by the same `authorize` every message passes
+    /// (`testSubframeMessageIsRejected`); a handoff is checked before it is parsed.
+    func testHandoffAfterNavigationIsRefused() async throws {
+        try await loadApp()
+        var opened = 0
+        host.bridge.onPullRequestCode = { _ in opened += 1 }
+        try await navigateMainFrame(to: "/other")
+        try await waitUntil("the main frame to commit /other") { host.webView.url?.path() == "/other" && host.state == .loaded }
+        let afterNavigation = try await post(Self.handoffMessage())
+        XCTAssertEqual(afterNavigation["error"] as? String, PanelBridge.Refusal.notCommitted.message)
+        XCTAssertEqual(opened, 0)
+    }
+
+    func testHandoffChecksRegistrationGenerationAndPayload() throws {
+        let bridge = PanelBridge(send: recorder.send)
+        let route = URL(string: panel().url)!
+        bridge.attach(panel: panel(), profileId: 7)
+        bridge.documentCommitted(url: route)
+        let registration = try XCTUnwrap(bridge.registration)
+        XCTAssertEqual(bridge.handoff(Self.handoffMessage(), registration: registration).failure, .unsupported,
+                       "a host that shows no native code refuses every handoff")
+
+        var opened: [PullRequestCodeHandoff] = []
+        bridge.onPullRequestCode = { opened.append($0) }
+        XCTAssertNil(bridge.handoff(Self.handoffMessage(), registration: registration).failure)
+        XCTAssertEqual(opened.count, 1)
+
+        guard case .malformed = bridge.handoff(Self.handoffMessage(["token": "x"]), registration: registration).failure else {
+            return XCTFail("an unknown key was accepted")
+        }
+        bridge.revoke()
+        XCTAssertEqual(bridge.handoff(Self.handoffMessage(), registration: registration).failure, .revoked)
+        bridge.documentCommitted(url: route)
+        let other = PanelBridge.Registration(panel: panel("/v2"), profileId: 7, origin: origin)
+        XCTAssertEqual(bridge.handoff(Self.handoffMessage(), registration: other).failure, .revoked)
+        XCTAssertEqual(opened.count, 1)
+        XCTAssertTrue(recorder.requests.isEmpty)
+    }
+
     // MARK: conn-ffi wiring
 
     func testConnFFIBridgeRefusesAnOutOfBoundsRequestBeforeSending() async throws {

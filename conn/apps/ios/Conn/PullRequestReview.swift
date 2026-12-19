@@ -31,13 +31,22 @@ enum PullRequestReviewError: LocalizedError, Equatable {
     case stationProjectNotFound
     /// The pull request's base or head moved since the diff was read.
     case moved
+    /// A review that is not an approval needs a comment or a body.
+    case empty
+    /// The panel showed the pull request to another account than this iPhone's.
+    case otherAccount
+    /// The panel named an environment this iPhone is not connected to.
+    case environmentUnavailable
 
     var errorDescription: String? {
         switch self {
         case .unpinned: "This pull request has no exact base and head commit yet. Refresh to try again."
         case .mixedRevisions: "The diff changed while it was loading. Refresh to review the new changes."
         case .stationProjectNotFound: "This repository is not a project on this Station."
-        case .moved: "The pull request changed since this diff was loaded. Refresh to review the new changes."
+        case .moved: "The pull request's base or head changed since these comments were written. They stay as drafts; refresh to review the new changes."
+        case .empty: "Add a comment or a summary before submitting."
+        case .otherAccount: "This pull request was opened for another account."
+        case .environmentUnavailable: "This iPhone is not connected to that environment."
         }
     }
 }
@@ -140,6 +149,13 @@ enum PullRequestReviewComment {
     /// The Station draft for `line` (and, for a range, `start`), or the reason it cannot be placed.
     static func draft(file: PullRequestFileChange, line: FfiPatchLine, side: FfiReviewSide?,
                       start: (FfiPatchLine, FfiReviewSide?)? = nil, body: String) throws -> [String: Any] {
+        try comment(file: file, line: line, side: side, start: start, body: body).payload
+    }
+
+    /// The pending comment for `line`, placed only by `mapReviewCoordinates`: a refused,
+    /// approximate or omitted coordinate throws its refusal and nothing is drafted.
+    static func comment(file: PullRequestFileChange, line: FfiPatchLine, side: FfiReviewSide?,
+                        start: (FfiPatchLine, FfiReviewSide?)? = nil, body: String) throws -> PullRequestDraftComment {
         guard let end = selection(line, side) else { throw FfiReviewCoordinateRefusal.InvalidLine(message: "This line has no line number.") }
         let first = try start.map { line, side -> FfiReviewLineSelection in
             guard let s = selection(line, side) else { throw FfiReviewCoordinateRefusal.InvalidLine(message: "This line has no line number.") }
@@ -155,14 +171,13 @@ enum PullRequestReviewComment {
                 end: end
             )
         )
-        var draft: [String: Any] = [
-            "path": coordinates.path,
-            "position": position(end, coordinates.end),
-            "body": body,
-        ]
-        if let oldPath = coordinates.oldPath, oldPath != coordinates.path { draft["oldPath"] = oldPath }
-        if let first, let start = coordinates.start { draft["startPosition"] = position(first, start) }
-        return draft
+        return PullRequestDraftComment(
+            path: coordinates.path,
+            oldPath: coordinates.oldPath == coordinates.path ? nil : coordinates.oldPath,
+            position: position(end, coordinates.end),
+            startPosition: first.flatMap { first in coordinates.start.map { position(first, $0) } },
+            body: body
+        )
     }
 
     static func selection(_ line: FfiPatchLine, _ side: FfiReviewSide?) -> FfiReviewLineSelection? {
@@ -175,16 +190,16 @@ enum PullRequestReviewComment {
     }
 
     /// `PullRequestReviewPosition` for a mapped endpoint.
-    static func position(_ selection: FfiReviewLineSelection, _ mapped: FfiReviewLinePosition) -> [String: Any] {
+    static func position(_ selection: FfiReviewLineSelection, _ mapped: FfiReviewLinePosition) -> PullRequestReviewPosition {
         switch selection.kind {
-        case .added: ["kind": "added", "newLine": Int(mapped.line)]
-        case .removed: ["kind": "deleted", "oldLine": Int(mapped.line)]
-        case .context: [
-            "kind": "context",
-            "oldLine": Int(selection.oldLine ?? 0),
-            "newLine": Int(selection.newLine ?? 0),
-            "side": mapped.side == .left ? "left" : "right",
-        ]
+        case .added: PullRequestReviewPosition(kind: .added, oldLine: nil, newLine: Int(mapped.line), side: nil)
+        case .removed: PullRequestReviewPosition(kind: .deleted, oldLine: Int(mapped.line), newLine: nil, side: nil)
+        case .context: PullRequestReviewPosition(
+            kind: .context,
+            oldLine: selection.oldLine.map { Int($0) },
+            newLine: selection.newLine.map { Int($0) },
+            side: mapped.side == .left ? "left" : "right"
+        )
         }
     }
 

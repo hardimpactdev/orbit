@@ -1280,6 +1280,7 @@ mod tests {
         session
             .set_project_cache_directory(dir.path().to_string_lossy().into_owned())
             .expect("dir");
+        assert_eq!(session.confirmed_account(), None);
         let status =
             futures::executor::block_on(session.refresh_project_identity()).expect("refresh");
         assert_eq!(
@@ -1289,9 +1290,11 @@ mod tests {
                 shown: Some(FfiProjectIdentityOrigin::Live)
             }
         );
+        assert_eq!(session.confirmed_account().as_deref(), Some("iphone"));
         assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 1);
 
         session.sign_out();
+        assert_eq!(session.confirmed_account(), None);
         assert_eq!(
             session.project_identity_status(),
             FfiProjectIdentityStatus {
@@ -1311,6 +1314,7 @@ mod tests {
                 shown: None
             }
         );
+        assert_eq!(session.confirmed_account(), None);
     }
 
     #[test]

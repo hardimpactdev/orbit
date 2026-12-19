@@ -206,7 +206,7 @@ struct WorkspaceRootView: View {
                 case let .thread(threadId, scope):
                     threadDestination(threadId: threadId, scope: scope)
                 case let .panel(id):
-                    PanelHostView(panelId: id, model: panels)
+                    PanelHostView(panelId: id, model: panels, store: store)
                 case let .newThreadDraft(projectId, title, scope, prompt):
                     if let owner = scope.isEmpty ? store : store.linked[scope] {
                     NewThreadDraftView(

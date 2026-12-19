@@ -10,15 +10,22 @@ struct StationPullRequest {
     /// Station names projects by its own ids, so the Hub row's project id is resolved to the
     /// Station project that lists this pull request.
     func reference() async throws -> [String: Any] {
-        struct Entry: Decodable { let projectId, repository: String; let number: Int }
+        struct Entry: Decodable { let projectId, repository: String; let number: Int; let host: String? }
         struct Page: Decodable { let entries: [Entry] }
-        let page = try await store.pullRequest(.list, input: [
-            "state": "all", "host": row.host, "query": String(row.number), "limit": 50,
-        ], as: Page.self)
-        guard let entry = page.entries.first(where: {
+        var input: [String: Any] = ["state": "all", "query": String(row.number), "limit": 50]
+        if !row.host.isEmpty { input["host"] = row.host }
+        let page = try await store.pullRequest(.list, input: input, as: Page.self)
+        let matches = page.entries.filter {
             $0.number == row.number && $0.repository.caseInsensitiveCompare(row.repository) == .orderedSame
-        }) else { throw PullRequestReviewError.stationProjectNotFound }
-        return ["projectId": entry.projectId, "host": row.host, "repository": entry.repository, "number": row.number]
+                && (row.host.isEmpty || ($0.host ?? row.host).caseInsensitiveCompare(row.host) == .orderedSame)
+        }
+        // Without a host, two hosts holding the same repository name would be a guess.
+        guard let entry = matches.first, matches.count == 1 || !row.host.isEmpty else {
+            throw PullRequestReviewError.stationProjectNotFound
+        }
+        let host = row.host.isEmpty ? entry.host ?? "" : row.host
+        guard !host.isEmpty else { throw PullRequestReviewError.stationProjectNotFound }
+        return ["projectId": entry.projectId, "host": host, "repository": entry.repository, "number": row.number]
     }
 
     func detail(_ reference: [String: Any]) async throws -> PullRequestRecord.Detail {
@@ -65,34 +72,62 @@ struct StationPullRequest {
     }
 }
 
-/// One changed file of a pull request, bound to the comparison its diff page showed.
+extension CoreStore {
+    /// The draft key for `row` on `revision`, for this store's account and environment.
+    func reviewKey(_ row: PullRequestRow, revision: PullRequestRevision) -> PullRequestReviewKey {
+        PullRequestReviewKey(account: reviewAccount, environment: attachmentEnvironment, host: row.host,
+                             repository: row.repository, number: row.number, revision: revision)
+    }
+}
+
+extension PullRequestRecord.Detail {
+    /// Verdicts this viewer may give that the host also supports.
+    var allowedVerdicts: [String] { viewerPermissions.verdicts.filter { capabilities.review.verdicts.contains($0) } }
+
+    /// Whether this viewer may leave line comments, on a host that takes them.
+    var canCommentInline: Bool {
+        capabilities.review.inlineComment == true && viewerPermissions.comment == true
+            && capabilities.review.verdicts.contains("comment") && viewerPermissions.verdicts.contains("comment")
+    }
+}
+
+/// One changed file of a pull request, bound to the comparison its diff page showed. A tapped
+/// line becomes a draft comment for the review on that comparison; nothing is sent until the
+/// reviewer submits the review (`PullRequestReviewSheet`).
 struct ReviewFileView: View {
     let store: CoreStore
     let row: PullRequestRow
     let reference: [String: Any]
     let file: PullRequestRecord.FileChange
     let canComment: Bool
+    /// Verdicts the viewer may give and the host supports; empty hides the review button.
+    var verdicts: [String] = []
+    var onSubmitted: () -> Void = {}
     @State private var line: FfiPatchLine?
     @State private var side: FfiReviewSide?
     @State private var draft = ""
-    @State private var sending = false
     @State private var comments: [String: [String]] = [:]
-    @State private var revision = 0
     @State private var error: String?
+    @State private var draftError: String?
+    @State private var reviewing = false
+    private var drafts: PullRequestReviewDrafts { .shared }
+    private var key: PullRequestReviewKey { store.reviewKey(row, revision: file.revision) }
 
     var body: some View {
+        let path = file.patch.newPath.flatMap { $0 == "/dev/null" ? nil : $0 } ?? file.patch.path
+        let notes = comments.merging(drafts.notes(for: key, path: path)) { $0 + $1 }
         ScrollView {
             VStack(alignment: .leading) {
-                if let error, line == nil { Text(error).foregroundStyle(.secondary) }
-                PatchBody(patch: file.patch, comments: comments, comment: canComment && store.status == .connected ? { line = $0; side = nil } : nil)
+                if let error { Text(error).foregroundStyle(.secondary) }
+                PatchBody(patch: file.patch, comments: notes, comment: canComment ? { line = $0; side = nil; draftError = nil } : nil)
             }
         }
-        .task(id: revision) {
+        .task {
             do {
                 let activity = try await store.hubShowPullRequestView(
                     project: row.projectSlug,
                     repository: row.repository,
-                    host: row.host,
+                    host: row.host.isEmpty ? nil : row.host,
                     number: row.number,
                     view: "activity",
                     as: PullRequestRecord.Activity.self
@@ -115,9 +150,20 @@ struct ReviewFileView: View {
                     FileLineStats(additions: file.additions, deletions: file.deletions).font(.system(size: 12))
                 }
             }
+            if !verdicts.isEmpty {
+                ToolbarItem(placement: .topBarTrailing) {
+                    let count = drafts.comments(for: key).count
+                    Button(count == 0 ? "Review" : "Review (\(count))") { reviewing = true }
+                        .accessibilityIdentifier("pr.review.open")
+                }
+            }
         }
         .safeAreaInset(edge: .bottom) {
             if store.showsOffline { OfflinePill(store: store).padding(.bottom, 8) }
+        }
+        .sheet(isPresented: $reviewing) {
+            PullRequestReviewSheet(store: store, row: row, reference: reference, key: key,
+                                   verdicts: verdicts, onSubmitted: onSubmitted)
         }
         .sheet(isPresented: Binding(get: { line != nil }, set: { if !$0 { line = nil } })) {
             NavigationStack {
@@ -130,40 +176,44 @@ struct ReviewFileView: View {
                         }.pickerStyle(.segmented)
                     }
                     TextField("Comment", text: $draft, axis: .vertical)
-                    if let error { Text(error).foregroundStyle(.red) }
+                        .accessibilityIdentifier("pr.draft.body")
+                    Text("Added to your pending review. Nothing is posted until you submit the review.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    if let draftError { Text(draftError).foregroundStyle(.red) }
                 }
                 .navigationTitle("Comment on line " + String(line?.number ?? 0))
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button("Cancel") { line = nil; draft = ""; error = nil }.disabled(sending)
+                        Button("Cancel") { line = nil; draft = ""; draftError = nil }
                     }
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("Submit") { Task { await submit() } }
-                            .disabled(sending || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        Button("Add") { addDraft() }
+                            .accessibilityIdentifier("pr.draft.add")
+                            .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                       || (line?.marker == " " && side == nil))
                     }
                 }
-            }.interactiveDismissDisabled(!draft.isEmpty || sending)
+            }.interactiveDismissDisabled(!draft.isEmpty)
         }
     }
 
-    private func submit() async {
-        guard !sending, let line else { return }
-        sending = true
-        defer { sending = false }
+    /// Places the comment through the shared Rust coordinates and keeps it as a draft. A refused
+    /// coordinate keeps the sheet open with the mapper's reason; nothing is approximated.
+    private func addDraft() {
+        guard let line else { return }
         do {
-            let comment = try PullRequestReviewComment.draft(file: file, line: line, side: side, body: draft)
-            try await StationPullRequest(store: store, row: row).submitReview(
-                reference, revision: file.revision, verdict: "comment", body: "", comments: [comment]
+            let comment = try PullRequestReviewComment.comment(
+                file: file, line: line, side: side,
+                body: draft.trimmingCharacters(in: .whitespacesAndNewlines)
             )
-            revision += 1
+            drafts.add(comment, to: key)
             self.line = nil
             draft = ""
-            error = nil
+            draftError = nil
         } catch let refusal as FfiReviewCoordinateRefusal {
-            self.error = refusal.refusalMessage
-        } catch { self.error = error.localizedDescription }
+            draftError = refusal.refusalMessage
+        } catch { draftError = error.localizedDescription }
     }
 }
 

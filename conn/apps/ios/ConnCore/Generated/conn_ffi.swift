@@ -2185,6 +2185,14 @@ public protocol ConnSessionProtocol: AnyObject, Sendable {
     func closeThread(threadId: String) 
     
     /**
+     * The account (the held session's subject) the Hub confirmed for this session, or `None`
+     * while none is confirmed: before the first live `GET /conn/me`, after a sign-out, a reset
+     * or a withdrawal. Hosts key local per-account state with it, such as pull request review
+     * drafts. It is an identifier, never a credential, and is not for web content.
+     */
+    func confirmedAccount()  -> String?
+    
+    /**
      * A linked scope's session connects to its Orbit environment.
      */
     func connectEnvironment(environmentId: String) 
@@ -2418,6 +2426,21 @@ open func closeThread(threadId: String)  {try! rustCall() {
         FfiConverterString.lower(threadId),uniffiCallStatus
     )
 }
+}
+    
+    /**
+     * The account (the held session's subject) the Hub confirmed for this session, or `None`
+     * while none is confirmed: before the first live `GET /conn/me`, after a sign-out, a reset
+     * or a withdrawal. Hosts key local per-account state with it, such as pull request review
+     * drafts. It is an identifier, never a credential, and is not for web content.
+     */
+open func confirmedAccount() -> String?  {
+    return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_method_connsession_confirmed_account(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
 }
     
     /**
@@ -28478,6 +28501,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_connsession_close_thread() != 18448) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_connsession_confirmed_account() != 12798) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_connsession_connect_environment() != 29138) {

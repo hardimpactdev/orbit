@@ -269,8 +269,7 @@ struct PullRequestRecord: View {
     @State private var failure: String?
     @State private var checkFilter = "All"
     @State private var attempt = 0
-    @State private var review: String?
-    @State private var bodyText = ""
+    @State private var reviewing = false
     typealias FileChange = PullRequestFileChange
     @State private var patches: [FileChange]?
     /// The comparison `patches` shows. A changed base or head reloads the diff, never mixes it.
@@ -279,7 +278,11 @@ struct PullRequestRecord: View {
     @State private var omitted: [String] = []
     @State private var canReadOmitted = false
     @State private var truncated = false
-    @State private var submitting = false
+    private var drafts: PullRequestReviewDrafts { .shared }
+    /// The review pending drafts belong to: the comparison the diff showed, else Station's now.
+    private var reviewKey: PullRequestReviewKey? {
+        (diffRevision ?? detail?.revision).map { store.reviewKey(row, revision: $0) }
+    }
 
     @State private var fileFilter = "Changed"
 
@@ -299,12 +302,8 @@ struct PullRequestRecord: View {
         default: return nil
         }
     }
-    private var canCommentOnFile: Bool {
-        detail?.capabilities.review.inlineComment == true &&
-        detail?.viewerPermissions.comment == true &&
-        detail?.capabilities.review.verdicts.contains("comment") == true &&
-        detail?.viewerPermissions.verdicts.contains("comment") == true
-    }
+    private var canCommentOnFile: Bool { detail?.canCommentInline == true }
+    private var verdicts: [String] { detail?.allowedVerdicts ?? [] }
 
     var body: some View {
         ScrollView {
@@ -328,6 +327,9 @@ struct PullRequestRecord: View {
                             .accessibilityElement(children: .combine).accessibilityValue(check.stateLabel)
                         }
                     case "Code":
+                        if let reviewKey {
+                            PendingReviewNotice(key: reviewKey, canReview: !verdicts.isEmpty && reference != nil) { reviewing = true }
+                        }
                         if let patches {
                             ForEach(Array(patches.filter { fileFilter == "Changed" || $0.kind == fileFilter }.enumerated()), id: \.element.patch.path) { index, change in
                                 let path = change.patch.path as NSString
@@ -359,7 +361,7 @@ struct PullRequestRecord: View {
                             ForEach(omitted, id: \.self) { path in
                                 if canReadOmitted {
                                     if let reference, let diffRevision {
-                                        NavigationLink(path) { OmittedPatch(store: store, row: row, reference: reference, revision: diffRevision, path: path, canComment: canCommentOnFile) }
+                                        NavigationLink(path) { OmittedPatch(store: store, row: row, reference: reference, revision: diffRevision, path: path, canComment: canCommentOnFile, verdicts: verdicts) { attempt += 1 } }
                                     }
                                 } else { LabeledContent(path, value: "Diff unavailable") }
                             }
@@ -402,13 +404,11 @@ struct PullRequestRecord: View {
                         }
                         MarkdownView(source: detail.body, recordStyle: true)
                             .padding(.top, 13)
-                        let verdicts = detail.viewerPermissions.verdicts.filter { detail.capabilities.review.verdicts.contains($0) }
-                        if !verdicts.isEmpty {
-                            Menu("Review") {
-                                ForEach(verdicts, id: \.self) { verdict in
-                                    Button(verdict.replacingOccurrences(of: "-", with: " ").capitalized) { review = verdict }
-                                }
-                            }.disabled(submitting)
+                        if !detail.allowedVerdicts.isEmpty && reference != nil && detail.revision != nil {
+                            let count = reviewKey.map { drafts.comments(for: $0).count } ?? 0
+                            Button(count == 0 ? "Review" : "Review (\(count))") { reviewing = true }
+                                .accessibilityIdentifier("pr.review.open")
+                                .padding(.top, 13)
                         }
                     }
                 } else if failure == nil { ProgressView() }
@@ -448,27 +448,14 @@ struct PullRequestRecord: View {
         }
         .navigationDestination(isPresented: Binding(get: { selectedFile != nil }, set: { if !$0 { selectedFile = nil } })) {
             if let file = selectedFile, let reference {
-                ReviewFileView(store: store, row: row, reference: reference, file: file, canComment: canCommentOnFile)
+                ReviewFileView(store: store, row: row, reference: reference, file: file, canComment: canCommentOnFile,
+                               verdicts: verdicts) { attempt += 1 }
             }
         }
-        .alert("Submit review", isPresented: Binding(get: { review != nil }, set: { if !$0 { review = nil } })) {
-            TextField("Comment", text: $bodyText)
-            Button("Cancel", role: .cancel) {}
-            Button("Submit") {
-                guard let verdict = review else { return }
-                submitting = true
-                Task {
-                    defer { submitting = false }
-                    do {
-                        // Pinned to the comparison the reviewer saw; Station refuses it if it moved.
-                        guard let reference, let revision = detail?.revision else { throw PullRequestReviewError.unpinned }
-                        try await StationPullRequest(store: store, row: row).submitReview(
-                            reference, revision: revision, verdict: verdict, body: bodyText, comments: []
-                        )
-                        bodyText = ""
-                        attempt += 1
-                    } catch { failure = error.localizedDescription }
-                }
+        .sheet(isPresented: $reviewing) {
+            if let reference, let reviewKey {
+                PullRequestReviewSheet(store: store, row: row, reference: reference, key: reviewKey,
+                                       verdicts: verdicts) { attempt += 1 }
             }
         }
         .task(id: "\(section)-\(attempt)") {
@@ -518,12 +505,17 @@ private struct OmittedPatch: View {
     let revision: PullRequestRevision
     let path: String
     let canComment: Bool
+    let verdicts: [String]
+    var onSubmitted: () -> Void = {}
     @State private var change: PullRequestRecord.FileChange?
     @State private var error: String?
 
     var body: some View {
         Group {
-            if let change { ReviewFileView(store: store, row: row, reference: reference, file: change, canComment: canComment) }
+            if let change {
+                ReviewFileView(store: store, row: row, reference: reference, file: change, canComment: canComment,
+                               verdicts: verdicts, onSubmitted: onSubmitted)
+            }
             else if let error { Text(error) }
             else { ProgressView() }
         }
@@ -534,6 +526,49 @@ private struct OmittedPatch: View {
                 change = try await StationPullRequest(store: store, row: row).file(reference, path: path, revision: revision)
                 if change == nil { error = "No diff available" }
             } catch { self.error = error.localizedDescription }
+        }
+    }
+}
+
+/// Pending draft comments of this review, and any left on an earlier base or head. Those cannot
+/// be submitted (the comparison they were placed on is gone) and are never moved to the new
+/// diff; the reviewer keeps them to copy from or discards them.
+struct PendingReviewNotice: View {
+    let key: PullRequestReviewKey
+    let canReview: Bool
+    let review: () -> Void
+    @Environment(\.connTheme) private var theme
+    @State private var confirmDiscard: PullRequestReviewKey?
+    private var drafts: PullRequestReviewDrafts { .shared }
+
+    var body: some View {
+        let count = drafts.comments(for: key).count
+        let stale = drafts.stale(for: key)
+        VStack(alignment: .leading, spacing: 8) {
+            if count > 0 && canReview {
+                Button("Review · \(count) pending \(count == 1 ? "comment" : "comments")", action: review)
+                    .accessibilityIdentifier("pr.review.pending")
+            }
+            ForEach(stale, id: \.self) { old in
+                let n = drafts.comments(for: old).count
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("\(n) draft \(n == 1 ? "comment was" : "comments were") written on an earlier base or head (\(String(old.revision.baseSha.prefix(7)))…\(String(old.revision.headSha.prefix(7)))). They cannot be submitted to the new changes.")
+                        .foregroundStyle(theme.mutedForeground)
+                    ForEach(drafts.comments(for: old)) { comment in
+                        Text("\((comment.path as NSString).lastPathComponent) · \(comment.position.lineLabel): \(comment.body)")
+                            .font(.system(size: 13)).foregroundStyle(theme.mutedForeground).lineLimit(3)
+                            .textSelection(.enabled)
+                    }
+                    Button("Discard old drafts", role: .destructive) { confirmDiscard = old }
+                        .accessibilityIdentifier("pr.review.discardStale")
+                }
+                .accessibilityIdentifier("pr.review.stale")
+            }
+        }
+        .padding(.bottom, count > 0 || !stale.isEmpty ? 16 : 0)
+        .confirmationDialog("Discard these drafts?", isPresented: Binding(get: { confirmDiscard != nil }, set: { if !$0 { confirmDiscard = nil } }),
+                            titleVisibility: .visible) {
+            Button("Discard", role: .destructive) { if let old = confirmDiscard { drafts.discard(old) } }
         }
     }
 }

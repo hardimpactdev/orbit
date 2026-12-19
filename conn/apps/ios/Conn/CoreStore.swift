@@ -163,6 +163,9 @@ final class CoreStore {
     @ObservationIgnored private var projectIdentityConnection: UInt64?
     @ObservationIgnored private var hubOrbit: OrbitCore?
     private var core: ConnCore? { session?.core() }
+    /// The account whose held session this store's Hub confirmed (`nil` until it confirms one).
+    /// It keys local review drafts only; it is never given to a panel.
+    var reviewAccount: String? { session?.confirmedAccount() }
 
     private func orbitCore() throws -> OrbitCore {
         if let hubOrbit { return hubOrbit }

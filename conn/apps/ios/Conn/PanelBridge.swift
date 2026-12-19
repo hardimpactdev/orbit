@@ -65,7 +65,7 @@ final class PanelBridge: NSObject, WKScriptMessageHandlerWithReply {
 
     /// Why a message got no answer. Messages are written here; nothing from Rust's transport.
     enum Refusal: Error, Equatable {
-        case notAttached, subframe, foreignOrigin, notCommitted, busy, malformed(String), revoked
+        case notAttached, subframe, foreignOrigin, notCommitted, busy, malformed(String), revoked, unsupported
 
         var message: String {
             switch self {
@@ -76,6 +76,7 @@ final class PanelBridge: NSObject, WKScriptMessageHandlerWithReply {
             case .busy: "Too many Conn bridge requests are in flight."
             case let .malformed(detail): "Invalid Conn bridge request: \(detail)."
             case .revoked: "The Conn bridge was revoked for this document."
+            case .unsupported: "This Conn panel cannot open native code."
             }
         }
     }
@@ -93,6 +94,9 @@ final class PanelBridge: NSObject, WKScriptMessageHandlerWithReply {
     weak var webView: WKWebView?
     /// Rust said the registration or the bound profile changed: read the panels again.
     var onRegistrationInvalid: (() -> Void)?
+    /// The granted document asked to show a pull request's code natively (`openPullRequestCode`).
+    /// Called only while that document holds the grant; `nil` refuses every handoff.
+    var onPullRequestCode: (@MainActor (PullRequestCodeHandoff) -> Void)?
 
     init(send: @escaping PanelBridgeSend) {
         self.send = send
@@ -154,6 +158,13 @@ final class PanelBridge: NSObject, WKScriptMessageHandlerWithReply {
         case let .failure(refusal): replyHandler(nil, refusal.message); return
         case let .success(granted): registration = granted
         }
+        if PullRequestCodeHandoff.isHandoff(message.body) {
+            switch handoff(message.body, registration: registration) {
+            case let .success(reply): replyHandler(reply, nil)
+            case let .failure(refusal): replyHandler(nil, refusal.message)
+            }
+            return
+        }
         guard pending < Self.maxPending else { replyHandler(nil, Refusal.busy.message); return }
         let request: FfiPanelBridgeRequest
         do {
@@ -197,6 +208,28 @@ final class PanelBridge: NSObject, WKScriptMessageHandlerWithReply {
                 }
             }
         }
+    }
+
+    /// A native pull request code handoff from a document `authorize` granted. It is typed and
+    /// checked here (`PullRequestCodeHandoff.parse`), runs under the same registration and grant
+    /// generation, and goes nowhere near Rust's fetch relay. The page learns only that Conn opened
+    /// the code: no workspace, session, account or credential is in the reply.
+    func handoff(_ body: Any, registration: Registration) -> Result<[String: Any], Refusal> {
+        guard let onPullRequestCode else { return .failure(.unsupported) }
+        let started = generation
+        let handoff: PullRequestCodeHandoff
+        do {
+            handoff = try PullRequestCodeHandoff.parse(body)
+        } catch let invalid as PullRequestCodeHandoff.Invalid {
+            return .failure(.malformed(invalid.detail))
+        } catch {
+            return .failure(.malformed("unreadable"))
+        }
+        guard started == generation, committedOrigin == registration.origin, self.registration == registration else {
+            return .failure(.revoked)
+        }
+        onPullRequestCode(handoff)
+        return .success(["opened": true])
     }
 
     /// The page's text for a Rust refusal, as `conn-ffi` words it.
