@@ -576,6 +576,23 @@ fn is_task_insights_query(query: &BTreeMap<String, String>) -> bool {
     })
 }
 
+/// `task:history`'s arguments: one attempt ID, a page size of 1 to 20 (Hub's `PAGE_MAX`), and
+/// the opaque `meta.next_cursor` of the previous page.
+fn is_task_history_query(query: &BTreeMap<String, String>) -> bool {
+    query.iter().all(|(key, value)| match key.as_str() {
+        "attempt" => is_orbit_id(value),
+        "limit" => {
+            value.bytes().all(|b| b.is_ascii_digit())
+                && value.parse::<u8>().is_ok_and(|n| (1..=20).contains(&n))
+        }
+        "cursor" => {
+            (1..=1024).contains(&value.len())
+                && !value.chars().any(|c| c.is_control() || c.is_whitespace())
+        }
+        _ => false,
+    })
+}
+
 fn is_key(value: &str) -> bool {
     (1..=128).contains(&value.len())
         && value
@@ -613,6 +630,9 @@ fn is_root_call(method: GatewayMethod, path: &str) -> bool {
         | (Delete, Some(["github", "oauth"]))
         | (Put | Delete, Some(["github", "personal-auth"])) => true,
         (Get, Some(["tasks", id])) | (Post, Some(["instances", id, "wake"])) => is_orbit_id(id),
+        // Hub's passive task reads for agent links (`agent_links.rs`): `task:agent:list` and
+        // `task:history` store-only reads that never wake an Instance or open a Station session.
+        (Get, Some(["tasks", id, "agents" | "history"])) => is_orbit_id(id),
         // The Mac web toolbar's Orbit controls, loaded on demand: `conn-web-toolbar/src/orbit.rs`.
         // `resolve` takes exactly one `domain`, checked by `toolbar_query`. The Instance reads
         // are `GET` only and stay apart from `POST instances/{id}/wake`.
@@ -722,6 +742,12 @@ pub fn is_allowed_conn_query(request: &GatewayRequest) -> bool {
     }
     if request.path == "/task-insights" {
         return is_task_insights_query(&request.query);
+    }
+    if matches!(
+        segments(&request.path).as_deref(),
+        Some(["tasks", id, "history"]) if is_orbit_id(id)
+    ) {
+        return is_task_history_query(&request.query);
     }
     if matches!(
         segments(&request.path).as_deref(),
@@ -915,6 +941,88 @@ mod tests {
             GatewayRequest::patch("/projects/orbit")
                 .at_root()
                 .with_query("expected_icon_revision", "3"),
+        ] {
+            assert_eq!(
+                checked_url(&request),
+                Err(GatewayError::QueryNotAllowed),
+                "{request:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn admits_the_passive_task_agent_and_history_reads() {
+        for request in [
+            GatewayRequest::get("/tasks/42/agents").at_root(),
+            GatewayRequest::get("/tasks/42/history").at_root(),
+            GatewayRequest::get("/tasks/42/history")
+                .at_root()
+                .with_query("attempt", "7"),
+            GatewayRequest::get("/tasks/42/history")
+                .at_root()
+                .with_query("limit", "20")
+                .with_query("cursor", "eyJpZCI6N30"),
+            GatewayRequest::get("/tasks/42/history")
+                .at_root()
+                .with_query("limit", "1"),
+        ] {
+            let url = checked_url(&request).expect("allowed");
+            assert_eq!(url.path(), format!("/api/v1{}", request.path));
+        }
+        for request in [
+            GatewayRequest::get("/tasks/42/agents"),
+            GatewayRequest::get("/tasks/42/history"),
+            GatewayRequest::post("/tasks/42/agents").at_root(),
+            GatewayRequest::post("/tasks/42/history").at_root(),
+            GatewayRequest::delete("/tasks/42/history").at_root(),
+            GatewayRequest::get("/tasks/0/history").at_root(),
+            GatewayRequest::get("/tasks/-1/agents").at_root(),
+            GatewayRequest::get("/tasks/abc/history").at_root(),
+            GatewayRequest::get("/tasks/42/history/7").at_root(),
+            GatewayRequest::get("/tasks/42/archive").at_root(),
+            GatewayRequest::get("/tasks//history").at_root(),
+            GatewayRequest::get("/tasks/%2e%2e/history").at_root(),
+        ] {
+            assert_eq!(
+                checked_url(&request),
+                Err(GatewayError::PathNotAllowed),
+                "{request:?}"
+            );
+        }
+        for request in [
+            GatewayRequest::get("/tasks/42/agents")
+                .at_root()
+                .with_query("limit", "5"),
+            GatewayRequest::get("/tasks/42/history")
+                .at_root()
+                .with_query("limit", "21"),
+            GatewayRequest::get("/tasks/42/history")
+                .at_root()
+                .with_query("limit", "0"),
+            GatewayRequest::get("/tasks/42/history")
+                .at_root()
+                .with_query("limit", "+5"),
+            GatewayRequest::get("/tasks/42/history")
+                .at_root()
+                .with_query("attempt", "0"),
+            GatewayRequest::get("/tasks/42/history")
+                .at_root()
+                .with_query("attempt", "x"),
+            GatewayRequest::get("/tasks/42/history")
+                .at_root()
+                .with_query("cursor", ""),
+            GatewayRequest::get("/tasks/42/history")
+                .at_root()
+                .with_query("cursor", "a\nb"),
+            GatewayRequest::get("/tasks/42/history")
+                .at_root()
+                .with_query("cursor", "x".repeat(1025)),
+            GatewayRequest::get("/tasks/42/history")
+                .at_root()
+                .with_query("token", "secret"),
+            GatewayRequest::get("/tasks/42")
+                .at_root()
+                .with_query("attempt", "7"),
         ] {
             assert_eq!(
                 checked_url(&request),

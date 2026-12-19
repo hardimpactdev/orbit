@@ -23,6 +23,7 @@
 //! ```
 #![forbid(unsafe_code)]
 
+pub mod agent_links;
 pub mod board;
 pub mod client;
 pub mod detail;
@@ -45,6 +46,11 @@ pub mod tasks;
 pub mod thread_start;
 pub mod workspace_editor;
 
+pub use agent_links::{
+    AgentHistoryAttempt, AgentHistoryState, AgentLinkDisposition, AgentLinkError,
+    AgentLinkErrorReason, AgentLinkHistory, AgentLinkResolver, AgentLinkResult, AgentLinkRevoked,
+    AgentLinkTarget, HistoryReason, LiveAgentLink, NotTaskAgent, RevokedReason,
+};
 pub use client::{
     OrbitErrorReason, OrbitTasksClient, TasksError, TasksErrorReason, TasksInvalidation,
     TasksResult,
