@@ -1671,6 +1671,18 @@ impl ConnSession {
         self.hub().status()
     }
 
+    /// The account (the held session's subject) the Hub confirmed for this session, or `None`
+    /// while none is confirmed: before the first live `GET /conn/me`, after a sign-out, a reset
+    /// or a withdrawal. Hosts key local per-account state with it, such as pull request review
+    /// drafts. It is an identifier, never a credential, and is not for web content.
+    #[must_use]
+    pub fn confirmed_account(&self) -> Option<String> {
+        self.orbit
+            .project_sync
+            .with_cache(|cache| cache.scope())
+            .map(|scope| scope.account_identity)
+    }
+
     pub fn retry(&self) {
         self.step(Machine::retry);
     }

@@ -65,6 +65,24 @@ committed origin under the shared `2P-2` guard. Navigation, a registration or pr
 dismissal and teardown revoke the grant, and replies that arrive later are dropped. Nothing is
 injected into the page.
 
+A hosted pull request panel may hand its code to the native review with
+`postMessage({action: "openPullRequestCode", repository, number, baseSha, headSha, ...})`, the same
+action and payload as Desktop: a positive `number`, full 40/64-character lowercase `baseSha` and
+`headSha`, optional `environmentId`, `host`, `expectedAccountId`, `path`, `oldPath`, `line`, `side`
+and `scrollTop`, and no other key (`PullRequestCodeHandoff.swift`). It passes the same frame,
+origin, committed-document and grant-generation checks, never reaches Rust's fetch relay, and the
+page gets only `{opened: true}`. The native code is pushed above the panel, which keeps its
+document and scroll position, so Back returns to it. It opens only on an environment the app is
+already connected to and shows exactly the panel's comparison. `host` and `expectedAccountId`
+(the `PullRequestRef` source-control account id) go into every Station read and the review write,
+and Station refuses a different signed-in account.
+
+Line comments are drafts (`PullRequestReviewDrafts.swift`), keyed by account, environment,
+repository, pull request, base and head, placed only through the shared Rust coordinates and kept
+across refreshes, failed submissions and relaunches. The review sheet sends the verdict, summary,
+comments and both commits in one Station call. A moved base or head blocks it and leaves the
+drafts where they were; they go only on a confirmed submission or an explicit discard.
+
 `ConnTests/PanelBridgeTests` serves panels over real TLS from a test-only Fleet Root CA
 (`ConnTests/Fixtures`). The `Conn` scheme's test pre-action
 (`scripts/install-panel-test-root-ca.sh`) installs it in the destination simulator with

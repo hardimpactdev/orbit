@@ -218,13 +218,31 @@ struct PullRequestRecord: View {
                 }
             }
         }
-        struct Permissions: Decodable { let verdicts: [String]; let comment: Bool?; let inlineComment: Bool? }
+        struct Permissions: Decodable {
+            let verdicts: [String]
+            let comment: Bool?
+            let inlineComment: Bool?
+
+            init(from decoder: Decoder) throws {
+                enum Keys: String, CodingKey { case verdicts, comment, inlineComment }
+                let container = try decoder.container(keyedBy: Keys.self)
+                // Station lists verdicts it does not know as `null`.
+                verdicts = try container.decode([String?].self, forKey: .verdicts).compactMap { $0 }
+                comment = try container.decodeIfPresent(Bool.self, forKey: .comment)
+                inlineComment = try container.decodeIfPresent(Bool.self, forKey: .inlineComment)
+            }
+        }
         struct Capabilities: Decodable { let review: Permissions; let diff: Bool }
         let title, body: String
         let additions, deletions, changedFiles: Int
         let checks: [Check]
         let viewerPermissions: Permissions
         let capabilities: Capabilities
+        /// The comparison Station reports; diff reads and reviews are pinned to it.
+        let baseSha: String?
+        let headSha: String?
+
+        var revision: PullRequestRevision? { PullRequestRevision(baseSha: baseSha, headSha: headSha) }
     }
     struct Activity: Decodable {
         struct Comment: Decodable { let id, body, createdAt: String }
@@ -240,49 +258,31 @@ struct PullRequestRecord: View {
         let overviewThreads: [Thread]?
         let commits: [Commit]
     }
-    struct DiffPage: Decodable {
-        struct Omitted: Decodable { let path: String }
-        let patch: String
-        let nextCursor: String?
-        let truncated: Bool
-        let omittedFileStats: [Omitted]?
-        let withheldFilesReadable: Bool?
-    }
     @Environment(\.connTheme) private var theme
     let store: CoreStore
     let row: PullRequestRow
     @State private var section = "Overview"
     @State private var detail: Detail?
+    /// The Station pull request reference (`PullRequestRef`) every read and write uses.
+    @State private var reference: [String: Any]?
     @State private var activity: Activity?
     @State private var failure: String?
     @State private var checkFilter = "All"
     @State private var attempt = 0
-    @State private var review: String?
-    @State private var bodyText = ""
-    struct FileChange: Identifiable {
-        var id: String { patch.path }
-        let patch: FfiFilePatch
-        let additions: Int
-        let deletions: Int
-
-        var kind: String {
-            if patch.oldPath == nil || patch.oldPath == "/dev/null" { return "New" }
-            if patch.newPath == nil || patch.newPath == "/dev/null" { return "Deleted" }
-            return "Edited"
-        }
-
-        init(_ patch: FfiFilePatch) {
-            self.patch = patch
-            additions = patch.lines.count { $0.marker == "+" }
-            deletions = patch.lines.count { $0.marker == "-" }
-        }
-    }
+    @State private var reviewing = false
+    typealias FileChange = PullRequestFileChange
     @State private var patches: [FileChange]?
+    /// The comparison `patches` shows. A changed base or head reloads the diff, never mixes it.
+    @State private var diffRevision: PullRequestRevision?
     @State private var selectedFile: FileChange?
     @State private var omitted: [String] = []
     @State private var canReadOmitted = false
     @State private var truncated = false
-    @State private var submitting = false
+    private var drafts: PullRequestReviewDrafts { .shared }
+    /// The review pending drafts belong to: the comparison the diff showed, else Station's now.
+    private var reviewKey: PullRequestReviewKey? {
+        (diffRevision ?? detail?.revision).map { store.reviewKey(row, revision: $0) }
+    }
 
     @State private var fileFilter = "Changed"
 
@@ -302,12 +302,8 @@ struct PullRequestRecord: View {
         default: return nil
         }
     }
-    private var canCommentOnFile: Bool {
-        detail?.capabilities.review.inlineComment == true &&
-        detail?.viewerPermissions.comment == true &&
-        detail?.capabilities.review.verdicts.contains("comment") == true &&
-        detail?.viewerPermissions.verdicts.contains("comment") == true
-    }
+    private var canCommentOnFile: Bool { detail?.canCommentInline == true }
+    private var verdicts: [String] { detail?.allowedVerdicts ?? [] }
 
     var body: some View {
         ScrollView {
@@ -331,6 +327,9 @@ struct PullRequestRecord: View {
                             .accessibilityElement(children: .combine).accessibilityValue(check.stateLabel)
                         }
                     case "Code":
+                        if let reviewKey {
+                            PendingReviewNotice(key: reviewKey, canReview: !verdicts.isEmpty && reference != nil) { reviewing = true }
+                        }
                         if let patches {
                             ForEach(Array(patches.filter { fileFilter == "Changed" || $0.kind == fileFilter }.enumerated()), id: \.element.patch.path) { index, change in
                                 let path = change.patch.path as NSString
@@ -361,7 +360,9 @@ struct PullRequestRecord: View {
                             }
                             ForEach(omitted, id: \.self) { path in
                                 if canReadOmitted {
-                                    NavigationLink(path) { OmittedPatch(store: store, row: row, path: path, canComment: canCommentOnFile) }
+                                    if let reference, let diffRevision {
+                                        NavigationLink(path) { OmittedPatch(store: store, row: row, reference: reference, revision: diffRevision, path: path, canComment: canCommentOnFile, verdicts: verdicts) { attempt += 1 } }
+                                    }
                                 } else { LabeledContent(path, value: "Diff unavailable") }
                             }
                             if truncated { Text("Some changes were omitted by the host.").foregroundStyle(theme.mutedForeground) }
@@ -403,13 +404,11 @@ struct PullRequestRecord: View {
                         }
                         MarkdownView(source: detail.body, recordStyle: true)
                             .padding(.top, 13)
-                        let verdicts = detail.viewerPermissions.verdicts.filter { detail.capabilities.review.verdicts.contains($0) }
-                        if !verdicts.isEmpty {
-                            Menu("Review") {
-                                ForEach(verdicts, id: \.self) { verdict in
-                                    Button(verdict.replacingOccurrences(of: "-", with: " ").capitalized) { review = verdict }
-                                }
-                            }.disabled(submitting)
+                        if !detail.allowedVerdicts.isEmpty && reference != nil && detail.revision != nil {
+                            let count = reviewKey.map { drafts.comments(for: $0).count } ?? 0
+                            Button(count == 0 ? "Review" : "Review (\(count))") { reviewing = true }
+                                .accessibilityIdentifier("pr.review.open")
+                                .padding(.top, 13)
                         }
                     }
                 } else if failure == nil { ProgressView() }
@@ -448,77 +447,41 @@ struct PullRequestRecord: View {
             }
         }
         .navigationDestination(isPresented: Binding(get: { selectedFile != nil }, set: { if !$0 { selectedFile = nil } })) {
-            if let file = selectedFile {
-                ReviewFileView(store: store, row: row, file: file, canComment: canCommentOnFile)
+            if let file = selectedFile, let reference {
+                ReviewFileView(store: store, row: row, reference: reference, file: file, canComment: canCommentOnFile,
+                               verdicts: verdicts) { attempt += 1 }
             }
         }
-        .alert("Submit review", isPresented: Binding(get: { review != nil }, set: { if !$0 { review = nil } })) {
-            TextField("Comment", text: $bodyText)
-            Button("Cancel", role: .cancel) {}
-            Button("Submit") {
-                guard let verdict = review else { return }
-                submitting = true
-                Task {
-                    defer { submitting = false }
-                    do {
-                        try await store.hubPostPullRequestWrite(
-                            project: row.projectSlug,
-                            repository: row.repository,
-                            host: row.host,
-                            number: row.number,
-                            endpoint: "review",
-                            payload: [
-                                "verdict": verdict,
-                                "body": bodyText,
-                                "comments": [[String: Any]](),
-                            ]
-                        )
-                        bodyText = ""
-                        attempt += 1
-                    } catch { failure = error.localizedDescription }
-                }
+        .sheet(isPresented: $reviewing) {
+            if let reference, let reviewKey {
+                PullRequestReviewSheet(store: store, row: row, reference: reference, key: reviewKey,
+                                       verdicts: verdicts) { attempt += 1 }
             }
         }
         .task(id: "\(section)-\(attempt)") {
             failure = nil
             do {
-                if detail == nil || section == "Overview" {
-                    detail = try await store.hubShowPullRequestView(
-                        project: row.projectSlug,
-                        repository: row.repository,
-                        host: row.host,
-                        number: row.number,
-                        view: "detail",
-                        as: Detail.self
-                    )
+                let station = StationPullRequest(store: store, row: row)
+                let reference: [String: Any]
+                if let known = self.reference { reference = known } else {
+                    reference = try await station.reference()
+                    self.reference = reference
                 }
-                if section == "Code" && patches == nil {
-                    var cursor: String? = nil
-                    var result: [FfiFilePatch] = []
-                    var paths = Set<String>()
-                    var incomplete = false
-                    var cursors = Set<String>()
-                    repeat {
-                        let page = try await store.hubShowPullRequestView(
-                            project: row.projectSlug,
-                            repository: row.repository,
-                            host: row.host,
-                            number: row.number,
-                            view: "diff",
-                            cursor: cursor,
-                            as: DiffPage.self
-                        )
-                        try Task.checkCancellation()
-                        result += await Task.detached { parseFilePatches(patch: page.patch) }.value
-                        paths.formUnion(page.omittedFileStats?.map(\.path) ?? [])
-                        if let readable = page.withheldFilesReadable { canReadOmitted = readable }
-                        incomplete = incomplete || page.truncated
-                        guard let nextCursor = page.nextCursor, cursors.insert(nextCursor).inserted else { break }
-                        cursor = nextCursor
-                    } while true
-                    omitted = paths.subtracting(result.map(\.path)).sorted()
-                    truncated = incomplete
-                    patches = await Task.detached { [result] in result.map(FileChange.init) }.value
+                if detail == nil || section == "Overview" || section == "Code" {
+                    detail = try await station.detail(reference)
+                }
+                if section == "Code" {
+                    guard let revision = detail?.revision else { throw PullRequestReviewError.unpinned }
+                    if patches == nil || diffRevision != revision {
+                        patches = nil
+                        selectedFile = nil
+                        let diff = try await station.diff(reference, revision: revision)
+                        omitted = diff.omitted
+                        canReadOmitted = diff.canReadOmitted
+                        truncated = diff.truncated
+                        diffRevision = diff.revision
+                        patches = diff.files
+                    }
                 }
                 if section == "Timeline" {
                     activity = try await store.hubShowPullRequestView(
@@ -535,129 +498,24 @@ struct PullRequestRecord: View {
     }
 }
 
-private struct ReviewFileView: View {
-    let store: CoreStore
-    let row: PullRequestRow
-    let file: PullRequestRecord.FileChange
-    let canComment: Bool
-    @State private var line: FfiPatchLine?
-    @State private var draft = ""
-    @State private var sending = false
-    @State private var comments: [String: [String]] = [:]
-    @State private var revision = 0
-    @State private var error: String?
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading) {
-                if let error, line == nil { Text(error).foregroundStyle(.secondary) }
-                PatchBody(patch: file.patch, comments: comments, comment: canComment && store.status == .connected ? { line = $0 } : nil)
-            }
-        }
-        .task(id: revision) {
-            do {
-                let activity = try await store.hubShowPullRequestView(
-                    project: row.projectSlug,
-                    repository: row.repository,
-                    host: row.host,
-                    number: row.number,
-                    view: "activity",
-                    as: PullRequestRecord.Activity.self
-                )
-                var anchored: [String: [String]] = [:]
-                for thread in activity.reviewThreads where !thread.isOutdated {
-                    guard let line = thread.line, let side = thread.side,
-                          thread.path == (file.patch.newPath ?? file.patch.oldPath) || (side == "left" && thread.path == file.patch.oldPath) else { continue }
-                    anchored[side + String(line), default: []] += thread.comments.map(\.body)
-                }
-                comments = anchored
-            } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
-        }
-        .navigationTitle((file.patch.path as NSString).lastPathComponent)
-        .toolbar(.hidden, for: .bottomBar)
-        .toolbar {
-            ToolbarItem(placement: .principal) {
-                VStack(spacing: 0) {
-                    Text((file.patch.path as NSString).lastPathComponent).font(.system(size: 17, weight: .semibold)).lineLimit(1)
-                    FileLineStats(additions: file.additions, deletions: file.deletions).font(.system(size: 12))
-                }
-            }
-        }
-        .safeAreaInset(edge: .bottom) {
-            if store.showsOffline { OfflinePill(store: store).padding(.bottom, 8) }
-        }
-        .sheet(isPresented: Binding(get: { line != nil }, set: { if !$0 { line = nil } })) {
-            NavigationStack {
-                Form {
-                    TextField("Comment", text: $draft, axis: .vertical)
-                    if let error { Text(error).foregroundStyle(.red) }
-                }
-                .navigationTitle("Comment on line " + String(line?.number ?? 0))
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("Cancel") { line = nil; draft = ""; error = nil }.disabled(sending)
-                    }
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("Submit") { Task { await submit() } }
-                            .disabled(sending || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                }
-            }.interactiveDismissDisabled(!draft.isEmpty || sending)
-        }
-    }
-
-    private func submit() async {
-        guard !sending, let line else { return }
-        guard let path = file.patch.newPath ?? file.patch.oldPath else { return }
-        let lineNumber: Int?
-        let side: String
-        switch (line.oldLine, line.newLine) {
-        case let (_, new?):
-            lineNumber = Int(new)
-            side = "RIGHT"
-        case let (old?, nil):
-            lineNumber = Int(old)
-            side = "LEFT"
-        case (nil, nil):
-            return
-        }
-        var comment: [String: Any] = ["path": path, "body": draft, "side": side]
-        if let lineNumber { comment["line"] = lineNumber }
-        sending = true
-        defer { sending = false }
-        do {
-            try await store.hubPostPullRequestWrite(
-                project: row.projectSlug,
-                repository: row.repository,
-                host: row.host,
-                number: row.number,
-                endpoint: "review",
-                payload: [
-                    "verdict": "comment",
-                    "body": "",
-                    "comments": [comment],
-                ]
-            )
-            revision += 1
-            self.line = nil
-            draft = ""
-            error = nil
-        } catch { self.error = error.localizedDescription }
-    }
-}
-
 private struct OmittedPatch: View {
     let store: CoreStore
     let row: PullRequestRow
+    let reference: [String: Any]
+    let revision: PullRequestRevision
     let path: String
     let canComment: Bool
+    let verdicts: [String]
+    var onSubmitted: () -> Void = {}
     @State private var change: PullRequestRecord.FileChange?
     @State private var error: String?
 
     var body: some View {
         Group {
-            if let change { ReviewFileView(store: store, row: row, file: change, canComment: canComment) }
+            if let change {
+                ReviewFileView(store: store, row: row, reference: reference, file: change, canComment: canComment,
+                               verdicts: verdicts, onSubmitted: onSubmitted)
+            }
             else if let error { Text(error) }
             else { ProgressView() }
         }
@@ -665,40 +523,53 @@ private struct OmittedPatch: View {
         .toolbar(.hidden, for: .bottomBar)
         .task {
             do {
-                let page = try await store.hubShowPullRequestView(
-                    project: row.projectSlug,
-                    repository: row.repository,
-                    host: row.host,
-                    number: row.number,
-                    view: "diff",
-                    as: PullRequestRecord.DiffPage.self
-                )
-                change = await Task.detached {
-                    parseFilePatches(patch: page.patch)
-                        .first { $0.path == path || $0.newPath == path || $0.oldPath == path }
-                        .map(PullRequestRecord.FileChange.init)
-                }.value
+                change = try await StationPullRequest(store: store, row: row).file(reference, path: path, revision: revision)
                 if change == nil { error = "No diff available" }
             } catch { self.error = error.localizedDescription }
         }
     }
 }
 
-/// `FileStats`: +additions and −deletions 5pt apart, each hidden at zero; 14pt unless set.
-private struct FileLineStats: View {
-    let additions: Int
-    let deletions: Int
+/// Pending draft comments of this review, and any left on an earlier base or head. Those cannot
+/// be submitted (the comparison they were placed on is gone) and are never moved to the new
+/// diff; the reviewer keeps them to copy from or discards them.
+struct PendingReviewNotice: View {
+    let key: PullRequestReviewKey
+    let canReview: Bool
+    let review: () -> Void
     @Environment(\.connTheme) private var theme
-    @Environment(\.colorScheme) private var colorScheme
+    @State private var confirmDiscard: PullRequestReviewKey?
+    private var drafts: PullRequestReviewDrafts { .shared }
 
     var body: some View {
-        HStack(spacing: 5) {
-            if additions > 0 { Text("+\(additions)").foregroundStyle(AdaptiveColor.emerald700300.color(colorScheme)) }
-            if deletions > 0 { Text("−\(deletions)").foregroundStyle(theme.destructive) }
+        let count = drafts.comments(for: key).count
+        let stale = drafts.stale(for: key)
+        VStack(alignment: .leading, spacing: 8) {
+            if count > 0 && canReview {
+                Button("Review · \(count) pending \(count == 1 ? "comment" : "comments")", action: review)
+                    .accessibilityIdentifier("pr.review.pending")
+            }
+            ForEach(stale, id: \.self) { old in
+                let n = drafts.comments(for: old).count
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("\(n) draft \(n == 1 ? "comment was" : "comments were") written on an earlier base or head (\(String(old.revision.baseSha.prefix(7)))…\(String(old.revision.headSha.prefix(7)))). They cannot be submitted to the new changes.")
+                        .foregroundStyle(theme.mutedForeground)
+                    ForEach(drafts.comments(for: old)) { comment in
+                        Text("\((comment.path as NSString).lastPathComponent) · \(comment.position.lineLabel): \(comment.body)")
+                            .font(.system(size: 13)).foregroundStyle(theme.mutedForeground).lineLimit(3)
+                            .textSelection(.enabled)
+                    }
+                    Button("Discard old drafts", role: .destructive) { confirmDiscard = old }
+                        .accessibilityIdentifier("pr.review.discardStale")
+                }
+                .accessibilityIdentifier("pr.review.stale")
+            }
         }
-        .font(.system(size: 14))
-        .monospacedDigit()
-        .fixedSize()
+        .padding(.bottom, count > 0 || !stale.isEmpty ? 16 : 0)
+        .confirmationDialog("Discard these drafts?", isPresented: Binding(get: { confirmDiscard != nil }, set: { if !$0 { confirmDiscard = nil } }),
+                            titleVisibility: .visible) {
+            Button("Discard", role: .destructive) { if let old = confirmDiscard { drafts.discard(old) } }
+        }
     }
 }
 
