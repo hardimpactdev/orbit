@@ -26,16 +26,16 @@ use crate::{
     db::{self, instances},
 };
 
-#[path = "factory_merge/webhook.rs"]
+#[path = "tasks_merge/webhook.rs"]
 mod webhook;
 
-#[path = "factory_merge/conflict.rs"]
+#[path = "tasks_merge/conflict.rs"]
 mod conflict;
 
-#[path = "factory_merge/reconcile.rs"]
+#[path = "tasks_merge/reconcile.rs"]
 mod reconcile;
 
-#[path = "factory_merge/red_ci.rs"]
+#[path = "tasks_merge/red_ci.rs"]
 mod red_ci;
 
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -80,14 +80,14 @@ struct GitHub {
 type MockGitHub = Arc<Mutex<GitHub>>;
 
 fn app() -> Application {
-    factory_app(MockGitHub::default())
+    merge_app(MockGitHub::default())
 }
 
-fn factory_app(github: MockGitHub) -> Application {
-    factory_app_with(github, node_order, None)
+fn merge_app(github: MockGitHub) -> Application {
+    merge_app_with(github, node_order, None)
 }
 
-fn factory_app_with(
+fn merge_app_with(
     github: MockGitHub,
     node_order: fn(&str, &Value) -> Result<Value, ActionError>,
     reviewers: Option<&'static str>,
@@ -513,7 +513,7 @@ async fn run(app: &Application, queue: &dyn TaskMergeQueue, task: i64, pr: u64) 
 }
 
 #[laravel::test(app = app)]
-async fn factory_pr_merge_checks_task_authorship_review_and_ci_before_enqueuing(app: Application) {
+async fn tasks_pr_merge_checks_task_authorship_review_and_ci_before_enqueuing(app: Application) {
     let s = state(&app).await;
     let queue = app.resolve::<dyn TaskMergeQueue>().await;
     let project = create_project(&s).await;
@@ -675,9 +675,9 @@ fn close(github: &MockGitHub, number: u64, merged: bool) {
 }
 
 #[tokio::test]
-async fn factory_dependency_merge_advances_only_after_confirmed_merges() {
+async fn tasks_dependency_merge_advances_only_after_confirmed_merges() {
     let github = MockGitHub::default();
-    let app = factory_app(Arc::clone(&github));
+    let app = merge_app(Arc::clone(&github));
     app.scope(async || {
         let s = state(&app).await;
         let tasks = group(&s, &github, None).await.map(|(task, _)| task);
@@ -739,9 +739,9 @@ async fn factory_dependency_merge_advances_only_after_confirmed_merges() {
 }
 
 #[tokio::test]
-async fn factory_dependency_merge_blocks_after_upstream_closes_unmerged() {
+async fn tasks_dependency_merge_blocks_after_upstream_closes_unmerged() {
     let github = MockGitHub::default();
-    let app = factory_app(Arc::clone(&github));
+    let app = merge_app(Arc::clone(&github));
     app.scope(async || {
         let tasks = group(&state(&app).await, &github, None)
             .await
@@ -790,9 +790,9 @@ async fn observe(s: &TestState, instance: i64, thread: &str, receipt: Value) {
 }
 
 #[tokio::test]
-async fn factory_conflict_round_requires_new_check_receipt_and_green_ci() {
+async fn tasks_conflict_round_requires_new_check_receipt_and_green_ci() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), webhook::conflict_node_order, None);
+    let app = merge_app_with(Arc::clone(&github), webhook::conflict_node_order, None);
     app.scope(async || {
         let s = state(&app).await;
         let (task, instance) = webhook::conflict_task(&s, &github, None).await;

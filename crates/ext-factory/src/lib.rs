@@ -3,11 +3,8 @@
 mod advisories;
 mod dependencies;
 mod dependency;
-mod feedback;
 mod insights;
-mod merge;
 mod observe;
-mod repairs;
 mod routine;
 mod runners;
 mod settings;
@@ -20,11 +17,8 @@ use std::{sync::Arc, time::Duration};
 use futures::future::BoxFuture;
 use laravel::{container::Registrar, db::Migrations};
 use orbit_extension::{
-    Api, Extension, Host, HostResult, Refusal, Registry, ScheduledWork,
-    ci_places::CiPlaces,
-    task_groups::TaskGroupFinished,
-    task_insights::TaskInsights,
-    task_merge::{TaskMergePolicy, TaskMergeQueue},
+    Api, Extension, Host, HostResult, Refusal, Registry, ScheduledWork, ci_places::CiPlaces,
+    task_groups::TaskGroupFinished, task_insights::TaskInsights, task_merge::TaskMergePolicy,
 };
 use serde_json::{Map, Value};
 
@@ -39,7 +33,7 @@ impl Extension for Factory {
     }
 
     fn description(&self) -> &'static str {
-        "Factory: task delivery insights, PR auto-merge, CI runners, and Project maintenance."
+        "Factory: task delivery insights, the auto_merge policy, CI runners, and Project maintenance."
     }
 
     fn dependencies(&self) -> &'static [&'static str] {
@@ -71,13 +65,12 @@ impl Extension for Factory {
     }
 
     fn configure(&self, config: &mut laravel::config::Config, env: &laravel::config::Env) {
-        config.set(feedback::TrustedReviewers::from_env(env));
         config.set(advisories::AdvisoryUrl::from_env(env));
         config.set(updates::Registries::from_env(env));
     }
 
     fn scheduled_work(&self) -> &'static [ScheduledWork] {
-        static WORK: [ScheduledWork; 3] = [
+        static WORK: [ScheduledWork; 2] = [
             ScheduledWork {
                 period: Duration::from_hours(1),
                 tick: || Box::pin(observe::tick()),
@@ -86,12 +79,6 @@ impl Extension for Factory {
                 // Check the durable week slot on the same cadence as observation.
                 period: Duration::from_hours(1),
                 tick: || Box::pin(routine::tick()),
-            },
-            ScheduledWork {
-                // Read every open task pull request, and with `auto_merge` every open pull request, again: a dropped
-                // webhook or a mergeability GitHub computed later is picked up within two minutes.
-                period: Duration::from_secs(120),
-                tick: || Box::pin(merge::reconcile_tick()),
             },
         ];
         &WORK
@@ -104,16 +91,13 @@ impl Extension for Factory {
                     tracing::warn!(%error, "factory runner reconciliation failed");
                 }
             });
-            let rounds = routine::reconcile().await;
-            repairs::reconcile().await?;
-            rounds
+            routine::reconcile().await
         })
     }
 
     fn services(&self, services: &mut Registrar) {
         services.instance_as::<dyn CiPlaces>(Arc::new(runners::Pool));
         services.instance_as::<dyn TaskInsights>(Arc::new(insights::Summarizer));
-        services.instance_as::<dyn TaskMergeQueue>(Arc::new(merge::Queue));
         services.instance_as::<dyn TaskMergePolicy>(Arc::new(settings::Policy));
         services.instance_as::<dyn TaskGroupFinished>(Arc::new(GroupFinished));
     }
@@ -150,7 +134,7 @@ impl Extension for Factory {
     }
 }
 
-/// Closes what a finished task group ends: a maintenance round and the shared repairs of a red base branch.
+/// Closes the maintenance round a finished task group ends. Tasks ends the shared repairs of a red base branch itself.
 struct GroupFinished;
 
 impl TaskGroupFinished for GroupFinished {
@@ -159,11 +143,7 @@ impl TaskGroupFinished for GroupFinished {
         host: &'a dyn Host,
         project: i64,
     ) -> BoxFuture<'a, HostResult<()>> {
-        Box::pin(async move {
-            let rounds = routine::finish(host, project).await;
-            repairs::finish(host, project).await?;
-            rounds
-        })
+        Box::pin(async move { routine::finish(host, project).await })
     }
 }
 

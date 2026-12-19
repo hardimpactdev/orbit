@@ -156,6 +156,8 @@ impl Extension for Tasks {
                 lifecycle::flag_stranded(&*host).await?;
                 // A merge recorded before the restart ends its task now, also one whose end the restart cut off.
                 merged::reconcile().await?;
+                // A shared repair whose task ended while the Gateway was down ends now.
+                PullRequestReactions.reconcile_repairs().await?;
                 // A release that settled while no Gateway listened (`gateway.release` swaps this very process) verifies
                 // or flags the merged tasks it concerns now, in the background: it asks GitHub.
                 let deployments = std::sync::Arc::clone(&host);
@@ -205,7 +207,7 @@ impl Extension for Tasks {
     }
 
     fn scheduled_work(&self) -> &'static [ScheduledWork] {
-        static WORK: [ScheduledWork; 2] = [
+        static WORK: [ScheduledWork; 3] = [
             ScheduledWork {
                 period: workflow::ACTIVE_TURN_RECONCILE_PERIOD,
                 tick: || Box::pin(workflow::reconcile_active_turns_tick()),
@@ -213,6 +215,12 @@ impl Extension for Tasks {
             ScheduledWork {
                 period: retries::PERIOD,
                 tick: || Box::pin(retries::scheduled()),
+            },
+            ScheduledWork {
+                // Read every open task pull request, and with `auto_merge` every open pull request, again: a dropped
+                // webhook or a mergeability GitHub computed later is picked up within two minutes.
+                period: pulls::RECONCILE_PERIOD,
+                tick: || Box::pin(PullRequestReactions.reconcile_tick()),
             },
         ];
         &WORK
@@ -322,6 +330,10 @@ impl Extension for Tasks {
         ));
         services.instance_as::<dyn orbit_extension::task_pull_requests::TaskPullRequests>(
             std::sync::Arc::new(merged::PullRequests),
+        );
+        // The only `TaskMergeQueue`: the Gateway's webhook dispatch, publication, conflict rounds and wakes all reach it.
+        services.instance_as::<dyn orbit_extension::task_merge::TaskMergeQueue>(
+            std::sync::Arc::new(PullRequestReactions),
         );
     }
 

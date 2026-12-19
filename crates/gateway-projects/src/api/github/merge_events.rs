@@ -381,7 +381,7 @@ pub(super) async fn handle(kind: &str, body: &[u8]) -> ApiResult<usize> {
         return Ok(0);
     }
     // Tasks ends the task whose pull request merged, with or without Factory (`task/publish-and-merge`). Its failure
-    // does not stop the Factory's handling of the same delivery; the delivery still answers with it afterwards.
+    // does not stop the merge queue's reaction to the same delivery; the delivery still answers with it afterwards.
     let mut tasks_failed = None;
     if let MergeEvent::Merged {
         number,
@@ -415,6 +415,7 @@ pub(super) async fn handle(kind: &str, body: &[u8]) -> ApiResult<usize> {
             }
         }
     }
+    // Tasks registers the only `TaskMergeQueue`, so each delivery reaches one consumer, with or without Factory.
     let queue = laravel::resolve::<dyn TaskMergeQueue>().await?;
     let mut started = 0;
     for project in projects {

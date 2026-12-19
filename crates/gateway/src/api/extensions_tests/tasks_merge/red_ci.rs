@@ -44,7 +44,7 @@ async fn rounds_settled(app: &Application, tasks: &[i64]) {
 /// The shared repairs as `(check_name, base_sha, task_id, finished)`, oldest first.
 async fn repairs() -> Vec<(String, String, i64, bool)> {
     db::sql(
-        "SELECT check_name, base_sha, task_id, finished_at IS NOT NULL FROM factory_main_repairs ORDER BY id",
+        "SELECT check_name, base_sha, task_id, finished_at IS NOT NULL FROM task_main_repairs ORDER BY id",
     )
     .unwrap()
     .select()
@@ -75,7 +75,7 @@ fn failure(name: &'static str) -> ActionsRun {
 #[tokio::test]
 async fn a_red_ci_brief_shows_bounded_redacted_log_tails_and_notes_a_log_github_does_not_give() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+    let app = merge_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
     app.scope(async || {
         let s = state(&app).await;
         let task = red_ci_task(&s, &github).await;
@@ -135,7 +135,7 @@ async fn a_red_ci_brief_shows_bounded_redacted_log_tails_and_notes_a_log_github_
 async fn red_ci_the_base_branch_shares_waits_for_one_shared_repair_instead_of_a_round_per_pull_request()
  {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
     app.scope(async || {
         let s = state(&app).await;
         let tasks = feedback_group(&s, &github).await.map(|(task, _)| task);
@@ -169,7 +169,7 @@ async fn red_ci_the_base_branch_shares_waits_for_one_shared_repair_instead_of_a_
 
         // A shared repair task repairs its own red CI: its pull request is never held by a repair.
         db::sql(
-            "INSERT INTO factory_main_repairs (project_id, base_branch, base_sha, check_name, task_id, created_at)
+            "INSERT INTO task_main_repairs (project_id, base_branch, base_sha, check_name, task_id, created_at)
              SELECT project_id, 'main', ?2, 'fmt', id, CURRENT_TIMESTAMP FROM tasks WHERE id = ?1",
         )
         .unwrap()
@@ -207,7 +207,7 @@ async fn red_ci_the_base_branch_shares_waits_for_one_shared_repair_instead_of_a_
 #[tokio::test]
 async fn a_finished_repair_task_ends_its_repair_so_a_later_failure_opens_a_new_one() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
     app.scope(async || {
         let s = state(&app).await;
         let tasks = feedback_group(&s, &github).await.map(|(task, _)| task);
@@ -274,7 +274,7 @@ async fn a_finished_repair_task_ends_its_repair_so_a_later_failure_opens_a_new_o
             .statement()
             .await
             .unwrap();
-        crate::extensions::reconcile_runtime("factory").await;
+        crate::extensions::reconcile_runtime("tasks").await;
         assert!(repairs().await.iter().all(|repair| repair.3));
     })
     .await;
@@ -283,7 +283,7 @@ async fn a_finished_repair_task_ends_its_repair_so_a_later_failure_opens_a_new_o
 #[tokio::test]
 async fn a_merge_group_eviction_of_a_green_head_starts_one_round_from_the_group_checks() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+    let app = merge_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
     app.scope(async || {
         let s = state(&app).await;
         let task = feedback_group(&s, &github).await[0].0;
@@ -330,7 +330,7 @@ async fn a_merge_group_eviction_of_a_green_head_starts_one_round_from_the_group_
 #[tokio::test]
 async fn red_ci_on_a_head_the_task_did_not_publish_opens_no_shared_repair() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    let app = merge_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
     app.scope(async || {
         let s = state(&app).await;
         let tasks = feedback_group(&s, &github).await.map(|(task, _)| task);

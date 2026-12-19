@@ -13,8 +13,8 @@ mod factory_dependencies;
 #[path = "extensions_tests/factory_insights.rs"]
 mod factory_insights;
 
-#[path = "extensions_tests/factory_merge.rs"]
-mod factory_merge;
+#[path = "extensions_tests/tasks_merge.rs"]
+mod tasks_merge;
 
 #[path = "extensions_tests/factory_runners.rs"]
 mod factory_runners;

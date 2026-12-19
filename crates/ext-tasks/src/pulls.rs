@@ -37,6 +37,9 @@ const GITHUB_ACTIONS_APP_ID: u64 = 15_368;
 /// The aggregate job a repository's GitHub Actions CI reports last, when it has one.
 const REQUIRED_CHECKS: &str = "Required checks";
 
+/// How often [`PullRequestReactions::reconcile_tick`] runs.
+pub(crate) const RECONCILE_PERIOD: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// The Tasks-owned task merge queue: GitHub deliveries, publications and conflict reads of task pull requests, queue
 /// admission, the periodic reconciliation and the shared repairs of a red base branch.
 #[derive(Debug, Clone, Copy, Default)]
