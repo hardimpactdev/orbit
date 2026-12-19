@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 
 use super::instances::{
     self as ops, application, finish_failed_provision_rollback, load, publish_routes, render_env,
-    secs, web_root,
+    secs, web_plan, web_root,
 };
 use super::processes as jobs;
 use super::schedules;
@@ -38,6 +38,7 @@ use super::{
     send_step,
 };
 use crate::locks::{Key, ResourceKind};
+use crate::presets;
 use crate::split_services::{self, SplitPeers};
 use crate::{
     AppState,
@@ -246,6 +247,7 @@ async fn plan(
         json!({"name": s.name, "command": s.command, "timeout_seconds": s.timeout_seconds,
             "required": s.required, "inputs": s.inputs})
     };
+    let before = release_before_steps(&root, relative, before.into_iter().map(step).collect());
     Ok(json!({
         "flavor": "production",
         "instance_id": i.id,
@@ -258,16 +260,27 @@ async fn plan(
         "routes": routes,
         "health_path": HEALTH_PATH,
         "application": app,
-        "web": {"root": root, "application": app},
+        "web": web_plan(&root, &app),
         "shared_paths": shared,
         "environment": render_env(&i.environment),
-        "steps": before.into_iter().map(step).collect::<Vec<_>>(),
+        "steps": before,
         "after_steps": after.into_iter().map(step).collect::<Vec<_>>(),
         "processes": jobs::instance_params(&prepared.records),
         "schedules": schedules::release_definitions(i, p).await?,
         "access": super::attach::current_access(i, &state.domain_suffix).await.map_err(db_err)?,
         "runtime": super::instances::runtime_selection(i).await?,
     }))
+}
+
+/// The `before_activation` steps a release runs in preparation: a static panel's build recipe
+/// ([`presets::static_build_steps`]) first, then the Instance's own.
+fn release_before_steps(root: &str, application_relative: &str, own: Vec<Value>) -> Vec<Value> {
+    if !presets::serves_static_build(root) {
+        return own;
+    }
+    let mut steps = presets::static_build_steps(application_relative);
+    steps.extend(own);
+    steps
 }
 
 /// Orbit's shared path default for a Project type: a Laravel app shares its application's `storage`; others share
@@ -522,13 +535,18 @@ async fn split_release_spec(i: &Instance, p: &Project) -> Result<SplitReleaseSpe
         json!({"name": s.name, "command": s.command, "timeout_seconds": s.timeout_seconds,
             "required": s.required, "inputs": s.inputs})
     };
+    let before_steps = release_before_steps(
+        &root,
+        relative,
+        before.into_iter().map(encode_step).collect(),
+    );
     let schedules = schedules::release_definitions(i, p).await?;
     let runtime = super::instances::runtime_selection(i).await?;
     Ok(SplitReleaseSpec {
         app,
         web_root: root,
         shared_paths,
-        before_steps: before.into_iter().map(encode_step).collect(),
+        before_steps,
         after_steps: after.into_iter().map(encode_step).collect(),
         schedules,
         runtime,
@@ -979,7 +997,7 @@ async fn release_split(
         "routes": routes,
         "health_path": HEALTH_PATH,
         "application": spec.app,
-        "web": {"root": spec.web_root, "application": spec.app},
+        "web": web_plan(&spec.web_root, &spec.app),
         "shared_paths": spec.shared_paths,
         "environment": render_env(&web_env),
         "after_steps": spec.after_steps,
@@ -1302,7 +1320,7 @@ async fn roll_back_split(
         "routes": routes,
         "health_path": HEALTH_PATH,
         "application": spec.app,
-        "web": {"root": spec.web_root, "application": spec.app},
+        "web": web_plan(&spec.web_root, &spec.app),
         "shared_paths": spec.shared_paths,
         "environment": render_env(&web_env),
         "after_steps": [],
@@ -1687,6 +1705,31 @@ mod tests {
             live,
             live_build_bytes: Some(2 * GIB),
         }
+    }
+
+    /// A static panel's release builds `dist/` from its frozen lockfile before the Instance's own steps and serves it
+    /// without PHP; a PHP app's plan is unchanged.
+    #[test]
+    fn a_static_panel_release_builds_dist_first_and_serves_it_statically() {
+        let own = vec![json!({"name": "smoke"})];
+        let panel = "/srv/workspace/panels/tasks/dist";
+        let steps = release_before_steps(panel, "panels/tasks", own.clone());
+        let names: Vec<_> = steps.iter().map(|s| s["name"].clone()).collect();
+        assert_eq!(names, ["panel-install", "panel-build", "smoke"]);
+        assert_eq!(steps[1]["command"], "bun run build");
+        assert_eq!(
+            web_plan(panel, "/srv/workspace/panels/tasks"),
+            json!({"root": panel, "application": "/srv/workspace/panels/tasks", "serve": "static"})
+        );
+
+        assert_eq!(
+            release_before_steps("/srv/workspace/public", "", own.clone()),
+            own
+        );
+        assert_eq!(
+            web_plan("/srv/workspace/public", "/srv/workspace")["serve"],
+            "php"
+        );
     }
 
     #[test]
