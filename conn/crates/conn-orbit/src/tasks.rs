@@ -421,10 +421,20 @@ pub enum AgentState {
     Idle,
     Working,
     AskingForInput,
+    /// The agent waits for a person to approve an action it asked to take.
+    AwaitingApproval,
     Done,
     Failed,
     #[serde(other)]
     Unknown,
+}
+
+impl AgentState {
+    /// Waiting on a person: asking for input or awaiting approval.
+    #[must_use]
+    pub fn needs_attention(self) -> bool {
+        matches!(self, Self::AskingForInput | Self::AwaitingApproval)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1824,6 +1834,27 @@ mod tests {
             authorize_preview(&preview_request(), &fresh, |env| env == "env-other"),
             Err(PreviewRefusal::NotThisThread)
         );
+    }
+
+    #[test]
+    fn agent_states_decode_from_the_wire() {
+        for (wire, state) in [
+            ("idle", AgentState::Idle),
+            ("working", AgentState::Working),
+            ("asking_for_input", AgentState::AskingForInput),
+            ("awaiting_approval", AgentState::AwaitingApproval),
+            ("done", AgentState::Done),
+            ("failed", AgentState::Failed),
+            ("dreaming", AgentState::Unknown),
+        ] {
+            let mut json = live();
+            data_mut(&mut json)["agents"][0]["state"] = json!(wire);
+            let task = try_decode_task_detail(&json).expect("detail");
+            assert_eq!(task.agents[0].state, Some(state), "{wire}");
+        }
+        assert!(AgentState::AwaitingApproval.needs_attention());
+        assert!(AgentState::AskingForInput.needs_attention());
+        assert!(!AgentState::Failed.needs_attention());
     }
 
     #[test]

@@ -32,8 +32,8 @@ use serde_json::Value;
 use crate::client::OrbitTasksClient;
 use crate::gateway::{GatewayRequest, GatewayTransport};
 use crate::tasks::{
-    AgentRole, ConversationRef, HubTaskState, TaskDetail, TaskEnvironment, decode_error_envelope,
-    try_decode_task_detail,
+    AgentRole, AgentState, ConversationRef, HubTaskState, TaskDetail, TaskEnvironment,
+    decode_error_envelope, try_decode_task_detail,
 };
 
 /// History pages the resolver reads to find an attempt the link does not name by ID.
@@ -119,6 +119,18 @@ pub struct LiveAgentLink {
     /// The task's Station, which is also the conversation's environment.
     pub environment_id: String,
     pub thread_id: String,
+    /// Hub's state of the agent on this read, when the thread is that agent's current
+    /// conversation. `None` for an earlier conversation, a child thread, or an agent Hub has not
+    /// observed yet.
+    pub state: Option<AgentState>,
+}
+
+impl LiveAgentLink {
+    /// The agent waits on a person here: it asks for input or awaits approval.
+    #[must_use]
+    pub fn needs_attention(&self) -> bool {
+        self.state.is_some_and(AgentState::needs_attention)
+    }
 }
 
 /// Why the link opens history and not the Station.
@@ -250,6 +262,9 @@ struct HubAgent {
     id: i64,
     #[serde(default)]
     role: Option<AgentRole>,
+    /// `None` before Hub's first observation.
+    #[serde(default)]
+    state: Option<AgentState>,
     /// The agent's current conversation.
     #[serde(default)]
     conn: Option<ConversationRef>,
@@ -261,6 +276,12 @@ struct HubAgent {
 impl HubAgent {
     fn owns(&self, conversation: &ConversationRef) -> bool {
         self.conn.as_ref() == Some(conversation) || self.conversations.contains(conversation)
+    }
+
+    /// The agent's state, only for its current conversation.
+    fn state_in(&self, conversation: &ConversationRef) -> Option<AgentState> {
+        self.state
+            .filter(|_| self.conn.as_ref() == Some(conversation))
     }
 }
 
@@ -463,20 +484,24 @@ impl AgentLinkResolver {
                             role: owner.role,
                             environment_id,
                             thread_id: conversation.thread_id.clone(),
+                            state: owner.state_in(conversation),
                         }));
                     }
                     let kept = self.find_kept(target, agent, Some(conversation)).await?;
                     return match kept {
-                        Some((_, kept)) => Ok(AgentLinkDisposition::Live(LiveAgentLink {
-                            task_id,
-                            agent_id: kept.agent_id,
-                            role: kept
+                        Some((_, kept)) => {
+                            let owner = kept
                                 .agent_id
-                                .and_then(|id| agents.iter().find(|a| a.id == id))
-                                .and_then(|a| a.role),
-                            environment_id,
-                            thread_id: conversation.thread_id.clone(),
-                        })),
+                                .and_then(|id| agents.iter().find(|a| a.id == id));
+                            Ok(AgentLinkDisposition::Live(LiveAgentLink {
+                                task_id,
+                                agent_id: kept.agent_id,
+                                role: owner.and_then(|a| a.role),
+                                environment_id,
+                                thread_id: conversation.thread_id.clone(),
+                                state: owner.and_then(|a| a.state_in(conversation)),
+                            }))
+                        }
                         None => Err(not_part_of(task_id).into()),
                     };
                 }
@@ -848,9 +873,13 @@ mod tests {
     }
 
     fn agents() -> Value {
+        agents_in("working")
+    }
+
+    fn agents_in(state: &str) -> Value {
         json!({ "data": [
             {
-                "id": 5, "role": "implementer", "conn": conn(ENV, THREAD),
+                "id": 5, "role": "implementer", "state": state, "conn": conn(ENV, THREAD),
                 "conversations": [{ "conn": conn("env-old", "thread-round-1") }, { "conn": conn(ENV, THREAD) }]
             },
             { "id": 6, "role": "reviewer", "conn": null, "conversations": [] }
@@ -918,13 +947,14 @@ mod tests {
                     role: Some(AgentRole::Implementer),
                     environment_id: ENV.to_owned(),
                     thread_id: THREAD.to_owned(),
+                    state: Some(AgentState::Working),
                 }))
             );
         }
         // A child thread Hub captured under an attempt is live on the same Station.
         let child = resolve(&live, AgentLinkTarget::conversation(42, ENV, "child-1")).await;
         assert!(
-            matches!(&child, Ok(AgentLinkDisposition::Live(link)) if link.thread_id == "child-1" && link.agent_id == Some(5)),
+            matches!(&child, Ok(AgentLinkDisposition::Live(link)) if link.thread_id == "child-1" && link.agent_id == Some(5) && link.state.is_none()),
             "{child:?}"
         );
         live.assert_passive();
@@ -977,6 +1007,102 @@ mod tests {
             Err(AgentLinkErrorKind::InvalidTarget)
         );
         assert!(empty.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn agent_links_live_carries_current_agent_state() {
+        for (wire, state) in [
+            (json!("asking_for_input"), Some(AgentState::AskingForInput)),
+            (
+                json!("awaiting_approval"),
+                Some(AgentState::AwaitingApproval),
+            ),
+            (json!("failed"), Some(AgentState::Failed)),
+            (json!("idle"), Some(AgentState::Idle)),
+            (json!("dreaming"), Some(AgentState::Unknown)),
+            (Value::Null, None),
+        ] {
+            let mut roster = agents_in("working");
+            roster["data"][0]["state"] = wire.clone();
+            let live = Arc::new(
+                hub(
+                    task("awake", "ready", "usable"),
+                    instances("active", "awake", ENV),
+                )
+                .route("/tasks/42/agents", 200, roster),
+            );
+            for target in [
+                AgentLinkTarget::agent(42, 5),
+                AgentLinkTarget::conversation(42, ENV, THREAD),
+            ] {
+                let got = resolve(&live, target).await;
+                let Ok(AgentLinkDisposition::Live(link)) = &got else {
+                    panic!("{wire}: {got:?}");
+                };
+                assert_eq!(link.state, state, "{wire}");
+                assert_eq!(
+                    link.needs_attention(),
+                    state.is_some_and(AgentState::needs_attention),
+                    "{wire}"
+                );
+            }
+            // An agent's earlier conversation never borrows its current state.
+            let child = resolve(&live, AgentLinkTarget::conversation(42, ENV, "child-1")).await;
+            assert!(
+                matches!(&child, Ok(AgentLinkDisposition::Live(link)) if link.state.is_none()),
+                "{wire}: {child:?}"
+            );
+            live.assert_passive();
+        }
+
+        // An agent awaiting approval on a sleeping Instance still opens history, without a wake.
+        let asleep = Arc::new(
+            hub(
+                task("asleep", "ready", "unavailable"),
+                instances("active", "asleep", ENV),
+            )
+            .route("/tasks/42/agents", 200, agents_in("awaiting_approval")),
+        );
+        let got = resolve(&asleep, AgentLinkTarget::agent(42, 5)).await;
+        assert!(
+            matches!(&got, Ok(AgentLinkDisposition::History(h)) if h.reason == AgentLinkHistoryReason::Asleep),
+            "{got:?}"
+        );
+        asleep.assert_passive();
+
+        // Nor does it on a Station Hub did not confirm usable.
+        let not_ready = Arc::new(
+            hub(
+                task("awake", "ready", "unavailable"),
+                instances("active", "awake", ENV),
+            )
+            .route("/tasks/42/agents", 200, agents_in("asking_for_input")),
+        );
+        let got = resolve(&not_ready, AgentLinkTarget::agent(42, 5)).await;
+        assert!(
+            matches!(&got, Ok(AgentLinkDisposition::History(h)) if h.reason == AgentLinkHistoryReason::NotReady),
+            "{got:?}"
+        );
+        not_ready.assert_passive();
+
+        // A refused agents read is a refusal, whatever state the agent was in.
+        let refused = Arc::new(
+            hub(
+                task("awake", "ready", "usable"),
+                instances("active", "awake", ENV),
+            )
+            .route(
+                "/tasks/42/agents",
+                403,
+                json!({ "error": { "code": "node_access.required", "message": "Refused." } }),
+            ),
+        );
+        let got = resolve(&refused, AgentLinkTarget::agent(42, 5)).await;
+        assert!(
+            matches!(&got, Ok(AgentLinkDisposition::Revoked(r)) if r.reason == AgentLinkRevocationReason::AccessRequired),
+            "{got:?}"
+        );
+        refused.assert_passive();
     }
 
     #[tokio::test]
