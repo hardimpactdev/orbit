@@ -131,9 +131,33 @@ pub(crate) struct Reader<'a> {
     pub caller: &'a Caller,
 }
 
+/// When the task group last changed or its running agent turn last showed progress: the latest of its own
+/// `updated_at`, its subtasks' `updated_at` and `live_progress`, the turn's last progress. Turn progress never moves
+/// `updated_at`, which `task-insights` reads as the clock of a stuck admission refusal.
+fn last_activity_at(
+    r: &Row,
+    subtasks: &[Row],
+    live_progress: Option<DateTime<Utc>>,
+) -> DateTime<Utc> {
+    subtasks
+        .iter()
+        .map(|s| s.updated_at)
+        .chain(live_progress)
+        .fold(r.updated_at, DateTime::max)
+}
+
+/// The running agent turn's last progress of the task group `id`.
+async fn live_progress(id: i64) -> Result<Option<DateTime<Utc>>, Refusal> {
+    Ok(crate::workflow::live_progress(&[id]).await?.remove(&id))
+}
+
 /// A task as `task:show` and every `task:list` row show it: its Project, status, attention, own deliverables, subtasks,
-/// readiness while in `backlog`, and times.
-async fn task_view(r: &Row, reader: Option<Reader<'_>>) -> Result<Value, Refusal> {
+/// readiness while in `backlog`, and times. `live_progress` is its running agent turn's last progress.
+async fn task_view(
+    r: &Row,
+    reader: Option<Reader<'_>>,
+    live_progress: Option<DateTime<Utc>>,
+) -> Result<Value, Refusal> {
     let project = store::project(r.project_id).await?;
     let subtasks = store::subtasks(r.id).await?;
     let status = status_of(r)?;
@@ -214,6 +238,7 @@ async fn task_view(r: &Row, reader: Option<Reader<'_>>) -> Result<Value, Refusal
         "ended_at": time(r.ended_at),
         "created_at": r.created_at,
         "updated_at": r.updated_at,
+        "last_activity_at": last_activity_at(r, &subtasks, live_progress),
         "archived_at": time(r.archived_at),
     });
     if let Some(reader) = reader {
@@ -331,7 +356,7 @@ async fn hub_state(
 /// A task, or a subtask with its Project.
 async fn view(r: &Row) -> Result<Value, Refusal> {
     if r.parent_id.is_none() {
-        return task_view(r, None).await;
+        return task_view(r, None, live_progress(r.id).await?).await;
     }
     let mut v = subtask_view(r);
     let project = store::project(r.project_id).await?;
@@ -365,7 +390,7 @@ pub(crate) async fn read(reader: Reader<'_>, id: i64) -> Result<Value, Refusal> 
     let (mut shown, evidence) = match row.parent_id {
         Some(group) => (view(&row).await?, crate::evidence::of(group, Some(row.id))),
         None => (
-            task_view(&row, Some(reader)).await?,
+            task_view(&row, Some(reader), live_progress(row.id).await?).await?,
             crate::evidence::of(row.id, None),
         ),
     };
@@ -480,9 +505,11 @@ pub(crate) async fn list(reader: Reader<'_>, args: &ListArgs) -> Result<Value, R
     } else {
         None
     };
+    let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+    let live = crate::workflow::live_progress(&ids).await?;
     let mut data = Vec::with_capacity(rows.len());
     for r in &rows {
-        data.push(task_view(r, Some(reader)).await?);
+        data.push(task_view(r, Some(reader), live.get(&r.id).copied()).await?);
     }
     Ok(json!({"data": data, "meta": {"next_cursor": next}}))
 }

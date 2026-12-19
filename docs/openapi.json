@@ -36124,6 +36124,7 @@
           "ended_at",
           "created_at",
           "updated_at",
+          "last_activity_at",
           "parent_id",
           "project",
           "status",
@@ -36189,6 +36190,11 @@
           "updated_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "last_activity_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the task or one of its subtasks last changed, or its running agent turn last showed progress: the latest of `updated_at`, each subtask's `updated_at` and the turn's recorded progress. Turn progress never moves `updated_at`."
           },
           "parent_id": {
             "type": "null"
