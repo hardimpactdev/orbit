@@ -3602,3 +3602,6 @@ async fn run_action_checks_access_and_the_pinned_head_then_acts() {
     );
     task.abort();
 }
+
+#[path = "rowless_pr_links_tests.rs"]
+mod rowless_pr_links;

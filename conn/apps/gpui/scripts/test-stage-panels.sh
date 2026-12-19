@@ -450,7 +450,7 @@ done
 # Real Bun: build the real list with the real panels.
 pinned="$(sed -n 's/.*"packageManager": *"bun@\([^"]*\)".*/\1/p' "$REPO/apps/gpui/panels/api/package.json")"
 if [[ "$("$REAL_BUN" --version 2>/dev/null || true)" == "$pinned" ]]; then
-  dest="$WORK/real/Conn GPUI.app/Contents/Resources/panels"
+  dest="$WORK/real/Commander.app/Contents/Resources/panels"
   if ! CONN_BUN="$REAL_BUN" "$SCRIPTS/stage-panels.sh" "$dest" > "$WORK/real.log" 2>&1; then
     fail "real: stage-panels.sh failed: $(tail -20 "$WORK/real.log")"
   else

@@ -26,16 +26,16 @@ use crate::{
     db::{self, instances},
 };
 
-#[path = "factory_merge/webhook.rs"]
+#[path = "tasks_merge/webhook.rs"]
 mod webhook;
 
-#[path = "factory_merge/conflict.rs"]
+#[path = "tasks_merge/conflict.rs"]
 mod conflict;
 
-#[path = "factory_merge/reconcile.rs"]
+#[path = "tasks_merge/reconcile.rs"]
 mod reconcile;
 
-#[path = "factory_merge/red_ci.rs"]
+#[path = "tasks_merge/red_ci.rs"]
 mod red_ci;
 
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -44,6 +44,8 @@ const PENDING: &str = "cccccccccccccccccccccccccccccccccccccccc";
 const WRONG_CHECK: &str = "dddddddddddddddddddddddddddddddddddddddd";
 const BRANCH: &str = "task-1-d3b88a7cb0954fe7adfe94c539c4aec2";
 const TOKEN: &str = "ghs_factory_merge";
+/// The merge-queue token GitHub mints once [`TOKEN`] is revoked.
+const REFRESHED: &str = "ghs_factory_merge_refreshed";
 const READ_TOKEN: &str = "ghs_factory_read";
 const BASE: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 /// A synthetic merge group commit.
@@ -77,19 +79,23 @@ struct GitHub {
     logs: BTreeMap<&'static str, Result<String, u16>>,
     /// GitHub fails each read of [`BASE`]'s check runs while set.
     base_fails: bool,
+    /// Every request GitHub answered, as `METHOD /path`.
+    requests: Vec<String>,
+    /// Tokens GitHub refuses with `401`.
+    revoked: Vec<&'static str>,
 }
 
 type MockGitHub = Arc<Mutex<GitHub>>;
 
 fn app() -> Application {
-    factory_app(MockGitHub::default())
+    merge_app(MockGitHub::default())
 }
 
-fn factory_app(github: MockGitHub) -> Application {
-    factory_app_with(github, node_order, None)
+fn merge_app(github: MockGitHub) -> Application {
+    merge_app_with(github, node_order, None)
 }
 
-fn factory_app_with(
+fn merge_app_with(
     github: MockGitHub,
     node_order: fn(&str, &Value) -> Result<Value, ActionError>,
     reviewers: Option<&'static str>,
@@ -128,6 +134,10 @@ fn factory_app_with(
             }),
         )
         .route("/repositories/1/actions/jobs/{job}/logs", get(job_log))
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&github),
+            record_request,
+        ))
         .with_state(github);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -146,6 +156,35 @@ fn factory_app_with(
     ))
 }
 
+async fn record_request(
+    State(github): State<MockGitHub>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let line = format!("{} {}", request.method(), request.uri().path());
+    let token = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "));
+    let revoked = {
+        let mut github = github.lock().unwrap();
+        github.requests.push(line);
+        token.is_some_and(|token| github.revoked.contains(&token))
+    };
+    if revoked {
+        let refused = Json(json!({"message": "Bad credentials"}));
+        return (axum::http::StatusCode::UNAUTHORIZED, refused).into_response();
+    }
+    next.run(request).await
+}
+
+/// The requests GitHub answered since the last call.
+fn requests(github: &MockGitHub) -> Vec<String> {
+    std::mem::take(&mut github.lock().unwrap().requests)
+}
+
 fn app_auth(headers: &HeaderMap) {
     assert!(
         headers[AUTHORIZATION]
@@ -156,10 +195,20 @@ fn app_auth(headers: &HeaderMap) {
 }
 
 fn token_auth(headers: &HeaderMap) {
-    assert_eq!(headers[AUTHORIZATION], format!("Bearer {TOKEN}"));
+    let token = headers[AUTHORIZATION].to_str().unwrap();
+    assert!(
+        [TOKEN, REFRESHED]
+            .map(|token| format!("Bearer {token}"))
+            .contains(&token.to_owned()),
+        "{token}"
+    );
 }
 
-async fn mint(headers: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
+async fn mint(
+    State(github): State<MockGitHub>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Json<Value> {
     app_auth(&headers);
     if let Some(ids) = body.get("repository_ids") {
         assert_eq!(ids, &json!([1]));
@@ -181,7 +230,11 @@ async fn mint(headers: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
                 "checks": "read", "contents": "write", "pull_requests": "write", "statuses": "read"
             })
         );
-        TOKEN
+        if github.lock().unwrap().revoked.contains(&TOKEN) {
+            REFRESHED
+        } else {
+            TOKEN
+        }
     };
     Json(json!({
         "token": token, "permissions": permissions,
@@ -518,7 +571,7 @@ async fn run(app: &Application, queue: &dyn TaskMergeQueue, task: i64, pr: u64) 
 }
 
 #[laravel::test(app = app)]
-async fn factory_pr_merge_checks_task_authorship_review_and_ci_before_enqueuing(app: Application) {
+async fn tasks_pr_merge_checks_task_authorship_review_and_ci_before_enqueuing(app: Application) {
     let s = state(&app).await;
     let queue = app.resolve::<dyn TaskMergeQueue>().await;
     let project = create_project(&s).await;
@@ -680,9 +733,9 @@ fn close(github: &MockGitHub, number: u64, merged: bool) {
 }
 
 #[tokio::test]
-async fn factory_dependency_merge_advances_only_after_confirmed_merges() {
+async fn tasks_dependency_merge_advances_only_after_confirmed_merges() {
     let github = MockGitHub::default();
-    let app = factory_app(Arc::clone(&github));
+    let app = merge_app(Arc::clone(&github));
     app.scope(async || {
         let s = state(&app).await;
         let tasks = group(&s, &github, None).await.map(|(task, _)| task);
@@ -744,9 +797,9 @@ async fn factory_dependency_merge_advances_only_after_confirmed_merges() {
 }
 
 #[tokio::test]
-async fn factory_dependency_merge_blocks_after_upstream_closes_unmerged() {
+async fn tasks_dependency_merge_blocks_after_upstream_closes_unmerged() {
     let github = MockGitHub::default();
-    let app = factory_app(Arc::clone(&github));
+    let app = merge_app(Arc::clone(&github));
     app.scope(async || {
         let tasks = group(&state(&app).await, &github, None)
             .await
@@ -795,9 +848,9 @@ async fn observe(s: &TestState, instance: i64, thread: &str, receipt: Value) {
 }
 
 #[tokio::test]
-async fn factory_conflict_round_requires_new_check_receipt_and_green_ci() {
+async fn tasks_conflict_round_requires_new_check_receipt_and_green_ci() {
     let github = MockGitHub::default();
-    let app = factory_app_with(Arc::clone(&github), webhook::conflict_node_order, None);
+    let app = merge_app_with(Arc::clone(&github), webhook::conflict_node_order, None);
     app.scope(async || {
         let s = state(&app).await;
         let (task, instance) = webhook::conflict_task(&s, &github, None).await;

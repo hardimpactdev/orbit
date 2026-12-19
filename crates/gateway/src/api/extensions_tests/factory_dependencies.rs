@@ -379,8 +379,8 @@ async fn factory_routine_creates_bounded_groups_and_finishes_after_the_last_task
     app.scope(async || {
         let s = state(&app).await;
         let host = app.resolve::<dyn Host>().await;
-        let [observe, routine, _reconcile] = crate::extensions::registry().find("factory").unwrap().scheduled_work() else {
-            panic!("Factory must schedule observation, the maintenance routine and pull request reconciliation");
+        let [observe, routine] = crate::extensions::registry().find("factory").unwrap().scheduled_work() else {
+            panic!("Factory must schedule observation and the maintenance routine");
         };
         let tick = |work| async move {
             crate::extensions::schedule::tick("factory", work).await.unwrap();

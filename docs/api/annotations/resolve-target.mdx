@@ -1,0 +1,67 @@
+---
+title: "annotation:resolve-target"
+sidebarTitle: "annotation:resolve-target"
+openapi: "/openapi.json POST /api/v1/annotations/resolve-target"
+description: "Resolve a captured canonical HTTPS origin to the Project and Instance the caller may annotate."
+---
+
+Before a browser surface creates a Hub annotation, it asks which Orbit Project and Instance the captured page belongs to. The surfaces are Chrome, through Annotator, and Commander Browser. The client sends only the page's canonical HTTPS origin. The Gateway answers from its Route records alone with one typed outcome. Only `resolved` names a target.
+
+```bash
+curl -s -X POST "$GATEWAY/api/v1/annotations/resolve-target" \
+  -H 'Content-Type: application/json' \
+  -d '{"origin":"https://ludix.test","surface":"chrome"}'
+```
+
+```json
+{"data":{"outcome":"resolved","target":{"project_id":3,"instance_id":9,"route":"direct"}}}
+```
+
+This operation is HTTP only. No MCP tool offers it.
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity, the browser origin check and node access grants (see [Authentication](/api/overview#authentication)). A caller needs a grant to at least one node to send the request. Whether it may see the target is decided after the lookup.
+- **Only the origin**: The request carries the origin, the surface and an optional earlier binding. It never carries capture contents, a screenshot or selected text. Any other field is refused.
+- **Direct website**: The origin's host is matched exactly against a Route's `domain`. The Route must be `active` and name an `active` Instance on the Route's node, and that Instance's Project must serve web pages. The answer's `route` is `direct`.
+- **Public proxy**: Otherwise the host can match exactly one `active`, `public` custom proxy Route. That Route has no restricted proxy policy, is not a GitHub webhook proxy and is not owned by Mailpit. Its upstream must be `https://HOST2` or `https://HOST2:443`, and HOST2 must be a direct website as above. The answer's `route` is `public_proxy`. A proxy chain, a cycle, a private or plain-HTTP proxy, another upstream port, a path or an address never resolves.
+- **No guessing**: The Gateway never matches a suffix, a wildcard, a parent domain or an Instance name. The Instance's own `domain` field never matches without its Route.
+- **Running changes**: A running Route Operation can change a matched Route or move a Route onto a matched host. Either answers `ambiguous`.
+- **One transaction**: The Route lookup, the caller's access to the Project and the Instance's own scope are read in one transaction. The Instance's scope needs grants to its node, and to its worker node when it has one, or Gateway authority.
+- **Requests never grant access**: `surface` and `expected_target` never grant access. The caller's own grants decide.
+- **Stale bindings**: `stale` comes only after the caller may read the resolved target and that target differs from `expected_target`. An `expected_target` without `instance_id` compares the Project alone. An unauthorized caller gets `unauthorized`, never `stale`.
+- **Nothing leaks**: `unresolved`, `ambiguous`, `stale` and `unauthorized` carry only `outcome`. They give no Project or Instance ID, upstream, Route or candidate list.
+- **No side effects**: An `asleep` Instance resolves and stays asleep. The read never contacts the website or a node, starts no Operation, sends no RPC and uses no cache.
+- **Activity**: Activity records `annotation:resolve-target` with the method and the literal path. It never keeps the origin, the body or the target. Every refusal is recorded with its error code.
+
+## Request body
+
+| Field | Description |
+| --- | --- |
+| `origin` | Required. `https://` and a lowercase host name of at least two labels of letters, digits and `-`, at most 253 characters. No port, credentials, path (even `/`), query, fragment, IP address or wildcard. |
+| `surface` | Required. `chrome` or `commander_browser`: the surface that captured the origin. |
+| `expected_target` | Optional. `{"project_id": 3, "instance_id": 9}` from an earlier capture binding. `project_id` is a positive integer; `instance_id` is an optional positive integer. `null` is the same as leaving it out. |
+
+## Outcomes
+
+Every outcome is `200` with `data.outcome`.
+
+| Outcome | Meaning |
+| --- | --- |
+| `resolved` | The caller may read the one target. `data.target` holds `project_id`, `instance_id` and `route` (`direct` or `public_proxy`). |
+| `unresolved` | No supported Route serves the origin. |
+| `ambiguous` | More than one Route could answer, or a Route change that touches the match is running. |
+| `stale` | The caller may read the target, but it differs from `expected_target`. |
+| `unauthorized` | The caller may not read the target. |
+
+## Flow
+
+<div className="flow-at" data-chart="annotations/resolve-target"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or a caller with no node access at all. These refusals do not depend on the body. |
+| `422` | `validation.failed` | The body is not a JSON object, a field is missing or malformed, or an unknown field was sent. The error names the field with a fixed rule and never repeats what was sent. |
+| `500` | `internal` | Internal database error. |

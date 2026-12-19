@@ -5465,7 +5465,7 @@ async fn task_wake_replays_a_cut_off_wake_after_a_restart_and_a_new_request_star
 mod conn_relay;
 
 #[path = "tasks_publish_tests.rs"]
-mod publish;
+mod tasks_publish_tests;
 
 #[path = "tasks_runner_tests.rs"]
 mod runner;
@@ -5483,7 +5483,7 @@ mod linux_placement;
 mod interactive;
 
 #[path = "tasks_request_changes_tests.rs"]
-mod request_changes;
+mod tasks_request_changes_tests;
 
 #[path = "tasks_merged_tests.rs"]
 mod merged;

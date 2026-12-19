@@ -113,6 +113,17 @@ pub async fn repository_installation(
     credentials: &Credentials,
     repository: &Repository,
 ) -> Result<i64> {
+    installation_with_slug(api, credentials, repository)
+        .await
+        .map(|(id, _)| id)
+}
+
+/// [`repository_installation`], with the App's slug when GitHub names it for this App.
+pub(super) async fn installation_with_slug(
+    api: &str,
+    credentials: &Credentials,
+    repository: &Repository,
+) -> Result<(i64, Option<String>)> {
     let jwt = credentials.jwt()?;
     let response = send(
         request(
@@ -130,10 +141,17 @@ pub async fn repository_installation(
     if installation["suspended_at"].is_string() {
         return Err(GitHubError::NotInstalled);
     }
-    installation["id"]
+    let id = installation["id"]
         .as_i64()
         .filter(|id| *id > 0)
-        .ok_or(GitHubError::Unavailable)
+        .ok_or(GitHubError::Unavailable)?;
+    let slug = installation["app_slug"]
+        .as_str()
+        .filter(|slug| {
+            !slug.is_empty() && installation["app_id"].as_i64() == Some(credentials.app_id)
+        })
+        .map(str::to_owned);
+    Ok((id, slug))
 }
 
 /// An installation token for one repository with exactly the read `permissions` asked for (and metadata), for at

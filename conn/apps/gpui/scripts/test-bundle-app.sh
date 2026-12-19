@@ -225,7 +225,7 @@ raw = zip_path.read_bytes()
 assert raw[:4] == b"PK\x03\x04", "missing ZIP local header magic"
 assert 22 <= len(raw) <= 512 * 1024 * 1024, f"zip size out of bounds: {len(raw)}"
 
-bundle_name = "Conn GPUI.app"
+bundle_name = "Commander.app"
 allowed_execs = {
     f"{bundle_name}/Contents/MacOS/conn-app",
     f"{bundle_name}/Contents/MacOS/conn-browser-panel",
@@ -415,6 +415,9 @@ run_unsigned() {
 for profile in debug release; do
   want_args="build -p conn-browser-panel"
   [[ "$profile" == "release" ]] && want_args+=" --release"
+  # Release and dev bundles never share a path: `Commander.app` vs `Commander Dev.app`.
+  bundle="Commander Dev.app"
+  [[ "$profile" == "release" ]] && bundle="Commander.app"
 
   # Missing binary after the build step: bundle-app.sh must exit non-zero, never skip.
   repo="$(setup "missing-$profile")"
@@ -431,7 +434,7 @@ for profile in debug release; do
   repo="$(setup "present-$profile")"
   if ! run_bundle "$repo" "$profile" 1; then
     fail "$profile: bundle-app.sh failed with conn-browser-panel built: $(cat "$repo/out.log")"
-  elif [[ ! -x "$repo/apps/gpui/target/$profile/Conn GPUI.app/Contents/MacOS/conn-browser-panel" ]]; then
+  elif [[ ! -x "$repo/apps/gpui/target/$profile/$bundle/Contents/MacOS/conn-browser-panel" ]]; then
     fail "$profile: conn-browser-panel not copied into the bundle"
   elif [[ ! -s "$repo/codesign.log" ]]; then
     fail "$profile: default mode did not invoke codesign"
@@ -441,14 +444,14 @@ for profile in debug release; do
   if ! grep -q -- "--identifier $want_id " "$repo/codesign.log"; then
     fail "$profile: expected codesign identifier $want_id, got: $(cat "$repo/codesign.log")"
   fi
-  verify_plist_keys "$repo/apps/gpui/target/$profile/Conn GPUI.app/Contents/Info.plist" "0.1.0" "" \
+  verify_plist_keys "$repo/apps/gpui/target/$profile/$bundle/Contents/Info.plist" "0.1.0" "" \
     || fail "$profile: default mode Info.plist version/OrbitSourceCommit changed"
   want_name="Commander Dev"
   [[ "$profile" == "release" ]] && want_name="Commander"
   for key in CFBundleName CFBundleDisplayName; do
     # plistlib rather than PlistBuddy so the check also runs on Linux CI.
     got_name="$(python3 -c 'import pathlib, plistlib, sys; print(plistlib.loads(pathlib.Path(sys.argv[1]).read_bytes()).get(sys.argv[2], ""))' \
-      "$repo/apps/gpui/target/$profile/Conn GPUI.app/Contents/Info.plist" "$key" 2>/dev/null || true)"
+      "$repo/apps/gpui/target/$profile/$bundle/Contents/Info.plist" "$key" 2>/dev/null || true)"
     [[ "$got_name" == "$want_name" ]] || fail "$profile: $key is '$got_name', expected '$want_name'"
   done
   # Even if caller env had CONN_WEB_OFFICIAL_RELEASE=1, dev/default mode must explicitly unset it.
@@ -458,7 +461,7 @@ for profile in debug release; do
 
   # Both fixture panels land where conn-app looks, Contents/Resources/panels/<manifest id>.
   for pair in one:panel-one two:panel-two; do
-    panel="$repo/apps/gpui/target/$profile/Conn GPUI.app/Contents/Resources/panels/${pair#*:}"
+    panel="$repo/apps/gpui/target/$profile/$bundle/Contents/Resources/panels/${pair#*:}"
     cmp -s "$panel/conn-panel.json" "$repo/apps/gpui/panels/${pair%%:*}/conn-panel.json" \
       || fail "$profile: ${pair%%:*} manifest not staged at $panel"
     [[ -f "$panel/dist/index.html" ]] || fail "$profile: ${pair%%:*} entry not staged at $panel/dist"
@@ -472,7 +475,7 @@ $repo/apps/gpui/panels/two|run build"
   fi
 
   # Rebuilding over that working bundle with a failing browser-helper build changes nothing.
-  app="$repo/apps/gpui/target/$profile/Conn GPUI.app"
+  app="$repo/apps/gpui/target/$profile/$bundle"
   rm -rf "$WORK/before-$profile"
   cp -R "$app" "$WORK/before-$profile"
   printf '#!/bin/sh\necho new\n' > "$repo/apps/gpui/target/$profile/conn-app"
@@ -490,7 +493,7 @@ $repo/apps/gpui/panels/two|run build"
     fail "$profile: bundle-app.sh succeeded with an unpinned bun"
   elif ! grep -q "needs bun $PINNED_BUN (found 0.0.1)" "$repo/out.log"; then
     fail "$profile: no clear bun pin message: $(cat "$repo/out.log")"
-  elif [[ -e "$repo/apps/gpui/target/$profile/Conn GPUI.app/Contents/MacOS" || -s "$repo/cargo.log" ]]; then
+  elif [[ -e "$repo/apps/gpui/target/$profile/$bundle/Contents/MacOS" || -s "$repo/cargo.log" ]]; then
     fail "$profile: bundle-app.sh changed the bundle before the panel build failed"
   fi
 done
@@ -500,10 +503,10 @@ done
 # Happy path: clean unsigned bundle + macos.app_sign-compatible resource ZIP, ignoring any
 # pre-existing signed target bundle and stripping stray +x modes on panel resources.
 repo="$(setup "unsigned-happy")"
-mkdir -p "$repo/apps/gpui/target/release/Conn GPUI.app/Contents/_CodeSignature"
-echo "signed-local" > "$repo/apps/gpui/target/release/Conn GPUI.app/Contents/_CodeSignature/CodeResources"
-mkdir -p "$repo/out/Conn GPUI.app/Contents/_CodeSignature"
-echo "stale-out" > "$repo/out/Conn GPUI.app/Contents/_CodeSignature/CodeResources"
+mkdir -p "$repo/apps/gpui/target/release/Commander.app/Contents/_CodeSignature"
+echo "signed-local" > "$repo/apps/gpui/target/release/Commander.app/Contents/_CodeSignature/CodeResources"
+mkdir -p "$repo/out/Commander.app/Contents/_CodeSignature"
+echo "stale-out" > "$repo/out/Commander.app/Contents/_CodeSignature/CodeResources"
 if ! STUB_PANEL_BUILD_HOOK='chmod 755 dist/assets/index.js' \
   run_unsigned "$repo" --unsigned-release --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT" \
     --out "$repo/out" --zip "$repo/out/conn-gpui-unsigned.zip"; then
@@ -525,12 +528,12 @@ $repo/apps/gpui|build --locked --release -p conn-web --bin conn-cef-helper"
     || fail "unsigned-happy: expected resource-fork-free ditto zip call, got: $(cat "$repo/ditto.log")"
   grep -q -- "--norsrc --noextattr --noacl " "$repo/ditto.log" \
     || fail "unsigned-happy: expected clean ditto bundle copy, got: $(cat "$repo/ditto.log")"
-  [[ ! -e "$repo/out/Conn GPUI.app/Contents/_CodeSignature" ]] \
+  [[ ! -e "$repo/out/Commander.app/Contents/_CodeSignature" ]] \
     || fail "unsigned-happy: --out bundle retained stale _CodeSignature"
-  verify_plist_keys "$repo/out/Conn GPUI.app/Contents/Info.plist" "$SAMPLE_VERSION" "$SAMPLE_COMMIT" \
+  verify_plist_keys "$repo/out/Commander.app/Contents/Info.plist" "$SAMPLE_VERSION" "$SAMPLE_COMMIT" \
     || fail "unsigned-happy: --out Info.plist missing approved version or OrbitSourceCommit or has unexpected OrbitCef*"
-  [[ "$(cat "$repo/apps/gpui/target/release/Conn GPUI.app/Contents/_CodeSignature/CodeResources")" == "signed-local" ]] \
-    || fail "unsigned-happy: modified unrelated signed target/release/Conn GPUI.app"
+  [[ "$(cat "$repo/apps/gpui/target/release/Commander.app/Contents/_CodeSignature/CodeResources")" == "signed-local" ]] \
+    || fail "unsigned-happy: modified unrelated signed target/release/Commander.app"
   verify_unsigned_commander_zip "$repo/out/conn-gpui-unsigned.zip" "$SAMPLE_VERSION" "$SAMPLE_COMMIT" \
     || fail "unsigned-happy: ZIP failed macos.app_sign contract verification"
 fi
@@ -544,7 +547,7 @@ if ! run_unsigned "$repo" --unsigned-release --version "$SAMPLE_VERSION" --commi
   --out "$repo/out" --zip "$repo/out/conn-gpui-pinned.zip"; then
   fail "unsigned-pinned: bundle-app.sh --unsigned-release with --cef-* failed: $(cat "$repo/out.log")"
 else
-  verify_plist_keys "$repo/out/Conn GPUI.app/Contents/Info.plist" \
+  verify_plist_keys "$repo/out/Commander.app/Contents/Info.plist" \
     "$SAMPLE_VERSION" "$SAMPLE_COMMIT" "$SAMPLE_CEF_VERSION" "$SAMPLE_CEF_SHA256" "$SAMPLE_CEF_BYTES" \
     || fail "unsigned-pinned: --out Info.plist missing expected OrbitCef* keys"
   verify_unsigned_commander_zip "$repo/out/conn-gpui-pinned.zip" \
@@ -557,7 +560,7 @@ repo="$(setup "unsigned-default-out")"
 if ! run_unsigned "$repo" release --unsigned --version "$SAMPLE_VERSION" --commit "$SAMPLE_COMMIT"; then
   fail "unsigned-default-out: release --unsigned failed: $(cat "$repo/out.log")"
 else
-  expected_app="$repo/apps/gpui/target/release/unsigned/Conn GPUI.app"
+  expected_app="$repo/apps/gpui/target/release/unsigned/Commander.app"
   [[ "$(tail -n 1 "$repo/out.log")" == "$expected_app" ]] \
     || fail "unsigned-default-out: expected $expected_app on stdout, got: $(cat "$repo/out.log")"
   [[ -x "$expected_app/Contents/MacOS/conn-app" \

@@ -180,22 +180,61 @@ impl StoreRead<'_> {
             .conn
             .prepare_cached(
                 "SELECT id, project_id, json_extract(shell, '$.title'),
-                        json_extract(shell, '$.worktreePath') FROM threads
+                        json_extract(shell, '$.worktreePath'),
+                        json_type(thread, '$.folderPath'), json_extract(thread, '$.folderPath')
+                 FROM threads
                  WHERE deleted = 0 AND shell IS NOT NULL
                    AND json_extract(shell, '$.activityRunStatus') IS NOT NULL ORDER BY rowid",
             )
             .map_err(err)?;
         stmt.query_map([], |row| {
+            // The binding is read from the thread record, as the directory resolver reads
+            // it: one that is not a string still marks the thread bound, to no folder.
+            let folder_path = match (
+                row.get::<_, Option<String>>(4)?.as_deref(),
+                row.get::<_, rusqlite::types::Value>(5)?,
+            ) {
+                (None | Some("null"), _) => None,
+                (Some("text"), rusqlite::types::Value::Text(path)) => Some(path),
+                _ => Some(String::new()),
+            };
             Ok(crate::WorkingThread {
                 id: row.get(0)?,
                 project_id: row.get(1)?,
                 title: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
                 worktree_path: row.get(3)?,
+                folder_path,
             })
         })
         .map_err(err)?
         .map(|row| row.map_err(err))
         .collect()
+    }
+
+    /// The well-formed stored folder bindings of live and archived threads, not deleted
+    /// ones ([`crate::Engine::bound_folders`]).
+    pub(crate) fn bound_folders(&self) -> StoreResult<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT json_extract(thread, '$.folderPath') FROM threads
+                 WHERE deleted = 0 AND json_type(thread, '$.folderPath') = 'text' ORDER BY rowid",
+            )
+            .map_err(err)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(err)?;
+        let mut folders = Vec::new();
+        for path in rows {
+            let path = path.map_err(err)?;
+            let thread = json!({"worktreePath": null, "folderPath": path});
+            if let Ok(crate::directory::ThreadDirectory::Folder(path)) =
+                crate::directory::resolve(&thread, None)
+            {
+                folders.push(path);
+            }
+        }
+        Ok(folders)
     }
 
     /// Every stored thread's folder binding, deleted threads included, as `(thread id,

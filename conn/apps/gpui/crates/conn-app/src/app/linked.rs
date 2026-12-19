@@ -1922,6 +1922,20 @@ impl ConnApp {
         self.orbit.fleet = fleet;
     }
 
+    /// Test helper: the Orbit fleet the app holds now.
+    #[cfg(test)]
+    pub(crate) fn fleet_for_test(&self) -> &conn_desktop::orbit::OrbitFleet {
+        &self.orbit.fleet
+    }
+
+    /// Test helper: the saved Orbit session IDs.
+    #[cfg(test)]
+    pub(crate) fn orbit_session_ids_for_test(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.orbit.sessions.sessions.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
     /// Test helper: the scratch workspace root a linked environment reported.
     #[cfg(test)]
     pub(crate) fn set_linked_scratch_root_for_test(&mut self, environment_id: &str, root: &str) {
@@ -2159,6 +2173,7 @@ impl ConnApp {
     /// Brings the linked connections in line with the Orbit fleet. Call after the fleet or the
     /// primary connection changed.
     pub(super) fn sync_linked_environments(&mut self, cx: &mut Context<'_, Self>) {
+        self.push_mission_control_fleet(cx);
         if self.apply_unlisted_environments() {
             cx.notify();
         }

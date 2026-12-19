@@ -160,10 +160,23 @@ impl Links {
             return;
         };
         let now = now_ms();
+        let registered: HashSet<&str> = array(shell.get("projects"))
+            .iter()
+            .map(|p| text(p, "id"))
+            .collect();
         let groups = self
             .links
             .begin(array(shell.get("threads")), scope, now as f64);
         for group in groups {
+            // A thread whose project has no row here has no repository of its own to read
+            // with. It never borrows another project's on the same host: the link waits, as
+            // for a host this server cannot read.
+            let reference = group.reference();
+            if !registered.contains(text(&reference, "projectId")) {
+                self.links
+                    .read_failed(&group, ReadFailure::Missing, now as f64);
+                continue;
+            }
             self.read_group(&group, now).await;
         }
     }
@@ -242,14 +255,9 @@ impl Links {
         // background head lookups by host and credential), then the writes.
         let mut prepared = Vec::new();
         for group in groups {
-            let Some(project) = array(shell.get("projects"))
-                .iter()
-                .find(|p| text(p, "id") == group.project_id())
-                .cloned()
-            else {
-                self.branches.finish(&group, &[], &[]);
-                continue;
-            };
+            // The repository and its credentials come from the thread's registered project
+            // alone. A thread's folder or its Git remotes never grant one: a thread whose
+            // project has no row, or no GitHub repository, is not looked up.
             let Ok(github) = self
                 .panel
                 .projects(&json!({"projectId": group.project_id()}))
@@ -261,11 +269,10 @@ impl Links {
                 self.branches.finish(&group, &[], &[]);
                 continue;
             };
-            let root = text(&project, "workspaceRoot").to_owned();
-            // A worktree folder can outlive its `.git`; then the project's checkout answers.
-            let cwd = match group.worktree_path() {
-                Some(path) if exists(Path::new(path).join(".git")).await => path.to_owned(),
-                _ => root.clone(),
+            let root = github.root.to_string_lossy().into_owned();
+            let Some(cwd) = checkout_of(&group, &github, &root).await else {
+                self.branches.finish(&group, &[], &[]);
+                continue;
             };
             let head = match group.branch() {
                 Some(branch) => head_of(&github, Path::new(&cwd), branch).await,
@@ -559,6 +566,51 @@ pub(super) async fn head_of(project: &Project, cwd: &Path, branch: &str) -> Opti
         .flatten()?;
     let (head, _) = context(Some(tracking), branch.to_owned()).await;
     found(head)
+}
+
+/// The checkout a branch group's lookup reads its branch's Git settings in, or `None` when it
+/// has none to read.
+///
+/// - A thread bound to its own folder reads that folder, after the engine's check that it is
+///   still the stored directory (not moved, not a symlink swapped in). Its Git remotes must name
+///   the project's repository on the project's host, so a folder in another repository is never
+///   looked up in this one. It never falls back to the project's checkout.
+/// - A managed worktree reads itself; one that lost its `.git` reads the project's checkout.
+/// - Any other thread reads the project's checkout.
+async fn checkout_of(group: &BranchGroup, github: &Project, root: &str) -> Option<String> {
+    if group.is_bound() {
+        let thread = group.threads.first()?;
+        let folder = conn_engine::directory::bound_folder(thread).await.ok()??;
+        return names_repository(github, Path::new(&folder))
+            .await
+            .then_some(folder);
+    }
+    // A worktree folder can outlive its `.git`; then the project's checkout answers.
+    Some(match group.worktree_path() {
+        Some(path) if exists(Path::new(path).join(".git")).await => path.to_owned(),
+        _ => root.to_owned(),
+    })
+}
+
+/// Whether some Git remote of the checkout at `cwd` is the project's GitHub repository.
+async fn names_repository(github: &Project, cwd: &Path) -> bool {
+    let output = conn_vcs::process::GitCommand::new(
+        "PullRequestService.resolveRepository",
+        cwd,
+        ["remote", "-v"],
+    )
+    .run()
+    .await;
+    let Ok(output) = output else {
+        return false;
+    };
+    conn_source_control::detect::parse_remote_verbose(&output.stdout_text())
+        .iter()
+        .filter_map(|remote| registry::git_remote_repository(&remote.url))
+        .any(|(host, repository)| {
+            host.eq_ignore_ascii_case(&github.host)
+                && repository.eq_ignore_ascii_case(&github.repository)
+        })
 }
 
 async fn exists(path: std::path::PathBuf) -> bool {

@@ -254,6 +254,11 @@ pub fn outside_transaction() -> HostResult<()> {
 pub trait Resources: Send + Sync + 'static {
     fn github_queue_access(&self, project: i64) -> BoxFuture<'_, HostResult<GitHubQueueAccess>>;
 
+    fn refresh_github_queue_access(
+        &self,
+        project: i64,
+    ) -> BoxFuture<'_, HostResult<GitHubQueueAccess>>;
+
     fn github_contents_access(
         &self,
         project: i64,
@@ -388,6 +393,13 @@ impl<S: Resources> Host for GatewayHost<S> {
 
     fn github_queue_access(&self, project: i64) -> BoxFuture<'_, HostResult<GitHubQueueAccess>> {
         self.resources.github_queue_access(project)
+    }
+
+    fn refresh_github_queue_access(
+        &self,
+        project: i64,
+    ) -> BoxFuture<'_, HostResult<GitHubQueueAccess>> {
+        self.resources.refresh_github_queue_access(project)
     }
 
     fn github_contents_access(

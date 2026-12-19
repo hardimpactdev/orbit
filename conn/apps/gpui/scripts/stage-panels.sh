@@ -6,7 +6,7 @@
 # holds a complete tree, the old one or the new one, even if this script is killed.
 #
 #   scripts/stage-panels.sh <dest>                   # build into a cache, e.g. target/debug/bundled-panels
-#   scripts/stage-panels.sh --publish <src> <dest>   # e.g. into "Conn GPUI.app/Contents/Resources/panels"
+#   scripts/stage-panels.sh --publish <src> <dest>   # e.g. into "Commander.app/Contents/Resources/panels"
 #
 # Set CONN_BUN to a Bun binary when `bun` on PATH is not the pinned version.
 set -euo pipefail

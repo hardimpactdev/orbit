@@ -385,3 +385,187 @@ async fn the_binding_survives_updates_and_cannot_be_created_or_joined() {
         })
     );
 }
+
+/// The project id no engine here has a row for (7D-8b).
+const ROWLESS: &str = "project:rowless";
+
+fn branch_sync(command: &str, thread: &str, folder: Option<&str>) -> Value {
+    let mut expected = json!({"workspaceRoot": ROOT, "branch": null, "worktreePath": null,
+        "linkedPullRequest": null, "branchPullRequest": null});
+    if let Some(folder) = folder {
+        expected["folderPath"] = json!(folder);
+    }
+    json!({"type": "thread.pull-request.sync", "commandId": command, "threadId": thread,
+        "projectId": project_id(), "snapshotSequence": 0, "expected": expected,
+        "branchPullRequest": {"projectId": project_id(), "repository": "a/b", "number": 7,
+            "url": "https://github.com/a/b/pull/7"}})
+}
+
+/// A branch lookup's write for a bound thread names the folder it read. A write that names
+/// another folder, or none (a lookup that took the thread for one in the project's checkout),
+/// is refused as a change of the thread and writes nothing; the right folder is accepted.
+#[tokio::test(flavor = "current_thread")]
+async fn rowless_pr_links_a_branch_write_for_another_folder_is_refused() {
+    let dirs = Dirs::new("pr-folder");
+    let folder = dirs.dir("work");
+    let other = dirs.dir("other");
+    let db = TempDb::new("binding-pr-folder");
+    let (engine, _) = open(&db);
+    dispatch(&engine, create("t1", "c1")).await;
+    seed(&engine, "t1", json!({"folderPath": folder})).await;
+    for (command, named) in [("c2", Some(other.as_str())), ("c3", None)] {
+        let refused = engine
+            .dispatch(from_json(branch_sync(command, "t1", named)).unwrap())
+            .await;
+        let Err(EngineError::Rejected(error)) = refused else {
+            panic!("{named:?} is refused: {refused:?}")
+        };
+        assert!(
+            to_json(&error)
+                .to_string()
+                .contains("changed before pull request discovery"),
+            "{}",
+            to_json(&error)
+        );
+        assert!(projection(&engine, "t1").await["thread"]["branchPullRequest"].is_null());
+    }
+    dispatch(&engine, branch_sync("c4", "t1", Some(&folder))).await;
+    assert_eq!(
+        projection(&engine, "t1").await["thread"]["branchPullRequest"]["number"],
+        7
+    );
+    // A legacy thread's write names no folder, as before.
+    dispatch(&engine, create("t2", "c5")).await;
+    dispatch(&engine, branch_sync("c6", "t2", None)).await;
+    assert_eq!(
+        projection(&engine, "t2").await["thread"]["branchPullRequest"]["number"],
+        7
+    );
+}
+
+fn ids(result: &Value, key: &str) -> Vec<String> {
+    result[key]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Threads bound to two folders of a project with no row, with the same title and branch and
+/// a linked pull request, stay readable without any project row: older settled pages, counts
+/// and search keep them, an explicit `projectIds` filter keeps or drops them by their stored
+/// project id, and an archived one is read from the archived shell with its folder.
+#[tokio::test(flavor = "current_thread")]
+async fn rowless_pr_links_page_and_search_without_a_project_row() {
+    let dirs = Dirs::new("pr-reads");
+    let one = dirs.dir("one");
+    let two = dirs.dir("two");
+    let db = TempDb::new("binding-pr-reads");
+    let (engine, _) = open(&db);
+    let link = json!([{"host": "github.com", "repository": "a/b", "number": 7,
+        "url": "https://github.com/a/b/pull/7", "source": "manual",
+        "linkedAt": "2026-01-01T00:00:00.000Z", "snapshot": null, "stack": null}]);
+    for (n, (thread, folder)) in [("r1", Some(&one)), ("r2", Some(&two)), ("p1", None)]
+        .into_iter()
+        .enumerate()
+    {
+        dispatch(&engine, create(thread, &format!("{thread}:c"))).await;
+        let mut fields = json!({"title": "Osprey branch", "branch": "feature",
+            "pullRequests": link});
+        if let Some(folder) = folder {
+            fields["projectId"] = json!(ROWLESS);
+            fields["folderPath"] = json!(folder);
+        }
+        seed(&engine, thread, fields).await;
+        dispatch(
+            &engine,
+            json!({"type": "thread.settle", "commandId": format!("{thread}:s"), "threadId": thread,
+                   "settledAt": format!("2026-01-01T00:00:0{n}.000Z")}),
+        )
+        .await;
+    }
+    let before = json!({"settledAt": "2030-01-01T00:00:00.000Z"});
+    for (projects, expected) in [
+        (Some(json!([ROWLESS])), vec!["r2", "r1"]),
+        (Some(json!([project_id()])), vec!["p1"]),
+        (Some(json!(["elsewhere"])), vec![]),
+        (None, vec!["p1", "r2", "r1"]),
+    ] {
+        let mut input = json!({"before": before, "limit": 10});
+        if let Some(projects) = &projects {
+            input["projectIds"] = projects.clone();
+        }
+        let page = call(
+            &engine,
+            "orchestration.getOlderSettledThreads",
+            input.clone(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{input}: {e}"));
+        assert_eq!(ids(&page, "threads"), expected, "{input}");
+        for row in page["threads"].as_array().unwrap() {
+            assert_eq!(row["pullRequests"][0]["number"], 7, "{row}");
+        }
+        let mut search =
+            json!({"query": "osprey", "olderSettledBefore": "2030-01-01T00:00:00.000Z"});
+        if let Some(projects) = projects {
+            search["projectIds"] = projects;
+        }
+        let found = call(&engine, "orchestration.searchThreads", search.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{search}: {e}"));
+        let mut found = ids(&found, "threads");
+        found.sort();
+        let mut want: Vec<String> = expected.iter().map(|s| (*s).to_owned()).collect();
+        want.sort();
+        assert_eq!(found, want, "{search}");
+    }
+    // Paged one at a time from a cursor, the second folder's thread follows the first.
+    let first = call(
+        &engine,
+        "orchestration.getOlderSettledThreads",
+        json!({"before": before, "projectIds": [ROWLESS], "limit": 1}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids(&first, "threads"), ["r2"]);
+    let cursor = &first["threads"][0];
+    let next = call(
+        &engine,
+        "orchestration.getOlderSettledThreads",
+        json!({"before": {"settledAt": cursor["settledAt"], "threadId": "r2"},
+            "projectIds": [ROWLESS], "limit": 1}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ids(&next, "threads"), ["r1"]);
+    let counts = call(
+        &engine,
+        "orchestration.getOlderSettledThreads",
+        json!({"before": before, "limit": 0}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        counts["counts"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"projectId": ROWLESS, "count": 2})),
+        "{counts}"
+    );
+    dispatch(
+        &engine,
+        json!({"type": "thread.archive", "commandId": "r2:a", "threadId": "r2"}),
+    )
+    .await;
+    let archived = call(&engine, "orchestration.getArchivedShellSnapshot", json!({}))
+        .await
+        .unwrap();
+    let [row] = archived["threads"].as_array().unwrap().as_slice() else {
+        panic!("one archived thread: {archived}")
+    };
+    assert_eq!(row["id"], "r2");
+    assert_eq!(row["folderPath"], json!(two));
+    assert_eq!(row["projectId"], ROWLESS);
+}
