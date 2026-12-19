@@ -1,22 +1,6 @@
 import DesignKit
 import SwiftUI
 
-enum WorkspaceTab: String, Hashable {
-    case threads
-    case tasks
-    case pullRequests
-    case panels
-
-    var searchPlaceholder: String {
-        switch self {
-        case .threads: "Search threads"
-        case .tasks: "Search tasks"
-        case .pullRequests: "Search pull requests"
-        case .panels: "Search panels"
-        }
-    }
-}
-
 private enum WorkspaceSelection: Hashable {
     case section(WorkspaceTab)
     case search
@@ -36,7 +20,9 @@ struct WorkspaceRootView: View {
     @Bindable var store: CoreStore
     @Environment(\.connTheme) private var theme
 
-    @AppStorage("workspace.selectedTab") private var selectedTab: WorkspaceTab = .threads
+    /// The root section; while searching, the one whose list Search filters. A cold launch opens on
+    /// Threads (`WorkspaceStartup`), never on the tab the app was last left on.
+    @State private var selectedTab: WorkspaceTab = WorkspaceStartup.initialTab(arguments: ProcessInfo.processInfo.arguments)
     @State private var navigationPath: [WorkspaceRoute] = []
     /// The next pending link was tapped inside a thread: push it instead of replacing the stack.
     @State private var pushNextLink = false
@@ -58,32 +44,6 @@ struct WorkspaceRootView: View {
     @State private var realtime: OrbitRealtimeFollower?
     @FocusState private var searchFocused: Bool
 
-    /// Conn mobile's `WorkspacePhoneBar`: the navigation bottom toolbar holds the settings button,
-    /// the tab switcher and the new-thread button, separated by flexible spacers. UIKit draws all of
-    /// its glass, so the circles and the switcher share one material, size and centre line.
-    @ToolbarContentBuilder
-    private var workspaceToolbar: some ToolbarContent {
-        ToolbarItem(placement: .bottomBar) {
-            Button { showingSettings = true } label: {
-                ThreadGlyph(name: "more-horizontal", size: 22).foregroundStyle(theme.primary)
-            }
-            .accessibilityLabel("Open settings").accessibilityIdentifier("workspace.settingsButton")
-        }
-        ToolbarSpacer(.flexible, placement: .bottomBar)
-        // The segmented control draws its own glass track; the toolbar's shared glass behind it
-        // made a second, outer pill.
-        ToolbarItem(placement: .bottomBar) { workspaceSwitcher }
-            .sharedBackgroundVisibility(.hidden)
-        ToolbarSpacer(.flexible, placement: .bottomBar)
-        ToolbarItem(placement: .bottomBar) {
-            Button { navigationPath.append(.newThreadDraft(projectId: nil, title: "General")) } label: {
-                ThreadGlyph(name: "add", size: 22).foregroundStyle(theme.primary)
-            }
-            .disabled(store.showsOffline)
-            .accessibilityLabel("New chat").accessibilityIdentifier("inbox.newThreadButton")
-        }
-    }
-
     /// The root screens keep the system navigation bar, as a thread does, so a push or pop never
     /// hides or shows it: its glass and soft edge stay put and only these items cross-fade.
     @ToolbarContentBuilder
@@ -92,8 +52,21 @@ struct WorkspaceRootView: View {
             let header = rootTitle
             NavigationHeaderTitle(title: header.title, subtitle: header.subtitle, subtitleID: header.subtitleID)
         }
+        ToolbarItem(placement: .topBarLeading) {
+            Button { showingSettings = true } label: {
+                ThreadGlyph(name: "more-horizontal", size: 22).foregroundStyle(theme.primary)
+            }
+            .accessibilityLabel("Open settings").accessibilityIdentifier("workspace.settingsButton")
+        }
         ToolbarItem(placement: .topBarTrailing) { rootFilter }
             .sharedBackgroundVisibility(.hidden)
+        ToolbarItem(placement: .topBarTrailing) {
+            Button { navigationPath.append(.newThreadDraft(projectId: nil, title: "General")) } label: {
+                ThreadGlyph(name: "add", size: 22).foregroundStyle(theme.primary)
+            }
+            .disabled(store.showsOffline)
+            .accessibilityLabel("New chat").accessibilityIdentifier("inbox.newThreadButton")
+        }
     }
 
     /// What the lists show: the search query only while searching.
@@ -143,36 +116,6 @@ struct WorkspaceRootView: View {
         }
     }
 
-    /// Mobile's switcher: 48pt tall with 4pt above and below, 64pt per item, 22pt icons; the selected
-    /// item sits in a capsule of the text colour at 12% with its icon in the accent foreground.
-    private var workspaceSwitcher: some View {
-        // iOS 26's segmented control: its Liquid Glass thumb lifts and magnifies under the finger,
-        // the tab bar's lens, while sitting in the bottom toolbar between the two circles.
-        Picker("Workspace", selection: selection) {
-            segmentIcon("thread", "Threads").tag(WorkspaceSelection.section(.threads))
-            segmentIcon("checklist", "Tasks").tag(WorkspaceSelection.section(.tasks))
-            segmentIcon("pull-request", "Pull requests").tag(WorkspaceSelection.section(.pullRequests))
-            segmentIcon("work-globe", "Panels").tag(WorkspaceSelection.section(.panels))
-            segmentIcon("search", "Search").tag(WorkspaceSelection.search)
-        }
-        .pickerStyle(.segmented)
-        .controlSize(.extraLarge)
-        .frame(width: 280)
-        .accessibilityIdentifier("workspace.switcher")
-    }
-
-    /// A segment's icon: the lab's 24-unit glyph drawn at 22pt as a template image, as a segmented
-    /// control needs a plain image.
-    private func segmentIcon(_ glyph: String, _ title: String) -> some View {
-        let size = CGSize(width: 22, height: 22)
-        let image = UIImage(named: "thread-" + glyph).map { source in
-            UIGraphicsImageRenderer(size: size).image { _ in source.draw(in: CGRect(origin: .zero, size: size)) }
-                .withRenderingMode(.alwaysTemplate)
-        } ?? UIImage()
-        image.accessibilityLabel = title
-        return Image(uiImage: image).accessibilityLabel(title)
-    }
-
     /// Lab `.m-wsbar-circle`: a 48pt glass circle with a 20pt glyph in the primary colour.
     private func footerAction(_ glyph: String, label: String, id: String, size: CGFloat = 48, action: @escaping () -> Void) -> some View {
         Button(action: action) {
@@ -186,19 +129,31 @@ struct WorkspaceRootView: View {
 
     var body: some View {
         NavigationStack(path: $navigationPath) {
-            // The system tab bar stays hidden; the bottom toolbar (`workspaceToolbar`) switches tabs.
+            // The system tab bar switches sections and stays visible on every root screen, so the
+            // embedded Tasks panel can never hide the way back to Threads. Search shows the last
+            // section's list filtered by the field above the bar.
             TabView(selection: selection) {
-                Tab(value: WorkspaceSelection.section(.threads)) { section(.threads) } label: { EmptyView() }
-                Tab(value: WorkspaceSelection.section(.tasks)) { section(.tasks) } label: { EmptyView() }
-                Tab(value: WorkspaceSelection.section(.pullRequests)) { section(.pullRequests) } label: { EmptyView() }
-                Tab(value: WorkspaceSelection.section(.panels)) { section(.panels) } label: { EmptyView() }
-                Tab(value: WorkspaceSelection.search) { section(selectedTab, query: searchQuery) } label: { EmptyView() }
+                Tab("Threads", systemImage: "bubble.left.and.bubble.right", value: WorkspaceSelection.section(.threads)) {
+                    section(.threads)
+                }
+                Tab("Tasks", systemImage: "checklist", value: WorkspaceSelection.section(.tasks)) {
+                    section(.tasks)
+                }
+                Tab("Pull requests", systemImage: "arrow.triangle.pull", value: WorkspaceSelection.section(.pullRequests)) {
+                    section(.pullRequests)
+                }
+                Tab("Panels", systemImage: "square.grid.2x2", value: WorkspaceSelection.section(.panels)) {
+                    section(.panels)
+                }
+                Tab(value: WorkspaceSelection.search, role: .search) {
+                    section(selectedTab, query: searchQuery)
+                } label: {
+                    Label("Search", systemImage: "magnifyingglass")
+                }
             }
             .tabViewStyle(.tabBarOnly)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { rootHeader }
-            .toolbar { if !isSearching { workspaceToolbar } }
-            .toolbar(isSearching ? .hidden : .visible, for: .bottomBar)
             .navigationDestination(for: WorkspaceRoute.self) { route in
                 switch route {
                 case let .pullRequest(row):
@@ -245,11 +200,17 @@ struct WorkspaceRootView: View {
             let switching = restoredEnvironment != nil
             restoredEnvironment = environment
             if switching { navigationPath = [] }
-            guard navigationPath.isEmpty, store.pendingLink == nil,
-                  let data = UserDefaults.standard.data(forKey: "workspace.route." + environment),
-                  let route = try? JSONDecoder().decode(WorkspaceRoute.self, from: data) else { return }
-            if case let .thread(_, scope) = route, !scope.isEmpty && store.linked[scope] == nil { return }
-            navigationPath = [route]
+            guard navigationPath.isEmpty, store.pendingLink == nil else { return }
+            let arguments = ProcessInfo.processInfo.arguments
+            let saved: WorkspaceRoute? = WorkspaceStartup.testSavedPanel(arguments: arguments).map { WorkspaceRoute.panel($0) }
+                ?? UserDefaults.standard.data(forKey: "workspace.route." + environment)
+                    .flatMap { try? JSONDecoder().decode(WorkspaceRoute.self, from: $0) }
+            if case let .thread(_, scope) = saved, !scope.isEmpty && store.linked[scope] == nil { return }
+            // The Tasks panel is a tab: a saved push of it opens the tab shell instead.
+            navigationPath = WorkspaceStartup.restoredPath(saved) { route in
+                if case let .panel(id) = route { return id }
+                return nil
+            }
         }
         .onChange(of: navigationPath) { _, path in
             if isSearching && !path.isEmpty { searchFocused = false }
@@ -324,7 +285,6 @@ struct WorkspaceRootView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(theme.background.ignoresSafeArea())
         .tint(theme.primary)
-        .toolbar(.hidden, for: .tabBar)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 8) {
                 if store.showsOffline && !store.showsSavedConnectionAlert { OfflinePill(store: store) }
