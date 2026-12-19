@@ -899,6 +899,17 @@ fn format_rpc_value(value: &serde_json::Value) -> String {
     if let Some(s) = value.as_str() {
         return s.to_owned();
     }
+    // A failed call's cause: `[{"_tag": "Fail", "error": …}]` or `[{"_tag": "Die", "defect": …}]`.
+    if let Some(reasons) = value.as_array() {
+        for reason in reasons {
+            if let Some(inner) = reason.get("error").or_else(|| reason.get("defect")) {
+                let text = format_rpc_value(inner);
+                if !text.is_empty() {
+                    return text;
+                }
+            }
+        }
+    }
     if let Some(obj) = value.as_object() {
         if let Some(tag) = obj.get("_tag").and_then(serde_json::Value::as_str) {
             match tag {
@@ -1300,6 +1311,20 @@ mod tests {
             "reason": "SSH connection refused"
         }));
         assert_eq!(format_client_error(&err_diag), "SSH connection refused");
+
+        let missing_scope = ClientError::Rpc(serde_json::json!([{
+            "_tag": "Fail",
+            "error": {
+                "_tag": "EnvironmentAuthorizationError",
+                "message": "The authenticated token is missing required scope: orchestration:read.",
+                "requiredScope": "orchestration",
+                "requiredPermission": "orchestration:read"
+            }
+        }]));
+        assert_eq!(
+            format_client_error(&missing_scope),
+            "The authenticated token is missing required scope: orchestration:read."
+        );
     }
 
     #[test]
