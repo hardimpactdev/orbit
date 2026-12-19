@@ -59,9 +59,31 @@ released. Capture runs only while a connection is open.
 
 ## LaunchAgent
 
-`Resources/com.nckrtl.conn-screen.plist` is a LaunchAgent template. The installer replaces
-`__APP_PATH__` and `__SOCKET_PATH__`, creates the socket folder with mode 0700, and loads the
-agent in the user's GUI session. The agent has no `KeepAlive`. On macOS 27, launchd starts the
+`Resources/com.nckrtl.conn-screen.plist` is a LaunchAgent template; the bundle carries it in
+`Contents/Resources`. To install it on a guest image (a Mac VM template), run this as the user
+who logs in to the VM's desktop:
+
+```sh
+conn-server screen install-agent                         # ConnScreen.app inside Conn Server.app
+conn-server screen install-agent /Applications/ConnScreen.app   # or a helper elsewhere
+conn-server screen enable                                # turn the screen view on
+```
+
+`install-agent` does this, and nothing else:
+
+1. Creates the socket's folder, `~/.conn/run` (or the folder of `socketPath` in
+   `~/.conn/screen.json`), with mode 0700.
+2. Fills the template's `__APP_PATH__` (the installed `ConnScreen.app`), `__SOCKET_PATH__`
+   (`~/.conn/run/screen.sock`) and `__LOG_PATH__` (`~/Library/Logs/ConnScreen.log`).
+3. Writes `~/Library/LaunchAgents/com.nckrtl.conn-screen.plist`.
+4. Runs `launchctl bootout` for an older copy, then `launchctl bootstrap gui/$(id -u)`.
+
+It does not touch `screen.json`, so the screen view stays off until `conn-server screen
+enable`. A host Mac that never runs these commands has no agent and no screen view. Release
+signing does not change: the release signer still admits no nested bundle, so a helper for a
+guest image comes from a signed local build (`tools/macos-app.sh --with-screen`).
+
+The agent has no `KeepAlive`. On macOS 27, launchd starts the
 helper once when it loads the agent, to set up the socket. After the helper exits, the next
 connection starts it again. The helper captures only while a client is connected.
 
@@ -73,7 +95,13 @@ the `mods` bits and every JSON message. This helper follows it.
 In short: frames are `[u32 big-endian len][u8 tag][payload]`, with `len` from 1 to 16 MiB.
 Tag 0x00 is JSON, 0x01 an `avcC` record, 0x02 an IDR and 0x03 a delta frame (AVCC, 4-byte NAL
 lengths). Each configuration bumps the epoch. The helper then sends `config`, `avcC` and an
-IDR, in that order. Input from another epoch is dropped and releases all held input.
+IDR, in that order. Every later IDR, also one forced by `request_keyframe`, follows its own
+`avcC`, so a client or relay that dropped an `avcC` can decode the next IDR. Input from another
+epoch is dropped and releases all held input.
+
+Capture updates run one at a time. Only the newest `configure` that arrives during an update
+is applied after it, so 1x, 2x, 1x in quick succession ends at 1x. If an update fails, the
+encoder switches to the size the stream still has.
 
 `mods` is stateless, but macOS keeps the modifier flags of every posted event in the
 system's flag state. After a key up, a button up or a scroll, the helper releases each flag

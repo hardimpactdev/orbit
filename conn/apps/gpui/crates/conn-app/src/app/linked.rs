@@ -3380,7 +3380,10 @@ impl ConnApp {
                     .configs
                     .entry(environment_id.clone())
                     .or_default();
+                let environment_before = config.environment_id().map(str::to_owned);
                 let change = std::sync::Arc::make_mut(config).apply(*event);
+                // The screen view trusts only this id, so its candidates follow it.
+                let environment_changed = config.environment_id() != environment_before.as_deref();
                 if change.config_changed {
                     match config.scratch_workspace_root() {
                         Some(root) => self
@@ -3390,6 +3393,9 @@ impl ConnApp {
                         None => self.linked.scratch_roots.remove(&environment_id),
                     };
                     self.sync_environment_aliases();
+                }
+                if environment_changed {
+                    self.sync_screen_candidates(cx);
                 }
                 // The composer and the right panel read the catalog of the open thread's
                 // environment, so a change to that one reaches them now.

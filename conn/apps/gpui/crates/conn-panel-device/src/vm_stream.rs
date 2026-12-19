@@ -9,12 +9,15 @@
 //!   connection and every connected linked Orbit environment. [`probe_candidates`] asks each
 //!   for its screen status within 1.5 s, in parallel, and keeps the ones that are available
 //!   and enabled.
-//! - **Session.** [`start_vm_stream`] runs on the candidate's own connection runtime. It pins
-//!   the server's environment id before the first handshake and checks it again on every
-//!   reconnect, so a VM that went away is never replaced by whatever answers at its address,
-//!   and it never falls back to another host. Video goes through `conn-video`'s decoder; a
-//!   recoverable decode error (such as `kVTInvalidSessionErr` after the host slept) resets
-//!   the decoder, waits for the next IDR and asks for one.
+//!   A candidate without a trusted environment id is not probed: the bearer goes nowhere.
+//! - **Session.** [`start_vm_stream`] runs on the candidate's own connection runtime. Every
+//!   handshake, reconnects included, first checks that the server names the environment id
+//!   the app trusts for it (from its authenticated server config), so a VM that went away is
+//!   never replaced by whatever answers at its address, and it never falls back to another
+//!   host. Without that id the session does not start. Video goes through `conn-video`'s
+//!   decoder; a recoverable decode error (such as `kVTInvalidSessionErr` after the host slept)
+//!   resets the decoder, waits for the next IDR and asks for one. Only deltas are dropped
+//!   when the decoder falls behind: an `avcC` or IDR waits for room.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -54,13 +57,23 @@ pub struct ScreenCandidate {
     pub label: String,
     /// The Orbit Node it runs on, shown as a badge.
     pub host: Option<String>,
-    /// The environment id the server reports for itself, when the app knows it. The session
-    /// requires the server to name it; without it, the first answer is pinned.
+    /// The environment id the app trusts for this server, from its authenticated config. The
+    /// probe and every handshake require the server to name it; without it (and without the
+    /// connection's own expected environment) nothing is sent.
     pub server_environment_id: Option<String>,
     /// The environment's own authenticated connection.
     pub connection: Connection,
     /// The connection of the thread that is open.
     pub current: bool,
+}
+
+impl ScreenCandidate {
+    /// Whether `other` names the same environment over the same connection.
+    pub(super) fn same_target(&self, other: &Self) -> bool {
+        self.key == other.key
+            && self.server_environment_id == other.server_environment_id
+            && self.connection.is_same_connection(&other.connection)
+    }
 }
 
 /// A candidate whose screen is available and enabled.
@@ -74,7 +87,10 @@ pub(super) struct VmEntry {
 /// the open thread's first, then by label.
 pub(super) async fn probe_candidates(candidates: Vec<ScreenCandidate>) -> Vec<VmEntry> {
     let probes = candidates.into_iter().map(|candidate| async move {
-        let status = candidate.connection.fetch_screen_status().await;
+        let status = candidate
+            .connection
+            .fetch_screen_status(candidate.server_environment_id.clone())
+            .await;
         (candidate, status)
     });
     let mut entries: Vec<VmEntry> = futures::future::join_all(probes)
@@ -221,6 +237,16 @@ impl VmStreamHandle {
             .unwrap_or(false)
     }
 
+    /// Drops the live socket without flushing, after a release could not be sent: the server
+    /// then releases every key and button. The session reconnects as after any drop.
+    pub(super) fn fail_socket(&self) {
+        if let Ok(slot) = self.commands.lock()
+            && let Some(tx) = slot.as_ref()
+        {
+            tx.abort();
+        }
+    }
+
     /// Skips the rest of the reconnect wait.
     pub(super) fn reconnect_now(&self) {
         self.wake.notify_one();
@@ -312,6 +338,7 @@ fn is_final(error: &ScreenClientError) -> bool {
             | ScreenClientError::Forbidden
             | ScreenClientError::Unauthorized
             | ScreenClientError::EnvironmentMismatch { .. }
+            | ScreenClientError::NoExpectedEnvironment
     )
 }
 
@@ -327,11 +354,8 @@ impl Session {
     }
 
     async fn run(self) {
-        // Pins the server's own id before the bearer is first sent on a screen socket.
-        let mut expected = self.expected.clone();
-        if expected.is_none() {
-            expected = self.connection.server_environment_id().await;
-        }
+        // Never pinned from whatever answers: the id comes from the app or the connection.
+        let expected = self.expected.clone();
         let mut attempt: u32 = 0;
         while !self.cancel.load(Ordering::Acquire) {
             self.emit(VmEvent::Status(VmStatus::Connecting(
@@ -388,8 +412,7 @@ impl Session {
         mut events: mpsc::Receiver<ScreenClientEvent>,
         commands: ScreenCommandSender,
     ) -> conn_client::screen::ScreenCloseReason {
-        let (video_tx, video_rx) =
-            std::sync::mpsc::sync_channel::<(ScreenTag, Vec<u8>)>(DECODE_QUEUE);
+        let (video_tx, mut video_rx) = mpsc::channel::<(ScreenTag, Vec<u8>)>(DECODE_QUEUE);
         let decoder = DecodeWorker {
             slot: Arc::clone(&self.decoded_slot),
             wake: self.frame_wake_tx.clone(),
@@ -397,7 +420,7 @@ impl Session {
             commands: commands.clone(),
             cancel: Arc::clone(&self.cancel),
         };
-        let worker = tokio::task::spawn_blocking(move || decoder.run(&video_rx));
+        let worker = tokio::task::spawn_blocking(move || decoder.run(&mut video_rx));
         let mut skipping_deltas = false;
         let reason = loop {
             let Some(event) = events.recv().await else {
@@ -415,19 +438,26 @@ impl Session {
                     if matches!(tag, ScreenTag::KeyFrame | ScreenTag::AvcConfig) {
                         skipping_deltas = false;
                     }
-                    match video_tx.try_send((tag, payload.to_vec())) {
-                        Ok(()) => {}
-                        Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                            // The decoder fell behind: drop deltas until the next IDR.
-                            skipping_deltas = true;
-                            let _ = commands.send(ScreenClientMessage::RequestKeyframe);
+                    let item = (tag, payload.to_vec());
+                    let sent = if tag == ScreenTag::DeltaFrame {
+                        match video_tx.try_send(item) {
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                // The decoder fell behind: drop deltas until the next IDR.
+                                skipping_deltas = true;
+                                let _ = commands.send(ScreenClientMessage::RequestKeyframe);
+                                true
+                            }
+                            other => other.is_ok(),
                         }
-                        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                            break conn_client::screen::ScreenCloseReason {
-                                code: None,
-                                reason: "the decoder stopped".to_owned(),
-                            };
-                        }
+                    } else {
+                        // An avcC or IDR is never dropped: the stream cannot recover without it.
+                        video_tx.send(item).await.is_ok()
+                    };
+                    if !sent {
+                        break conn_client::screen::ScreenCloseReason {
+                            code: None,
+                            reason: "the decoder stopped".to_owned(),
+                        };
                     }
                 }
                 ScreenClientEvent::Control(message) => self.control(message),
@@ -493,7 +523,7 @@ struct DecodeWorker {
 }
 
 impl DecodeWorker {
-    fn run(self, video: &std::sync::mpsc::Receiver<(ScreenTag, Vec<u8>)>) {
+    fn run(self, video: &mut mpsc::Receiver<(ScreenTag, Vec<u8>)>) {
         let mut decoder: Option<VideoToolboxDecoder> = None;
         let mut config: Option<conn_client::device_hub::AvccConfig> = None;
         let mut awaiting_keyframe = true;
@@ -504,13 +534,19 @@ impl DecodeWorker {
                 let _ = self.commands.send(ScreenClientMessage::RequestKeyframe);
             }
         };
-        while let Ok((tag, payload)) = video.recv() {
+        let mut record: Vec<u8> = Vec::new();
+        while let Some((tag, payload)) = video.blocking_recv() {
             if self.cancel.load(Ordering::Acquire) {
                 return;
             }
             match tag {
                 ScreenTag::AvcConfig => {
                     awaiting_keyframe = true;
+                    // Every IDR repeats its avcC: keep the decoder while the record is the same.
+                    if decoder.is_some() && payload == record {
+                        continue;
+                    }
+                    record.clone_from(&payload);
                     config = parse_avcc_record(&payload);
                     decoder = config
                         .as_ref()
@@ -867,6 +903,50 @@ mod tests {
         held.press("a");
         assert!(held.release("a"), "a held key releases");
         assert!(!held.release("a"), "only once");
+    }
+
+    #[test]
+    fn a_session_without_a_trusted_environment_never_connects() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let (connection, _events) = conn_client::Connection::start(
+            conn_client::ServerConfig {
+                http_base_url: url::Url::parse("http://127.0.0.1:9/").expect("url"),
+                credential: conn_client::Credential::Bearer("tok".to_owned()),
+            },
+            rt.handle(),
+        );
+        let candidate = ScreenCandidate {
+            key: "env-x".to_owned(),
+            label: "x".to_owned(),
+            host: None,
+            server_environment_id: None,
+            connection,
+            current: false,
+        };
+        assert!(
+            rt.block_on(probe_candidates(vec![candidate.clone()]))
+                .is_empty(),
+            "no probe without an id"
+        );
+        let (_handle, mut receivers) = start_vm_stream(&candidate);
+        let last = rt.block_on(async {
+            let mut last = None;
+            while let Ok(Some(event)) =
+                tokio::time::timeout(Duration::from_secs(2), receivers.events_rx.recv()).await
+            {
+                last = Some(event);
+            }
+            last
+        });
+        assert!(
+            matches!(&last, Some(VmEvent::Status(VmStatus::Disconnected(m))) if m.contains("trusted environment")),
+            "the session fails closed: {last:?}"
+        );
+        rt.shutdown_background();
     }
 
     #[test]

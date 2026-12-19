@@ -381,3 +381,115 @@ fn typed_text_waits_for_macos_to_compose_it(cx: &mut TestAppContext) {
     cx.update(|cx| panel.update(cx, |p, cx| p.vm_close(cx)));
     rt.shutdown_background();
 }
+
+/// Selects `candidate` on a hidden panel: the VM state of an open screen, with no session or
+/// probe running, so no tokio thread wakes a GPUI task during the test.
+fn select_vm(
+    cx: &mut TestAppContext,
+    panel: &Entity<DevicePanel>,
+    candidate: super::ScreenCandidate,
+) {
+    cx.update(|cx| {
+        panel.update(cx, |p, cx| {
+            p.set_visible(false, cx);
+            p.vm.selected = Some(candidate);
+            p.vm.config = Some(super::vm_stream::VmConfig {
+                epoch: 1,
+                logical_width: 1440,
+                logical_height: 900,
+                encoded_width: 1440,
+                encoded_height: 900,
+            });
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn only_a_pending_copy_reaches_the_host_clipboard(cx: &mut TestAppContext) {
+    use super::vm_stream::{VmEvent, VmStatus};
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let (_window, panel) = mount(cx);
+    select_vm(cx, &panel, vm_candidate(&rt));
+    let clipboard = |cx: &mut TestAppContext| {
+        cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
+    };
+    let deliver = |cx: &mut TestAppContext, text: &str| {
+        let event = VmEvent::Clipboard(text.to_owned());
+        cx.update(|cx| panel.update(cx, |p, cx| p.vm_apply_event(event, cx)));
+    };
+    deliver(cx, "unsolicited");
+    assert_eq!(clipboard(cx), None, "a reply nobody asked for is dropped");
+
+    cx.update(|cx| panel.update(cx, |p, _| p.vm.copy_pending = Some(1)));
+    deliver(cx, "asked");
+    assert_eq!(
+        clipboard(cx).as_deref(),
+        Some("asked"),
+        "the pending Copy lands"
+    );
+    deliver(cx, "again");
+    assert_eq!(
+        clipboard(cx).as_deref(),
+        Some("asked"),
+        "one Copy, one reply"
+    );
+
+    // A disconnect forgets the pending Copy, and so does closing the screen.
+    cx.update(|cx| {
+        panel.update(cx, |p, cx| {
+            p.vm.copy_pending = Some(2);
+            p.vm_apply_event(VmEvent::Status(VmStatus::Connecting(None)), cx);
+        })
+    });
+    deliver(cx, "late");
+    assert_eq!(
+        clipboard(cx).as_deref(),
+        Some("asked"),
+        "after a disconnect"
+    );
+    cx.update(|cx| {
+        panel.update(cx, |p, cx| {
+            p.vm.copy_pending = Some(3);
+            p.vm_close(cx);
+            assert_eq!(p.vm.copy_pending, None, "closing forgets it");
+        })
+    });
+    rt.shutdown_background();
+}
+
+#[gpui_kit::test]
+fn the_open_vm_closes_when_its_target_leaves_or_changes(cx: &mut TestAppContext) {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let (_window, panel) = mount(cx);
+    let candidate = vm_candidate(&rt);
+    let selected = |cx: &mut TestAppContext| cx.update(|cx| panel.read(cx).vm.selected.is_some());
+    let hand = |cx: &mut TestAppContext, list: Vec<super::ScreenCandidate>| {
+        cx.update(|cx| panel.update(cx, |p, cx| p.set_screen_candidates(list, cx)));
+    };
+    select_vm(cx, &panel, candidate.clone());
+    hand(cx, vec![candidate.clone()]);
+    assert!(selected(cx), "the same target stays open");
+
+    // Same key, another connection (a re-pair, a replaced VM): stale.
+    hand(cx, vec![vm_candidate(&rt)]);
+    assert!(!selected(cx), "another connection closes it");
+
+    select_vm(cx, &panel, candidate.clone());
+    let mut other_env = candidate.clone();
+    other_env.server_environment_id = Some("env-other".to_owned());
+    hand(cx, vec![other_env]);
+    assert!(!selected(cx), "another environment id closes it");
+
+    select_vm(cx, &panel, candidate);
+    hand(cx, Vec::new());
+    assert!(!selected(cx), "a removed VM closes");
+    rt.shutdown_background();
+}

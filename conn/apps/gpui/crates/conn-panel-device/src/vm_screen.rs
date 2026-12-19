@@ -14,8 +14,13 @@
 //! `Cmd` shortcuts; with it on, a keystroke interceptor sends every shortcut to the VM until
 //! `Ctrl+Opt` or blur. The
 //! clipboard moves only when asked: Paste (or `Cmd+V`) sends the host text and waits for
-//! `clipboard_ack` before the keystroke; Copy fetches the VM's text. Every way out of the
-//! viewport (blur, hide, VM switch, capture exit, disconnect) sends `release_all`.
+//! `clipboard_ack` before the keystroke; Copy fetches the VM's text, and only a reply to a
+//! Copy still pending on this session reaches the host clipboard. Every way out of the
+//! viewport (blur, hide, VM switch, capture exit, disconnect) sends `release_all`; a release
+//! that cannot be sent drops the socket, so the server releases everything.
+//!
+//! The open VM follows the app's candidates: when its environment leaves the list, or comes
+//! back over another connection or environment id, the session stops and the screen closes.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -40,7 +45,7 @@ use gpui_kit::{
     FocusHandle, FontWeight, ImageSource, InteractiveElement, IntoElement, KeyDownEvent,
     KeyUpEvent, Keystroke, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ObjectFit, ParentElement, Pixels, Point, RenderImage, ScrollDelta, ScrollEvent,
-    SharedString, Styled, Subscription, UTF16Selection, Window, canvas, div, img, px, size,
+    SharedString, Styled, Subscription, Task, UTF16Selection, Window, canvas, div, img, px, size,
 };
 
 use super::DevicePanel;
@@ -56,6 +61,8 @@ use super::vm_stream::{
 
 /// How long Paste waits for `clipboard_ack` before giving up on the keystroke.
 const CLIPBOARD_ACK_TIMEOUT: Duration = Duration::from_millis(1500);
+/// How long Copy waits for the VM's clipboard before a late reply is ignored.
+const CLIPBOARD_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The Virtual Machines list and the open VM screen, kept on [`DevicePanel`].
 pub(super) struct VmState {
@@ -67,6 +74,9 @@ pub(super) struct VmState {
 
     pub(super) selected: Option<ScreenCandidate>,
     pub(super) stream: Option<VmStreamHandle>,
+    /// The tasks that read the session's frames and events. Dropped on this thread before the
+    /// session stops, so its end never wakes a GPUI task from a tokio thread.
+    stream_tasks: Vec<Task<()>>,
     stream_gen: u64,
     status: VmStatus,
     frame: Option<Arc<RenderImage>>,
@@ -83,6 +93,8 @@ pub(super) struct VmState {
     held_buttons: Vec<ScreenButton>,
     paste_nonce: u64,
     paste_pending: Option<(u64, u32)>,
+    /// The Copy waiting for the VM's clipboard. A reply with none pending is dropped.
+    pub(super) copy_pending: Option<u64>,
     /// Text macOS is still composing (a dead key's accent, an input method's draft). It is
     /// sent only once composed.
     marked: String,
@@ -116,6 +128,7 @@ impl VmState {
             probe_gen: 0,
             selected: None,
             stream: None,
+            stream_tasks: Vec::new(),
             stream_gen: 0,
             status: VmStatus::Connecting(None),
             frame: None,
@@ -131,6 +144,7 @@ impl VmState {
             held_buttons: Vec::new(),
             paste_nonce: 0,
             paste_pending: None,
+            copy_pending: None,
             marked: String::new(),
             intercept: None,
             _blur: Some(blur),
@@ -140,6 +154,7 @@ impl VmState {
     /// Stops the socket (sending `release_all` first). Panel teardown calls this.
     pub(super) fn shutdown(&mut self) {
         self.intercept = None;
+        self.stream_tasks.clear();
         if let Some(mut stream) = self.stream.take() {
             stream.stop();
         }
@@ -172,10 +187,23 @@ impl DevicePanel {
         candidates: Vec<ScreenCandidate>,
         cx: &mut Context<'_, Self>,
     ) {
+        // A VM whose environment left, or now answers over another connection or id, is not
+        // the one that was opened or listed: stop it, so no reopen reaches a stale target.
+        let current = |c: &ScreenCandidate| candidates.iter().any(|n| n.same_target(c));
+        if self.vm.selected.as_ref().is_some_and(|c| !current(c)) {
+            self.vm_close(cx);
+        }
+        let listed = self.vm.entries.len();
+        self.vm.entries.retain(|e| current(&e.candidate));
         self.vm.candidates = candidates;
+        let stale = self.vm.entries.len() != listed;
+        if stale {
+            cx.notify();
+        }
         if self.visible
-            && self.vm.probed_keys.as_deref()
-                != Some(candidate_keys(&self.vm.candidates).as_slice())
+            && (stale
+                || self.vm.probed_keys.as_deref()
+                    != Some(candidate_keys(&self.vm.candidates).as_slice()))
         {
             self.vm_probe(cx);
         }
@@ -252,6 +280,8 @@ impl DevicePanel {
         self.vm.held_keys.clear();
         self.vm.held_buttons.clear();
         self.vm.paste_pending = None;
+        self.vm.copy_pending = None;
+        self.vm.stream_tasks.clear();
         if let Some(mut stream) = self.vm.stream.take() {
             stream.stop();
         }
@@ -281,7 +311,7 @@ impl DevicePanel {
 
         let slot = receivers.decoded_slot;
         let mut wake = receivers.frame_wake_rx;
-        cx.spawn(async move |this, cx| {
+        let frames = cx.spawn(async move |this, cx| {
             while wake.recv().await.is_some() {
                 let Some(frame) = slot.take() else {
                     continue;
@@ -308,11 +338,10 @@ impl DevicePanel {
                     break;
                 }
             }
-        })
-        .detach();
+        });
 
         let mut events = receivers.events_rx;
-        cx.spawn(async move |this, cx| {
+        let events = cx.spawn(async move |this, cx| {
             while let Some(event) = events.recv().await {
                 let keep = this
                     .update(cx, |panel, cx| {
@@ -328,18 +357,19 @@ impl DevicePanel {
                     break;
                 }
             }
-        })
-        .detach();
+        });
+        self.vm.stream_tasks = vec![frames, events];
     }
 
-    fn vm_apply_event(&mut self, event: VmEvent, cx: &mut Context<'_, Self>) {
+    pub(super) fn vm_apply_event(&mut self, event: VmEvent, cx: &mut Context<'_, Self>) {
         match event {
             VmEvent::Status(status) => {
                 if matches!(status, VmStatus::Connecting(_) | VmStatus::Disconnected(_)) {
-                    // A new socket starts with nothing held.
+                    // A new socket starts with nothing held or asked for.
                     self.vm.held_keys.clear();
                     self.vm.held_buttons.clear();
                     self.vm.paste_pending = None;
+                    self.vm.copy_pending = None;
                     self.vm.configured = false;
                 }
                 self.vm.status = status;
@@ -362,9 +392,12 @@ impl DevicePanel {
                 self.vm.held_buttons.clear();
                 self.vm.config = Some(config);
             }
+            // Only the answer to this session's pending Copy; anything else is ignored.
             VmEvent::Clipboard(text) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                self.vm.note = Some("Copied the VM's clipboard to this Mac.".to_owned());
+                if self.vm.copy_pending.take().is_some() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    self.vm.note = Some("Copied the VM's clipboard to this Mac.".to_owned());
+                }
             }
             VmEvent::ClipboardAck => {
                 if let Some((_, key_mods)) = self.vm.paste_pending.take() {
@@ -380,6 +413,16 @@ impl DevicePanel {
 
     fn vm_send(&self, message: ScreenClientMessage) -> bool {
         self.vm.stream.as_ref().is_some_and(|s| s.send(message))
+    }
+
+    /// Sends a release (`release_all`, a key up, a button up). One that cannot be sent may
+    /// leave input held on the VM, so the socket is dropped and the server releases it all.
+    fn vm_send_release(&self, message: ScreenClientMessage) {
+        if !self.vm_send(message)
+            && let Some(stream) = self.vm.stream.as_ref()
+        {
+            stream.fail_socket();
+        }
     }
 
     fn vm_epoch(&self) -> Option<u64> {
@@ -405,7 +448,7 @@ impl DevicePanel {
         self.vm.held_keys.clear();
         self.vm.held_buttons.clear();
         self.vm.marked.clear();
-        self.vm_send(ScreenClientMessage::ReleaseAll);
+        self.vm_send_release(ScreenClientMessage::ReleaseAll);
     }
 
     /// Turns Capture shortcuts on or off. Off releases every key.
@@ -441,14 +484,18 @@ impl DevicePanel {
         let Some(epoch) = self.vm_epoch() else {
             return;
         };
-        for phase in [KeyPhase::Down, KeyPhase::Up] {
-            self.vm_send(ScreenClientMessage::Key {
-                epoch,
-                phase,
-                key: key.to_owned(),
-                mods: key_mods,
-            });
-        }
+        self.vm_send(ScreenClientMessage::Key {
+            epoch,
+            phase: KeyPhase::Down,
+            key: key.to_owned(),
+            mods: key_mods,
+        });
+        self.vm_send_release(ScreenClientMessage::Key {
+            epoch,
+            phase: KeyPhase::Up,
+            key: key.to_owned(),
+            mods: key_mods,
+        });
     }
 
     /// Sends the host clipboard text, then `Cmd+V` once the VM confirms it.
@@ -488,7 +535,23 @@ impl DevicePanel {
     pub(crate) fn vm_copy(&mut self, cx: &mut Context<'_, Self>) {
         if !self.vm_send(ScreenClientMessage::GetClipboard) {
             self.vm.note = Some("Not connected.".to_owned());
+            cx.notify();
+            return;
         }
+        self.vm.paste_nonce = self.vm.paste_nonce.wrapping_add(1);
+        let nonce = self.vm.paste_nonce;
+        self.vm.copy_pending = Some(nonce);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(CLIPBOARD_REPLY_TIMEOUT)
+                .await;
+            let _ = this.update(cx, |panel, _cx| {
+                if panel.vm.copy_pending == Some(nonce) {
+                    panel.vm.copy_pending = None;
+                }
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -497,7 +560,17 @@ impl DevicePanel {
             return;
         };
         for message in chord_messages(epoch, modifier, mod_bit, key) {
-            self.vm_send(message);
+            if matches!(
+                message,
+                ScreenClientMessage::Key {
+                    phase: KeyPhase::Up,
+                    ..
+                }
+            ) {
+                self.vm_send_release(message);
+            } else {
+                self.vm_send(message);
+            }
         }
     }
 
@@ -577,7 +650,7 @@ impl DevicePanel {
             return;
         }
         if let Some(epoch) = self.vm_epoch() {
-            self.vm_send(ScreenClientMessage::Key {
+            self.vm_send_release(ScreenClientMessage::Key {
                 epoch,
                 phase: KeyPhase::Up,
                 key,
@@ -620,7 +693,7 @@ impl DevicePanel {
         modifiers: &gpui_kit::Modifiers,
         epoch: u64,
     ) {
-        self.vm_send(ScreenClientMessage::Pointer {
+        let message = ScreenClientMessage::Pointer {
             epoch,
             kind,
             x,
@@ -631,7 +704,12 @@ impl DevicePanel {
             dy: scroll.map(|s| s.1),
             precise: scroll.map(|s| s.2),
             mods: mods_of(modifiers),
-        });
+        };
+        if kind == PointerKind::Up {
+            self.vm_send_release(message);
+        } else {
+            self.vm_send(message);
+        }
     }
 
     fn vm_on_mouse_down(

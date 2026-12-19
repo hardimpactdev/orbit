@@ -5,7 +5,11 @@
 //! `CONN_SCREEN_CONFIG_PATH` names another file, for tests and isolated runs.
 //!
 //! `conn-server screen status | enable | disable` reads and writes it. The server reads it on
-//! every `GET /api/screen/*`, so a change needs no restart.
+//! every `GET /api/screen/*`, and every second while a viewer watches, so a change needs no
+//! restart and `disable` closes live viewers.
+//!
+//! `conn-server screen install-agent [<ConnScreen.app>]` installs the helper's LaunchAgent for
+//! a guest image. It leaves `screen.json` alone: the screen view stays off until `enable`.
 
 use std::{
     io,
@@ -150,9 +154,27 @@ pub fn cli_main(args: &[String]) -> i32 {
     }
 }
 
-const USAGE: &str = "usage: conn-server screen <status|enable|disable>";
+const USAGE: &str =
+    "usage: conn-server screen <status|enable|disable|install-agent [<ConnScreen.app>]>";
 
 fn run_cli(args: &[String], paths: &ScreenPaths, supported: bool) -> Result<String, (i32, String)> {
+    if let [word, rest @ ..] = args
+        && word == "install-agent"
+        && rest.len() <= 1
+    {
+        if !supported {
+            return Err((1, "the screen helper needs macOS".into()));
+        }
+        let app = match rest.first() {
+            Some(app) => PathBuf::from(app),
+            None => bundled_helper().ok_or((1, "name the ConnScreen.app to install".into()))?,
+        };
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|home| home.is_absolute())
+            .ok_or((1, "HOME is not set".into()))?;
+        return install_agent(paths, &home, &app, launchctl).map_err(|error| (1, error));
+    }
     let [word] = args else {
         return Err((2, USAGE.into()));
     };
@@ -198,6 +220,119 @@ fn run_cli(args: &[String], paths: &ScreenPaths, supported: bool) -> Result<Stri
         }
         _ => Err((2, USAGE.into())),
     }
+}
+
+/// The helper's launchd label and bundle ID.
+pub const AGENT_LABEL: &str = "com.nckrtl.conn-screen";
+
+/// `Conn Server.app/Contents/Helpers/ConnScreen.app`, beside this executable.
+fn bundled_helper() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let app = exe
+        .parent()?
+        .parent()?
+        .join("Helpers")
+        .join("ConnScreen.app");
+    app.is_dir().then_some(app)
+}
+
+/// Fills the LaunchAgent template that ships in `ConnScreen.app/Contents/Resources`.
+fn render_agent(template: &str, app: &Path, socket: &Path, log: &Path) -> Result<String, String> {
+    let mut plist = template.to_owned();
+    for (placeholder, path) in [
+        ("__APP_PATH__", app),
+        ("__SOCKET_PATH__", socket),
+        ("__LOG_PATH__", log),
+    ] {
+        let text = path
+            .to_str()
+            .ok_or_else(|| format!("{} is not UTF-8", path.display()))?;
+        let escaped = text
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        plist = plist.replace(placeholder, &escaped);
+    }
+    // Every placeholder is a `__NAME__` inside a `<string>`.
+    if plist.contains(">__") {
+        return Err("the LaunchAgent template has a placeholder this version does not know".into());
+    }
+    Ok(plist)
+}
+
+/// Writes `~/Library/LaunchAgents/com.nckrtl.conn-screen.plist` for `app`, with the socket's
+/// folder (0700) and the log's, then loads it in the user's GUI session through `launchctl`.
+fn install_agent(
+    paths: &ScreenPaths,
+    home: &Path,
+    app: &Path,
+    launchctl: impl Fn(&[&str]) -> io::Result<bool>,
+) -> Result<String, String> {
+    let app = std::fs::canonicalize(app)
+        .map_err(|error| format!("cannot find {}: {error}", app.display()))?;
+    if !app.join("Contents/MacOS/ConnScreen").is_file() {
+        return Err(format!("{} is not a ConnScreen.app", app.display()));
+    }
+    let template_path = app.join(format!("Contents/Resources/{AGENT_LABEL}.plist"));
+    let template = std::fs::read_to_string(&template_path)
+        .map_err(|error| format!("cannot read {}: {error}", template_path.display()))?;
+    let config = match paths.config.as_deref() {
+        Some(path) => {
+            load(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?
+        }
+        None => ScreenConfig::default(),
+    };
+    let socket = config
+        .socket_path
+        .unwrap_or_else(|| default_socket_path(home));
+    let log = home.join("Library/Logs/ConnScreen.log");
+    let plist = render_agent(&template, &app, &socket, &log)?;
+    let agent = home.join(format!("Library/LaunchAgents/{AGENT_LABEL}.plist"));
+    let io_error = |path: &Path| {
+        let path = path.display().to_string();
+        move |error: io::Error| format!("cannot write {path}: {error}")
+    };
+    if let Some(dir) = socket.parent() {
+        // The helper refuses a socket folder that others may enter.
+        create_private_dir(dir).map_err(io_error(dir))?;
+        set_mode(dir, 0o700).map_err(io_error(dir))?;
+    }
+    for dir in [log.parent(), agent.parent()].into_iter().flatten() {
+        std::fs::create_dir_all(dir).map_err(io_error(dir))?;
+    }
+    conn_support::fs::write_private(&agent, plist.as_bytes()).map_err(io_error(&agent))?;
+    let uid = rustix::process::getuid().as_raw();
+    let agent_arg = agent.to_string_lossy();
+    // A loaded older copy goes first; when none is loaded this fails, which is fine.
+    let _ = launchctl(&["bootout", &format!("gui/{uid}/{AGENT_LABEL}")]);
+    match launchctl(&["bootstrap", &format!("gui/{uid}"), &agent_arg]) {
+        Ok(true) => Ok(format!(
+            "installed {} (socket {}); run `conn-server screen enable` to turn the screen view on",
+            agent.display(),
+            socket.display()
+        )),
+        Ok(false) => Err(format!("launchctl bootstrap gui/{uid} {agent_arg} failed")),
+        Err(error) => Err(format!("cannot run launchctl: {error}")),
+    }
+}
+
+fn launchctl(args: &[&str]) -> io::Result<bool> {
+    std::process::Command::new("/bin/launchctl")
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn set_mode(_path: &Path, _mode: u32) -> io::Result<()> {
+    Ok(())
 }
 
 /// Whether `path` is a Unix socket. Blocking.
@@ -326,6 +461,81 @@ mod tests {
         assert_eq!(status["socketPresent"], false, "no helper listens");
         run_cli(&args("disable"), &paths, true).unwrap();
         assert!(!load(&path).unwrap().enabled, "disable turns it off");
+    }
+
+    #[test]
+    fn install_agent_fills_the_template_and_bootstraps_it() {
+        let dir = Scratch::new();
+        let home = dir.path().join("home");
+        let app = dir.path().join("A & B").join("ConnScreen.app");
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        std::fs::create_dir_all(app.join("Contents/Resources")).unwrap();
+        std::fs::write(app.join("Contents/MacOS/ConnScreen"), b"").unwrap();
+        std::fs::write(
+            app.join(format!("Contents/Resources/{AGENT_LABEL}.plist")),
+            include_str!("../../../macos/ConnScreen/Resources/com.nckrtl.conn-screen.plist"),
+        )
+        .unwrap();
+        let paths = ScreenPaths {
+            config: Some(home.join(".conn/screen.json")),
+            default_socket: None,
+        };
+        let calls = std::sync::Mutex::new(Vec::new());
+        let text = install_agent(&paths, &home, &app, |args| {
+            calls.lock().unwrap().push(args.join(" "));
+            Ok(true)
+        })
+        .unwrap();
+        assert!(
+            text.contains("screen enable"),
+            "says it is still off: {text}"
+        );
+        let plist =
+            std::fs::read_to_string(home.join(format!("Library/LaunchAgents/{AGENT_LABEL}.plist")))
+                .unwrap();
+        assert!(
+            !plist.contains("__"),
+            "every placeholder is filled: {plist}"
+        );
+        let app = std::fs::canonicalize(&app).unwrap();
+        let app_xml = app.to_str().unwrap().replace('&', "&amp;");
+        assert!(plist.contains(&format!(
+            "<string>{app_xml}/Contents/MacOS/ConnScreen</string>"
+        )));
+        let socket = home.join(".conn/run/screen.sock");
+        assert!(plist.contains(&format!("<string>{}</string>", socket.display())));
+        assert!(
+            plist.contains("Library/Logs/ConnScreen.log"),
+            "logs: {plist}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(home.join(".conn/run"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700, "the socket folder is private");
+        }
+        let calls = calls.into_inner().unwrap();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(calls[0].starts_with("bootout gui/"), "{calls:?}");
+        assert!(
+            calls[1].starts_with("bootstrap gui/") && calls[1].ends_with(".plist"),
+            "{calls:?}"
+        );
+        assert!(
+            !load(paths.config.as_deref().unwrap()).unwrap().enabled,
+            "still off"
+        );
+        assert!(
+            install_agent(&paths, &home, dir.path(), |_| Ok(true)).is_err(),
+            "a folder that is not ConnScreen.app is refused"
+        );
+        assert!(
+            render_agent("<string>__NEW__</string>", &app, &socket, &socket).is_err(),
+            "an unknown placeholder is refused"
+        );
     }
 
     #[test]

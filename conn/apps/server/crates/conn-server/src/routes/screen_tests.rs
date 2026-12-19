@@ -625,6 +625,7 @@ async fn a_full_queue_drops_deltas_until_the_next_keyframe() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_client_that_falls_behind_makes_the_hub_ask_for_a_keyframe() {
     let server = serve(Some(true)).await;
+    server.enable();
     let mut helper = FakeHelper::listen(&server.socket_path());
     // A client that never reads its queue.
     let handle = server.hub.join(false, server.socket_path()).await.unwrap();
@@ -684,4 +685,201 @@ async fn the_helper_link_closes_after_the_last_viewer() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("the link outlived its last viewer");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_full_queue_keeps_the_newest_avcc_ahead_of_the_recovery_idr() {
+    let queue = ClientQueue::default();
+    let frame = |tag: ScreenTag| Bytes::from(vec![tag.byte(); 16]);
+    queue.push_video(ScreenTag::AvcConfig, Bytes::from_static(b"\x01new"));
+    queue.push_video(ScreenTag::KeyFrame, frame(ScreenTag::KeyFrame));
+    while queue.push_video(ScreenTag::DeltaFrame, frame(ScreenTag::DeltaFrame)) == Pushed::Queued {}
+    // The recovery IDR finds the queue full: stale video goes, the avcC it needs stays.
+    assert_eq!(
+        queue.push_video(ScreenTag::KeyFrame, Bytes::from_static(b"\x02idr")),
+        Pushed::Queued
+    );
+    assert_eq!(
+        queue.next().await.unwrap(),
+        Outbound::Video {
+            tag: ScreenTag::AvcConfig,
+            frame: Bytes::from_static(b"\x01new")
+        },
+        "the avcC survives the purge"
+    );
+    assert_eq!(
+        queue.next().await.unwrap(),
+        Outbound::Video {
+            tag: ScreenTag::KeyFrame,
+            frame: Bytes::from_static(b"\x02idr")
+        },
+        "then the IDR it configures"
+    );
+    let state = crate::lock(&queue.state);
+    assert_eq!(
+        (state.video_frames, state.video_bytes),
+        (0, 0),
+        "counts follow"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_viewer_spamming_keyframe_requests_cannot_break_the_link() {
+    let server = serve(Some(true)).await;
+    server.enable();
+    let mut helper = FakeHelper::listen(&server.socket_path());
+    let token = server.session(&["terminal:read"]);
+    let mut spammer = open(&server, "", Some(&token)).await.unwrap();
+    expect_start(&mut spammer).await;
+    let mut other = open(&server, "", Some(&token)).await.unwrap();
+    for _ in 0..(HELPER_QUEUE * 4) {
+        send(&mut spammer, &ScreenClientMessage::RequestKeyframe).await;
+    }
+    send(&mut spammer, &ScreenClientMessage::Ping { ts: Some(1) }).await;
+    // The other viewer's own join asks once; the spam adds nothing while that is unanswered.
+    assert_eq!(helper.recv().await, ScreenClientMessage::RequestKeyframe);
+    while !matches!(next(&mut spammer).await, tungstenite::Message::Text(t) if t.contains("pong")) {
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), helper.from_server.recv())
+            .await
+            .is_err(),
+        "coalesced: the helper hears one request"
+    );
+    let link = server.hub.lock();
+    let link = link.link.as_ref().expect("the link survives");
+    assert!(!link.broken, "never marked broken");
+    assert_eq!(link.clients.len(), 2, "no viewer was dropped");
+    drop(other.close(None));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_clipboard_reply_goes_only_to_the_controller_that_asked() {
+    let server = serve(Some(true)).await;
+    server.enable();
+    let mut helper = FakeHelper::listen(&server.socket_path());
+    let token = server.session(&["terminal:operate"]);
+    let mut first = open(&server, "", Some(&token)).await.unwrap();
+    assert_eq!(helper.recv().await, ScreenClientMessage::ReleaseAll);
+    assert!(expect_start(&mut first).await);
+    send(&mut first, &ScreenClientMessage::GetClipboard).await;
+    assert_eq!(helper.recv().await, ScreenClientMessage::GetClipboard);
+
+    // The second takes the lease before the helper answers the first.
+    let mut second = open(&server, "", Some(&token)).await.unwrap();
+    assert_eq!(helper.recv().await, ScreenClientMessage::ReleaseAll);
+    assert!(granted(&next_json(&mut second).await));
+    assert!(!granted(&next_json(&mut first).await));
+    helper.send(json_frame(&ScreenServerMessage::Clipboard {
+        text: "first's secret".into(),
+    }));
+    // The second's own request is answered; the stale reply went to no one.
+    send(&mut second, &ScreenClientMessage::GetClipboard).await;
+    helper.recv().await; // the late joiner's keyframe request
+    assert_eq!(helper.recv().await, ScreenClientMessage::GetClipboard);
+    helper.send(json_frame(&ScreenServerMessage::Clipboard {
+        text: "second's".into(),
+    }));
+    helper.send(video_frame(ScreenTag::KeyFrame, b"k"));
+    let mut seen = Vec::new();
+    loop {
+        match next(&mut second).await {
+            tungstenite::Message::Binary(bytes) if bytes.as_ref() == b"\x02k" => break,
+            tungstenite::Message::Text(text) => {
+                seen.push(serde_json::from_str::<ScreenServerMessage>(text.as_str()).unwrap());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        seen.iter()
+            .filter(|m| matches!(m, ScreenServerMessage::Clipboard { .. }))
+            .collect::<Vec<_>>(),
+        vec![&ScreenServerMessage::Clipboard {
+            text: "second's".into()
+        }],
+        "only its own reply: {seen:?}"
+    );
+    loop {
+        match next(&mut first).await {
+            tungstenite::Message::Binary(bytes) if bytes.as_ref() == b"\x02k" => break,
+            tungstenite::Message::Text(text) => assert!(
+                !text.contains("clipboard"),
+                "the first never sees clipboard text: {text}"
+            ),
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn turning_the_screen_view_off_closes_live_viewers() {
+    let server = serve(Some(true)).await;
+    server.enable();
+    let mut helper = FakeHelper::listen(&server.socket_path());
+    let token = server.session(&["terminal:operate"]);
+    let mut socket = open(&server, "", Some(&token)).await.unwrap();
+    assert_eq!(helper.recv().await, ScreenClientMessage::ReleaseAll);
+    expect_start(&mut socket).await;
+    screen_config::save(&server.config_path(), &ScreenConfig::default()).unwrap();
+    let started = Instant::now();
+    loop {
+        match next(&mut socket).await {
+            tungstenite::Message::Close(Some(frame)) => {
+                assert_eq!(u16::from(frame.code), CLOSE_SCREEN_DISABLED);
+                break;
+            }
+            tungstenite::Message::Close(None) => panic!("closed without a code"),
+            _ => {}
+        }
+    }
+    assert!(
+        started.elapsed() < CONFIG_POLL * 3,
+        "promptly: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        helper.recv().await,
+        ScreenClientMessage::ReleaseAll,
+        "the helper releases input before the hang-up"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), helper.from_server.recv())
+            .await
+            .expect("the helper sees the hang-up")
+            .is_none(),
+        "the helper link closes"
+    );
+    assert!(server.hub.lock().link.is_none(), "no link stays");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn two_first_viewers_share_one_helper_connection() {
+    let server = serve(Some(true)).await;
+    server.enable();
+    let listener = UnixListener::bind(server.socket_path()).unwrap();
+    let accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = accepts.clone();
+    tokio::spawn(async move {
+        let mut streams = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            streams.push(stream);
+        }
+    });
+    let (a, b) = tokio::join!(
+        server.hub.join(false, server.socket_path()),
+        server.hub.join(false, server.socket_path()),
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        accepts.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "one dial"
+    );
+    let state = server.hub.lock();
+    assert_eq!(state.link.as_ref().map(|l| l.clients.len()), Some(2));
+    drop(state);
+    drop((a, b));
 }

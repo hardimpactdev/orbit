@@ -13,7 +13,13 @@ protocol VideoSink: AnyObject {
 ///
 /// Everything runs on `queue`, which is also the SCStream's sample queue. Each configuration
 /// has an epoch and its own encoder. After a (re)configuration the sink gets `config`, then
-/// the `avcC` record, then an IDR; frames of an older epoch or size are dropped.
+/// the `avcC` record, then an IDR; frames of an older epoch or size are dropped. Every IDR,
+/// also one forced by `request_keyframe`, comes right after its `avcC`, so a client that lost
+/// the first one can still decode it.
+///
+/// Capture updates run one at a time. A `configure` that arrives during one waits and only the
+/// newest is applied, so the stream never ends at a size the encoder does not have. If an update
+/// fails, the encoder follows the size the stream still has.
 final class VideoPipeline: @unchecked Sendable {
     static let minForcedKeyFrameGapNanos: UInt64 = 250_000_000
     static let maxCaptureRestarts = 3
@@ -34,13 +40,14 @@ final class VideoPipeline: @unchecked Sendable {
     private var captureGeneration = 0
     private var captureRunning = false
     private var captureRestarts = 0
+    /// The size and rate the running stream was last set to.
+    private var captureApplied: (width: Int, height: Int, fps: Int)?
+    private var captureUpdating = false
     /// The newest complete frame, re-encoded on a keyframe request when the screen is idle.
     private var latest: CVPixelBuffer?
     private var lastPTS = CMTime.invalid
     private var forceKeyFrame = false
     private var awaitingKeyFrame = true
-    private var needAvcC = true
-    private var lastAvcC: Data?
     private var lastForcedKeyFrame: UInt64?
     private var keyFrameDeferred = false
     private var encodeFailures = 0
@@ -93,6 +100,8 @@ final class VideoPipeline: @unchecked Sendable {
         active = false
         captureGeneration += 1
         captureRunning = false
+        captureUpdating = false
+        captureApplied = nil
         if let capture {
             Task { await capture.stop() }
         }
@@ -117,13 +126,15 @@ final class VideoPipeline: @unchecked Sendable {
         )
     }
 
-    private func applyConfiguration() {
+    /// A new epoch and encoder at the requested size, or at `size` when the stream is stuck at
+    /// another one.
+    private func applyConfiguration(size forced: (width: Int, height: Int)? = nil) {
         guard let display = MainDisplay.current() else {
             sink?.pipelineSend(.error(code: "no_display", message: "no main display"))
             return
         }
         self.display = display
-        let size = request.encodedSize(for: display)
+        let size = forced ?? request.encodedSize(for: display)
         if size.width != encodedWidth || size.height != encodedHeight {
             latest = nil
         }
@@ -151,7 +162,6 @@ final class VideoPipeline: @unchecked Sendable {
         }
         forceKeyFrame = true
         awaitingKeyFrame = true
-        needAvcC = true
         if let config = currentConfig {
             connLog("epoch \(epochNow): \(encodedWidth)x\(encodedHeight) at \(request.fps) fps")
             sink?.pipelineSend(.config(config))
@@ -164,6 +174,8 @@ final class VideoPipeline: @unchecked Sendable {
     private func startCapture() {
         guard active, let display else { return }
         captureGeneration += 1
+        captureUpdating = false
+        captureApplied = nil
         let generation = captureGeneration
         let capture = ScreenCapture(
             onFrame: { [weak self] pixelBuffer in
@@ -188,10 +200,9 @@ final class VideoPipeline: @unchecked Sendable {
                         return
                     }
                     self.captureRunning = true
+                    self.captureApplied = started
                     connLog("capture started")
-                    if (self.encodedWidth, self.encodedHeight, self.request.fps) != started {
-                        self.pushCaptureConfiguration()
-                    }
+                    self.pushCaptureConfiguration()
                 }
             } catch {
                 let message = String(describing: error)
@@ -205,21 +216,38 @@ final class VideoPipeline: @unchecked Sendable {
         }
     }
 
+    /// Sets the stream to the encoder's size and rate, one update at a time. Called again when
+    /// an update ends, so the newest configuration wins.
     private func pushCaptureConfiguration() {
-        guard active, captureRunning, let capture else { return }
-        let configuration = ScreenCapture.configuration(width: encodedWidth, height: encodedHeight, fps: request.fps)
+        guard active, captureRunning, !captureUpdating, let capture else { return }
+        let target = (width: encodedWidth, height: encodedHeight, fps: request.fps)
+        if let applied = captureApplied, applied == target { return }
+        captureUpdating = true
+        let configuration = ScreenCapture.configuration(width: target.width, height: target.height, fps: target.fps)
         let generation = captureGeneration
         let queue = self.queue
         Task { [weak self] in
+            var failure: String?
             do {
                 try await capture.update(configuration)
             } catch {
-                let message = String(describing: error)
-                queue.async { [weak self] in
-                    guard let self, self.active, generation == self.captureGeneration else { return }
-                    connLog("capture reconfiguration failed: \(message)")
-                    self.sink?.pipelineSend(.error(code: "capture_failed", message: message))
+                failure = String(describing: error)
+            }
+            queue.async { [weak self] in
+                guard let self, self.active, generation == self.captureGeneration else { return }
+                self.captureUpdating = false
+                if let failure {
+                    connLog("capture reconfiguration failed: \(failure)")
+                    self.sink?.pipelineSend(.error(code: "capture_failed", message: failure))
+                    // The stream keeps its old size: encode at that size, or every frame is dropped.
+                    if let applied = self.captureApplied,
+                       (applied.width, applied.height) != (self.encodedWidth, self.encodedHeight) {
+                        self.applyConfiguration(size: (applied.width, applied.height))
+                    }
+                    return
                 }
+                self.captureApplied = target
+                self.pushCaptureConfiguration()
             }
         }
     }
@@ -286,12 +314,10 @@ final class VideoPipeline: @unchecked Sendable {
                     forceKeyFrame = true
                     return
                 }
-                if needAvcC || record != lastAvcC {
-                    guard let avcFrame = Framing.frame(.avcConfig, payload: record) else { return }
-                    sink?.pipelineSend(.avcConfig, frame: avcFrame)
-                    lastAvcC = record
-                    needAvcC = false
-                }
+                // Every IDR carries its avcC first: a client or relay that dropped the last one
+                // (backpressure, a late join, a decoder reset) can always decode a recovery IDR.
+                guard let avcFrame = Framing.frame(.avcConfig, payload: record) else { return }
+                sink?.pipelineSend(.avcConfig, frame: avcFrame)
                 awaitingKeyFrame = false
                 sink?.pipelineSend(.keyFrame, frame: frame.frame)
             } else {

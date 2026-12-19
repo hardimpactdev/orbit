@@ -7,11 +7,14 @@
 //!
 //! Pointer moves are coalesced: the sender keeps only the newest `move` in one slot, so hover
 //! traffic never queues behind clicks and keys, and a click is never sent before a move that
-//! happened earlier. Every other message keeps its order.
+//! happened earlier. Every other message keeps its order. A command other than a move, a ping
+//! or a keyframe request that does not fit the queue tears the socket down at once: it may be a
+//! key or button release, and the server releases everything when the socket goes.
 //!
-//! When the caller names the environment it expects, the server's descriptor
-//! (`/.well-known/t3/environment`) must name it before the bearer is sent, so a VM that went
-//! away and whose address now answers for another server never sees the token.
+//! Every status probe and every handshake, reconnects included, needs the environment id the
+//! app already trusts for this server. The server's descriptor (`/.well-known/t3/environment`)
+//! must name it before the bearer is sent, so a VM that went away and whose address now answers
+//! for another server never sees the token. Without an expected id nothing is sent.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -93,6 +96,8 @@ pub enum ScreenClientError {
     EnvironmentMismatch { expected: String, actual: String },
     #[error("could not confirm the server is environment {expected}")]
     EnvironmentUnverified { expected: String },
+    #[error("no trusted environment id for this server yet")]
+    NoExpectedEnvironment,
     #[error("timed out")]
     Timeout,
     #[error("server answered HTTP {0}")]
@@ -190,6 +195,8 @@ struct Outbox {
     closed: AtomicBool,
     /// Wakes the writer to close the socket.
     close: Notify,
+    /// Tears the socket down without flushing: a command that may not be lost did not fit.
+    abort: Notify,
 }
 
 impl ScreenCommandSender {
@@ -213,12 +220,32 @@ impl ScreenCommandSender {
             self.shared.move_ready.notify_one();
             return Ok(());
         }
+        let lossy = matches!(
+            item.message,
+            ScreenClientMessage::Ping { .. } | ScreenClientMessage::RequestKeyframe
+        );
         // The move before this command goes into the queue ahead of it, so the Mac sees the
         // pointer arrive before the click; only moves after the last command stay coalesced.
-        if let Some(pending) = slot.take() {
-            self.tx.try_send(pending).map_err(send_error)?;
+        let queued = match slot.take() {
+            Some(pending) => self
+                .tx
+                .try_send(pending)
+                .and_then(|()| self.tx.try_send(item)),
+            None => self.tx.try_send(item),
         }
-        self.tx.try_send(item).map_err(send_error)
+        .map_err(send_error);
+        if queued == Err(ScreenSendError::Full) && !lossy {
+            // It may be a key or button release: hang up so the server releases everything.
+            self.abort();
+        }
+        queued
+    }
+
+    /// Drops the socket at once, without flushing what is queued. The server then releases
+    /// every key and button this session held.
+    pub fn abort(&self) {
+        self.shared.closed.store(true, Ordering::Release);
+        self.shared.abort.notify_one();
     }
 
     /// Closes the socket after the commands already queued.
@@ -379,23 +406,27 @@ pub fn screen_ws_url(http_base_url: &Url) -> Result<Url, ScreenClientError> {
     Ok(url)
 }
 
-/// `GET /api/screen/status` with `bearer_token`, within [`SCREEN_STATUS_TIMEOUT`].
+/// `GET /api/screen/status` with `bearer_token`, within [`SCREEN_STATUS_TIMEOUT`], once the
+/// server names `expected_environment`.
 ///
 /// # Errors
-/// A [`ScreenClientError`] for a refused credential, an HTTP error, a timeout or a body that
-/// is not a status.
+/// A [`ScreenClientError`] for a missing or unconfirmed environment, a refused credential, an
+/// HTTP error, a timeout or a body that is not a status.
 pub async fn fetch_screen_status(
     http: &reqwest::Client,
     http_base_url: &Url,
     bearer_token: &str,
+    expected_environment: &str,
 ) -> Result<ScreenStatusResponse, ScreenClientError> {
     if bearer_token.trim().is_empty() {
         return Err(ScreenClientError::NoBearer);
     }
+    let expected = required_environment(Some(expected_environment))?;
     let url = http_base_url
         .join("api/screen/status")
         .map_err(|err| ScreenClientError::InvalidUrl(err.to_string()))?;
     let request = async {
+        verify_environment(http_base_url, expected).await?;
         let response = http
             .get(url)
             .bearer_auth(bearer_token)
@@ -427,6 +458,15 @@ async fn verify_environment(http_base_url: &Url, expected: &str) -> Result<(), S
     check_environment(expected, &discovery.environment_id)
 }
 
+/// The expected environment id, or [`ScreenClientError::NoExpectedEnvironment`] when there is
+/// none: no bearer goes to a server whose identity nothing vouches for.
+fn required_environment(expected: Option<&str>) -> Result<&str, ScreenClientError> {
+    expected
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or(ScreenClientError::NoExpectedEnvironment)
+}
+
 fn check_environment(expected: &str, actual: &str) -> Result<(), ScreenClientError> {
     if expected == actual {
         Ok(())
@@ -439,26 +479,25 @@ fn check_environment(expected: &str, actual: &str) -> Result<(), ScreenClientErr
 }
 
 /// Opens `GET /api/screen/ws` with `bearer_token` and starts its reader and writer on the
-/// current Tokio runtime. With `expected_environment`, the server must name that environment
-/// first. Call it inside a Tokio runtime; [`Connection::connect_screen`] works from anywhere.
+/// current Tokio runtime. The server must name `expected_environment` first. Call it inside a
+/// Tokio runtime; [`Connection::connect_screen`] works from anywhere.
 ///
 /// # Errors
 /// A [`ScreenClientError`] when the environment check, the URL or the handshake fails.
 pub async fn connect_screen(
     http_base_url: &Url,
     bearer_token: &str,
-    expected_environment: Option<&str>,
+    expected_environment: &str,
 ) -> Result<ScreenSession, ScreenClientError> {
     if bearer_token.trim().is_empty() {
         return Err(ScreenClientError::NoBearer);
     }
+    let expected = required_environment(Some(expected_environment))?;
     let ws_url = screen_ws_url(http_base_url)?;
     let auth = reqwest::header::HeaderValue::from_str(&format!("Bearer {bearer_token}"))
         .map_err(|_| ScreenClientError::Unauthorized)?;
     let handshake = async {
-        if let Some(expected) = expected_environment {
-            verify_environment(http_base_url, expected).await?;
-        }
+        verify_environment(http_base_url, expected).await?;
         let request = yawc::HttpRequestBuilder::new().header(reqwest::header::AUTHORIZATION, auth);
         let options = yawc::Options::default()
             .with_max_payload_read(MAX_SCREEN_FRAME_BYTES)
@@ -556,6 +595,9 @@ fn spawn_session(ws: yawc::TcpWebSocket) -> ScreenSession {
                         break ScreenCloseReason::local(format!("send failed: {err}"));
                     }
                 }
+                () = shared.abort.notified() => {
+                    break ScreenCloseReason::local("a screen command could not be queued");
+                }
                 _ = ping.tick() => {
                     if last_inbound.elapsed() >= IDLE_TIMEOUT {
                         break ScreenCloseReason::local("the screen socket went quiet");
@@ -606,6 +648,12 @@ impl Connection {
         &self.http_base_url
     }
 
+    /// Whether `other` is a handle to this same connection, not just one to the same URL.
+    #[must_use]
+    pub fn is_same_connection(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.bearer, &other.bearer)
+    }
+
     /// Runs `fut` on this connection's runtime unless the caller is already on one.
     async fn on_runtime<T: Send + 'static>(
         &self,
@@ -621,34 +669,31 @@ impl Connection {
         }
     }
 
-    /// The environment id the server names in its descriptor (`/.well-known/t3/environment`),
-    /// read without credentials, or `None` when it does not answer in time. Safe to await from
-    /// GPUI.
-    pub async fn server_environment_id(&self) -> Option<String> {
-        let base = self.http_base_url.clone();
-        self.on_runtime(async move {
-            let discovery = tokio::time::timeout(
-                CONNECT_TIMEOUT,
-                crate::driver::fetch_environment_discovery(&base),
-            )
-            .await
-            .map_err(|_| ScreenClientError::Timeout)?;
-            Ok(discovery.map(|d| d.environment_id))
-        })
-        .await
-        .ok()
-        .flatten()
+    /// `expected_environment`, else the one this connection was started for: the id the
+    /// screen calls require.
+    fn screen_environment(&self, expected_environment: Option<String>) -> Option<String> {
+        expected_environment
+            .filter(|id| !id.trim().is_empty())
+            .or_else(|| self.expected_environment())
     }
 
-    /// [`fetch_screen_status`] on this connection's server. Safe to await from GPUI.
+    /// [`fetch_screen_status`] on this connection's server, checking `expected_environment`
+    /// (or, when `None`, the environment this connection was started for). Safe to await from
+    /// GPUI.
     ///
     /// # Errors
-    /// See [`fetch_screen_status`].
-    pub async fn fetch_screen_status(&self) -> Result<ScreenStatusResponse, ScreenClientError> {
+    /// See [`fetch_screen_status`]; [`ScreenClientError::NoExpectedEnvironment`] without an id.
+    pub async fn fetch_screen_status(
+        &self,
+        expected_environment: Option<String>,
+    ) -> Result<ScreenStatusResponse, ScreenClientError> {
+        let expected = self
+            .screen_environment(expected_environment)
+            .ok_or(ScreenClientError::NoExpectedEnvironment)?;
         let token = self.current_bearer().ok_or(ScreenClientError::NoBearer)?;
         let http = self.http.clone();
         let base = self.http_base_url.clone();
-        self.on_runtime(async move { fetch_screen_status(&http, &base, &token).await })
+        self.on_runtime(async move { fetch_screen_status(&http, &base, &token, &expected).await })
             .await
     }
 
@@ -657,15 +702,17 @@ impl Connection {
     /// the socket runs on this connection's runtime.
     ///
     /// # Errors
-    /// See [`connect_screen`].
+    /// See [`connect_screen`]; [`ScreenClientError::NoExpectedEnvironment`] without an id.
     pub async fn connect_screen(
         &self,
         expected_environment: Option<String>,
     ) -> Result<ScreenSession, ScreenClientError> {
+        let expected = self
+            .screen_environment(expected_environment)
+            .ok_or(ScreenClientError::NoExpectedEnvironment)?;
         let token = self.current_bearer().ok_or(ScreenClientError::NoBearer)?;
         let base = self.http_base_url.clone();
-        let expected = expected_environment.or_else(|| self.expected_environment());
-        self.on_runtime(async move { connect_screen(&base, &token, expected.as_deref()).await })
+        self.on_runtime(async move { connect_screen(&base, &token, &expected).await })
             .await
     }
 }
@@ -692,6 +739,37 @@ mod tests {
             dy: None,
             precise: None,
             mods: 0,
+        }
+    }
+
+    /// Answers `/.well-known/t3/environment` with `env` until a request for another path
+    /// arrives, and returns that connection. `seen` gets every request line.
+    async fn accept_after_discovery(
+        listener: &TcpListener,
+        env: &str,
+        seen: &mut Vec<String>,
+    ) -> tokio::net::TcpStream {
+        loop {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut head = [0u8; 256];
+            let n = tcp.peek(&mut head).await.unwrap();
+            let line = String::from_utf8_lossy(&head[..n])
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_owned();
+            seen.push(line.clone());
+            if !line.contains("/.well-known/t3/environment") {
+                return tcp;
+            }
+            let mut request = vec![0u8; 4096];
+            let _ = tcp.read(&mut request).await.unwrap();
+            let body = format!(r#"{{"environmentId":"{env}"}}"#);
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            tcp.write_all(reply.as_bytes()).await.unwrap();
         }
     }
 
@@ -760,6 +838,84 @@ mod tests {
             "the earlier click goes first, got {first:?}"
         );
         assert_eq!(x_of(&reader.next().await.unwrap()), 0.9, "then the move");
+    }
+
+    #[tokio::test]
+    async fn a_critical_command_that_does_not_fit_tears_the_socket_down() {
+        let (sender, _reader) = command_channel();
+        for _ in 0..COMMAND_CAPACITY {
+            sender.send(ScreenClientMessage::ClaimControl).unwrap();
+        }
+        assert_eq!(
+            sender.send(ScreenClientMessage::RequestKeyframe),
+            Err(ScreenSendError::Full)
+        );
+        assert!(!sender.is_closed(), "a lost keyframe request is harmless");
+        assert_eq!(
+            sender.send(ScreenClientMessage::ReleaseAll),
+            Err(ScreenSendError::Full)
+        );
+        assert!(sender.is_closed(), "a lost release closes the session");
+        tokio::time::timeout(Duration::from_millis(100), sender.shared.abort.notified())
+            .await
+            .expect("the socket task is told to hang up at once");
+    }
+
+    #[tokio::test]
+    async fn sends_no_bearer_without_a_trusted_environment() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let http = reqwest::Client::new();
+        assert_eq!(
+            fetch_screen_status(&http, &base, "tok", " ").await,
+            Err(ScreenClientError::NoExpectedEnvironment)
+        );
+        assert_eq!(
+            connect_screen(&base, "tok", "").await.err(),
+            Some(ScreenClientError::NoExpectedEnvironment)
+        );
+        let (connection, _events) = Connection::start(
+            crate::ServerConfig {
+                // Its driver dials too; keep it off the listener below.
+                http_base_url: Url::parse("http://127.0.0.1:9/").unwrap(),
+                credential: crate::Credential::Bearer("tok".to_owned()),
+            },
+            &tokio::runtime::Handle::current(),
+        );
+        assert_eq!(
+            connection.fetch_screen_status(None).await,
+            Err(ScreenClientError::NoExpectedEnvironment),
+            "a connection without an expected environment probes nothing"
+        );
+        assert_eq!(
+            connection.connect_screen(None).await.err(),
+            Some(ScreenClientError::NoExpectedEnvironment)
+        );
+
+        // Another environment answers: the descriptor is all it gets.
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            let _ = tokio::time::timeout(
+                Duration::from_millis(1500),
+                accept_after_discovery(&listener, "env-b", &mut seen),
+            )
+            .await;
+            seen
+        });
+        assert!(matches!(
+            fetch_screen_status(&http, &base, "tok", "env-a").await,
+            Err(ScreenClientError::EnvironmentMismatch { .. })
+        ));
+        assert!(matches!(
+            connect_screen(&base, "tok", "env-a").await.err(),
+            Some(ScreenClientError::EnvironmentMismatch { .. })
+        ));
+        let seen = server.await.unwrap();
+        assert!(
+            seen.iter()
+                .all(|line| line.contains("/.well-known/t3/environment")),
+            "nothing but the descriptor was asked for: {seen:?}"
+        );
     }
 
     #[test]
@@ -840,7 +996,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut tcp = accept_after_discovery(&listener, "env-a", &mut Vec::new()).await;
             let mut buf = vec![0u8; 4096];
             let n = tcp.read(&mut buf).await.unwrap();
             let request = String::from_utf8_lossy(&buf[..n]).to_lowercase();
@@ -854,7 +1010,7 @@ mod tests {
             request
         });
         let base = Url::parse(&format!("http://{addr}/")).unwrap();
-        let status = fetch_screen_status(&reqwest::Client::new(), &base, "tok-1")
+        let status = fetch_screen_status(&reqwest::Client::new(), &base, "tok-1", "env-a")
             .await
             .unwrap();
         assert!(status.is_usable(), "available and enabled");
@@ -880,7 +1036,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (seen_tx, mut seen_rx) = mpsc::unbounded_channel::<String>();
         let server = tokio::spawn(async move {
-            let (tcp, _) = listener.accept().await.unwrap();
+            let tcp = accept_after_discovery(&listener, "env-a", &mut Vec::new()).await;
             let mut auth = None;
             let mut ws =
                 tokio_tungstenite::accept_hdr_async(tcp, |req: &Request, res: Response| {
@@ -923,7 +1079,7 @@ mod tests {
         });
 
         let base = Url::parse(&format!("http://{addr}/")).unwrap();
-        let mut session = connect_screen(&base, "tok-2", None).await.unwrap();
+        let mut session = connect_screen(&base, "tok-2", "env-a").await.unwrap();
         let first = session.events.recv().await.unwrap();
         assert!(
             matches!(
@@ -972,5 +1128,40 @@ mod tests {
             session.commands.is_closed(),
             "the sender sees the socket is gone"
         );
+    }
+
+    #[tokio::test]
+    async fn abort_drops_the_socket_at_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let tcp = accept_after_discovery(&listener, "env-a", &mut Vec::new()).await;
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            // The socket ends without the commands queued before the abort.
+            let mut texts = Vec::new();
+            while let Some(Ok(message)) = ws.next().await {
+                if let Message::Text(text) = message {
+                    texts.push(text.to_string());
+                }
+            }
+            texts
+        });
+        let base = Url::parse(&format!("http://{addr}/")).unwrap();
+        let mut session = connect_screen(&base, "tok", "env-a").await.unwrap();
+        session.commands.abort();
+        let closed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(ScreenClientEvent::Closed(reason)) = session.events.recv().await {
+                    break reason;
+                }
+            }
+        })
+        .await
+        .expect("the session ends promptly");
+        assert!(closed.reason.contains("could not be queued"), "{closed:?}");
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .expect("the server sees the socket go")
+            .unwrap();
     }
 }
