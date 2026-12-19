@@ -900,20 +900,10 @@ impl ConnApp {
         !self.is_scratch_project(project_id, root)
     }
 
-    /// `tab`, normalized (`RightPanelTab::Api` → `Addon("api-addon")`, `RightPanelTab::Mcp` →
-    /// `Addon("mcp-addon")`, `RightPanelTab::LinkedItems` → `Addon("linked-items-addon")`), or
-    /// Tasks when the shown thread has no project and `tab` is an add-on that needs one.
+    /// `tab`, normalized (`Addon("tasks-addon")` → Tasks, `Addon("pull-request-addon")` →
+    /// Pull requests), or Tasks when the shown thread has no project and `tab` is an add-on that needs one.
     pub(super) fn tab_for_shown_thread(&self, tab: RightPanelTab) -> RightPanelTab {
         let tab = match tab {
-            RightPanelTab::Api => {
-                RightPanelTab::Addon(crate::panels::addons::API_CLIENT_ADDON_ID.to_owned())
-            }
-            RightPanelTab::Mcp => {
-                RightPanelTab::Addon(crate::panels::addons::MCP_ADDON_ID.to_owned())
-            }
-            RightPanelTab::LinkedItems => {
-                RightPanelTab::Addon(crate::panels::addons::LINKED_ITEMS_ADDON_ID.to_owned())
-            }
             RightPanelTab::Addon(id) if id == crate::panels::addons::TASKS_ADDON_ID => {
                 RightPanelTab::Tasks
             }
@@ -1169,28 +1159,27 @@ impl ConnApp {
     }
 }
 
-/// Resolves a menu letter to the surface it opens; `R` opens `api-addon`, `I` opens `mcp-addon`,
-/// and `L` opens `linked-items-addon`.
+/// Resolves a menu letter to the surface it opens. The catalog add-on letters come first: `R`
+/// opens the API add-on, `I` the MCP add-on and `L` the Linked items add-on, and each resolves
+/// to nothing when its add-on is not installed or the profile hides it. Any other letter opens
+/// the built-in surface with that shortcut.
 #[must_use]
 pub(crate) fn resolve_menu_shortcut_tab(
     key: &str,
     addons: &[crate::panels::addons::PanelAddon],
 ) -> Option<RightPanelTab> {
-    let tab = RightPanelTab::from_menu_shortcut(key)?;
-    if crate::panels::tab_hidden_by_profile(&tab, addons) {
-        return None;
-    }
-    if tab == RightPanelTab::Api {
-        return crate::panels::api_client_addon(addons)
-            .map(|addon| RightPanelTab::Addon(addon.manifest.id.clone()));
-    }
-    if tab == RightPanelTab::Mcp {
-        return crate::panels::mcp_client_addon(addons)
-            .map(|addon| RightPanelTab::Addon(addon.manifest.id.clone()));
-    }
-    if tab == RightPanelTab::LinkedItems {
-        return crate::panels::linked_items_addon(addons)
-            .map(|addon| RightPanelTab::Addon(addon.manifest.id.clone()));
-    }
-    Some(tab)
+    let catalog_addon = if key.eq_ignore_ascii_case("r") {
+        Some(crate::panels::api_client_addon(addons))
+    } else if key.eq_ignore_ascii_case("i") {
+        Some(crate::panels::mcp_client_addon(addons))
+    } else if key.eq_ignore_ascii_case("l") {
+        Some(crate::panels::linked_items_addon(addons))
+    } else {
+        None
+    };
+    let tab = match catalog_addon {
+        Some(addon) => RightPanelTab::Addon(addon?.manifest.id.clone()),
+        None => RightPanelTab::from_menu_shortcut(key)?,
+    };
+    (!crate::panels::tab_hidden_by_profile(&tab, addons)).then_some(tab)
 }

@@ -1472,10 +1472,13 @@ fn lazy_right_panels_start_unmounted_and_mount_individually_on_tab_open(cx: &mut
         );
     });
 
-    // Opening the legacy API tab normalizes to `api-addon` without mounting other optional panels.
+    // Opening a saved legacy `api` tab opens to `api-addon` without mounting other optional panels.
     cx.update(|cx| {
         app.update(cx, |app, cx| {
-            app.select_right_panel_tab(RightPanelTab::Api, cx);
+            app.select_right_panel_tab(
+                RightPanelTab::from_serialized_str("api").expect("legacy tab decodes"),
+                cx,
+            );
         })
     });
     render_frames(cx, window);
@@ -1527,12 +1530,15 @@ fn lazy_right_panels_start_unmounted_and_mount_individually_on_tab_open(cx: &mut
         );
     });
 
-    // Opening the legacy MCP tab normalizes to `mcp-addon` without mounting Database.
+    // Opening a saved legacy `mcp` tab opens to `mcp-addon` without mounting Database.
     #[cfg(feature = "panel-mcp")]
     {
         cx.update(|cx| {
             app.update(cx, |app, cx| {
-                app.select_right_panel_tab(RightPanelTab::Mcp, cx);
+                app.select_right_panel_tab(
+                    RightPanelTab::from_serialized_str("mcp").expect("legacy tab decodes"),
+                    cx,
+                );
             })
         });
         render_frames(cx, window);
@@ -1551,11 +1557,14 @@ fn lazy_right_panels_start_unmounted_and_mount_individually_on_tab_open(cx: &mut
         });
     }
 
-    // Opening the legacy Linked items tab normalizes to `linked-items-addon`.
+    // Opening a saved legacy `linked-items` tab opens to `linked-items-addon`.
     {
         cx.update(|cx| {
             app.update(cx, |app, cx| {
-                app.select_right_panel_tab(RightPanelTab::LinkedItems, cx);
+                app.select_right_panel_tab(
+                    RightPanelTab::from_serialized_str("linked-items").expect("legacy tab decodes"),
+                    cx,
+                );
             })
         });
         render_frames(cx, window);
