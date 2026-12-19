@@ -352,7 +352,7 @@ pub(crate) fn create(
     checked(host, &clone).map_err(|e| rollback(failed("clone", e)))?;
     phases["clone"] = done(started.elapsed());
     let started = Instant::now();
-    // A task VM's display matches the Conn screen view's default size, so the streamed desktop needs no scaling.
+    // A task VM's display matches the Commander screen view's default size, so the streamed desktop needs no scaling.
     let configure = VmpalCommand::Configure {
         name: name.clone(),
         host_port,

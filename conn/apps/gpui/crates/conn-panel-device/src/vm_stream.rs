@@ -324,7 +324,7 @@ impl VmHello {
         }
         (!missing.is_empty()).then(|| {
             format!(
-                "Grant ConnScreen {} in the VM's System Settings › Privacy & Security.",
+                "Grant Agent Station Screen {} in the VM's System Settings › Privacy & Security.",
                 missing.join(" and ")
             )
         })
@@ -803,7 +803,7 @@ fn is_named_key(key: &str) -> bool {
         .is_some_and(|n| (1..=20).contains(&n))
 }
 
-/// `Cmd` shortcuts forwarded while Capture shortcuts is off. Conn keeps the rest, including
+/// `Cmd` shortcuts forwarded while Capture shortcuts is off. Commander keeps the rest, including
 /// `Cmd+Q/W/K/N/T`.
 const SAFE_COMMAND_KEYS: &[&str] = &["c", "v", "x", "a", "z", "s", "f", "r", "p", "l"];
 /// Named keys forwarded with `Cmd` while Capture shortcuts is off (text navigation).
@@ -812,7 +812,7 @@ const SAFE_COMMAND_NAMED: &[&str] = &["left", "right", "up", "down", "backspace"
 /// Where a key press goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum KeyRoute {
-    /// Conn keeps it.
+    /// Commander keeps it.
     Host,
     /// Typed text, independent of the VM's keyboard layout.
     Text(String),
@@ -931,12 +931,12 @@ mod tests {
         assert_eq!(
             route_key_down(&ks("cmd-q"), false),
             KeyRoute::Host,
-            "Conn keeps Cmd+Q"
+            "Commander keeps Cmd+Q"
         );
         assert_eq!(
             route_key_down(&ks("cmd-w"), false),
             KeyRoute::Host,
-            "Conn keeps Cmd+W"
+            "Commander keeps Cmd+W"
         );
         assert_eq!(
             route_key_down(&ks("cmd-w"), true),

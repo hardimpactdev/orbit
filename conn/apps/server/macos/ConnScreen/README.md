@@ -1,9 +1,9 @@
 # ConnScreen
 
-ConnScreen is the macOS screen helper of Conn Server. It captures the Mac's main display,
-encodes it as H.264 and serves it on a Unix socket. It also injects keyboard and mouse input
-and reads and writes the clipboard. `conn-server` connects to the socket and relays the stream
-to Conn clients on `GET /api/screen/ws`.
+ConnScreen, shown as Agent Station Screen, is the macOS screen helper of Agent Station. It
+captures the Mac's main display, encodes it as H.264 and serves it on a Unix socket. It also
+injects keyboard and mouse input and reads and writes the clipboard. `conn-server` connects to
+the socket and relays the stream to Commander on `GET /api/screen/ws`.
 
 Status: proof of concept. It builds on macOS 27.2 with Swift 6.4. It was tested end to end
 through `GET /api/screen/ws` in a VMPal clone, ad-hoc signed, with launchd activation and with

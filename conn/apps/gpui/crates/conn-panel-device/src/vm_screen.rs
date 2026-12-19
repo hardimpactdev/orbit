@@ -16,7 +16,7 @@
 //! Printable characters go as text, composed by macOS: the viewport is a text input
 //! ([`EntityInputHandler`]), so dead keys (`Option+E`, then `E`), input methods and the
 //! emoji picker send the finished text, as `insertText` delivers it. Named keys and shortcuts
-//! go as keys with the full modifier set. With Capture shortcuts off, Conn keeps its own
+//! go as keys with the full modifier set. With Capture shortcuts off, Commander keeps its own
 //! `Cmd` shortcuts; with it on, a keystroke interceptor sends every shortcut to the VM until
 //! `Ctrl+Opt` or blur. The
 //! clipboard moves only when asked: Paste (or `Cmd+V`) sends the host text and waits for
