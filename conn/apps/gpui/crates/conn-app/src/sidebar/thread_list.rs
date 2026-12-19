@@ -207,6 +207,7 @@ pub(crate) fn render_thread_sidebar(
     renaming_thread_id: Option<&str>,
     rename_input: &Entity<InputState>,
     filter_menu_open: bool,
+    icon_editor: Option<&crate::sidebar::project_icon_editor::ProjectIconEditor>,
     hover: &ThreadHoverView<'_>,
     tree: &mut SidebarTree,
     turning: &TurningSlots,
@@ -440,8 +441,16 @@ pub(crate) fn render_thread_sidebar(
         .w_full()
         .flex_shrink_0()
         .p(px(SIDEBAR_CONTENT_INSET_PX))
+        .relative()
         .child(search_box)
-        .child(header_actions);
+        .child(header_actions)
+        .when_some(icon_editor, |row, editor| {
+            row.child(
+                crate::sidebar::project_icon_editor::render_project_icon_editor(
+                    editor, tokens, geometry, cx,
+                ),
+            )
+        });
 
     // Flat list of threads, scoped to `active_workspace` (either an Orbit workspace or a
     // direct project filter) and live sidebar search when set.
@@ -1019,6 +1028,7 @@ fn render_project_filter_menu(
     });
     for (idx, (project_id, title, project)) in local.chain(orbit).enumerate() {
         let is_active = active_workspace == Some(project_id.as_str());
+        let project_id_for_icon = project_id.clone();
         menu = menu.child(
             div()
                 .id(("sidebar-filter-project", idx))
@@ -1051,7 +1061,30 @@ fn render_project_filter_menu(
                     }
                     _ => icons::concept("superhero/folder.svg", 14.0, muted).into_any_element(),
                 })
-                .child(div().flex_1().min_w_0().truncate().child(title))
+                .child(div().flex_1().min_w_0().truncate().child(title.clone()))
+                .when_some(hub_project_id(&project), |row, hub_id| {
+                    row.child(
+                        div()
+                            .id(("sidebar-filter-project-icon", idx))
+                            .test_support()
+                            .a11y_button(
+                                format!("sidebar.filter.{project_id_for_icon}.icon"),
+                                format!("Edit icon for {title}"),
+                            )
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(18.0))
+                            .rounded(px(4.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_click(cx.listener(move |app, _, _, cx| {
+                                cx.stop_propagation();
+                                app.open_project_icon_editor(hub_id, cx);
+                            }))
+                            .child(icons::concept("superhero/edit.svg", 12.0, muted)),
+                    )
+                })
                 .child(if is_active {
                     icons::concept("superhero/check.svg", 14.0, fg).into_any_element()
                 } else {
@@ -1063,6 +1096,14 @@ fn render_project_filter_menu(
     conn_ui::overlay::deferred(menu)
         .with_priority(3)
         .into_any_element()
+}
+
+/// The Hub Project id of a filter-menu row whose icon the Hub serves and the user may edit.
+fn hub_project_id(project: &ThreadProject<'_>) -> Option<i64> {
+    match project {
+        ThreadProject::Orbit(conn_state::OrbitFiling::Hub(project)) => Some(project.id),
+        _ => None,
+    }
 }
 
 /// `MiddleTruncate`: keeps the branch prefix and its unique tail (`feat/…-fix`).

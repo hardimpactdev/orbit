@@ -298,6 +298,7 @@ pub(crate) fn orbit_fetch(targets: Vec<OrbitServerTarget>, local_node: &str) -> 
         settings: None,
         fleet: OrbitFleet::from_targets(targets, Some(local_node)),
         project_sync: None,
+        confirmed: None,
     }
 }
 

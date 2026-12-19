@@ -59,6 +59,17 @@ impl OrbitSessionStore {
         Some(dir.join("orbit-sessions.json"))
     }
 
+    /// Directory of the confirmed Project identity cache (`conn_orbit`'s
+    /// [`crate::orbit::ProjectIdentityCache`]), beside [`Self::default_path`].
+    #[must_use]
+    pub fn project_identity_cache_dir() -> Option<PathBuf> {
+        Some(
+            Self::default_path()?
+                .parent()?
+                .join("orbit-project-identity"),
+        )
+    }
+
     /// Loads the store from disk, returning empty defaults if missing or unreadable.
     #[must_use]
     pub fn load_from(path: &Path) -> Self {

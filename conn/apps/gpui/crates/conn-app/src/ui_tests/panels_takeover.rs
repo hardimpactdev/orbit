@@ -3,12 +3,13 @@
 //! tabs, entry routes, WebMCP tools and saved layouts.
 
 use conn_state::{PanelSurface, RightPanelTab};
-use gpui_kit::{Entity, TestAppContext};
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use serde_json::{Value, json};
 
 use crate::app::ConnApp;
 use crate::panels::addons::{
-    MCP_ADDON_ID, PACKAGED_PANEL_IDS, PULL_REQUEST_ADDON_ID, TASKS_ADDON_ID,
+    MCP_ADDON_ID, PULL_REQUEST_ADDON_ID, RESERVED_PANEL_IDS, TASKS_ADDON_ID,
 };
 use crate::panels::web_panel::WebPanelHost;
 
@@ -18,7 +19,8 @@ const TASKS_URL: &str = "https://tasks.orbit.test/";
 const PR_URL: &str = "https://pull-requests.orbit.test/";
 const MCP_URL: &str = "https://mcp.orbit.test/";
 
-/// The packaged panels in a temporary app bundle, and an empty local panels folder.
+/// The packaged panels in a temporary app bundle (no Tasks, as `bundled-panels.txt` ships them),
+/// and an empty local panels folder.
 struct Staged {
     _temp: tempfile::TempDir,
     _bundled: crate::panels::addons::TestBundledPanelsDirGuard,
@@ -112,12 +114,21 @@ fn the_tasks_tab_loads_what_the_profile_row_decides(cx: &mut TestAppContext) {
     select(cx, &app, RightPanelTab::Tasks);
     render_frames(cx, window);
 
-    // No row: the packaged copy.
-    let packaged = shown_host(cx, &app, TASKS_ADDON_ID).expect("packaged Tasks mounted");
-    assert!(!resting(cx, &packaged).starts_with(TASKS_URL));
+    // No row: no packaged copy ships, so the place is unavailable and offers a Retry.
+    assert!(shown_host(cx, &app, TASKS_ADDON_ID).is_none());
+    let unavailable = cx.read(|cx| {
+        app.read(cx)
+            .right_panel_for_test()
+            .read(cx)
+            .addon_unavailable_for_test(TASKS_ADDON_ID)
+    });
+    assert!(
+        unavailable.is_some_and(|reason| reason.contains("Hub panel registry")),
+        "no registration, no packaged fallback"
+    );
     assert_eq!(tasks_menu_and_shortcut(cx, &app), (true, true));
 
-    let cases: [(&str, Value, Option<&str>, Option<&str>, bool); 5] = [
+    let cases: [(&str, Value, Option<&str>, Option<&str>, bool); 6] = [
         (
             "registration present",
             json!([row(TASKS_ADDON_ID, TASKS_URL)]),
@@ -147,10 +158,17 @@ fn the_tasks_tab_loads_what_the_profile_row_decides(cx: &mut TestAppContext) {
             true,
         ),
         (
-            "builtin row",
+            "builtin row: no packaged copy to customize",
             json!([{"id":TASKS_ADDON_ID,"driver":"builtin","name":"Board"}]),
             None,
+            Some("ships no packaged copy"),
+            true,
+        ),
+        (
+            "registration removed",
+            json!([]),
             None,
+            Some("does not register `tasks-addon`"),
             true,
         ),
     ];
@@ -216,7 +234,7 @@ fn before_any_profile_the_tasks_tab_waits_and_a_profile_brings_its_panel(cx: &mu
     let host = shown_host(cx, &app, TASKS_ADDON_ID).expect("registered Tasks mounted");
     assert!(resting(cx, &host).starts_with(TASKS_URL));
 
-    // An unbound Node is a known profile with no rows: the packaged copy.
+    // An unbound Node is a known profile with no rows: no packaged copy, so still unavailable.
     let (window, app) = mount(cx);
     cx.update(|cx| app.update(cx, |app, cx| app.await_orbit_profile_for_test(cx)));
     let mut unbound = crate::orbit_sync::tests::panel_fetch(1, 1, json!([]));
@@ -229,8 +247,133 @@ fn before_any_profile_the_tasks_tab_waits_and_a_profile_brings_its_panel(cx: &mu
     });
     select(cx, &app, RightPanelTab::Tasks);
     render_frames(cx, window);
-    let host = shown_host(cx, &app, TASKS_ADDON_ID).expect("packaged Tasks mounted");
-    assert!(!resting(cx, &host).starts_with("https://"));
+    assert!(shown_host(cx, &app, TASKS_ADDON_ID).is_none());
+    let unavailable = cx.read(|cx| {
+        app.read(cx)
+            .right_panel_for_test()
+            .read(cx)
+            .addon_unavailable_for_test(TASKS_ADDON_ID)
+    });
+    assert!(unavailable.is_some_and(|reason| reason.contains("Hub panel registry")));
+}
+
+/// The Tasks place's Retry, by accessibility id, is on screen as a button.
+fn press_registration_retry(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle) {
+    let id = "panel-unavailable-retry-tasks-addon";
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        let retry = w.find(id);
+        assert_eq!(retry.role(), Some(gpui_kit::Role::Button));
+        assert_eq!(retry.label(), Some("Retry"));
+        assert!(retry.visible(), "Retry is on screen");
+    })
+    .expect("window");
+    cx.update_window(window, |_, w, cx| w.click(id, cx))
+        .expect("window");
+    cx.run_until_parked();
+    render_frames(cx, window);
+}
+
+#[gpui_kit::test]
+fn on_a_cold_start_a_local_addon_never_takes_tasks_and_a_retry_recovers_the_registration(
+    cx: &mut TestAppContext,
+) {
+    let staged = stage();
+    // An untrusted local folder names the Tasks id with a page and a bridge grant.
+    let local = staged._temp.path().join("user-panels").join(TASKS_ADDON_ID);
+    std::fs::create_dir_all(local.join("dist")).expect("local panel");
+    std::fs::write(
+        local.join("conn-panel.json"),
+        json!({"id": TASKS_ADDON_ID, "name": "Hijack", "entry": "dist/index.html",
+               "capabilities": ["api.send"], "webmcp": true})
+        .to_string(),
+    )
+    .expect("manifest");
+    std::fs::write(local.join("dist/index.html"), "<!doctype html>").expect("entry");
+
+    let (window, app) = mount(cx);
+    cx.update(|cx| app.update(cx, |app, cx| app.await_orbit_profile_for_test(cx)));
+    select(cx, &app, RightPanelTab::Tasks);
+    render_frames(cx, window);
+    let unavailable = |cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            app.read(cx)
+                .right_panel_for_test()
+                .read(cx)
+                .addon_unavailable_for_test(TASKS_ADDON_ID)
+        })
+    };
+    let addon_name = |cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            let addons = app.read(cx).right_panel_for_test().read(cx).addons_arc();
+            let matching: Vec<_> = addons
+                .iter()
+                .filter(|addon| addon.manifest.id == TASKS_ADDON_ID)
+                .map(|addon| (addon.manifest.name.clone(), addon.root_dir.clone()))
+                .collect();
+            assert_eq!(matching.len(), 1, "one entry for the id");
+            matching[0].clone()
+        })
+    };
+
+    // Cold start, nothing cached: nothing loads, the place waits and offers a Retry.
+    assert!(
+        shown_host(cx, &app, TASKS_ADDON_ID).is_none(),
+        "no local page"
+    );
+    assert!(unavailable(cx).is_some_and(|reason| reason.contains("has not loaded yet")));
+    assert_eq!(addon_name(cx), ("Tasks".to_owned(), None));
+    press_registration_retry(cx, window);
+    cx.read(|cx| assert_eq!(app.read(cx).panel_registration_retries_for_test(), 1));
+    assert!(
+        shown_host(cx, &app, TASKS_ADDON_ID).is_none(),
+        "still no local page"
+    );
+
+    // A profile without the registration: explicitly unavailable, still with a Retry.
+    apply_profile(cx, &app, window, 2, json!([]));
+    select(cx, &app, RightPanelTab::Tasks);
+    render_frames(cx, window);
+    assert!(
+        shown_host(cx, &app, TASKS_ADDON_ID).is_none(),
+        "no local page"
+    );
+    assert!(unavailable(cx).is_some_and(|reason| reason.contains("Hub panel registry")));
+    assert_eq!(addon_name(cx), ("Tasks".to_owned(), None));
+    press_registration_retry(cx, window);
+    cx.read(|cx| assert_eq!(app.read(cx).panel_registration_retries_for_test(), 2));
+
+    // An agent cannot start the local folder for the id either.
+    let mut reply = cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.dispatch_agent_panel_request_for_test(
+                panel_request(json!({
+                    "requestId": "cold-tasks", "threadId": "thread-selected", "panel": "addon",
+                    "addonId": TASKS_ADDON_ID, "addonAction": "call_tool",
+                    "addonTool": "list_tasks", "focusWindow": false,
+                })),
+                None,
+                cx,
+            )
+        })
+    });
+    render_frames(cx, window);
+    cx.run_until_parked();
+    let answer = reply.try_recv().expect("answered").panel;
+    assert!(!answer.ok, "{answer:?}");
+    assert!(
+        shown_host(cx, &app, TASKS_ADDON_ID).is_none(),
+        "no local page"
+    );
+
+    // Recovery: the registration arrives and the place loads it cleanly.
+    apply_profile(cx, &app, window, 3, json!([row(TASKS_ADDON_ID, TASKS_URL)]));
+    select(cx, &app, RightPanelTab::Tasks);
+    render_frames(cx, window);
+    let host = shown_host(cx, &app, TASKS_ADDON_ID).expect("registered Tasks mounted");
+    assert!(resting(cx, &host).starts_with(TASKS_URL));
+    assert_eq!(unavailable(cx), None);
+    assert_eq!(addon_name(cx), ("Tasks".to_owned(), None));
 }
 
 async fn bridge_answers(bridge: (String, String), origin: String) -> Option<u16> {
@@ -358,10 +501,6 @@ async fn a_profile_update_replaces_every_tasks_host_and_stops_its_bridge(cx: &mu
     let (window, app) = mount(cx);
     let steps = [
         (
-            "add the registration",
-            json!([row(TASKS_ADDON_ID, TASKS_URL)]),
-        ),
-        (
             "change its address",
             json!([row(TASKS_ADDON_ID, "https://tasks-next.orbit.test/")]),
         ),
@@ -369,6 +508,15 @@ async fn a_profile_update_replaces_every_tasks_host_and_stops_its_bridge(cx: &mu
     ];
     let mut version = 1;
     for visible in [true, false] {
+        // No packaged copy ships: the first registration brings the first page.
+        version += 1;
+        apply_profile(
+            cx,
+            &app,
+            window,
+            version,
+            json!([row(TASKS_ADDON_ID, TASKS_URL)]),
+        );
         for (step, items) in steps.clone() {
             let hosts = hosts_with_live_bridges(cx, &app, window, visible).await;
             version += 1;
@@ -401,7 +549,8 @@ fn tasks_and_pull_request_tabs_show_working_route_controls_for_a_registration(
     };
     let switcher = |cx: &mut TestAppContext| cx.read(|cx| app.read(cx).route_switcher_for_test(cx));
 
-    // A packaged panel loads its files: no route controls on either tab.
+    // A packaged panel loads its files, and an unregistered Tasks place loads nothing: no route
+    // controls on either tab.
     for tab in [RightPanelTab::Tasks, RightPanelTab::PullRequests] {
         select(cx, &app, tab.clone());
         render_frames(cx, window);
@@ -491,7 +640,8 @@ fn tasks_and_pull_request_tabs_show_working_route_controls_for_a_registration(
         cx.read(|cx| assert_eq!(reset.read(cx).reloads_for_test(), 1, "{tab:?}"));
     }
 
-    // Removing the rows brings the packaged copies back, without route controls.
+    // Removing the rows brings the packaged Pull request copy back and leaves Tasks unavailable,
+    // both without route controls.
     version += 1;
     apply_profile(cx, &app, window, version, json!([]));
     for tab in [RightPanelTab::Tasks, RightPanelTab::PullRequests] {
@@ -743,7 +893,7 @@ fn saved_layouts_naming_the_packaged_ids_restore_to_the_registered_panels(cx: &m
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.set_thread_panels_path_for_test(path.clone(), cx);
-            for id in PACKAGED_PANEL_IDS {
+            for id in RESERVED_PANEL_IDS {
                 app.add_right_panel_tab(RightPanelTab::Addon(id.to_owned()), cx);
             }
             app.save_thread_panels_for_test(cx);
@@ -765,7 +915,7 @@ fn saved_layouts_naming_the_packaged_ids_restore_to_the_registered_panels(cx: &m
             app.select_thread("thread-selected", cx);
         })
     });
-    let urls: Vec<(String, String)> = PACKAGED_PANEL_IDS
+    let urls: Vec<(String, String)> = RESERVED_PANEL_IDS
         .iter()
         .map(|id| ((*id).to_owned(), format!("https://{id}.orbit.test/")))
         .collect();

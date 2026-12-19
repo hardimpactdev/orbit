@@ -81,21 +81,47 @@ impl Resources for GatewayResources {
                     )
                 })?;
             let api = self.state.github_api.as_ref();
-            let (token, app_slug) = crate::github::token::merge_queue_token(api, &repository)
+            let unavailable = |error: crate::github::GitHubError| {
+                Refusal::new(
+                    502,
+                    "github.unavailable",
+                    format!("Could not get merge-queue access: {error}."),
+                )
+            };
+            // Every pull request of a reconciliation pass asks again: the cached token spares the App's rate limit.
+            let (token, app_slug) = crate::github::read_cache::resolve()
                 .await
-                .map_err(|error| {
-                    Refusal::new(
-                        502,
-                        "github.unavailable",
-                        format!("Could not get merge-queue access: {error}."),
-                    )
-                })?;
+                .map_err(unavailable)?
+                .merge_queue_token(api, &repository)
+                .await
+                .map_err(unavailable)?;
             Ok(GitHubQueueAccess {
                 api: api.to_owned(),
-                repository: token.repository,
+                repository: format!("{}/{}", repository.owner, repository.name),
                 app_slug,
-                token: Secret::new(token.token),
+                token: Secret::new(token),
             })
+        })
+    }
+
+    fn refresh_github_queue_access(
+        &self,
+        project: i64,
+    ) -> BoxFuture<'_, HostResult<GitHubQueueAccess>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            let repository = projects::get_project_by_id(project)
+                .await
+                .map_err(db_error)?;
+            // A refused token must not be reused: the next access resolves the installation and mints again.
+            if let Some(repository) = repository
+                .as_ref()
+                .and_then(crate::github::token::project_repository)
+                && let Ok(cache) = crate::github::read_cache::resolve().await
+            {
+                cache.forget(&repository);
+            }
+            Resources::github_queue_access(self, project).await
         })
     }
 

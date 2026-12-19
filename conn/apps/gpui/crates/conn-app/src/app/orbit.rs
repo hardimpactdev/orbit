@@ -101,18 +101,18 @@ impl ConnApp {
         if !crate::orbit_sync::orbit_sync_enabled_by_env() {
             return;
         }
-        let Some((reader, generation)) = self.orbit.project_sync.reader() else {
+        let Some(reader) = self.orbit.project_sync.reader() else {
             return;
         };
         cx.spawn(async move |this, cx| {
-            let task =
-                crate::live::RT.spawn(crate::orbit_sync::read_project_sync(reader, generation));
+            let generation = reader.generation();
+            let task = crate::live::RT.spawn(reader.read());
             let read = match task.await {
                 Ok(read) => read,
                 Err(err) => crate::orbit_sync::ProjectSyncRead {
                     generation,
-                    outcome: Err(conn_desktop::orbit::ProfileError::Unreachable(
-                        err.to_string(),
+                    outcome: Err(conn_desktop::orbit::CachedSyncError::Sync(
+                        conn_desktop::orbit::ProfileError::Unreachable(err.to_string()),
                     )),
                 },
             };
@@ -132,16 +132,48 @@ impl ConnApp {
         true
     }
 
-    /// Applies a finished `project-sync` read to the sidebar.
+    /// Applies a finished `project-sync` read to the sidebar and header.
     pub(crate) fn apply_project_sync(
         &mut self,
         read: crate::orbit_sync::ProjectSyncRead,
         cx: &mut Context<'_, Self>,
     ) {
-        if let Some(filings) = self.orbit.project_sync.apply(read) {
-            self.shell.set_hub_filings(Some(filings));
-            self.hub_filings_changed(cx);
-        }
+        let read_ok = read.outcome.is_ok();
+        let applied = self.orbit.project_sync.apply(read);
+        self.show_project_identity(applied, cx);
+        self.sync_project_icon_editor(read_ok);
+    }
+
+    /// The Hub confirmed `who` on a profile fetch: shows its cached Project identity on a cold
+    /// start, and clears another account's at once.
+    pub(crate) fn adopt_confirmed_account(
+        &mut self,
+        who: &crate::orbit_sync::ConfirmedHubAccount,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let applied = self.orbit.project_sync.confirm(who);
+        self.show_project_identity(applied, cx);
+    }
+
+    /// The Hub refused this caller: its Project identity is no longer shown or cached.
+    pub(crate) fn withdraw_project_identity(&mut self, cx: &mut Context<'_, Self>) {
+        let applied = self.orbit.project_sync.sign_out();
+        self.show_project_identity(applied, cx);
+    }
+
+    fn show_project_identity(
+        &mut self,
+        applied: crate::orbit_sync::ProjectSyncApplied,
+        cx: &mut Context<'_, Self>,
+    ) {
+        use crate::orbit_sync::ProjectSyncApplied;
+        let filings = match applied {
+            ProjectSyncApplied::Kept => return,
+            ProjectSyncApplied::Shown(filings) => Some(filings),
+            ProjectSyncApplied::Cleared => None,
+        };
+        self.shell.set_hub_filings(filings);
+        self.hub_filings_changed(cx);
     }
 
     /// The Hub's filings or the ids the primary environment goes by changed: the sidebar groups,
@@ -252,6 +284,17 @@ impl ConnApp {
         .detach();
     }
 
+    /// Retry on a panel's place that waits for, or lacks, its Hub panel registration: rebuild the
+    /// catalogue from the cached profile, then read the profile again. A registration the read
+    /// brings mounts its panel; until then the place keeps its unavailable state.
+    pub(crate) fn retry_panel_registration(&mut self, cx: &mut Context<'_, Self>) {
+        self.panel_registration_retries += 1;
+        self.reload_panel_addons(cx);
+        if crate::orbit_sync::orbit_sync_enabled_by_env() {
+            self.sync_orbit_profile(false, cx);
+        }
+    }
+
     /// Syncs workspaces, appearance, and desktop settings from Orbit Gateway on `live::RT`.
     pub(crate) fn sync_orbit_profile(
         &mut self,
@@ -309,7 +352,13 @@ impl ConnApp {
             Ok(mut result) => {
                 // A different Orbit Node is another Hub identity: its snapshot replaces the old
                 // one's, which says nothing about it.
-                if self.adopt_hub_identity(result.node.id, cx) {
+                // Confirmed before its read lands: a cold start shows the cached identity of
+                // the Hub and account this answer confirmed, and another account's goes.
+                let replaced = self.adopt_hub_identity(result.node.id, cx);
+                if let Some(who) = result.confirmed.take() {
+                    self.adopt_confirmed_account(&who, cx);
+                }
+                if replaced {
                     self.refresh_project_sync(cx);
                 }
                 if let Some(read) = result.project_sync.take() {
@@ -363,6 +412,9 @@ impl ConnApp {
                 }
             }
             Err(err) => {
+                if crate::orbit_sync::authorization_withdrawn(&err) {
+                    self.withdraw_project_identity(cx);
+                }
                 self.orbit.status = crate::orbit_sync::OrbitSyncStatus::Offline(err.to_string());
             }
         }
@@ -659,7 +711,7 @@ impl ConnApp {
     }
 }
 
-/// Test seam: one scripted Hub `project-sync` read through the real [`OrbitProjectSync`]
+/// Test seam: one scripted Hub `project-sync` read through the real [`conn_desktop::orbit::CachedProjectSync`]
 /// reader and the app's apply path.
 #[cfg(test)]
 pub(crate) mod project_sync_tests {
@@ -668,10 +720,13 @@ pub(crate) mod project_sync_tests {
 
     use conn_desktop::orbit::{GatewayError, GatewayRequest, GatewayResponse, GatewayTransport};
 
-    /// A Gateway that answers each read with the next scripted response.
+    /// A Gateway that answers each read with the next scripted response, and each Project icon
+    /// write with the next scripted write answer, recording the writes it was sent.
     #[derive(Default)]
     pub(crate) struct ScriptedHub {
         responses: Mutex<VecDeque<Result<GatewayResponse, GatewayError>>>,
+        write_responses: Mutex<VecDeque<GatewayResponse>>,
+        writes: Mutex<Vec<(String, serde_json::Value)>>,
     }
 
     impl ScriptedHub {
@@ -688,6 +743,25 @@ pub(crate) mod project_sync_tests {
                 .unwrap_or_else(PoisonError::into_inner)
                 .push_back(response);
         }
+
+        /// Answers the next icon write with `status` and `body`.
+        pub(crate) fn push_write(&self, status: u16, body: &serde_json::Value) {
+            self.write_responses
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push_back(GatewayResponse {
+                    status,
+                    body: body.to_string(),
+                });
+        }
+
+        /// The icon writes sent so far, as `(path, body)`.
+        pub(crate) fn writes(&self) -> Vec<(String, serde_json::Value)> {
+            self.writes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
     }
 
     impl GatewayTransport for ScriptedHub {
@@ -696,6 +770,26 @@ pub(crate) mod project_sync_tests {
             request: GatewayRequest,
         ) -> conn_desktop::orbit::gateway::BoxFuture<'_, Result<GatewayResponse, GatewayError>>
         {
+            if request.method == conn_desktop::orbit::gateway::GatewayMethod::Patch {
+                assert!(request.root, "a Project write goes to the Gateway root");
+                assert!(request.path.starts_with("/projects/"), "{}", request.path);
+                let body = request
+                    .body
+                    .as_deref()
+                    .and_then(|body| serde_json::from_str(body).ok())
+                    .unwrap_or(serde_json::Value::Null);
+                self.writes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((request.path, body));
+                let next = self
+                    .write_responses
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pop_front()
+                    .ok_or_else(|| GatewayError::Network("no write script".to_owned()));
+                return Box::pin(async move { next });
+            }
             assert_eq!(
                 request.path, "/project-sync",
                 "one bulk read, never per thread"
@@ -716,15 +810,56 @@ pub(crate) mod project_sync_tests {
             self.orbit.project_sync.install(hub);
         }
 
+        /// Reads through `hub` with `cache` from now on, as a cold start with that cache would.
+        pub(crate) fn install_project_sync_with_cache_for_test(
+            &mut self,
+            hub: Arc<ScriptedHub>,
+            cache: conn_desktop::orbit::ProjectIdentityCache,
+        ) {
+            self.orbit.project_sync.install_with_cache(hub, cache);
+        }
+
         /// Runs one `project-sync` read to completion and applies it, as a refresh does.
         pub(crate) fn run_project_sync_for_test(&mut self, cx: &mut gpui_kit::Context<'_, Self>) {
-            let Some((reader, generation)) = self.orbit.project_sync.reader() else {
+            let Some(reader) = self.orbit.project_sync.reader() else {
                 panic!("no project-sync reader installed");
             };
-            let read = futures::executor::block_on(crate::orbit_sync::read_project_sync(
-                reader, generation,
-            ));
+            let read = futures::executor::block_on(reader.read());
             self.apply_project_sync(read, cx);
+        }
+
+        /// A profile fetch from `hub` confirmed node `account`, as `finish_orbit_fetch` adopts it.
+        pub(crate) fn confirm_account_for_test(
+            &mut self,
+            hub: &str,
+            account: &str,
+            cx: &mut gpui_kit::Context<'_, Self>,
+        ) {
+            let node = conn_desktop::orbit::OrbitNode {
+                id: 0,
+                name: account.to_owned(),
+                wireguard_ip: String::new(),
+                profile: None,
+                profile_channel: None,
+            };
+            let who = crate::orbit_sync::ConfirmedHubAccount::of(hub, &node).expect("confirmed");
+            self.adopt_confirmed_account(&who, cx);
+        }
+
+        /// The profile fetch was refused (`401`/`403`), as `finish_orbit_fetch` handles it.
+        pub(crate) fn refuse_profile_fetch_for_test(
+            &mut self,
+            cx: &mut gpui_kit::Context<'_, Self>,
+        ) {
+            self.finish_orbit_fetch(
+                Err(conn_desktop::orbit::ProfileError::Gateway {
+                    code: "unauthorized".to_owned(),
+                    message: "refused".to_owned(),
+                    status: 401,
+                }),
+                false,
+                cx,
+            );
         }
 
         /// The profile fetch reported Orbit Node `node_id` with `read` attached.

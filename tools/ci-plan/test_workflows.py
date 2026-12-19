@@ -378,7 +378,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(step["env"]["ORBIT_DNS_BUILD_COMMIT"], "${{ github.sha }}")
         self.assertEqual(step["env"]["ORBIT_GATEWAY_BUILD_COMMIT"], "${{ github.sha }}")
         self.assertIn('./assets/orbit-dns --version | grep -Fx "orbit-dns $GITHUB_SHA"', step["run"])
-        self.assertEqual(self.jobs["plan"]["outputs"]["dns_changed"], "${{ steps.plan.outputs.dns_changed }}")
+        self.assertEqual(self.jobs["plan"]["outputs"]["dns_changed"], "${{ steps.release_plan.outputs.dns_changed }}")
         for name in ("release-binaries", "publish"):
             self.assertIn("needs.plan.outputs.dns_changed == 'true'", self.jobs[name]["if"], name)
         # The macOS agent build follows the agent alone: orbit-dns has no Darwin build.
@@ -461,7 +461,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(list(graph.static_order())[-1], "main-deploy-ready")
 
     def test_every_check_job_runs_exactly_when_selected(self):
-        self.assertEqual(set(self.jobs) - {"plan", "required", "main-deploy-ready", gate.VERDICT_JOB},
+        self.assertEqual(set(self.jobs) - {"plan", "required", "main-deploy-ready", "release-candidate",
+                                           gate.VERDICT_JOB},
                          set(surfaces.CHECK_JOBS) | set(gate.RELEASE_JOBS) | set(gate.APPLE_SIGNING_JOBS))
         for job in surfaces.CHECK_JOBS:
             with self.subTest(job):
@@ -473,7 +474,9 @@ class WorkflowTests(unittest.TestCase):
         required = self.jobs["required"]
         self.assertEqual(required["name"], github.CHECK)
         self.assertEqual(required["if"], "always()")
-        self.assertEqual(set(required["needs"]), set(self.jobs) - {"required", "main-deploy-ready"})
+        # The release candidate needs Required checks; Required checks never needs it (no cycle).
+        self.assertEqual(set(required["needs"]),
+                         set(self.jobs) - {"required", "main-deploy-ready", "release-candidate"})
         steps = {step.get("name"): step for step in required["steps"]}
         verify = steps["Verify every stage"]
         self.assertEqual(verify["run"], "python3 tools/ci-plan/gate.py")
@@ -3305,7 +3308,9 @@ class WorkflowTests(unittest.TestCase):
         )
         self.assertEqual(
             set(wf["on"]["workflow_call"]["outputs"]),
-            {"station_attempt", "technician_attempt", "commander_attempt", "orbit_attempt"},
+            {"station_attempt", "technician_attempt", "commander_attempt", "orbit_attempt",
+             *(f"{target}_{key}" for target in ("station", "technician", "commander", "orbit")
+               for key in ("sha256", "artifact_id")), "commander_cef_pin_status"},
         )
 
         # 2. Execute the real "Require same run attempt" step scripts across publish, attest-*, verify-*.
@@ -3714,6 +3719,9 @@ class WorkflowTests(unittest.TestCase):
                     "GITHUB_OUTPUT": str(gh_out),
                     "RUNNER_TEMP": str(runner_temp),
                     "GH_TOKEN": "stub",
+                    # The producer digest release-agent-darwin reported for this attempt.
+                    "BUILD_SHA256": {"other_producer_digest": "e" * 64, "no_producer_digest": ""}.get(
+                        mutate, archive_sha),
                 }
                 proc = subprocess.run(["bash", "-c", tech_verify], cwd=work, env=env, capture_output=True, text=True)
                 verified_files = sorted(p.name for p in (work / "verified").iterdir()) if (work / "verified").exists() else []
@@ -3733,6 +3741,8 @@ class WorkflowTests(unittest.TestCase):
             "disallowed_orbit_key",
             "bad_sha256_file",
             "wrong_slsa_workflow",
+            "other_producer_digest",
+            "no_producer_digest",
         ):
             with self.subTest(technician_negative=bad):
                 proc, _ = run_technician(bad)
@@ -3768,9 +3778,13 @@ class WorkflowTests(unittest.TestCase):
                 zip_name = f"conn-gpui-{version}-macos-arm64-unsigned.zip"
                 plist_obj = {
                     "CFBundleIdentifier": "com.nckrtl.conn",
+                    "CFBundleName": "Conn GPUI" if mutate == "legacy_bundle_name" else "Commander",
+                    "CFBundleDisplayName": "Commander Dev" if mutate == "dev_display_name" else "Commander",
                     "CFBundleShortVersionString": version,
                     "OrbitSourceCommit": sha,
                 }
+                if mutate == "missing_bundle_name":
+                    del plist_obj["CFBundleName"]
                 if pin_status == "pinned" and mutate != "pinned_missing_cef_keys":
                     plist_obj["OrbitCefVersion"] = sample_cef_version
                     plist_obj["OrbitCefArchiveSha256"] = "0" * 64 if mutate == "pinned_wrong_cef_sha" else sample_cef_sha
@@ -3787,24 +3801,28 @@ class WorkflowTests(unittest.TestCase):
                 elif pin_status == "unpinned-bootstrap" and mutate == "unpinned_extra_cef_key":
                     plist_obj["OrbitCefExtra"] = "unexpected"
                 plist_bytes = plistlib.dumps(plist_obj)
+                # Hub emits only `Commander.app`; the legacy root is a rejection fixture.
+                app = "Conn GPUI.app" if mutate == "legacy_app_root" else "Commander.app"
                 buf = io.BytesIO()
                 with zipfile.ZipFile(buf, "w") as zf:
-                    zf.writestr("Conn GPUI.app/Contents/Info.plist", plist_bytes)
-                    zf.writestr("Conn GPUI.app/Contents/MacOS/conn-app", b"app")
-                    zf.writestr("Conn GPUI.app/Contents/MacOS/conn-browser-panel", b"browser")
+                    zf.writestr(f"{app}/Contents/Info.plist", plist_bytes)
+                    zf.writestr(f"{app}/Contents/MacOS/conn-app", b"app")
+                    zf.writestr(f"{app}/Contents/MacOS/conn-browser-panel", b"browser")
                     if mutate != "missing_cef_helper":
-                        zf.writestr("Conn GPUI.app/Contents/MacOS/conn-cef-helper", b"cef-bin")
+                        zf.writestr(f"{app}/Contents/MacOS/conn-cef-helper", b"cef-bin")
                     if mutate != "missing_cef_renderer":
                         zf.writestr(
-                            "Conn GPUI.app/Contents/MacOS/conn-cef-renderer",
+                            f"{app}/Contents/MacOS/conn-cef-renderer",
                             b"cef-different" if mutate == "mismatched_cef_bytes" else b"cef-bin",
                         )
                     if mutate != "missing_helper":
-                        zf.writestr("Conn GPUI.app/Contents/MacOS/conn-database-helper", b"db")
+                        zf.writestr(f"{app}/Contents/MacOS/conn-database-helper", b"db")
                     if mutate == "extra_macos_bin":
-                        zf.writestr("Conn GPUI.app/Contents/MacOS/rogue", b"rogue")
+                        zf.writestr(f"{app}/Contents/MacOS/rogue", b"rogue")
                     if mutate == "codesig":
-                        zf.writestr("Conn GPUI.app/Contents/_CodeSignature/CodeResources", b"sig")
+                        zf.writestr(f"{app}/Contents/_CodeSignature/CodeResources", b"sig")
+                    if mutate == "stray_top_level_entry":
+                        zf.writestr("README.txt", b"stray")
                 zip_bytes = buf.getvalue()
                 (verified / zip_name).write_bytes(zip_bytes)
                 zip_sha = sha256_bytes(zip_bytes)
@@ -3858,6 +3876,11 @@ class WorkflowTests(unittest.TestCase):
             ("unpinned_extra_cef_key", "unpinned-bootstrap"),
             ("unpinned_empty_release_tag", "unpinned-bootstrap"),
             ("unknown_pin_status", "pinned"),
+            ("legacy_app_root", "pinned"),
+            ("stray_top_level_entry", "pinned"),
+            ("legacy_bundle_name", "pinned"),
+            ("dev_display_name", "pinned"),
+            ("missing_bundle_name", "pinned"),
         ):
             with self.subTest(commander_negative=bad):
                 proc, _ = run_commander(bad, pin_status=status)
@@ -4914,3 +4937,159 @@ class StationWorkflowTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PromotedBaselineWorkflowTests(unittest.TestCase):
+    """7B-2: release and signing selection, the producer gates and the release candidate diff from the
+    last successful Hub promotion, while per-push test planning and partial-rerun rejection stay intact."""
+
+    def setUp(self):
+        self.ci = load("ci.yml")
+        self.jobs = self.ci["jobs"]
+        self.plan_steps = {step.get("id"): step for step in self.jobs["plan"]["steps"] if step.get("id")}
+
+    def test_per_push_test_planning_keeps_the_push_base(self):
+        plan_step = self.plan_steps["plan"]
+        self.assertEqual(plan_step["env"]["PUSH_BEFORE"], "${{ github.event.before }}")
+        self.assertIn("push) base=$PUSH_BEFORE ;;", plan_step["run"])
+        outputs = self.jobs["plan"]["outputs"]
+        for key in ("selected", "plan_digest", "proved", "tree", "base_tree", "packages"):
+            self.assertEqual(outputs[key], f"${{{{ steps.plan.outputs.{key} }}}}", key)
+
+    def test_release_outputs_come_from_the_promoted_baseline(self):
+        base = self.plan_steps["release_base"]
+        self.assertEqual(base["env"]["PROMOTED_SHA256"], "${{ vars.ORBIT_PROMOTED_RELEASE_SHA256 }}")
+        self.assertIn("tools/ci-plan/github.py release-base \"$GITHUB_SHA\"", base["run"])
+        self.assertEqual(github.PROMOTED_VARIABLE, "ORBIT_PROMOTED_RELEASE_SHA256")
+        outputs = self.jobs["plan"]["outputs"]
+        for key in ("releases", "gateway_changed", "agent_changed", "dns_changed"):
+            self.assertEqual(outputs[key], f"${{{{ steps.release_plan.outputs.{key} }}}}", key)
+        for key in ("release_base", "release_base_kind", "promoted_sha256"):
+            self.assertEqual(outputs[key], f"${{{{ steps.release_base.outputs.{key} }}}}", key)
+        apple = self.plan_steps["apple_signing_plan"]
+        self.assertNotIn("PUSH_BEFORE", apple["env"])
+        self.assertIn('apple_signing_plan.py "$RELEASE_BASE" --release-base-kind "$RELEASE_BASE_KIND"', apple["run"])
+        order = [step.get("id") for step in self.jobs["plan"]["steps"]]
+        self.assertLess(order.index("plan"), order.index("release_base"))
+        self.assertLess(order.index("release_base"), order.index("release_plan"))
+        self.assertLess(order.index("release_plan"), order.index("apple_signing_plan"))
+
+    def test_release_plan_copies_the_push_plan_without_a_promotion(self):
+        script = self.plan_steps["release_plan"]["run"]
+        env = {"RELEASE_BASE_KIND": "push", "RELEASE_BASE": "b" * 40, "PUSH_BEFORE": "b" * 40,
+               "PLAN_RELEASES": '["orbit-agent"]', "PLAN_GATEWAY_CHANGED": "false",
+               "PLAN_AGENT_CHANGED": "true", "PLAN_DNS_CHANGED": "false", "RUNNER_TEMP": "/nonexistent"}
+        for kind in ("push", "none", "all"):
+            with self.subTest(kind=kind):
+                status, outputs, _, log = run_step(script, env | {"RELEASE_BASE_KIND": kind})
+                self.assertEqual(status, 0, log)
+                self.assertEqual(outputs, 'releases=["orbit-agent"]\ngateway_changed=false\n'
+                                          'agent_changed=true\ndns_changed=false\n')
+
+    def test_producer_gates_read_the_promoted_release_outputs(self):
+        # The Linux assets/checksums, the Darwin Technician and the Apple signing inputs all gate on the
+        # plan job's release outputs, which now come from the promoted baseline.
+        self.assertIn("needs.plan.outputs.agent_changed == 'true'", self.jobs["release-agent-darwin"]["if"])
+        self.assertIn("needs.plan.outputs.dns_changed == 'true'", self.jobs["release-binaries"]["if"])
+        signing = self.jobs["apple-signing-inputs"]["with"]
+        self.assertEqual(signing["technician_build_sha256"], "${{ needs.release-agent-darwin.outputs.sha256 || '' }}")
+        self.assertEqual(self.jobs["release-agent-darwin"]["outputs"]["sha256"], "${{ steps.build.outputs.sha256 }}")
+        inputs = load("apple-signing-inputs.yml")["on"]["workflow_call"]["inputs"]
+        self.assertIn("technician_build_sha256", inputs)
+
+    def test_partial_rerun_rejection_is_preserved(self):
+        guard = next(step for step in self.jobs["publish"]["steps"]
+                     if step.get("name") == "Require same run attempt for release artifacts")
+        self.assertIn("Partial workflow rerun refused in Publish main builds", guard["run"])
+        status, *_ = run_step(guard["run"], {"BINARIES_ATTEMPT": "1", "DARWIN_ATTEMPT": "1", "AGENT_CHANGED": "true",
+                                            "GITHUB_RUN_ATTEMPT": "2"})
+        self.assertEqual(status, 1)
+
+    def test_release_candidate_has_no_cycle_with_required_checks(self):
+        job = self.jobs["release-candidate"]
+        self.assertIn("required", job["needs"])
+        self.assertNotIn("release-candidate", self.jobs["required"]["needs"])
+        self.assertNotIn("release-candidate", self.jobs["main-deploy-ready"]["needs"])
+        self.assertIn("needs.required.result == 'success'", job["if"])
+        self.assertIn("needs.plan.outputs.release_base_kind == 'promoted'", job["if"])
+        self.assertEqual(job["permissions"], {"contents": "read", "actions": "read"})
+        steps = {step.get("name"): step for step in job["steps"]}
+        upload = steps["Upload the candidate"]
+        self.assertEqual(upload["with"]["name"], "release-candidate-${{ github.run_id }}-${{ github.run_attempt }}")
+        self.assertIn("steps.prepare.outcome == 'success'", upload["if"])
+        self.assertIn("release_manifest.py prepare", steps["Check the candidate is complete"]["run"])
+        self.assertIn("--promoted-sha256 \"$PROMOTED_SHA256\"", steps["Fetch the promoted manifest"]["run"])
+
+    def test_release_candidate_refuses_mixed_attempts(self):
+        guard = next(step for step in self.jobs["release-candidate"]["steps"]
+                     if step.get("name") == "Require one run attempt for every producer")["run"]
+        good = {"GITHUB_RUN_ATTEMPT": "2", "PLAN_ATTEMPT": "2", "BINARIES_RESULT": "success",
+                "BINARIES_ATTEMPT": "2", "DARWIN_RESULT": "skipped", "DARWIN_ATTEMPT": "",
+                "STATION_ATTEMPT": "2", "TECHNICIAN_ATTEMPT": "", "COMMANDER_ATTEMPT": "", "ORBIT_ATTEMPT": ""}
+        status, _, _, log = run_step(guard, good)
+        self.assertEqual(status, 0, log)
+        for key, value in (("PLAN_ATTEMPT", "1"), ("BINARIES_ATTEMPT", "1"), ("STATION_ATTEMPT", "1"),
+                           ("BINARIES_ATTEMPT", "")):
+            with self.subTest(key=key, value=value):
+                status, _, summary, _ = run_step(guard, good | {key: value})
+                self.assertEqual(status, 1)
+                self.assertIn("Partial Workflow Rerun Refused", summary)
+        status, _, _, log = run_step(guard, good | {"DARWIN_RESULT": "success", "DARWIN_ATTEMPT": "1"})
+        self.assertEqual(status, 1, log)
+
+    def test_station_linux_selects_from_the_promoted_baseline(self):
+        station = load("station-linux.yml")
+        select = next(step for step in station["jobs"]["plan"]["steps"] if step.get("id") == "select")
+        self.assertEqual(select["env"]["PROMOTED_SHA256"], "${{ vars.ORBIT_PROMOTED_RELEASE_SHA256 }}")
+        self.assertIn("tools/ci-plan/github.py release-base \"$GITHUB_SHA\" --before \"$PUSH_BEFORE\"", select["run"])
+        self.assertIn('station.py select "$base"', select["run"])
+        self.assertNotIn("base=$PUSH_BEFORE", select["run"])
+
+
+class CandidateProducerWorkflowTests(unittest.TestCase):
+    """Every selectable artifact reaches the Release candidate job: the Station from station-linux.yml's
+    own run, and an unpinned Commander as a policy deferral."""
+
+    def setUp(self):
+        self.job = load("ci.yml")["jobs"]["release-candidate"]
+        self.steps = {step.get("name"): step for step in self.job["steps"]}
+
+    def test_station_producer_is_collected_and_passed(self):
+        station = self.steps["Collect the Linux Station producer"]
+        self.assertIn('github.py station-build "$GITHUB_SHA"', station["run"])
+        self.assertIn('--station "$RUNNER_TEMP/station.json"', self.steps["Check the candidate is complete"]["run"])
+        self.assertGreaterEqual(self.job["timeout-minutes"], github.STATION_BUILD_WAIT_SECONDS // 60)
+        # A failed lookup records nothing published, never a fabricated build.
+        with tempfile.TemporaryDirectory() as folder:
+            bin_dir = Path(folder) / "bin"
+            bin_dir.mkdir()
+            (bin_dir / "python3").write_text("#!/bin/sh\nexit 1\n")
+            (bin_dir / "python3").chmod(0o755)
+            status, _, _, log = run_step(station["run"], {"PATH": f"{bin_dir}:/usr/bin:/bin",
+                                                          "RUNNER_TEMP": folder, "GITHUB_SHA": "d" * 40})
+            self.assertEqual(status, 0, log)
+            self.assertEqual((Path(folder) / "station.json").read_text().strip(), "{}")
+
+    def test_waiting_on_the_station_never_blocks_an_orbit_job(self):
+        # The candidate job is the only ci.yml job that reads station-linux.yml's run, and no job needs it.
+        jobs = load("ci.yml")["jobs"]
+        for name, job in jobs.items():
+            self.assertNotIn("release-candidate", as_list(job.get("needs")), name)
+
+    def test_signing_inputs_record_an_unpinned_commander_as_pending(self):
+        script = self.steps["Record the verified Apple signing inputs"]["run"]
+        base = {"GITHUB_RUN_ATTEMPT": "1", "STATION_SHA256": "a" * 64, "STATION_ARTIFACT_ID": "5",
+                "STATION_ATTEMPT": "1", "COMMANDER_SELECTED": "true", "COMMANDER_ATTEMPT": "1",
+                "COMMANDER_CEF_PIN_STATUS": "unpinned-bootstrap"}
+        cases = (
+            (base, {"station-darwin-arm64": {"sha256": "a" * 64, "artifact_id": "5", "run_attempt": "1"},
+                    "commander-darwin-arm64": {"deferred": "unpinned-cef-bootstrap"}}),
+            (base | {"COMMANDER_CEF_PIN_STATUS": "pinned"},
+             {"station-darwin-arm64": {"sha256": "a" * 64, "artifact_id": "5", "run_attempt": "1"}}),
+            (base | {"COMMANDER_ATTEMPT": "", "STATION_ARTIFACT_ID": ""}, {}),
+        )
+        for env, expected in cases:
+            with self.subTest(env=env), tempfile.TemporaryDirectory() as folder:
+                status, _, _, log = run_step(script, env | {"RUNNER_TEMP": folder})
+                self.assertEqual(status, 0, log)
+                self.assertEqual(json.loads((Path(folder) / "signing-inputs.json").read_text()), expected)

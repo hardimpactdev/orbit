@@ -721,6 +721,15 @@ async fn review_thread_paging_rejects_another_pull_requests_thread() {
     );
 }
 
+fn sha(digit: char) -> String {
+    digit.to_string().repeat(40)
+}
+
+/// The PR's REST record at `revision`: base `1…` or `4…`, head `2…` or `5…`.
+fn pull_record(base: char, head: char) -> String {
+    json!({"base":{"sha":sha(base)},"head":{"sha":sha(head)}}).to_string()
+}
+
 #[tokio::test]
 async fn diff_expansion_checks_membership_and_reads_the_merge_base_not_the_base_tip() {
     use crate::http::fake;
@@ -729,15 +738,21 @@ async fn diff_expansion_checks_membership_and_reads_the_merge_base_not_the_base_
             json!([{"filename":"new name.rs","previous_filename":"old name.rs","status":"renamed"}])
                 .to_string()
         } else if r.path.contains("/compare/") {
-            json!({"merge_base_commit":{"sha":"3333333"}}).to_string()
+            assert!(
+                r.path
+                    .contains(&format!("/compare/{}...{}?", sha('1'), sha('2'))),
+                "merge base of the exact pair: {}",
+                r.path
+            );
+            json!({"merge_base_commit":{"sha":sha('3')}}).to_string()
         } else if r.path.contains("/contents/") {
-            if r.path.contains("ref=3333333") {
+            if r.path.contains(&format!("ref={}", sha('3'))) {
                 "before\n".into()
             } else {
                 "after\n".into()
             }
         } else {
-            json!({"base":{"sha":"1111111"},"head":{"sha":"2222222"}}).to_string()
+            pull_record('1', '2')
         };
         (200, value)
     })
@@ -747,6 +762,14 @@ async fn diff_expansion_checks_membership_and_reads_the_merge_base_not_the_base_
     let client = connect(&stubs, &server.base).await;
     let lookup = Lookup::new("a/b", 7).expect("lookup");
     assert_eq!(client.diff_file_contents(&lookup,&json!({"oldPath":"old name.rs","newPath":"new name.rs","changeType":"rename-changed"})).await.expect("expanded"),json!({"oldContents":"before\n","newContents":"after\n"}),"uses merge base");
+    let pinned = json!({"oldPath":"old name.rs","newPath":"new name.rs","changeType":"rename-changed","baseSha":sha('1'),"headSha":sha('2')});
+    assert_eq!(
+        client
+            .diff_file_contents(&lookup, &pinned)
+            .await
+            .expect("expanded at the expected pair")["oldContents"],
+        "before\n"
+    );
     let previous = server.requests.lock().expect("requests").len();
     let error = client
         .diff_file_contents(
@@ -763,8 +786,8 @@ async fn diff_expansion_checks_membership_and_reads_the_merge_base_not_the_base_
 
     assert_eq!(
         server.requests.lock().expect("requests").len(),
-        previous + 1,
-        "no contents request for an arbitrary path"
+        previous + 3,
+        "revision, membership and recheck; no contents request for an arbitrary path"
     );
     assert!(
         server
@@ -772,8 +795,63 @@ async fn diff_expansion_checks_membership_and_reads_the_merge_base_not_the_base_
             .lock()
             .expect("requests")
             .iter()
-            .any(|r| r.path.contains("old%20name.rs?ref=3333333")),
+            .any(|r| r.path.contains(&format!("old%20name.rs?ref={}", sha('3')))),
         "encoded file name"
+    );
+}
+
+#[tokio::test]
+async fn diff_expansion_refuses_a_changed_comparison_before_reading_contents() {
+    use crate::http::fake;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // The base branch moves (head stays) after the first record read.
+    let records = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = records.clone();
+    let server = fake::serve(move |r| {
+        let value = if r.path.contains("/files?") {
+            json!([{"filename":"a.rs","status":"modified"}]).to_string()
+        } else if r.path == "/repos/a/b/pulls/7" {
+            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                pull_record('1', '2')
+            } else {
+                pull_record('4', '2')
+            }
+        } else {
+            "contents\n".into()
+        };
+        (200, value)
+    })
+    .await;
+    let stubs = StubDir::new("pr-diff-moved");
+    stubs.executable("gh", &[], "echo fake");
+    let client = connect(&stubs, &server.base).await;
+    let lookup = Lookup::new("a/b", 7).expect("lookup");
+    let file = json!({"oldPath":"a.rs","newPath":"a.rs","changeType":"modified"});
+    let error = client
+        .diff_file_contents(&lookup, &file)
+        .await
+        .expect_err("the base moved during the membership read");
+    assert!(
+        error.to_string().contains("changed while it was read"),
+        "{error}"
+    );
+    let mut stale = file.clone();
+    stale["baseSha"] = json!(sha('1'));
+    stale["headSha"] = json!(sha('2'));
+    let error = client
+        .diff_file_contents(&lookup, &stale)
+        .await
+        .expect_err("a base-only change refuses the old pair");
+    assert!(error.to_string().contains("changed"), "{error}");
+    let mut partial = file;
+    partial["headSha"] = json!(sha('2'));
+    let before = server.requests.lock().expect("requests").len();
+    assert!(client.diff_file_contents(&lookup, &partial).await.is_err());
+    let requests = server.requests.lock().expect("requests");
+    assert_eq!(requests.len(), before, "a partial pair asks nothing");
+    assert!(
+        !requests.iter().any(|r| r.path.contains("/contents/")),
+        "no file is read for a changed comparison"
     );
 }
 
@@ -975,7 +1053,11 @@ let query=body["query"].as_str().expect("query");
 #[tokio::test]
 async fn raw_diff_and_paged_commit_diffs_follow_the_http_contract() {
     use crate::http::fake;
-    let server=fake::serve(|r|{if r.path=="/repos/a/b/pulls/7"{(200,"diff --git a/file.rs b/file.rs\n--- a/file.rs\n+++ b/file.rs\n@@ -1 +1 @@\n-a\n+b\n".into())}else{(200,json!({"files":[{"filename":"file.rs","status":"modified","patch":"@@ -1 +1 @@\n-a\n+b","additions":1,"deletions":1}]}).to_string())}}).await;
+    let server=fake::serve(|r|{
+        let raw = r.headers.iter().any(|(k, v)| k == "accept" && v == "application/vnd.github.diff");
+        if r.path=="/repos/a/b/pulls/7" && raw {(200,"diff --git a/file.rs b/file.rs\n--- a/file.rs\n+++ b/file.rs\n@@ -1 +1 @@\n-a\n+b\n".into())}
+        else if r.path=="/repos/a/b/pulls/7" {(200,pull_record('1','2'))}
+        else{(200,json!({"files":[{"filename":"file.rs","status":"modified","patch":"@@ -1 +1 @@\n-a\n+b","additions":1,"deletions":1}]}).to_string())}}).await;
     let stubs = StubDir::new("pr-patch");
     stubs.executable("gh", &[], "echo fake");
     let client = connect(&stubs, &server.base).await;
@@ -986,6 +1068,11 @@ async fn raw_diff_and_paged_commit_diffs_follow_the_http_contract() {
         full["patch"].as_str().expect("patch").contains("-a\n+b"),
         "patch body"
     );
+    assert_eq!(
+        (&full["baseSha"], &full["headSha"]),
+        (&json!(sha('1')), &json!(sha('2'))),
+        "the page names its comparison"
+    );
     let paged = client
         .diff(&lookup, &json!({"commit":"1111111"}))
         .await
@@ -995,17 +1082,240 @@ async fn raw_diff_and_paged_commit_diffs_follow_the_http_contract() {
         "same patch through the files API"
     );
     assert!(
-        client.diff(&lookup, &json!({"cursor":"0"})).await.is_err(),
-        "invalid cursor is refused"
+        paged.get("headSha").is_none(),
+        "a commit diff names no PR revision"
     );
+    let before = server.requests.lock().expect("requests").len();
+    for bad in [
+        json!({"cursor":"0"}),
+        json!({"cursor":"2"}),
+        json!({"headSha":sha('2')}),
+        json!({"baseSha":sha('1'),"headSha":"2222222"}),
+        json!({"commit":"1111111","baseSha":sha('1')}),
+    ] {
+        assert!(
+            client.diff(&lookup, &bad).await.is_err(),
+            "{bad} is refused"
+        );
+    }
     let requests = server.requests.lock().expect("requests");
-    assert_eq!(requests.len(), 2, "invalid cursor asks nothing");
+    assert_eq!(requests.len(), before, "a refused request asks nothing");
+    assert_eq!(before, 4, "record, raw patch, record again, commit page");
     assert!(
-        requests[0]
+        requests[1]
             .headers
             .iter()
             .any(|(k, v)| k == "accept" && v == "application/vnd.github.diff"),
         "raw media type"
+    );
+}
+
+#[tokio::test]
+async fn diff_pages_never_mix_two_revisions() {
+    use crate::http::fake;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+    // `(base, head)` the host compares now; a files read can move it once.
+    let current = Arc::new(Mutex::new(('1', '2')));
+    let move_on_files = Arc::new(Mutex::new(None::<(char, char)>));
+    let files_read = Arc::new(AtomicBool::new(false));
+    let (state, mover, read) = (current.clone(), move_on_files.clone(), files_read.clone());
+    let server = fake::serve(move |r| {
+        let raw = r
+            .headers
+            .iter()
+            .any(|(k, v)| k == "accept" && v == "application/vnd.github.diff");
+        if r.path == "/repos/a/b/pulls/7" && raw {
+            // The raw patch is refused, so page 1 comes from the files API.
+            return (500, "{}".into());
+        }
+        if r.path == "/repos/a/b/pulls/7" {
+            let (base, head) = *state.lock().expect("state");
+            return (200, pull_record(base, head));
+        }
+        read.store(true, Ordering::SeqCst);
+        if let Some(next) = mover.lock().expect("mover").take() {
+            *state.lock().expect("state") = next;
+        }
+        let files: Vec<Value> = (0..100)
+            .map(|n| json!({"filename":format!("f{n}.rs"),"status":"modified","patch":"@@ -1 +1 @@\n-a\n+b"}))
+            .collect();
+        (200, json!(files).to_string())
+    })
+    .await;
+    let stubs = StubDir::new("pr-diff-pages");
+    stubs.executable("gh", &[], "echo fake");
+    let client = connect(&stubs, &server.base).await;
+    let lookup = Lookup::new("a/b", 7).expect("lookup");
+
+    let first = client.diff(&lookup, &json!({})).await.expect("page 1");
+    let cursor = first["nextCursor"].as_str().expect("next").to_owned();
+    assert_eq!(
+        cursor,
+        format!("2.{}.{}", sha('1'), sha('2')),
+        "pinned cursor"
+    );
+    assert_eq!(first["headSha"], sha('2'));
+
+    // A push to the head: page 2 of A is refused before any files read.
+    *current.lock().expect("state") = ('1', '5');
+    files_read.store(false, Ordering::SeqCst);
+    let error = client
+        .diff(&lookup, &json!({"cursor":cursor}))
+        .await
+        .expect_err("mixed head");
+    assert!(error.to_string().contains("changed"), "{error}");
+    assert!(!files_read.load(Ordering::SeqCst), "no page of B is read");
+
+    // A push to the base branch only refuses the old cursor too.
+    *current.lock().expect("state") = ('4', '2');
+    assert!(
+        client
+            .diff(&lookup, &json!({"cursor":cursor}))
+            .await
+            .is_err(),
+        "changed base"
+    );
+    assert!(
+        !files_read.load(Ordering::SeqCst),
+        "no page of the new base"
+    );
+
+    // The PR moves while a page is read: the page is refused, not labelled A.
+    *current.lock().expect("state") = ('1', '2');
+    *move_on_files.lock().expect("mover") = Some(('1', '5'));
+    assert!(
+        client
+            .diff(&lookup, &json!({"cursor":cursor}))
+            .await
+            .is_err(),
+        "a page read across a push"
+    );
+
+    // The caller's expected pair must match the cursor's and the host's.
+    *current.lock().expect("state") = ('1', '2');
+    let mut other = json!({"cursor":cursor});
+    other["baseSha"] = json!(sha('4'));
+    other["headSha"] = json!(sha('2'));
+    assert!(
+        client.diff(&lookup, &other).await.is_err(),
+        "pair against cursor"
+    );
+    let mut same = json!({"cursor":cursor});
+    same["baseSha"] = json!(sha('1'));
+    same["headSha"] = json!(sha('2'));
+    let second = client.diff(&lookup, &same).await.expect("page 2 of A");
+    assert_eq!(
+        second["nextCursor"],
+        format!("3.{}.{}", sha('1'), sha('2')),
+        "later cursors stay pinned"
+    );
+    let stale = json!({"baseSha":sha('1'),"headSha":sha('5')});
+    assert!(
+        client.diff(&lookup, &stale).await.is_err(),
+        "page 1 of a stale pair"
+    );
+}
+
+#[tokio::test]
+async fn a_review_on_a_changed_comparison_writes_nothing() {
+    use crate::http::fake;
+    let server = fake::serve(|request| {
+        if request.path == "/repos/a/b/pulls/7" {
+            return (200, pull_record('1', '2'));
+        }
+        if request.path != "/graphql" {
+            return (200, "{}".into());
+        }
+        (
+            200,
+            json!({"data":{"repository":{"viewerPermission":"WRITE","pullRequest":{"viewerDidAuthor":false}}}})
+                .to_string(),
+        )
+    })
+    .await;
+    let stubs = StubDir::new("pr-review-pin");
+    stubs.executable("gh", &[], "printf '%s\\n' fake-pr-token");
+    let client = connect(&stubs, &server.base).await;
+    let lookup = Lookup::new("a/b", 7).expect("lookup");
+    let review = |base: Value, head: Value| json!({"verdict":"comment","body":"looks fine","comments":[],"baseSha":base,"headSha":head});
+    let writes = |server: &fake::FakeServer| {
+        server
+            .requests
+            .lock()
+            .expect("requests")
+            .iter()
+            .filter(|r| r.method != "GET" && r.path != "/graphql")
+            .count()
+    };
+    for (stale, why) in [
+        (review(json!(sha('1')), json!(sha('5'))), "new head"),
+        (review(json!(sha('4')), json!(sha('2'))), "new base"),
+    ] {
+        let error = client
+            .action(&lookup, "submitReview", &stale)
+            .await
+            .expect_err(why);
+        assert!(error.to_string().contains("changed"), "{why}: {error}");
+        assert_eq!(writes(&server), 0, "{why}: zero GitHub writes");
+    }
+    for malformed in [
+        review(json!(sha('1')), Value::Null),
+        review(json!("1111111"), json!(sha('2'))),
+        review(json!(sha('1')), json!(42)),
+    ] {
+        assert!(super::actions::validate("submitReview", &malformed).is_err());
+        let before = server.requests.lock().expect("requests").len();
+        assert!(
+            client
+                .action(&lookup, "submitReview", &malformed)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            server.requests.lock().expect("requests").len(),
+            before,
+            "a malformed pair asks nothing"
+        );
+    }
+    assert_eq!(writes(&server), 0, "zero GitHub writes");
+
+    client
+        .action(
+            &lookup,
+            "submitReview",
+            &review(json!(sha('1')), json!(sha('2'))),
+        )
+        .await
+        .expect("current comparison");
+    let requests = server.requests.lock().expect("requests");
+    let posted: Vec<_> = requests
+        .iter()
+        .filter(|r| r.method == "POST" && r.path == "/repos/a/b/pulls/7/reviews")
+        .collect();
+    assert_eq!(posted.len(), 1, "one write");
+    assert_eq!(
+        serde_json::from_str::<Value>(&posted[0].body).expect("body"),
+        json!({"event":"COMMENT","body":"looks fine","comments":[],"commit_id":sha('2')}),
+        "pinned to the head"
+    );
+    let record = requests
+        .iter()
+        .rposition(|r| r.path == "/repos/a/b/pulls/7")
+        .expect("recheck");
+    let post = requests
+        .iter()
+        .position(|r| r.path == "/repos/a/b/pulls/7/reviews")
+        .expect("post");
+    assert!(record < post, "rechecked just before the write");
+    assert!(
+        requests.iter().all(|r| r
+            .headers
+            .iter()
+            .any(|(k, v)| k == "authorization" && v == "Bearer fake-pr-token")),
+        "one credential"
     );
 }
 

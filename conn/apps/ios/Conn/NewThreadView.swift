@@ -167,7 +167,7 @@ struct NewTaskProjectPickerView: View {
             onSelect(id, title)
         } label: {
             HStack(spacing: 12) {
-                ProjectFaviconView(title: id == nil ? nil : title, size: 28)
+                ProjectFaviconView(identity: id == nil ? .general : .title(title), size: 28)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
                         .font(.system(size: 16, weight: .medium))

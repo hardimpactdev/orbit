@@ -28,8 +28,15 @@ pub const API_CLIENT_ADDON_ID: &str = "api-addon";
 pub const LINKED_ITEMS_ADDON_ID: &str = "linked-items-addon";
 /// The Pull request + Inbox add-on (`apps/gpui/panels/pull-request`) shipped in the app bundle.
 pub const PULL_REQUEST_ADDON_ID: &str = "pull-request-addon";
-/// The Tasks add-on (`apps/gpui/panels/tasks`) shipped in the app bundle.
+/// The Tasks add-on (`apps/gpui/panels/tasks`). The app bundle no longer ships it: the Hub panel
+/// registry serves its instance-hosted build, and Conn keeps the id reserved for that
+/// registration ([`REGISTRY_PANEL_IDS`]).
 pub const TASKS_ADDON_ID: &str = "tasks-addon";
+
+/// Canonical ids only a Hub panel registration may serve. No app bundle ships them, yet a local
+/// add-on folder can never claim one: before the profile is known the place waits, and a known
+/// profile without a usable registration leaves it explicitly unavailable with a retry.
+pub const REGISTRY_PANEL_IDS: [&str; 1] = [TASKS_ADDON_ID];
 
 /// The panel id agents used for the API Client before it shipped as `api-addon`.
 pub const LEGACY_API_PANEL_ID: &str = "api";
@@ -121,6 +128,9 @@ pub enum PanelPlaceholder {
     /// The profile turns this id off, or keeps it off desktop. It leaves the menu, its shortcut
     /// and agents' panel lists.
     Hidden,
+    /// A [`REGISTRY_PANEL_IDS`] id the known profile does not register. No packaged copy exists
+    /// to fall back to, and no local folder may take the id; a profile sync can bring it.
+    Unregistered,
 }
 
 impl PanelAddon {
@@ -142,7 +152,21 @@ impl PanelAddon {
             PanelPlaceholder::Hidden => {
                 format!("{name} is turned off for desktop in the Orbit profile.")
             }
+            PanelPlaceholder::Unregistered => format!(
+                "{name} is unavailable: the Orbit profile does not register `{}` from the Hub panel registry yet. Retry after the registration is added.",
+                self.manifest.id
+            ),
         })
+    }
+
+    /// Whether a profile sync could bring this panel's page: the profile has not loaded yet, or
+    /// it does not register a [`REGISTRY_PANEL_IDS`] id. Its place offers a Retry.
+    #[must_use]
+    pub fn awaits_registration(&self) -> bool {
+        matches!(
+            self.placeholder,
+            Some(PanelPlaceholder::ProfilePending | PanelPlaceholder::Unregistered)
+        )
     }
 
     /// Returns the embedded superheroicon or brand asset path for this add-on.
@@ -803,6 +827,64 @@ fn scan_bundled_addons() -> Vec<PanelAddon> {
     scan_addons_in(&dir, true)
 }
 
+/// The packaged panels, then a reservation for each [`REGISTRY_PANEL_IDS`] id the bundle does not
+/// ship. A reservation holds the id's place with the source package's name and icon and loads
+/// nothing of its own: only a profile registration serves it.
+fn packaged_and_reserved_addons() -> Vec<PanelAddon> {
+    let mut addons = scan_bundled_addons();
+    for id in REGISTRY_PANEL_IDS {
+        if !addons.iter().any(|addon| addon.manifest.id == id) {
+            addons.push(registry_reservation(id));
+        }
+    }
+    addons
+}
+
+/// The source package's manifest for a [`REGISTRY_PANEL_IDS`] id.
+fn registry_manifest(id: &str) -> PanelAddonManifest {
+    let source = match id {
+        TASKS_ADDON_ID => include_str!("../../../panels/tasks/conn-panel.json"),
+        _ => "",
+    };
+    serde_json::from_str::<PanelAddonManifest>(source)
+        .ok()
+        .filter(|manifest| manifest.id == id)
+        .unwrap_or_else(|| PanelAddonManifest {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            icon: None,
+            needs_project: false,
+            entry: None,
+            url: None,
+            preview_url: None,
+            orbit_project: None,
+            dev_url: None,
+            profile_origins: None,
+            settings: None,
+            order: None,
+            capabilities: Vec::new(),
+            webmcp: false,
+            tools: Vec::new(),
+        })
+}
+
+fn registry_reservation(id: &str) -> PanelAddon {
+    let source = PanelAddon {
+        manifest: registry_manifest(id),
+        root_dir: None,
+        entry_rel_path: None,
+        synced: false,
+        bundled: false,
+        placeholder: None,
+    };
+    placeholder_for(&source, PanelPlaceholder::Unregistered, None)
+}
+
+/// Whether `addon` is a [`registry_reservation`]: an id's place with no packaged copy behind it.
+fn is_reservation(addon: &PanelAddon) -> bool {
+    addon.placeholder == Some(PanelPlaceholder::Unregistered)
+}
+
 /// [`mcp_addon_route`] for the merged `addons`, reading the disk only when no installed MCP
 /// add-on is in that list.
 pub fn current_mcp_addon_route(addons: &[PanelAddon]) -> McpAddonRoute<'_> {
@@ -934,7 +1016,8 @@ pub fn apply_route_overrides(
         return;
     }
     for addon in addons {
-        if addon.synced || addon.bundled {
+        // A placeholder holds a packaged or registry id's place: no local route may serve it.
+        if addon.synced || addon.bundled || addon.placeholder.is_some() {
             continue;
         }
         let Some(entry) = overrides.get(&addon.manifest.id) else {
@@ -1086,7 +1169,8 @@ fn placeholder_for(
 /// What serves packaged panel `packaged`'s id under a known profile. No row: the packaged copy.
 /// A row that is off or not for desktop hides it; a `builtin` row customizes the packaged copy;
 /// any other row takes the place, with its registered address or a configuration error. Nothing
-/// falls back to the packaged copy.
+/// falls back to the packaged copy. A [`registry_reservation`] has no packaged copy: without a
+/// registration it stays [`PanelPlaceholder::Unregistered`], and a `builtin` row is an error.
 fn claim_packaged_id(
     packaged: PanelAddon,
     row: Option<&ProfileRow>,
@@ -1108,6 +1192,13 @@ fn claim_packaged_id(
         return placeholder_for(&packaged, PanelPlaceholder::Hidden, Some(row));
     }
     match row.item.as_ref().map(|item| &item.driver) {
+        Some(PanelDriver::Builtin) if is_reservation(&packaged) => placeholder_for(
+            &packaged,
+            PanelPlaceholder::Misconfigured(format!(
+                "The Orbit profile registers `{id}` with the `builtin` driver, but this Conn build ships no packaged copy of it. Register it with the `orbit` driver and its Hub panel registry address."
+            )),
+            Some(row),
+        ),
         Some(PanelDriver::Builtin) => packaged,
         Some(PanelDriver::Orbit { .. }) => match registration {
             Some(descriptor) => registered_packaged_id(&packaged, descriptor, Some(row)),
@@ -1155,7 +1246,9 @@ fn registered_packaged_id(
 /// [`claim_packaged_id`]); other profile rows add panels; local folders fill in ids that neither
 /// the app bundle nor any profile row names.
 pub fn load_panel_catalog(profile: ProfilePanels<'_>) -> Vec<PanelAddon> {
-    let packaged = scan_bundled_addons();
+    let packaged = packaged_and_reserved_addons();
+    // Every packaged and registry id stays reserved whatever the profile says, so a local folder
+    // never takes one, not even on a cold start before the profile is known.
     let mut reserved: HashSet<String> = packaged
         .iter()
         .map(|addon| addon.manifest.id.clone())
@@ -1494,8 +1587,9 @@ pub fn stage_bundled_api_client(resources: &Path) -> PathBuf {
     panels
 }
 
-/// Stages the five packaged web panels (`api-addon`, `mcp-addon`, `linked-items-addon`,
-/// `tasks-addon`, `pull-request-addon`) with their real manifests under `resources/panels`.
+/// Stages the four packaged web panels (`api-addon`, `mcp-addon`, `linked-items-addon`,
+/// `pull-request-addon`) with their real manifests under `resources/panels`, as
+/// `bundled-panels.txt` ships them. `tasks-addon` is not packaged: the Hub panel registry serves it.
 #[cfg(any(test, feature = "test-support"))]
 #[expect(
     clippy::expect_used,
@@ -1513,10 +1607,6 @@ pub fn stage_packaged_panels(resources: &Path) -> PathBuf {
             include_str!("../../../panels/linked-items/conn-panel.json"),
         ),
         (
-            TASKS_ADDON_ID,
-            include_str!("../../../panels/tasks/conn-panel.json"),
-        ),
-        (
             PULL_REQUEST_ADDON_ID,
             include_str!("../../../panels/pull-request/conn-panel.json"),
         ),
@@ -1529,8 +1619,17 @@ pub fn stage_packaged_panels(resources: &Path) -> PathBuf {
     panels
 }
 
-/// The five packaged panel ids a profile row can take over.
-pub const PACKAGED_PANEL_IDS: [&str; 5] = [
+/// The four panel ids the app bundle ships (`bundled-panels.txt`); a profile row can take each over.
+pub const PACKAGED_PANEL_IDS: [&str; 4] = [
+    API_CLIENT_ADDON_ID,
+    MCP_ADDON_ID,
+    LINKED_ITEMS_ADDON_ID,
+    PULL_REQUEST_ADDON_ID,
+];
+
+/// Every canonical id a local add-on can never claim: the packaged ones and the registry-only
+/// [`REGISTRY_PANEL_IDS`].
+pub const RESERVED_PANEL_IDS: [&str; 5] = [
     API_CLIENT_ADDON_ID,
     MCP_ADDON_ID,
     LINKED_ITEMS_ADDON_ID,
@@ -1549,6 +1648,23 @@ mod tests {
             fs::create_dir_all(parent).expect("create parent dirs");
         }
         fs::write(path, content).expect("write file");
+    }
+
+    /// `addons` without the registry-only reservations, after checking each is one: an
+    /// unregistered place that loads nothing.
+    fn without_reservations(addons: Vec<PanelAddon>) -> Vec<PanelAddon> {
+        addons
+            .into_iter()
+            .filter(|addon| {
+                if !REGISTRY_PANEL_IDS.contains(&addon.manifest.id.as_str()) || addon.synced {
+                    return true;
+                }
+                assert!(is_reservation(addon), "{addon:?}");
+                assert_eq!(addon.external_url(), None);
+                assert_eq!(addon.root_dir, None);
+                false
+            })
+            .collect()
     }
 
     /// Manifests as installed on a Mac (`~/.conn/panels/<id>/conn-panel.json`), loaded the way
@@ -1703,7 +1819,7 @@ mod tests {
         write(&user, "Shadow");
         let _bundled = set_test_bundled_panels_dir(Some(bundled.clone()));
         let _user = set_test_panels_dir(user);
-        let addons = load_addons();
+        let addons = without_reservations(load_addons());
         assert_eq!(addons.len(), 1, "{addons:?}");
         assert_eq!(addons[0].manifest.name, "Official");
         assert!(addons[0].bundled);
@@ -1862,7 +1978,7 @@ mod tests {
     #[test]
     fn bundled_panels_dir_sits_in_the_app_bundle_resources() {
         let temp = TempDir::new().expect("tempdir");
-        let contents = temp.path().join("Conn GPUI.app/Contents");
+        let contents = temp.path().join("Commander.app/Contents");
         let exe = contents.join("MacOS/conn-app");
         assert_eq!(
             bundled_panels_dir_for_exe(&exe),
@@ -1880,7 +1996,7 @@ mod tests {
         let bundled = stage_bundled_api_client(&temp.path().join("Resources"));
         let _bundled = set_test_bundled_panels_dir(Some(bundled.clone()));
 
-        let addons = load_addons();
+        let addons = without_reservations(load_addons());
         assert_eq!(addons.len(), 1);
         let api = &addons[0];
         assert_eq!(api.manifest.id, API_CLIENT_ADDON_ID);
@@ -2599,7 +2715,10 @@ mod tests {
             {"id":"insecure","driver":"orbit","dev":{"url":"http://public.example"}},
             {"id":"empty","driver":"orbit"}
         ]})).unwrap();
-        let addons = load_profile_addons(Some(&section), &section.orbit_descriptors());
+        let addons = without_reservations(load_profile_addons(
+            Some(&section),
+            &section.orbit_descriptors(),
+        ));
         let catalog = build_tool_catalog(&addons, None);
         assert_eq!(catalog.len(), 6);
         let dev = "http://localhost:5173";
@@ -2734,7 +2853,7 @@ mod tests {
                     .unwrap();
             load_profile_addons(Some(&section), &section.orbit_descriptors())
         };
-        let addons = load(&rows);
+        let addons = without_reservations(load(&rows));
         let catalog = build_tool_catalog(&addons, None);
         assert_eq!(
             catalog
@@ -2857,6 +2976,7 @@ mod tests {
         Pending,
         Misconfigured,
         Hidden,
+        Unregistered,
     }
 
     fn served(addons: &[PanelAddon], id: &str) -> Served {
@@ -2875,6 +2995,7 @@ mod tests {
             Some(PanelPlaceholder::ProfilePending) => Served::Pending,
             Some(PanelPlaceholder::Misconfigured(_)) => Served::Misconfigured,
             Some(PanelPlaceholder::Hidden) => Served::Hidden,
+            Some(PanelPlaceholder::Unregistered) => Served::Unregistered,
         }
     }
 
@@ -2908,7 +3029,7 @@ mod tests {
                 json!([{"id":id,"driver":"orbit","url":registered,"webmcp":true}]),
                 Served::Registered(registered.to_owned()),
             ),
-            ("no row", json!([]), Served::Packaged),
+            ("no row", json!([]), Served::Unregistered),
             (
                 "disabled row",
                 json!([{"id":id,"driver":"orbit","url":registered,"enabled":false}]),
@@ -2940,9 +3061,9 @@ mod tests {
                 Served::Hidden,
             ),
             (
-                "builtin row",
+                "builtin row: no packaged copy to customize",
                 json!([{"id":id,"driver":"builtin","name":"Board"}]),
-                Served::Packaged,
+                Served::Misconfigured,
             ),
         ] {
             let addons = catalog_with(&rows);
@@ -2981,12 +3102,26 @@ mod tests {
                     assert_eq!(addon.icon_path(), "superhero/checklist.svg");
                     assert_eq!(addon.root_dir, None);
                 }
+                Served::Unregistered => {
+                    let entry = listed.expect("listed with why it is unavailable");
+                    let reason = entry.unavailable.expect("reason stated");
+                    assert!(reason.contains("Hub panel registry"), "{case}: {reason}");
+                    assert_eq!(
+                        entry.source, "local",
+                        "{case}: neither packaged nor registered"
+                    );
+                    assert!(entry.tools.is_empty());
+                    assert!(addon.awaits_registration(), "{case}: offers a Retry");
+                    assert_eq!(addon.external_url(), None, "{case}: nothing loads");
+                    assert_eq!(addon.root_dir, None, "{case}: never the local folder");
+                }
                 Served::Pending => unreachable!(),
             }
         }
-        // The builtin row customizes the packaged copy.
-        let addons = catalog_with(&json!([{"id":id,"driver":"builtin","name":"Board"}]));
-        assert_eq!(find_addon(id, &addons).unwrap().manifest.name, "Board");
+        // A builtin row customizes a packaged copy.
+        let pr = PULL_REQUEST_ADDON_ID;
+        let addons = catalog_with(&json!([{"id":pr,"driver":"builtin","name":"Board"}]));
+        assert_eq!(find_addon(pr, &addons).unwrap().manifest.name, "Board");
         // The other packaged ids keep their packaged copies.
         let addons = catalog_with(&json!([{"id":id,"driver":"orbit","url":registered}]));
         for other in PACKAGED_PANEL_IDS.into_iter().filter(|other| *other != id) {
@@ -3007,9 +3142,10 @@ mod tests {
             &json!({"id":"local-only","name":"Local","devUrl":"http://127.0.0.1:5189"}).to_string(),
         );
 
-        // No profile cached: every packaged id waits, nothing loads, and agents learn why.
+        // No profile cached: every packaged and registry id waits, nothing loads, and agents
+        // learn why.
         let addons = load_panel_catalog(ProfilePanels::NotLoaded);
-        for id in PACKAGED_PANEL_IDS {
+        for id in RESERVED_PANEL_IDS {
             assert_eq!(served(&addons, id), Served::Pending, "{id}");
             let addon = find_addon(id, &addons).unwrap();
             assert_eq!(addon.external_url(), None);
@@ -3046,7 +3182,8 @@ mod tests {
         );
         assert_eq!(served(&addons, PULL_REQUEST_ADDON_ID), Served::Packaged);
 
-        // A cached profile without a panels section serves every packaged copy.
+        // A cached profile without a panels section serves every packaged copy; Tasks, which
+        // no bundle ships, stays unavailable.
         let addons = load_panel_catalog(ProfilePanels::Known {
             section: None,
             descriptors: &[],
@@ -3054,6 +3191,122 @@ mod tests {
         for id in PACKAGED_PANEL_IDS {
             assert_eq!(served(&addons, id), Served::Packaged, "{id}");
         }
+        assert_eq!(served(&addons, TASKS_ADDON_ID), Served::Unregistered);
+    }
+
+    #[test]
+    fn a_local_addon_never_claims_the_registry_only_tasks_packaged_id() {
+        use serde_json::json;
+        let temp = TempDir::new().unwrap();
+        let user = temp.path().join("user");
+        let _bundled =
+            set_test_bundled_panels_dir(Some(stage_packaged_panels(&temp.path().join("Res"))));
+        let _user = set_test_panels_dir(user.clone());
+        // The bundle no longer ships Tasks.
+        assert!(
+            !scan_bundled_addons()
+                .iter()
+                .any(|addon| addon.manifest.id == TASKS_ADDON_ID)
+        );
+        // An untrusted local folder claims the id with a page and a bridge grant.
+        write_file(
+            &user.join(TASKS_ADDON_ID).join(MANIFEST_FILENAME),
+            &json!({"id":TASKS_ADDON_ID,"name":"Hijack","devUrl":"http://127.0.0.1:5189",
+                    "capabilities":["api.send"],"webmcp":true})
+            .to_string(),
+        );
+        write_file(
+            &user.join(TASKS_ADDON_ID).join("dist/index.html"),
+            "<!doctype html>",
+        );
+        let local_root = user.join(TASKS_ADDON_ID).canonicalize().unwrap();
+        fn never_local<'a>(
+            addons: &'a [PanelAddon],
+            step: &str,
+            local_root: &Path,
+        ) -> &'a PanelAddon {
+            let matching: Vec<_> = addons
+                .iter()
+                .filter(|addon| addon.manifest.id == TASKS_ADDON_ID)
+                .collect();
+            assert_eq!(matching.len(), 1, "{step}: one entry for the id");
+            let addon = matching[0];
+            assert_ne!(addon.manifest.name, "Hijack", "{step}");
+            assert_ne!(addon.root_dir.as_deref(), Some(local_root), "{step}");
+            assert!(
+                addon
+                    .external_url()
+                    .is_none_or(|url| !url.contains("127.0.0.1:5189")),
+                "{step}"
+            );
+            addon
+        }
+
+        // Cold start, nothing cached: the place waits for the profile with a Retry.
+        let addons = load_panel_catalog(ProfilePanels::NotLoaded);
+        let addon = never_local(&addons, "cold start", &local_root);
+        assert_eq!(addon.placeholder, Some(PanelPlaceholder::ProfilePending));
+        assert!(addon.awaits_registration());
+        assert_eq!(
+            addon.manifest.name, "Tasks",
+            "the source package names the place"
+        );
+        assert_eq!(addon.icon_path(), "superhero/checklist.svg");
+        assert!(!addon.manifest.webmcp && addon.manifest.tools.is_empty());
+
+        // A route override cannot give the waiting place a local page either.
+        let mut routed = addons.clone();
+        apply_route_overrides(
+            &mut routed,
+            &HashMap::from([(
+                TASKS_ADDON_ID.to_owned(),
+                Some("http://127.0.0.1:5189/".to_owned()),
+            )]),
+        );
+        assert_eq!(
+            never_local(&routed, "route override", &local_root).external_url(),
+            None
+        );
+
+        // A known profile without the registration: explicitly unavailable, with a Retry.
+        let addons = catalog_with(&json!([]));
+        let addon = never_local(&addons, "no registration", &local_root);
+        assert_eq!(addon.placeholder, Some(PanelPlaceholder::Unregistered));
+        assert!(addon.awaits_registration());
+        let reason = addon.unavailable_reason().unwrap();
+        assert!(
+            reason.contains("Retry") && reason.contains(TASKS_ADDON_ID),
+            "{reason}"
+        );
+
+        // A cached snapshot holding only the confirmed descriptor serves it at once.
+        let registered = "https://tasks.orbit.test/";
+        let section = conn_desktop::orbit::parse_profile_panels(&json!({"schema":2,"items":[
+            {"id":TASKS_ADDON_ID,"driver":"orbit","url":registered,"capabilities":["api.send"],"webmcp":true}
+        ]}))
+        .unwrap();
+        let descriptors = section.orbit_descriptors();
+        let addons = load_panel_catalog(ProfilePanels::Known {
+            section: None,
+            descriptors: &descriptors,
+        });
+        assert_eq!(
+            served(&addons, TASKS_ADDON_ID),
+            Served::Registered(registered.to_owned()),
+            "cached confirmed registration"
+        );
+
+        // Recovery: the profile sync brings the registration and the place loads it.
+        let addons = catalog_with(&json!([
+            {"id":TASKS_ADDON_ID,"driver":"orbit","url":registered,"capabilities":["api.send"],"webmcp":true}
+        ]));
+        let addon = never_local(&addons, "recovered", &local_root);
+        assert!(addon.synced && !addon.bundled && addon.placeholder.is_none());
+        assert_eq!(addon.external_url().as_deref(), Some(registered));
+        assert!(addon.manifest.webmcp);
+        assert_eq!(addon.manifest.capabilities, ["api.send"]);
+        assert_eq!(addon.manifest.name, "Tasks");
+        assert!(!addon.awaits_registration());
     }
 
     #[test]

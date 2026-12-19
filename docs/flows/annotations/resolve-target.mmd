@@ -1,0 +1,70 @@
+sequenceDiagram
+  %% command: annotation:resolve-target
+  %% kind: annotation.resolve_target
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=target tone=amber
+  participant C as Browser surface<br/>Chrome · Commander Browser
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  C->>G: Resolve a captured origin to its target<br/>POST /api/v1/annotations/resolve-target
+  %%> Request:
+  %%> - JSON body `{"origin": "https://HOST", "surface": "chrome" | "commander_browser", "expected_target": {"project_id": 3, "instance_id": 9}}`; `expected_target` and its `instance_id` are optional
+  %%> - only the origin: never capture contents, a screenshot or selected text; any other field is refused
+  %%> - HTTP only: no MCP tool offers this read
+  Note over G: Authenticate request and check the body<br/>WireGuard peer · origin · node access · body
+  %%> Guards:
+  %%> - requires WireGuard peer identity, an allowed browser origin and a grant to at least one node (`403`); these refusals do not depend on the body
+  %%> - `origin` must be exactly `https://` and a lowercase host name of at least two labels, with no port, credentials, path, query, fragment, IP address or wildcard (`422 validation.failed`)
+  %%> - `surface` must be `chrome` or `commander_browser`; `expected_target` must hold a positive `project_id` and an optional positive `instance_id` (`422 validation.failed`)
+  %%> - no refusal repeats what was sent
+  %%> - `surface` and `expected_target` never grant access: the caller's own grants decide
+  alt valid body
+    G->>D: Read the Routes, the Instance and access<br/>routes · instances · operations · node_access
+    %%> What it does:
+    %%> - one transaction reads the Route lookup and both access checks, so they see one state of the records
+    %%> - direct: the one Route whose `domain` is the host, `active`, naming an `active` Instance on the Route's node whose Project serves web pages
+    %%> - public proxy: otherwise exactly one `active`, `public` custom proxy Route on the host, with no restricted proxy policy, no GitHub webhook and no Mailpit ownership, whose upstream is `https://HOST2` or `https://HOST2:443`, and HOST2's own Route is a direct match as above
+    %%> - a running Route Operation that changes a matched Route or moves a Route onto a matched host makes the answer `ambiguous`
+    %%> - access: the caller reaches the Instance's Project, and holds grants to the Instance's node and to its worker node when it has one, or has Gateway authority
+    %%> Not included:
+    %%> - no proxy chain or cycle, private or plain-HTTP proxy, other upstream port, path or address
+    %%> - no suffix, wildcard, parent-domain or Instance-name guess; `instances.domain` alone never matches
+    %%> - no website contact, wake, node contact, Operation, JetStream order or RPC, and no cache
+    D-->>G: Route, Instance and grant rows
+    alt the caller may read the one target
+      alt it matches expected_target, or none was sent
+        G-->>C: 200 resolved<br/>data.target
+        %%> Result:
+        %%> - `{"data":{"outcome":"resolved","target":{"project_id":3,"instance_id":9,"route":"direct"}}}`; `route` is `direct` or `public_proxy`
+        %%> - an `asleep` Instance resolves and stays asleep
+        %%> Activity:
+        %%> - Activity records `annotation:resolve-target` with the method and the literal path; never the origin, the body or the target
+      else it differs from expected_target
+        G-->>C: 200 stale<br/>data.outcome
+        %%> Result:
+        %%> - `{"data":{"outcome":"stale"}}`: no identifier on either side
+      end
+    else no access to the target
+      G-->>C: 200 unauthorized<br/>data.outcome
+      %%> Result:
+      %%> - `{"data":{"outcome":"unauthorized"}}`: no identifier, even when `expected_target` named the target
+    else more than one Route could answer
+      G-->>C: 200 ambiguous<br/>data.outcome
+      %%> Result:
+      %%> - `{"data":{"outcome":"ambiguous"}}`: no candidate
+    else no supported Route serves the host
+      G-->>C: 200 unresolved<br/>data.outcome
+      %%> Result:
+      %%> - `{"data":{"outcome":"unresolved"}}`: no upstream, Route or Instance detail
+    end
+  else refused or failed
+    G--xC: Error reply<br/>403 · 422 · 500
+    %%> Errors:
+    %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`): unknown WireGuard peer, forbidden browser origin, or a caller with no node access at all
+    %%> - `422 validation.failed`: the body is not a JSON object, a field is missing or malformed, or an unknown field was sent
+    %%> - `500 internal`: internal database error
+    %%> Activity:
+    %%> - every refusal is recorded with its error code and the literal path; never the body
+  end

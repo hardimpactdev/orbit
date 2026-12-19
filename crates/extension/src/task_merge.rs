@@ -264,12 +264,15 @@ pub trait TaskReviews: Send + Sync + 'static {
     fn admission_refusal(&self, task: i64) -> BoxFuture<'_, HostResult<Option<String>>>;
 
     /// Considers a signed GitHub event that may show a conflict on the task's published pull request. Takes the task
-    /// lock itself, so call it without holding it. Every refusal is silent: the task stays as it is.
+    /// lock itself, so call it without holding it. Every refusal is silent: the task stays as it is. `mergeable` is
+    /// GitHub's mergeability the caller just read: unless it is `Some(false)` no round can start, so only a running
+    /// round is reported and GitHub is not read again.
     fn conflict_event(
         &self,
         host: Arc<dyn Host>,
         task: i64,
         number: u64,
+        mergeable: Option<bool>,
     ) -> BoxFuture<'_, HostResult<ConflictCheck>>;
 
     /// Whether [`TaskReviews::record_feedback`] would act on this feedback: record a fix-up, or flag the task at its

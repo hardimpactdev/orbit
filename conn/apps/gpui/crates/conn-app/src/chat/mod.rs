@@ -10,6 +10,9 @@ mod background_command;
 #[cfg(test)]
 mod background_command_shots;
 mod background_work;
+mod brief_proposal;
+#[cfg(test)]
+pub(crate) use self::brief_proposal::{BriefCardModel, ProposedWork};
 #[cfg(all(test, target_os = "macos"))]
 mod bottom_gap_tests;
 mod cache;
@@ -605,6 +608,11 @@ pub(crate) struct ChatView {
     /// The pending question's banner: lead-in, scroll, and what keeps the digit shortcuts live.
     question_panel: question_panel::QuestionPanelState,
     secret_forms: HashMap<String, cards::SecretFormState>,
+    /// The open thread's validated brief proposals, by tool item id.
+    brief_proposals: HashMap<String, conn_contract::brief_proposal::OrbitTaskBriefProposal>,
+    /// Brief proposal edits, in memory only, by thread and proposal item. They outlive a thread
+    /// switch and go on Cancel.
+    brief_edits: HashMap<brief_proposal::BriefKey, brief_proposal::BriefEdit>,
     /// MCP sign-in cards the user opened, by entry id.
     mcp_sign_in_cards: HashMap<String, mcp_sign_in::McpSignInCard>,
     mcp_sign_in_attempts: u64,
@@ -915,6 +923,8 @@ impl ChatView {
             user_input_cards: HashMap::new(),
             question_panel: question_panel::QuestionPanelState::new(cx),
             secret_forms: HashMap::new(),
+            brief_proposals: HashMap::new(),
+            brief_edits: HashMap::new(),
             mcp_sign_in_cards: HashMap::new(),
             mcp_sign_in_attempts: 0,
             mcp_sign_ins: conn_state::McpSignIns::default(),
@@ -1178,6 +1188,10 @@ impl ChatView {
     pub(crate) fn set_read_only(&mut self, read_only: bool, cx: &mut Context<'_, Self>) {
         if self.read_only != read_only {
             self.read_only = read_only;
+            // A read-only chat shows proposals without their editor.
+            if self.cache.set_brief_proposals(self.brief_fingerprints()) {
+                self.resync_timeline();
+            }
             cx.notify();
         }
     }

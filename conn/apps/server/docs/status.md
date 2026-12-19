@@ -573,6 +573,37 @@ refusals: unknown id, gone folder, folder replaced by a link, deleted and archiv
 reused worktree, root launch, isolation and another project. Four of the five tests fail on
 the code before this change. The archived-thread test only checks a refusal.
 
+## PR comparison bound to exact base and head (Phase 6F-2, 2026-12-18)
+
+Station's pull request reads and review writes now bind to one `(baseSha, headSha)` pair.
+`PullRequestDetail` and `PullRequestDiffResult` return `baseSha` and `headSha` (`baseRefOid` is in
+`PullRequestCore` and `PullRequestCheckContexts`, and every check page must match both).
+`PullRequestDiffInput`, `PullRequestDiffFileContentsInput` and `PullRequestSubmitReviewInput`
+accept an expected pair. Both fields are optional, so installed clients still work. A partial
+pair, a SHA that is not 40 or 64 hex digits, or a pair the PR no longer compares is refused before
+any GitHub write (`pull_requests/revision.rs`).
+
+- **Diff.** An unpinned page is read between two reads of the PR's REST record. A page read
+  across a push is refused, never labelled. This covers both the raw fast path and the 100-file
+  fallback. Cursors are `page.base.head`, so page 2 of one revision cannot follow page 1 of
+  another, base-only pushes included. Named-commit diffs keep their plain page cursors.
+- **Expansion.** File membership is confirmed against the same pair, and the old side is the
+  merge base of that exact pair.
+- **Cache.** The diff cache key is the `base...head` pair read first, not the held `updatedAt`.
+  That held-summary state (`lastGoodSummary`) is gone. A named pair shares the entry, and a
+  stale entry cannot answer a changed comparison. HTTP and RPC share this path.
+- **Review.** With a pair, `submitReview` rechecks it with the same credential just before the
+  write and sends `commit_id: headSha`. Without one, it sends the T3 request unchanged.
+  **Residual race:** GitHub's review endpoint has no base precondition. A base-only push between
+  the recheck and the POST still lands the review on the new comparison.
+
+Proof (synthetic hosts, no network): conn-source-control
+`diff_pages_never_mix_two_revisions`, `diff_expansion_refuses_a_changed_comparison_before_reading_contents`,
+`a_review_on_a_changed_comparison_writes_nothing` (zero writes) and `revision::tests`.
+conn-pull-requests `a_cached_diff_never_answers_a_changed_comparison` and
+`a_review_on_a_moved_pull_request_writes_nothing`. conn-server's HTTP diff test refuses a stale
+pair. Native Mac and iPhone PR diff UIs follow in 6F-4 and 6F-5.
+
 ## Launch in an existing folder on by default (Phase 2G-8, 2026-12-18)
 
 Station now launches threads in an existing folder. `EngineConfig::new` sets `folder_launch` to

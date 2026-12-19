@@ -2777,8 +2777,56 @@ pub(crate) fn is_macho_header(bytes: &[u8]) -> bool {
     }
 }
 
+/// Exact `CFBundleName` and `CFBundleDisplayName` required when `bundle` arrives under its
+/// primary [`ApprovedBundle::bundle_name`] directory, or `None` when the name is not pinned.
+const fn primary_bundle_display_name(bundle: ApprovedBundle) -> Option<&'static str> {
+    match bundle {
+        ApprovedBundle::ConnGpui => Some("Commander"),
+        ApprovedBundle::Station | ApprovedBundle::OrbitAgent | ApprovedBundle::Orbit => None,
+    }
+}
+
+/// Returns the approved top-level `.app` directory the immutable input ZIP is rooted at.
+///
+/// The Hub emits [`ApprovedBundle::bundle_name`]. During the one-release `Commander.app` →
+/// `Commander.app` rename transition, a payload from a not-yet-upgraded Hub still arrives under a
+/// name in [`ApprovedBundle::transition_legacy_bundle_names`]; it is signed under that same name.
+/// Only the first central-directory entry is peeked here: [`inspect_and_baseline_zip`] then holds
+/// every member to the returned root. Unknown roots fall back to the primary name so the full
+/// inspection reports the precise containment error.
+fn resolve_input_bundle_root(
+    scratch: &SigningScratch,
+    in_zip_name: &str,
+    bundle: ApprovedBundle,
+) -> Result<&'static str, ActionError> {
+    let (file, _st) = scratch.open_in_file(in_zip_name).map_err(|_| {
+        ActionError::coded(error_code::ARCHIVE_INVALID, "failed to open zip archive")
+    })?;
+    let config = ZipConfig {
+        archive_offset: ArchiveOffset::Known(0),
+    };
+    let archive = ZipArchive::with_config(config, file).map_err(|_| {
+        ActionError::coded(error_code::ARCHIVE_INVALID, "not a valid plain zip archive")
+    })?;
+    let first_name = archive
+        .file_names()
+        .next()
+        .and_then(Result::ok)
+        .map(std::borrow::Cow::into_owned)
+        .unwrap_or_default();
+    let first_root = first_name.split('/').next().unwrap_or_default();
+    Ok(bundle
+        .transition_legacy_bundle_names()
+        .iter()
+        .copied()
+        .find(|legacy| *legacy == first_root)
+        .unwrap_or_else(|| bundle.bundle_name()))
+}
+
 /// Validates extracted bundle contents against the approved bundle, helper, release version, and
-/// immutable source commit policy.
+/// immutable source commit policy. `bundle_root` is the received top-level `.app` directory name:
+/// [`ApprovedBundle::bundle_name`] or, during the rename transition release only, a
+/// [`ApprovedBundle::transition_legacy_bundle_names`] entry.
 #[allow(clippy::too_many_arguments)]
 fn validate_bundle_policy(
     inventory: &BTreeMap<String, TreeEntry>,
@@ -2788,8 +2836,18 @@ fn validate_bundle_policy(
     source_commit: &str,
     signed_cef_runtime: Option<&SignedCefRuntimeBinding>,
     info_plist_xml: &str,
+    bundle_root: &str,
     allow_code_signature: bool,
 ) -> Result<(), ActionError> {
+    if !bundle.accepts_bundle_name(bundle_root) {
+        return Err(ActionError::coded(
+            error_code::POLICY_VIOLATION,
+            format!(
+                "{}: top-level bundle directory is not an approved name for this bundle",
+                bounded_label(bundle_root, 96)
+            ),
+        ));
+    }
     let required_helpers: BTreeSet<ApprovedHelper> =
         bundle.required_helpers().iter().copied().collect();
     let mut provided_helpers = BTreeSet::new();
@@ -2827,6 +2885,15 @@ fn validate_bundle_policy(
     check_plist("CFBundlePackageType", "APPL")?;
     check_plist("CFBundleShortVersionString", release_version)?;
     check_plist(bundle.source_commit_plist_key(), source_commit)?;
+    // A bundle under its primary (renamed) directory must carry the matching visible name. A
+    // legacy transition directory (`Commander.app`) predates the rename, so its CFBundleName is
+    // not pinned; it is otherwise held to the identical identity, helper and entitlement policy.
+    if bundle_root == bundle.bundle_name()
+        && let Some(display_name) = primary_bundle_display_name(bundle)
+    {
+        check_plist("CFBundleName", display_name)?;
+        check_plist("CFBundleDisplayName", display_name)?;
+    }
     match plist.strings.get("CFBundleIconFile").map(String::as_str) {
         Some(actual) if bundle.matches_icon_plist_value(actual) => {}
         Some(_) => {
@@ -4638,7 +4705,7 @@ fn run_app_sign_body(
     // 4. Inspect immutable `in/input.zip` and build the authoritative baseline inventory +
     // immutable `baseline-Info.plist` + immutable baseline executables directly from the verified
     // archive (never from a user-writable directory).
-    let bundle_name = order.bundle.bundle_name();
+    let bundle_name = resolve_input_bundle_root(scratch, "input.zip", order.bundle)?;
     let mut sorted_helpers = order.helpers.clone();
     sorted_helpers.sort();
     let allowed_executables: Vec<String> = std::iter::once(order.bundle.main_executable_path())
@@ -4691,6 +4758,7 @@ fn run_app_sign_body(
         &order.source_commit,
         order.signed_cef_runtime.as_ref(),
         &plist_out.stdout,
+        bundle_name,
         false,
     )?;
 
@@ -4886,6 +4954,7 @@ fn run_app_sign_body(
         &order.source_commit,
         order.signed_cef_runtime.as_ref(),
         &verify_plist_out.stdout,
+        bundle_name,
         true,
     )
     .map_err(|err| err.with_code(error_code::VERIFY_FAILED))?;
@@ -5699,7 +5768,8 @@ mod tests {
   <key>CFBundleExecutable</key><string>conn-app</string>
   <key>CFBundleIconFile</key><string>Conn</string>
   <key>CFBundleIdentifier</key><string>com.nckrtl.conn</string>
-  <key>CFBundleName</key><string>Conn GPUI</string>
+  <key>CFBundleName</key><string>Commander</string>
+  <key>CFBundleDisplayName</key><string>Commander</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>{version}</string>{commit_line}{cef_ver_line}{cef_sha_line}{cef_bytes_line}
   <key>CFBundleURLTypes</key>
@@ -5786,68 +5856,78 @@ mod tests {
         cef_helper_exe: &[u8],
         cef_renderer_exe: &[u8],
     ) -> Vec<u8> {
+        conn_gpui_zip_rooted(
+            ApprovedBundle::ConnGpui.bundle_name(),
+            plist,
+            include_db_helper,
+            cef_helper_exe,
+            cef_renderer_exe,
+        )
+    }
+
+    /// Builds a Commander ZIP under an arbitrary top-level `root` directory so tests cover both
+    /// the primary `Commander.app` and the legacy rename-transition `Conn GPUI.app` payloads.
+    fn conn_gpui_zip_rooted(
+        root: &str,
+        plist: &str,
+        include_db_helper: bool,
+        cef_helper_exe: &[u8],
+        cef_renderer_exe: &[u8],
+    ) -> Vec<u8> {
         let app_exe = fake_macho(b"conn-app-bin");
         let browser_exe = fake_macho(b"conn-browser-panel-bin");
         let db_exe = fake_macho(b"conn-database-helper-bin");
-        let mut entries = vec![
-            ZipFixtureEntry {
-                path: "Conn GPUI.app/",
-                unix_mode: 0o040_755,
-                data: &[],
-            },
-            ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/",
-                unix_mode: 0o040_755,
-                data: &[],
-            },
-            ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/MacOS/",
-                unix_mode: 0o040_755,
-                data: &[],
-            },
-            ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/Resources/",
-                unix_mode: 0o040_755,
-                data: &[],
-            },
-            ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/Info.plist",
-                unix_mode: 0o100_644,
-                data: plist.as_bytes(),
-            },
-            ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/MacOS/conn-app",
-                unix_mode: 0o100_755,
-                data: &app_exe,
-            },
-            ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/MacOS/conn-browser-panel",
-                unix_mode: 0o100_755,
-                data: &browser_exe,
-            },
-            ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/MacOS/conn-cef-helper",
-                unix_mode: 0o100_755,
-                data: cef_helper_exe,
-            },
-            ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/MacOS/conn-cef-renderer",
-                unix_mode: 0o100_755,
-                data: cef_renderer_exe,
-            },
-            ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/Resources/Conn.icns",
-                unix_mode: 0o100_644,
-                data: b"icns",
-            },
+        let mut members: Vec<(String, u32, &[u8])> = vec![
+            (format!("{root}/"), 0o040_755, &[]),
+            (format!("{root}/Contents/"), 0o040_755, &[]),
+            (format!("{root}/Contents/MacOS/"), 0o040_755, &[]),
+            (format!("{root}/Contents/Resources/"), 0o040_755, &[]),
+            (
+                format!("{root}/Contents/Info.plist"),
+                0o100_644,
+                plist.as_bytes(),
+            ),
+            (
+                format!("{root}/Contents/MacOS/conn-app"),
+                0o100_755,
+                &app_exe,
+            ),
+            (
+                format!("{root}/Contents/MacOS/conn-browser-panel"),
+                0o100_755,
+                &browser_exe,
+            ),
+            (
+                format!("{root}/Contents/MacOS/conn-cef-helper"),
+                0o100_755,
+                cef_helper_exe,
+            ),
+            (
+                format!("{root}/Contents/MacOS/conn-cef-renderer"),
+                0o100_755,
+                cef_renderer_exe,
+            ),
+            (
+                format!("{root}/Contents/Resources/Conn.icns"),
+                0o100_644,
+                b"icns",
+            ),
         ];
         if include_db_helper {
-            entries.push(ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/MacOS/conn-database-helper",
-                unix_mode: 0o100_755,
-                data: &db_exe,
-            });
+            members.push((
+                format!("{root}/Contents/MacOS/conn-database-helper"),
+                0o100_755,
+                &db_exe,
+            ));
         }
+        let entries: Vec<ZipFixtureEntry<'_>> = members
+            .iter()
+            .map(|(path, unix_mode, data)| ZipFixtureEntry {
+                path: path.as_str(),
+                unix_mode: *unix_mode,
+                data,
+            })
+            .collect();
         build_zip(&entries)
     }
 
@@ -6702,7 +6782,7 @@ mod tests {
                     "conn-cef-renderer".to_owned(),
                     "com.nckrtl.conn.cef-renderer".to_owned(),
                 ),
-                ("Conn GPUI.app".to_owned(), "com.nckrtl.conn".to_owned()),
+                ("Commander.app".to_owned(), "com.nckrtl.conn".to_owned()),
             ]
         );
 
@@ -6711,7 +6791,7 @@ mod tests {
         assert!(ents.get("conn-browser-panel").unwrap().is_none());
         assert!(ents.get("conn-database-helper").unwrap().is_none());
         assert!(ents.get("conn-cef-helper").unwrap().is_none());
-        assert!(ents.get("Conn GPUI.app").unwrap().is_none());
+        assert!(ents.get("Commander.app").unwrap().is_none());
         let renderer_ent = ents
             .get("conn-cef-renderer")
             .unwrap()
@@ -6735,6 +6815,150 @@ mod tests {
             !scratch.exists(),
             "temp workspace must be cleaned on success"
         );
+    }
+
+    /// Top-level directory names present in an uploaded signed ZIP.
+    fn zip_top_level_roots(zip_bytes: &[u8]) -> BTreeSet<String> {
+        let archive = ZipArchive::new(Cursor::new(zip_bytes.to_vec())).expect("signed zip");
+        archive
+            .file_names()
+            .map(|name| {
+                let name = name.expect("utf-8 member name");
+                name.split('/').next().unwrap_or_default().to_owned()
+            })
+            .collect()
+    }
+
+    fn sign_commander_zip(zip: Vec<u8>) -> (Result<Value, ActionError>, FakeObjects) {
+        let params = order_json(ApprovedBundle::ConnGpui, conn_gpui_helpers(), &zip);
+        let objects = FakeObjects::with_input("sign-in-00000001", zip);
+        let runner = FakeRunner::new();
+        let out = run(&mini_root_host(), &objects, &runner, &params);
+        (out, objects)
+    }
+
+    /// Rename transition: a new Hub emits `Commander.app` (`CFBundleName`/`CFBundleDisplayName`
+    /// `Commander`) while a not-yet-upgraded Hub still emits `Conn GPUI.app`. This Technician
+    /// signs both under the same `com.nckrtl.conn` / Team `9SVJ4SYB9B` policy and keeps the
+    /// received root, and still refuses every other top-level name or a stale visible name.
+    #[test]
+    fn signs_commander_app_and_legacy_conn_gpui_app_during_rename_transition() {
+        let cef_helper = fake_macho(b"conn-web-standalone-helper");
+        let plist = conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT));
+
+        // (a) New Hub: `Commander.app` with the renamed visible name.
+        let (out, objects) = sign_commander_zip(conn_gpui_zip_rooted(
+            "Commander.app",
+            &plist,
+            true,
+            &cef_helper,
+            &cef_helper,
+        ));
+        let receipt: AppSignReceipt =
+            serde_json::from_value(out.expect("Commander.app must sign")).expect("receipt");
+        assert_eq!(receipt.bundle, ApprovedBundle::ConnGpui);
+        assert_eq!(receipt.bundle_id, "com.nckrtl.conn");
+        assert_eq!(receipt.team_id, TRUSTED_TEAM_ID);
+        let uploaded = objects.out_bucket.borrow();
+        assert_eq!(
+            zip_top_level_roots(uploaded.get("sign-out-0000001").expect("uploaded")),
+            BTreeSet::from(["Commander.app".to_owned()])
+        );
+        drop(uploaded);
+
+        // (b) Legacy Hub (transition release only): `Conn GPUI.app` with either the pre-rename
+        // or the renamed visible name signs under the identical identity policy and keeps its root.
+        let legacy_root = orbit_proto::macos_signing::LEGACY_CONN_GPUI_BUNDLE_NAME;
+        let legacy_plist =
+            plist.replace("<string>Commander</string>", "<string>Conn GPUI</string>");
+        for (label, legacy_plist) in [("pre-rename name", &legacy_plist), ("renamed", &plist)] {
+            let (out, objects) = sign_commander_zip(conn_gpui_zip_rooted(
+                legacy_root,
+                legacy_plist,
+                true,
+                &cef_helper,
+                &cef_helper,
+            ));
+            let receipt: AppSignReceipt =
+                serde_json::from_value(out.unwrap_or_else(|err| {
+                    panic!("legacy {legacy_root} ({label}) must sign: {err:?}")
+                }))
+                .expect("receipt");
+            assert_eq!(receipt.bundle_id, "com.nckrtl.conn");
+            assert_eq!(receipt.team_id, TRUSTED_TEAM_ID);
+            let uploaded = objects.out_bucket.borrow();
+            assert_eq!(
+                zip_top_level_roots(uploaded.get("sign-out-0000001").expect("uploaded")),
+                BTreeSet::from([legacy_root.to_owned()])
+            );
+        }
+
+        // Every other top-level name is still refused before signing.
+        for bad_root in [
+            "Commander Dev.app",
+            "commander.app",
+            "Conn.app",
+            "Conn Server.app",
+            "Conn GPUI Dev.app",
+        ] {
+            let (out, objects) = sign_commander_zip(conn_gpui_zip_rooted(
+                bad_root,
+                &plist,
+                true,
+                &cef_helper,
+                &cef_helper,
+            ));
+            let err = out.expect_err(bad_root);
+            assert_eq!(err.code(), error_code::ARCHIVE_INVALID, "{bad_root}");
+            assert!(objects.out_bucket.borrow().is_empty(), "{bad_root}");
+        }
+
+        // `Commander.app` must carry the renamed visible name: stale or missing names are refused.
+        let missing_display = plist.replace(
+            "\n  <key>CFBundleDisplayName</key><string>Commander</string>",
+            "",
+        );
+        assert_ne!(missing_display, plist);
+        for (label, bad_plist) in [
+            ("stale Conn GPUI CFBundleName", &legacy_plist),
+            ("missing CFBundleDisplayName", &missing_display),
+        ] {
+            let (out, objects) = sign_commander_zip(conn_gpui_zip_rooted(
+                "Commander.app",
+                bad_plist,
+                true,
+                &cef_helper,
+                &cef_helper,
+            ));
+            let err = out.expect_err(label);
+            assert_eq!(err.code(), error_code::POLICY_VIOLATION, "{label}");
+            assert!(objects.out_bucket.borrow().is_empty(), "{label}");
+        }
+
+        // A mixed archive with members under both roots is refused.
+        let mut mixed = conn_gpui_zip_rooted(legacy_root, &plist, true, &cef_helper, &cef_helper);
+        {
+            let mut writer = ZipWriter::new_append(Cursor::new(&mut mixed)).expect("append");
+            writer
+                .start_file(
+                    "Commander.app/Contents/Resources/extra.txt",
+                    SimpleFileOptions::default()
+                        .compression_method(CompressionMethod::Stored)
+                        .unix_permissions(0o644),
+                )
+                .unwrap();
+            writer.write_all(b"x").unwrap();
+            writer.finish().unwrap();
+        }
+        let (out, objects) = sign_commander_zip(mixed);
+        assert_eq!(
+            out.expect_err("mixed roots").code(),
+            error_code::ARCHIVE_INVALID
+        );
+        assert!(objects.out_bucket.borrow().is_empty());
+
+        // The legacy name is Commander-only: Station never accepts it.
+        assert!(!ApprovedBundle::Station.accepts_bundle_name(legacy_root));
     }
 
     #[test]
@@ -6937,64 +7161,64 @@ mod tests {
         assert_eq!(err.code(), error_code::POLICY_VIOLATION);
         assert!(objects.out_bucket.borrow().is_empty());
 
-        // 4. Rejects embedded Chromium Embedded Framework.framework inside Conn GPUI.app.
+        // 4. Rejects embedded Chromium Embedded Framework.framework inside Commander.app.
         let app_exe = fake_macho(b"conn-app-bin");
         let browser_exe = fake_macho(b"conn-browser-panel-bin");
         let db_exe = fake_macho(b"conn-database-helper-bin");
         let valid_plist = conn_gpui_plist(SAMPLE_VERSION, Some(SAMPLE_COMMIT));
         let embedded_fw_zip = build_zip(&[
             ZipFixtureEntry {
-                path: "Conn GPUI.app/",
+                path: "Commander.app/",
                 unix_mode: 0o040_755,
                 data: &[],
             },
             ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/",
+                path: "Commander.app/Contents/",
                 unix_mode: 0o040_755,
                 data: &[],
             },
             ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/MacOS/",
+                path: "Commander.app/Contents/MacOS/",
                 unix_mode: 0o040_755,
                 data: &[],
             },
             ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/Frameworks/",
+                path: "Commander.app/Contents/Frameworks/",
                 unix_mode: 0o040_755,
                 data: &[],
             },
             ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/Frameworks/Chromium Embedded Framework.framework/",
+                path: "Commander.app/Contents/Frameworks/Chromium Embedded Framework.framework/",
                 unix_mode: 0o040_755,
                 data: &[],
             },
             ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/Info.plist",
+                path: "Commander.app/Contents/Info.plist",
                 unix_mode: 0o100_644,
                 data: valid_plist.as_bytes(),
             },
             ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/MacOS/conn-app",
+                path: "Commander.app/Contents/MacOS/conn-app",
                 unix_mode: 0o100_755,
                 data: &app_exe,
             },
             ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/MacOS/conn-browser-panel",
+                path: "Commander.app/Contents/MacOS/conn-browser-panel",
                 unix_mode: 0o100_755,
                 data: &browser_exe,
             },
             ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/MacOS/conn-database-helper",
+                path: "Commander.app/Contents/MacOS/conn-database-helper",
                 unix_mode: 0o100_755,
                 data: &db_exe,
             },
             ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/MacOS/conn-cef-helper",
+                path: "Commander.app/Contents/MacOS/conn-cef-helper",
                 unix_mode: 0o100_755,
                 data: &cef_helper_bin,
             },
             ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/MacOS/conn-cef-renderer",
+                path: "Commander.app/Contents/MacOS/conn-cef-renderer",
                 unix_mode: 0o100_755,
                 data: &cef_helper_bin,
             },
@@ -7059,9 +7283,9 @@ mod tests {
                 "conn-cef-helper given allow-jit",
             ),
             (
-                "Conn GPUI.app",
+                "Commander.app",
                 "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>com.apple.security.cs.allow-jit</key><true/></dict></plist>",
-                "outer Conn GPUI.app given allow-jit",
+                "outer Commander.app given allow-jit",
             ),
         ] {
             let objects = FakeObjects::with_input("sign-in-00000001", zip.clone());
@@ -8957,69 +9181,69 @@ mod tests {
         let db_exe = fake_macho(b"conn-database-helper-bin");
         let gpui_missing_icns = build_zip(&[
             ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/Info.plist",
+                path: "Commander.app/Contents/Info.plist",
                 unix_mode: 0o100_644,
                 data: good_gpui_plist.as_bytes(),
             },
             ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/MacOS/conn-app",
+                path: "Commander.app/Contents/MacOS/conn-app",
                 unix_mode: 0o100_755,
                 data: &app_exe,
             },
             ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/MacOS/conn-browser-panel",
+                path: "Commander.app/Contents/MacOS/conn-browser-panel",
                 unix_mode: 0o100_755,
                 data: &browser_exe,
             },
             ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/MacOS/conn-database-helper",
+                path: "Commander.app/Contents/MacOS/conn-database-helper",
                 unix_mode: 0o100_755,
                 data: &db_exe,
             },
             ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/MacOS/conn-cef-helper",
+                path: "Commander.app/Contents/MacOS/conn-cef-helper",
                 unix_mode: 0o100_755,
                 data: &cef,
             },
             ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/MacOS/conn-cef-renderer",
+                path: "Commander.app/Contents/MacOS/conn-cef-renderer",
                 unix_mode: 0o100_755,
                 data: &cef,
             },
         ]);
         let gpui_empty_icns = build_zip(&[
             ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/Info.plist",
+                path: "Commander.app/Contents/Info.plist",
                 unix_mode: 0o100_644,
                 data: good_gpui_plist.as_bytes(),
             },
             ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/MacOS/conn-app",
+                path: "Commander.app/Contents/MacOS/conn-app",
                 unix_mode: 0o100_755,
                 data: &app_exe,
             },
             ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/MacOS/conn-browser-panel",
+                path: "Commander.app/Contents/MacOS/conn-browser-panel",
                 unix_mode: 0o100_755,
                 data: &browser_exe,
             },
             ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/MacOS/conn-database-helper",
+                path: "Commander.app/Contents/MacOS/conn-database-helper",
                 unix_mode: 0o100_755,
                 data: &db_exe,
             },
             ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/MacOS/conn-cef-helper",
+                path: "Commander.app/Contents/MacOS/conn-cef-helper",
                 unix_mode: 0o100_755,
                 data: &cef,
             },
             ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/MacOS/conn-cef-renderer",
+                path: "Commander.app/Contents/MacOS/conn-cef-renderer",
                 unix_mode: 0o100_755,
                 data: &cef,
             },
             ZipFixtureEntry {
-                path: "Conn GPUI.app/Contents/Resources/Conn.icns",
+                path: "Commander.app/Contents/Resources/Conn.icns",
                 unix_mode: 0o100_644,
                 data: &[],
             },

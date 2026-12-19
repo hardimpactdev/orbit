@@ -2180,3 +2180,226 @@ fn the_handoff_instruction_names_the_id_and_the_command() {
     // Time-ordered: a later dispatch's ID sorts after an earlier one, as the node reads the newest first.
     assert!(Uuid::now_v7().to_string() > id.to_string());
 }
+
+/// Two requests open on the accepted run resolve on their own, in any order. A request with a missing, blank or
+/// stale run matches no run and opens no wait, and Station's replay of an open request after a reconnect changes
+/// nothing.
+#[test]
+fn requests_need_their_own_run_and_resolve_independently() {
+    let mut agent = active(None);
+    let input = |request: &str, run: Option<&str>| Event::Input {
+        request_id: request.into(),
+        run_id: run.map(Into::into),
+    };
+    for run in [None, Some(""), Some("   "), Some("stale-run")] {
+        assert!(
+            matches!(
+                agent.observe(&input("unmatched", run), ObserveMode::Automated, &[]),
+                Transition::Ignore
+            ),
+            "{run:?}"
+        );
+        assert!(matches!(
+            agent.observe(
+                &Event::Approval {
+                    request_id: "unmatched-approval".into(),
+                    run_id: run.map(Into::into),
+                },
+                ObserveMode::Automated,
+                &[]
+            ),
+            Transition::Ignore
+        ));
+    }
+    assert!(matches!(
+        agent.observe(&input("first", Some("run-1")), ObserveMode::Automated, &[]),
+        Transition::Attention(AttentionReason::AgentQuestion)
+    ));
+    assert!(matches!(
+        agent.observe(
+            &Event::Approval {
+                request_id: "second".into(),
+                run_id: Some("run-1".into()),
+            },
+            ObserveMode::Automated,
+            &[]
+        ),
+        Transition::Attention(AttentionReason::Approval)
+    ));
+    // Reconnect replay of both open requests.
+    for request in ["first", "second"] {
+        assert!(matches!(
+            agent.observe(&input(request, Some("run-1")), ObserveMode::Automated, &[]),
+            Transition::Ignore
+        ));
+    }
+    // The unmatched request was never opened, so its clear changes nothing.
+    assert!(matches!(
+        agent.observe(
+            &Event::Cleared {
+                request_id: "unmatched".into()
+            },
+            ObserveMode::Automated,
+            &[]
+        ),
+        Transition::Ignore
+    ));
+    // Resolving the first leaves the second's approval.
+    assert!(matches!(
+        agent.observe(
+            &Event::Cleared {
+                request_id: "first".into()
+            },
+            ObserveMode::Automated,
+            &[]
+        ),
+        Transition::Attention(AttentionReason::Approval)
+    ));
+    assert!(matches!(
+        agent.observe(
+            &Event::Cleared {
+                request_id: "second".into()
+            },
+            ObserveMode::Automated,
+            &[]
+        ),
+        Transition::Resume
+    ));
+}
+
+/// A buffered request without a run opens no wait, as on an accepted turn; one with a run still does.
+#[test]
+fn a_buffered_request_without_a_run_is_not_awaiting_input() {
+    let buffered = |event_id: &str, run: Option<&str>| {
+        BufferedObservation::from_observation(&observation(
+            "thread",
+            event_id,
+            Event::Input {
+                request_id: event_id.into(),
+                run_id: run.map(Into::into),
+            },
+        ))
+    };
+    let unmatched = [
+        buffered("missing", None),
+        buffered("blank", Some(" ")),
+        BufferedObservation::from_observation(&observation(
+            "thread",
+            "settled",
+            Event::WorkSettled {
+                run_id: "run-1".into(),
+            },
+        )),
+    ];
+    assert!(check_buffered_activity(&unmatched).is_ok());
+    let open = [buffered("open", Some("run-1"))];
+    assert_eq!(
+        check_buffered_activity(&open).unwrap_err().code,
+        "tasks.awaiting_input"
+    );
+}
+
+/// Agent A's finished turn keeps sibling B's question and its plain-language reason, on B and on the task. Once B
+/// moves on, the task's attention clears.
+#[laravel::test(app = app)]
+async fn sibling_attention_survives_peer_finish(_app: Application) {
+    project().await;
+    let group = insert_task(None).await;
+    let initial = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Implementer,
+        None,
+        "Implement first.",
+    )
+    .await
+    .unwrap();
+    store::save(group.id, &initial).await.unwrap();
+    let implementer = accept(
+        group.id,
+        "delivery-1",
+        Role::Implementer,
+        "Implement first.",
+    )
+    .await;
+    // Sibling B waits for an answer.
+    let sibling = store::agent_for(group.id, group.id, Role::Reviewer, AgentScope::PerTaskGroup)
+        .await
+        .unwrap();
+    tasks::transaction(async {
+        attention(group.id, sibling, AttentionReason::AgentQuestion).await
+    })
+    .await
+    .unwrap();
+    let question = "An agent has a question in Conn.";
+
+    // A asks and answers its own question: B's question stays.
+    let ask = observation(
+        &implementer.1,
+        "ask-delivery-1",
+        Event::Input {
+            request_id: "a-question".into(),
+            run_id: Some("delivery-1".into()),
+        },
+    );
+    assert!(apply(group.id, &ask).await);
+    let answered = observation(
+        &implementer.1,
+        "answered-delivery-1",
+        Event::Cleared {
+            request_id: "a-question".into(),
+        },
+    );
+    assert!(apply(group.id, &answered).await);
+    let attention_now = tasks::find(group.id).await.unwrap().attention.unwrap();
+    assert_eq!(attention_now.reason, AttentionReason::AgentQuestion);
+    assert_eq!(attention_now.message.as_deref(), Some(question));
+
+    // A finishes its turn.
+    observe_receipt(group.id, &implementer, "delivery-1", &delivery()).await;
+    assert_eq!(store::agent(implementer.0).await.unwrap().state, "done");
+    let attention_now = tasks::find(group.id).await.unwrap().attention.unwrap();
+    assert_eq!(attention_now.reason, AttentionReason::AgentQuestion);
+    assert_eq!(attention_now.message.as_deref(), Some(question));
+
+    let views: Vec<Value> = store::agents(group.id, None)
+        .await
+        .unwrap()
+        .iter()
+        .map(|agent| agent.view(group.id))
+        .collect();
+    let view = |id: i64| views.iter().find(|v| v["id"] == id).unwrap().clone();
+    assert_eq!(view(implementer.0)["attention_reason"], Value::Null);
+    assert_eq!(view(implementer.0)["attention_message"], Value::Null);
+    assert_eq!(view(sibling)["state"], "asking_for_input");
+    assert_eq!(view(sibling)["attention_reason"], "agent_question");
+    assert_eq!(view(sibling)["attention_message"], question);
+
+    // A failed sibling also survives, with its safe message rather than any provider text.
+    tasks::transaction(async { attention(group.id, sibling, AttentionReason::TurnFailed).await })
+        .await
+        .unwrap();
+    tasks::transaction(async { recompute_attention(group.id).await })
+        .await
+        .unwrap();
+    let attention_now = tasks::find(group.id).await.unwrap().attention.unwrap();
+    assert_eq!(attention_now.reason, AttentionReason::TurnFailed);
+    assert_eq!(
+        attention_now.message.as_deref(),
+        Some("The agent turn failed in Conn.")
+    );
+
+    // B moves on: nothing holds the task's attention.
+    tasks::transaction(async {
+        store::state(sibling, AgentState::Working).await?;
+        recompute_attention(group.id).await
+    })
+    .await
+    .unwrap();
+    assert!(tasks::find(group.id).await.unwrap().attention.is_none());
+    assert_eq!(
+        store::agent(sibling).await.unwrap().view(group.id)["attention_reason"],
+        Value::Null
+    );
+}

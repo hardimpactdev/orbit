@@ -1,7 +1,7 @@
 //! Official signed CEF runtime discovery, bounded safe ZIP extraction,
 //! Developer ID signature verification, and cache integrity management.
 //!
-//! Official release builds of Commander (`Conn GPUI.app`) download a separate,
+//! Official release builds of Commander (`Commander.app`) download a separate,
 //! CEF-versioned signed runtime ZIP from GitHub Releases once per pinned CEF
 //! version and architecture, extract it safely into a user-private cache with
 //! a separate `Conn Web.bundle`, verify all nested Developer ID signatures and
@@ -3861,7 +3861,7 @@ mod tests {
             official_info_plist(OFFICIAL_BUNDLE_ID, CEF_VERSION, &valid_sha, 150_000_000);
         let prod_exe = write_app_bundle(
             tmp.path(),
-            "Conn GPUI.app",
+            "Commander.app",
             "conn-app",
             Some(&prod_plist),
             true,
@@ -3970,7 +3970,7 @@ mod tests {
         // 7. Standalone helper binary always requires official metadata.
         let helper_exe = tmp
             .path()
-            .join("Conn GPUI.app")
+            .join("Commander.app")
             .join("Contents")
             .join("MacOS")
             .join(OFFICIAL_HELPER_BIN_NAME);
@@ -4237,6 +4237,8 @@ Internal requirements count=1 size=180
             &zip_sha,
             zip_bytes.len() as u64,
         );
+        // Rename transition: the cache populated by a legacy `Conn GPUI.app` install is reused
+        // after Orbit upgrades it to `Commander.app` (same bundle ID and CEF pin).
         let exe = write_app_bundle(tmp.path(), "Conn GPUI.app", "conn-app", Some(&plist), true);
         let RuntimeMode::Official(config) = resolve_runtime_mode_for_exe(&exe, false, TEST_BOUNDS)?
         else {
@@ -4299,15 +4301,10 @@ Internal requirements count=1 size=180
             "notices must be extracted and preserved"
         );
 
-        // Offline reuse across Commander upgrade (new app bundle, same CEF pin) works without ZIP!
+        // Offline reuse across Commander upgrade (renamed app bundle, same CEF pin) works without ZIP!
         fs::remove_file(&zip_path)?;
-        let upgraded_exe = write_app_bundle(
-            tmp.path(),
-            "Conn GPUI v2.app",
-            "conn-app",
-            Some(&plist),
-            true,
-        );
+        let upgraded_exe =
+            write_app_bundle(tmp.path(), "Commander.app", "conn-app", Some(&plist), true);
         let RuntimeMode::Official(upgraded_cfg) =
             resolve_runtime_mode_for_exe(&upgraded_exe, false, TEST_BOUNDS)?
         else {
@@ -4439,8 +4436,8 @@ Internal requirements count=1 size=180
             let zip_path = tmp.path().join("bad.zip");
             fs::write(&zip_path, &zip_bytes)?;
             let cfg = OfficialRuntimeConfig {
-                app_bundle_dir: tmp.path().join("Conn GPUI.app"),
-                macos_dir: tmp.path().join("Conn GPUI.app/Contents/MacOS"),
+                app_bundle_dir: tmp.path().join("Commander.app"),
+                macos_dir: tmp.path().join("Commander.app/Contents/MacOS"),
                 cef_version: CEF_VERSION.to_owned(),
                 platform: CEF_PLATFORM_ARM64,
                 archive_sha256: zip_sha,
@@ -4556,8 +4553,8 @@ Internal requirements count=1 size=180
         let bomb_path = tmp.path().join("bomb.zip");
         fs::write(&bomb_path, &valid_zip)?;
         let bomb_cfg = OfficialRuntimeConfig {
-            app_bundle_dir: tmp.path().join("Conn GPUI.app"),
-            macos_dir: tmp.path().join("Conn GPUI.app/Contents/MacOS"),
+            app_bundle_dir: tmp.path().join("Commander.app"),
+            macos_dir: tmp.path().join("Commander.app/Contents/MacOS"),
             cef_version: CEF_VERSION.to_owned(),
             platform: CEF_PLATFORM_ARM64,
             archive_sha256: valid_sha,
@@ -4590,8 +4587,8 @@ Internal requirements count=1 size=180
         let tmp = tempfile::tempdir()?;
         let layout = OfficialCacheLayout::new(tmp.path().join("cef-lock-test"));
         let config = OfficialRuntimeConfig {
-            app_bundle_dir: tmp.path().join("Conn GPUI.app"),
-            macos_dir: tmp.path().join("Conn GPUI.app/Contents/MacOS"),
+            app_bundle_dir: tmp.path().join("Commander.app"),
+            macos_dir: tmp.path().join("Commander.app/Contents/MacOS"),
             cef_version: CEF_VERSION.to_owned(),
             platform: CEF_PLATFORM_ARM64,
             archive_sha256: "c".repeat(64),
@@ -4648,7 +4645,7 @@ Internal requirements count=1 size=180
             &zip_sha,
             zip_bytes.len() as u64,
         );
-        let exe = write_app_bundle(tmp.path(), "Conn GPUI.app", "conn-app", Some(&plist), true);
+        let exe = write_app_bundle(tmp.path(), "Commander.app", "conn-app", Some(&plist), true);
         let RuntimeMode::Official(config) = resolve_runtime_mode_for_exe(&exe, false, TEST_BOUNDS)?
         else {
             panic!("expected Official mode");
