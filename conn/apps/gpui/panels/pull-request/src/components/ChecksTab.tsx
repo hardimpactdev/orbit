@@ -59,7 +59,7 @@ export function ChecksTab({
 }: {
   checks: PullRequestCheck[];
   onOpenExternal: (url: string) => void;
-  onFixFailingChecks: (checks: PullRequestCheck[]) => void;
+  onFixFailingChecks?: (checks: PullRequestCheck[]) => void;
 }) {
   const [filter, setFilter] = useState<CheckFilter>("All");
   const [filterOpen, setFilterOpen] = useState(false);
@@ -84,7 +84,7 @@ export function ChecksTab({
           <strong>Checks</strong>
           <small>{checks.length > 0 ? result.summary : "No checks reported"}</small>
         </div>
-        {failing.length > 0 && (
+        {failing.length > 0 && onFixFailingChecks && (
           <button type="button" onClick={() => onFixFailingChecks(failing)}>
             <Icon name="ai" />
             Fix failing checks
