@@ -39,6 +39,10 @@ pub enum FfiFeedDetail {
     Task {
         task: FfiTaskSummary,
     },
+    /// An accepted Orbit task brief proposal: never a task, never a task link.
+    BriefProposal {
+        proposal: crate::FfiBriefProposal,
+    },
     Subagent {
         provider: Option<String>,
         model: Option<String>,
@@ -51,10 +55,10 @@ pub enum FfiFeedDetail {
 impl FfiFeedDetail {
     pub(crate) fn from_detail(detail: &FeedDetail) -> Option<Self> {
         Some(match detail {
-            // The proposal card lands with the Mac and iPhone previews (5A-2, 5A-3).
-            FeedDetail::Delegated(_)
-            | FeedDetail::DelegatedNotice { .. }
-            | FeedDetail::BriefProposal(_) => return None,
+            FeedDetail::Delegated(_) | FeedDetail::DelegatedNotice { .. } => return None,
+            FeedDetail::BriefProposal(proposal) => Self::BriefProposal {
+                proposal: proposal.as_ref().into(),
+            },
             FeedDetail::Message {
                 sender,
                 thread,

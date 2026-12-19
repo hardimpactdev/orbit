@@ -6733,6 +6733,623 @@ public func FfiConverterTypeFfiAttachment_lower(_ value: FfiAttachment) -> RustB
 
 
 /**
+ * One field an edit gets wrong, such as `title` or `guardrails.1`. An empty field names the whole proposal.
+ */
+public struct FfiBriefFieldError: Equatable, Hashable {
+    public var field: String
+    public var message: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(field: String, message: String) {
+        self.field = field
+        self.message = message
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiBriefFieldError: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiBriefFieldError: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiBriefFieldError {
+        return
+            try FfiBriefFieldError(
+                field: FfiConverterString.read(from: &buf), 
+                message: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiBriefFieldError, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.field, into: &buf)
+        FfiConverterString.write(value.message, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBriefFieldError_lift(_ buf: RustBuffer) throws -> FfiBriefFieldError {
+    return try FfiConverterTypeFfiBriefFieldError.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBriefFieldError_lower(_ value: FfiBriefFieldError) -> RustBuffer {
+    return FfiConverterTypeFfiBriefFieldError.lower(value)
+}
+
+
+/**
+ * One guardrail, with the bold label the rendered brief gives its kind (`Must hold`).
+ */
+public struct FfiBriefGuardrail: Equatable, Hashable {
+    public var kind: FfiBriefGuardrailKind
+    public var label: String
+    public var text: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(kind: FfiBriefGuardrailKind, label: String, text: String) {
+        self.kind = kind
+        self.label = label
+        self.text = text
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiBriefGuardrail: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiBriefGuardrail: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiBriefGuardrail {
+        return
+            try FfiBriefGuardrail(
+                kind: FfiConverterTypeFfiBriefGuardrailKind.read(from: &buf), 
+                label: FfiConverterString.read(from: &buf), 
+                text: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiBriefGuardrail, into buf: inout [UInt8]) {
+        FfiConverterTypeFfiBriefGuardrailKind.write(value.kind, into: &buf)
+        FfiConverterString.write(value.label, into: &buf)
+        FfiConverterString.write(value.text, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBriefGuardrail_lift(_ buf: RustBuffer) throws -> FfiBriefGuardrail {
+    return try FfiConverterTypeFfiBriefGuardrail.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBriefGuardrail_lower(_ value: FfiBriefGuardrail) -> RustBuffer {
+    return FfiConverterTypeFfiBriefGuardrail.lower(value)
+}
+
+
+/**
+ * A validated Orbit task brief proposal. A valid proposal may still be incomplete: `readiness` lists why.
+ */
+public struct FfiBriefProposal: Equatable, Hashable {
+    public var contractVersion: UInt32
+    /**
+     * The confirmed Hub Project id, slug and optional name.
+     */
+    public var projectId: Int64
+    public var projectSlug: String
+    public var projectName: String?
+    /**
+     * `owner/name`.
+     */
+    public var repo: String
+    public var baseRef: String
+    /**
+     * The full 40-character commit SHA `base_ref` pointed to when the proposal was made.
+     */
+    public var baseCommit: String
+    public var title: String
+    public var problem: [String]
+    public var expectedOutcome: [String]
+    public var guardrails: [FfiBriefGuardrail]
+    /**
+     * `None` when the brief has no `Proof` section.
+     */
+    public var proof: [String]?
+    /**
+     * The task's own deliverables. Empty when the proposal has subtasks.
+     */
+    public var deliverables: [FfiBriefDeliverable]
+    public var subtasks: [FfiBriefSubtask]
+    public var excludedChanges: [String]
+    public var readiness: FfiBriefReadiness
+    /**
+     * Hub's Markdown task brief, as `render_brief` writes it.
+     */
+    public var briefMarkdown: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(contractVersion: UInt32, 
+        /**
+         * The confirmed Hub Project id, slug and optional name.
+         */projectId: Int64, projectSlug: String, projectName: String?, 
+        /**
+         * `owner/name`.
+         */repo: String, baseRef: String, 
+        /**
+         * The full 40-character commit SHA `base_ref` pointed to when the proposal was made.
+         */baseCommit: String, title: String, problem: [String], expectedOutcome: [String], guardrails: [FfiBriefGuardrail], 
+        /**
+         * `None` when the brief has no `Proof` section.
+         */proof: [String]?, 
+        /**
+         * The task's own deliverables. Empty when the proposal has subtasks.
+         */deliverables: [FfiBriefDeliverable], subtasks: [FfiBriefSubtask], excludedChanges: [String], readiness: FfiBriefReadiness, 
+        /**
+         * Hub's Markdown task brief, as `render_brief` writes it.
+         */briefMarkdown: String) {
+        self.contractVersion = contractVersion
+        self.projectId = projectId
+        self.projectSlug = projectSlug
+        self.projectName = projectName
+        self.repo = repo
+        self.baseRef = baseRef
+        self.baseCommit = baseCommit
+        self.title = title
+        self.problem = problem
+        self.expectedOutcome = expectedOutcome
+        self.guardrails = guardrails
+        self.proof = proof
+        self.deliverables = deliverables
+        self.subtasks = subtasks
+        self.excludedChanges = excludedChanges
+        self.readiness = readiness
+        self.briefMarkdown = briefMarkdown
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiBriefProposal: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiBriefProposal: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiBriefProposal {
+        return
+            try FfiBriefProposal(
+                contractVersion: FfiConverterUInt32.read(from: &buf), 
+                projectId: FfiConverterInt64.read(from: &buf), 
+                projectSlug: FfiConverterString.read(from: &buf), 
+                projectName: FfiConverterOptionString.read(from: &buf), 
+                repo: FfiConverterString.read(from: &buf), 
+                baseRef: FfiConverterString.read(from: &buf), 
+                baseCommit: FfiConverterString.read(from: &buf), 
+                title: FfiConverterString.read(from: &buf), 
+                problem: FfiConverterSequenceString.read(from: &buf), 
+                expectedOutcome: FfiConverterSequenceString.read(from: &buf), 
+                guardrails: FfiConverterSequenceTypeFfiBriefGuardrail.read(from: &buf), 
+                proof: FfiConverterOptionSequenceString.read(from: &buf), 
+                deliverables: FfiConverterSequenceTypeFfiBriefDeliverable.read(from: &buf), 
+                subtasks: FfiConverterSequenceTypeFfiBriefSubtask.read(from: &buf), 
+                excludedChanges: FfiConverterSequenceString.read(from: &buf), 
+                readiness: FfiConverterTypeFfiBriefReadiness.read(from: &buf), 
+                briefMarkdown: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiBriefProposal, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.contractVersion, into: &buf)
+        FfiConverterInt64.write(value.projectId, into: &buf)
+        FfiConverterString.write(value.projectSlug, into: &buf)
+        FfiConverterOptionString.write(value.projectName, into: &buf)
+        FfiConverterString.write(value.repo, into: &buf)
+        FfiConverterString.write(value.baseRef, into: &buf)
+        FfiConverterString.write(value.baseCommit, into: &buf)
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterSequenceString.write(value.problem, into: &buf)
+        FfiConverterSequenceString.write(value.expectedOutcome, into: &buf)
+        FfiConverterSequenceTypeFfiBriefGuardrail.write(value.guardrails, into: &buf)
+        FfiConverterOptionSequenceString.write(value.proof, into: &buf)
+        FfiConverterSequenceTypeFfiBriefDeliverable.write(value.deliverables, into: &buf)
+        FfiConverterSequenceTypeFfiBriefSubtask.write(value.subtasks, into: &buf)
+        FfiConverterSequenceString.write(value.excludedChanges, into: &buf)
+        FfiConverterTypeFfiBriefReadiness.write(value.readiness, into: &buf)
+        FfiConverterString.write(value.briefMarkdown, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBriefProposal_lift(_ buf: RustBuffer) throws -> FfiBriefProposal {
+    return try FfiConverterTypeFfiBriefProposal.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBriefProposal_lower(_ value: FfiBriefProposal) -> RustBuffer {
+    return FfiConverterTypeFfiBriefProposal.lower(value)
+}
+
+
+/**
+ * The result of checking an edit.
+ */
+public struct FfiBriefProposalEdit: Equatable, Hashable {
+    /**
+     * The edited proposal with its readiness recomputed and its brief rendered. `None` when `errors` is not
+     * empty; the preview then keeps its last valid draft.
+     */
+    public var draft: FfiBriefProposal?
+    public var errors: [FfiBriefFieldError]
+    /**
+     * The valid draft differs from the original proposal.
+     */
+    public var edited: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The edited proposal with its readiness recomputed and its brief rendered. `None` when `errors` is not
+         * empty; the preview then keeps its last valid draft.
+         */draft: FfiBriefProposal?, errors: [FfiBriefFieldError], 
+        /**
+         * The valid draft differs from the original proposal.
+         */edited: Bool) {
+        self.draft = draft
+        self.errors = errors
+        self.edited = edited
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiBriefProposalEdit: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiBriefProposalEdit: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiBriefProposalEdit {
+        return
+            try FfiBriefProposalEdit(
+                draft: FfiConverterOptionTypeFfiBriefProposal.read(from: &buf), 
+                errors: FfiConverterSequenceTypeFfiBriefFieldError.read(from: &buf), 
+                edited: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiBriefProposalEdit, into buf: inout [UInt8]) {
+        FfiConverterOptionTypeFfiBriefProposal.write(value.draft, into: &buf)
+        FfiConverterSequenceTypeFfiBriefFieldError.write(value.errors, into: &buf)
+        FfiConverterBool.write(value.edited, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBriefProposalEdit_lift(_ buf: RustBuffer) throws -> FfiBriefProposalEdit {
+    return try FfiConverterTypeFfiBriefProposalEdit.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBriefProposalEdit_lower(_ value: FfiBriefProposalEdit) -> RustBuffer {
+    return FfiConverterTypeFfiBriefProposalEdit.lower(value)
+}
+
+
+/**
+ * A proposal's editable text, one list item per line. Guardrails read `Must hold: text`; an empty `proof` means
+ * the brief has no `Proof` section.
+ */
+public struct FfiBriefProposalFields: Equatable, Hashable {
+    public var title: String
+    public var problem: String
+    public var expectedOutcome: String
+    public var guardrails: String
+    public var proof: String
+    public var excludedChanges: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(title: String, problem: String, expectedOutcome: String, guardrails: String, proof: String, excludedChanges: String) {
+        self.title = title
+        self.problem = problem
+        self.expectedOutcome = expectedOutcome
+        self.guardrails = guardrails
+        self.proof = proof
+        self.excludedChanges = excludedChanges
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiBriefProposalFields: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiBriefProposalFields: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiBriefProposalFields {
+        return
+            try FfiBriefProposalFields(
+                title: FfiConverterString.read(from: &buf), 
+                problem: FfiConverterString.read(from: &buf), 
+                expectedOutcome: FfiConverterString.read(from: &buf), 
+                guardrails: FfiConverterString.read(from: &buf), 
+                proof: FfiConverterString.read(from: &buf), 
+                excludedChanges: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiBriefProposalFields, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterString.write(value.problem, into: &buf)
+        FfiConverterString.write(value.expectedOutcome, into: &buf)
+        FfiConverterString.write(value.guardrails, into: &buf)
+        FfiConverterString.write(value.proof, into: &buf)
+        FfiConverterString.write(value.excludedChanges, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBriefProposalFields_lift(_ buf: RustBuffer) throws -> FfiBriefProposalFields {
+    return try FfiConverterTypeFfiBriefProposalFields.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBriefProposalFields_lower(_ value: FfiBriefProposalFields) -> RustBuffer {
+    return FfiConverterTypeFfiBriefProposalFields.lower(value)
+}
+
+
+/**
+ * Whether Hub would move the proposed task to `todo`. Always computed in Rust.
+ */
+public struct FfiBriefReadiness: Equatable, Hashable {
+    public var ready: Bool
+    public var issues: [FfiBriefReadinessIssue]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(ready: Bool, issues: [FfiBriefReadinessIssue]) {
+        self.ready = ready
+        self.issues = issues
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiBriefReadiness: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiBriefReadiness: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiBriefReadiness {
+        return
+            try FfiBriefReadiness(
+                ready: FfiConverterBool.read(from: &buf), 
+                issues: FfiConverterSequenceTypeFfiBriefReadinessIssue.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiBriefReadiness, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.ready, into: &buf)
+        FfiConverterSequenceTypeFfiBriefReadinessIssue.write(value.issues, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBriefReadiness_lift(_ buf: RustBuffer) throws -> FfiBriefReadiness {
+    return try FfiConverterTypeFfiBriefReadiness.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBriefReadiness_lower(_ value: FfiBriefReadiness) -> RustBuffer {
+    return FfiConverterTypeFfiBriefReadiness.lower(value)
+}
+
+
+/**
+ * One reason Hub would not yet move the proposed task to `todo`, under Hub's error code.
+ */
+public struct FfiBriefReadinessIssue: Equatable, Hashable {
+    public var code: String
+    public var message: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(code: String, message: String) {
+        self.code = code
+        self.message = message
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiBriefReadinessIssue: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiBriefReadinessIssue: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiBriefReadinessIssue {
+        return
+            try FfiBriefReadinessIssue(
+                code: FfiConverterString.read(from: &buf), 
+                message: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiBriefReadinessIssue, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.code, into: &buf)
+        FfiConverterString.write(value.message, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBriefReadinessIssue_lift(_ buf: RustBuffer) throws -> FfiBriefReadinessIssue {
+    return try FfiConverterTypeFfiBriefReadinessIssue.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBriefReadinessIssue_lower(_ value: FfiBriefReadinessIssue) -> RustBuffer {
+    return FfiConverterTypeFfiBriefReadinessIssue.lower(value)
+}
+
+
+/**
+ * One proposed subtask in position order, with Hub's rendered subtask brief.
+ */
+public struct FfiBriefSubtask: Equatable, Hashable {
+    public var title: String
+    /**
+     * Hub's `Slice` section. Empty while unwritten; readiness then says so.
+     */
+    public var slice: String
+    public var problem: [String]
+    public var expectedOutcome: [String]
+    public var guardrails: [FfiBriefGuardrail]
+    public var deliverables: [FfiBriefDeliverable]
+    public var briefMarkdown: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(title: String, 
+        /**
+         * Hub's `Slice` section. Empty while unwritten; readiness then says so.
+         */slice: String, problem: [String], expectedOutcome: [String], guardrails: [FfiBriefGuardrail], deliverables: [FfiBriefDeliverable], briefMarkdown: String) {
+        self.title = title
+        self.slice = slice
+        self.problem = problem
+        self.expectedOutcome = expectedOutcome
+        self.guardrails = guardrails
+        self.deliverables = deliverables
+        self.briefMarkdown = briefMarkdown
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiBriefSubtask: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiBriefSubtask: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiBriefSubtask {
+        return
+            try FfiBriefSubtask(
+                title: FfiConverterString.read(from: &buf), 
+                slice: FfiConverterString.read(from: &buf), 
+                problem: FfiConverterSequenceString.read(from: &buf), 
+                expectedOutcome: FfiConverterSequenceString.read(from: &buf), 
+                guardrails: FfiConverterSequenceTypeFfiBriefGuardrail.read(from: &buf), 
+                deliverables: FfiConverterSequenceTypeFfiBriefDeliverable.read(from: &buf), 
+                briefMarkdown: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiBriefSubtask, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterString.write(value.slice, into: &buf)
+        FfiConverterSequenceString.write(value.problem, into: &buf)
+        FfiConverterSequenceString.write(value.expectedOutcome, into: &buf)
+        FfiConverterSequenceTypeFfiBriefGuardrail.write(value.guardrails, into: &buf)
+        FfiConverterSequenceTypeFfiBriefDeliverable.write(value.deliverables, into: &buf)
+        FfiConverterString.write(value.briefMarkdown, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBriefSubtask_lift(_ buf: RustBuffer) throws -> FfiBriefSubtask {
+    return try FfiConverterTypeFfiBriefSubtask.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBriefSubtask_lower(_ value: FfiBriefSubtask) -> RustBuffer {
+    return FfiConverterTypeFfiBriefSubtask.lower(value)
+}
+
+
+/**
  * The confirmed Project identity of one Hub and account, as cached.
  */
 public struct FfiCachedProjectIdentity: Equatable, Hashable {
@@ -16631,6 +17248,259 @@ public func FfiConverterTypeFfiAttentionKind_lower(_ value: FfiAttentionKind) ->
 
 
 /**
+ * A typed deliverable, as Hub stores it. A proposal only describes a command; nothing runs it.
+ */
+
+public enum FfiBriefDeliverable: Equatable, Hashable {
+    
+    case file(id: String, description: String, path: String, change: FfiBriefFileChange
+    )
+    case command(id: String, description: String, command: String, directory: String, failsOnBase: Bool?, paths: [String]?
+    )
+    case review(id: String, description: String
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiBriefDeliverable: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiBriefDeliverable: FfiConverterRustBuffer {
+    typealias SwiftType = FfiBriefDeliverable
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiBriefDeliverable {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .file(id: try FfiConverterString.read(from: &buf), description: try FfiConverterString.read(from: &buf), path: try FfiConverterString.read(from: &buf), change: try FfiConverterTypeFfiBriefFileChange.read(from: &buf)
+        )
+        
+        case 2: return .command(id: try FfiConverterString.read(from: &buf), description: try FfiConverterString.read(from: &buf), command: try FfiConverterString.read(from: &buf), directory: try FfiConverterString.read(from: &buf), failsOnBase: try FfiConverterOptionBool.read(from: &buf), paths: try FfiConverterOptionSequenceString.read(from: &buf)
+        )
+        
+        case 3: return .review(id: try FfiConverterString.read(from: &buf), description: try FfiConverterString.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiBriefDeliverable, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .file(id,description,path,change):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(id, into: &buf)
+            FfiConverterString.write(description, into: &buf)
+            FfiConverterString.write(path, into: &buf)
+            FfiConverterTypeFfiBriefFileChange.write(change, into: &buf)
+            
+        
+        case let .command(id,description,command,directory,failsOnBase,paths):
+            writeInt(&buf, Int32(2))
+            FfiConverterString.write(id, into: &buf)
+            FfiConverterString.write(description, into: &buf)
+            FfiConverterString.write(command, into: &buf)
+            FfiConverterString.write(directory, into: &buf)
+            FfiConverterOptionBool.write(failsOnBase, into: &buf)
+            FfiConverterOptionSequenceString.write(paths, into: &buf)
+            
+        
+        case let .review(id,description):
+            writeInt(&buf, Int32(3))
+            FfiConverterString.write(id, into: &buf)
+            FfiConverterString.write(description, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBriefDeliverable_lift(_ buf: RustBuffer) throws -> FfiBriefDeliverable {
+    return try FfiConverterTypeFfiBriefDeliverable.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBriefDeliverable_lower(_ value: FfiBriefDeliverable) -> RustBuffer {
+    return FfiConverterTypeFfiBriefDeliverable.lower(value)
+}
+
+
+
+/**
+ * How a `file` deliverable's path changes.
+ */
+
+public enum FfiBriefFileChange: Equatable, Hashable {
+    
+    case created
+    case modified
+    case any
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiBriefFileChange: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiBriefFileChange: FfiConverterRustBuffer {
+    typealias SwiftType = FfiBriefFileChange
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiBriefFileChange {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .created
+        
+        case 2: return .modified
+        
+        case 3: return .any
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiBriefFileChange, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .created:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .modified:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .any:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBriefFileChange_lift(_ buf: RustBuffer) throws -> FfiBriefFileChange {
+    return try FfiConverterTypeFfiBriefFileChange.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBriefFileChange_lower(_ value: FfiBriefFileChange) -> RustBuffer {
+    return FfiConverterTypeFfiBriefFileChange.lower(value)
+}
+
+
+
+/**
+ * A proposed guardrail's kind.
+ */
+
+public enum FfiBriefGuardrailKind: Equatable, Hashable {
+    
+    case decided
+    case mustHold
+    case acceptedLimit
+    case outOfScope
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiBriefGuardrailKind: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiBriefGuardrailKind: FfiConverterRustBuffer {
+    typealias SwiftType = FfiBriefGuardrailKind
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiBriefGuardrailKind {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .decided
+        
+        case 2: return .mustHold
+        
+        case 3: return .acceptedLimit
+        
+        case 4: return .outOfScope
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiBriefGuardrailKind, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .decided:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .mustHold:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .acceptedLimit:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .outOfScope:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBriefGuardrailKind_lift(_ buf: RustBuffer) throws -> FfiBriefGuardrailKind {
+    return try FfiConverterTypeFfiBriefGuardrailKind.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiBriefGuardrailKind_lower(_ value: FfiBriefGuardrailKind) -> RustBuffer {
+    return FfiConverterTypeFfiBriefGuardrailKind.lower(value)
+}
+
+
+
+/**
  * A full-width button's colours (mobile `Button` tones).
  */
 
@@ -17272,6 +18142,11 @@ public enum FfiFeedDetail: Equatable, Hashable {
     )
     case task(task: FfiTaskSummary
     )
+    /**
+     * An accepted Orbit task brief proposal: never a task, never a task link.
+     */
+    case briefProposal(proposal: FfiBriefProposal
+    )
     case subagent(provider: String?, model: String?, effort: String?, environment: String?, thread: String?
     )
 
@@ -17307,7 +18182,10 @@ public struct FfiConverterTypeFfiFeedDetail: FfiConverterRustBuffer {
         case 4: return .task(task: try FfiConverterTypeFfiTaskSummary.read(from: &buf)
         )
         
-        case 5: return .subagent(provider: try FfiConverterOptionString.read(from: &buf), model: try FfiConverterOptionString.read(from: &buf), effort: try FfiConverterOptionString.read(from: &buf), environment: try FfiConverterOptionString.read(from: &buf), thread: try FfiConverterOptionString.read(from: &buf)
+        case 5: return .briefProposal(proposal: try FfiConverterTypeFfiBriefProposal.read(from: &buf)
+        )
+        
+        case 6: return .subagent(provider: try FfiConverterOptionString.read(from: &buf), model: try FfiConverterOptionString.read(from: &buf), effort: try FfiConverterOptionString.read(from: &buf), environment: try FfiConverterOptionString.read(from: &buf), thread: try FfiConverterOptionString.read(from: &buf)
         )
         
         default: throw UniffiInternalError.unexpectedEnumCase
@@ -17347,8 +18225,13 @@ public struct FfiConverterTypeFfiFeedDetail: FfiConverterRustBuffer {
             FfiConverterTypeFfiTaskSummary.write(task, into: &buf)
             
         
-        case let .subagent(provider,model,effort,environment,thread):
+        case let .briefProposal(proposal):
             writeInt(&buf, Int32(5))
+            FfiConverterTypeFfiBriefProposal.write(proposal, into: &buf)
+            
+        
+        case let .subagent(provider,model,effort,environment,thread):
+            writeInt(&buf, Int32(6))
             FfiConverterOptionString.write(provider, into: &buf)
             FfiConverterOptionString.write(model, into: &buf)
             FfiConverterOptionString.write(effort, into: &buf)
@@ -22713,6 +23596,30 @@ fileprivate struct FfiConverterOptionTypeOfflineReader: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiBriefProposal: FfiConverterRustBuffer {
+    typealias SwiftType = FfiBriefProposal?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiBriefProposal.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiBriefProposal.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiCachedProjectIdentity: FfiConverterRustBuffer {
     typealias SwiftType = FfiCachedProjectIdentity?
 
@@ -23983,6 +24890,106 @@ fileprivate struct FfiConverterSequenceTypeFfiAttachment: FfiConverterRustBuffer
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeFfiAttachment.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiBriefFieldError: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiBriefFieldError]
+
+    public static func write(_ value: [FfiBriefFieldError], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiBriefFieldError.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiBriefFieldError] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiBriefFieldError]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiBriefFieldError.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiBriefGuardrail: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiBriefGuardrail]
+
+    public static func write(_ value: [FfiBriefGuardrail], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiBriefGuardrail.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiBriefGuardrail] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiBriefGuardrail]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiBriefGuardrail.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiBriefReadinessIssue: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiBriefReadinessIssue]
+
+    public static func write(_ value: [FfiBriefReadinessIssue], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiBriefReadinessIssue.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiBriefReadinessIssue] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiBriefReadinessIssue]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiBriefReadinessIssue.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiBriefSubtask: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiBriefSubtask]
+
+    public static func write(_ value: [FfiBriefSubtask], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiBriefSubtask.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiBriefSubtask] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiBriefSubtask]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiBriefSubtask.read(from: &buf))
         }
         return seq
     }
@@ -25341,6 +26348,31 @@ fileprivate struct FfiConverterSequenceTypeFfiWorkGroupTiming: FfiConverterRustB
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeFfiBriefDeliverable: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiBriefDeliverable]
+
+    public static func write(_ value: [FfiBriefDeliverable], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiBriefDeliverable.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiBriefDeliverable] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiBriefDeliverable]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiBriefDeliverable.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeFfiTaskAction: FfiConverterRustBuffer {
     typealias SwiftType = [FfiTaskAction]
 
@@ -25634,6 +26666,30 @@ public func perfSetProcessStart(epochMs: Double)  {try! rustCall() {
         FfiConverterDouble.lower(epochMs),uniffiCallStatus
     )
 }
+}
+/**
+ * The editor text of `proposal`.
+ */
+public func briefProposalFields(proposal: FfiBriefProposal) -> FfiBriefProposalFields  {
+    return try!  FfiConverterTypeFfiBriefProposalFields_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_func_brief_proposal_fields(
+        FfiConverterTypeFfiBriefProposal_lower(proposal),uniffiCallStatus
+    )
+})
+}
+/**
+ * Checks `fields` against `original` with the proposal contract, recomputes readiness and renders the preview.
+ * Identity, base, deliverables and subtasks stay as `original` has them. Nothing is saved, sent or run.
+ */
+public func briefProposalRevalidate(original: FfiBriefProposal, fields: FfiBriefProposalFields) -> FfiBriefProposalEdit  {
+    return try!  FfiConverterTypeFfiBriefProposalEdit_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_func_brief_proposal_revalidate(
+        FfiConverterTypeFfiBriefProposal_lower(original),
+        FfiConverterTypeFfiBriefProposalFields_lower(fields),uniffiCallStatus
+    )
+})
 }
 /**
  * The draft after a send fails. Mobile clears the draft when it sends, so typing during a slow
@@ -25949,6 +27005,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_func_perf_set_process_start() != 57481) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_func_brief_proposal_fields() != 37818) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_func_brief_proposal_revalidate() != 28297) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_func_composer_restore_draft() != 10150) {
