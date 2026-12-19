@@ -212,11 +212,17 @@ final class InputInjector {
 
     // MARK: Text
 
-    /// Types `text` as Unicode, independent of the keyboard layout, with no modifiers.
+    /// Types `text` as Unicode, independent of the keyboard layout, with no modifiers. A single
+    /// US-ASCII character goes on its own US keycode (Shift for its shifted half) as well, so
+    /// apps that read raw keycodes (terminals, GPUI views, games) see the right key, not `A`.
     func text(_ text: String) throws {
         guard let source else { throw Self.noSource }
         guard text.utf8.count <= Self.maxTextBytes else {
             throw InputError(code: "text_too_large", message: "text is above 1 MiB")
+        }
+        if let (keyCode, shifted) = KeyMap.asciiKey(for: text) {
+            try type(keyCode: keyCode, shifted: shifted, text: text, source: source)
+            return
         }
         let units = Array(text.utf16)
         var start = 0
@@ -238,6 +244,41 @@ final class InputInjector {
                 cgEvent.post(tap: .cghidEventTap)
             }
             start = end
+        }
+    }
+
+    /// Taps `keyCode` carrying `text`. A shifted key goes between a left-Shift `flagsChanged`
+    /// down and up, so Shift is released even if posting the key fails. A Shift key this
+    /// session holds already stays down.
+    private func type(keyCode: CGKeyCode, shifted: Bool, text: String, source: CGEventSource) throws {
+        let shiftKey: CGKeyCode = 0x38
+        let flags: CGEventFlags = shifted ? .maskShift : []
+        let synthesizeShift = shifted && !heldModifierFlags.contains(.maskShift)
+        if synthesizeShift {
+            guard let down = CGEvent(keyboardEventSource: source, virtualKey: shiftKey, keyDown: true) else {
+                throw Self.noEvent
+            }
+            down.type = .flagsChanged
+            down.flags = .maskShift
+            down.post(tap: .cghidEventTap)
+        }
+        defer {
+            if synthesizeShift, let up = CGEvent(keyboardEventSource: source, virtualKey: shiftKey, keyDown: false) {
+                up.type = .flagsChanged
+                up.flags = []
+                up.post(tap: .cghidEventTap)
+            }
+        }
+        let units = Array(text.utf16)
+        for keyDown in [true, false] {
+            guard let cgEvent = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: keyDown) else {
+                throw Self.noEvent
+            }
+            cgEvent.flags = flags
+            units.withUnsafeBufferPointer { buffer in
+                cgEvent.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: buffer.baseAddress)
+            }
+            cgEvent.post(tap: .cghidEventTap)
         }
     }
 
@@ -361,6 +402,41 @@ enum KeyMap {
         if let code = codes[name] { return code }
         return codes[name.lowercased()]
     }
+
+    /// The US-layout key that types `text`, and whether it needs Shift. Nil unless `text` is
+    /// one printable US-ASCII character (`a`-`z`, `A`-`Z`, digits, space, US punctuation).
+    static func asciiKey(for text: String) -> (CGKeyCode, Bool)? {
+        guard text.unicodeScalars.count == 1, let scalar = text.unicodeScalars.first,
+              scalar.isASCII
+        else {
+            return nil
+        }
+        let char = Character(scalar)
+        if let code = unshiftedASCII[char] { return (code, false) }
+        if let base = shiftedASCII[char], let code = unshiftedASCII[base] { return (code, true) }
+        return nil
+    }
+
+    /// Unshifted printable US-ASCII characters and their keycodes.
+    private static let unshiftedASCII: [Character: CGKeyCode] = {
+        var map: [Character: CGKeyCode] = [:]
+        for char in "abcdefghijklmnopqrstuvwxyz0123456789-=[]\\;',./` " {
+            if let code = codes[String(char)] { map[char] = code }
+        }
+        return map
+    }()
+
+    /// Shifted printable US-ASCII characters and the unshifted character on the same key.
+    private static let shiftedASCII: [Character: Character] = {
+        var map: [Character: Character] = [:]
+        for letter in "abcdefghijklmnopqrstuvwxyz" {
+            map[Character(letter.uppercased())] = letter
+        }
+        for (shifted, base) in zip("!@#$%^&*()_+{}|:\"<>?~", "1234567890-=[]\\;',./`") {
+            map[shifted] = base
+        }
+        return map
+    }()
 
     /// The flag a modifier keycode controls, or nil for other keys.
     static func modifierFlag(for code: CGKeyCode) -> CGEventFlags? {
