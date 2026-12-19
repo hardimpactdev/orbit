@@ -5730,6 +5730,38 @@ pub(crate) async fn interactive_finish(
     }
 }
 
+impl Workflow {
+    /// When the running agent turn last showed progress: its `last_progress_at`, else its `accepted_at`. `None` while
+    /// no accepted turn runs, or once its turn failed.
+    fn live_progress_at(&self) -> Option<DateTime<Utc>> {
+        let Step::Agent(active) = &self.step else {
+            return None;
+        };
+        match &active.turn {
+            Turn::Accepted {
+                terminal: false,
+                accepted_at,
+                last_progress_at,
+                ..
+            } => last_progress_at.or(*accepted_at),
+            _ => None,
+        }
+    }
+}
+
+/// When the running agent turn of each task group in `tasks` last showed progress, as its workflow records it. A task
+/// group holds one workflow, whose turn also runs its subtasks' work. Groups without a running accepted turn are left
+/// out. One query for the whole list; it only reads.
+pub(crate) async fn live_progress(
+    tasks: &[i64],
+) -> HostResult<std::collections::HashMap<i64, DateTime<Utc>>> {
+    Ok(store::workflows(tasks)
+        .await?
+        .into_iter()
+        .filter_map(|(task, workflow)| Some((task, workflow.live_progress_at()?)))
+        .collect())
+}
+
 /// Durable read view of an interactive task's state (`null` for automated tasks). Exposes only structured state and
 /// Conn thread references, never prompt text or private conversation history.
 pub(crate) async fn interactive_view(task: &Row) -> HostResult<Value> {

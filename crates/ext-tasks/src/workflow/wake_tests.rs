@@ -604,8 +604,9 @@ impl Host for Fake {
         unreachable!("instance_dependencies")
     }
 
-    fn task_environment(&self, id: i64) -> BoxFuture<'_, HostResult<Option<String>>> {
-        unreachable!("task_environment")
+    /// No relay environment is current: `task:list` rows read Hub state without one.
+    fn task_environment(&self, _id: i64) -> BoxFuture<'_, HostResult<Option<String>>> {
+        Box::pin(async { Ok(None) })
     }
 
     fn task_turn(
@@ -3096,6 +3097,184 @@ async fn reconcile_watchdog_keeps_a_long_single_turn_whose_items_grow(_app: Appl
         attention(&tasks::find(group.id).await.unwrap()),
         Some(AttentionReason::TurnFailed)
     );
+}
+
+/// `last_activity_at` of task `id` as `task:show` and its `task:list` row answer it, with both `updated_at`s.
+async fn shown_activity(host: &Arc<dyn Host>, id: i64) -> [(DateTime<Utc>, DateTime<Utc>); 2] {
+    let time = |value: &Value| -> DateTime<Utc> { serde_json::from_value(value.clone()).unwrap() };
+    let shown = tasks::show(id).await.unwrap();
+    let caller = operator();
+    let listed = tasks::list(
+        tasks::Reader {
+            host: &**host,
+            caller: &caller,
+        },
+        &tasks::ListArgs {
+            limit: 10,
+            ..tasks::ListArgs::default()
+        },
+    )
+    .await
+    .unwrap();
+    let row = listed["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == id)
+        .unwrap();
+    [&shown, row].map(|view| (time(&view["last_activity_at"]), time(&view["updated_at"])))
+}
+
+/// A long turn whose live items grow, with no completed turn, output token or line diff, moves `last_activity_at` on
+/// `task:show` and `task:list` with each reading, and never the task's `updated_at`: `task-insights` reads that as the
+/// clock of a stuck admission refusal.
+#[laravel::test(app = app)]
+async fn a_long_turn_whose_items_grow_moves_last_activity_at_but_never_updated_at(
+    _app: Application,
+) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start(&host, group.id, None).await.unwrap();
+    let agent = store::agent(store::agents(group.id, None).await.unwrap()[0].id)
+        .await
+        .unwrap();
+    let thread = agent.conversation_id.clone().unwrap();
+    let updated = tasks::find(group.id).await.unwrap().updated_at;
+    let [(before, _), _] = shown_activity(&host, group.id).await;
+    let base = Utc::now();
+    let run = Some("run:1");
+
+    // The first reading of the live activity is its baseline, no progress yet.
+    let mut previous = before;
+    for tick in 1..=10_u64 {
+        let at = base + TimeDelta::minutes(i64::try_from(tick * 5).unwrap());
+        let stamp = format!("2026-12-17T22:{:02}:00.000Z", tick * 5);
+        turn_status(
+            &fake,
+            sample_usage(&thread, 0, 1, 0),
+            Some(activity(1, tick * 20, &stamp, run, Some(false))),
+        );
+        assert!(!reconcile_active_turn(&host, group.id, at).await.unwrap());
+        let expected = if tick == 1 { before } else { at };
+        for (activity_at, shown_updated) in shown_activity(&host, group.id).await {
+            assert_eq!(activity_at, expected, "tick {tick}");
+            assert_eq!(shown_updated, updated, "tick {tick}");
+        }
+        assert_eq!(tasks::find(group.id).await.unwrap().updated_at, updated);
+        if tick > 1 {
+            assert!(expected > previous, "tick {tick}");
+        }
+        previous = expected;
+    }
+    assert!(previous > before + TimeDelta::minutes(49));
+}
+
+/// Conn answering the same counters again stamps the conversation's `metrics_updated_at`, which is no progress: the
+/// task's `last_activity_at` stays at the last reading that changed.
+#[laravel::test(app = app)]
+async fn repeated_unchanged_metrics_never_move_last_activity_at(_app: Application) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start(&host, group.id, None).await.unwrap();
+    let agent = store::agent(store::agents(group.id, None).await.unwrap()[0].id)
+        .await
+        .unwrap();
+    let thread = agent.conversation_id.clone().unwrap();
+    let metrics_at = || async {
+        tasks_store::sql(
+            "SELECT metrics_updated_at FROM task_agent_conversations WHERE agent_id = ?1",
+        )
+        .unwrap()
+        .bind(agent.id)
+        .scalar::<String>()
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    let base = Utc::now();
+    let progressed = base + TimeDelta::minutes(10);
+    // A baseline reading, then one whose items grew.
+    for (tick, items) in [(1_i64, 20), (2, 40)] {
+        turn_status(
+            &fake,
+            sample_usage(&thread, 0, 1, 0),
+            Some(activity(
+                1,
+                items,
+                "2026-12-17T22:05:00.000Z",
+                Some("run:1"),
+                Some(false),
+            )),
+        );
+        assert!(
+            !reconcile_active_turn(&host, group.id, base + TimeDelta::minutes(tick * 5))
+                .await
+                .unwrap()
+        );
+    }
+    let updated = tasks::find(group.id).await.unwrap().updated_at;
+    for (activity_at, _) in shown_activity(&host, group.id).await {
+        assert_eq!(activity_at, progressed);
+    }
+    let mut stamped = metrics_at().await;
+    for tick in 3..=8_i64 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(
+            !reconcile_active_turn(&host, group.id, base + TimeDelta::minutes(tick * 5))
+                .await
+                .unwrap()
+        );
+        let again = metrics_at().await;
+        assert_ne!(again, stamped, "tick {tick}: Conn's answer is stamped");
+        stamped = again;
+        for (activity_at, shown_updated) in shown_activity(&host, group.id).await {
+            assert_eq!(activity_at, progressed, "tick {tick}");
+            assert_eq!(shown_updated, updated, "tick {tick}");
+        }
+    }
+}
+
+/// A running turn without a recorded progress time counts from its acceptance; a failed turn is no live progress.
+#[laravel::test(app = app)]
+async fn live_progress_falls_back_to_acceptance_and_ends_with_a_failed_turn(_app: Application) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start(&host, group.id, None).await.unwrap();
+    let accepted = Utc::now() + TimeDelta::hours(1);
+    let set = |progress: Option<DateTime<Utc>>, failed: bool| async move {
+        let mut wf = store::workflow(group.id).await.unwrap().unwrap();
+        let Step::Agent(active) = &mut wf.step else {
+            panic!("no active agent");
+        };
+        let Turn::Accepted {
+            accepted_at,
+            last_progress_at,
+            terminal,
+            ..
+        } = &mut active.turn
+        else {
+            panic!("no accepted turn");
+        };
+        *accepted_at = Some(accepted);
+        *last_progress_at = progress;
+        *terminal = failed;
+        store::save(group.id, &wf).await.unwrap();
+    };
+
+    set(None, false).await;
+    assert_eq!(
+        live_progress(&[group.id]).await.unwrap().get(&group.id),
+        Some(&accepted)
+    );
+    set(Some(accepted + TimeDelta::minutes(3)), true).await;
+    assert!(live_progress(&[group.id]).await.unwrap().is_empty());
+    let updated = tasks::find(group.id).await.unwrap().updated_at;
+    for (activity_at, _) in shown_activity(&host, group.id).await {
+        assert_eq!(activity_at, updated);
+    }
 }
 
 /// #321: the first run ended long ago, but continuation runs keep adding turns, tokens and runs.

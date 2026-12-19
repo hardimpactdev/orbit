@@ -619,6 +619,77 @@ async fn the_list_filters_on_project_status_and_needs_attention_and_pages(app: A
     );
 }
 
+/// `last_activity_at` and `updated_at` of task `id` as `task:show` and its `task:list` row answer them.
+async fn activity_of(s: &TestState, id: &Value) -> [(Value, Value); 2] {
+    let task = show(s, id).await;
+    let (status, list) = call(s, Method::GET, T, None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let row = list["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == *id)
+        .unwrap()
+        .clone();
+    [task, row].map(|view| (view["last_activity_at"].clone(), view["updated_at"].clone()))
+}
+
+/// Without a workflow, `last_activity_at` on `task:show` and `task:list` is the latest `updated_at` of the task and
+/// its subtasks, compared as times rather than text. A subtask's newer change moves its task's `last_activity_at`, never
+/// its `updated_at`.
+#[laravel::test(app = crate::app::testing)]
+async fn last_activity_at_is_the_latest_change_of_the_task_and_its_subtasks(app: Application) {
+    let (s, project) = ready(&app).await;
+    let (status, body) = create(
+        &s,
+        json!({"project_id": project, "title": "Split", "brief": READY, "subtasks": [
+            {"title": "First", "brief": "**Slice:** the table", "deliverables": command()},
+            {"title": "Second", "brief": "**Slice:** the page", "deliverables": command()},
+        ]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["data"]["id"].clone();
+    let subtasks: Vec<i64> = body["data"]["subtasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(body["data"]["last_activity_at"], body["data"]["updated_at"]);
+    let set = |task: i64, at: &'static str| async move {
+        db::sql("UPDATE tasks SET updated_at = ?2 WHERE id = ?1")
+            .unwrap()
+            .bind(task)
+            .bind(at)
+            .statement()
+            .await
+            .unwrap();
+    };
+
+    // As text, `10:00:00Z` sorts after `10:00:00.500Z`.
+    set(id.as_i64().unwrap(), "2026-12-07 10:00:00+00:00").await;
+    set(subtasks[0], "2026-12-07 09:00:00.000+00:00").await;
+    set(subtasks[1], "2026-12-07 10:00:00.5+00:00").await;
+    for (activity, updated) in activity_of(&s, &id).await {
+        assert_eq!(activity, "2026-12-07T10:00:00.500Z");
+        assert_eq!(updated, "2026-12-07T10:00:00Z");
+    }
+
+    set(subtasks[0], "2026-12-07 10:30:00.250+00:00").await;
+    for (activity, updated) in activity_of(&s, &id).await {
+        assert_eq!(activity, "2026-12-07T10:30:00.250Z");
+        assert_eq!(updated, "2026-12-07T10:00:00Z");
+    }
+
+    // The task's own newer change leads again.
+    set(id.as_i64().unwrap(), "2026-12-07 11:00:00.000+00:00").await;
+    for (activity, updated) in activity_of(&s, &id).await {
+        assert_eq!(activity, "2026-12-07T11:00:00Z");
+        assert_eq!(updated, activity);
+    }
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn task_orchestration_is_a_project_setting_of_the_extension(app: Application) {
     let (s, _) = ready(&app).await;

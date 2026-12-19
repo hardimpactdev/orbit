@@ -44,6 +44,26 @@ pub(super) async fn workflow(task: i64) -> HostResult<Option<Workflow>> {
         .transpose()
 }
 
+/// The workflows of `tasks` that have one, in one query.
+pub(super) async fn workflows(tasks: &[i64]) -> HostResult<Vec<(i64, Workflow)>> {
+    if tasks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids = serde_json::to_string(tasks).map_err(invalid_record)?;
+    sql("SELECT task_id, state FROM task_workflows WHERE task_id IN (SELECT value FROM json_each(?1))")?
+        .bind(ids)
+        .select()
+        .await
+        .map_err(crate::database_error)?
+        .iter()
+        .map(|row| {
+            let task: i64 = row.try_get(0).map_err(crate::database_error)?;
+            let state: String = row.try_get(1).map_err(crate::database_error)?;
+            Ok((task, serde_json::from_str(&state).map_err(invalid_record)?))
+        })
+        .collect()
+}
+
 pub(super) async fn save(task: i64, workflow: &Workflow) -> HostResult<()> {
     sql("INSERT INTO task_workflows (task_id, state) VALUES (?1, ?2)
          ON CONFLICT (task_id) DO UPDATE SET state = excluded.state")?
