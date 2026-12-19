@@ -516,3 +516,88 @@ async fn a_tick_reads_each_pending_task_pull_request_once_and_mints_and_reads_th
     })
     .await;
 }
+
+/// GitHub revokes the cached merge-queue token: Factory mints a new one once, keeps the red check its webhook named
+/// although GitHub already shows the rerun green, and never queues that head. A new token refused again fails the read
+/// after one retry, without a loop.
+#[tokio::test]
+async fn a_refused_merge_queue_token_is_minted_again_once_and_the_named_failure_still_vetoes() {
+    let github = MockGitHub::default();
+    let app = merge_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        let project = auto_merge_project(&s).await;
+        let branch = "task-76-d3b88a7cb0954fe7adfe94c539c4aec2";
+        let (task, _) = task(project, branch, SERVING_NODE).await;
+        publication(task, 76, HEAD).await;
+        github
+            .lock()
+            .unwrap()
+            .pulls
+            .insert(76, pull_json(76, branch));
+        let host = app.resolve::<dyn Host>().await;
+        assert_eq!(
+            host.github_queue_access(project)
+                .await
+                .unwrap()
+                .token
+                .expose(),
+            TOKEN
+        );
+        github.lock().unwrap().revoked.push(TOKEN);
+        requests(&github);
+        let count =
+            |requests: &[String], line: &str| requests.iter().filter(|l| *l == line).count();
+        let mint = "POST /app/installations/5/access_tokens";
+        let read = "GET /repos/acme/probe-project/pulls/76";
+
+        let red = json!({"action": "completed", "check_run": {
+            "head_sha": HEAD, "conclusion": "failure", "id": 9, "name": "lint",
+            "pull_requests": [{"number": 76}]
+        }});
+        assert_eq!(handled(&s, "check_run", &red).await, "ignored");
+        let delivered = requests(&github);
+        assert_eq!(
+            (count(&delivered, mint), count(&delivered, read)),
+            (1, 2),
+            "{delivered:#?}"
+        );
+        assert_eq!(
+            host.github_queue_access(project)
+                .await
+                .unwrap()
+                .token
+                .expose(),
+            REFRESHED
+        );
+        assert_eq!(pull_state("failed_check").await.as_deref(), Some("lint"));
+        let first: Option<(String, Option<String>)> =
+            db::sql("SELECT outcome, first_check FROM task_first_ci WHERE task_id = ?1")
+                .unwrap()
+                .bind(task)
+                .select_one()
+                .await
+                .unwrap()
+                .map(|row| (row.try_get(0).unwrap(), row.try_get(1).unwrap()));
+        assert_eq!(first, Some(("failed".to_owned(), Some("lint".to_owned()))));
+        assert_eq!(
+            admission_refusal(&s, task).await,
+            "tasks.pr_merge.failed_check"
+        );
+        tick().await;
+        assert_eq!(count(&requests(&github), mint), 0);
+        assert!(github.lock().unwrap().queued.is_empty());
+
+        // The new token refused too: each read is sent again once, then fails.
+        github.lock().unwrap().revoked.push(REFRESHED);
+        tick().await;
+        let refused = requests(&github);
+        assert_eq!(
+            (count(&refused, mint), count(&refused, read)),
+            (2, 2),
+            "{refused:#?}"
+        );
+        assert!(github.lock().unwrap().queued.is_empty());
+    })
+    .await;
+}

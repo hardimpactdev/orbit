@@ -104,6 +104,27 @@ impl Resources for GatewayResources {
         })
     }
 
+    fn refresh_github_queue_access(
+        &self,
+        project: i64,
+    ) -> BoxFuture<'_, HostResult<GitHubQueueAccess>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            let repository = projects::get_project_by_id(project)
+                .await
+                .map_err(db_error)?;
+            // A refused token must not be reused: the next access resolves the installation and mints again.
+            if let Some(repository) = repository
+                .as_ref()
+                .and_then(crate::github::token::project_repository)
+                && let Ok(cache) = crate::github::read_cache::resolve().await
+            {
+                cache.forget(&repository);
+            }
+            Resources::github_queue_access(self, project).await
+        })
+    }
+
     fn github_contents_access(
         &self,
         project: i64,

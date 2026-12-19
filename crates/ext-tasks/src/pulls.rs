@@ -17,7 +17,7 @@ use orbit_extension::{
 };
 use orbit_proto::instance_check::Commit;
 
-use crate::github::{CheckRun, CommitStatus, Error, PullRequest, RepositoryClient};
+use crate::github::{CheckRun, CommitStatus, Error, PullRequest, Refresh, RepositoryClient};
 
 mod reactive;
 mod red_ci;
@@ -311,7 +311,10 @@ pub(super) async fn connected_repository(host: &dyn Host, project: i64) -> HostR
         app_slug,
         token,
     } = host.github_queue_access(project).await?;
-    let github = RepositoryClient::new(&api, &name, token.expose()).map_err(github_error)?;
+    // The App bot's account is the App's, so a token minted again after a reinstall keeps the bot ID read with this one.
+    let github = RepositoryClient::new(&api, &name, token.expose())
+        .map_err(github_error)?
+        .with_refresh(Refresh::new(move || Box::pin(refreshed_access(project))));
     Ok(Repository {
         github,
         project,
@@ -319,6 +322,22 @@ pub(super) async fn connected_repository(host: &dyn Host, project: i64) -> HostR
         app_slug,
         bot: Arc::default(),
     })
+}
+
+/// The token of fresh merge-queue access, once GitHub refused the cached one.
+async fn refreshed_access(project: i64) -> Option<String> {
+    let host = laravel::resolve::<dyn Host>().await.ok()?;
+    match host.refresh_github_queue_access(project).await {
+        Ok(access) => Some(access.token.expose().to_owned()),
+        Err(error) => {
+            tracing::warn!(
+                project,
+                code = error.code,
+                "Could not mint merge-queue access again after GitHub refused it"
+            );
+            None
+        }
+    }
 }
 
 /// Who opened a pull request, read from its live author only.
