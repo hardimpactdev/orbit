@@ -1,6 +1,7 @@
 import CoreMedia
 import CoreVideo
 import Foundation
+import VideoToolbox
 
 /// Where the pipeline's messages and frames go. Called on the pipeline's queue.
 protocol VideoSink: AnyObject {
@@ -29,12 +30,14 @@ protocol VideoSink: AnyObject {
 ///
 /// Input is refused (`acceptsInput`) from the start of a display change until the `config` of
 /// the display in place is out, and the sink releases held input when a change starts. When
-/// video fails for good (no encoder, capture cannot start, restarts used up), the virtual
-/// display is released, so the Mac gets its own display back instead of mirroring one that
-/// nobody sees.
+/// video fails for good (no encoder, encoding keeps failing, capture cannot start, restarts
+/// used up), the virtual display is released, so the Mac gets its own display back instead of
+/// mirroring one that nobody sees.
 final class VideoPipeline: @unchecked Sendable {
     static let minForcedKeyFrameGapNanos: UInt64 = 250_000_000
     static let maxCaptureRestarts = 3
+    /// Runtime encode failures in a row after which video counts as failed for good.
+    static let maxConsecutiveEncodeFailures = 5
 
     let queue: DispatchQueue
     /// Names this pipeline's session to the virtual display controller.
@@ -53,8 +56,9 @@ final class VideoPipeline: @unchecked Sendable {
     /// Whether epoch-bound input may reach the Mac: false from the start of a display change
     /// until `applyConfiguration` sends the `config` of the display in place.
     private(set) var acceptsInput = true
-    /// Bumped by each display change and by `stop`, so a capture restart scheduled before
-    /// either does not start a stream on a display that is going away.
+    /// Bumped by each display change, each capture start and `stop`, so a capture restart
+    /// scheduled before any of them does not start a second stream or one on a display that
+    /// is going away.
     private var restartGeneration = 0
     private var encodedWidth = 0
     private var encodedHeight = 0
@@ -172,6 +176,9 @@ final class VideoPipeline: @unchecked Sendable {
         guard target != displayApplied else { return }
         displayBusy = true
         restartGeneration += 1
+        // The old display's pixels must never be re-encoded under the new display's epoch,
+        // even when both have the same encoded size.
+        latest = nil
         // Input aimed at the old layout must not land on the new one: release what is held
         // and refuse more until the new `config` is out.
         acceptsInput = false
@@ -209,6 +216,8 @@ final class VideoPipeline: @unchecked Sendable {
         case let .success(id):
             displayApplied = target
             displayID = id
+            // Frames that arrived during the change may still show the old display.
+            latest = nil
             let millis = (DispatchTime.now().uptimeNanoseconds &- started) / 1_000_000
             connLog("display \(id) in place for \(target.mode.rawValue) in \(millis) ms")
         case let .failure(failure):
@@ -318,6 +327,8 @@ final class VideoPipeline: @unchecked Sendable {
     private func startCapture() {
         guard active, let display else { return }
         captureGeneration += 1
+        // A restart timer of an earlier stream must not replace this one.
+        restartGeneration += 1
         captureUpdating = false
         captureApplied = nil
         let generation = captureGeneration
@@ -478,23 +489,31 @@ final class VideoPipeline: @unchecked Sendable {
                 guard let avcFrame = Framing.frame(.avcConfig, payload: record) else { return }
                 sink?.pipelineSend(.avcConfig, frame: avcFrame)
                 awaitingKeyFrame = false
+                encodeFailures = 0
                 sink?.pipelineSend(.keyFrame, frame: frame.frame)
             } else {
                 guard !awaitingKeyFrame else {
                     forceKeyFrame = true
                     return
                 }
+                encodeFailures = 0
                 sink?.pipelineSend(.deltaFrame, frame: frame.frame)
             }
         }
     }
 
-    /// Logs and reports the first few failures of an encoder, not every frame's.
+    /// Logs and reports the first few failures in a row, not every frame's. Failures that go
+    /// on, or a session VideoToolbox has invalidated, end video on the virtual display: the
+    /// main display then gets a fresh encoder.
     private func noteEncodeFailure(_ status: OSStatus?) {
         encodeFailures += 1
-        guard encodeFailures <= 3 else { return }
-        let detail = status.map { "OSStatus \($0)" } ?? "no SPS and PPS in the IDR's format"
-        connLog("encoding failed: \(detail)")
-        sink?.pipelineSend(.error(code: "encode_failed", message: "encoding failed: \(detail)"))
+        if encodeFailures <= 3 {
+            let detail = status.map { "OSStatus \($0)" } ?? "no SPS and PPS in the IDR's format"
+            connLog("encoding failed: \(detail)")
+            sink?.pipelineSend(.error(code: "encode_failed", message: "encoding failed: \(detail)"))
+        }
+        if encodeFailures >= Self.maxConsecutiveEncodeFailures || status == OSStatus(kVTInvalidSessionErr) {
+            releaseVirtualDisplayAfterFailure()
+        }
     }
 }
