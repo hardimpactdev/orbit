@@ -726,7 +726,7 @@ impl Render for ConnApp {
         let viewport_h = f32::from(viewport.height);
         let mut root = div()
             .id("conn-shell-root")
-            .a11y_group("shell.root", "Conn workspace")
+            .a11y_group("shell.root", "Commander workspace")
             .track_focus(&self.focus_handle)
             .capture_key_down(
                 cx.listener(|app, event: &gpui_kit::KeyDownEvent, window, cx| {

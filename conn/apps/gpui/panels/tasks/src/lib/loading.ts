@@ -1,16 +1,20 @@
 // Reading the board from the Gateway, and what a failed read does to what the panel shows.
 
 import type { TaskDetail, TaskSummary } from "@/types";
+import { type ActionOutcome, type TaskActionRequest, actionOutcome } from "./actions";
 import { type TasksError, isPermanentTasksError } from "./board";
 import { decodeTaskAgents, decodeTaskDetail, decodeTasksPage, hydrateTaskWorkspaces, mergeTaskDetailAgents } from "./omega";
 
-/** A Gateway read's answer, as `orbitGatewayGet` returns it. */
+/** A Gateway answer, as `orbitGatewaySend` returns it. */
 export interface GatewayAnswer {
   status: number;
   body: unknown;
   error: string | null;
   code: string | null;
 }
+
+/** A method-aware Gateway send below `/api/v1`; `body` `null` (or left out) sends no body. */
+export type GatewaySend = (method: "GET" | "POST" | "PATCH", path: string, body?: unknown) => Promise<GatewayAnswer>;
 
 export type TaskListResult = { ok: true; tasks: TaskSummary[] } | { ok: false; error: TasksError };
 
@@ -140,4 +144,57 @@ export function publishListRead(snapshot: ListSnapshot, tasks: TaskSummary[] | n
   if (tasks) snapshot.tasks = tasks;
   snapshot.listLoaded = true;
   wake();
+}
+
+/**
+ * Sends one offered task action, exactly as Hub's routes take it (crates/ext-tasks/src/lib.rs):
+ * `complete` and `cancel` send no body (never `force`); `wake` and `request_changes` send only
+ * the fields their strict bodies accept.
+ */
+export function sendTaskAction(send: GatewaySend, request: TaskActionRequest): Promise<GatewayAnswer> {
+  const id = request.taskId;
+  switch (request.action) {
+    case "move_to_todo":
+      return send("PATCH", `/tasks/${id}`, { status: "todo" });
+    case "start":
+      return send("POST", `/tasks/${id}/start`, {});
+    case "complete":
+      return send("POST", `/tasks/${id}/complete`);
+    case "cancel":
+      return send("POST", `/tasks/${id}/cancel`);
+    case "wake":
+      return send("POST", `/tasks/${id}/wake`, { request_id: request.requestId, instance_id: request.instanceId });
+    case "request_changes":
+      return send("POST", `/tasks/${id}/request-changes`, {
+        review_approval_id: request.reviewApprovalId,
+        feedback: request.feedback,
+        request_id: request.requestId,
+      });
+  }
+}
+
+export interface TaskActionRun {
+  outcome: ActionOutcome;
+  /** The task as Hub describes it after the action, refused or not; what the panel shows next. */
+  refreshed: TaskDetailResult;
+}
+
+/**
+ * Runs an action, then re-reads the task with `readTaskDetail`, so the panel shows Hub's answer,
+ * not a guess: an accepted action shows its new state and offers, and a refused or stale one
+ * shows what Hub offers now.
+ */
+export async function runTaskAction(
+  send: GatewaySend,
+  request: TaskActionRequest,
+): Promise<TaskActionRun> {
+  let answer: GatewayAnswer;
+  try {
+    answer = await sendTaskAction(send, request);
+  } catch (err) {
+    answer = { status: 0, body: null, error: unreachableError(err).message, code: null };
+  }
+  const outcome = actionOutcome(request.action, answer);
+  const refreshed = await readTaskDetail((path) => send("GET", path), request.taskId);
+  return { outcome, refreshed };
 }

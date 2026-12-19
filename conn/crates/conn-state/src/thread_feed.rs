@@ -29,6 +29,9 @@ pub enum FeedDetail {
         title: String,
     },
     Task(Value),
+    /// A brief an agent proposed with `propose_orbit_task_brief`. No Hub task exists for it: it is never a
+    /// [`FeedDetail::Task`], and it carries no task id or link.
+    BriefProposal(Box<conn_contract::brief_proposal::OrbitTaskBriefProposal>),
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Deserialize)]
@@ -71,6 +74,10 @@ pub(crate) fn message_detail(item: &OrchestrationV2TurnItemUserMessage) -> Optio
 pub(crate) fn tool_detail(item: &OrchestrationV2TurnItemDynamicTool) -> Option<FeedDetail> {
     let name = item.tool_name.as_deref()?;
     let output = item.output.as_ref()?.as_ref()?;
+    if crate::orbit_task::is_brief_proposal_tool(name) {
+        return crate::orbit_task::orbit_task_brief_proposal(name, output)
+            .map(|proposal| FeedDetail::BriefProposal(Box::new(proposal)));
+    }
     read_receipt(&item.thread_id, name, output, 0)
 }
 
@@ -313,6 +320,78 @@ mod tests {
         assert!(task_card(&quoted).is_none());
         assert!(read_receipt("thread", "mcp__orbit__task-show", &body, 0).is_none());
     }
+    /// A proposal for `propose_orbit_task_brief`, with `subtasks` subtasks of `slice` characters each.
+    fn brief_proposal_body(subtasks: usize, slice: usize) -> Value {
+        let proposal = json!({
+            "contract_version": 1,
+            "project": {"id": 78, "slug": "orbit"},
+            "repo": "hardimpactdev/orbit",
+            "base_ref": "main",
+            "base_commit": "adc09b33a9de0c95ed4b6efb506a56494ee1a947",
+            "title": "Brief proposal reader",
+            "problem": ["Feeds cannot rebuild proposals."],
+            "expected_outcome": ["Proposals survive restarts."],
+            "guardrails": [{"kind": "decided", "text": "Never a task."}],
+            "subtasks": (0..subtasks).map(|i| json!({
+                "title": format!("Subtask {i}"), "slice": "s".repeat(slice),
+                "deliverables": [{"type": "command", "id": "tests", "description": "Run tests", "command": "cargo test"}]
+            })).collect::<Vec<_>>(),
+        });
+        let proposal = conn_contract::brief_proposal::OrbitTaskBriefProposal::parse(&proposal)
+            .expect("valid proposal")
+            .to_value();
+        json!({"orbitTaskBriefProposal": proposal, "message": "Proposal shown in this thread."})
+    }
+
+    fn tool_item(name: &str, output: Value) -> OrchestrationV2TurnItemDynamicTool {
+        conn_contract::from_json(json!({
+            "id": "tool-1", "threadId": "thread", "type": "dynamic_tool", "toolName": name,
+            "status": "completed", "input": {}, "output": output, "ordinal": 1,
+            "runId": null, "nodeId": null, "providerThreadId": null, "providerTurnId": null,
+            "nativeItemRef": null, "parentItemId": null, "title": null, "startedAt": null,
+            "completedAt": null, "updatedAt": "2026-12-19T00:00:00Z"
+        }))
+        .expect("dynamic tool item")
+    }
+
+    #[test]
+    fn brief_proposal_feed_detail_is_never_a_task() {
+        let body = brief_proposal_body(1, 10);
+        let compacted = Value::Object(
+            conn_contract::tool_output::compact_dynamic_tool_output(&body).expect("compact"),
+        );
+        for output in [
+            body.clone(),
+            compacted,
+            json!({"content": [{"type": "text", "text": body.to_string()}]}),
+        ] {
+            match tool_detail(&tool_item(
+                "mcp__conn__propose_orbit_task_brief",
+                output.clone(),
+            )) {
+                Some(FeedDetail::BriefProposal(proposal)) => {
+                    assert_eq!(proposal.to_value(), body["orbitTaskBriefProposal"]);
+                    assert!(!proposal.readiness.ready);
+                    assert_eq!(proposal.readiness.issues[0].code, "tasks.one_subtask");
+                }
+                other => panic!("{other:?}"),
+            }
+            // The same output under the task-create name makes no task card.
+            assert!(tool_detail(&tool_item("mcp__orbit__task-create", output)).is_none());
+        }
+        let mut failed = body.clone();
+        failed["isError"] = json!(true);
+        assert!(tool_detail(&tool_item("mcp__conn__propose_orbit_task_brief", failed)).is_none());
+        let quoted = json!({"content": [{"type": "text", "text": format!("Proposed {body}")}]});
+        assert!(tool_detail(&tool_item("mcp__conn__propose_orbit_task_brief", quoted)).is_none());
+        // A task-create receipt keeps its 5A card.
+        let receipt = json!({ "data": hub_row(json!([])) });
+        assert!(matches!(
+            tool_detail(&tool_item("mcp__orbit__task-create", receipt)),
+            Some(FeedDetail::Task(card)) if card["subtask_counts"] == counts(ZERO_COUNTS)
+        ));
+    }
+
     #[test]
     fn embedded_cards_require_matching_tool_and_asset() {
         let app = json!({"t3McpApp":{"attachmentId":"stored","server":"orbit","tool":"queue","resourceUri":"ui://queue"}});

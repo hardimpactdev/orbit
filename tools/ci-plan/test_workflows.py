@@ -3418,7 +3418,7 @@ class WorkflowTests(unittest.TestCase):
                 mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "hardimpactdev/orbit"}),
                 mock.patch.object(github, "rolling_release", return_value=77),
                 mock.patch.object(github, "assets", return_value=[]),
-                mock.patch.object(github, "upload", side_effect=lambda *a: first_uploaded.append(a[1].name)),
+                mock.patch.object(github, "upload", side_effect=lambda *a, **k: first_uploaded.append(a[1].name)),
             ):
                 github.publish(assets_dir, sha, ["orbit-agent"])
             self.assertEqual(first_uploaded, [linux_name, f"{linux_name}.sha256"])
@@ -3445,7 +3445,7 @@ class WorkflowTests(unittest.TestCase):
                     mock.patch.dict(os.environ, {"GITHUB_REPOSITORY": "hardimpactdev/orbit"}),
                     mock.patch.object(github, "rolling_release", return_value=77),
                     mock.patch.object(github, "assets", return_value=existing),
-                    mock.patch.object(github, "upload", side_effect=lambda *a: uploaded.append(a)),
+                    mock.patch.object(github, "upload", side_effect=lambda *a, **k: uploaded.append(a)),
                     mock.patch.object(github, "gh") as gh_mock,
                 ):
                     github.publish(assets_dir, sha, ["orbit-agent"])

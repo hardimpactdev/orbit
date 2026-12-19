@@ -165,8 +165,9 @@ export interface HubUnrecognized {
 
 /**
  * Hub's read-only snapshot of the task's instance (`HubTaskState`): the authoritative power,
- * setup, Station and instance evidence. Reading it never wakes anything; the panel offers no
- * actions from it (`available_actions` is kept for reference only).
+ * setup, Station and instance evidence. Reading it never wakes anything. The detail view offers
+ * exactly the actions in `available_actions` (lib/actions.ts `offeredActions`), and only when a
+ * person presses one.
  */
 export interface HubTaskState {
   power: HubPower;

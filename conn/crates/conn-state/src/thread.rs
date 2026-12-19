@@ -2376,6 +2376,18 @@ impl ThreadState {
         self.runs.insert(run.id.clone(), tracked.clone()) != Some(tracked)
     }
 
+    /// The brief proposal a `propose_orbit_task_brief` item showed, live or rebuilt from saved history.
+    #[must_use]
+    pub fn brief_proposal(
+        &self,
+        id: &str,
+    ) -> Option<&conn_contract::brief_proposal::OrbitTaskBriefProposal> {
+        match self.feed_details.get(id)? {
+            crate::thread_feed::FeedDetail::BriefProposal(proposal) => Some(proposal),
+            _ => None,
+        }
+    }
+
     pub fn delegated_results(&self, id: &str) -> Option<&[crate::thread_feed::DelegatedResult]> {
         use crate::thread_feed::FeedDetail;
         match self.feed_details.get(id)? {

@@ -166,7 +166,7 @@ Where they differ, because the engine does not do it yet:
 A tool we do not serve is not listed: an unknown tool is `-32602 Tool 'x' not found`, as the T3
 server answers a hidden one.
 
-### All 87 tools
+### All 88 tools
 
 "Rule" is the access rule in `McpToolAccess.ts`. "Named" says which text we send to an agent
 names the tool: **O** the orchestration text (`instructions.txt`, Claude and Codex), **C**
@@ -193,6 +193,7 @@ Codex). `preview_*` in **O** names all 13 preview tools.
 | `conn_queue` | served (new) | either(reads, writesThreads) | | |
 | `conn_thread_configure` | served (new) | either(reads, writesThreads) | | |
 | `send_to_user` | served (new) | actsAsCaller | | C |
+| `propose_orbit_task_brief` | served (Conn only) | reads | checks an `orbitTaskBriefProposal` (`conn_contract::brief_proposal`) and returns it; no Hub request, task id, link, board change or command run | |
 | `conn_project_list` | served | reads | | |
 | `conn_project_read` | served | reads | | |
 | `conn_environment_read` | served | reads | | |

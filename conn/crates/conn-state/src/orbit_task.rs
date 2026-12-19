@@ -146,6 +146,28 @@ pub fn orbit_task_create_row(tool_name: &str, output: &Value) -> Option<Value> {
     card_row(unwrap_row(&parsed, 0)?)
 }
 
+/// Whether a tool is Conn's own `propose_orbit_task_brief`, in any spelling a provider gives it.
+#[must_use]
+pub fn is_brief_proposal_tool(name: &str) -> bool {
+    conn_contract::tool_output::resolve_t3_mcp_tool_id(name)
+        == Some(conn_contract::brief_proposal::BRIEF_PROPOSAL_TOOL)
+}
+
+/// The brief proposal a `propose_orbit_task_brief` call returned, as the server wrote its output: the full result,
+/// its text, or the compact `{ orbitTaskBriefProposal }` a saved or replayed item keeps. `None` for any other tool
+/// (an Orbit task-create among them), a failed call, text that only quotes a proposal, or a proposal the contract
+/// refuses. A proposal is never a task: it makes no task card and no task link ([`ThreadTaskLinks`]).
+#[must_use]
+pub fn orbit_task_brief_proposal(
+    tool_name: &str,
+    output: &Value,
+) -> Option<conn_contract::brief_proposal::OrbitTaskBriefProposal> {
+    if !is_brief_proposal_tool(tool_name) {
+        return None;
+    }
+    conn_contract::tool_output::read_brief_proposal(output)
+}
+
 /// Task receipts survive replacement of the visible conversation by a bounded snapshot.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 pub struct ThreadTaskLinks {
@@ -293,6 +315,114 @@ mod tests {
 
     fn counts(text: &str) -> Value {
         serde_json::from_str(text).expect("counts")
+    }
+
+    /// A proposal for `propose_orbit_task_brief`, with `subtasks` subtasks of `slice` characters each.
+    fn brief_proposal_body(subtasks: usize, slice: usize) -> Value {
+        let proposal = json!({
+            "contract_version": 1,
+            "project": {"id": 78, "slug": "orbit"},
+            "repo": "hardimpactdev/orbit",
+            "base_ref": "main",
+            "base_commit": "adc09b33a9de0c95ed4b6efb506a56494ee1a947",
+            "title": "Brief proposal reader",
+            "problem": ["Feeds cannot rebuild proposals."],
+            "expected_outcome": ["Proposals survive restarts."],
+            "guardrails": [{"kind": "decided", "text": "Never a task."}],
+            "subtasks": (0..subtasks).map(|i| json!({
+                "title": format!("Subtask {i}"), "slice": "s".repeat(slice),
+                "deliverables": [{"type": "command", "id": "tests", "description": "Run tests", "command": "cargo test"}]
+            })).collect::<Vec<_>>(),
+        });
+        let proposal = conn_contract::brief_proposal::OrbitTaskBriefProposal::parse(&proposal)
+            .expect("valid proposal")
+            .to_value();
+        json!({"orbitTaskBriefProposal": proposal, "message": "Proposal shown in this thread."})
+    }
+
+    #[test]
+    fn brief_proposal_reads_from_every_shape_and_replays_compacted() {
+        let name = "mcp__conn__propose_orbit_task_brief";
+        // Small, and over the generic 16 KiB text budget.
+        for (subtasks, slice) in [(2, 10), (0, 1), (1, 10), (20, 1_500)] {
+            let body = brief_proposal_body(subtasks, slice);
+            let text = body.to_string();
+            let compacted = Value::Object(
+                conn_contract::tool_output::compact_dynamic_tool_output(
+                    &json!({"content": [{"type": "text", "text": text.clone()}], "structuredContent": body.clone()}),
+                )
+                .expect("compact"),
+            );
+            // Saved and restored, as a reopened thread reads it.
+            let restored: Value =
+                serde_json::from_slice(&serde_json::to_vec(&compacted).expect("save"))
+                    .expect("restore");
+            for shape in [
+                body.clone(),
+                Value::String(text.clone()),
+                json!({ "content": [{ "type": "text", "text": text }] }),
+                json!({ "structuredContent": body.clone() }),
+                compacted,
+                restored,
+            ] {
+                let proposal = orbit_task_brief_proposal(name, &shape)
+                    .unwrap_or_else(|| panic!("{subtasks}x{slice}"));
+                assert_eq!(proposal.to_value(), body["orbitTaskBriefProposal"]);
+                // 5A's zero and one subtask rules: shown, never ready.
+                assert_eq!(proposal.readiness.ready, subtasks >= 2, "{subtasks}");
+                // Never a task card, under any name.
+                assert!(orbit_task_create_row(name, &shape).is_none());
+                assert!(orbit_task_create_row("mcp__orbit__task-create", &shape).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn brief_proposal_needs_its_own_tool_and_a_good_result() {
+        let body = brief_proposal_body(2, 10);
+        for name in [
+            "conn.propose_orbit_task_brief",
+            "propose_orbit_task_brief",
+            "mcp__conn__propose_orbit_task_brief",
+        ] {
+            assert!(orbit_task_brief_proposal(name, &body).is_some(), "{name}");
+        }
+        for name in [
+            "mcp__orbit__task-create",
+            "mcp__other__propose_orbit_task_brief",
+            "Propose a brief",
+            "",
+        ] {
+            assert!(orbit_task_brief_proposal(name, &body).is_none(), "{name}");
+        }
+        let name = "mcp__conn__propose_orbit_task_brief";
+        let mut failed = body.clone();
+        failed["isError"] = json!(true);
+        assert!(orbit_task_brief_proposal(name, &failed).is_none());
+        let compacted_failure = Value::Object(
+            conn_contract::tool_output::compact_dynamic_tool_output(&failed).expect("compact"),
+        );
+        assert!(orbit_task_brief_proposal(name, &compacted_failure).is_none());
+        let quoted = json!({ "content": [{ "type": "text", "text": format!("Proposed {body}") }] });
+        assert!(orbit_task_brief_proposal(name, &quoted).is_none());
+        // Oversized or malformed proposals are refused whole, never cut down.
+        let mut oversized = brief_proposal_body(2, 10);
+        oversized["orbitTaskBriefProposal"]["subtasks"] = json!(
+            (0..50)
+                .map(|i| json!({
+                    "title": format!("S{i}"), "slice": "s".repeat(1_500),
+                    "deliverables": [{"type": "review", "id": "r", "description": "Review"}]
+                }))
+                .collect::<Vec<_>>()
+        );
+        oversized["orbitTaskBriefProposal"]
+            .as_object_mut()
+            .expect("proposal")
+            .remove("readiness");
+        assert!(orbit_task_brief_proposal(name, &oversized).is_none());
+        let mut claimed = body;
+        claimed["orbitTaskBriefProposal"]["readiness"] = json!({"ready": false, "issues": []});
+        assert!(orbit_task_brief_proposal(name, &claimed).is_none());
     }
 
     #[test]
