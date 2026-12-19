@@ -3,11 +3,18 @@
 // the request it sends. The panel never decides what a caller may do: it shows only what Hub
 // offers in its last read, and the Gateway still accepts or refuses each request.
 
-import type { HubTaskState } from "@/types";
+import type { HubTaskState, TaskDetail, TaskStatus } from "@/types";
 import type { GatewayAnswer } from "./loading";
 
 /** The six transitions Hub offers. `resolve_conflicts` and the other task routes are not offered here. */
-export type TaskActionName = "move_to_todo" | "start" | "complete" | "cancel" | "request_changes" | "wake";
+export type HubActionName = "move_to_todo" | "start" | "complete" | "cancel" | "request_changes" | "wake";
+
+/**
+ * Every action the panel can send: Hub's six offers, and `archive` (`task:archive`), which Hub's
+ * `available_actions` never names. The panel offers `archive` from the task's own detail
+ * (`archiveEligible`), and the Gateway still accepts or refuses it.
+ */
+export type TaskActionName = HubActionName | "archive";
 
 export interface TaskActionSpec {
   label: string;
@@ -19,7 +26,14 @@ export interface TaskActionSpec {
   confirm?: string;
   /** Asks for feedback text before it sends. */
   needsFeedback: boolean;
+  /** The label of the prompt's button that sends nothing; "Not now" when unset. */
+  dismiss?: string;
 }
+
+/** The confirmation `Archive task` asks, before anything is sent. */
+export const ARCHIVE_CONFIRM =
+  "Archive this task? All of its conversations and tool activity are permanently deleted and cannot be restored. " +
+  "Its retained results, findings and usage remain.";
 
 export const TASK_ACTIONS: Record<TaskActionName, TaskActionSpec> = {
   move_to_todo: { label: "Move to To do", pending: "Moving to To do…", destructive: false, needsFeedback: false },
@@ -40,10 +54,18 @@ export const TASK_ACTIONS: Record<TaskActionName, TaskActionSpec> = {
     confirm: "Cancel this task? Its work stops and cannot be resumed.",
     needsFeedback: false,
   },
+  archive: {
+    label: "Archive task",
+    pending: "Archiving…",
+    destructive: true,
+    confirm: ARCHIVE_CONFIRM,
+    needsFeedback: false,
+    dismiss: "Cancel",
+  },
 };
 
-function isTaskAction(value: string): value is TaskActionName {
-  return Object.hasOwn(TASK_ACTIONS, value);
+function isHubAction(value: string): value is HubActionName {
+  return value !== "archive" && Object.hasOwn(TASK_ACTIONS, value);
 }
 
 /**
@@ -51,11 +73,11 @@ function isTaskAction(value: string): value is TaskActionName {
  * panel knows. `wake` needs Hub's `instance_id` and `request_changes` Hub's `review_approval_id`,
  * because each request must carry them; without one the action is not shown.
  */
-export function offeredActions(hub: HubTaskState | null | undefined): TaskActionName[] {
+export function offeredActions(hub: HubTaskState | null | undefined): HubActionName[] {
   if (!hub) return [];
-  const out: TaskActionName[] = [];
+  const out: HubActionName[] = [];
   for (const name of hub.available_actions) {
-    if (!isTaskAction(name) || out.includes(name)) continue;
+    if (!isHubAction(name) || out.includes(name)) continue;
     if (name === "wake" && hub.instance_id == null) continue;
     if (name === "request_changes" && !hub.review_approval_id) continue;
     out.push(name);
@@ -63,9 +85,33 @@ export function offeredActions(hub: HubTaskState | null | undefined): TaskAction
   return out;
 }
 
+const ENDED: ReadonlySet<TaskStatus> = new Set(["completed", "failed", "cancelled"]);
+
+/**
+ * Whether the task may be archived, from its authoritative detail: a top-level task (Hub sent
+ * `parent_id` null; a subtask is archived with its task, and a read without `parent_id` proves
+ * nothing) that has ended (`completed`, `failed` or `cancelled`) and has no `archived_at` yet.
+ */
+export function archiveEligible(
+  task: Pick<TaskDetail, "status" | "archived_at" | "parent_id"> | null | undefined,
+): boolean {
+  if (!task) return false;
+  if (task.parent_id !== null) return false;
+  if (typeof task.archived_at === "string" && task.archived_at.trim()) return false;
+  return ENDED.has(task.status);
+}
+
+/** Everything the open task's actions toolbar shows: Hub's offers, then `archive` when eligible. */
+export function taskActions(task: TaskDetail | null | undefined): TaskActionName[] {
+  if (!task) return [];
+  const out: TaskActionName[] = offeredActions(task.hub);
+  if (archiveEligible(task)) out.push("archive");
+  return out;
+}
+
 /** One request for one action, with everything its body needs taken from Hub's read. */
 export type TaskActionRequest =
-  | { action: "move_to_todo" | "start" | "complete" | "cancel"; taskId: number }
+  | { action: "move_to_todo" | "start" | "complete" | "cancel" | "archive"; taskId: number }
   | { action: "wake"; taskId: number; requestId: string; instanceId: number }
   | { action: "request_changes"; taskId: number; requestId: string; reviewApprovalId: string; feedback: string };
 
@@ -122,7 +168,7 @@ export type ActionBuild = { ok: true; request: TaskActionRequest } | { ok: false
 export function buildActionRequest(
   taskId: number,
   hub: HubTaskState | null | undefined,
-  action: TaskActionName,
+  action: HubActionName,
   attempt: TaskActionAttempt | null,
   feedback = "",
 ): ActionBuild {
@@ -147,6 +193,17 @@ export function buildActionRequest(
   return { ok: true, request: { action, taskId } };
 }
 
+/**
+ * The `archive` request for the task the panel shows, or why it cannot be sent: only for the open
+ * task, and only while its detail still makes it eligible.
+ */
+export function buildArchiveRequest(taskId: number, task: TaskDetail | null | undefined): ActionBuild {
+  if (!task || task.id !== taskId || !archiveEligible(task)) {
+    return { ok: false, message: `${TASK_ACTIONS.archive.label} is no longer offered for this task.` };
+  }
+  return { ok: true, request: { action: "archive", taskId } };
+}
+
 /** How an action's answer reads to the person. */
 export type ActionOutcome =
   | { kind: "done"; message: string }
@@ -162,6 +219,12 @@ export function actionOutcome(action: TaskActionName, answer: GatewayAnswer): Ac
   const label = TASK_ACTIONS[action].label;
   const reason = (answer.error ?? "").trim().replace(/[.\s]+$/, "");
   if (!answer.error) {
+    if (action === "archive") {
+      return {
+        kind: "done",
+        message: "Task archived: its conversations and tool activity were deleted. Its results, findings and usage remain.",
+      };
+    }
     const accepted = answer.status === 202 ? " The Gateway accepted it; the task updates when it finishes." : "";
     return { kind: "done", message: `${label}: sent.${accepted}` };
   }

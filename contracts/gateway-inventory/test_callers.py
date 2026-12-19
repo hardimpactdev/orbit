@@ -178,13 +178,14 @@ class RealTree(unittest.TestCase):
     def test_the_counts_separate_uses_from_permissions_and_conn_from_orbit(self):
         counts = callers.counts(self.calls, self.other)
         self.assertEqual((counts["allowlist_arms"], counts["use_records_in_shipped_code"],
-                          counts["use_records_test_only"]), (47, 91, 0))
+                          counts["use_records_test_only"]), (47, 92, 0))
         # 2E-26: the tasks panel sends Hub's six offered task actions.
         # 4D-5: the tasks panel reads each open task's history availability (task:history).
         # 4D-4: the tasks panel's history viewer reads one attempt's content (task:history, again).
         # 6A-4: conn-orbit sets and clears a Hub Project icon (project:update), on its own PATCH arm.
-        self.assertEqual(counts["served_ids_called"], 63)
-        self.assertEqual(counts["served_ids_called_by"], {"conn": 59, "orbit": 4, "orbit_local": 2})
+        # 4E-2: the tasks panel archives an ended task after the person confirms (task:archive).
+        self.assertEqual(counts["served_ids_called"], 64)
+        self.assertEqual(counts["served_ids_called_by"], {"conn": 60, "orbit": 4, "orbit_local": 2})
         # 3H-5a: Station files threads and reads their filings on the Hub, all three served.
         filings = sorted((c["method"], c["id"]) for c in self.calls
                          if c["client"] == "conn-server thread_filings")
@@ -477,7 +478,7 @@ class Regressions(Mutations):
         self.assertIn("stale caller row: PATCH /api/v1/tasks/{} (tasks panel (Hub registry)) not found "
                       f"in {LOADING}", found)
         self.assertTrue(any(f.startswith(f"{LOADING} has 2 relative sites GET /api/v1/tasks/{{}}") for f in found), found)
-        self.assertTrue(any(f.startswith("boundary changed: the tasks panel's six task action sends name their method")
+        self.assertTrue(any(f.startswith("boundary changed: the tasks panel's seven task action sends name their method")
                             for f in found), found)
 
     def test_a_variable_method_in_the_tasks_panel_is_unknown(self):

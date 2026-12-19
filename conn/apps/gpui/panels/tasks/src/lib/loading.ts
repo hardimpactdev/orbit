@@ -216,6 +216,22 @@ export function settleHistory(request: HistoryRequest, current: HistoryCurrent, 
 }
 
 /**
+ * The `archived_at` a newly read detail reveals: set when `next` names one and the task as the
+ * panel showed it (`previous`, the same task) did not, whether this panel archived it or someone
+ * else did. Then the open history viewer closes, history reads in flight are dropped and the
+ * history shows as archived, so no purged conversation or tool activity stays on screen or comes
+ * back with a late answer. Retained results, findings and usage stay: they are in `next`.
+ */
+export function newlyArchived(previous: TaskDetail | null | undefined, next: TaskDetail): string | null {
+  const archivedAt = typeof next.archived_at === "string" && next.archived_at.trim() ? next.archived_at : null;
+  if (!archivedAt) return null;
+  if (previous && previous.id === next.id && typeof previous.archived_at === "string" && previous.archived_at.trim()) {
+    return null;
+  }
+  return archivedAt;
+}
+
+/**
  * What a failed read does. A first read, a visible reload or a read with nothing shown yet shows
  * the error. A quiet refresh keeps what the panel shows through a transient failure, but a
  * permanent one (revoked access, Tasks turned off, a deleted task) clears it and shows the error,
@@ -262,7 +278,8 @@ export function publishListRead(snapshot: ListSnapshot, tasks: TaskSummary[] | n
 
 /**
  * Sends one offered task action, exactly as Hub's routes take it (crates/ext-tasks/src/lib.rs):
- * `complete` and `cancel` send no body (never `force`); `wake` and `request_changes` send only
+ * `complete` and `cancel` send no body (never `force`), and neither does `archive`
+ * (`task:archive`, which takes none); `wake` and `request_changes` send only
  * the fields their strict bodies accept.
  */
 export function sendTaskAction(send: GatewaySend, request: TaskActionRequest): Promise<GatewayAnswer> {
@@ -276,6 +293,8 @@ export function sendTaskAction(send: GatewaySend, request: TaskActionRequest): P
       return send("POST", `/tasks/${id}/complete`);
     case "cancel":
       return send("POST", `/tasks/${id}/cancel`);
+    case "archive":
+      return send("POST", `/tasks/${id}/archive`);
     case "wake":
       return send("POST", `/tasks/${id}/wake`, { request_id: request.requestId, instance_id: request.instanceId });
     case "request_changes":
