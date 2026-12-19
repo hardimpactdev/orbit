@@ -38,7 +38,7 @@ async fn stays_awake(fake: &Arc<Fake>, task: i64) {
     assert_eq!(after.status, before.status);
 }
 
-/// `group` approved `HEAD` with its reviewer's receipt, in `pr_when_done` mode, and has not published it yet.
+/// `group` approved `HEAD` with its reviewer's receipt and has not published it yet.
 pub(super) async fn approved(group: &Row) {
     let mut workflow = queue(
         group,
@@ -70,7 +70,6 @@ pub(super) async fn approved(group: &Row) {
     )
     .await
     .unwrap();
-    workflow.checked_mode = Some(publish::Mode::PrWhenDone);
     workflow.step = Step::Approved(commit(HEAD));
     store::save(group.id, &workflow).await.unwrap();
     store::progress(group.id, group.id, TaskStatus::WaitingForReview)
@@ -278,25 +277,6 @@ async fn a_macos_task_vm_never_parks(_app: Application) {
     .unwrap();
     let fake = fake("awake").await;
     stays_awake(&fake, group.id).await;
-}
-
-#[laravel::test(app = app)]
-async fn an_approval_held_before_publication_stays_awake(_app: Application) {
-    let group = task_with_instance().await;
-    tasks_store::sql("UPDATE tasks SET pr_mode = 'review_before_pr' WHERE id = ?1")
-        .unwrap()
-        .bind(group.id)
-        .statement()
-        .await
-        .unwrap();
-    approved(&group).await;
-    edit(group.id, |workflow| workflow.checked_mode = None).await;
-    let fake = fake("awake").await;
-    stays_awake(&fake, group.id).await;
-    // Nothing publishes it on its own, so nothing parks it later either.
-    publish::schedule(fake.host(), group.id);
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(fake.calls(), Vec::<&str>::new());
 }
 
 #[laravel::test(app = app)]

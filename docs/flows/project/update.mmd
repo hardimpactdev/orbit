@@ -19,7 +19,7 @@ sequenceDiagram
   %%> Request:
   %%> - `PATCH /api/v1/projects/{project}` and one or more updatable fields (`name`, `code`, `type`, `slug`, `repository_url`, `source_access`, `default_branch`, `root`, `instructions`, `mail`, `php_version`, `bun_version`, `external_domains`, `app_bundle_ids`, `nested_fleet`)
   %%> - omitted fields stay unchanged; `external_domains` or `app_bundle_ids` replaces that list and `[]` clears it; `null` clears `instructions`, `php_version`, `bun_version` and `nested_fleet`; unknown fields and `null` for any other core field are refused (`422 validation.failed`)
-  %%> - with the Tasks extension enabled, the request may also set its Project settings `task_orchestration`, `task_pr_mode`, `task_check` and `task_runner`, and each takes `null`: `task_orchestration: null` goes back to the defaults, `task_pr_mode: null` drops the Project's mode so the Gateway default applies, `task_check: null` clears the check, and `task_runner: null` clears the runner; `task_check` otherwise takes a nonblank command of at most 8192 bytes, containing no NUL characters
+  %%> - with the Tasks extension enabled, the request may also set its Project settings `task_orchestration`, `task_check` and `task_runner`, and each takes `null`: `task_orchestration: null` goes back to the defaults, `task_check: null` clears the check, and `task_runner: null` clears the runner; `task_check` otherwise takes a nonblank command of at most 8192 bytes, containing no NUL characters
   %%> - a Tasks setting while the Tasks extension is disabled is refused (`409 extension.disabled`)
   Note over G: Authenticate and load Project<br/>WireGuard peer · lookup by slug
   %%> Requirements:
@@ -35,7 +35,7 @@ sequenceDiagram
   %%> - on repository Projects, `code` cannot be combined with source fields (`type`, `slug`, `repository_url`, `source_access`, `default_branch`, `root`) (`422 project.code_update_separate`); combining `code` with any other field is allowed
   %%> - `mail` is `mailpit` or `project`; `php_version` and `bun_version` each name a pinned minor or are `null`
   %%> - `external_domains` holds at most 100 exact hostnames and `app_bundle_ids` at most 100 reverse-DNS bundle IDs, as `project:create` says; a wildcard, suffix rule, scheme, credentials, port, path, query or malformed value is refused under `<field>.<index>` (`422 validation.failed`), and another Project may declare the same value
-  %%> - an invalid Tasks setting is refused: `task_orchestration` and `task_pr_mode` with `422 validation_failed` (the Tasks extension's code), `task_check` and `task_runner` with `422 validation.failed`; a refusal saves nothing
+  %%> - an invalid Tasks setting is refused: `task_orchestration` with `422 validation_failed` (the Tasks extension's code), `task_check` and `task_runner` with `422 validation.failed`; a refusal saves nothing
   %%> - `nested_fleet` is `null` or an object with `api` (the inner Gateway's `http://<private IPv4>:<port>`), `nodes` (1 to 15 inner node guests), optional `gateway` (its guest, default `gateway`), and optional `inner_size`, `memory` and `swap` (sizes such as `64GiB`), and nothing else (`422 validation.failed`); it names no command
   %%> - `root` `.` (the checkout root) is allowed for a package type or `monorepo`; changing to another type while stored `root` is `.` requires a valid web `root`; `gh_cli` requires a `github.com` URL
   alt valid and unique
@@ -66,5 +66,5 @@ sequenceDiagram
     %%> Errors:
     %%> - `403` (`peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required`), `404 not_found`
     %%> - `409 project.slug_conflict`, `project.code_conflict`, `project.repository_identity_conflict`, `route.target_web_root_unsupported`, `project.type_requires_route`, `project.type_in_use`, `project.source_switch_failed`, `project.production_repository_mismatch`, `project.repository_preflight_failed`, `project.slug_projection_failed`, `project.root_in_use`, `project.nested_fleet_in_use`, or `extension.disabled`
-    %%> - `422 project.update_required`, `project.code_update_separate`, `validation.failed`, or `validation_failed` (an invalid `task_orchestration` or `task_pr_mode`)
+    %%> - `422 project.update_required`, `project.code_update_separate`, `validation.failed`, or `validation_failed` (an invalid `task_orchestration`)
   end

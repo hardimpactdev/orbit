@@ -270,7 +270,6 @@ async fn published(project: i64, status: &str, approved: &str) -> (i64, i64) {
             json!({
                 "work": task,
                 "orchestration": {"implementer_agent": "per_subtask", "reviewer_agent": "per_task_group"},
-                "checked_mode": "pr_when_done",
                 "step": {"Approved": approved}
             })
             .to_string(),

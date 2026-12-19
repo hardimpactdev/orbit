@@ -102,7 +102,6 @@ pub(crate) async fn append(group: &Row, source: &str, title: &str, brief: &str) 
             status: SubtaskStatus::Todo.as_str(),
             deliverables: Some(&deliverables),
             issue: None,
-            pr_mode: None,
             runner: None,
             mode: None,
             ready_at: None,

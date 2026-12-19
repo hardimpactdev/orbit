@@ -383,7 +383,6 @@ async fn a_correction_round_resumes_its_blocked_review(_app: Application) {
     let workflow = store::workflow(group.id).await.unwrap().unwrap();
     let correction = workflow.correction.as_ref().expect("the round stays");
     assert!(correction.reviewer_started);
-    assert_eq!(workflow.checked_mode, Some(publish::Mode::ReviewBeforePr));
     let (reviewer, _, prompt) = reviewer_turn(group.id).await;
     // The same fresh reviewer of the round, not another new conversation.
     assert_eq!(reviewer, first_reviewer);
@@ -394,7 +393,6 @@ async fn a_correction_round_resumes_its_blocked_review(_app: Application) {
     review(group.id, "review-1-again", &approval_of(&sha(1))).await;
     let held = held_approval(group.id).await.unwrap().unwrap();
     assert_eq!(held.commit, sha(1));
-    assert!(held.held);
 }
 
 /// A restart flags a held blocked review again when its flag is gone, and never sends it.

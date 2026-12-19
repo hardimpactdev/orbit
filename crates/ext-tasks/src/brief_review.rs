@@ -3,7 +3,7 @@
 //! Every top-level task has immutable, numbered snapshots of its brief in `task_brief_versions`: its title, brief, own
 //! deliverables, and its subtasks' ids, titles, briefs and deliverables in position order. Creating a task records
 //! version 1, and every write that changes any of that records the next version in the same transaction ([`record`]).
-//! A write that changes nothing of it (a runner, a publish mode, a status move) records no version.
+//! A write that changes nothing of it (a runner, a status move) records no version.
 //!
 //! A verdict in `task_brief_reviews` is bound to one exact version. A verdict naming any version but the current one
 //! is refused as stale ([`submit`]), and the review state of a task is the latest verdict on its current version only
@@ -504,9 +504,6 @@ mod tests {
 
         // A write that leaves the brief as it was records no version.
         tasks::update(task, &json!({"brief": "b2"})).await.unwrap();
-        tasks::update(task, &json!({"pr_mode": "pr_when_done"}))
-            .await
-            .unwrap();
         assert_eq!(current(task).await.unwrap(), Some(4));
 
         // Each version is an immutable snapshot of its brief.
@@ -818,7 +815,6 @@ mod tests {
                     status,
                     deliverables: None,
                     issue: None,
-                    pr_mode: None,
                     runner: None,
                     mode: None,
                     ready_at: None,

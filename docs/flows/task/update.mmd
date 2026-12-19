@@ -1,7 +1,6 @@
 sequenceDiagram
   %% command: task:update
   %% kind: tasks.update
-  %% not built yet: `pr_mode` leaves `task:update`, `task:create`, `task:show` and the Project's `task_pr_mode` setting, because every approved task publishes its pull request, and `task:request-changes`, which needs the `review_before_pr` hold, leaves with it (see `task/request-changes`); today `task:update` still accepts `pr_mode` (`review_before_pr`, `pr_when_done` or `null`), takes the task lock for it (`409 extension.busy`) and refuses it once the task has ended or has a pull request (`409 tasks.publish_mode_locked`)
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue

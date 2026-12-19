@@ -233,8 +233,6 @@ struct Workflow {
     /// The setup failures of the delivery in check, which the Gateway checks again without a repair turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     setup_recoveries: Option<SetupRecoveries>,
-    #[serde(default)]
-    checked_mode: Option<publish::Mode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     merge_round: Option<MergeRound>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -250,8 +248,8 @@ struct Workflow {
     /// The opaque identifier of the verified approval that `Step::Approved` holds, minted with each approval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     review_approval_id: Option<String>,
-    /// The `task:request-changes` round this work belongs to. It pins the hold before publication for its round, and
-    /// stays after the round's approval until the task ends or another round replaces it.
+    /// The parent correction round of a `task:request-changes` recorded before every approval published. It stays after
+    /// the round's approval, which publishes as every approval does, until the task ends or another round replaces it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     correction: Option<CorrectionRound>,
     /// The review round guard of the current piece of work.
@@ -1003,7 +1001,6 @@ async fn queue_with(
         last_failed_check_commit: None,
         same_failed_commit_streak: 0,
         setup_recoveries: None,
-        checked_mode: None,
         merge_round: None,
         feedback_base: None,
         conflict_implementer: None,
@@ -2851,32 +2848,25 @@ impl Workflow {
             .is_some_and(|state| state.finished_commit.is_none())
     }
 
+    /// Every final approval publishes its ready pull request; nothing holds it back.
     fn publication_candidate(&self) -> Option<&Commit> {
         match &self.step {
-            // A correction pins the hold: its approval waits for an explicit task:complete.
-            Step::Approved(_) if self.correction.is_some() => None,
-            Step::Approved(commit)
-                if self.merge_round.is_some()
-                    || self.feedback_base.is_some()
-                    || self.checked_mode == Some(publish::Mode::PrWhenDone) =>
-            {
-                Some(commit)
-            }
+            Step::Approved(commit) => Some(commit),
             _ => None,
         }
     }
 }
 
+/// Whether the task's approval still needs its ready pull request: every final approval publishes once, and an approval
+/// its pull request already carries is not published again.
 pub(crate) async fn should_publish(task: i64) -> HostResult<bool> {
-    let Some(workflow) = store::workflow(task)
-        .await?
-        .filter(|workflow| workflow.publication_candidate().is_some())
-    else {
+    let Some(workflow) = store::workflow(task).await? else {
         return Ok(false);
     };
-    Ok(workflow.merge_round.is_some()
-        || workflow.feedback_base.is_some()
-        || publish::mode(&tasks::find(task).await?).await? == publish::Mode::PrWhenDone)
+    match workflow.publication_candidate() {
+        Some(commit) => Ok(!publish::already_published(task, commit).await?),
+        None => Ok(false),
+    }
 }
 
 /// Whether a wake or start retries the task's failed publication: a `publish_failed` approval outside a conflict
@@ -2922,8 +2912,8 @@ pub(crate) async fn approved_review(task: i64) -> HostResult<Option<ReviewedPull
 
 /// Whether task `task`'s workflow only waits on its open pull request (`task/park-and-wake`): its step is the approval
 /// of a commit that is the published pull request's head, so no agent turn is queued, sent or unsettled and no check
-/// runs; no publication step is in flight; and no fix-up round waits to start. An approval held before publication is
-/// not published, so it does not count. Called with the task lock.
+/// runs; no publication step is in flight; and no fix-up round waits to start. An approval whose publication has not
+/// finished is not published, so it does not count. Called with the task lock.
 pub(crate) async fn waits_on_pull_request(task: i64) -> HostResult<bool> {
     let Some(workflow) = store::workflow(task).await? else {
         return Ok(false);
@@ -3022,10 +3012,6 @@ pub(crate) struct HeldApproval {
     pub commit: Commit,
     /// Null only on an approval recorded before approvals had identifiers and not yet migrated.
     pub approval_id: Option<String>,
-    /// Nothing publishes the approval on its own: no merge round, no GitHub feedback, no automatic publication and no
-    /// release in progress.
-    pub held: bool,
-    pub orchestration: TaskOrchestration,
 }
 
 /// The approval the task's workflow holds, or `None` when its step is not `Approved`.
@@ -3036,50 +3022,10 @@ pub(crate) async fn held_approval(task: i64) -> HostResult<Option<HeldApproval>>
     let Step::Approved(commit) = &workflow.step else {
         return Ok(None);
     };
-    let held = workflow.publication_candidate().is_none()
-        && workflow.publish_operation.is_none()
-        && workflow.merge_round.is_none()
-        && workflow.feedback_base.is_none()
-        && !workflow.is_interactive_editing();
     Ok(Some(HeldApproval {
         commit: commit.clone(),
         approval_id: workflow.review_approval_id.clone(),
-        held,
-        orchestration: workflow.orchestration,
     }))
-}
-
-/// Revokes the held approval and queues the parent correction turn on the task's own branch, under the task lock and
-/// inside the caller's transaction. The turn is recorded with its client request ID before it reaches Conn.
-pub(crate) async fn begin_correction(
-    task: i64,
-    orchestration: TaskOrchestration,
-    round: CorrectionRound,
-    instruction: &str,
-) -> HostResult<()> {
-    let group = tasks::find(task).await?;
-    let mut next = queue_with(
-        &group,
-        &group,
-        orchestration,
-        Role::Implementer,
-        None,
-        instruction,
-        None,
-        Pins {
-            round: true,
-            ..Pins::default()
-        },
-    )
-    .await?;
-    next.correction = Some(round);
-    // A finished interactive task keeps its interactive state through the round, as through every other round.
-    next.interactive = store::workflow(task)
-        .await?
-        .and_then(|workflow| workflow.interactive);
-    recompute_attention(task).await?;
-    store::save(task, &next).await?;
-    changed(task).await
 }
 
 pub(crate) struct PendingCheck {
@@ -3244,14 +3190,7 @@ async fn recovery(task: i64, workflow: &Workflow, group: &Row) -> HostResult<Rec
             "The Project check did not finish. Use task:start to retry it.",
         ),
         Step::Approved(commit)
-            if group.merged_at.is_none()
-                && (workflow.publish_operation.is_some()
-                    || (workflow.correction.is_none()
-                        && (workflow.merge_round.is_some()
-                            || workflow.feedback_base.is_some()
-                            || (workflow.checked_mode == Some(publish::Mode::PrWhenDone)
-                                && publish::mode(group).await? == publish::Mode::PrWhenDone))))
-                && !publish::already_published(task, commit).await? =>
+            if group.merged_at.is_none() && !publish::already_published(task, commit).await? =>
         {
             (
                 workflow.publish_operation,
@@ -4449,12 +4388,6 @@ async fn checked_delivery(task: i64, workflow: Workflow, commit: Commit) -> Host
         pins,
     )
     .await?;
-    // A correction's approval stays held even if the Project or the task now publishes when done.
-    next.checked_mode = if correction.is_some() {
-        Some(publish::Mode::ReviewBeforePr)
-    } else {
-        Some(publish::mode(&group).await?)
-    };
     next.merge_round = workflow.merge_round;
     next.conflict_implementer = workflow.conflict_implementer;
     next.feedback_base = workflow.feedback_base;
@@ -5225,7 +5158,6 @@ async fn plan_interactive_finish_recovery(
         && workflow.review.is_unset()
         && workflow.check_failures == 0
         && workflow.last_failed_check_commit.is_none()
-        && workflow.checked_mode.is_none()
         && workflow.conflict_implementer.is_none()
         && active.candidate.is_none()
         && !active.nudged

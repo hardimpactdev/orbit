@@ -5,7 +5,6 @@ sequenceDiagram
   %% not built yet: `parked_at` on `task:show` and `task:list`; today they show the task instance's power
   %% not built yet: the `check_failed` flag after three red CI rounds as a point that looks at parking (see `task/publish-and-merge`); today any flag keeps a task awake
   %% not built yet: core's task liveness guard on `instance.sleep` (listed in `instance/sleep`), so the agent's idle sweep and `instance:sleep` refuse a task instance; only this reaction puts it to sleep, under the task lock
-  %% not built yet: a task whose approval is held unpublished in today's `review_before_pr` mode parks too, decided on 2026-12-16; `task:complete` and `task:request-changes` wake it before they touch it
   autonumber
   %% lane C icon=terminal pill=trigger tone=gray
   %% lane G icon=gateway pill=intent tone=blue

@@ -675,8 +675,8 @@ async fn waiting_task(project: i64, instance: i64) -> i64 {
     let head = "0123456789abcdef0123456789abcdef01234567";
     let now = db::ts(Utc::now());
     let task: i64 = db::sql(
-        "INSERT INTO tasks (project_id, title, brief, status, pr_mode, created_at, updated_at)
-         VALUES (?1, 'waiting', 'waiting', 'waiting_for_review', 'pr_when_done', ?2, ?2) RETURNING id",
+        "INSERT INTO tasks (project_id, title, brief, status, created_at, updated_at)
+         VALUES (?1, 'waiting', 'waiting', 'waiting_for_review', ?2, ?2) RETURNING id",
     )
     .unwrap()
     .bind(project)
@@ -697,7 +697,6 @@ async fn waiting_task(project: i64, instance: i64) -> i64 {
     let state = json!({
         "work": task,
         "orchestration": {"implementer_agent": "per_subtask", "reviewer_agent": "per_task_group"},
-        "checked_mode": "pr_when_done",
         "step": {"Approved": head},
     });
     db::sql("INSERT INTO task_workflows (task_id, state) VALUES (?1, ?2)")

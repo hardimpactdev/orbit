@@ -44,7 +44,6 @@ async fn task(
             status: if parent.is_some() { "todo" } else { "running" },
             deliverables,
             issue: None,
-            pr_mode: None,
             runner: None,
             mode: None,
             ready_at: None,

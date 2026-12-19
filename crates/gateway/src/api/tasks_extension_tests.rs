@@ -2122,42 +2122,36 @@ async fn tasks_reconcile_interrupted_check_and_publication(app: Application) {
         .await
         .unwrap();
     let mut cases = Vec::new();
-    for (status, step, mode, operation, reason) in [
+    for (status, step, operation, reason) in [
         (
             "running",
             json!({"Checking": {"handoff": 1, "commit": commit, "operation": check.id}}),
             None,
-            None,
             Some("check_failed"),
         ),
-        // An automatic publication the restart cut off runs again instead of being flagged. This fixture has no review
-        // receipt, so the replay stops before it publishes or flags anything.
+        // Every approval publishes, so a publication the restart cut off runs again instead of being flagged, and so
+        // does one that never started. This fixture has no review receipt, so the replay stops before it publishes or
+        // flags anything.
         (
             "waiting_for_review",
             json!({"Approved": commit}),
-            Some("pr_when_done"),
             Some(publish.id),
             None,
         ),
-        // A release only `task:complete` started is not replayed: it is flagged, and `task:start` retries it.
         (
             "waiting_for_review",
             json!({"Approved": commit}),
-            Some("review_before_pr"),
-            Some(publish.id),
-            Some("publish_failed"),
-        ),
-        (
-            "waiting_for_review",
-            json!({"Approved": commit}),
-            Some("review_before_pr"),
             None,
             None,
         ),
     ] {
-        let (_, body) = create(&s, json!({
-            "project_id": project, "title": "Restart fixture", "brief": "Check the task", "pr_mode": mode,
-        })).await;
+        let (_, body) = create(
+            &s,
+            json!({
+                "project_id": project, "title": "Restart fixture", "brief": "Check the task",
+            }),
+        )
+        .await;
         let task = body["data"]["id"].as_i64().unwrap();
         db::sql("UPDATE tasks SET status = ?2 WHERE id = ?1")
             .unwrap()
@@ -2171,7 +2165,7 @@ async fn tasks_reconcile_interrupted_check_and_publication(app: Application) {
             .bind(json!({
                 "work": task,
                 "orchestration": {"implementer_agent": "per_subtask", "reviewer_agent": "per_subtask"},
-                "step": step, "checked_mode": mode, "publish_operation": operation,
+                "step": step, "publish_operation": operation,
             }).to_string())
             .statement().await.unwrap();
         cases.push((json!(task), reason));
@@ -2420,7 +2414,6 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
         for (ending, final_status) in [("cancel", "cancelled"), ("complete", "completed")] {
             let mut brief = json!({
                 "project_id": project, "title": "Fix checkout", "status": "todo", "brief": READY,
-                "pr_mode": "review_before_pr",
             });
             if ending == "cancel" {
                 brief["subtasks"] = json!([

@@ -80,7 +80,7 @@ fn hint(task: i64, head: &str) -> TaskPublished {
     }
 }
 
-/// `group`'s reviewer approved `head` in its agent run `run`, in `pr_when_done` mode, and it is not published yet.
+/// `group`'s reviewer approved `head` in its agent run `run`, and it is not published yet.
 async fn approve(group: &Row, head: &str, run: &str) {
     let mut workflow = queue(
         group,
@@ -106,7 +106,6 @@ async fn approve(group: &Row, head: &str, run: &str) {
     store::handoff(group.id, group.id, active.id, run, Receipt::Review(&review))
         .await
         .unwrap();
-    workflow.checked_mode = Some(publish::Mode::PrWhenDone);
     workflow.step = Step::Approved(commit(head));
     store::save(group.id, &workflow).await.unwrap();
     store::progress(group.id, group.id, TaskStatus::WaitingForReview)
