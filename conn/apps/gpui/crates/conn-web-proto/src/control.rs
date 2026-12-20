@@ -2,7 +2,7 @@
 
 use crate::ids::{ControllerEpoch, DialogId, DocumentId, PageId, PickerId, RequestId};
 use crate::input::InputEnvelope;
-use crate::policy::{ConsoleLevel, PagePolicy, ScriptWorld};
+use crate::policy::{ConsoleLevel, PagePolicy, ScriptTokenTemplate, ScriptWorld};
 use crate::snapshot::{FrameGeometry, PageSnapshot};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -29,6 +29,20 @@ impl fmt::Debug for OpaqueBlob {
     }
 }
 
+/// Which browser profile (cookies, storage, cache) a page lives in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProfileSelector {
+    /// The shared profile of ordinary Browser tabs.
+    Shared,
+    /// A named persistent profile of its own, such as a web panel's. Pages that name the same
+    /// profile share it; no other page sees it.
+    Persistent {
+        /// The profile's name: 1 to 64 ASCII letters, digits, `-`, `_` or `.`.
+        name: String,
+    },
+}
+
 /// A message from Commander (or another client) to the host.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -39,6 +53,8 @@ pub enum ClientToHost {
         request: RequestId,
         /// The first URL to load.
         url: String,
+        /// The profile the page lives in for its whole life.
+        profile: ProfileSelector,
         /// The page's policy from its first request.
         policy: PagePolicy,
         /// Initial frame width in device pixels.
@@ -57,17 +73,32 @@ pub enum ClientToHost {
         /// The role asked for. Asking for control revokes the current controller.
         role: Role,
     },
-    /// Stops receiving a page's snapshots and frames.
+    /// Stops receiving a page's snapshots and frames. A controller that detaches gives up control;
+    /// the page itself lives on until [`ClientToHost::ClosePage`], [`ClientToHost::EvictPage`] or
+    /// [`ClientToHost::ShutdownHost`].
     Detach {
         /// The page.
         page: PageId,
     },
-    /// Closes a page.
+    /// Closes a page, as when its tab closes.
     ClosePage {
         /// The page.
         page: PageId,
         /// The sender's controller epoch.
         epoch: ControllerEpoch,
+    },
+    /// Discards a page at once to reclaim its memory, without running its unload handlers.
+    EvictPage {
+        /// The page.
+        page: PageId,
+        /// The sender's controller epoch.
+        epoch: ControllerEpoch,
+    },
+    /// Closes every page and stops the host. Every client gets `PageClosed` for its pages and then
+    /// the preamble's `SHUTDOWN` with reason `host_exiting`.
+    ShutdownHost {
+        /// Correlates the request.
+        request: RequestId,
     },
     /// Loads a URL.
     Navigate {
@@ -156,6 +187,87 @@ pub enum ClientToHost {
         /// The sender's controller epoch.
         epoch: ControllerEpoch,
     },
+    /// Sends one Chrome DevTools Protocol command to the page (see [`CdpRequest`]).
+    Cdp(CdpRequest),
+    /// Chooses which CDP event domains reach the controller as [`HostToClient::CdpEvent`].
+    /// Replaces the previous choice; a new controller epoch starts with none.
+    CdpSubscribe {
+        /// The page.
+        page: PageId,
+        /// The sender's controller epoch.
+        epoch: ControllerEpoch,
+        /// Exact domain names, such as `Network` or `Runtime`.
+        domains: Vec<String>,
+    },
+    /// Registers a document-start script that carries a fresh per-document token (see
+    /// [`ScriptTokenTemplate`]). Registering an id again replaces it.
+    RegisterScriptTemplate {
+        /// The page.
+        page: PageId,
+        /// The sender's controller epoch.
+        epoch: ControllerEpoch,
+        /// The template.
+        template: ScriptTokenTemplate,
+    },
+    /// Removes a script template.
+    UnregisterScriptTemplate {
+        /// The page.
+        page: PageId,
+        /// The sender's controller epoch.
+        epoch: ControllerEpoch,
+        /// The template's id.
+        id: String,
+    },
+}
+
+/// A Chrome DevTools Protocol command forwarded to a page's own DevTools target.
+///
+/// Emulation the controller sets (`Emulation.*` overrides) belongs to its controller epoch: when
+/// control changes hands, the host clears it before the new controller's first command.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CdpRequest {
+    /// Correlates [`HostToClient::CdpResult`].
+    pub request: RequestId,
+    /// The page.
+    pub page: PageId,
+    /// The sender's controller epoch.
+    pub epoch: ControllerEpoch,
+    /// The CDP method, such as `Emulation.setDeviceMetricsOverride`.
+    pub method: String,
+    /// The method's parameters (a JSON object).
+    pub params: serde_json::Value,
+}
+
+/// The outcome of a [`CdpRequest`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum CdpOutcome {
+    /// The command succeeded.
+    Ok {
+        /// The method's result (a JSON object).
+        result: serde_json::Value,
+    },
+    /// The command failed.
+    Error {
+        /// The CDP error code.
+        code: i64,
+        /// The CDP error message.
+        message: String,
+    },
+}
+
+/// Why a page closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CloseReason {
+    /// A controller closed it ([`ClientToHost::ClosePage`]).
+    Closed,
+    /// A controller evicted it ([`ClientToHost::EvictPage`]).
+    Evicted,
+    /// The host is shutting down ([`ClientToHost::ShutdownHost`]).
+    HostShutdown,
+    /// The page's renderer or the engine failed.
+    Crashed,
 }
 
 /// JavaScript execution, checked atomically: in one host step, the host confirms that the
@@ -343,6 +455,16 @@ pub enum RejectReason {
     OutOfOrderInput,
     /// The command's arguments were invalid.
     InvalidArgument,
+    /// The command carried the current controller epoch from a connection that does not hold it.
+    WrongConnection,
+    /// The page has no controller (its controller detached or disconnected).
+    NoController,
+    /// The dialog or picker was already answered or dismissed, or never existed.
+    StaleReply,
+    /// The named document is not the page's committed document at the expected origin.
+    DocumentMismatch,
+    /// The engine refused or failed the command.
+    BackendFailed,
 }
 
 /// A message from the host to a client.
@@ -411,6 +533,8 @@ pub enum HostToClient {
     },
     /// A command was refused.
     Rejected {
+        /// The command's request id, if it carried one.
+        request: Option<RequestId>,
         /// The command's page, if it named one.
         page: Option<PageId>,
         /// Why.
@@ -420,5 +544,37 @@ pub enum HostToClient {
     PageClosed {
         /// The page.
         page: PageId,
+        /// Why.
+        reason: CloseReason,
+    },
+    /// The result of [`ClientToHost::Cdp`].
+    CdpResult {
+        /// The request this answers.
+        request: RequestId,
+        /// The page.
+        page: PageId,
+        /// The outcome.
+        outcome: CdpOutcome,
+    },
+    /// A CDP event of a domain the controller subscribed to.
+    CdpEvent {
+        /// The page.
+        page: PageId,
+        /// The event's method, such as `Network.requestWillBeSent`.
+        method: String,
+        /// Its parameters.
+        params: serde_json::Value,
+    },
+    /// The token a [`ScriptTokenTemplate`] received in one document. Only the controller gets it;
+    /// the host forgets it when the next document commits.
+    DocumentToken {
+        /// The page.
+        page: PageId,
+        /// The document the token lives in.
+        document: DocumentId,
+        /// The template's id.
+        template: String,
+        /// The token, exactly as substituted for the placeholder.
+        token: OpaqueBlob,
     },
 }

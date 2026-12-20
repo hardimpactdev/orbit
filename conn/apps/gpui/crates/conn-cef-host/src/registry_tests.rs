@@ -1,0 +1,668 @@
+//! The registry's control and security rules, driven in-process with the stub backend.
+
+use super::*;
+use crate::stub::StubBackend;
+use conn_web_proto::{ConsoleRule, DialogReply, InputEvent, PickerReply, ScriptWorld};
+use serde_json::json;
+
+const A: ConnId = 1;
+const B: ConnId = 2;
+
+fn registry() -> Registry<StubBackend> {
+    let mut n = 0u32;
+    Registry::with_token_source(
+        StubBackend::new(),
+        Box::new(move || {
+            n += 1;
+            Some(format!("tok{n}"))
+        }),
+    )
+}
+
+fn drain(r: &mut Registry<StubBackend>) -> Vec<(ConnId, HostToClient)> {
+    r.pump_backend();
+    r.take_outbound()
+        .into_iter()
+        .map(|o| (o.to, o.message))
+        .collect()
+}
+
+fn rejections(out: &[(ConnId, HostToClient)], to: ConnId) -> Vec<RejectReason> {
+    out.iter()
+        .filter(|(c, _)| *c == to)
+        .filter_map(|(_, m)| match m {
+            HostToClient::Rejected { reason, .. } => Some(*reason),
+            _ => None,
+        })
+        .collect()
+}
+
+fn create(r: &mut Registry<StubBackend>, conn: ConnId, url: &str) -> PageId {
+    r.handle(
+        conn,
+        ClientToHost::CreatePage {
+            request: RequestId(1),
+            url: url.into(),
+            profile: ProfileSelector::Shared,
+            policy: PagePolicy::default(),
+            width: 32,
+            height: 16,
+            scale_milli: 2000,
+        },
+    );
+    let out = drain(r);
+    out.iter()
+        .find_map(|(_, m)| match m {
+            HostToClient::Attached { snapshot, .. } => Some(snapshot.page),
+            _ => None,
+        })
+        .expect("attached")
+}
+
+fn attach(
+    r: &mut Registry<StubBackend>,
+    conn: ConnId,
+    page: PageId,
+    role: Role,
+) -> Vec<(ConnId, HostToClient)> {
+    r.handle(
+        conn,
+        ClientToHost::Attach {
+            request: RequestId(2),
+            page,
+            role,
+        },
+    );
+    drain(r)
+}
+
+fn navigate(page: PageId, epoch: u64, url: &str) -> ClientToHost {
+    ClientToHost::Navigate {
+        page,
+        epoch: ControllerEpoch(epoch),
+        url: url.into(),
+    }
+}
+
+fn document(r: &Registry<StubBackend>, page: PageId) -> DocumentId {
+    r.snapshot(page).and_then(|s| s.document).expect("document")
+}
+
+fn stub_state(
+    r: &mut Registry<StubBackend>,
+    conn: ConnId,
+    page: PageId,
+    epoch: u64,
+) -> serde_json::Value {
+    r.handle(
+        conn,
+        ClientToHost::Cdp(CdpRequest {
+            request: RequestId(50),
+            page,
+            epoch: ControllerEpoch(epoch),
+            method: "Stub.state".into(),
+            params: json!({}),
+        }),
+    );
+    drain(r)
+        .into_iter()
+        .find_map(|(_, m)| match m {
+            HostToClient::CdpResult {
+                outcome: conn_web_proto::CdpOutcome::Ok { result },
+                ..
+            } => Some(result),
+            _ => None,
+        })
+        .expect("stub state")
+}
+
+#[test]
+fn every_mutation_needs_the_controlling_connection_and_the_current_epoch() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    attach(&mut r, B, page, Role::Observer);
+
+    r.handle(B, navigate(page, 1, "https://x.test/"));
+    r.handle(B, navigate(page, 7, "https://x.test/"));
+    r.handle(A, navigate(page, 0, "https://x.test/"));
+    r.handle(A, navigate(PageId(99), 1, "https://x.test/"));
+    let out = drain(&mut r);
+    assert_eq!(
+        rejections(&out, B),
+        vec![RejectReason::WrongConnection, RejectReason::NotController],
+        "observer refused, current epoch or not"
+    );
+    assert_eq!(
+        rejections(&out, A),
+        vec![RejectReason::StaleEpoch, RejectReason::UnknownPage],
+        "controller refused for a stale epoch and an unknown page"
+    );
+
+    r.handle(A, navigate(page, 1, "https://b.test/"));
+    let out = drain(&mut r);
+    assert!(rejections(&out, A).is_empty(), "controller accepted");
+    assert_eq!(
+        r.snapshot(page).map(|s| s.url),
+        Some("https://b.test/".to_owned()),
+        "navigation applied"
+    );
+}
+
+#[test]
+fn takeover_revokes_resets_emulation_and_survives_detach() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    r.handle(
+        A,
+        ClientToHost::Cdp(CdpRequest {
+            request: RequestId(3),
+            page,
+            epoch: ControllerEpoch(1),
+            method: "Emulation.setDeviceMetricsOverride".into(),
+            params: json!({"width": 390}),
+        }),
+    );
+    drain(&mut r);
+    assert_eq!(
+        stub_state(&mut r, A, page, 1)["emulation"],
+        json!(["DeviceMetricsOverride"]),
+        "override set"
+    );
+
+    let out = attach(&mut r, B, page, Role::Controller);
+    assert!(
+        out.contains(&(
+            A,
+            HostToClient::ControlRevoked {
+                page,
+                epoch: ControllerEpoch(2)
+            }
+        )),
+        "previous controller told"
+    );
+    assert_eq!(
+        stub_state(&mut r, B, page, 2)["emulation"],
+        json!([]),
+        "emulation cleared for the new epoch"
+    );
+    r.handle(A, navigate(page, 1, "https://x.test/"));
+    assert_eq!(
+        rejections(&drain(&mut r), A),
+        vec![RejectReason::NotController],
+        "revoked controller refused"
+    );
+
+    r.handle(B, ClientToHost::Detach { page });
+    drain(&mut r);
+    assert_eq!(
+        r.page_ids(),
+        vec![page],
+        "page survives its controller detaching"
+    );
+    assert_eq!(
+        r.snapshot(page).and_then(|s| s.controller_epoch),
+        None,
+        "no controller"
+    );
+    r.handle(B, navigate(page, 2, "https://x.test/"));
+    r.handle(A, navigate(page, 2, "https://x.test/"));
+    let out = drain(&mut r);
+    assert_eq!(
+        rejections(&out, B),
+        vec![RejectReason::NoController],
+        "detached"
+    );
+    assert_eq!(
+        rejections(&out, A),
+        vec![RejectReason::NoController],
+        "observer"
+    );
+    let out = attach(&mut r, A, page, Role::Controller);
+    assert!(
+        out.iter().any(|(c, m)| *c == A
+            && matches!(
+                m,
+                HostToClient::Attached {
+                    epoch: Some(ControllerEpoch(3)),
+                    ..
+                }
+            )),
+        "reattach grants a fresh epoch"
+    );
+}
+
+#[test]
+fn disconnecting_detaches_without_closing() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    r.disconnected(A);
+    drain(&mut r);
+    assert_eq!(r.page_ids(), vec![page], "page survives");
+    r.handle(A, navigate(page, 1, "https://x.test/"));
+    assert_eq!(
+        rejections(&drain(&mut r), A),
+        vec![RejectReason::NoController],
+        "a disconnected controller's epoch is dead"
+    );
+}
+
+#[test]
+fn input_is_ordered_per_epoch() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    let input = |seq, epoch| {
+        ClientToHost::Input(InputEnvelope {
+            page,
+            epoch: ControllerEpoch(epoch),
+            seq: InputSeq(seq),
+            event: InputEvent::Focus { focused: true },
+        })
+    };
+    r.handle(A, input(1, 1));
+    r.handle(A, input(2, 1));
+    r.handle(A, input(2, 1));
+    r.handle(A, input(1, 1));
+    let out = drain(&mut r);
+    assert_eq!(
+        rejections(&out, A),
+        vec![RejectReason::OutOfOrderInput, RejectReason::OutOfOrderInput],
+        "replays refused"
+    );
+    assert_eq!(
+        stub_state(&mut r, A, page, 1)["inputs"],
+        json!(2),
+        "two applied"
+    );
+    attach(&mut r, A, page, Role::Controller);
+    r.handle(A, input(1, 2));
+    assert!(
+        rejections(&drain(&mut r), A).is_empty(),
+        "a new epoch restarts ordering"
+    );
+}
+
+#[test]
+fn blobs_and_tokens_are_wiped_when_the_next_document_commits() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    r.handle(
+        A,
+        ClientToHost::RegisterScriptTemplate {
+            page,
+            epoch: ControllerEpoch(1),
+            template: ScriptTokenTemplate {
+                id: "bridge".into(),
+                source: "start(\"__T__\")".into(),
+                placeholder: "\"__T__\"".into(),
+                world: ScriptWorld::Main,
+                origins: vec!["https://a.test".into()],
+                all_frames: false,
+            },
+        },
+    );
+    r.handle(A, navigate(page, 1, "https://a.test/next"));
+    let out = drain(&mut r);
+    let doc = document(&r, page);
+    let token = out
+        .iter()
+        .find_map(|(c, m)| match m {
+            HostToClient::DocumentToken {
+                token, document, ..
+            } if *c == A && *document == doc => Some(token.clone()),
+            _ => None,
+        })
+        .expect("token sent to the controller");
+    assert_eq!(token.0, b"tok1".to_vec(), "fresh token");
+    assert_eq!(r.token_count(page), 1, "token held");
+    let state = stub_state(&mut r, A, page, 1);
+    assert_eq!(
+        state["scripts"][0]["len"],
+        json!("start(\"tok1\")".len()),
+        "placeholder replaced by the token literal"
+    );
+
+    r.handle(
+        A,
+        ClientToHost::SetDocumentBlob {
+            page,
+            epoch: ControllerEpoch(1),
+            document: doc,
+            expected_origin: "https://a.test".into(),
+            blob: OpaqueBlob(b"secret".to_vec()),
+        },
+    );
+    r.handle(
+        A,
+        ClientToHost::SetDocumentBlob {
+            page,
+            epoch: ControllerEpoch(1),
+            document: doc,
+            expected_origin: "https://evil.test".into(),
+            blob: OpaqueBlob(b"x".to_vec()),
+        },
+    );
+    assert_eq!(
+        rejections(&drain(&mut r), A),
+        vec![RejectReason::DocumentMismatch],
+        "blob for another origin refused"
+    );
+    assert!(r.has_blob(page, doc), "blob held");
+    assert!(!format!("{r:?}").contains("secret"), "never in Debug");
+
+    r.handle(A, navigate(page, 1, "https://b.test/"));
+    drain(&mut r);
+    assert!(!r.has_blob(page, doc), "blob wiped on commit");
+    assert_eq!(
+        r.token_count(page),
+        0,
+        "tokens wiped; b.test matches no template"
+    );
+    assert_eq!(
+        stub_state(&mut r, A, page, 1)["blob"],
+        json!(null),
+        "backend wiped"
+    );
+}
+
+#[test]
+fn execute_js_checks_document_and_origin_at_dispatch() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    let doc = document(&r, page);
+    let run = |r: &mut Registry<StubBackend>, document, origin: &str| {
+        r.handle(
+            A,
+            ClientToHost::ExecuteJs(ExecuteJs {
+                request: RequestId(9),
+                page,
+                epoch: ControllerEpoch(1),
+                document,
+                expected_origin: origin.into(),
+                world: ScriptWorld::Main,
+                source: "1".into(),
+                timeout_ms: 100,
+            }),
+        );
+        drain(r)
+            .into_iter()
+            .find_map(|(_, m)| match m {
+                HostToClient::JsResult { outcome, .. } => Some(outcome),
+                _ => None,
+            })
+            .expect("js result")
+    };
+    assert!(
+        matches!(run(&mut r, doc, "https://a.test"), JsOutcome::Value { .. }),
+        "matching document runs"
+    );
+    assert_eq!(
+        run(&mut r, doc, "https://b.test"),
+        JsOutcome::OriginMismatch {
+            actual: "https://a.test".into()
+        },
+        "origin mismatch refused"
+    );
+    r.handle(A, navigate(page, 1, "https://a.test/2"));
+    drain(&mut r);
+    assert_eq!(
+        run(&mut r, doc, "https://a.test"),
+        JsOutcome::DocumentChanged {
+            current: Some(document(&r, page))
+        },
+        "old document refused"
+    );
+}
+
+#[test]
+fn dialogs_and_pickers_reach_the_controller_and_stale_replies_are_refused() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    attach(&mut r, B, page, Role::Observer);
+    let cdp = |r: &mut Registry<StubBackend>, method: &str| {
+        r.handle(
+            A,
+            ClientToHost::Cdp(CdpRequest {
+                request: RequestId(4),
+                page,
+                epoch: ControllerEpoch(1),
+                method: method.into(),
+                params: json!({"kind": "confirm", "message": "ok?"}),
+            }),
+        );
+        drain(r)
+    };
+    let out = cdp(&mut r, "Stub.openDialog");
+    let dialog = out
+        .iter()
+        .find_map(|(c, m)| match m {
+            HostToClient::Dialog(d) => {
+                assert_eq!(*c, A, "dialog goes to the controller only");
+                Some(d.id)
+            }
+            _ => None,
+        })
+        .expect("dialog routed");
+    let reply = |epoch| {
+        ClientToHost::DialogReply(DialogReply {
+            id: dialog,
+            epoch: ControllerEpoch(epoch),
+            accept: true,
+            text: None,
+        })
+    };
+    r.handle(B, reply(1));
+    r.handle(A, reply(1));
+    r.handle(A, reply(1));
+    let out = drain(&mut r);
+    assert_eq!(
+        rejections(&out, B),
+        vec![RejectReason::WrongConnection],
+        "observer"
+    );
+    assert_eq!(
+        rejections(&out, A),
+        vec![RejectReason::StaleReply],
+        "second answer"
+    );
+
+    let out = cdp(&mut r, "Stub.openPicker");
+    let picker = out
+        .iter()
+        .find_map(|(_, m)| match m {
+            HostToClient::Picker(p) => Some(p.id),
+            _ => None,
+        })
+        .expect("picker routed");
+    r.handle(A, navigate(page, 1, "https://a.test/2"));
+    drain(&mut r);
+    r.handle(
+        A,
+        ClientToHost::PickerReply(PickerReply {
+            id: picker,
+            epoch: ControllerEpoch(1),
+            paths: vec!["/tmp/x".into()],
+        }),
+    );
+    assert_eq!(
+        rejections(&drain(&mut r), A),
+        vec![RejectReason::StaleReply],
+        "picker of a replaced document"
+    );
+    assert_eq!(
+        stub_state(&mut r, A, page, 1)["answered_pickers"],
+        json!([]),
+        "never reached the backend"
+    );
+}
+
+#[test]
+fn console_rules_match_by_substring() {
+    let mut r = registry();
+    let page = create(&mut r, A, "https://a.test/");
+    r.handle(
+        A,
+        ClientToHost::SetPolicy {
+            page,
+            epoch: ControllerEpoch(1),
+            policy: PagePolicy {
+                console: vec![ConsoleRule {
+                    levels: vec![],
+                    origin: Some("https://a.test".into()),
+                    message_contains: Some("bridge:".into()),
+                    action: ConsoleAction::Forward,
+                }],
+                ..PagePolicy::default()
+            },
+        },
+    );
+    for message in ["x bridge:1", "noise"] {
+        r.handle(
+            A,
+            ClientToHost::Cdp(CdpRequest {
+                request: RequestId(5),
+                page,
+                epoch: ControllerEpoch(1),
+                method: "Stub.console".into(),
+                params: json!({"message": message}),
+            }),
+        );
+    }
+    let consoles: Vec<Option<String>> = drain(&mut r)
+        .into_iter()
+        .filter_map(|(_, m)| match m {
+            HostToClient::Console { message, .. } => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        consoles,
+        vec![Some("x bridge:1".to_owned())],
+        "only the match"
+    );
+}
+
+#[test]
+fn close_evict_and_shutdown_end_pages() {
+    let mut r = registry();
+    let a = create(&mut r, A, "https://a.test/");
+    let b = create(&mut r, A, "https://b.test/");
+    let c = create(&mut r, A, "https://c.test/");
+    r.handle(
+        A,
+        ClientToHost::ClosePage {
+            page: a,
+            epoch: ControllerEpoch(1),
+        },
+    );
+    r.handle(
+        A,
+        ClientToHost::EvictPage {
+            page: b,
+            epoch: ControllerEpoch(1),
+        },
+    );
+    let out = drain(&mut r);
+    assert!(
+        out.contains(&(
+            A,
+            HostToClient::PageClosed {
+                page: a,
+                reason: CloseReason::Closed
+            }
+        )),
+        "closed"
+    );
+    assert!(
+        out.contains(&(
+            A,
+            HostToClient::PageClosed {
+                page: b,
+                reason: CloseReason::Evicted
+            }
+        )),
+        "evicted"
+    );
+    r.handle(
+        B,
+        ClientToHost::ShutdownHost {
+            request: RequestId(1),
+        },
+    );
+    let out = drain(&mut r);
+    assert!(
+        out.contains(&(
+            A,
+            HostToClient::PageClosed {
+                page: c,
+                reason: CloseReason::HostShutdown
+            }
+        )),
+        "shutdown"
+    );
+    assert!(
+        r.is_shutting_down() && r.page_ids().is_empty(),
+        "host empty"
+    );
+}
+
+#[test]
+fn invalid_profiles_and_sizes_are_refused() {
+    let mut r = registry();
+    for (profile, width) in [
+        (
+            ProfileSelector::Persistent {
+                name: "../x".into(),
+            },
+            32,
+        ),
+        (
+            ProfileSelector::Persistent {
+                name: String::new(),
+            },
+            32,
+        ),
+        (ProfileSelector::Shared, 0),
+    ] {
+        r.handle(
+            A,
+            ClientToHost::CreatePage {
+                request: RequestId(1),
+                url: "https://a.test/".into(),
+                profile,
+                policy: PagePolicy::default(),
+                width,
+                height: 16,
+                scale_milli: 2000,
+            },
+        );
+    }
+    assert_eq!(
+        rejections(&drain(&mut r), A),
+        vec![RejectReason::InvalidArgument; 3],
+        "all refused"
+    );
+    let page = create(&mut r, A, "https://a.test/");
+    let _ = page;
+    r.handle(
+        A,
+        ClientToHost::CreatePage {
+            request: RequestId(1),
+            url: "https://a.test/".into(),
+            profile: ProfileSelector::Persistent {
+                name: "panel.orbit-1".into(),
+            },
+            policy: PagePolicy::default(),
+            width: 32,
+            height: 16,
+            scale_milli: 2000,
+        },
+    );
+    drain(&mut r);
+    assert_eq!(
+        r.profile(PageId(2)),
+        Some(&ProfileSelector::Persistent {
+            name: "panel.orbit-1".into()
+        }),
+        "named profile kept"
+    );
+}
