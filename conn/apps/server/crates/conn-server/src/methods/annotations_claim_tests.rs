@@ -56,7 +56,7 @@ impl Fixture {
             app.clone(),
             &dir,
             Arc::new(SystemClock),
-            Arc::new(EngineProjects(engine.clone())),
+            Arc::new(EngineProjects::new(engine.clone())),
         );
         let mut table = MethodTable::new();
         register(
@@ -377,7 +377,7 @@ mod rowless {
                 app.clone(),
                 &state,
                 Arc::new(SystemClock),
-                Arc::new(EngineProjects(rowless.engine())),
+                Arc::new(EngineProjects::new(rowless.engine())),
             );
             let mut table = MethodTable::new();
             register(

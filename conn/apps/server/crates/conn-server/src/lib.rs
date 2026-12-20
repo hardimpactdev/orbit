@@ -11,6 +11,7 @@ pub mod feature_ports;
 pub mod home;
 pub mod host;
 pub mod http;
+mod hub_annotations;
 pub mod idle_compaction;
 pub mod instances;
 pub mod keybindings;

@@ -858,12 +858,37 @@ async fn feature_services(
             start_timer: !inert,
         })
         .await?;
+    let projects = crate::services::annotations::EngineProjects::new(engine.clone())
+        .serving(environment.cwd.clone());
     let annotations = crate::services::annotations::Annotations::new(
         laravel_app.clone(),
         state_dir,
         Arc::new(crate::services::clock::SystemClock),
-        Arc::new(crate::services::annotations::EngineProjects(engine.clone())),
+        Arc::new(projects.clone()),
     );
+    // The Orbit Project's checkout keeps its annotations in the Orbit Hub (8D-1a Pt2c-i). An
+    // inert copy must not write to the Hub as the original. Reading the Gateway's address
+    // reads a state file: off the runtime thread.
+    if !inert {
+        let dir = state_dir.to_owned();
+        let client = tokio::task::spawn_blocking(move || {
+            crate::orbit_link::HubAnnotationClient::for_server(&dir)
+        })
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|client| client);
+        if let Err(error) = &client {
+            // Managed projects then fail loudly; they never fall back to SQLite.
+            eprintln!("conn-server: annotations reach no Orbit Hub: {error}");
+        }
+        let hub = crate::hub_annotations::HubAnnotations::new(
+            client,
+            environment,
+            Arc::new(projects),
+            engine.clone(),
+        );
+        annotations.manage_with(Arc::new(hub))?;
+    }
     // Every field by name: a new service fails to compile until it has its line here.
     Ok(crate::feature_ports::ServerFeatures {
         preview: Some(conn_preview::tabs::Preview::new(state_dir.to_owned())),

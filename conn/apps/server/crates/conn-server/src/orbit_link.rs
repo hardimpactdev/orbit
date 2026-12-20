@@ -592,11 +592,494 @@ pub(crate) fn configured_gateway(state_dir: &Path) -> Option<String> {
     )
 }
 
+/// One Hub request with an optional JSON body and `Idempotency-Key`: a body-bearing call
+/// the annotation routes need ([`HubAnnotationClient`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HubRequest {
+    pub method: &'static str,
+    /// The absolute API path with its query.
+    pub path: String,
+    pub body: Option<String>,
+    pub idempotency_key: Option<String>,
+}
+
+/// A body-bearing Hub transport: a [`HubRequest`] to `(status, body)`, or `Err` when the
+/// Gateway could not be reached.
+pub type HubTransport = Arc<
+    dyn Fn(HubRequest) -> conn_engine::BoxFuture<'static, Result<(u16, String), String>>
+        + Send
+        + Sync,
+>;
+
+/// The transport for Hub annotation calls. Orbit knows this machine by its WireGuard address,
+/// which is the call's authentication: `gateway_url` must be protected (https, or plain http
+/// to this machine) and requests never go through `HTTP_PROXY`/`ALL_PROXY`, which would hide
+/// that address. The response body is bounded.
+pub(crate) fn hub_transport(gateway_url: &str) -> Result<HubTransport, String> {
+    if !protected_gateway_url(gateway_url) {
+        return Err(format!(
+            "the Orbit Gateway address {gateway_url} is neither https nor this machine"
+        ));
+    }
+    let base = gateway_url.trim_end_matches('/').to_owned();
+    Ok(Arc::new(move |request: HubRequest| {
+        let url = format!("{base}{}", request.path);
+        Box::pin(async move {
+            let method = Method::from_bytes(request.method.as_bytes())
+                .map_err(|e| format!("Invalid HTTP method: {e}"))?;
+            let mut http = HttpRequest::new(method, url)
+                .header("accept", "application/json")
+                .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECONDS))
+                .max_response_bytes(MAX_RESPONSE_BYTES)
+                .no_proxy();
+            if let Some(key) = request.idempotency_key {
+                http = http.header("idempotency-key", key);
+            }
+            if let Some(body) = request.body {
+                http = http
+                    .header("content-type", "application/json")
+                    .body(body.into_bytes());
+            }
+            let response = http_client::send(http)
+                .await
+                .map_err(|e| format!("Orbit is not reachable from this machine: {e}"))?;
+            if response.truncated {
+                return Err("Orbit answered with too much data.".to_owned());
+            }
+            Ok((response.status, response.text()))
+        })
+    }))
+}
+
+/// Why a Hub annotation call failed. It keeps the status, the Gateway's code and its
+/// `details`, never the message.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum HubCallError {
+    /// The request did not reach the Gateway, or its answer was too large.
+    Unreachable,
+    /// A non-2xx answer.
+    Refused {
+        status: u16,
+        code: String,
+        details: Value,
+    },
+    /// A 2xx answer without the `data` this call needs.
+    Invalid,
+}
+
+/// What a Hub annotation call sends besides its method and path.
+#[derive(Clone, Debug, Default)]
+struct Sent {
+    body: Option<Value>,
+    idempotency_key: Option<String>,
+}
+
+impl Sent {
+    fn json(body: serde_json::Map<String, Value>) -> Self {
+        Self {
+            body: Some(Value::Object(body)),
+            idempotency_key: None,
+        }
+    }
+}
+
+/// An annotation's owner thread, as every Hub annotation call names it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HubOwner<'a> {
+    pub(crate) environment_id: &'a str,
+    pub(crate) thread_id: &'a str,
+}
+
+impl HubOwner<'_> {
+    fn query(&self) -> String {
+        format!(
+            "environment_id={}&thread_id={}",
+            conn_support::ids::encode_component(self.environment_id),
+            conn_support::ids::encode_component(self.thread_id)
+        )
+    }
+
+    fn body(&self) -> serde_json::Map<String, Value> {
+        let mut body = serde_json::Map::new();
+        body.insert("environment_id".into(), self.environment_id.into());
+        body.insert("thread_id".into(), self.thread_id.into());
+        body
+    }
+}
+
+/// The Hub's HTTP annotation routes (`/api/v1/annotations`), as Station calls them for the
+/// Orbit Project its Instance serves: intake, list, claim, complete, release, update (PATCH),
+/// reassign and delete. Each answer is the `data` of a 2xx envelope.
+pub(crate) struct HubAnnotationClient {
+    transport: HubTransport,
+}
+
+impl std::fmt::Debug for HubAnnotationClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HubAnnotationClient")
+            .finish_non_exhaustive()
+    }
+}
+
+impl HubAnnotationClient {
+    pub(crate) fn new(transport: HubTransport) -> Self {
+        Self { transport }
+    }
+
+    /// The client for the server in `state_dir`: the configured Gateway, else
+    /// `https://gateway.orbit`. Blocking: it reads a state file.
+    pub(crate) fn for_server(state_dir: &Path) -> Result<Self, String> {
+        let url = configured_gateway(state_dir).unwrap_or_else(|| DEFAULT_GATEWAY_URL.to_owned());
+        Ok(Self::new(hub_transport(&url)?))
+    }
+
+    /// One call: the `data` of a 2xx answer, or why it failed.
+    async fn call(
+        &self,
+        method: &'static str,
+        path: String,
+        sent: Sent,
+    ) -> Result<Value, HubCallError> {
+        let request = HubRequest {
+            method,
+            path,
+            body: sent.body.map(|body| body.to_string()),
+            idempotency_key: sent.idempotency_key,
+        };
+        let (status, text) = (self.transport)(request)
+            .await
+            .map_err(|_| HubCallError::Unreachable)?;
+        let mut parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        if !(200..300).contains(&status) {
+            // `get`, never `IndexMut`: an answer that is an array or a string must not panic.
+            let error = parsed.get("error");
+            return Err(HubCallError::Refused {
+                status,
+                code: error
+                    .and_then(|e| e.get("code"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("gateway.request_failed")
+                    .to_owned(),
+                details: error
+                    .and_then(|e| e.get("details"))
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            });
+        }
+        match parsed.get_mut("data") {
+            Some(data) => Ok(data.take()),
+            None => Err(HubCallError::Invalid),
+        }
+    }
+
+    /// `annotation:create`: the intake `body` under `idempotency_key`. A replay answers the
+    /// stored annotation.
+    pub(crate) async fn intake(&self, body: Value, key: &str) -> Result<Value, HubCallError> {
+        let sent = Sent {
+            body: Some(body),
+            idempotency_key: Some(key.to_owned()),
+        };
+        self.call("POST", "/api/v1/annotations".to_owned(), sent)
+            .await
+    }
+
+    /// `annotation:list`: every annotation `owner` holds in `project_id`.
+    pub(crate) async fn list(
+        &self,
+        owner: HubOwner<'_>,
+        project_id: i64,
+    ) -> Result<Vec<Value>, HubCallError> {
+        let query = format!("{}&project_id={project_id}", owner.query());
+        let sent = Sent::default();
+        let listed = self.call("GET", format!("/api/v1/annotations?{query}"), sent);
+        match listed.await? {
+            Value::Array(rows) => Ok(rows),
+            _ => Err(HubCallError::Invalid),
+        }
+    }
+
+    /// `annotation:claim`: `claimant` (the owner without one) claims `id`.
+    pub(crate) async fn claim(
+        &self,
+        id: i64,
+        owner: HubOwner<'_>,
+        claimant: Option<&str>,
+    ) -> Result<Value, HubCallError> {
+        let mut body = owner.body();
+        if let Some(claimant) = claimant {
+            body.insert("claimant_thread_id".into(), claimant.into());
+        }
+        let sent = Sent::json(body);
+        self.call("POST", format!("/api/v1/annotations/{id}/claim"), sent)
+            .await
+    }
+
+    /// `annotation:complete`: finishes the claim `claimant` holds, or any claim without one.
+    pub(crate) async fn complete(
+        &self,
+        id: i64,
+        owner: HubOwner<'_>,
+        claimant: Option<&str>,
+        summary: Option<&str>,
+    ) -> Result<Value, HubCallError> {
+        let mut body = owner.body();
+        if let Some(claimant) = claimant {
+            body.insert("claimant_thread_id".into(), claimant.into());
+        }
+        if let Some(summary) = summary {
+            body.insert("summary".into(), summary.into());
+        }
+        let sent = Sent::json(body);
+        self.call("POST", format!("/api/v1/annotations/{id}/complete"), sent)
+            .await
+    }
+
+    /// `annotation:release`: back to `todo`; a question carries its text as `summary`.
+    pub(crate) async fn release(
+        &self,
+        id: i64,
+        owner: HubOwner<'_>,
+        claimant: Option<&str>,
+        summary: Option<&str>,
+        question: bool,
+    ) -> Result<Value, HubCallError> {
+        let mut body = owner.body();
+        if let Some(claimant) = claimant {
+            body.insert("claimant_thread_id".into(), claimant.into());
+        }
+        if let Some(summary) = summary {
+            body.insert("summary".into(), summary.into());
+        }
+        if question {
+            body.insert("question".into(), true.into());
+        }
+        let sent = Sent::json(body);
+        self.call("POST", format!("/api/v1/annotations/{id}/release"), sent)
+            .await
+    }
+
+    /// `annotation:update`: the new comment, fenced on `expected_revision`.
+    pub(crate) async fn update(
+        &self,
+        id: i64,
+        owner: HubOwner<'_>,
+        expected_revision: i64,
+        comment: &str,
+    ) -> Result<Value, HubCallError> {
+        let mut body = owner.body();
+        body.insert("expected_revision".into(), expected_revision.into());
+        body.insert("comment".into(), comment.into());
+        let sent = Sent::json(body);
+        self.call("PATCH", format!("/api/v1/annotations/{id}"), sent)
+            .await
+    }
+
+    /// `annotation:reassign`: hands `id` to the owner `to`, fenced on `expected_revision`.
+    pub(crate) async fn reassign(
+        &self,
+        id: i64,
+        owner: HubOwner<'_>,
+        expected_revision: i64,
+        to: HubOwner<'_>,
+    ) -> Result<Value, HubCallError> {
+        let mut body = owner.body();
+        body.insert("expected_revision".into(), expected_revision.into());
+        body.insert("to".into(), Value::Object(to.body()));
+        let sent = Sent::json(body);
+        self.call("POST", format!("/api/v1/annotations/{id}/reassign"), sent)
+            .await
+    }
+
+    /// `annotation:delete`: `true` when this call removed it, `false` when it was gone.
+    pub(crate) async fn delete(&self, id: i64, owner: HubOwner<'_>) -> Result<bool, HubCallError> {
+        let query = owner.query();
+        let sent = Sent::default();
+        let removed = self.call("DELETE", format!("/api/v1/annotations/{id}?{query}"), sent);
+        let data = removed.await?;
+        data["removed"].as_bool().ok_or(HubCallError::Invalid)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// A Hub that records each body-bearing request and answers from `answer`.
+    fn hub_client(
+        answer: impl Fn(&HubRequest) -> (u16, Value) + Send + Sync + 'static,
+    ) -> (HubAnnotationClient, Arc<std::sync::Mutex<Vec<HubRequest>>>) {
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let transport: HubTransport = Arc::new(move |request: HubRequest| {
+            let reply = answer(&request);
+            log.lock().unwrap().push(request);
+            Box::pin(async move { Ok((reply.0, reply.1.to_string())) })
+        });
+        (HubAnnotationClient::new(transport), seen)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn orbit_link_hub_annotation_routes_send_their_method_path_body_and_key() {
+        let (client, seen) = hub_client(|request| match request.method {
+            "DELETE" => (200, json!({"data": {"removed": true}})),
+            "GET" => (200, json!({"data": [], "meta": {}})),
+            _ => (200, json!({"data": {"id": 1}})),
+        });
+        let owner = HubOwner {
+            environment_id: "env 1",
+            thread_id: "thread/1",
+        };
+        let to = HubOwner {
+            environment_id: "env 1",
+            thread_id: "thread-2",
+        };
+        client.intake(json!({"a": 1}), "key-1").await.unwrap();
+        assert_eq!(client.list(owner, 7).await.unwrap(), Vec::<Value>::new());
+        client.claim(3, owner, Some("sub")).await.unwrap();
+        client.complete(3, owner, None, Some("done")).await.unwrap();
+        client
+            .release(3, owner, Some("sub"), Some("why?"), true)
+            .await
+            .unwrap();
+        client.update(3, owner, 4, "edited").await.unwrap();
+        client.reassign(3, owner, 5, to).await.unwrap();
+        assert!(client.delete(3, owner).await.unwrap());
+
+        let seen = seen.lock().unwrap().clone();
+        let sent: Vec<(&str, &str, Option<Value>, Option<&str>)> = seen
+            .iter()
+            .map(|r| {
+                (
+                    r.method,
+                    r.path.as_str(),
+                    r.body.as_deref().map(|b| serde_json::from_str(b).unwrap()),
+                    r.idempotency_key.as_deref(),
+                )
+            })
+            .collect();
+        let owned = |extra: Value| {
+            let mut body = json!({"environment_id": "env 1", "thread_id": "thread/1"});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            Some(body)
+        };
+        let query = "environment_id=env%201&thread_id=thread%2F1";
+        assert_eq!(
+            sent,
+            vec![
+                (
+                    "POST",
+                    "/api/v1/annotations",
+                    Some(json!({"a": 1})),
+                    Some("key-1")
+                ),
+                (
+                    "GET",
+                    &*format!("/api/v1/annotations?{query}&project_id=7"),
+                    None,
+                    None
+                ),
+                (
+                    "POST",
+                    "/api/v1/annotations/3/claim",
+                    owned(json!({"claimant_thread_id": "sub"})),
+                    None
+                ),
+                (
+                    "POST",
+                    "/api/v1/annotations/3/complete",
+                    owned(json!({"summary": "done"})),
+                    None
+                ),
+                (
+                    "POST",
+                    "/api/v1/annotations/3/release",
+                    owned(
+                        json!({"claimant_thread_id": "sub", "summary": "why?", "question": true})
+                    ),
+                    None
+                ),
+                (
+                    "PATCH",
+                    "/api/v1/annotations/3",
+                    owned(json!({"expected_revision": 4, "comment": "edited"})),
+                    None
+                ),
+                (
+                    "POST",
+                    "/api/v1/annotations/3/reassign",
+                    owned(json!({"expected_revision": 5,
+                        "to": {"environment_id": "env 1", "thread_id": "thread-2"}})),
+                    None
+                ),
+                (
+                    "DELETE",
+                    &*format!("/api/v1/annotations/3?{query}"),
+                    None,
+                    None
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn orbit_link_hub_annotation_refusals_keep_status_code_and_details_only() {
+        let (client, _) = hub_client(|_| {
+            (
+                409,
+                json!({"error": {"code": "annotation.not_claimable", "message": "secret text",
+                    "details": {"status": "done"}}}),
+            )
+        });
+        let owner = HubOwner {
+            environment_id: "e",
+            thread_id: "t",
+        };
+        assert_eq!(
+            client.claim(1, owner, None).await.unwrap_err(),
+            HubCallError::Refused {
+                status: 409,
+                code: "annotation.not_claimable".into(),
+                details: json!({"status": "done"}),
+            }
+        );
+        // An answer that is not an object never panics: an array refusal and an array success.
+        let (client, _) = hub_client(|_| (500, json!(["not", "an", "object"])));
+        assert_eq!(
+            client.claim(1, owner, None).await.unwrap_err(),
+            HubCallError::Refused {
+                status: 500,
+                code: "gateway.request_failed".into(),
+                details: Value::Null,
+            }
+        );
+        let (client, _) = hub_client(|_| (200, json!(["x"])));
+        assert_eq!(
+            client.claim(1, owner, None).await.unwrap_err(),
+            HubCallError::Invalid
+        );
+        let (client, _) = hub_client(|_| (200, json!({"nope": true})));
+        assert_eq!(
+            client.update(1, owner, 1, "x").await.unwrap_err(),
+            HubCallError::Invalid
+        );
+        let unreachable: HubTransport = Arc::new(|_| Box::pin(async { Err("down".to_owned()) }));
+        let client = HubAnnotationClient::new(unreachable);
+        assert_eq!(
+            client.delete(1, owner).await.unwrap_err(),
+            HubCallError::Unreachable
+        );
+    }
+
+    #[test]
+    fn orbit_link_hub_annotation_transport_needs_a_protected_gateway() {
+        assert!(hub_transport("https://gateway.orbit").is_ok());
+        assert!(hub_transport("http://127.0.0.1:8080").is_ok());
+        assert!(hub_transport("http://gateway.orbit").is_err());
+    }
 
     /// The override wins, then the address an earlier link saved; anything else names none.
     #[test]
