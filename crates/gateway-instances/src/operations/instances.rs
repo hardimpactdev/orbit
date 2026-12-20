@@ -1103,12 +1103,40 @@ async fn publication(
         .map_err(db_err)?
         .ok_or_else(|| format!("node {node} was removed"))?
         .host;
-    Ok(json!({
+    let domain = instance_domain(i).await?;
+    Ok(publication_payload(
+        i,
+        p,
+        &host,
+        node,
+        port,
+        domain.as_deref(),
+    ))
+}
+
+/// The `conn` order: where the proxy listens, the server's label and title, and the Instance's Orbit identity, which
+/// the agent writes to the container's `/etc/orbit/instance` for Conn Server's `orbitInstance`. `node` is the node
+/// that serves the Instance (a transfer's destination) and `domain` its primary Route domain, if any. No secrets.
+fn publication_payload(
+    i: &Instance,
+    p: &Project,
+    host: &str,
+    node: &str,
+    port: u16,
+    domain: Option<&str>,
+) -> Value {
+    json!({
         "listen": host,
         "port": port,
         "label": format!("{}.{}", i.name, p.slug),
         "title": p.name,
-    }))
+        "project_id": p.id,
+        "instance_id": i.id,
+        "project_slug": p.slug,
+        "instance_name": i.name,
+        "node_name": node,
+        "url": domain.map(|d| format!("https://{d}")),
+    })
 }
 
 async fn conn_url(id: i64) -> Result<Option<String>, String> {
@@ -1611,6 +1639,38 @@ mod tests {
         let mut d = gated_default(&"a".repeat(40));
         d.seed_commit = None;
         assert_eq!(base(&d), Some("main"));
+    }
+
+    /// The `conn` order names the Instance's Orbit identity for `/etc/orbit/instance`, and the serving node.
+    #[test]
+    fn the_conn_publication_names_the_orbit_identity_of_the_instance() {
+        let mut p = project(None, "laravel-app");
+        p.id = 12;
+        p.name = "Shop \"$HOME\"".into();
+        let mut i = instance(None);
+        i.id = 345;
+        i.name = "feature-x".into();
+        let v = publication_payload(&i, &p, "10.0.0.7", "shark", 41000, Some("x.shop.orbit"));
+        assert_eq!(
+            v,
+            json!({
+                "listen": "10.0.0.7",
+                "port": 41000,
+                "label": "feature-x.shop",
+                "title": "Shop \"$HOME\"",
+                "project_id": 12,
+                "instance_id": 345,
+                "project_slug": "shop",
+                "instance_name": "feature-x",
+                "node_name": "shark",
+                "url": "https://x.shop.orbit",
+            })
+        );
+        // A transfer names its destination node; an Instance without a Route has no URL.
+        let moved = publication_payload(&i, &p, "10.0.0.8", "beast", 41001, None);
+        assert_eq!(moved["node_name"], "beast");
+        assert_eq!(moved["listen"], "10.0.0.8");
+        assert!(moved["url"].is_null());
     }
 
     fn instance(root: Option<&str>) -> Instance {
