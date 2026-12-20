@@ -11,8 +11,13 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "monorepo/task-check.sh"
@@ -60,6 +65,33 @@ LINUX_SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bi
 MAC_RUN_BODY = launcher("crates/agent/src/macos/vmpal/check.rs", "RUN_BODY")
 MAC_SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 USER_FOLDERS = (".vite-plus/bin", ".local/bin", ".cargo/bin", ".bun/bin")
+
+
+class LiveNatsPlanTests(unittest.TestCase):
+    def orbit_steps(self, nats, server="/bin/true"):
+        orbit = check.ci_plan.Plan(["orbit-proto", "orbit-gateway"], [], [], False, False)
+        outputs = {**orbit.outputs(), "nats_packages": nats}
+        with patch.object(check, "selection", return_value=(orbit, check.surfaces.Selection())), \
+                patch.object(check.ci_plan.Plan, "outputs", return_value=outputs), \
+                patch.dict(os.environ, {"ORBIT_TEST_NATS_SERVER": server}):
+            steps, _ = check.plan([])
+        return {step.label: step for step in steps if step.group == "orbit"}
+
+    def test_live_reuses_test_packages_and_appends_only_missing_packages(self):
+        for nats, extra in [("orbit-gateway", []), ("orbit-agent orbit-gateway", ["-p", "orbit-agent"])]:
+            with self.subTest(nats=nats):
+                steps = self.orbit_steps(nats)
+                live = steps["live NATS tests"]
+                self.assertEqual(live.needs, "")
+                self.assertEqual(live.argv, [*steps["test"].argv, *extra, "live_nats_", "--",
+                                             "--ignored", "--test-threads=4"])
+
+    def test_no_live_step_without_nats_packages(self):
+        self.assertNotIn("live NATS tests", self.orbit_steps(""))
+
+    def test_missing_server_keeps_live_step_skipped(self):
+        live = self.orbit_steps("orbit-gateway", server="")["live NATS tests"]
+        self.assertEqual(live.needs, "nats-server (ORBIT_TEST_NATS_SERVER)")
 
 
 class TaskCheckTests(unittest.TestCase):

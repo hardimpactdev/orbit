@@ -221,8 +221,11 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
         steps += cargo_group("orbit", ".", orbit.packages, True, orbit_cargo(), ("--tests",))
         nats = orbit.outputs()["nats_packages"].split()
         if nats:
+            # Keep Cargo's feature unification across both runs so the live filter reuses test binaries.
+            live_packages = dict.fromkeys([*orbit.packages, *nats])
+            live_args = [arg for package in live_packages for arg in ("-p", package)]
             steps.append(Step("orbit", "live NATS tests", ".",
-                              [*orbit_cargo(), "test", "--locked", *[a for n in nats for a in ("-p", n)], "live_nats_", "--", "--ignored", "--test-threads=1"],
+                              [*orbit_cargo(), "test", "--locked", *live_args, "live_nats_", "--", "--ignored", "--test-threads=4"],
                               needs="" if os.environ.get("ORBIT_TEST_NATS_SERVER") else "nats-server (ORBIT_TEST_NATS_SERVER)",
                               kind="live"))
         if "orbit-agent" in orbit.packages:
