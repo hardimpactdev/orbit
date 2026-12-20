@@ -4637,19 +4637,21 @@ async fn missed_settle(
     receipt: Option<ReceiptFile>,
 ) -> (i64, Arc<Fake>, String) {
     let group = task_with_instance().await;
-    let workflow = queue(
+    let workflow = Box::pin(queue(
         &group,
         &group,
         TaskOrchestration::default(),
         Role::Implementer,
         None,
         "Go.",
-    )
+    ))
     .await
     .unwrap();
     store::save(group.id, &workflow).await.unwrap();
     let fake = fake("awake").await;
-    start_claimed(&fake.host(), group.id, None).await.unwrap();
+    Box::pin(start_claimed(&fake.host(), group.id, None))
+        .await
+        .unwrap();
     let handoff = handoff_in(&fake.prompts.lock().unwrap()[0]);
     let thread = thread_of(group.id).await;
     mark_turn_ended(group.id, Utc::now()).await;
