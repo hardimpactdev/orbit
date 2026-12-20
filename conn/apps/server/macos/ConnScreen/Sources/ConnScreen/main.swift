@@ -1,3 +1,5 @@
+// Factory Portal: the macOS screen helper that Factory embeds at
+// Conn Server.app/Contents/Helpers/Factory Portal.app (see ../../README.md).
 import AppKit
 import Darwin
 import Foundation
