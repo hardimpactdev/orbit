@@ -1,0 +1,64 @@
+//! Desktop-private IPC between Commander and the persistent CEF host.
+//!
+//! - [`IpcServer`] / [`connect`]: a `0700` Unix socket with a single-server lock, stale-socket
+//!   recovery, and mutual peer authentication through `LOCAL_PEERTOKEN` and the Security
+//!   framework ([`PeerRequirement`]).
+//! - [`Connection`]: length-framed `conn-web-proto` messages, each with at most one
+//!   `SCM_RIGHTS` descriptor, and the exact-match `HELLO` handshake.
+//! - [`FrameRingWriter`] / [`FrameRingReader`]: a triple-buffered seqlock frame ring in
+//!   `shm_open` memory, shared by descriptor.
+//!
+//! Nothing here is wired into Commander or the in-process browser yet; the host process uses it
+//! first.
+
+mod auth;
+mod ring;
+mod sys;
+mod transport;
+
+pub use auth::{
+    CEF_HOST_SIGNING_ID, COMMANDER_SIGNING_ID, PeerIdentity, PeerRejection, PeerRequirement,
+    PeerRole, TEAM_ID, own_signing_identifier,
+};
+pub use ring::{FrameRingReader, FrameRingWriter, MAX_DIMENSION, ReadOutcome, RingGeometry, SLOTS};
+pub use transport::{
+    Connection, IpcServer, LOCK_FILE, Received, SOCKET_FILE, connect, default_socket_dir,
+    send_raw_for_tests,
+};
+
+use thiserror::Error;
+
+/// Errors of the host socket and frame ring.
+#[derive(Debug, Error)]
+pub enum IpcError {
+    /// Another host holds the socket directory's lock or still accepts on its socket.
+    #[error("another CEF host is already serving this socket")]
+    AlreadyRunning,
+    /// The socket directory or socket path is not private to this user.
+    #[error("insecure socket location: {0}")]
+    InsecureDirectory(String),
+    /// The peer failed authentication.
+    #[error("peer rejected: {0}")]
+    PeerRejected(#[from] PeerRejection),
+    /// The peer closed the connection between messages.
+    #[error("peer disconnected")]
+    Disconnected,
+    /// The peer sent an ill-formed frame; any descriptors it carried were closed.
+    #[error("malformed message: {0}")]
+    Malformed(&'static str),
+    /// A message could not be encoded or decoded.
+    #[error(transparent)]
+    Codec(#[from] conn_web_proto::CodecError),
+    /// The peers' `HELLO`s do not match; `SHUTDOWN` with this reason was sent.
+    #[error("handshake refused: {0:?}")]
+    Handshake(conn_web_proto::ShutdownReason),
+    /// The peer refused the handshake or shut down.
+    #[error("peer shut down: {0:?}")]
+    PeerShutdown(conn_web_proto::ShutdownReason),
+    /// A frame ring could not be created or attached.
+    #[error("frame ring: {0}")]
+    Ring(String),
+    /// An operating-system error.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}

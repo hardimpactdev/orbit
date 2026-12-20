@@ -41,6 +41,7 @@ conn-ui = { path = "crates/conn-ui" }
 conn-vault-xpc = { path = "crates/conn-vault-xpc" }
 conn-video = { path = "crates/conn-video" }
 conn-web = { path = "crates/conn-web" }
+conn-web-proto = { path = "crates/conn-web-proto" }
 conn-web-toolbar = { path = "crates/conn-web-toolbar" }
 
 # Shared wire and contract crates from the sibling conn-server app in this monorepo.

@@ -8,6 +8,7 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+conn-web-proto.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -34,6 +35,7 @@ cef-dll-sys.workspace = true
 [dev-dependencies]
 # `tests/sqlite_across_cef.rs` opens the same bundled SQLite that `conn-cache` gives `conn-app`.
 sqlx = { version = "=0.9.0", default-features = false, features = ["runtime-tokio", "sqlite-bundled"] }
+conn-web-proto.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 
@@ -68,6 +70,12 @@ harness = false
 
 [[test]]
 name = "sqlite_across_cef"
+harness = false
+
+# Multi-process proof of the CEF host socket and shared-memory frame ring (macOS only).
+[[test]]
+name = "ipc_shm"
+# Its own `main` runs the tests one at a time and serves the child processes it spawns.
 harness = false
 
 [lints]
