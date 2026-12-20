@@ -24,11 +24,11 @@ use crate::{clock::Clock, events::AnnotationChanged};
 mod managed;
 mod record;
 
-pub use managed::{ManagedAnnotations, ManagedScope, ProjectRoots};
+pub use managed::{ManagedAnnotations, ManagedScope, ProjectRoots, StagedAnnotation};
 
 /// The most annotations one project keeps.
 pub const MAX_PER_PROJECT: usize = 1_000;
-const SCREENSHOT_EXTENSIONS: [&str; 3] = ["jpg", "png", "webp"];
+const SCREENSHOT_EXTENSIONS: [&str; 4] = ["jpg", "png", "webp", "jpeg"];
 const LEGACY_SCREENSHOT_SWEEP_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "webp", "gif", "svg"];
 const SCREENSHOTS_SUBDIR: &str = "screenshots";
 const SCREENSHOT_LOCK_FILE: &str = "annotations.screenshots.lock";
@@ -468,6 +468,26 @@ fn resolve_versioned_screenshot(dir: &Path, rel: &str) -> Option<PathBuf> {
         ) if root == SCREENSHOTS_SUBDIR => Some(dir.join(rel)),
         _ => None,
     }
+}
+
+/// The screenshot file of a row that has one: its versioned file, else a legacy
+/// `{id}.{ext}`. Blocking: it checks the disk.
+fn stored_screenshot(
+    dir: &Path,
+    id: &str,
+    has_screenshot: bool,
+    rel: Option<&str>,
+) -> Option<PathBuf> {
+    if !has_screenshot {
+        return None;
+    }
+    if let Some(rel) = rel {
+        return resolve_versioned_screenshot(dir, rel).filter(|file| file.exists());
+    }
+    SCREENSHOT_EXTENSIONS
+        .iter()
+        .map(|extension| screenshot_file(dir, id, extension))
+        .find(|file| file.exists())
 }
 
 fn remove_versioned_screenshot(dir: &Path, rel: &str) {
@@ -1078,6 +1098,9 @@ impl Annotations {
     /// A draft launched `thread_id`: the draft's annotations in the project that have no owner
     /// thread yet get it. An annotation that already has an owner thread keeps it, so a
     /// replayed launch binds nothing new. Returns how many annotations it bound.
+    ///
+    /// A managed project's drafts are never bound here: its launch replays them to the
+    /// managing store ([`Self::staged_drafts`], [`Self::remove_replayed`]).
     pub async fn bind_draft(
         &self,
         project_id: &str,
@@ -1086,6 +1109,11 @@ impl Annotations {
     ) -> Result<u64, AnnotationError> {
         validate_owner_id("sourceDraftId", draft_id)?;
         validate_owner_id("threadId", thread_id)?;
+        if self.managed(project_id).await?.is_some() {
+            return Err(AnnotationError::invalid(
+                "This project's annotations live in Orbit: its draft captures are sent there, not bound on this server.",
+            ));
+        }
         let (dir_name, dir) = self.directory(project_id)?;
         let lock = self.project_lock(project_id);
         let _guard = lock.lock().await;
@@ -1136,6 +1164,178 @@ impl Annotations {
             self.notify(project_id, next_revision);
         }
         Ok(bound.0)
+    }
+
+    /// The draft `draft_id`'s staged captures in the project, waiting for its thread: owned by
+    /// the draft and by no thread yet, by `(number, annotation_id)`, each with its screenshot
+    /// file when it has one on disk (the versioned file, else a legacy `{id}.{ext}`).
+    pub async fn staged_drafts(
+        &self,
+        project_id: &str,
+        draft_id: &str,
+    ) -> Result<Vec<StagedAnnotation>, AnnotationError> {
+        validate_owner_id("sourceDraftId", draft_id)?;
+        let (dir_name, dir) = self.directory(project_id)?;
+        let lock = self.project_lock(project_id);
+        let _guard = lock.lock().await;
+        self.ensure_imported_locked(project_id, &dir_name, &dir)
+            .await?;
+        let project = project_id.to_owned();
+        let draft = draft_id.to_owned();
+        let rows = self
+            .inner
+            .app
+            .scope(async || -> laravel::Result<Vec<_>> {
+                let rows = laravel::db::query!(
+                    "SELECT annotation_id, comment, payload_json, has_screenshot, screenshot_file \
+                     FROM annotations \
+                     WHERE project_id = {project} AND source_draft_id = {draft} \
+                       AND source_thread_id IS NULL \
+                     ORDER BY number ASC, annotation_id ASC"
+                )
+                .select()
+                .await?;
+                let mut loaded = Vec::with_capacity(rows.len());
+                for row in rows {
+                    loaded.push((
+                        row.try_get::<String>("annotation_id")?,
+                        row.try_get::<String>("comment")?,
+                        row.try_get::<String>("payload_json")?,
+                        row.try_get::<bool>("has_screenshot")?,
+                        row.try_get::<Option<String>>("screenshot_file")?,
+                    ));
+                }
+                Ok(loaded)
+            })
+            .await
+            .map_err(|_| AnnotationError::store("Could not read the annotations."))?;
+        tokio::task::spawn_blocking(move || {
+            rows.into_iter()
+                // A stored id names files only when it is a valid id.
+                .filter(|row| is_annotation_id(&row.0))
+                .map(
+                    |(annotation_id, comment, payload_json, has_screenshot, rel)| {
+                        let screenshot = stored_screenshot(
+                            &dir,
+                            &annotation_id,
+                            has_screenshot,
+                            rel.as_deref(),
+                        );
+                        StagedAnnotation {
+                            annotation_id,
+                            comment,
+                            payload_json,
+                            screenshot,
+                        }
+                    },
+                )
+                .collect()
+        })
+        .await
+        .map_err(|_| AnnotationError::store("Could not read the annotations."))
+    }
+
+    /// Removes the staged capture `annotation_id` of draft `draft_id` after the managing store
+    /// confirmed its replay. Only a row still owned by the draft and by no thread goes, and
+    /// it leaves no tombstone: the annotation lives on in the managing store. Its screenshot
+    /// is retired under the screenshot lock, or left for the startup orphan sweep. Returns
+    /// whether it removed the row.
+    pub async fn remove_replayed(
+        &self,
+        project_id: &str,
+        draft_id: &str,
+        annotation_id: &str,
+    ) -> Result<bool, AnnotationError> {
+        validate_owner_id("sourceDraftId", draft_id)?;
+        require_id(annotation_id)?;
+        let (dir_name, dir) = self.directory(project_id)?;
+        let lock = self.project_lock(project_id);
+        let _guard = lock.lock().await;
+        self.ensure_imported_locked(project_id, &dir_name, &dir)
+            .await?;
+        let project = project_id.to_owned();
+        let draft = draft_id.to_owned();
+        let id = annotation_id.to_owned();
+
+        /// What one replayed row's removal leaves to do: announce it, retire its screenshot.
+        struct Removed {
+            next_revision: i64,
+            versioned: Vec<String>,
+            legacy: Vec<String>,
+        }
+
+        let removed = self
+            .inner
+            .app
+            .scope(async || -> Result<Option<Removed>, AnnotationError> {
+                laravel::db::transaction(async |tx| {
+                    acquire_write_lock_tx(tx, &project).await?;
+                    let row = laravel::db::query!(
+                        tx,
+                        "SELECT has_screenshot, screenshot_file FROM annotations \
+                             WHERE project_id = {project} AND annotation_id = {id} \
+                               AND source_draft_id = {draft} AND source_thread_id IS NULL \
+                             LIMIT 1"
+                    )
+                    .select()
+                    .await?
+                    .into_iter()
+                    .next();
+                    let Some(row) = row else {
+                        return Ok(None);
+                    };
+                    let has_screenshot = row.try_get::<bool>("has_screenshot")?;
+                    let screenshot_file = row.try_get::<Option<String>>("screenshot_file")?;
+                    laravel::db::query!(
+                        tx,
+                        "DELETE FROM annotations \
+                             WHERE project_id = {project} AND annotation_id = {id} \
+                               AND source_draft_id = {draft} AND source_thread_id IS NULL"
+                    )
+                    .delete()
+                    .await?;
+                    let (last_number, revision) = load_sequence_tx(tx, &project).await?;
+                    let next_revision = revision + 1;
+                    save_sequence_tx(tx, &project, last_number, next_revision).await?;
+                    let (versioned, legacy) = match screenshot_file {
+                        Some(rel) => (vec![rel], Vec::new()),
+                        None if has_screenshot => (Vec::new(), vec![id.clone()]),
+                        None => (Vec::new(), Vec::new()),
+                    };
+                    Ok(Some(Removed {
+                        next_revision,
+                        versioned,
+                        legacy,
+                    }))
+                })
+                .await
+                .map_err(|_| AnnotationError::store("Could not remove the annotation."))
+            })
+            .await?;
+        let Some(Removed {
+            next_revision,
+            versioned,
+            legacy,
+        }) = removed
+        else {
+            return Ok(false);
+        };
+        if !versioned.is_empty() || !legacy.is_empty() {
+            match self.inner.app.durable_checkpoint().await {
+                Ok(true) => {
+                    self.retire_screenshots_after_checkpoint(&dir_name, &dir, versioned, legacy)
+                        .await;
+                }
+                Ok(false) => eprintln!(
+                    "annotations: WAL checkpoint busy; leaving the replayed screenshot for startup orphan sweep"
+                ),
+                Err(error) => eprintln!(
+                    "annotations: WAL checkpoint failed ({error}); leaving the replayed screenshot for startup orphan sweep"
+                ),
+            }
+        }
+        self.notify(project_id, next_revision);
+        Ok(true)
     }
 
     /// Returns `ids` of the project that `thread_id` still holds to `todo` and announces the
@@ -1311,6 +1511,16 @@ impl Annotations {
             .map_err(|_| "The annotations already have a managing store.".to_owned())
     }
 
+    /// The managing store and scope when `project_id` is managed, `None` when its annotations
+    /// stay local. An error fails the call: a project that might be managed is never served
+    /// locally.
+    pub async fn managing_store(
+        &self,
+        project_id: &str,
+    ) -> Result<Option<(Arc<dyn ManagedAnnotations>, ManagedScope)>, AnnotationError> {
+        self.managed(project_id).await
+    }
+
     /// The hook and scope when `project_id` is managed. An error fails the call: it never
     /// falls back to the local table.
     async fn managed(
@@ -1333,7 +1543,7 @@ impl Annotations {
     }
 
     /// The local pre-send draft captures of a managed project: owned by a draft, not yet by a
-    /// thread. They stay in SQLite until the draft's thread replays them (8D-1a Pt2c-ii).
+    /// thread. They stay in SQLite until the draft's launch replays them (8D-1a Pt2c-ii).
     async fn pending_drafts(&self, project_id: &str) -> Result<Vec<Value>, AnnotationError> {
         let project = project_id.to_owned();
         let rows = self
@@ -3142,13 +3352,7 @@ impl Annotations {
         };
         let screenshot_rel = row.screenshot_file;
         tokio::task::spawn_blocking(move || {
-            if let Some(rel) = screenshot_rel {
-                return resolve_versioned_screenshot(&dir, &rel).filter(|file| file.exists());
-            }
-            SCREENSHOT_EXTENSIONS
-                .iter()
-                .map(|extension| screenshot_file(&dir, &id, extension))
-                .find(|file| file.exists())
+            stored_screenshot(&dir, &id, true, screenshot_rel.as_deref())
         })
         .await
         .map_err(|_| AnnotationError::store("Could not read the annotations."))

@@ -14,10 +14,18 @@
 //! `thread_id` comes from the thread the call is about.
 //!
 //! Hub ids are numbers; Station shows them as plain decimal strings. A managed call naming an
-//! id that is not a decimal number names no annotation. Screenshots are not carried to the
-//! Hub in this slice; a managed annotation has none here.
+//! id that is not a decimal number names no annotation.
+//!
+//! A pre-send draft capture stays staged in SQLite until its draft launches a thread. The
+//! launch ([`crate::methods::orchestration`]) then replays each staged capture through
+//! [`ManagedAnnotations::replay`]: the intake, owned by the launched thread, and the
+//! screenshot's bytes (`annotation:screenshot:upload`), before the staged row goes. Station
+//! keeps no local copy of a managed annotation's screenshot.
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use conn_contract::{AnnotationCapture, AnnotationRemoveInputScope};
 use conn_engine::{BoxFuture, Engine};
@@ -27,9 +35,10 @@ use tokio::sync::watch;
 
 use crate::{
     environment::Environment,
-    orbit_link::{HubAnnotationClient, HubCallError, HubOwner},
+    orbit_link::{HubAnnotationClient, HubCallError, HubOwner, HubUpload},
     services::annotations::{
-        AnnotationError, ManagedAnnotations, ManagedScope, ProjectRoots, is_annotation_id,
+        AnnotationError, MAX_SCREENSHOT_BYTES, ManagedAnnotations, ManagedScope, ProjectRoots,
+        StagedAnnotation, is_annotation_id,
     },
 };
 
@@ -360,6 +369,11 @@ fn conflict(code: &str, details: &Value, id: String) -> AnnotationError {
         "annotations.task_archived" => AnnotationError::Invalid {
             reason: format!("Annotation {id}'s task was archived; it takes no further changes."),
         },
+        "annotation_asset.conflict" => AnnotationError::Invalid {
+            reason: format!(
+                "Annotation {id} already has another screenshot in Orbit; a screenshot is never replaced."
+            ),
+        },
         "annotation.target_unavailable" => AnnotationError::Invalid {
             reason: "Orbit cannot place this capture in this Instance's Project.".to_owned(),
         },
@@ -367,6 +381,49 @@ fn conflict(code: &str, details: &Value, id: String) -> AnnotationError {
             reason: format!("The Orbit Hub refused this annotation change ({other})."),
         },
     }
+}
+
+/// The image type of a staged screenshot file, by its extension.
+fn screenshot_type(path: &Path) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    match extension.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        _ => None,
+    }
+}
+
+/// A staged screenshot as the Hub takes it: its image type and bytes. A file of another type,
+/// a larger one or one that cannot be read is refused, and its capture stays staged.
+async fn staged_screenshot(id: &str, path: &Path) -> Result<HubUpload, AnnotationError> {
+    let content_type = screenshot_type(path).ok_or_else(|| AnnotationError::Invalid {
+        reason: format!(
+            "The screenshot of staged capture {id} is not a PNG, JPEG or WebP file, so it stays on this server."
+        ),
+    })?;
+    let unreadable = |error: std::io::Error| {
+        eprintln!("annotations: Could not read a staged screenshot. {error}");
+        AnnotationError::Store {
+            reason: format!("Could not read the screenshot of staged capture {id}."),
+        }
+    };
+    let size = tokio::fs::metadata(path).await.map_err(unreadable)?.len();
+    if usize::try_from(size)
+        .ok()
+        .is_none_or(|size| size > MAX_SCREENSHOT_BYTES)
+    {
+        return Err(AnnotationError::Invalid {
+            reason: format!(
+                "The screenshot of staged capture {id} is larger than Orbit takes (8 MiB)."
+            ),
+        });
+    }
+    let bytes = tokio::fs::read(path).await.map_err(unreadable)?;
+    Ok(HubUpload {
+        content_type,
+        bytes,
+    })
 }
 
 /// One owned Hub annotation: its owner thread and the Station record.
@@ -602,10 +659,14 @@ impl HubAnnotations {
     }
 
     /// Hands annotation `id` to thread `to` on this server (`annotation:reassign`), fenced on
-    /// the revision just read. The draft replay of 8D-1a Pt2c-ii calls it.
+    /// the revision just read. The draft replay creates each capture owned by its launched
+    /// thread, so it needs no handover.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "the draft replay of 8D-1a Pt2c-ii calls it")
+        expect(
+            dead_code,
+            reason = "no Station path hands a managed annotation to another thread yet"
+        )
     )]
     pub(crate) async fn reassign(
         &self,
@@ -688,6 +749,50 @@ impl ManagedAnnotations for HubAnnotations {
                 .await
                 .map_err(|e| hub_error(e, &scope, Some(&capture.id)))?;
             self.record(&scope, &hub)
+        })
+    }
+
+    fn replay(
+        &self,
+        scope: ManagedScope,
+        staged: StagedAnnotation,
+        thread_id: String,
+    ) -> BoxFuture<'_, Result<Value, AnnotationError>> {
+        Box::pin(async move {
+            let id = staged.annotation_id.as_str();
+            let capture = staged.capture()?;
+            let orbit = self.orbit().ok_or_else(|| AnnotationError::Store {
+                reason: "This Instance's Orbit Project is no longer known.".to_owned(),
+            })?;
+            let intake = hub_intake(
+                &scope.project_id,
+                &orbit,
+                &self.environment_id,
+                &thread_id,
+                &capture,
+            )?;
+            // Read before any Hub write: a screenshot that cannot go fails the replay first.
+            let upload = match &staged.screenshot {
+                Some(path) => Some(staged_screenshot(id, path).await?),
+                None => None,
+            };
+            let client = self.client()?;
+            let hub = client
+                .intake(intake.body, &intake.idempotency_key)
+                .await
+                .map_err(|e| hub_error(e, &scope, Some(id)))?;
+            let mut record = self.record(&scope, &hub)?;
+            if let Some(upload) = upload {
+                let n = hub["id"]
+                    .as_i64()
+                    .ok_or_else(|| hub_error(HubCallError::Invalid, &scope, Some(id)))?;
+                client
+                    .upload_screenshot(n, self.owner(&thread_id), upload)
+                    .await
+                    .map_err(|e| hub_error(e, &scope, Some(id)))?;
+                record["hasScreenshot"] = json!(true);
+            }
+            Ok(record)
         })
     }
 

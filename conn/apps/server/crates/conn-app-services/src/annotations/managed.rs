@@ -3,7 +3,9 @@
 //! [`ManagedAnnotations`] hook first. When it names a [`ManagedScope`], every read and change
 //! of that project goes to the hook only. A failed hook call fails the call: nothing falls
 //! back to the local SQLite table. Pre-send draft captures (`sourceDraftId` without a thread)
-//! stay local in this slice.
+//! stay staged in the local table until their thread launches; then the launch replays each
+//! [`StagedAnnotation`] through [`ManagedAnnotations::replay`] and removes the staged row only
+//! after the store confirmed it (8D-1a Pt2c-ii).
 
 use std::path::PathBuf;
 
@@ -13,6 +15,38 @@ use conn_mcp::{AnnotationViewer, ClaimCheck};
 use serde_json::Value;
 
 use super::AnnotationError;
+
+/// A pre-send draft capture staged in the local table: owned by a draft, not yet by a thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedAnnotation {
+    pub annotation_id: String,
+    pub comment: String,
+    /// The capture's other fields, as stored (`payload_json`).
+    pub payload_json: String,
+    /// Its screenshot file, when it has one on disk.
+    pub screenshot: Option<PathBuf>,
+}
+
+impl StagedAnnotation {
+    /// The capture as its client sent it, without the screenshot. A stored payload this
+    /// version cannot read is refused: the row stays staged.
+    pub fn capture(&self) -> Result<AnnotationCapture, AnnotationError> {
+        let unreadable = || {
+            AnnotationError::invalid(&format!(
+                "The staged capture {} cannot be read, so it stays on this server.",
+                self.annotation_id
+            ))
+        };
+        let Ok(Value::Object(mut fields)) = serde_json::from_str::<Value>(&self.payload_json)
+        else {
+            return Err(unreadable());
+        };
+        fields.remove("screenshot");
+        fields.insert("id".into(), Value::String(self.annotation_id.clone()));
+        fields.insert("comment".into(), Value::String(self.comment.clone()));
+        conn_contract::from_json(Value::Object(fields)).map_err(|_| unreadable())
+    }
+}
 
 /// A project whose annotations the hook owns.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,6 +115,17 @@ pub trait ManagedAnnotations: Send + Sync + std::fmt::Debug {
         question: bool,
         check: ClaimCheck,
         viewer: AnnotationViewer,
+    ) -> BoxFuture<'_, Result<Value, AnnotationError>>;
+
+    /// Replays the staged draft capture `staged` for its launched thread `thread_id`: creates
+    /// it (a repeat answers the stored one) and, when it has a screenshot, uploads the file's
+    /// bytes (the same bytes again replay). Answers the stored record only after both are
+    /// confirmed; any failure fails, and the caller keeps the row staged.
+    fn replay(
+        &self,
+        scope: ManagedScope,
+        staged: StagedAnnotation,
+        thread_id: String,
     ) -> BoxFuture<'_, Result<Value, AnnotationError>>;
 
     /// Removes `ids`, else every annotation `filter` keeps; answers the removed ids.

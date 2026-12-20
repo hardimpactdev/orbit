@@ -153,6 +153,24 @@ request is shown over it. Shell rows carry every open request's ID, kind and tim
 Conn-only `openRequests` field; `pendingRuntimeRequest` and its order are unchanged. Proven by
 the stream tests in `routes/open_requests.rs`; Technician and Hub recovery is not proven here.
 
+**A managed draft's captures replay to the Hub on its launch (2026-12-20, 8D-1a Pt2c-ii):**
+`orchestration.launchThread` with `sourceDraftId` in an Orbit-managed project no longer binds
+in SQLite. It lists the draft's staged rows (`Annotations::staged_drafts`: owned by the draft,
+by no thread, by `(number, annotation_id)`, each with its versioned or legacy
+`{id}.{png,jpg,jpeg,webp}` screenshot) and replays them in order (`ManagedAnnotations::replay`):
+the shared intake owned by this server and the launched thread, then the screenshot's bytes on
+`PUT /api/v1/annotations/{id}/screenshot` (`annotation:screenshot:upload`, `image/png`,
+`image/jpeg` or `image/webp` by extension). Only after both succeed does
+`Annotations::remove_replayed` delete the row, still staged, with no tombstone, retiring its
+screenshot under the screenshot lock. The first failure stops the launch with an error and
+keeps that row and the later ones staged: a Hub error, a screenshot `409` (other bytes), an
+unmappable target or an unreadable file. The retry replays them; the Hub answers the same
+`Idempotency-Key` and the same screenshot bytes with the stored ones, so nothing is duplicated.
+A replayed launch with nothing staged makes no Hub call. `Annotations::bind_draft` refuses a
+managed project; local projects still bind in SQLite with no Hub call. Proven offline by the
+`annotation_draft_*` tests in `hub_annotations_tests.rs` (through the real method table), the
+`staged_draft_*` store test and the `orbit_link` upload test; not proven against a live Hub.
+
 **Orbit-managed annotations live in the Hub (2026-12-20, 8D-1a Pt2c-i):** a project is managed
 when `/etc/orbit/instance` names the Instance's Orbit Project (`orbitInstance.projectId`) and
 the project's folder is the folder this server serves, both with links resolved. The folder
@@ -168,8 +186,9 @@ The intake (`hub_annotations::hub_intake`, shared with Pt2c-ii) sends `capture_i
 `Idempotency-Key` `sha256("{project_id}:{annotation_id}")` and a target from the panel id, else
 the app bundle id, else the capture's (or the Instance's) `https://` host. A confirmed Hub
 change fires the local notify. Every other project stays on SQLite with no Hub call. Not here:
-pre-send draft captures stay in SQLite (the Hub replay on `launchThread` is Pt2c-ii), older
-SQLite rows of a newly managed project are not moved, screenshots are not sent to the Hub, and
+pre-send draft captures stay in SQLite until their launch replays them (Pt2c-ii, above), older
+SQLite rows of a newly managed project are not moved, a thread-owned capture's screenshot is not
+sent to the Hub, and
 Hub `annotation.invalidated` is not followed. Proven offline by `hub_annotations_tests.rs` (a
 real instance file, `Environment` and engine with no project rows, a fake Hub) and the
 `orbit_link` client tests; not proven against a live Hub.
