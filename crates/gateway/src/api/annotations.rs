@@ -13,6 +13,12 @@
 //! - `POST /annotations/{annotation}/claim` (`annotation:claim`): claims a `todo` annotation for a thread.
 //! - `POST /annotations/{annotation}/reassign` (`annotation:reassign`): moves an annotation to another owner thread
 //!   at an expected revision, ending any claim.
+//! - `POST /annotations/{annotation}/complete` (`annotation:complete`): finishes a claimed annotation with an optional
+//!   summary. A `done` annotation answers unchanged.
+//! - `POST /annotations/{annotation}/release` (`annotation:release`): gives a claim back (`in_progress` to `todo`),
+//!   with an optional summary, or a question whose text is the summary. A `todo` annotation answers unchanged.
+//! - `PATCH /annotations/{annotation}` (`annotation:update`): replaces the comment, trimmed and non-blank, at an
+//!   expected revision. A `done` annotation keeps its comment.
 //! - `DELETE /annotations/{annotation}` (`annotation:delete`): removes an annotation and keeps its tombstone.
 //! - `PUT /annotations/{annotation}/screenshot` (`annotation:screenshot:upload`): streams the annotation's one
 //!   screenshot, at most 8 MiB of PNG, JPEG or WebP, into the Hub's screenshot store
@@ -23,7 +29,7 @@
 //!
 //! Every request names its owner thread, `(environment_id, thread_id)`, and needs the direct access edge to the
 //! environment's serving node ([`access::thread_filing_access`]); the capture's environment and a reassignment's new
-//! environment need it too. Claim and reassignment also need the stored destination Project
+//! environment need it too. Claim, completion, release, comment edit and reassignment also need the stored destination Project
 //! ([`access::allows_project`]), and a list leaves out the Projects the caller does not reach. A row another thread
 //! owns answers exactly as a row that does not exist: no count, error, replay or conflict names it.
 
@@ -57,8 +63,9 @@ use crate::{
         self,
         annotation_assets::{self as asset_db, Asset, Standing},
         annotations::{
-            self as adb, Annotation, Attempts, Binding, Capture, CursorScope, Filter, Intake,
-            NewAnnotation, NoTasks, Owner, Reassign, Removal, RequestKey, Status, Transition,
+            self as adb, Annotation, Attempts, Binding, Capture, ClaimCheck, CursorScope, Edit,
+            Filter, Intake, NewAnnotation, NoTasks, Owner, Reassign, Release, Removal, RequestKey,
+            Status, Transition,
         },
     },
 };
@@ -66,6 +73,9 @@ use crate::{
 pub const CREATE: &str = "annotation:create";
 pub const LIST: &str = "annotation:list";
 pub const CLAIM: &str = "annotation:claim";
+pub const COMPLETE: &str = "annotation:complete";
+pub const RELEASE: &str = "annotation:release";
+pub const UPDATE: &str = "annotation:update";
 pub const REASSIGN: &str = "annotation:reassign";
 pub const DELETE: &str = "annotation:delete";
 pub const SCREENSHOT_UPLOAD: &str = "annotation:screenshot:upload";
@@ -81,6 +91,12 @@ pub fn routes(route: &mut super::Api<'_>) {
     route.http_only(LIST);
     route.post(CLAIM, "/annotations/{annotation}/claim", claim);
     route.http_only(CLAIM);
+    route.post(COMPLETE, "/annotations/{annotation}/complete", complete);
+    route.http_only(COMPLETE);
+    route.post(RELEASE, "/annotations/{annotation}/release", release);
+    route.http_only(RELEASE);
+    route.patch(UPDATE, "/annotations/{annotation}", update);
+    route.http_only(UPDATE);
     route.post(REASSIGN, "/annotations/{annotation}/reassign", reassign);
     route.http_only(REASSIGN);
     route.delete(DELETE, "/annotations/{annotation}", delete);
@@ -796,10 +812,264 @@ async fn claim(
                 format!("Another thread holds the claim on annotation {raw}."),
             )),
             Transition::Archived => Err(task_archived()),
+            Transition::Invalid => Err(ApiError::validation("body", OBJECT_RULE)),
         }
     })
     .await?;
     Ok(data(claimed))
+}
+
+/// The longest summary accepted, in bytes.
+const SUMMARY_MAX: usize = 10_000;
+const SUMMARY_RULE: &str = "summary must be a string of at most 10000 bytes when sent";
+const QUESTION_RULE: &str = "question must be a boolean when sent";
+const QUESTION_SUMMARY_RULE: &str = "a question needs the question as a non-blank summary";
+
+/// The claim check a completion or release names: `claimant_thread_id` must hold the claim when sent; left out, the
+/// owner thread ends whichever claim its annotation holds.
+fn claim_check(
+    body: &Map<String, Value>,
+    errors: &mut Vec<(&'static str, &'static str)>,
+) -> Option<String> {
+    match body.get("claimant_thread_id") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let claimant = value.as_str().filter(|v| valid_id(v)).map(str::to_owned);
+            if claimant.is_none() {
+                errors.push(("claimant_thread_id", ID_RULE));
+            }
+            claimant
+        }
+    }
+}
+
+fn summary(
+    body: &Map<String, Value>,
+    errors: &mut Vec<(&'static str, &'static str)>,
+) -> Option<String> {
+    match body.get("summary") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) if text.len() <= SUMMARY_MAX => Some(text.clone()),
+        Some(_) => {
+            errors.push(("summary", SUMMARY_RULE));
+            None
+        }
+    }
+}
+
+/// A completion or release as the API answers it: the annotation, or the refusal.
+async fn transitioned(raw: &str, transition: Transition, wanted: &str) -> ApiResult<Value> {
+    match transition {
+        Transition::Done(a) => shown(&a).await,
+        Transition::Invalid => Err(ApiError::validation("summary", QUESTION_SUMMARY_RULE)),
+        Transition::NotFound => Err(not_found(raw)),
+        Transition::Conflict(status) => Err(ApiError::conflict(
+            "annotation.not_claimed",
+            format!(
+                "Annotation {raw} is {}; only an in_progress annotation is {wanted}.",
+                status.as_str()
+            ),
+        )
+        .with_details(json!({"status": status}))),
+        Transition::NotHolder => Err(ApiError::conflict(
+            "annotation.claimed",
+            format!("Another thread holds the claim on annotation {raw}."),
+        )),
+        Transition::Archived => Err(task_archived()),
+    }
+}
+
+const COMPLETE_FIELDS: &[&str] = &[
+    "environment_id",
+    "thread_id",
+    "claimant_thread_id",
+    "summary",
+];
+
+async fn complete(
+    state: Inject<AppState>,
+    Extension(caller): Extension<Caller>,
+    Path(raw): Path<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> ApiResult {
+    let body = object(body)?;
+    let mut errors = Vec::new();
+    if body
+        .keys()
+        .any(|key| !COMPLETE_FIELDS.contains(&key.as_str()))
+    {
+        errors.push((
+            "body",
+            "only environment_id, thread_id, claimant_thread_id and summary may be sent",
+        ));
+    }
+    let owner = owner_fields(&body, &mut errors);
+    let claimant = claim_check(&body, &mut errors);
+    let summary = summary(&body, &mut errors);
+    let owner = match owner {
+        Some(owner) if errors.is_empty() => owner,
+        _ => return Err(ApiError::validation_errors(errors)),
+    };
+    let id = annotation_id(&raw)?;
+    let check = claimant
+        .as_deref()
+        .map_or(ClaimCheck::Any, ClaimCheck::HeldBy);
+    let completed = super::transaction(async || {
+        require_environment(&caller, &owner.environment_id).await?;
+        let attempts = TaskAttempts::current().await?;
+        owned(&state, &caller, &raw, id, &owner, &attempts).await?;
+        let done =
+            adb::complete(id, &owner, check, summary.as_deref(), &attempts, Utc::now()).await?;
+        transitioned(&raw, done, "completed").await
+    })
+    .await?;
+    Ok(data(completed))
+}
+
+const RELEASE_FIELDS: &[&str] = &[
+    "environment_id",
+    "thread_id",
+    "claimant_thread_id",
+    "summary",
+    "question",
+];
+
+async fn release(
+    state: Inject<AppState>,
+    Extension(caller): Extension<Caller>,
+    Path(raw): Path<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> ApiResult {
+    let body = object(body)?;
+    let mut errors = Vec::new();
+    if body
+        .keys()
+        .any(|key| !RELEASE_FIELDS.contains(&key.as_str()))
+    {
+        errors.push((
+            "body",
+            "only environment_id, thread_id, claimant_thread_id, summary and question may be sent",
+        ));
+    }
+    let owner = owner_fields(&body, &mut errors);
+    let claimant = claim_check(&body, &mut errors);
+    let summary = summary(&body, &mut errors);
+    let question = match body.get("question") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(question)) => *question,
+        Some(_) => {
+            errors.push(("question", QUESTION_RULE));
+            false
+        }
+    };
+    if question && summary.as_deref().is_none_or(|text| text.trim().is_empty()) {
+        errors.push(("summary", QUESTION_SUMMARY_RULE));
+    }
+    let owner = match owner {
+        Some(owner) if errors.is_empty() => owner,
+        _ => return Err(ApiError::validation_errors(errors)),
+    };
+    let id = annotation_id(&raw)?;
+    let check = claimant
+        .as_deref()
+        .map_or(ClaimCheck::Any, ClaimCheck::HeldBy);
+    let released = super::transaction(async || {
+        require_environment(&caller, &owner.environment_id).await?;
+        let attempts = TaskAttempts::current().await?;
+        owned(&state, &caller, &raw, id, &owner, &attempts).await?;
+        let release = Release {
+            summary: summary.as_deref(),
+            question,
+        };
+        let released = adb::release(id, &owner, check, release, &attempts, Utc::now()).await?;
+        transitioned(&raw, released, "released").await
+    })
+    .await?;
+    Ok(data(released))
+}
+
+const UPDATE_FIELDS: &[&str] = &[
+    "environment_id",
+    "thread_id",
+    "expected_revision",
+    "comment",
+];
+const UPDATE_COMMENT_RULE: &str =
+    "comment must be a non-blank string of at most 10000 bytes once trimmed";
+
+async fn update(
+    state: Inject<AppState>,
+    Extension(caller): Extension<Caller>,
+    Path(raw): Path<String>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> ApiResult {
+    let body = object(body)?;
+    let mut errors = Vec::new();
+    if body
+        .keys()
+        .any(|key| !UPDATE_FIELDS.contains(&key.as_str()))
+    {
+        errors.push((
+            "body",
+            "only environment_id, thread_id, expected_revision and comment may be sent",
+        ));
+    }
+    let owner = owner_fields(&body, &mut errors);
+    let expected = body
+        .get("expected_revision")
+        .and_then(Value::as_i64)
+        .filter(|revision| *revision > 0);
+    if expected.is_none() {
+        errors.push((
+            "expected_revision",
+            "expected_revision must be a positive integer",
+        ));
+    }
+    let comment = body
+        .get("comment")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty() && text.len() <= COMMENT_MAX)
+        .map(str::to_owned);
+    if comment.is_none() {
+        errors.push(("comment", UPDATE_COMMENT_RULE));
+    }
+    let (owner, expected, comment) = match (owner, expected, comment) {
+        (Some(owner), Some(expected), Some(comment)) if errors.is_empty() => {
+            (owner, expected, comment)
+        }
+        _ => return Err(ApiError::validation_errors(errors)),
+    };
+    let id = annotation_id(&raw)?;
+    let edited = super::transaction(async || {
+        require_environment(&caller, &owner.environment_id).await?;
+        let attempts = TaskAttempts::current().await?;
+        owned(&state, &caller, &raw, id, &owner, &attempts).await?;
+        match adb::edit_comment(id, &owner, expected, &comment, &attempts, Utc::now()).await? {
+            Edit::Edited(a) => shown(&a).await,
+            Edit::NotFound => Err(not_found(&raw)),
+            Edit::Stale(a) => {
+                let current = shown(&a).await?;
+                Err(ApiError::conflict(
+                    "annotation.revision_conflict",
+                    format!("Annotation {raw} changed since revision {expected}."),
+                )
+                .with_details(json!({"current_revision": a.revision, "annotation": current})))
+            }
+            Edit::Finished(a) => {
+                let current = shown(&a).await?;
+                Err(ApiError::conflict(
+                    "annotation.done",
+                    format!("Annotation {raw} is done; its comment no longer changes."),
+                )
+                .with_details(json!({"current_revision": a.revision, "annotation": current})))
+            }
+            Edit::Blank => Err(ApiError::validation("comment", UPDATE_COMMENT_RULE)),
+            Edit::Archived => Err(task_archived()),
+        }
+    })
+    .await?;
+    Ok(data(edited))
 }
 
 const REASSIGN_FIELDS: &[&str] = &[

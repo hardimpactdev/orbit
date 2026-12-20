@@ -268,6 +268,9 @@ HTTP commands and MCP tool calls share the same Activity input rules. Each comma
 | [`annotation:create`](/api/annotations/create) | `POST /api/v1/annotations` | Accept a capture as a numbered Hub annotation for one thread, with its destination resolved by the Gateway. HTTP only. |
 | [`annotation:list`](/api/annotations/list) | `GET /api/v1/annotations` | List one thread's Hub annotations. HTTP only. |
 | [`annotation:claim`](/api/annotations/claim) | `POST /api/v1/annotations/{annotation}/claim` | Claim a todo Hub annotation for a thread. HTTP only. |
+| [`annotation:complete`](/api/annotations/complete) | `POST /api/v1/annotations/{annotation}/complete` | Complete a claimed Hub annotation with an optional summary. HTTP only. |
+| [`annotation:release`](/api/annotations/release) | `POST /api/v1/annotations/{annotation}/release` | Release a claimed Hub annotation back to todo, with an optional summary or question. HTTP only. |
+| [`annotation:update`](/api/annotations/update) | `PATCH /api/v1/annotations/{annotation}` | Edit a Hub annotation's comment at an expected revision. HTTP only. |
 | [`annotation:reassign`](/api/annotations/reassign) | `POST /api/v1/annotations/{annotation}/reassign` | Move a Hub annotation to another owner thread at an expected revision. HTTP only. |
 | [`annotation:delete`](/api/annotations/delete) | `DELETE /api/v1/annotations/{annotation}` | Remove a Hub annotation and keep its tombstone. HTTP only. |
 | [`annotation:screenshot:upload`](/api/annotations/screenshot-upload) | `PUT /api/v1/annotations/{annotation}/screenshot` | Stream a Hub annotation's one screenshot, at most 8 MiB of PNG, JPEG or WebP. HTTP only. |

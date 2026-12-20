@@ -421,8 +421,8 @@ class RealTree(unittest.TestCase):
         self.assertEqual([p for p in problems if not p.startswith("caller")], [])
         c = inventory["counts"]
         self.assertEqual((c["documented"], c["paths"], c["extension"], c["defined_in_rust"], c["historical"]),
-                         (347, 258, 86, 6, 46))
-        self.assertEqual(c["swamp_exercised"], 347)
+                         (350, 260, 86, 6, 46))
+        self.assertEqual(c["swamp_exercised"], 350)
         gaps = sorted(h["id"] for h in inventory["historical"] if h["gap"])
         # 2D-7 removed Station's thread title upload, the last caller of an unserved id.
         self.assertEqual(gaps, [])
@@ -465,6 +465,10 @@ class RealTree(unittest.TestCase):
         for served in ("annotation-create", "annotation-list", "annotation-claim", "annotation-reassign",
                        "annotation-delete"):
             self.assertEqual(ops[served]["use"]["in_tree"], "none", served)
+        # 8D-1a Pt2b: annotation complete, release and comment edit have no in-tree client until Station (8D-1a Pt2c)
+        # routes to them.
+        for served in ("annotation-complete", "annotation-release", "annotation-update"):
+            self.assertEqual(ops[served]["use"]["in_tree"], "none", served)
         # 8B-2b: the annotation screenshot upload and download have no in-tree client until Station (8D-1a) calls them.
         for served in ("annotation-screenshot-upload", "annotation-screenshot-download"):
             self.assertEqual(ops[served]["use"]["in_tree"], "none", served)
@@ -476,7 +480,7 @@ class RealTree(unittest.TestCase):
         # task:cancel, task:wake, task:request-changes and task:archive.
         self.assertEqual(ops["task-brief-review"]["use"]["in_tree"], "none")
         self.assertEqual(ops["task-create"]["use"]["in_tree"], "shipped")
-        self.assertEqual(k["no_in_tree_client_ids"], 287)
+        self.assertEqual(k["no_in_tree_client_ids"], 290)
         # Every served id without an in-tree client is still reachable outside the tree, and says so.
         for o in ops.values():
             if o["use"]["in_tree"] == "none":

@@ -1,12 +1,16 @@
 # Swamp proof cases for canonical Hub annotations.
-# POST/GET /api/v1/annotations, POST /api/v1/annotations/{annotation}/claim and /reassign, and
-# DELETE /api/v1/annotations/{annotation}: one owner thread's numbered annotations, with the destination resolved again
-# by the resolve-target rules at intake, two-level idempotency, an atomic claim, a revision-fenced reassignment and
-# tombstoned removal. Records only: no Operation starts.
+# POST/GET /api/v1/annotations, POST /api/v1/annotations/{annotation}/claim, /complete, /release and /reassign, and
+# PATCH and DELETE /api/v1/annotations/{annotation}: one owner thread's numbered annotations, with the destination
+# resolved again by the resolve-target rules at intake, two-level idempotency, an atomic claim, an idempotent
+# completion, a release with Station's summary and question semantics, a revision-fenced comment edit and
+# reassignment, and tombstoned removal. Records only: no Operation starts.
 command: annotation:create
 commands:
   - annotation:list
   - annotation:claim
+  - annotation:complete
+  - annotation:release
+  - annotation:update
   - annotation:reassign
   - annotation:delete
 chart: annotations/annotation
@@ -65,6 +69,31 @@ cases:
           method: POST
           path: annotations/1/claim
           body: {environment_id: nonexistent-env-proof, thread_id: thread-proof}
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: POST
+          path: annotations/1/complete
+          body: {environment_id: nonexistent-env-proof, thread_id: thread-proof}
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: POST
+          path: annotations/1/release
+          body: {environment_id: nonexistent-env-proof, thread_id: thread-proof}
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: POST
+          path: annotations/1/release
+          body: {environment_id: nonexistent-env-proof, thread_id: thread-proof, question: true}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: annotations/1
+          body: {environment_id: nonexistent-env-proof, thread_id: thread-proof, expected_revision: 1, comment: "  "}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: annotations/1
+          body: {environment_id: nonexistent-env-proof, thread_id: thread-proof, expected_revision: 1, comment: Edit}
           expect: {status: 404, code: not_found, request: none}
       - api:
           method: POST
@@ -330,6 +359,229 @@ cases:
           expect: [{path: count, equals: 1}]
       - unchanged: {since: act, what: [operations]}
 
+  - id: complete-release-and-edit-per-thread
+    batch: no-grant
+    covers: [main, replay, conflict, sibling-isolation, claim, release, complete, edit, stale, refresh, no-operation]
+    timeout: 900
+    summary: >-
+      With a direct grant, a claimed annotation is released as a question with its text kept as summary, a todo
+      release replays, a claim clears the question, another claimant cannot finish it, the holder completes it with a
+      trimmed summary and a retry answers it unchanged; a done annotation is not released. A comment edit is trimmed
+      and revision-fenced: a blank comment is refused, a stale revision answers the annotation as it is now, a sibling
+      thread learns nothing and a done annotation keeps its comment. A cursor read answers each change. Nothing starts.
+    setup:
+      - project_fixture: {as: proj}
+      - instance_fixture: {as: inst, project: "${proj.slug}"}
+      - api:
+          method: GET
+          path: "instances/${inst.id}"
+          expect:
+            status: 200
+            json:
+              - {path: data.conn.environment_id, type: string, min_len: 1}
+          save: {data.conn.environment_id: env_id}
+      - api:
+          method: PATCH
+          path: "projects/${proj.slug}"
+          body: {external_domains: [proof-annotation-complete.example.com]}
+          expect: {status: 200}
+      - api:
+          method: PUT
+          path: nodes/app-dev/access/app-prod
+          expect: {status: 200}
+    act:
+      - api:
+          method: POST
+          path: annotations
+          as: app-prod
+          body:
+            environment_id: "${env_id}"
+            thread_id: thread-complete
+            capture: {environment_id: "${env_id}", capture_id: cap-complete-1, comment: Proof}
+            target: {surface: chrome, origin: "https://proof-annotation-complete.example.com"}
+          save: {data.id: annotation_id}
+          expect: {status: 201, request: none}
+      - api:
+          method: PATCH
+          path: "annotations/${annotation_id}"
+          as: app-prod
+          body: {environment_id: "${env_id}", thread_id: thread-complete, expected_revision: 1, comment: "  Edited proof  "}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.comment, equals: Edited proof}
+              - {path: data.revision, equals: 2}
+      - api:
+          method: PATCH
+          path: "annotations/${annotation_id}"
+          as: app-prod
+          body: {environment_id: "${env_id}", thread_id: thread-complete, expected_revision: 2, comment: " \t "}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PATCH
+          path: "annotations/${annotation_id}"
+          as: app-prod
+          body: {environment_id: "${env_id}", thread_id: thread-complete, expected_revision: 1, comment: Stale}
+          expect:
+            status: 409
+            code: annotation.revision_conflict
+            request: none
+            json:
+              - {path: error.details.current_revision, equals: 2}
+              - {path: error.details.annotation.comment, equals: Edited proof}
+      - api:
+          method: PATCH
+          path: "annotations/${annotation_id}"
+          as: app-prod
+          body: {environment_id: "${env_id}", thread_id: thread-complete-sibling, expected_revision: 2, comment: Mine}
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: GET
+          path: annotations
+          query: {environment_id: "${env_id}", thread_id: thread-complete}
+          as: app-prod
+          save: {meta.cursor: cursor_start}
+          expect: {status: 200, request: none, json: [{path: data, len: 1}]}
+      - api:
+          method: POST
+          path: "annotations/${annotation_id}/claim"
+          as: app-prod
+          body: {environment_id: "${env_id}", thread_id: thread-complete, claimant_thread_id: agent-complete}
+          expect: {status: 200, request: none, json: [{path: data.revision, equals: 3}]}
+      - api:
+          method: POST
+          path: "annotations/${annotation_id}/release"
+          as: app-prod
+          body:
+            environment_id: "${env_id}"
+            thread_id: thread-complete
+            claimant_thread_id: agent-complete
+            summary: "  Which button?  "
+            question: true
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.status, equals: todo}
+              - {path: data.summary, equals: "Which button?"}
+              - {path: data.question, equals: true}
+              - {path: data.claim, equals: null}
+              - {path: data.revision, equals: 4}
+      - api:
+          method: POST
+          path: "annotations/${annotation_id}/release"
+          as: app-prod
+          body: {environment_id: "${env_id}", thread_id: thread-complete}
+          expect: {status: 200, request: none, json: [{path: data.revision, equals: 4}]}
+      - api:
+          method: POST
+          path: "annotations/${annotation_id}/complete"
+          as: app-prod
+          body: {environment_id: "${env_id}", thread_id: thread-complete}
+          expect:
+            status: 409
+            code: annotation.not_claimed
+            request: none
+            json:
+              - {path: error.details.status, equals: todo}
+      - api:
+          method: GET
+          path: annotations
+          query: {environment_id: "${env_id}", thread_id: thread-complete, cursor: "${cursor_start}"}
+          as: app-prod
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: meta.mode, equals: changes}
+              - {path: data, len: 1}
+              - {path: data.0.question, equals: true}
+      - api:
+          method: POST
+          path: "annotations/${annotation_id}/claim"
+          as: app-prod
+          body: {environment_id: "${env_id}", thread_id: thread-complete, claimant_thread_id: agent-complete}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.question, equals: false}
+              - {path: data.summary, equals: null}
+      - api:
+          method: POST
+          path: "annotations/${annotation_id}/complete"
+          as: app-prod
+          body: {environment_id: "${env_id}", thread_id: thread-complete, claimant_thread_id: agent-other}
+          expect: {status: 409, code: annotation.claimed, request: none}
+      - api:
+          method: POST
+          path: "annotations/${annotation_id}/complete"
+          as: app-prod
+          body: {environment_id: "${env_id}", thread_id: thread-complete-sibling, claimant_thread_id: agent-complete}
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: POST
+          path: "annotations/${annotation_id}/complete"
+          as: app-prod
+          body: {environment_id: "${env_id}", thread_id: thread-complete, claimant_thread_id: agent-complete, summary: " Fixed "}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.status, equals: done}
+              - {path: data.summary, equals: Fixed}
+              - {path: data.claim, equals: null}
+              - {path: data.revision, equals: 6}
+      - api:
+          method: POST
+          path: "annotations/${annotation_id}/complete"
+          as: app-prod
+          body: {environment_id: "${env_id}", thread_id: thread-complete, summary: Other}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.summary, equals: Fixed}
+              - {path: data.revision, equals: 6}
+      - api:
+          method: POST
+          path: "annotations/${annotation_id}/release"
+          as: app-prod
+          body: {environment_id: "${env_id}", thread_id: thread-complete}
+          expect:
+            status: 409
+            code: annotation.not_claimed
+            request: none
+            json:
+              - {path: error.details.status, equals: done}
+      - api:
+          method: PATCH
+          path: "annotations/${annotation_id}"
+          as: app-prod
+          body: {environment_id: "${env_id}", thread_id: thread-complete, expected_revision: 6, comment: Too late}
+          expect:
+            status: 409
+            code: annotation.done
+            request: none
+            json:
+              - {path: error.details.annotation.comment, equals: Edited proof}
+      - api:
+          method: DELETE
+          path: nodes/app-dev/access/app-prod
+          expect: {status: 200, json: [{path: data.already_absent, equals: false}]}
+    expect:
+      - api:
+          method: POST
+          path: "annotations/${annotation_id}/complete"
+          as: app-prod
+          body: {environment_id: "${env_id}", thread_id: thread-complete}
+          expect: {status: 403, code: node_access.required, request: none}
+      - sqlite_facts:
+          query: "SELECT seq FROM annotation_changes WHERE annotation_id = ${annotation_id}"
+          expect: [{path: count, equals: 6}]
+      - unchanged: {since: act, what: [operations]}
+
   - id: cursor-refresh-follows-changes-reassignment-removal-and-reach
     batch: no-grant
     covers: [main, refresh, reassign, tombstone, sibling-isolation, full-refresh, refused, no-operation]
@@ -532,7 +784,8 @@ cases:
     summary: >-
       Once task:archive ends a parent task, the annotation bound to its subtask keeps its comment and number with its
       raw capture context emptied, and every write that names the archived task or subtask answers 409
-      annotations.task_archived: a new intake bound to either, a claim, a reassignment out of the subtask and a
+      annotations.task_archived: a new intake bound to either, a claim, a completion, a release, a comment edit, a
+      reassignment out of the subtask and a
       reassignment of an unbound annotation into it. The unbound annotation keeps its capture context and stays where
       it was.
     setup:
@@ -627,6 +880,24 @@ cases:
           path: "annotations/${bound_id}/claim"
           as: app-prod
           body: {environment_id: "${env_id}", thread_id: thread-archive}
+          expect: {status: 409, code: annotations.task_archived, request: none}
+      - api:
+          method: POST
+          path: "annotations/${bound_id}/complete"
+          as: app-prod
+          body: {environment_id: "${env_id}", thread_id: thread-archive}
+          expect: {status: 409, code: annotations.task_archived, request: none}
+      - api:
+          method: POST
+          path: "annotations/${bound_id}/release"
+          as: app-prod
+          body: {environment_id: "${env_id}", thread_id: thread-archive}
+          expect: {status: 409, code: annotations.task_archived, request: none}
+      - api:
+          method: PATCH
+          path: "annotations/${bound_id}"
+          as: app-prod
+          body: {environment_id: "${env_id}", thread_id: thread-archive, expected_revision: 2, comment: Late}
           expect: {status: 409, code: annotations.task_archived, request: none}
       - api:
           method: POST

@@ -737,8 +737,8 @@ async fn annotation_invalidations(s: &crate::api::tests::TestState, secrets: &[&
 #[laravel::test(app = crate::app::testing)]
 async fn realtime_annotation_changes_send_one_opaque_invalidation_after_commit(app: Application) {
     use db::annotations::{
-        Binding, Capture, NewAnnotation, NoTasks, Owner, Removal, Status, Transition, change_log,
-        claim, complete, intake, reassign, release, remove,
+        Binding, Capture, ClaimCheck, NewAnnotation, NoTasks, Owner, Release, Removal, Status,
+        Transition, change_log, claim, complete, intake, reassign, release, remove,
     };
 
     let s = state(&app).await;
@@ -813,13 +813,22 @@ async fn realtime_annotation_changes_send_one_opaque_invalidation_after_commit(a
     claim(id, &a, "agent-1", &NoTasks, now).await.unwrap();
     assert_eq!(annotation_invalidations(&s, &secrets).await, 0);
     assert!(matches!(
-        release(id, &a, "agent-1", &NoTasks, now).await.unwrap(),
+        release(
+            id,
+            &a,
+            ClaimCheck::HeldBy("agent-1"),
+            Release::default(),
+            &NoTasks,
+            now
+        )
+        .await
+        .unwrap(),
         Transition::Done(_)
     ));
     assert_eq!(annotation_invalidations(&s, &secrets).await, 1);
     claim(id, &a, "agent-1", &NoTasks, now).await.unwrap();
     assert_eq!(annotation_invalidations(&s, &secrets).await, 1);
-    let done = match complete(id, &a, "agent-1", None, &NoTasks, now)
+    let done = match complete(id, &a, ClaimCheck::HeldBy("agent-1"), None, &NoTasks, now)
         .await
         .unwrap()
     {

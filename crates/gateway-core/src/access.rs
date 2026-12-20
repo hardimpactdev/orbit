@@ -615,12 +615,17 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
         "annotations" if matches!(*method, Method::GET | Method::HEAD | Method::POST) => {
             Scope::Collection
         }
-        "annotations/{annotation}/claim" | "annotations/{annotation}/reassign"
+        "annotations/{annotation}/claim"
+        | "annotations/{annotation}/reassign"
+        | "annotations/{annotation}/complete"
+        | "annotations/{annotation}/release"
             if *method == Method::POST =>
         {
             Scope::Collection
         }
-        "annotations/{annotation}" if *method == Method::DELETE => Scope::Collection,
+        "annotations/{annotation}" if matches!(*method, Method::DELETE | Method::PATCH) => {
+            Scope::Collection
+        }
         "annotations/{annotation}/screenshot"
             if matches!(*method, Method::GET | Method::HEAD | Method::PUT) =>
         {

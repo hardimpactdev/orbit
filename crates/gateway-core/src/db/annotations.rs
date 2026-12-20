@@ -546,6 +546,8 @@ pub enum Transition {
     NotHolder,
     /// The annotation is bound to an archived Task.
     Archived,
+    /// A question release without its text.
+    Invalid,
 }
 
 /// Why a visible annotation refused a change: its status, or another claimant.
@@ -611,67 +613,132 @@ pub async fn claim(
     .await
 }
 
-/// Gives `claimant`'s claim on `id` back: `in_progress` to `todo`.
+/// Whose claim a release or completion may end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimCheck<'a> {
+    /// Only this thread's claim: another holder is `NotHolder`.
+    HeldBy(&'a str),
+    /// Whichever claim the annotation holds, as its owner frees a stuck claim.
+    Any,
+}
+
+impl ClaimCheck<'_> {
+    fn holder(self) -> Option<String> {
+        match self {
+            Self::HeldBy(thread) => Some(thread.to_owned()),
+            Self::Any => None,
+        }
+    }
+}
+
+/// Why a visible annotation refused a release or completion that `check` names.
+async fn refused(id: i64, owner: &Owner, check: ClaimCheck<'_>) -> Result<Transition> {
+    match check {
+        ClaimCheck::HeldBy(claimant) => refusal(id, owner, claimant).await,
+        ClaimCheck::Any => {
+            let status: Option<String> = sql(
+                "SELECT status FROM annotations WHERE id = ?1 AND owner_environment_id = ?2 AND owner_thread_id = ?3",
+            )?
+            .bind(id)
+            .bind(&owner.environment_id)
+            .bind(&owner.thread_id)
+            .scalar()
+            .await?;
+            match status {
+                Some(status) => Ok(Transition::Conflict(Status::parse(&status)?)),
+                None => Ok(Transition::NotFound),
+            }
+        }
+    }
+}
+
+/// A trimmed text, or `None` when it is blank.
+fn text(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|v| !v.is_empty())
+}
+
+/// What a release leaves on the annotation: a summary, and whether it is a question to answer before the work goes on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Release<'a> {
+    /// Trimmed; blank is none. Without one the annotation keeps its summary.
+    pub summary: Option<&'a str>,
+    /// Needs a non-blank `summary`: the question itself.
+    pub question: bool,
+}
+
+/// Gives a claim on `id` back: `in_progress` to `todo`, with `release`'s summary (or the one it had) and question flag.
+/// A `todo` annotation answers unchanged; a `done` one is a conflict. A question without its text is refused before
+/// the store is read, as [`Transition::Invalid`].
 pub async fn release(
     id: i64,
     owner: &Owner,
-    claimant: &str,
+    check: ClaimCheck<'_>,
+    release: Release<'_>,
     attempts: &impl Attempts,
     now: DateTime<Utc>,
 ) -> Result<Transition> {
+    let summary = text(release.summary);
+    if release.question && summary.is_none() {
+        return Ok(Transition::Invalid);
+    }
     super::transaction(async |_| {
         if bound_to_archived(id, owner).await? {
             return Ok(Transition::Archived);
         }
         let released = sql(
             "UPDATE annotations SET status = 'todo', claimant_thread_id = NULL, claimed_at = NULL,
+                 completed_at = NULL, summary = COALESCE(?6, summary), question = ?7,
                  revision = revision + 1, updated_at = ?5
              WHERE id = ?1 AND owner_environment_id = ?2 AND owner_thread_id = ?3
-               AND status = 'in_progress' AND claimant_thread_id = ?4",
+               AND status = 'in_progress' AND (?4 IS NULL OR claimant_thread_id = ?4)",
         )?
         .bind(id)
         .bind(&owner.environment_id)
         .bind(&owner.thread_id)
-        .bind(claimant)
+        .bind(check.holder())
         .bind(ts(now))
+        .bind(summary)
+        .bind(i64::from(release.question))
         .update()
         .await?;
-        if released == 0 {
-            return refusal(id, owner, claimant).await;
+        let current = visible(id, owner, attempts).await?;
+        if let (Some(a), true) = (&current, released > 0) {
+            record_change(id, a.project_id, owner, now).await?;
         }
-        let Some(a) = visible(id, owner, attempts).await? else {
-            return Ok(Transition::NotFound);
-        };
-        record_change(id, a.project_id, owner, now).await?;
-        Ok(Transition::Done(Box::new(a)))
+        Ok(match current {
+            None => Transition::NotFound,
+            Some(a) if released > 0 || a.status == Status::Todo => Transition::Done(Box::new(a)),
+            Some(_) => refused(id, owner, check).await?,
+        })
     })
     .await
 }
 
-/// Finishes `claimant`'s claim on `id`: `in_progress` to `done`, with `summary`. A `done` annotation answers
-/// unchanged.
+/// Finishes a claim on `id`: `in_progress` to `done`, with `summary` trimmed (or the one it had). A `done` annotation
+/// answers unchanged; a `todo` one is a conflict.
 pub async fn complete(
     id: i64,
     owner: &Owner,
-    claimant: &str,
+    check: ClaimCheck<'_>,
     summary: Option<&str>,
     attempts: &impl Attempts,
     now: DateTime<Utc>,
 ) -> Result<Transition> {
+    let summary = text(summary);
     super::transaction(async |_| {
         if bound_to_archived(id, owner).await? {
             return Ok(Transition::Archived);
         }
         let completed = sql(
             "UPDATE annotations SET status = 'done', claimant_thread_id = NULL, completed_at = ?5,
-                 summary = ?6, question = 0, revision = revision + 1, updated_at = ?5
+                 summary = COALESCE(?6, summary), question = 0, revision = revision + 1, updated_at = ?5
              WHERE id = ?1 AND owner_environment_id = ?2 AND owner_thread_id = ?3
-               AND status = 'in_progress' AND claimant_thread_id = ?4",
+               AND status = 'in_progress' AND (?4 IS NULL OR claimant_thread_id = ?4)",
         )?
         .bind(id)
         .bind(&owner.environment_id)
         .bind(&owner.thread_id)
-        .bind(claimant)
+        .bind(check.holder())
         .bind(ts(now))
         .bind(summary)
         .update()
@@ -683,7 +750,71 @@ pub async fn complete(
         Ok(match current {
             None => Transition::NotFound,
             Some(a) if completed > 0 || a.status == Status::Done => Transition::Done(Box::new(a)),
-            Some(_) => refusal(id, owner, claimant).await?,
+            Some(_) => refused(id, owner, check).await?,
+        })
+    })
+    .await
+}
+
+/// The answer to a comment edit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Edit {
+    /// The annotation with its new comment and revision.
+    Edited(Box<Annotation>),
+    /// No such annotation, or another thread owns it.
+    NotFound,
+    /// The annotation changed since `expected_revision`; it is answered as the owner sees it now.
+    Stale(Box<Annotation>),
+    /// The annotation is `done`: its comment no longer changes. Answered as the owner sees it now.
+    Finished(Box<Annotation>),
+    /// The comment is blank once trimmed.
+    Blank,
+    /// The annotation is bound to an archived Task.
+    Archived,
+}
+
+/// Replaces `owner`'s comment on `id` with `comment` trimmed, if it is still at `expected_revision` and not `done`.
+/// Its capture, status, claim and number are kept. A blank comment changes nothing.
+pub async fn edit_comment(
+    id: i64,
+    owner: &Owner,
+    expected_revision: i64,
+    comment: &str,
+    attempts: &impl Attempts,
+    now: DateTime<Utc>,
+) -> Result<Edit> {
+    let comment = comment.trim();
+    if comment.is_empty() {
+        return Ok(Edit::Blank);
+    }
+    super::transaction(async |_| {
+        if bound_to_archived(id, owner).await? {
+            return Ok(Edit::Archived);
+        }
+        let edited = sql(
+            "UPDATE annotations SET comment = ?5, revision = revision + 1, updated_at = ?6
+             WHERE id = ?1 AND owner_environment_id = ?2 AND owner_thread_id = ?3 AND revision = ?4
+               AND status <> 'done'",
+        )?
+        .bind(id)
+        .bind(&owner.environment_id)
+        .bind(&owner.thread_id)
+        .bind(expected_revision)
+        .bind(comment)
+        .bind(ts(now))
+        .update()
+        .await?;
+        let Some(a) = visible(id, owner, attempts).await? else {
+            return Ok(Edit::NotFound);
+        };
+        if edited > 0 {
+            record_change(id, a.project_id, owner, now).await?;
+            return Ok(Edit::Edited(Box::new(a)));
+        }
+        Ok(if a.status == Status::Done {
+            Edit::Finished(Box::new(a))
+        } else {
+            Edit::Stale(Box::new(a))
         })
     })
     .await
@@ -1320,15 +1451,29 @@ mod tests {
             Transition::Done(_)
         ));
         assert_eq!(
-            release(a.id, &t1, loser, &NoTasks, Utc::now())
-                .await
-                .unwrap(),
+            release(
+                a.id,
+                &t1,
+                ClaimCheck::HeldBy(loser),
+                Release::default(),
+                &NoTasks,
+                Utc::now()
+            )
+            .await
+            .unwrap(),
             Transition::NotHolder
         );
         assert_eq!(
-            complete(a.id, &t1, loser, None, &NoTasks, Utc::now())
-                .await
-                .unwrap(),
+            complete(
+                a.id,
+                &t1,
+                ClaimCheck::HeldBy(loser),
+                None,
+                &NoTasks,
+                Utc::now()
+            )
+            .await
+            .unwrap(),
             Transition::NotHolder
         );
 
@@ -1347,15 +1492,29 @@ mod tests {
             Transition::NotFound
         );
         assert_eq!(
-            release(a.id, &sibling, &winner, &NoTasks, Utc::now())
-                .await
-                .unwrap(),
+            release(
+                a.id,
+                &sibling,
+                ClaimCheck::HeldBy(&winner),
+                Release::default(),
+                &NoTasks,
+                Utc::now()
+            )
+            .await
+            .unwrap(),
             Transition::NotFound
         );
         assert_eq!(
-            complete(a.id, &sibling, &winner, None, &NoTasks, Utc::now())
-                .await
-                .unwrap(),
+            complete(
+                a.id,
+                &sibling,
+                ClaimCheck::HeldBy(&winner),
+                None,
+                &NoTasks,
+                Utc::now()
+            )
+            .await
+            .unwrap(),
             Transition::NotFound
         );
         assert_eq!(
@@ -1377,11 +1536,16 @@ mod tests {
             Removal::NotFound
         );
 
-        let Transition::Done(done) =
-            complete(a.id, &t1, &winner, Some("Fixed"), &NoTasks, Utc::now())
-                .await
-                .unwrap()
-        else {
+        let Transition::Done(done) = complete(
+            a.id,
+            &t1,
+            ClaimCheck::HeldBy(&winner),
+            Some("Fixed"),
+            &NoTasks,
+            Utc::now(),
+        )
+        .await
+        .unwrap() else {
             panic!("the holder completes");
         };
         assert_eq!(done.status, Status::Done);
@@ -1449,11 +1613,19 @@ mod tests {
         assert_eq!(moved.capture_id, a.capture_id);
         assert_eq!(moved.created_by, a.created_by);
         assert_eq!(moved.revision, claimed.revision + 1);
+        // Releasing a todo annotation answers it unchanged, as Station does.
         assert_eq!(
-            release(a.id, &moved.owner, "worker", &NoTasks, Utc::now())
-                .await
-                .unwrap(),
-            Transition::Conflict(Status::Todo)
+            release(
+                a.id,
+                &moved.owner,
+                ClaimCheck::HeldBy("worker"),
+                Release::default(),
+                &NoTasks,
+                Utc::now()
+            )
+            .await
+            .unwrap(),
+            Transition::Done(Box::new(moved.clone()))
         );
 
         // The new owner's stale revision is answered with the row it can see.
@@ -1685,9 +1857,16 @@ mod tests {
         claim(parent.id, &t1, "w", &NoTasks, Utc::now())
             .await
             .unwrap();
-        complete(parent.id, &t1, "w", Some("Fixed it"), &NoTasks, Utc::now())
-            .await
-            .unwrap();
+        complete(
+            parent.id,
+            &t1,
+            ClaimCheck::HeldBy("w"),
+            Some("Fixed it"),
+            &NoTasks,
+            Utc::now(),
+        )
+        .await
+        .unwrap();
         let before = change_log().await.unwrap().head;
 
         let purge = purge_archived(&[10, 11], Utc::now()).await.unwrap();
@@ -1781,11 +1960,20 @@ mod tests {
                 Transition::Archived
             );
             assert_eq!(
-                release(id, &t1, "w", &NoTasks, Utc::now()).await.unwrap(),
+                release(
+                    id,
+                    &t1,
+                    ClaimCheck::HeldBy("w"),
+                    Release::default(),
+                    &NoTasks,
+                    Utc::now()
+                )
+                .await
+                .unwrap(),
                 Transition::Archived
             );
             assert_eq!(
-                complete(id, &t1, "w", None, &NoTasks, Utc::now())
+                complete(id, &t1, ClaimCheck::HeldBy("w"), None, &NoTasks, Utc::now())
                     .await
                     .unwrap(),
                 Transition::Archived

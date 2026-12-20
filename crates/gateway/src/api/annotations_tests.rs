@@ -1,5 +1,5 @@
-//! `annotation:create`, `annotation:list`, `annotation:claim`, `annotation:reassign` and `annotation:delete` through the
-//! real router: an Instance environment `env-inst` (served by sabre) and a host environment `env-host` (served by nick),
+//! `annotation:create`, `annotation:list`, `annotation:claim`, `annotation:complete`, `annotation:release`,
+//! `annotation:update`, `annotation:reassign` and `annotation:delete` through the real router: an Instance environment `env-inst` (served by sabre) and a host environment `env-host` (served by nick),
 //! with Project `shop` (on sabre) declaring `shop.example.com` and Project `secret` (on shark) declaring
 //! `secret.example.com`. The operator `mac` holds grants to sabre and nick only; `polar` holds none.
 
@@ -87,6 +87,31 @@ async fn claim(app: &Application, id: &Value, body: Value) -> (StatusCode, Value
         MAC,
         Method::POST,
         &format!("/api/v1/annotations/{id}/claim"),
+        None,
+        Some(body),
+    )
+    .await
+}
+
+/// `POST /annotations/{id}/{action}` for `claim`, `complete` or `release`, as `mac`.
+async fn act(app: &Application, id: &Value, action: &str, body: Value) -> (StatusCode, Value) {
+    send(
+        app,
+        MAC,
+        Method::POST,
+        &format!("/api/v1/annotations/{id}/{action}"),
+        None,
+        Some(body),
+    )
+    .await
+}
+
+async fn patch(app: &Application, id: &Value, body: Value) -> (StatusCode, Value) {
+    send(
+        app,
+        MAC,
+        Method::PATCH,
+        &format!("/api/v1/annotations/{id}"),
         None,
         Some(body),
     )
@@ -197,6 +222,24 @@ async fn intake_resolves_its_target_numbers_and_replays_once(app: Application) {
                 "annotation:claim",
                 "POST",
                 "/api/v1/annotations/{annotation}/claim",
+                false
+            ),
+            (
+                "annotation:complete",
+                "POST",
+                "/api/v1/annotations/{annotation}/complete",
+                false
+            ),
+            (
+                "annotation:release",
+                "POST",
+                "/api/v1/annotations/{annotation}/release",
+                false
+            ),
+            (
+                "annotation:update",
+                "PATCH",
+                "/api/v1/annotations/{annotation}",
                 false
             ),
             (
@@ -860,4 +903,435 @@ async fn a_cursor_read_before_lost_project_access_answers_the_whole_list(app: Ap
     let ghost = refresh(&app, t1, held["meta"]["cursor"].as_str().unwrap()).await;
     assert_eq!(ghost["meta"]["full_refresh_required"], true);
     assert_eq!(ids(&ghost), [shop]);
+}
+
+/// The error code of a refused answer, with its status.
+fn refused(answer: &(StatusCode, Value)) -> (StatusCode, &str) {
+    (
+        answer.0,
+        answer.1["error"]["code"].as_str().unwrap_or_default(),
+    )
+}
+
+/// `body` with `fields` set on it.
+fn with(body: &Value, fields: Value) -> Value {
+    let mut body = body.clone();
+    for (key, value) in fields.as_object().unwrap() {
+        body[key] = value.clone();
+    }
+    body
+}
+
+/// The annotation change log's head and the `annotation.invalidated` events queued since the last call.
+async fn changes(state: &crate::api::tests::TestState) -> (i64, usize) {
+    let head = db::annotations::change_log().await.unwrap().head;
+    let mut events = 0;
+    crate::realtime::drain(state, |subject, _| {
+        if subject == "orbit.events.annotation.invalidated" {
+            events += 1;
+        }
+        std::future::ready(true)
+    })
+    .await;
+    (head, events)
+}
+
+/// Completion finishes a claim with its trimmed summary and replays a `done` annotation unchanged; only the named
+/// holder may finish it, and the owner without a claimant ends whichever claim it holds. Release gives the claim back
+/// with Station's summary and question semantics and replays a `todo` annotation unchanged. Each committed change
+/// advances the change log once and queues one `annotation.invalidated`; a replay or refusal does neither.
+#[laravel::test(app = crate::app::testing)]
+async fn completion_and_release_follow_station_semantics(app: Application) {
+    fleet().await;
+    let s = crate::api::tests::state(&app).await;
+    let (_, created) = create(
+        &app,
+        None,
+        capture("t1", "cap-1", "One", "shop.example.com"),
+    )
+    .await;
+    let id = created["data"]["id"].clone();
+    let owner = json!({"environment_id": "env-inst", "thread_id": "t1"});
+    let by = |thread: &str| with(&owner, json!({"claimant_thread_id": thread}));
+    let (status, claimed) = act(&app, &id, "claim", by("agent-1")).await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    let (head, _) = changes(&s).await;
+
+    // A todo annotation cannot be completed; another holder cannot finish or release the claim.
+    let (status, done) = act(&app, &id, "complete", by("agent-2")).await;
+    assert_eq!(
+        refused(&(status, done.clone())),
+        (StatusCode::CONFLICT, "annotation.claimed")
+    );
+    assert!(!done.to_string().contains("agent-1"), "{done}");
+    let answer = act(&app, &id, "release", by("agent-2")).await;
+    assert_eq!(
+        refused(&answer),
+        (StatusCode::CONFLICT, "annotation.claimed")
+    );
+    // A sibling thread learns nothing.
+    for action in ["complete", "release"] {
+        let sibling = json!({"environment_id": "env-inst", "thread_id": "t2", "claimant_thread_id": "agent-1"});
+        let answer = act(&app, &id, action, sibling).await;
+        assert_eq!(
+            refused(&answer),
+            (StatusCode::NOT_FOUND, "not_found"),
+            "{action}"
+        );
+    }
+    // Strict bodies: unknown fields, a non-string summary, a non-boolean question and a question without its text.
+    for (action, body, field) in [
+        ("complete", with(&owner, json!({"question": true})), "body"),
+        ("complete", with(&owner, json!({"summary": 4})), "summary"),
+        (
+            "release",
+            with(&owner, json!({"question": "yes"})),
+            "question",
+        ),
+        (
+            "release",
+            with(&owner, json!({"question": true})),
+            "summary",
+        ),
+        (
+            "release",
+            with(&owner, json!({"question": true, "summary": "  "})),
+            "summary",
+        ),
+    ] {
+        let answer = act(&app, &id, action, body).await;
+        assert_eq!(
+            refused(&answer),
+            (StatusCode::UNPROCESSABLE_ENTITY, "validation.failed"),
+            "{action} {field}"
+        );
+        assert!(answer.1.to_string().contains(field), "{}", answer.1);
+    }
+    assert_eq!(changes(&s).await, (head, 0));
+
+    // A release as a question keeps the question text as summary and goes back to todo.
+    let (status, released) = act(
+        &app,
+        &id,
+        "release",
+        with(
+            &by("agent-1"),
+            json!({"summary": "  Which button?  ", "question": true}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{released}");
+    let r = &released["data"];
+    assert_eq!(
+        (
+            &r["status"],
+            &r["summary"],
+            &r["question"],
+            &r["claim"],
+            &r["revision"]
+        ),
+        (
+            &json!("todo"),
+            &json!("Which button?"),
+            &json!(true),
+            &Value::Null,
+            &json!(3)
+        )
+    );
+    assert_eq!(changes(&s).await, (head + 1, 1));
+    // Releasing a todo annotation replays it unchanged.
+    let (status, again) = act(&app, &id, "release", owner.clone()).await;
+    assert_eq!((status, &again["data"]), (StatusCode::OK, r));
+    // Completing it is refused: nothing holds a claim.
+    let answer = act(&app, &id, "complete", owner.clone()).await;
+    assert_eq!(
+        refused(&answer),
+        (StatusCode::CONFLICT, "annotation.not_claimed")
+    );
+    assert_eq!(answer.1["error"]["details"]["status"], "todo");
+    assert_eq!(changes(&s).await, (head + 1, 0));
+
+    // Claiming a question clears it; a plain release keeps the summary it had.
+    act(&app, &id, "claim", by("agent-1")).await;
+    let (status, released) = act(&app, &id, "release", by("agent-1")).await;
+    assert_eq!(status, StatusCode::OK, "{released}");
+    assert_eq!(
+        (&released["data"]["summary"], &released["data"]["question"]),
+        (&Value::Null, &json!(false))
+    );
+    act(&app, &id, "claim", by("agent-1")).await;
+    let (status, released) = act(
+        &app,
+        &id,
+        "release",
+        with(&by("agent-1"), json!({"summary": "Half done"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{released}");
+    assert_eq!(released["data"]["summary"], "Half done");
+    let (head, _) = changes(&s).await;
+
+    // The owner without a claimant frees a stuck claim; the holder completes with a trimmed summary.
+    act(&app, &id, "claim", by("agent-1")).await;
+    let (status, freed) = act(&app, &id, "release", owner.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{freed}");
+    assert_eq!(
+        (&freed["data"]["status"], &freed["data"]["summary"]),
+        (&json!("todo"), &json!("Half done"))
+    );
+    act(&app, &id, "claim", by("agent-1")).await;
+    let (status, done) = act(
+        &app,
+        &id,
+        "complete",
+        with(&by("agent-1"), json!({"summary": " Fixed the overlap "})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    let d = &done["data"];
+    assert_eq!(
+        (&d["status"], &d["summary"], &d["question"], &d["claim"]),
+        (
+            &json!("done"),
+            &json!("Fixed the overlap"),
+            &json!(false),
+            &Value::Null
+        )
+    );
+    assert!(d["completed_at"].is_string(), "{d}");
+    assert_eq!(changes(&s).await, (head + 4, 4));
+
+    // An idempotent replay answers the done annotation unchanged, whoever finishes it and whatever summary it sends.
+    for body in [
+        by("agent-1"),
+        owner.clone(),
+        with(&by("agent-9"), json!({"summary": "Other"})),
+    ] {
+        let (status, again) = act(&app, &id, "complete", body).await;
+        assert_eq!((status, &again["data"]), (StatusCode::OK, d));
+    }
+    // A done annotation is not released.
+    let answer = act(&app, &id, "release", owner.clone()).await;
+    assert_eq!(
+        refused(&answer),
+        (StatusCode::CONFLICT, "annotation.not_claimed")
+    );
+    assert_eq!(answer.1["error"]["details"]["status"], "done");
+    assert_eq!(changes(&s).await, (head + 4, 0));
+    let (_, listed) = list(&app, MAC, "environment_id=env-inst&thread_id=t1").await;
+    assert_eq!(listed["data"][0], *d);
+}
+
+/// `PATCH` replaces the comment, trimmed, at the expected revision: a blank comment is refused, a stale revision
+/// answers `409` with the annotation as it is now, a done annotation keeps its comment, and another thread's
+/// annotation answers as a missing one. Each edit advances the change log once and queues one invalidation.
+#[laravel::test(app = crate::app::testing)]
+async fn a_comment_edit_is_trimmed_revision_fenced_and_owner_scoped(app: Application) {
+    fleet().await;
+    let s = crate::api::tests::state(&app).await;
+    let (_, created) = create(
+        &app,
+        None,
+        capture("t1", "cap-1", "One", "shop.example.com"),
+    )
+    .await;
+    let a = created["data"].clone();
+    let id = &a["id"];
+    let owner = json!({"environment_id": "env-inst", "thread_id": "t1"});
+    let edit = |revision: i64, comment: &str| {
+        with(
+            &owner,
+            json!({"expected_revision": revision, "comment": comment}),
+        )
+    };
+    let (head, _) = changes(&s).await;
+
+    let (status, edited) = patch(&app, id, edit(1, "  Pay button overlaps the total  ")).await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    let e = &edited["data"];
+    assert_eq!(
+        (&e["comment"], &e["revision"]),
+        (&json!("Pay button overlaps the total"), &json!(2))
+    );
+    for kept in [
+        "id",
+        "number",
+        "status",
+        "capture",
+        "owner",
+        "created_by",
+        "created_at",
+    ] {
+        assert_eq!(e[kept], a[kept], "{kept}");
+    }
+    assert_eq!(changes(&s).await, (head + 1, 1));
+
+    // Blank, whitespace-only, missing and oversized comments, a missing revision and unknown fields are refused.
+    for body in [
+        edit(2, ""),
+        edit(2, " \n\t "),
+        owner.clone(),
+        edit(2, &"x".repeat(10_001)),
+        with(&owner, json!({"comment": "Two"})),
+        with(&edit(2, "Two"), json!({"status": "done"})),
+        with(&edit(2, "Two"), json!({"comment": 7})),
+    ] {
+        let answer = patch(&app, id, body.clone()).await;
+        assert_eq!(
+            refused(&answer),
+            (StatusCode::UNPROCESSABLE_ENTITY, "validation.failed"),
+            "{body}"
+        );
+    }
+
+    // A stale revision answers the annotation as it is now.
+    let answer = patch(&app, id, edit(1, "Stale")).await;
+    assert_eq!(
+        refused(&answer),
+        (StatusCode::CONFLICT, "annotation.revision_conflict")
+    );
+    let details = &answer.1["error"]["details"];
+    assert_eq!(details["current_revision"], 2);
+    assert_eq!(details["annotation"], *e);
+
+    // Another owner, in the same or another environment, learns nothing.
+    for other in [
+        json!({"environment_id": "env-inst", "thread_id": "t2", "expected_revision": 2, "comment": "Mine"}),
+        json!({"environment_id": "env-host", "thread_id": "t1", "expected_revision": 2, "comment": "Mine"}),
+    ] {
+        let answer = patch(&app, id, other).await;
+        assert_eq!(refused(&answer), (StatusCode::NOT_FOUND, "not_found"));
+    }
+    // An unreached environment is refused before the row is read.
+    let answer = send(
+        &app,
+        POLAR,
+        Method::PATCH,
+        &format!("/api/v1/annotations/{id}"),
+        None,
+        Some(edit(2, "Mine")),
+    )
+    .await;
+    assert_eq!(answer.0, StatusCode::FORBIDDEN, "{}", answer.1);
+    assert_eq!(changes(&s).await, (head + 1, 0));
+
+    // An in-progress annotation's comment still changes; a done one's does not.
+    let (_, claimed) = act(&app, id, "claim", owner.clone()).await;
+    let (status, edited) = patch(
+        &app,
+        id,
+        edit(claimed["data"]["revision"].as_i64().unwrap(), "Three"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    assert_eq!(edited["data"]["status"], "in_progress");
+    let (_, done) = act(&app, id, "complete", owner.clone()).await;
+    let revision = done["data"]["revision"].as_i64().unwrap();
+    let (head, _) = changes(&s).await;
+    let answer = patch(&app, id, edit(revision, "Four")).await;
+    assert_eq!(refused(&answer), (StatusCode::CONFLICT, "annotation.done"));
+    assert_eq!(answer.1["error"]["details"]["annotation"], done["data"]);
+    assert_eq!(changes(&s).await, (head, 0));
+}
+
+/// Completion, release and comment edits of an annotation bound to an archived Task answer
+/// `409 annotations.task_archived` and change nothing.
+#[laravel::test(app = crate::app::testing)]
+async fn an_archived_tasks_annotation_takes_no_completion_release_or_edit(app: Application) {
+    fleet().await;
+    let s = crate::api::tests::state(&app).await;
+    let mut body = capture("t1", "cap-1", "One", "shop.example.com");
+    body["task_id"] = json!(70);
+    let (status, created) = create(&app, None, body).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["data"]["id"].clone();
+    let owner = json!({"environment_id": "env-inst", "thread_id": "t1"});
+    let (status, claimed) = act(&app, &id, "claim", owner.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{claimed}");
+    db::sql("INSERT INTO archived_annotation_tasks (task_id, archived_at) VALUES (70, ?1)")
+        .unwrap()
+        .bind(db::ts(Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+    let (head, _) = changes(&s).await;
+
+    for answer in [
+        act(
+            &app,
+            &id,
+            "complete",
+            with(&owner, json!({"summary": "Done"})),
+        )
+        .await,
+        act(&app, &id, "release", owner.clone()).await,
+        patch(
+            &app,
+            &id,
+            with(&owner, json!({"expected_revision": 2, "comment": "Two"})),
+        )
+        .await,
+    ] {
+        assert_eq!(
+            refused(&answer),
+            (StatusCode::CONFLICT, "annotations.task_archived"),
+            "{}",
+            answer.1
+        );
+    }
+    assert_eq!(changes(&s).await, (head, 0));
+    let (_, listed) = list(&app, MAC, "environment_id=env-inst&thread_id=t1").await;
+    assert_eq!(listed["data"][0], claimed["data"]);
+}
+
+/// A cursor read after a completion, a release and an edit answers the changed row as it is now.
+#[laravel::test(app = crate::app::testing)]
+async fn a_cursor_refresh_follows_completion_release_and_edits(app: Application) {
+    fleet().await;
+    let t1 = "environment_id=env-inst&thread_id=t1";
+    let (_, created) = create(
+        &app,
+        None,
+        capture("t1", "cap-1", "One", "shop.example.com"),
+    )
+    .await;
+    let id = created["data"]["id"].clone();
+    let owner = json!({"environment_id": "env-inst", "thread_id": "t1"});
+    act(&app, &id, "claim", owner.clone()).await;
+    let (_, full) = list(&app, MAC, t1).await;
+    let mut cursor = full["meta"]["cursor"].as_str().unwrap().to_owned();
+
+    for (action, expect) in [
+        ("release", "todo"),
+        ("edit", "todo"),
+        ("claim", "in_progress"),
+        ("complete", "done"),
+    ] {
+        let (status, answer) = if action == "edit" {
+            let (_, now) = list(&app, MAC, t1).await;
+            let revision = now["data"][0]["revision"].clone();
+            patch(
+                &app,
+                &id,
+                with(
+                    &owner,
+                    json!({"expected_revision": revision, "comment": "Edited"}),
+                ),
+            )
+            .await
+        } else {
+            act(&app, &id, action, owner.clone()).await
+        };
+        assert_eq!(status, StatusCode::OK, "{action}: {answer}");
+        let page = refresh(&app, t1, &cursor).await;
+        assert_eq!(page["meta"]["mode"], "changes", "{action}");
+        assert_eq!(ids(&page), [id.as_i64().unwrap()], "{action}");
+        assert_eq!(page["data"][0], answer["data"], "{action}");
+        assert_eq!(page["data"][0]["status"], expect, "{action}");
+        cursor = page["meta"]["cursor"].as_str().unwrap().to_owned();
+    }
+    // A replayed completion changes nothing.
+    act(&app, &id, "complete", owner.clone()).await;
+    let idle = refresh(&app, t1, &cursor).await;
+    assert_eq!(idle["data"], json!([]));
 }
