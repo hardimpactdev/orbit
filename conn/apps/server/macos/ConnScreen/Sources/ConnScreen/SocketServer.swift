@@ -338,10 +338,10 @@ final class Connection: @unchecked Sendable {
         liveThreads = 2
         cond.unlock()
         let reader = Thread { [self] in readLoop() }
-        reader.name = "ConnScreen reader #\(id)"
+        reader.name = "Factory Portal reader #\(id)"
         reader.qualityOfService = .userInteractive
         let writer = Thread { [self] in writeLoop() }
-        writer.name = "ConnScreen writer #\(id)"
+        writer.name = "Factory Portal writer #\(id)"
         writer.qualityOfService = .userInteractive
         reader.start()
         writer.start()

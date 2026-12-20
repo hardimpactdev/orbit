@@ -1,6 +1,6 @@
-# ConnScreen
+# Factory Portal
 
-ConnScreen, shown as Agent Station Screen, is the macOS screen helper of Agent Station. It
+Factory Portal (built from the `ConnScreen` Swift package) is the macOS screen helper of Factory. It
 captures the Mac's main display, encodes it as H.264 and serves it on a Unix socket. It also
 injects keyboard and mouse input and reads and writes the clipboard. `conn-server` connects to
 the socket and relays the stream to Commander on `GET /api/screen/ws`.
@@ -23,7 +23,7 @@ strict concurrency cannot check.
 ## Bundle
 
 `tools/macos-app.sh --with-screen` builds the helper and places it at
-`Conn Server.app/Contents/Helpers/ConnScreen.app`. The script copies `Resources/Info.plist`
+`Conn Server.app/Contents/Helpers/Factory Portal.app`. The script copies `Resources/Info.plist`
 into the bundle and replaces `__VERSION__` and `__BUILD__`. The helper needs its own bundle:
 macOS ties Screen Recording and Accessibility grants to its bundle ID,
 `com.nckrtl.conn-screen`.
@@ -34,7 +34,7 @@ macOS ties Screen Recording and Accessibility grants to its bundle ID,
   It sends `hello`, `config` and an `error` with code `screen_capture_denied`.
 - **Accessibility** and **event posting**, to inject input.
 
-`ConnScreen --request-permissions` asks for all three, prints their states and exits. `hello`
+`"Factory Portal.app/Contents/MacOS/ConnScreen" --request-permissions` asks for all three, prints their states and exits. `hello`
 reports them on every connection.
 
 ## Flags
@@ -64,19 +64,21 @@ released. Capture runs only while a connection is open.
 who logs in to the VM's desktop:
 
 ```sh
-conn-server screen install-agent                         # ConnScreen.app inside Conn Server.app
-conn-server screen install-agent /Applications/ConnScreen.app   # or a helper elsewhere
-conn-server screen enable                                # turn the screen view on
+conn-server screen install-agent                                       # Factory Portal.app inside Conn Server.app
+conn-server screen install-agent "/opt/conn-screen/Factory Portal.app" # or a helper elsewhere
+conn-server screen enable                                              # turn the screen view on
 ```
 
 `install-agent` does this, and nothing else:
 
 1. Creates the socket's folder, `~/.conn/run` (or the folder of `socketPath` in
    `~/.conn/screen.json`), with mode 0700.
-2. Fills the template's `__APP_PATH__` (the installed `ConnScreen.app`), `__SOCKET_PATH__`
-   (`~/.conn/run/screen.sock`) and `__LOG_PATH__` (`~/Library/Logs/ConnScreen.log`).
-3. Writes `~/Library/LaunchAgents/com.nckrtl.conn-screen.plist`.
-4. Runs `launchctl bootout` for an older copy, then `launchctl bootstrap gui/$(id -u)`.
+2. Fills the template's `__APP_PATH__` (the installed `Factory Portal.app`), `__SOCKET_PATH__`
+   (`~/.conn/run/screen.sock`) and `__LOG_PATH__` (`~/Library/Logs/factory-portal.log`).
+3. Boots out any older `com.nckrtl.conn-screen` job and removes any leftover LaunchAgent plist
+   that still points at `ConnScreen.app`.
+4. Writes `~/Library/LaunchAgents/com.nckrtl.conn-screen.plist` and loads it with
+   `launchctl bootstrap gui/$(id -u)`.
 
 It does not touch `screen.json`, so the screen view stays off until `conn-server screen
 enable`. A host Mac that never runs these commands has no agent and no screen view. Release

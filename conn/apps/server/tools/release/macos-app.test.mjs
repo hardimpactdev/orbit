@@ -123,7 +123,7 @@ echo "codesign $*" >> ${JSON.stringify(logFile)}
 case "$1" in
   -dv)
     case "$2" in
-      */ConnScreen.app) echo "Identifier=com.nckrtl.conn-screen" >&2 ;;
+      *"/Factory Portal.app") echo "Identifier=com.nckrtl.conn-screen" >&2 ;;
       *) echo "Identifier=com.nckrtl.conn-server" >&2 ;;
     esac
     exit 0
@@ -505,10 +505,10 @@ test("macos-app.sh: preserves normal signed standalone mode (without --commit or
   NodeAssert.match(plist2, /<key>ConnServerCommit<\/key><string>abc1234<\/string>/);
 });
 
-test("macos-app.sh --with-screen: embeds and signs ConnScreen.app before the outer bundle", (t) => {
+test("macos-app.sh --with-screen: embeds and signs Factory Portal.app before the outer bundle", (t) => {
   if (!NodeFS.existsSync(MACOS_APP)) return t.skip("macos-app.sh is outside this sparse checkout");
   const fx = setupFixture(t);
-  // A stand-in ConnScreen package and swift: `--show-bin-path` names the folder a build fills.
+  // A stand-in Factory Portal (ConnScreen) package and swift: `--show-bin-path` names the folder a build fills.
   const pkg = NodePath.join(fx.root, "conn/apps/server/macos/ConnScreen");
   writeFile(NodePath.join(pkg, "Package.swift"), "// swift-tools-version:6.0\n");
   writeFile(
@@ -538,7 +538,7 @@ mkdir -p "$bin" && printf 'helper' > "$bin/ConnScreen" && chmod 755 "$bin/ConnSc
 
   const r = fx.run(["--with-screen"]);
   NodeAssert.equal(r.status, 0, r.stderr);
-  const helper = NodePath.join(r.stdout.trim(), "Contents/Helpers/ConnScreen.app");
+  const helper = NodePath.join(r.stdout.trim(), "Contents/Helpers/Factory Portal.app");
   NodeAssert.equal(NodeFS.readFileSync(NodePath.join(helper, "Contents/MacOS/ConnScreen"), "utf8"), "helper");
   const plist = NodeFS.readFileSync(NodePath.join(helper, "Contents/Info.plist"), "utf8");
   NodeAssert.match(plist, new RegExp(`<key>CFBundleShortVersionString</key><string>${V}</string>`));
@@ -547,6 +547,6 @@ mkdir -p "$bin" && printf 'helper' > "$bin/ConnScreen" && chmod 755 "$bin/ConnSc
   NodeAssert.match(r.log, /^swift build -c release --arch arm64 --package-path .*--scratch-path /m);
   const signs = r.log.split("\n").filter((line) => line.startsWith("codesign --force"));
   NodeAssert.equal(signs.length, 2, "the helper and the outer bundle are signed");
-  NodeAssert.match(signs[0], /ConnScreen\.app$/, "the helper is signed first");
+  NodeAssert.match(signs[0], /Factory Portal\.app$/, "the helper is signed first");
   NodeAssert.match(signs[1], /Conn Server\.app$/, "then the outer bundle");
 });

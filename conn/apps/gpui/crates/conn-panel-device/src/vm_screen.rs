@@ -446,7 +446,7 @@ impl DevicePanel {
                     && config.mode.is_none()
                 {
                     self.vm.note = Some(
-                        "This VM's screen helper cannot resize its display, so it is fitted instead."
+                        "Factory Portal on this VM cannot resize its display, so it is fitted instead."
                             .to_owned(),
                     );
                 }
@@ -1000,7 +1000,7 @@ impl DevicePanel {
                     subtitle.push(if status.socket_present {
                         "Screen ready".to_owned()
                     } else {
-                        "Screen helper not loaded".to_owned()
+                        "Factory Portal not loaded".to_owned()
                     });
                     let entity_open = entity.clone();
                     card = card.child(

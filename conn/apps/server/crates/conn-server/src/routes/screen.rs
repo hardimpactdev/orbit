@@ -1,4 +1,4 @@
-//! The screen view: a Mac's desktop, relayed from `ConnScreen.app` (Agent Station Screen) to
+//! The screen view: a Mac's desktop, relayed from `Factory Portal.app` to
 //! Commander.
 //!
 //! - `GET /api/screen/status`: whether this server can serve it, whether `screen.json` turns
@@ -256,7 +256,7 @@ impl ScreenHub {
                     .map_err(|_| {
                         JoinError::Dial(std::io::Error::new(
                             std::io::ErrorKind::TimedOut,
-                            "the screen helper did not accept",
+                            "Factory Portal did not accept",
                         ))
                     })?
                     .map_err(JoinError::Dial)?;
@@ -272,7 +272,7 @@ impl ScreenHub {
             let Some(stream) = dialed else {
                 return Err(JoinError::Dial(std::io::Error::new(
                     std::io::ErrorKind::NotConnected,
-                    "the screen helper went away",
+                    "Factory Portal went away",
                 )));
             };
             let (to_helper, from_hub) = mpsc::channel(HELPER_QUEUE);
@@ -321,7 +321,7 @@ impl ScreenHub {
         if broken {
             return Err(JoinError::Dial(std::io::Error::new(
                 std::io::ErrorKind::BrokenPipe,
-                "the screen helper is not reading",
+                "Factory Portal is not reading",
             )));
         }
         drop(state);
@@ -414,7 +414,7 @@ impl ScreenHub {
         let message: ScreenServerMessage = match serde_json::from_slice(text) {
             Ok(message) => message,
             Err(error) => {
-                eprintln!("conn-server: screen helper sent an unreadable message: {error}");
+                eprintln!("conn-server: Factory Portal sent an unreadable message: {error}");
                 return;
             }
         };
@@ -525,7 +525,7 @@ impl HubState {
             for client in &link.clients {
                 client
                     .queue
-                    .close(CLOSE_HELPER_GONE, "screen helper stalled");
+                    .close(CLOSE_HELPER_GONE, "Factory Portal stalled");
             }
         }
     }
@@ -566,7 +566,7 @@ impl Link {
         if let Err(mpsc::error::TrySendError::Full(_)) = self.to_helper.try_send(frame)
             && delivery == Delivery::Critical
         {
-            eprintln!("conn-server: screen helper is not reading; hanging up");
+            eprintln!("conn-server: Factory Portal is not reading; hanging up");
             self.broken = true;
         }
     }
@@ -800,7 +800,7 @@ async fn upstream(
             let len = match parse_uds_length(prefix) {
                 Ok(len) => len,
                 Err(error) => {
-                    eprintln!("conn-server: screen helper sent a bad frame: {error}");
+                    eprintln!("conn-server: Factory Portal sent a bad frame: {error}");
                     return;
                 }
             };
@@ -811,7 +811,7 @@ async fn upstream(
             let tag = match split_tagged(&body) {
                 Ok((tag, _)) => tag,
                 Err(error) => {
-                    eprintln!("conn-server: screen helper sent a bad frame: {error}");
+                    eprintln!("conn-server: Factory Portal sent a bad frame: {error}");
                     return;
                 }
             };
@@ -839,7 +839,7 @@ async fn upstream(
         hub.close_link(
             generation,
             CLOSE_HELPER_GONE,
-            "screen helper disconnected",
+            "Factory Portal disconnected",
             false,
         );
         return;
@@ -982,7 +982,7 @@ async fn ws(
             );
         }
         Err(JoinError::Dial(error)) => {
-            eprintln!("conn-server: screen helper unreachable: {error}");
+            eprintln!("conn-server: Factory Portal unreachable: {error}");
             return crate::http::error(
                 StatusCode::BAD_GATEWAY,
                 "ScreenHelperUnavailableError",
