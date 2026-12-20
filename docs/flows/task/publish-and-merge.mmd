@@ -182,7 +182,7 @@ sequenceDiagram
     %%> - who merged it does not matter: Orbit's merge step, GitHub's merge queue or a person
     %%> - its merged head does not have to be the recorded publication: a branch repaired by hand, or a round whose record lagged, still ends the task; nothing is published, and a `publish_failed` flag does not stop the end
     %%> - the end runs as the internal Operation `tasks.complete` and waits for the task lock, so a running publication or fixup step ends first; it holds no lock while a park or a wake runs on the node, and a destroy that park or wake refuses flags `cleanup_failed` and runs again once it ends
-    %%> - a second delivery, or a second source, finds the task completed and changes nothing
+    %%> - while a teardown waits for its safety wake, another merge notification starts no `tasks.complete` Operation. Once the task ends, later deliveries change nothing.
     G->>D: Record merged_at · merge_commit_sha<br/>nothing more is published to the branch
     %%> What it does:
     %%> - the task ends at once when it only waits (`waiting_for_review`)
