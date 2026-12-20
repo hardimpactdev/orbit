@@ -47,7 +47,7 @@ const DARWIN_SIGNING_INPUT: &str =
 /// `linux_digest` and the macOS signing input [`DARWIN_SIGNING_INPUT`]. The promoted manifest is the
 /// only Technician version authority, so a test's selected agent build must be promoted first.
 async fn promote_agent_with(sha: &str, linux_digest: &str) {
-    let active = promoted::Technicians::active().await.ok();
+    let active = promoted::Technicians::active().await.ok().flatten();
     if active.as_ref().is_some_and(|technicians| {
         technicians.linux.built_at == sha && technicians.linux.sha256 == linux_digest
     }) {
@@ -823,15 +823,16 @@ async fn rollout_resolves_each_platform_once_and_pins_its_nodes(app: Application
     );
 }
 
-/// Without a promotion there is no Technician version authority: a selected build is never rolled
-/// out on either platform, and the refusal names the missing promotion.
-#[laravel::test(app = testing)]
-async fn without_a_promotion_no_technician_pin_moves_on_any_platform(app: Application) {
+/// Before the first promotion, an unpromoted Hub rolls out Linux and macOS agents from latest-green.
+#[laravel::test(app = testing_with_darwin_origin)]
+async fn without_a_promotion_technicians_roll_out_from_latest_green(app: Application) {
     record_serving().await;
     let gateway = gateway_state(&app).await;
     change(Change::Enable).await.unwrap();
     node(&gateway, "prod1", &[], true).await;
     mac(&gateway, "mac1", true).await;
+    let agent = gateway.bus.agent().unwrap();
+    agent.hold_kind(action::TOOL_UPDATE);
     let work = tick(
         &gateway,
         || Some(GATEWAY.to_owned()),
@@ -841,8 +842,59 @@ async fn without_a_promotion_no_technician_pin_moves_on_any_platform(app: Applic
                 green: None,
             })
         },
-        async |_| Ok(Some(AGENT.into())),
-        async |_, _| -> ApiResult<ResolvedPin> { panic!("no pin is resolved without a promotion") },
+        async |_| -> crate::github::Result<Option<String>> { Ok(Some(AGENT.into())) },
+        async |sha, platform| Ok(platform_resolved_pin(&sha, platform)),
+    )
+    .await
+    .unwrap();
+    let Work::Fleet(rollout) = work else {
+        panic!("expected Linux fleet rollout without a promotion, got {work:?}");
+    };
+    assert_eq!(rollout.operation.input["nodes"], json!(["prod1"]));
+    let linux_tool = tool("prod1").await;
+    assert_eq!(linux_tool.desired_version.as_deref(), Some(AGENT));
+    assert_eq!(
+        linux_tool.release,
+        Some(platform_pin(AGENT, Platform::LinuxX86_64))
+    );
+    let mac_tool = tool("mac1").await;
+    assert_eq!(mac_tool.desired_version.as_deref(), Some(AGENT));
+    assert_eq!(
+        mac_tool.release,
+        Some(platform_pin(AGENT, Platform::DarwinArm64))
+    );
+    assert_eq!(macos_updates().await.len(), 1);
+}
+
+/// An active promotion that cannot be read fails closed: no Technician pin moves on any platform,
+/// and the refusal surfaces `release_promotion.invalid`.
+#[laravel::test(app = testing)]
+async fn an_unreadable_promotion_blocks_technician_rollout_on_all_platforms(app: Application) {
+    record_serving().await;
+    let gateway = gateway_state(&app).await;
+    change(Change::Enable).await.unwrap();
+    node(&gateway, "prod1", &[], true).await;
+    mac(&gateway, "mac1", true).await;
+    let mut corrupt: Value = serde_json::from_slice(&promoted_tests::promoted_manifest()).unwrap();
+    corrupt["artifacts"]
+        .as_object_mut()
+        .unwrap()
+        .remove(promoted::DNS);
+    promoted_tests::store(&orbit_gateway_projects::github::release::manifest::canonical(&corrupt))
+        .await;
+    let work = tick(
+        &gateway,
+        || Some(GATEWAY.to_owned()),
+        async |_, _| {
+            Ok(Inspection {
+                head: AGENT.into(),
+                green: None,
+            })
+        },
+        async |_| -> crate::github::Result<Option<String>> { Ok(Some(AGENT.into())) },
+        async |_, _| -> ApiResult<ResolvedPin> {
+            panic!("no pin is resolved with a corrupt promotion")
+        },
     )
     .await
     .unwrap();
@@ -864,13 +916,13 @@ async fn without_a_promotion_no_technician_pin_moves_on_any_platform(app: Applic
         Some(promoted::TECHNICIAN_BLOCKED)
     );
     let message = tick.message.unwrap_or_default();
-    assert!(message.contains(promoted::RELEASE_MISSING), "{message}");
+    assert!(message.contains(promoted::RELEASE_INVALID), "{message}");
 }
 
 /// The promoted Technician entries: Linux rebuilt at `SOURCE`, macOS carried from `OLDER`.
 async fn promote() -> promoted::Technicians {
     promoted_tests::store(&promoted_tests::promoted_manifest()).await;
-    promoted::Technicians::active().await.unwrap()
+    promoted::Technicians::active().await.unwrap().unwrap()
 }
 
 /// What a resolver returns for the promoted entries: the Linux archive with the entry digest and the

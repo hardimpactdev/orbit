@@ -2001,8 +2001,8 @@ where
 struct Targets {
     linux: Option<String>,
     darwin: Option<String>,
-    /// The promoted entries of the one snapshot both targets come from; None only when no
-    /// Technician is selected at all, so no Technician pin moves.
+    /// The promoted entries of the one snapshot both targets come from; None before the first
+    /// promotion, when both platforms take the selected (latest green) commit.
     promoted: Option<promoted::Technicians>,
 }
 
@@ -2057,17 +2057,24 @@ impl Blocked {
 }
 
 impl Targets {
-    /// Both Technician targets from one read of the active promotion: Linux takes `agent_sha` (the
-    /// selected promoted entry, or the build it already runs) and macOS takes its own entry's
-    /// `built_at`. A missing or unreadable promotion blocks the rollout before any pin moves.
+    /// Both Technician targets from one read of the active promotion. With a promotion, Linux takes
+    /// `agent_sha` (the selected promoted entry, or the build it already runs) and macOS takes its
+    /// own entry's `built_at`; without one, both take `agent_sha`. An unreadable active promotion
+    /// blocks the rollout before any pin moves.
     async fn read(fleet: &State, agent_sha: Option<&str>) -> std::result::Result<Self, Refusal> {
         let Some(agent_sha) = agent_sha else {
             return Ok(Self::default());
         };
-        // The promoted entries only: a Hub without a readable promotion moves no pin.
         let technicians = promoted::Technicians::active().await.map_err(|message| {
             Refusal::Blocked(Blocked::new(Platform::DarwinArm64, None, message))
         })?;
+        let Some(technicians) = technicians else {
+            return Ok(Self {
+                linux: Some(agent_sha.to_owned()),
+                darwin: Some(agent_sha.to_owned()),
+                promoted: None,
+            });
+        };
         if agent_sha != technicians.linux.built_at
             && Some(agent_sha) != fleet.last_rolled_out_agent_sha.as_deref()
         {

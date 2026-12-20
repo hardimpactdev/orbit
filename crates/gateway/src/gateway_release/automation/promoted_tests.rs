@@ -112,70 +112,58 @@ fn hub_digest(release: &PromotedRelease) -> String {
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn without_a_promotion_every_consumer_fails_closed(_app: Application) {
-    // No promotion: nothing is selected, pinned or delivered, and no other version source exists.
-    let missing = active_release().await.unwrap_err();
-    assert!(missing.starts_with(RELEASE_MISSING), "{missing}");
+async fn without_a_promotion_every_consumer_falls_back_to_latest_green(_app: Application) {
+    // Before the first promotion every product consumer uses its latest-green fallback.
+    assert_eq!(stored_release().await.unwrap(), None);
     for artifact in [HUB, TECHNICIAN_LINUX, DNS, STATION_LINUX] {
-        let error = approved(artifact).await.unwrap_err();
-        assert!(error.starts_with(RELEASE_MISSING), "{artifact}: {error}");
+        assert_eq!(approved(artifact).await.unwrap(), None, "{artifact}");
         let selected = select(
             artifact,
             Some(RUNNING),
             |_| false,
+            async || Ok(Some(NEWER_GREEN.to_owned())),
             async |_, _| panic!("no ancestry check without a promotion"),
         )
-        .await;
-        assert_eq!(
-            selected,
-            Err(github::GitHubError::Unavailable),
-            "{artifact}"
-        );
-        // Nothing running yet (Technician bootstrap) selects nothing either.
-        let first = select(artifact, None, |_| false, async |_, _| panic!("no check")).await;
-        assert_eq!(first, Err(github::GitHubError::Unavailable), "{artifact}");
-        let digest = check_digest(artifact, SOURCE, &"0".repeat(64))
+        .await
+        .unwrap();
+        assert_eq!(selected.as_deref(), Some(NEWER_GREEN), "{artifact}");
+        // Nothing running yet (Technician bootstrap) also uses legacy selection.
+        let first = select(
+            artifact,
+            None,
+            |_| false,
+            async || Ok(Some(NEWER_GREEN.to_owned())),
+            async |_, _| panic!("no check"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.as_deref(), Some(NEWER_GREEN), "{artifact}");
+        // Without a promotion, digest checks pass without requiring a promoted manifest.
+        check_digest(artifact, SOURCE, &"0".repeat(64))
             .await
-            .unwrap_err();
-        assert!(digest.starts_with(RELEASE_MISSING), "{artifact}: {digest}");
+            .unwrap();
     }
-    assert!(
-        Technicians::active()
-            .await
-            .unwrap_err()
-            .starts_with(RELEASE_MISSING)
-    );
-    assert!(
-        linux_station()
-            .await
-            .unwrap_err()
-            .starts_with(RELEASE_MISSING)
-    );
-    assert!(
-        darwin_station()
-            .await
-            .unwrap_err()
-            .starts_with(RELEASE_MISSING)
-    );
-    // The recipe check alone reads the absent promotion as unpromoted: it selects no product build.
-    assert_eq!(stored_release().await.unwrap(), None);
+    assert_eq!(Technicians::active().await.unwrap(), None);
+    assert_eq!(linux_station().await.unwrap(), None);
+    assert_eq!(darwin_station().await.unwrap(), None);
     assert_eq!(converge_recipe().await.unwrap(), RecipeCheck::Unpromoted);
 }
 
 #[laravel::test(app = crate::app::testing)]
 async fn an_active_promotion_overrides_independent_newer_green_builds(_app: Application) {
     store(&promoted_manifest()).await;
-    let release = active_release().await.unwrap();
+    let release = stored_release().await.unwrap().unwrap();
     assert_eq!(release.approved_commit(HUB), Some(SOURCE));
-    assert_eq!(approved(DNS).await.unwrap().built_at, OLDER);
+    assert_eq!(approved(DNS).await.unwrap().unwrap().built_at, OLDER);
     assert!(!hub_digest(&release).is_empty());
 
     for artifact in [HUB, TECHNICIAN_LINUX, STATION_LINUX] {
-        // The approved build, never the newer green one: there is no latest-green source at all.
+        // The approved build, never the newer green one: legacy is never consulted once promoted.
         let selected = select(
             artifact,
             Some(RUNNING),
             |_| false,
+            async || panic!("legacy latest-green must not be consulted when a promotion is active"),
             async |head, base| {
                 assert_eq!((head.as_str(), base.as_str()), (SOURCE, RUNNING));
                 Ok(true)
@@ -190,6 +178,7 @@ async fn an_active_promotion_overrides_independent_newer_green_builds(_app: Appl
         DNS,
         Some(RUNNING),
         |_| false,
+        async || panic!("legacy must not run"),
         async |head, _| {
             assert_eq!(head, OLDER);
             Ok(true)
@@ -204,21 +193,29 @@ async fn an_active_promotion_overrides_independent_newer_green_builds(_app: Appl
         HUB,
         Some(SOURCE),
         |_| false,
+        async || panic!("legacy must not run"),
         async |_, _| panic!("no check"),
     )
     .await
     .unwrap();
     assert_eq!(same, None);
     // Running something the approved build does not advance (newer, or on another line): keep it.
-    let behind = select(HUB, Some(NEWER_GREEN), |_| false, async |_, _| Ok(false))
-        .await
-        .unwrap();
+    let behind = select(
+        HUB,
+        Some(NEWER_GREEN),
+        |_| false,
+        async || panic!("legacy must not run"),
+        async |_, _| Ok(false),
+    )
+    .await
+    .unwrap();
     assert_eq!(behind, None);
     // An approved Gateway release that already failed is not retried.
     let failed = select(
         HUB,
         Some(RUNNING),
         |sha| sha == SOURCE,
+        async || panic!("legacy must not run"),
         async |_, _| Ok(true),
     )
     .await
@@ -229,13 +226,14 @@ async fn an_active_promotion_overrides_independent_newer_green_builds(_app: Appl
         TECHNICIAN_LINUX,
         None,
         |_| false,
+        async || panic!("legacy must not run"),
         async |_, _| panic!("no check"),
     )
     .await
     .unwrap();
     assert_eq!(first.as_deref(), Some(SOURCE));
     // The approved Linux Station entry is exact.
-    let station = linux_station().await.unwrap();
+    let station = linux_station().await.unwrap().unwrap();
     assert_eq!(
         (station.built_at.as_str(), station.sha256.as_str()),
         (
@@ -248,18 +246,18 @@ async fn an_active_promotion_overrides_independent_newer_green_builds(_app: Appl
 #[laravel::test(app = crate::app::testing)]
 async fn pending_entries_are_consumed_as_the_carried_build_never_the_candidate(_app: Application) {
     store(&promoted_manifest()).await;
-    let ios = approved("commander-ios-arm64").await.unwrap();
+    let ios = approved("commander-ios-arm64").await.unwrap().unwrap();
     assert_eq!(ios.origin, Origin::Pending);
     assert_eq!(
         ios.built_at, OLDER,
         "a pending entry is the promoted build, not one of {SOURCE}"
     );
-    let desktop = approved("commander-darwin-arm64").await.unwrap();
+    let desktop = approved("commander-darwin-arm64").await.unwrap().unwrap();
     assert_eq!(
         (desktop.origin, desktop.built_at.as_str()),
         (Origin::Carried, OLDER)
     );
-    assert_eq!(approved(HUB).await.unwrap().origin, Origin::Built);
+    assert_eq!(approved(HUB).await.unwrap().unwrap().origin, Origin::Built);
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -268,17 +266,41 @@ async fn an_unreadable_promotion_fails_closed_without_latest_green(_app: Applica
     let mut value: Value = serde_json::from_slice(&promoted_manifest()).unwrap();
     value["artifacts"].as_object_mut().unwrap().remove(DNS);
     store(&canonical(&value)).await;
-    assert!(active_release().await.is_err());
-    assert!(approved(DNS).await.is_err());
-    assert!(check_digest(HUB, SOURCE, &"0".repeat(64)).await.is_err());
+    let err = stored_release().await.unwrap_err();
+    assert!(err.starts_with(RELEASE_INVALID), "{err}");
+    assert!(
+        approved(DNS)
+            .await
+            .unwrap_err()
+            .starts_with(RELEASE_INVALID)
+    );
+    assert!(
+        check_digest(HUB, SOURCE, &"0".repeat(64))
+            .await
+            .unwrap_err()
+            .starts_with(RELEASE_INVALID)
+    );
     let selected = select(
         DNS,
         Some(RUNNING),
         |_| false,
+        async || {
+            panic!("must never fall back to legacy latest-green when active promotion is corrupt")
+        },
         async |_, _| panic!("no ancestry check"),
     )
-    .await;
-    assert_eq!(selected, Err(github::GitHubError::Unavailable));
+    .await
+    .unwrap_err();
+    match selected {
+        SelectError::Promotion { code, message } => {
+            assert_eq!(code, RELEASE_INVALID);
+            assert!(
+                message.contains("read the active promoted release"),
+                "{message}"
+            );
+        }
+        other => panic!("expected truthful Promotion error, got {other:?}"),
+    }
 }
 
 fn facts() -> SourceFacts {
@@ -438,15 +460,13 @@ async fn the_hub_gateway_release_refuses_a_binary_that_is_not_the_promoted_diges
     _app: Application,
 ) {
     let tampered = "0".repeat(64);
-    // Without a promotion nothing is released: the Hub fails closed, whatever the digest.
-    let missing = crate::gateway_release::check_promoted_gateway(SOURCE, &tampered)
+    // Before the first promotion, digest checks pass without a promoted manifest.
+    crate::gateway_release::check_promoted_gateway(SOURCE, &tampered)
         .await
-        .unwrap_err()
-        .to_string();
-    assert!(missing.contains(RELEASE_MISSING), "{missing}");
+        .unwrap();
 
     store(&promoted_manifest()).await;
-    let release = active_release().await.unwrap();
+    let release = stored_release().await.unwrap().unwrap();
     let promoted = hub_digest(&release);
     crate::gateway_release::check_promoted_gateway(SOURCE, &promoted)
         .await
@@ -471,14 +491,15 @@ async fn the_fleet_linux_technician_pin_refuses_a_digest_that_is_not_the_promote
 ) {
     let origin =
         orbit_gateway_core::release_assets::AssetOrigin::parse("https://gateway.example").unwrap();
-    // Without a promotion no Linux Technician pin is minted.
-    let missing =
+    // Before the first promotion, Linux Technician pins mint without a promoted manifest.
+    let unpromoted =
         crate::gateway_release::agent_assets::promoted_linux_pin(&origin, SOURCE, "0".repeat(64))
             .await
-            .unwrap_err();
-    assert_eq!(missing.code, RELEASE_MISSING);
+            .unwrap();
+    assert_eq!(unpromoted.sha256, "0".repeat(64));
+
     store(&promoted_manifest()).await;
-    let promoted = approved(TECHNICIAN_LINUX).await.unwrap();
+    let promoted = approved(TECHNICIAN_LINUX).await.unwrap().unwrap();
     assert_eq!(promoted.built_at, SOURCE);
 
     let pin = crate::gateway_release::agent_assets::promoted_linux_pin(
@@ -500,18 +521,23 @@ async fn the_fleet_linux_technician_pin_refuses_a_digest_that_is_not_the_promote
     crate::gateway_release::agent_assets::promoted_linux_pin(&origin, OLDER, "0".repeat(64))
         .await
         .unwrap();
+
+    // A corrupt active promotion fails closed with `release_promotion.invalid`.
+    let mut corrupt: Value = serde_json::from_slice(&promoted_manifest()).unwrap();
+    corrupt["artifacts"].as_object_mut().unwrap().remove(DNS);
+    store(&canonical(&corrupt)).await;
+    let invalid =
+        crate::gateway_release::agent_assets::promoted_linux_pin(&origin, SOURCE, "0".repeat(64))
+            .await
+            .unwrap_err();
+    assert_eq!(invalid.code, RELEASE_INVALID);
 }
 
 #[laravel::test(app = crate::app::testing)]
 async fn both_technician_entries_come_from_one_snapshot_at_their_own_commits(_app: Application) {
-    assert!(
-        Technicians::active()
-            .await
-            .unwrap_err()
-            .starts_with(RELEASE_MISSING)
-    );
+    assert_eq!(Technicians::active().await.unwrap(), None);
     let digest = store(&promoted_manifest()).await;
-    let technicians = Technicians::active().await.unwrap();
+    let technicians = Technicians::active().await.unwrap().unwrap();
     assert_eq!(technicians.release, digest);
     // Linux was rebuilt by this release; macOS is the carried entry, at the commit it was built at.
     assert_eq!(technicians.linux.built_at, SOURCE);

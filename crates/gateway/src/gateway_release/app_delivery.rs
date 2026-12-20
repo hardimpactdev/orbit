@@ -692,13 +692,10 @@ async fn target_publication(
     // The macOS Station destination is retired separately (7D-10); until then a Hub that has never
     // promoted keeps its latest-publication delivery here, exactly as before. Under a promotion only
     // the promoted entry is delivered, and an unreadable promotion delivers nothing.
-    let promoted = match promoted::stored_release().await {
-        Ok(release) => release.is_some(),
-        Err(_) => true,
-    };
-    if app == ApprovedMacApp::Station && promoted {
+    if app == ApprovedMacApp::Station {
         match promoted::darwin_station().await {
-            Ok(entry) => return promoted_station(gateway, &entry).await.map(Some),
+            Ok(Some(entry)) => return promoted_station(gateway, &entry).await.map(Some),
+            Ok(None) => {}
             Err(error) => {
                 return Err(format!(
                     "{}: macOS Station delivery waits for a readable promotion: {error}",
