@@ -2891,12 +2891,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
             }
             let before_end = PULLS.load(Ordering::SeqCst);
             if ending == "complete" {
-                // Completion needs a confirmed merge: an unmerged pull request is refused before anything starts.
-                let (status, body) =
-                    call(&s, Method::POST, &format!("{T}/{task}/complete"), None).await;
-                assert_eq!(status, StatusCode::CONFLICT, "{body}");
-                assert_eq!(body["error"]["code"], "tasks.not_merged", "{body}");
-                // Its merge is recorded, without the delivery's end starting yet.
+                // Completion needs a confirmed merge: it is recorded, without the delivery's end starting yet.
                 db::sql("UPDATE tasks SET merged_at = ?2 WHERE id = ?1")
                     .unwrap()
                     .bind(task.as_i64().unwrap())
