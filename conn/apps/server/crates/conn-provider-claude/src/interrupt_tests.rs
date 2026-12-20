@@ -22,6 +22,7 @@ const log = (text) => fs.appendFileSync(LOG, `${text}\n`);
 const write = (o) => process.stdout.write(`${JSON.stringify(o)}\n`);
 const reply = (id, value) => write({ ch: "reply", id, ok: true, value });
 const sessions = new Map();
+let preInitErrorSession;
 write({ ch: "host", t: "ready", protocol: 1, node: process.versions.node });
 createInterface({ input: process.stdin }).on("line", (line) => {
   const cmd = JSON.parse(line);
@@ -97,8 +98,11 @@ createInterface({ input: process.stdin }).on("line", (line) => {
         write({ch:"sdk",t:"msg",...session,m:{type:"system",subtype:"init",session_id:cmd.message.session_id,uuid:"00000000-0000-4000-8000-000000000621"}});
         setTimeout(() => write({ch:"sdk",t:"end",...session,exit:{code:1,signal:null}}), 20);
       }
-      if (cmd.message.message.content === "pre-init-error-result")
-        write({ch:"sdk",t:"msg",...sessions.get(cmd.sessionId),m:{type:"result",subtype:"error_during_execution",is_error:true,result:"",num_turns:0,errors:["startup failed"],duration_ms:1,duration_api_ms:1,total_cost_usd:0,usage:{},modelUsage:{}}});
+      if (cmd.message.message.content === "pre-init-error-result") {
+        // Keep this stream open across the retry, even when the retry exits on close.
+        preInitErrorSession = sessions.get(cmd.sessionId);
+        write({ch:"sdk",t:"msg",...preInitErrorSession,m:{type:"result",subtype:"error_during_execution",is_error:true,result:"",num_turns:0,errors:["startup failed"],duration_ms:1,duration_api_ms:1,total_cost_usd:0,usage:{},modelUsage:{}}});
+      }
       if (cmd.message.message.content === "conversation-missing") {
         const session = sessions.get(cmd.sessionId);
         write({ch:"sdk",t:"msg",...session,m:{type:"result",subtype:"error_during_execution",is_error:true,result:"",num_turns:0,errors:[`No conversation found with session ID: ${cmd.message.session_id}`],duration_ms:1,duration_api_ms:1,total_cost_usd:0,usage:{},modelUsage:{}}});
@@ -195,7 +199,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
     case "close": {
       log("close");
       const session = sessions.get(cmd.sessionId);
-      if (EXIT_ON_CLOSE && session !== undefined)
+      if (EXIT_ON_CLOSE && session !== undefined && session !== preInitErrorSession)
         setTimeout(() => {
           log("end");
           write({ ch: "sdk", t: "end", ...session });
@@ -2265,7 +2269,7 @@ async fn a_fresh_cli_that_exits_before_init_drops_its_prompt_and_the_retry_opens
 #[tokio::test(flavor = "current_thread")]
 async fn a_pre_init_error_result_closes_the_query_and_the_retry_opens_fresh() {
     let dir = Scratch::new("pre-init-error-result");
-    let (helper, log) = fake_host(&dir.0, false);
+    let (helper, log) = fake_host(&dir.0, true);
     let (session, mut events) = session(&helper);
     let cwd = dir.cwd();
     let thread = new_thread(&session, "full-access", &cwd).await;

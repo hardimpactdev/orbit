@@ -8094,6 +8094,7 @@ async fn a_full_desktop_tab_relay_is_named_when_a_tab_cannot_register() {
             );
         }
     });
+    tokio::time::pause();
     let reply = agent
         .request(
             "tools/call",
@@ -8111,6 +8112,7 @@ async fn a_full_desktop_tab_relay_is_named_when_a_tab_cannot_register() {
         .await;
     assert_eq!(reply["result"]["isError"], true, "{reply}");
     assert!(error_text(&reply).contains("relay is full"), "{reply}");
+    tokio::time::resume();
     desktop.abort();
 }
 
@@ -8312,12 +8314,14 @@ async fn a_connected_tab_host_whose_tab_never_registers_never_falls_back_to_the_
             );
         }
     });
+    tokio::time::pause();
     let reply = agent
         .request(
             "tools/call",
             json!({"name":"preview_open","arguments":{"url":"http://localhost:4003"}}),
         )
         .await;
+    tokio::time::resume();
     assert_eq!(reply["result"]["isError"], true, "{reply}");
     assert!(
         error_text(&reply).contains("has not registered yet")
