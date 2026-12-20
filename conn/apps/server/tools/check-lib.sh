@@ -2,6 +2,7 @@
 # summary. Source it after setting `group`; it changes to apps/server.
 # CHECK_SUMMARY=<file> also writes one line per check (`ok <name>`, `FAIL <name>`,
 # `skip <name>`) to that file.
+# CONN_CHECK_TIMINGS_FILE=<file> also writes JSON lines with label, result and elapsed seconds.
 # The way out of the sealed cargo runner (tools/cargo-runner.mjs) is for hand runs only.
 if [ -n "${CONN_UNSEALED:-}" ]; then
   echo "${0##*/}: CONN_UNSEALED is set; checks never run unsealed. Unset it." >&2
@@ -66,6 +67,28 @@ skipped_tools=()
 summary="${CHECK_SUMMARY:-$scratch/summary}"
 : >"$summary"
 
+# Keep the optional report out of nested checks. A write error must not change the verdict.
+timings="${CONN_CHECK_TIMINGS_FILE:-}"
+unset CONN_CHECK_TIMINGS_FILE
+if [ -n "$timings" ]; then
+  : >"$timings" || timings=""
+fi
+
+record_timing() {
+  [ -n "$timings" ] || return 0
+  # Escape ASCII controls as JSON Unicode escapes and copy UTF-8 bytes unchanged.
+  local LC_ALL=C label="" char i
+  for ((i = 0; i < ${#1}; i++)); do
+    char="${1:i:1}"
+    case "$char" in
+      '"'|'\') char="\\$char" ;;
+      [[:cntrl:]]) printf -v char '\\u%04x' "'$char" ;;
+    esac
+    label+="$char"
+  done
+  printf '{"label":"%s","result":"%s","seconds":%s}\n' "$label" "$2" "$3" >>"$timings" || timings=""
+}
+
 # run <group> <limit in s> <name> <command...>: runs when `group` is all, that group, or the
 # check's group is `always`.
 run() {
@@ -74,22 +97,25 @@ run() {
   [ "$group" = all ] || [ "$group" = "$check_group" ] || [ "$check_group" = always ] \
     || { [ "$group" = rust ] && { [ "$check_group" = lint ] || [ "$check_group" = test ]; }; } || return 0
   printf '\n==> %s\n' "$name"
-  local started=$SECONDS status
+  local started=$SECONDS status elapsed
   check_timeout "$limit" "$@" 2>&1 | tee -a "$canary_log"
   status=${PIPESTATUS[0]}
   node tools/canary.mjs mark "$canary" "$name"
+  elapsed=$((SECONDS - started))
   if [ "$status" -eq 0 ]; then
     passed+=("$name")
     printf 'ok %s\n' "$name" >>"$summary"
-    printf '<== ok    %s (%ss)\n' "$name" $((SECONDS - started))
+    printf '<== ok    %s (%ss)\n' "$name" "$elapsed"
+    record_timing "$name" passed "$elapsed"
   else
     failed+=("$name")
     printf 'FAIL %s\n' "$name" >>"$summary"
     if [ "$status" -eq 124 ]; then
-      printf '<== TIMEOUT %s (%ss, limit %ss)\n' "$name" "$((SECONDS - started))" "$limit"
+      printf '<== TIMEOUT %s (%ss, limit %ss)\n' "$name" "$elapsed" "$limit"
     else
-      printf '<== FAIL  %s (%ss)\n' "$name" $((SECONDS - started))
+      printf '<== FAIL  %s (%ss)\n' "$name" "$elapsed"
     fi
+    record_timing "$name" failed "$elapsed"
   fi
 }
 
@@ -98,6 +124,7 @@ skip() {
   printf '\n%s: skipping %s.\n' "$2" "$1"
   skipped_tools+=("$1")
   printf 'skip %s\n' "$1" >>"$summary"
+  record_timing "$1" skipped 0
 }
 
 has_sdk_host() {
