@@ -1610,17 +1610,17 @@ class LocalSteps(unittest.TestCase):
         self.assertTrue({"orbit-docs", "orbit-swamp", "api-contract", "orbit"} <= groups)
 
     def test_panel_change_checks_that_panel_and_stages_no_bundle(self):
-        steps, info = selected("conn/apps/gpui/panels/tasks/src/lib/omega.ts")
-        self.assertEqual(info["panels"], ["apps/gpui/panels/tasks"])
+        steps, info = selected("conn/apps/gpui/panels/pull-request/src/lib/diff.ts")
+        self.assertEqual(info["panels"], ["apps/gpui/panels/pull-request"])
         for script in ("install", "typecheck", "test", "build"):
-            self.assertIn(("conn-panels", f"apps/gpui/panels/tasks: {script}"), steps)
+            self.assertIn(("conn-panels", f"apps/gpui/panels/pull-request: {script}"), steps)
         # Commander.app ships no panels, so nothing stages them.
         self.assertFalse(any("stage" in label or "bundle" in label for _, label in steps), steps)
 
     def test_panel_scripts_find_the_pinned_bun_first(self):
         os.environ["CONN_BUN"] = "/opt/bun-pinned/bin/bun"
         try:
-            steps, _ = check.plan(["conn/apps/gpui/panels/tasks/src/lib/omega.ts"])
+            steps, _ = check.plan(["conn/apps/gpui/panels/pull-request/src/lib/diff.ts"])
         finally:
             del os.environ["CONN_BUN"]
         test = next(s for s in steps if s.label.endswith(": test"))

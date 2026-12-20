@@ -43,7 +43,7 @@ LAYOUT = {
         "conn/apps/server/crates/conn-ws": ("conn-ws", False, []),
     },
 }
-PANELS = ["apps/gpui/panels/tasks", "apps/gpui/panels/api"]
+PANELS = ["apps/gpui/panels/pull-request", "apps/gpui/panels/api"]
 
 
 def documents(root):
@@ -365,7 +365,7 @@ class SelectorTests(unittest.TestCase):
             "conn/apps/gpui/crates/conn-app/src/gateway_view.rs",
             "conn/apps/ios/Conn/GatewayClient.swift", "conn/apps/ios/Conn/New/Calls.swift",
             "apps/macos/Sources/OrbitToolbar/GatewayClient.swift", "apps/macos/Sources/NewTarget/Client.swift",
-            "conn/apps/gpui/panels/tasks/src/api.ts", "conn/apps/gpui/panels/new-panel/src/client.tsx",
+            "conn/apps/gpui/panels/pull-request/src/api.ts", "conn/apps/gpui/panels/new-panel/src/client.tsx",
             "conn/apps/gpui/panels/new-panel/conn-panel.json",
             "conn/tools/orbit-call.sh", "conn/tools/release-check.py", "conn/apps/server/tools/orbit-probe.mjs",
             "conn/apps/ios/scripts/thread-inventory-gateway.mjs", "conn/tools/bin/orbit-call",
@@ -381,8 +381,8 @@ class SelectorTests(unittest.TestCase):
         self.assertTrue(renamed.gateway_inventory)
         # What the scan never opens: assets, prose, other JSON, generated bindings, build output.
         for path in ("conn/apps/gpui/icons/a.svg", "conn/apps/ios/docs/features.md", "conn/apps/ios/docs/features.json",
-                     "conn/apps/ios/ConnCore/Generated/conn_ffi.swift", "conn/apps/gpui/panels/tasks/dist/x.js",
-                     "conn/apps/gpui/panels/tasks/node_modules/x/index.js", "conn/tools/design-labs/x.html",
+                     "conn/apps/ios/ConnCore/Generated/conn_ffi.swift", "conn/apps/gpui/panels/pull-request/dist/x.js",
+                     "conn/apps/gpui/panels/pull-request/node_modules/x/index.js", "conn/tools/design-labs/x.html",
                      "apps/macos/Tests/OrbitCoreTests/ModelsTests.swift", "conn/docs/index.mdx"):
             with self.subTest(path):
                 self.assertFalse(self.select(path).gateway_inventory, path)
@@ -434,8 +434,8 @@ class SelectorTests(unittest.TestCase):
 
     def test_sdk_host_panels_starter_overlay_and_docs(self):
         self.assertTrue(self.select("conn/apps/server/helpers/sdk-host/package-lock.json").server)
-        result = self.select("conn/apps/gpui/panels/tasks/src/x.ts")
-        self.assertEqual((result.panels, result.gpui, result.full), ({"apps/gpui/panels/tasks"}, False, []))
+        result = self.select("conn/apps/gpui/panels/pull-request/src/x.ts")
+        self.assertEqual((result.panels, result.gpui, result.full), ({"apps/gpui/panels/pull-request"}, False, []))
         # Its own Bun checks only (plus the Gateway caller scan); no desktop build or bundle.
         self.assertIn("conn-checks", result.jobs())
         self.assertNotIn("conn-gpui", result.jobs())
@@ -457,7 +457,7 @@ class SelectorTests(unittest.TestCase):
         (browser / "src/addons.rs").write_text(
             '#[cfg(test)]\nmod tests {\n'
             '    const API: &str = include_str!("../../../panels/api/conn-panel.json");\n'
-            '    const ICON: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../panels/tasks/icon.svg"));\n'
+            '    const ICON: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../panels/pull-request/icon.svg"));\n'
             '}\n')
         manifest = "conn/apps/gpui/panels/api/conn-panel.json"
         # Changed, deleted (the include still names it) or renamed away (both paths in the diff).
@@ -469,11 +469,11 @@ class SelectorTests(unittest.TestCase):
                 self.assertIn("apps/gpui/panels/api", result.panels)
                 # A panel manifest is a caller scan input (a panel's own Gateway routes).
                 self.assertEqual(result.jobs(), {"conn-gpui", "conn-checks", "tooling"})
-        result = self.select("conn/apps/gpui/panels/tasks/icon.svg")
-        self.assertTrue(result.gpui and "apps/gpui/panels/tasks" in result.panels)
+        result = self.select("conn/apps/gpui/panels/pull-request/icon.svg")
+        self.assertTrue(result.gpui and "apps/gpui/panels/pull-request" in result.panels)
         # A panel file no crate includes stays a panel check, without reading the Cargo graphs.
         self.loads = 0
-        for path in ("conn/apps/gpui/panels/api/src/main.ts", "conn/apps/gpui/panels/tasks/conn-panel.json"):
+        for path in ("conn/apps/gpui/panels/api/src/main.ts", "conn/apps/gpui/panels/pull-request/conn-panel.json"):
             with self.subTest(path):
                 result = self.select(path)
                 self.assertFalse(result.gpui)

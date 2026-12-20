@@ -445,7 +445,7 @@ class RealTree(unittest.TestCase):
         self.assertEqual(problems, [])
         k = inventory["counts"]["callers"]
         self.assertEqual((k["shipped_ids"], k["conn_ids"], k["orbit_ids"], k["orbit_local_ids"], k["test_only_ids"],
-                          k["allowlist_arms"]), (65, 60, 5, 2, 0, 50))
+                          k["allowlist_arms"]), (58, 53, 5, 2, 0, 50))
         self.assertEqual(k["unserved"], {"retirement-candidate": 0, "deferred": 0, "repair": 0, "test-only": 0})
         self.assertEqual(k["unserved_historical_gap"], 0)
         self.assertIsNone(k["non_calls"].get("inactive"))
@@ -471,10 +471,12 @@ class RealTree(unittest.TestCase):
         # 6A-4: project:update gained its first in-tree client, conn-orbit's Project icon edit; 4E-2: task:archive,
         # the Desktop tasks panel's Archive task. 5B: task:brief-review has no in-tree client until the brief-review agent
         # (5B-1b) calls it. 5A-5b: task:create gained its first in-tree client, conn-orbit's Backlog draft Save and
-        # Save and start.
+        # Save and start. The Desktop tasks panel's removal (Mission Control, outside this tree, holds the Tasks board
+        # now) leaves its seven task actions without an in-tree client: task:update, task:start, task:complete,
+        # task:cancel, task:wake, task:request-changes and task:archive.
         self.assertEqual(ops["task-brief-review"]["use"]["in_tree"], "none")
         self.assertEqual(ops["task-create"]["use"]["in_tree"], "shipped")
-        self.assertEqual(k["no_in_tree_client_ids"], 280)
+        self.assertEqual(k["no_in_tree_client_ids"], 287)
         # Every served id without an in-tree client is still reachable outside the tree, and says so.
         for o in ops.values():
             if o["use"]["in_tree"] == "none":

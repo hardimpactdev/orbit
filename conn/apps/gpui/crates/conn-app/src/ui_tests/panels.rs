@@ -218,7 +218,7 @@ fn a_thread_without_a_project_offers_files_and_lists_its_folder(cx: &mut TestApp
     // The `+` menu lists it too.
     cx.update(|cx| {
         app.update(cx, |app, cx| {
-            app.add_right_panel_tab(RightPanelTab::Tasks, cx);
+            app.add_right_panel_tab(RightPanelTab::Diff, cx);
             app.open_right_panel_add_menu_for_test(cx);
         })
     });
@@ -234,7 +234,7 @@ fn a_thread_without_a_project_offers_files_and_lists_its_folder(cx: &mut TestApp
     for way in ["add", "select"] {
         cx.update(|cx| {
             app.update(cx, |app, cx| {
-                app.add_right_panel_tab(RightPanelTab::Tasks, cx);
+                app.add_right_panel_tab(RightPanelTab::Diff, cx);
                 match way {
                     "add" => app.add_right_panel_tab(RightPanelTab::Files, cx),
                     _ => app.select_right_panel_tab(RightPanelTab::Files, cx),
@@ -298,7 +298,7 @@ fn an_agent_opens_files_on_a_thread_without_a_project(cx: &mut TestAppContext) {
     // The user is on the thread: it opens at once.
     cx.update(|cx| {
         app.update(cx, |app, cx| {
-            app.add_right_panel_tab(RightPanelTab::Tasks, cx)
+            app.add_right_panel_tab(RightPanelTab::Diff, cx)
         })
     });
     let mut answer = cx.update(|cx| {
@@ -467,11 +467,11 @@ fn render_no_project_panel_screenshots() {
                     app.set_scratch_project_for_test(scratch);
                     app.learn_primary_environment_for_test("env-a", cx);
                     app.select_thread(thread, cx);
-                    // A project thread has Files open next to Database and Tasks.
+                    // A project thread has Files open next to Database and Diff.
                     for tab in [
                         RightPanelTab::Files,
                         RightPanelTab::Database,
-                        RightPanelTab::Tasks,
+                        RightPanelTab::Diff,
                     ] {
                         app.add_right_panel_tab(tab, cx);
                     }
@@ -1774,7 +1774,7 @@ fn agent_panels_list_tools_rescans_local_addons_live(cx: &mut TestAppContext) {
         .and_then(|v| v.get("panels"))
         .and_then(serde_json::Value::as_array)
         .expect("addonResult.panels array");
-    // No add-on is installed: only the five registry-only places, each unavailable with a Retry
+    // No add-on is installed: only the four registry-only places, each unavailable with a Retry
     // until the profile registers it. No packaged copy stands in.
     let mut ids: Vec<_> = panels.iter().filter_map(|p| p["id"].as_str()).collect();
     ids.sort_unstable();
@@ -3789,16 +3789,16 @@ fn external_panel_route_switching_and_orbit_project_metadata(cx: &mut TestAppCon
     });
 }
 
-/// Tasks as the Hub panel registry serves it: no app bundle ships a packaged copy.
-fn registered_tasks_addon() -> crate::panels::addons::PanelAddon {
+/// Mission Control (the `orbit` panel) as the profile registers it.
+fn registered_mission_control_addon() -> crate::panels::addons::PanelAddon {
     crate::panels::addons::PanelAddon {
         manifest: crate::panels::addons::PanelAddonManifest {
-            id: crate::panels::addons::TASKS_ADDON_ID.to_owned(),
-            name: "Tasks".to_owned(),
-            icon: Some("checklist".to_owned()),
+            id: crate::panels::addons::MISSION_CONTROL_ADDON_ID.to_owned(),
+            name: "Mission Control".to_owned(),
+            icon: Some("orbit".to_owned()),
             needs_project: false,
             entry: None,
-            url: Some("https://tasks.orbit.test/".to_owned()),
+            url: Some("https://mission-control.orbit.test/".to_owned()),
             preview_url: None,
             orbit_project: None,
             dev_url: None,
@@ -3819,12 +3819,17 @@ fn registered_tasks_addon() -> crate::panels::addons::PanelAddon {
 }
 
 #[gpui_kit::test]
-fn tasks_panel_open_task_and_close_surface_clean_up_task_agent_and_host(cx: &mut TestAppContext) {
+fn mission_control_open_task_and_close_surface_clean_up_task_agent_and_host(
+    cx: &mut TestAppContext,
+) {
     use std::cell::Cell;
     use std::rc::Rc;
 
     let (window, app) = mount_two_thread_app(cx);
-    let tasks_addon = registered_tasks_addon();
+    let mission_control = registered_mission_control_addon();
+    let mission_control_tab = conn_state::RightPanelTab::Addon(
+        crate::panels::addons::MISSION_CONTROL_ADDON_ID.to_owned(),
+    );
 
     let close_events = Rc::new(Cell::new(0usize));
     let right_panel = cx.read(|cx| app.read(cx).right_panel_for_test().clone());
@@ -3839,32 +3844,27 @@ fn tasks_panel_open_task_and_close_surface_clean_up_task_agent_and_host(cx: &mut
 
     cx.update(|cx| {
         right_panel.update(cx, |panel, _| {
-            panel.set_addons_for_test(std::sync::Arc::from([tasks_addon]));
+            panel.set_addons_for_test(std::sync::Arc::from([mission_control]));
         });
         app.update(cx, |app, cx| {
             app.select_thread("thread-selected", cx);
-            app.select_right_panel_tab(
-                conn_state::RightPanelTab::Addon(crate::panels::addons::TASKS_ADDON_ID.to_owned()),
-                cx,
-            );
+            app.select_right_panel_tab(mission_control_tab.clone(), cx);
         });
     });
     render_frames(cx, window);
 
-    // Selecting `tasks-addon` normalizes to `RightPanelTab::Tasks` and mounts the registered host.
+    // Selecting Mission Control mounts the registered host.
     cx.read(|cx| {
-        assert_eq!(
-            app.read(cx).layout().right_panel_tab,
-            conn_state::RightPanelTab::Tasks
-        );
+        assert_eq!(app.read(cx).layout().right_panel_tab, mission_control_tab);
         assert!(
             right_panel
                 .read(cx)
-                .addon_mounted_for_test(crate::panels::addons::TASKS_ADDON_ID)
+                .addon_mounted_for_test(crate::panels::addons::MISSION_CONTROL_ADDON_ID)
         );
     });
 
-    // Opening a task agent shows it in Work; `open_task` clears it and emits CloseTaskAgent.
+    // Opening a task agent shows it over Mission Control's page; `open_task` clears it and
+    // emits CloseTaskAgent.
     cx.update(|cx| {
         right_panel.update(cx, |panel, cx| {
             panel.open_task_agent_for_test(42, cx);
@@ -3912,14 +3912,15 @@ fn tasks_panel_open_task_and_close_surface_clean_up_task_agent_and_host(cx: &mut
         "open_task must emit CloseTaskAgent when clearing an open task agent"
     );
 
-    // Closing the Tasks tab clears the agent and selection, emits CloseTaskAgent, drops the host.
+    // Closing the Mission Control tab clears the agent and selection, emits CloseTaskAgent and
+    // drops the host.
     cx.update(|cx| {
         right_panel.update(cx, |panel, cx| {
             panel.open_task_agent_for_test(42, cx);
         });
         app.update(cx, |app, cx| {
             app.close_right_panel_tab(
-                &conn_state::PanelSurface::Kind(conn_state::RightPanelTab::Tasks),
+                &conn_state::PanelSurface::Kind(mission_control_tab.clone()),
                 cx,
             );
         });
@@ -3928,12 +3929,12 @@ fn tasks_panel_open_task_and_close_surface_clean_up_task_agent_and_host(cx: &mut
         let panel = right_panel.read(cx);
         assert_eq!(panel.selected_task_for_test(cx), None);
         assert!(!panel.task_agent_open_for_test());
-        assert!(!panel.addon_mounted_for_test(crate::panels::addons::TASKS_ADDON_ID));
+        assert!(!panel.addon_mounted_for_test(crate::panels::addons::MISSION_CONTROL_ADDON_ID));
     });
     assert_eq!(
         close_events.get(),
         2,
-        "closing Tasks surface must emit CloseTaskAgent when a task agent was open"
+        "closing the Mission Control surface must emit CloseTaskAgent when a task agent was open"
     );
     cx.run_until_parked();
     cx.read(|cx| {
@@ -4659,8 +4660,8 @@ fn an_orbit_document_link_opens_in_the_files_panel_without_a_thread(cx: &mut Tes
     );
 }
 
-/// Mission Control with the registered Tasks page shown, task 42 selected and counting the
-/// panel's `CloseTaskAgent` events.
+/// Mission Control's registered page shown, task 42 selected and counting the panel's
+/// `CloseTaskAgent` events.
 fn mount_mission_control_work(
     cx: &mut TestAppContext,
 ) -> (
@@ -4683,11 +4684,16 @@ fn mount_mission_control_work(
     });
     cx.update(|cx| {
         right_panel.update(cx, |panel, _| {
-            panel.set_addons_for_test(std::sync::Arc::from([registered_tasks_addon()]));
+            panel.set_addons_for_test(std::sync::Arc::from([registered_mission_control_addon()]));
         });
         app.update(cx, |app, cx| {
             app.select_thread("thread-selected", cx);
-            app.select_right_panel_tab(conn_state::RightPanelTab::Tasks, cx);
+            app.select_right_panel_tab(
+                conn_state::RightPanelTab::Addon(
+                    crate::panels::addons::MISSION_CONTROL_ADDON_ID.to_owned(),
+                ),
+                cx,
+            );
         });
         right_panel.update(cx, |panel, cx| panel.open_task(42, cx));
     });
@@ -4695,7 +4701,7 @@ fn mount_mission_control_work(
     (window, app, right_panel, close_events, sub)
 }
 
-/// Opens task 42's agent as the Tasks page does and draws Work before Hub answers.
+/// Opens task 42's agent as Mission Control's page does and draws it before Hub answers.
 fn open_work_task_agent(
     cx: &mut TestAppContext,
     window: gpui_kit::AnyWindowHandle,
@@ -4713,7 +4719,7 @@ fn click_id(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle, id: &'st
     });
 }
 
-/// Work shows the agent inline, resolving, in place of the Tasks page, which stays mounted and
+/// The agent shows inline, resolving, in place of Mission Control's page, which stays mounted and
 /// hidden underneath; the `Tasks` crumb closes the agent and the selected task, once.
 #[gpui_kit::test]
 fn mission_control_task_agent_tasks_crumb_returns_to_the_board(cx: &mut TestAppContext) {
@@ -4723,14 +4729,14 @@ fn mission_control_task_agent_tasks_crumb_returns_to_the_board(cx: &mut TestAppC
         let panel = right_panel.read(cx);
         assert!(panel.task_agent_open_for_test());
         assert!(
-            panel.addon_mounted_for_test(crate::panels::addons::TASKS_ADDON_ID),
-            "the Tasks page stays mounted under the agent"
+            panel.addon_mounted_for_test(crate::panels::addons::MISSION_CONTROL_ADDON_ID),
+            "Mission Control's page stays mounted under the agent"
         );
     });
     assert!(super::labelled(cx, window, "Agent breadcrumbs"));
     assert!(
         super::labelled(cx, window, "Opening agent"),
-        "Work resolves while Hub is asked"
+        "the agent resolves while Hub is asked"
     );
 
     click_id(cx, window, "tasks-agent-back");
@@ -4738,7 +4744,7 @@ fn mission_control_task_agent_tasks_crumb_returns_to_the_board(cx: &mut TestAppC
         let panel = right_panel.read(cx);
         assert!(!panel.task_agent_open_for_test());
         assert_eq!(panel.selected_task_for_test(cx), None, "the board, not #42");
-        assert!(panel.addon_mounted_for_test(crate::panels::addons::TASKS_ADDON_ID));
+        assert!(panel.addon_mounted_for_test(crate::panels::addons::MISSION_CONTROL_ADDON_ID));
     });
     assert_eq!(close_events.get(), 1, "one CloseTaskAgent");
     cx.run_until_parked();

@@ -260,8 +260,8 @@ mod tests {
     /// A static panel: the Tasks panel's Vite build output, its application folder the parent.
     fn panel() -> Web {
         Web {
-            root: Some("/srv/workspace/conn/apps/gpui/panels/tasks/dist".into()),
-            application: "/srv/workspace/conn/apps/gpui/panels/tasks".into(),
+            root: Some("/srv/workspace/conn/apps/gpui/panels/pull-request/dist".into()),
+            application: "/srv/workspace/conn/apps/gpui/panels/pull-request".into(),
             serve: Serve::Static,
         }
     }
@@ -355,8 +355,8 @@ mod tests {
     #[test]
     fn panel_static_build_revalidates_html_and_caches_fingerprinted_assets_immutably() {
         let web: Web = serde_json::from_value(serde_json::json!({
-            "root": "/srv/workspace/conn/apps/gpui/panels/tasks/dist",
-            "application": "/srv/workspace/conn/apps/gpui/panels/tasks",
+            "root": "/srv/workspace/conn/apps/gpui/panels/pull-request/dist",
+            "application": "/srv/workspace/conn/apps/gpui/panels/pull-request",
             "serve": "static",
         }))
         .unwrap();
@@ -371,7 +371,7 @@ mod tests {
             .collect();
         assert_eq!(
             roots,
-            ["    root * \"/srv/workspace/conn/apps/gpui/panels/tasks/dist\""],
+            ["    root * \"/srv/workspace/conn/apps/gpui/panels/pull-request/dist\""],
             "{c}"
         );
         assert!(!c.contains("php_server") && !c.contains("php "), "{c}");

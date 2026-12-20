@@ -97,13 +97,8 @@ impl RightPanel {
     /// The web panel add-on the active tab shows, if any.
     fn shown_addon_id(&self) -> Option<&str> {
         match &self.tab {
-            RightPanelTab::Tasks if self.task_agent.is_none() => Some(addons::TASKS_ADDON_ID),
             RightPanelTab::PullRequests => Some(addons::PULL_REQUEST_ADDON_ID),
-            RightPanelTab::Addon(id)
-                if id != addons::TASKS_ADDON_ID || self.task_agent.is_none() =>
-            {
-                Some(id.as_str())
-            }
+            RightPanelTab::Addon(id) if !self.page_covered_by_task_agent(id) => Some(id.as_str()),
             _ => None,
         }
     }

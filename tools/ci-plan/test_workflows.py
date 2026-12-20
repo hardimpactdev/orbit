@@ -2822,7 +2822,7 @@ class WorkflowTests(unittest.TestCase):
         order = [s.get("name") for s in panels["steps"]]
         bun = next(s for s in panels["steps"] if str(s.get("uses", "")).startswith("oven-sh/setup-bun@"))
         node = next(s for s in panels["steps"] if str(s.get("uses", "")).startswith("actions/setup-node@"))
-        self.assertEqual(bun["with"]["bun-version-file"], "conn/apps/gpui/panels/tasks/package.json")
+        self.assertEqual(bun["with"]["bun-version-file"], "conn/apps/gpui/panels/pull-request/package.json")
         self.assertEqual(str(node["with"]["node-version"]), "24")
         self.assertLess(max(panels["steps"].index(node), panels["steps"].index(bun)),
                         order.index("TypeScript bridge contract"))

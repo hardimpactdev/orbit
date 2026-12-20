@@ -37,7 +37,6 @@ PANELS = "conn/crates/conn-orbit/src/panels.rs"
 TOOLBAR_BEACON = "conn/apps/gpui/crates/conn-web-toolbar/src/beacon.rs"
 STATION_SLEEP = "conn/apps/server/crates/conn-server/src/sleeper.rs"
 STATION_FIXTURE = "conn/apps/server/crates/conn-server/tests/fixtures/sleeper.rs"
-LOADING = "conn/apps/gpui/panels/tasks/src/lib/loading.ts"
 CONN_ORBIT_CLIENT = "conn/crates/conn-orbit/src/client.rs"
 RETIREMENT = {"owner": "Conn Server (Station retirements)", "decision": "a reviewer's guess",
               "reason": "a new call the Gateway does not serve, written down with a plausible owner"}
@@ -159,24 +158,21 @@ class NewUnsupportedCalls(unittest.TestCase):
         self.assert_rejected("conn-server sleeper", "DELETE", "/api/v1/instances", STATION_SLEEP)
 
     def test_a_literal_segment_where_the_api_has_a_parameter(self):
-        # GET /api/v1/tasks/{task} is served; `latest` is a literal, not a task id. Built through the
-        # tasks panel's `get` helper.
-        self.edit(LOADING, "const res = await get(`/tasks?${qs.toString()}`);",
-                  "const res = await get(`/tasks?${qs.toString()}`);\n"
-                  "      await get(`/tasks/latest/summary`);")
-        self.assert_production_site(LOADING, "GET", "/api/v1/tasks/latest/summary")
-        self.gap_row("tasks panel (Hub registry)", LOADING, "relative", "GET", "/api/v1/tasks/latest/summary")
-        self.assert_rejected("tasks panel (Hub registry)", "GET", "/api/v1/tasks/latest/summary", LOADING)
+        # GET /api/v1/tasks/{task} is served; `latest` is a literal, not a task id.
+        self.add(STATION_SLEEP, 'pub async fn latest(link: &Link) {\n'
+                 '    let _ = link.send("GET", "/api/v1/tasks/latest/summary").await;\n}\n')
+        self.assert_production_site(STATION_SLEEP, "GET", "/api/v1/tasks/latest/summary")
+        self.gap_row("conn-server sleeper", STATION_SLEEP, "literal", "GET", "/api/v1/tasks/latest/summary")
+        self.assert_rejected("conn-server sleeper", "GET", "/api/v1/tasks/latest/summary", STATION_SLEEP)
 
-    def test_a_parameterized_route_through_a_commander_helper(self):
-        # A templated segment is a parameter: App.tsx's `/tasks/${taskId}` is served task-show and
-        # passes, while a new parameterized route the API lacks is rejected.
-        self.edit(LOADING, "const res = await get(`/tasks?${qs.toString()}`);",
-                  "const res = await get(`/tasks?${qs.toString()}`);\n"
-                  "      await get(`/tasks/${taskId}/attempts/${attempt}`);")
-        self.assert_production_site(LOADING, "GET", "/api/v1/tasks/{}/attempts/{}")
-        self.gap_row("tasks panel (Hub registry)", LOADING, "relative", "GET", "/api/v1/tasks/{}/attempts/{}")
-        self.assert_rejected("tasks panel (Hub registry)", "GET", "/api/v1/tasks/{}/attempts/{}", LOADING)
+    def test_a_parameterized_route_the_api_lacks(self):
+        # A templated segment is a parameter: `/api/v1/tasks/{task}` is served task-show, while a
+        # new parameterized route the API lacks is rejected.
+        self.add(STATION_SLEEP, 'pub async fn attempt(link: &Link, task: i64, attempt: i64) {\n'
+                 '    let _ = link.send("GET", format!("/api/v1/tasks/{task}/attempts/{attempt}")).await;\n}\n')
+        self.assert_production_site(STATION_SLEEP, "GET", "/api/v1/tasks/{}/attempts/{}")
+        self.gap_row("conn-server sleeper", STATION_SLEEP, "literal", "GET", "/api/v1/tasks/{}/attempts/{}")
+        self.assert_rejected("conn-server sleeper", "GET", "/api/v1/tasks/{}/attempts/{}", STATION_SLEEP)
 
     def test_an_unclassified_dynamic_route(self):
         # The scanner cannot read the path: a gap row naming no calls must not admit it.

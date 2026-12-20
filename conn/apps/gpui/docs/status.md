@@ -4,6 +4,15 @@
 
 Keep this file accurate. Update it whenever a milestone lands, a proof passes, or a blocker is found.
 
+## The Work | Fleet Mission Control tab is gone, 20 December 2026
+
+Tasks moved into the Mission Control add-on, the Orbit profile's `orbit` panel (Workloads → Tasks), so Commander drops its built-in Mission Control tab: `RightPanelTab::Tasks`, `panels/mission_control.rs`, the `Work | Fleet` switch, the native Fleet inventory view, the `openFleetInstance` host action and the `tasks-addon` registry place (`REGISTRY_PANEL_IDS` now holds four ids). The `apps/gpui/panels/tasks` source package is removed.
+
+- Saved layouts migrate without errors: `"tasks"` decodes as the retired `tasks-addon`, and `thread-panels.json` and `session_state.json` drop it (and `"addon:tasks-addon"`) on restore. A thread whose shown tab was the Tasks tab shows none.
+- `K` and the palette's **Open Mission Control** open the `orbit` add-on when the profile offers it. A chat task card, the details card's task links and an agent's `panel_open` for `tasks-addon` open Mission Control and ask its page to show the task: `orbit_inspect` (`kind: "task"`) when the page lists it, else `open_task`, else `orbit_navigate` to `tasks`. Without the add-on, the place says Mission Control is not installed.
+- A page's `openTaskAgent` still shows the task agent inline (`panels/task_agent.rs`), now over the add-on page that opened it, with the same Hub-first lookup, read-only chat and breadcrumbs.
+- The shared `OrbitTasksRuntime` stays for `pull-request-addon` and the other bridged panels.
+
 ## The update button moved to the sidebar header, 20 December 2026
 
 The "Update ready" pill is gone from the thread header. A verified on-disk bundle update now shows a solid blue `28px` download button 4px left of Settings in the left sidebar header (`sidebar-update-btn`, `sidebar.update`). A click calls `click_update` as before. While the click waits for an agent or the new version opens, the same button shows the white turning arc in place of the glyph. When the new version did not start, the button turns `destructive` red with the download glyph, and a click retries. The tooltips are unchanged. The button is hidden while the sidebar is collapsed. `SIDEBAR_MIN_WIDTH` rose from `180px` to `208px` so that at the minimum the header still fits Hide sidebar, the update button and Settings at a full `28px` each, with `20px` clearance after Hide. Proven by `conn-app` `app::session_tests::update_button_renders_in_sidebar_only_when_update_is_available`, `ui_tests::railless_shell` (minimum width with an update), `sidebar::thread_list::tests::the_minimum_sidebar_width_fits_every_header_control_at_full_size`, `conn-state` `width_tests` and `conn-assets` `every_icon_the_app_uses_resolves_to_a_drawing` (`download`). Packaged-app verification is pending.

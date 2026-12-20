@@ -360,11 +360,14 @@ impl ConnApp {
 /// Normalizes panel tabs persisted in older `thread-panels.json` files, adjusting each thread's
 /// `active` index on deduplication. The retired `"api"`, `"mcp"` and `"linked-items"` tabs
 /// already decode as their add-ons (`RightPanelTab::from_serialized_str`); this drops the
-/// duplicates that leaves and folds the Tasks and Pull request add-ons into their built-ins.
+/// duplicates that leaves and folds the Pull request add-on into its built-in. The retired Tasks
+/// surface (`"tasks"` and `"addon:tasks-addon"`, both decoding as the retired Tasks add-on) is
+/// dropped: its board lives in the Mission Control add-on now, which the user opens on its own.
+/// A thread whose shown tab was dropped shows none.
 fn normalize_retired_panel_tabs(saved: &mut SavedThreadPanels) {
     use conn_state::{RightPanelTab, SavedSurface};
 
-    let tasks_addon = RightPanelTab::Addon(crate::panels::addons::TASKS_ADDON_ID.to_owned());
+    let retired_tasks = RightPanelTab::Addon(conn_state::RETIRED_TASKS_ADDON_ID.to_owned());
     let pull_request_addon =
         RightPanelTab::Addon(crate::panels::addons::PULL_REQUEST_ADDON_ID.to_owned());
     for thread in &mut saved.threads {
@@ -373,9 +376,10 @@ fn normalize_retired_panel_tabs(saved: &mut SavedThreadPanels) {
         let mut out = Vec::with_capacity(thread.tabs.len());
         for (old_idx, mut surface) in thread.tabs.drain(..).enumerate() {
             if let SavedSurface::Panel { ref mut tab } = surface {
-                if *tab == tasks_addon {
-                    *tab = RightPanelTab::Tasks;
-                } else if *tab == pull_request_addon {
+                if *tab == retired_tasks {
+                    continue;
+                }
+                if *tab == pull_request_addon {
                     *tab = RightPanelTab::PullRequests;
                 }
             }
@@ -571,14 +575,15 @@ mod tests {
         );
         assert_eq!(saved_linked.threads[0].active, Some(1));
 
-        // Addon("tasks-addon") normalizes to RightPanelTab::Tasks and deduplicates cleanly.
-        let tasks_addon = RightPanelTab::Addon(crate::panels::addons::TASKS_ADDON_ID.to_owned());
+        // The retired Tasks surface, saved as `"tasks"` or `"addon:tasks-addon"`, is dropped.
         let mut saved_tasks = saved_with(
             vec![
                 SavedSurface::Panel {
-                    tab: RightPanelTab::Tasks,
+                    tab: legacy_tab("tasks"),
                 },
-                SavedSurface::Panel { tab: tasks_addon },
+                SavedSurface::Panel {
+                    tab: legacy_tab("addon:tasks-addon"),
+                },
                 SavedSurface::Panel {
                     tab: RightPanelTab::Files,
                 },
@@ -588,16 +593,32 @@ mod tests {
         normalize_retired_panel_tabs(&mut saved_tasks);
         assert_eq!(
             saved_tasks.threads[0].tabs,
+            vec![SavedSurface::Panel {
+                tab: RightPanelTab::Files,
+            }]
+        );
+        assert_eq!(saved_tasks.threads[0].active, Some(0));
+
+        // A thread that showed the retired Tasks tab shows none.
+        let mut saved_tasks_active = saved_with(
             vec![
-                SavedSurface::Panel {
-                    tab: RightPanelTab::Tasks,
-                },
                 SavedSurface::Panel {
                     tab: RightPanelTab::Files,
                 },
-            ]
+                SavedSurface::Panel {
+                    tab: legacy_tab("tasks"),
+                },
+            ],
+            Some(1),
         );
-        assert_eq!(saved_tasks.threads[0].active, Some(1));
+        normalize_retired_panel_tabs(&mut saved_tasks_active);
+        assert_eq!(
+            saved_tasks_active.threads[0].tabs,
+            vec![SavedSurface::Panel {
+                tab: RightPanelTab::Files,
+            }]
+        );
+        assert_eq!(saved_tasks_active.threads[0].active, None);
 
         // Addon("pull-request-addon") normalizes to RightPanelTab::PullRequests and deduplicates cleanly.
         let pr_addon =

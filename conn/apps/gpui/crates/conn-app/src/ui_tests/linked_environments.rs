@@ -1575,7 +1575,12 @@ mod task_agent_empty_cache {
         cx.update(|cx| {
             app.update(cx, |app, cx| {
                 app.select_thread(SHARED_ID, cx);
-                app.select_right_panel_tab(conn_state::RightPanelTab::Tasks, cx);
+                app.select_right_panel_tab(
+                    conn_state::RightPanelTab::Addon(
+                        crate::panels::addons::MISSION_CONTROL_ADDON_ID.to_owned(),
+                    ),
+                    cx,
+                );
             });
         });
         pump(
@@ -1743,7 +1748,7 @@ mod task_agent_empty_cache {
             crate::panels::external_opens::take().is_empty(),
             "nothing opens in the system browser"
         );
-        // Mission Control's Work draws the conversation inline, with no error.
+        // The conversation draws inline over Mission Control's place, with no error.
         let right_panel = cx.read(|cx| app.read(cx).right_panel_for_test().clone());
         cx.read(|cx| {
             assert_eq!(
@@ -2469,13 +2474,18 @@ mod task_agent_hub_first {
                     linked_mini_shell("/srv/workspace", "Orbit task agent"),
                     cx,
                 );
-                app.select_right_panel_tab(conn_state::RightPanelTab::Tasks, cx);
+                app.select_right_panel_tab(
+                    conn_state::RightPanelTab::Addon(
+                        crate::panels::addons::MISSION_CONTROL_ADDON_ID.to_owned(),
+                    ),
+                    cx,
+                );
             });
         });
         (window, app)
     }
 
-    /// Opens the agent page as the Tasks panel's host action does and lets the lookup finish.
+    /// Opens the agent page as Mission Control's host action does and lets the lookup finish.
     fn open(
         cx: &mut TestAppContext,
         window: gpui_kit::AnyWindowHandle,
