@@ -173,7 +173,8 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         config.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_601_4
         config.colorSpaceName = CGColorSpace.sRGB
         config.scalesToFit = true
-        config.showsCursor = true
+        // Hide the guest cursor in captured frames so only the viewer's local cursor is shown.
+        config.showsCursor = false
         config.queueDepth = 5
         return config
     }
