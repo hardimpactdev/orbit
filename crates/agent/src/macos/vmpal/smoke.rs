@@ -136,7 +136,10 @@ fn conn_session_round_trips_through_a_real_clone() {
         seal_to: seal.public(),
     };
     let result = (|| {
-        let answer = session_issue(&|args| guest.cli(instance_id, args), &issue)?;
+        let answer = session_issue(
+            &|args, deadline| guest.cli_until(instance_id, args, deadline),
+            &issue,
+        )?;
         let plain = seal
             .open_sealed(answer["sealed"].as_str().ok_or("no sealed token")?)
             .map_err(|e| e.to_string())?;
