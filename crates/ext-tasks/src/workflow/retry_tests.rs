@@ -361,7 +361,7 @@ async fn unanswered_probes_flag_node_offline_and_an_answer_clears_their_count(_a
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     *fake.turn_status.lock().unwrap() = Some(TaskTurnStatus::Unknown);
 
     // Two unanswered probes are counted, then an answer drops the count.
@@ -434,7 +434,7 @@ async fn an_unacknowledged_prompt_is_sent_again_by_the_retry(_app: Application) 
         "conn.unavailable",
         "The Conn Server did not answer.",
     ));
-    let _ = start(&host, group.id, None).await;
+    let _ = start_claimed(&host, group.id, None).await;
     assert_eq!(
         attention(&tasks::find(group.id).await.unwrap()),
         Some(AttentionReason::TurnFailed)
@@ -693,7 +693,7 @@ async fn a_positive_refusal_ends_the_dispatch_retry(_app: Application) {
         "conn.unavailable",
         "The Conn Server did not answer.",
     ));
-    let _ = start(&host, group.id, None).await;
+    let _ = start_claimed(&host, group.id, None).await;
     assert!(retry(group.id, RetryKind::TurnDispatch).await.is_some());
 
     *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(
@@ -726,7 +726,7 @@ async fn a_returning_node_probes_once_and_a_stale_reply_counts_nothing(_app: App
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     *fake.turn_status.lock().unwrap() = Some(TaskTurnStatus::Unknown);
     reconcile_active_turn(&host, group.id, Utc::now())
         .await
@@ -955,7 +955,7 @@ async fn a_probe_answer_while_another_step_holds_the_task_keeps_the_count(_app: 
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     *fake.turn_status.lock().unwrap() = Some(TaskTurnStatus::Unknown);
     reconcile_active_turn(&host, group.id, Utc::now())
         .await
@@ -973,4 +973,65 @@ async fn a_probe_answer_while_another_step_holds_the_task_keeps_the_count(_app: 
     );
     assert_eq!(retry(group.id, RetryKind::Probe).await.unwrap().attempts, 1);
     assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+}
+
+/// The owner token and generation of the attempt that owns the task's start.
+async fn start_owner(task: i64) -> (Option<String>, i64) {
+    let row = tasks_store::sql(
+        "SELECT active_owner, attempt_generation FROM task_instances WHERE task_id = ?1",
+    )
+    .unwrap()
+    .bind(task)
+    .select_one()
+    .await
+    .unwrap()
+    .unwrap();
+    (row.try_get(0).unwrap(), row.try_get(1).unwrap())
+}
+
+#[laravel::test(app = app)]
+async fn an_automatic_start_retry_claims_the_start_from_the_attempt_that_failed(_app: Application) {
+    let id = waiting_start().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    *fake.clone_refusal.lock().unwrap() = Some(Refusal::new(
+        503,
+        "instance.unavailable",
+        "Core did not answer.",
+    ));
+    lifecycle::resume_waiting(&host, None, lifecycle::Claim::Wait)
+        .await
+        .unwrap();
+    until(&fake, || async {
+        retry(id, RetryKind::Start).await.is_some()
+    })
+    .await;
+    let (failed_owner, failed_generation) = start_owner(id).await;
+    assert!(failed_owner.is_some());
+    let failed = tasks_store::Attempt {
+        owner: failed_owner.clone().unwrap(),
+        generation: failed_generation,
+    };
+
+    retries::tick_at(&host, later()).await.unwrap();
+    until(&fake, || async {
+        fake.clones.load(std::sync::atomic::Ordering::SeqCst) == 2
+    })
+    .await;
+    let (owner, generation) = start_owner(id).await;
+    assert!(generation > failed_generation);
+    assert_ne!(owner, failed_owner);
+    // The failed attempt's copy, had it come back now, binds nothing.
+    let refused = lifecycle::bind(id, INSTANCE, "{}", &failed)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, lifecycle::ATTEMPT_SUPERSEDED);
+    assert_eq!(
+        tasks_store::task_instance(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .instance_id,
+        None
+    );
 }

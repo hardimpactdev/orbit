@@ -427,7 +427,7 @@ pub(crate) async fn queue_unqueued(host: &dyn Host) -> HostResult<()> {
                 Ok(()) => queue_start(task).await?,
                 Err(refusal) if refusal.status < 500 => {
                     if let Some(binding) = store::task_instance(task).await? {
-                        release_refused(host, task, row.project_id, &binding.name).await?;
+                        release_refused(host, task, row.project_id, &binding.name, None).await?;
                     }
                     store::flag(
                         task,
@@ -823,12 +823,19 @@ async fn attempt(
     };
     let mut start = start;
     let evidence = start.as_mut().and_then(|start| start.evidence.take());
-    match provision(host, id, start, trigger, &mut admitted).await {
-        Ok(Provisioned::Instance(instance)) => {
+    // Every start path claims the task's start for this attempt before it changes anything: a manual, resumed, queued
+    // or retried attempt that ran before stops matching, so its late completion has no effect. A task with no
+    // reservation yet is claimed when provisioning reserves its name.
+    let mut owner = tasks::transaction(async { Ok(store::claim_attempt(id).await?) }).await?;
+    match provision(host, id, start, trigger, &mut admitted, &mut owner).await {
+        Ok(Provisioned::Instance(instance, attempt)) => {
             admitted.signal();
-            if let Err(error) = workflow::start(host, id, evidence.as_deref()).await {
+            if let Err(error) = workflow::start(host, id, evidence.as_deref(), &attempt).await {
+                if error.code == ATTEMPT_SUPERSEDED {
+                    return Err(error);
+                }
                 // The copy is ready; the implementer's first turn is what failed.
-                turn_failed(id, trigger, &error).await?;
+                turn_failed(id, &attempt, trigger, &error).await?;
                 return Err(error);
             }
             let preview_url = match (store::get(id).await?, store::task_instance(id).await?) {
@@ -850,6 +857,11 @@ async fn attempt(
                 waiting,
             })
         }
+        // A newer attempt or a cancel took the start: this attempt ends without a side effect.
+        Err(error) if error.code == ATTEMPT_SUPERSEDED => {
+            admitted.signal();
+            Err(error)
+        }
         Err(error) => {
             let retry = match trigger {
                 Trigger::Requested => None,
@@ -857,11 +869,44 @@ async fn attempt(
                     start_retry(&**host, id, &error, kept).await?
                 }
             };
-            end_wait(id, trigger, &error, retry).await?;
+            end_wait(id, owner.as_ref(), trigger, &error, retry).await?;
             admitted.signal();
             Err(error)
         }
     }
+}
+
+/// The refusal of a provisioning attempt whose task start a newer attempt or a cancel took over. The attempt stops
+/// there and changes nothing.
+pub(crate) const ATTEMPT_SUPERSEDED: &str = "tasks.attempt_superseded";
+
+pub(crate) fn superseded() -> Refusal {
+    Refusal::conflict(
+        ATTEMPT_SUPERSEDED,
+        "A newer start attempt or a cancel took over this task's start; this attempt changed nothing.",
+    )
+}
+
+/// Runs `work` in one transaction only while `attempt` still owns the task's start: the ownership check comes first and
+/// holds the write lock, so a stale attempt's `work` never commits any of its writes.
+async fn fenced<T: Send>(
+    id: i64,
+    attempt: &store::Attempt,
+    work: impl Future<Output = HostResult<T>> + Send,
+) -> HostResult<T> {
+    tasks::transaction(async {
+        if !store::fence(id, attempt).await? {
+            return Err(superseded());
+        }
+        work.await
+    })
+    .await
+}
+
+/// Refuses with [`ATTEMPT_SUPERSEDED`] unless `attempt` still owns the task's start, before a step outside the database
+/// (a clone, a policy written to the copy) that a stale attempt must not take.
+async fn still_owns(id: i64, attempt: &store::Attempt) -> HostResult<()> {
+    fenced(id, attempt, async { Ok(()) }).await
 }
 
 /// A resumed start's failure that a later attempt may fix, the node whose agent's return pulls the retry forward, and
@@ -921,11 +966,16 @@ pub(crate) async fn retry_start(host: &Arc<dyn Host>, id: i64) -> HostResult<()>
 
 /// A resumed start whose copy is ready but whose first implementer turn could not be handed off: the task needs
 /// attention for the turn, not the start. A requested start reports it to its caller, who retries with `task:start`.
-async fn turn_failed(id: i64, trigger: Trigger, error: &Refusal) -> HostResult<()> {
+async fn turn_failed(
+    id: i64,
+    attempt: &store::Attempt,
+    trigger: Trigger,
+    error: &Refusal,
+) -> HostResult<()> {
     if trigger == Trigger::Requested {
         return Ok(());
     }
-    tasks::transaction(async {
+    fenced(id, attempt, async {
         if store::flag(
             id,
             AttentionReason::TurnFailed,
@@ -942,14 +992,16 @@ async fn turn_failed(id: i64, trigger: Trigger, error: &Refusal) -> HostResult<(
 }
 
 /// Ends the request after a failure that waiting cannot fix. A resumed start has no caller, so the task needs
-/// attention.
+/// attention. Only the attempt that still owns the start ends it, flags the task or schedules its retry; `None` is an
+/// attempt that failed before any reservation existed to claim.
 async fn end_wait(
     id: i64,
+    attempt: Option<&store::Attempt>,
     trigger: Trigger,
     error: &Refusal,
     retry: Option<StartRetry>,
 ) -> HostResult<()> {
-    tasks::transaction(async {
+    let work = async {
         // A transient failure keeps the requested start policy for its retry; any other ends it.
         let kept = match retry {
             Some(_) => store::StartPolicy::Keep,
@@ -982,12 +1034,16 @@ async fn end_wait(
             tasks::publish(tasks::UPDATED, id).await?;
         }
         Ok(())
-    })
-    .await
+    };
+    match attempt {
+        Some(attempt) => fenced(id, attempt, work).await,
+        None => tasks::transaction(work).await,
+    }
 }
 
 enum Provisioned {
-    Instance(i64),
+    /// The task's Instance, and the attempt that still owns the start, for the first turn's handoff.
+    Instance(i64, store::Attempt),
     Waiting(WaitingView),
 }
 
@@ -997,9 +1053,11 @@ async fn provision(
     start: Option<Start>,
     trigger: Trigger,
     admitted: &mut AdmissionSignal,
+    owner: &mut Option<store::Attempt>,
 ) -> HostResult<Provisioned> {
     let requested = start.is_some();
-    let (project, binding, target) = tasks::transaction(async {
+    let claimed = owner.clone();
+    let (project, binding, target, attempt) = tasks::transaction(async {
         let task = group(id).await?;
         let binding = store::task_instance(id).await?;
         check_start(&task, binding.as_ref().and_then(|i| i.instance_id)).await?;
@@ -1014,12 +1072,20 @@ async fn provision(
                 },
             }
         };
-        let binding = if let Some(binding) = binding {
-            binding
+        let (binding, attempt) = if let Some(binding) = binding {
+            // The attempt claimed the reservation before it began; a newer one may have taken it since.
+            let attempt = match claimed {
+                Some(attempt) if store::fence(id, &attempt).await? => attempt,
+                Some(_) => return Err(superseded()),
+                None => store::claim_attempt(id).await?.ok_or_else(superseded)?,
+            };
+            (binding, attempt)
         } else {
             let name = instance_name(id);
             store::reserve_instance(id, &name).await?;
-            store::TaskInstance {
+            // A reservation made now is new: no earlier attempt's owner can match it.
+            let attempt = store::claim_attempt(id).await?.ok_or_else(superseded)?;
+            let binding = store::TaskInstance {
                 name,
                 instance_id: None,
                 requested: false,
@@ -1028,14 +1094,16 @@ async fn provision(
                 start_policy: None,
                 host: None,
                 slot_held: false,
-            }
+            };
+            (binding, attempt)
         };
         if requested && binding.instance_id.is_none() {
             store::request_start(id, Utc::now()).await?;
         }
-        Ok((task.project_id, binding, target))
+        Ok((task.project_id, binding, target, attempt))
     })
     .await?;
+    *owner = Some(attempt.clone());
     let runner = target.runner().cloned();
     // A start without a policy keeps the one its waiting start stored.
     let start = match (start, binding.start_policy.as_deref()) {
@@ -1055,10 +1123,15 @@ async fn provision(
             .is_some_and(|i| i.status == "active")
         {
             if let Some(policy) = policy {
+                still_owns(id, &attempt).await?;
                 policy.apply(&**host, instance).await?;
-                store::set_applied_policy(id, Some(&start.origin_text())).await?;
+                let applied = start.origin_text();
+                fenced(id, &attempt, async {
+                    Ok(store::set_applied_policy(id, Some(&applied)).await?)
+                })
+                .await?;
             }
-            return Ok(Provisioned::Instance(instance));
+            return Ok(Provisioned::Instance(instance, attempt));
         }
         return Err(Refusal::conflict(
             "tasks.instance_unavailable",
@@ -1068,7 +1141,7 @@ async fn provision(
     let name = binding.name;
     // A macOS runner holds one of its host's VM slots from here until its VM is gone, or waits in the host's queue.
     if let Some(runner) = &runner
-        && let Some(waiting) = admit_slot(&**host, id, &runner.node, &start).await?
+        && let Some(waiting) = admit_slot(&**host, id, &attempt, &runner.node, &start).await?
     {
         return Ok(Provisioned::Waiting(waiting));
     }
@@ -1095,7 +1168,7 @@ async fn provision(
                 },
                 |wait| wait.message.clone(),
             );
-        tasks::transaction(async {
+        fenced(id, &attempt, async {
             store::wait_linux_capacity(
                 id,
                 INSTANCE_TASK_CAPACITY_REACHED,
@@ -1118,6 +1191,8 @@ async fn provision(
     } else {
         None
     };
+    // A stale attempt asks core for no copy.
+    still_owns(id, &attempt).await?;
     let cloned = host
         .instance_clone(RestrictedClone {
             project,
@@ -1129,7 +1204,7 @@ async fn provision(
         .await;
     let (instance, operation) = match cloned {
         Ok(cloned) => {
-            tasks::transaction(async {
+            fenced(id, &attempt, async {
                 if store::clear_wait(id).await? {
                     tasks::publish(tasks::UPDATED, id).await?;
                 }
@@ -1141,7 +1216,7 @@ async fn provision(
         }
         Err(refusal) if refusal.code == SEED_IN_FLIGHT => {
             let stored = start.stored_text();
-            tasks::transaction(async {
+            fenced(id, &attempt, async {
                 store::wait(
                     id,
                     SEED_IN_FLIGHT,
@@ -1160,7 +1235,7 @@ async fn provision(
         }
         Err(refusal) if runner.is_none() && refusal.code == INSTANCE_TASK_CAPACITY_REACHED => {
             let stored = start.stored_text();
-            tasks::transaction(async {
+            fenced(id, &attempt, async {
                 store::wait_linux_capacity(
                     id,
                     INSTANCE_TASK_CAPACITY_REACHED,
@@ -1182,7 +1257,7 @@ async fn provision(
         }
         Err(refusal) => {
             if let Some(runner) = &runner
-                && release_refused(&**host, id, project, &name).await?
+                && release_refused(&**host, id, project, &name, Some(&attempt)).await?
             {
                 // The reservation held the slot: the host's queue can use it now.
                 queue::wake(host, &runner.node).await;
@@ -1193,7 +1268,8 @@ async fn provision(
     let finished = finish(&**host, operation).await?;
     if finished.status != OperationStatus::Succeeded {
         if let Some(runner) = &runner
-            && let Some(waiting) = clone_failed(host, id, &runner.node, &finished, &start).await?
+            && let Some(waiting) =
+                clone_failed(host, id, &attempt, &runner.node, &finished, &start).await?
         {
             return Ok(Provisioned::Waiting(waiting));
         }
@@ -1211,10 +1287,11 @@ async fn provision(
         Some(policy) => policy,
         None => start.policy(&required)?,
     };
+    still_owns(id, &attempt).await?;
     policy.apply(&**host, instance).await?;
-    bind(id, instance, &start.origin_text()).await?;
+    bind(id, instance, &start.origin_text(), &attempt).await?;
     crate::relay::changed(&**host).await;
-    Ok(Provisioned::Instance(instance))
+    Ok(Provisioned::Instance(instance, attempt))
 }
 
 /// Binds the ready copy to the task and saves the implementer's first turn, pending, in one transaction: a restart
@@ -1223,8 +1300,15 @@ async fn provision(
 /// This is the durable dispatch boundary: inside the same transaction it checks again that the task is still `todo`
 /// with an approval of its current brief version ([`check_start`]). An edit that committed while the copy was being
 /// made leaves the task unbound with no first turn saved, and the attempt fails with `tasks.brief_review_required`.
-pub(crate) async fn bind(id: i64, instance: i64, applied: &str) -> HostResult<()> {
-    tasks::transaction(async {
+/// Only `attempt`, while it still owns the task's start, binds: a stale one fails with [`ATTEMPT_SUPERSEDED`] and
+/// binds, flags and queues nothing.
+pub(crate) async fn bind(
+    id: i64,
+    instance: i64,
+    applied: &str,
+    attempt: &store::Attempt,
+) -> HostResult<()> {
+    fenced(id, attempt, async {
         check_start(&tasks::find(id).await?, None).await?;
         store::provisioned(id, instance, Utc::now()).await?;
         store::set_applied_policy(id, Some(applied)).await?;
@@ -1234,6 +1318,22 @@ pub(crate) async fn bind(id: i64, instance: i64, applied: &str) -> HostResult<()
         workflow::changed(id).await
     })
     .await
+}
+
+/// Claims the task's reservation for a new attempt, for a test.
+#[cfg(test)]
+pub(crate) async fn claim_for_test(id: i64) -> store::Attempt {
+    tasks::transaction(async { Ok(store::claim_attempt(id).await?) })
+        .await
+        .unwrap()
+        .expect("a reserved task Instance")
+}
+
+/// [`bind`] for a test, as a newly claimed attempt that owns the task's start.
+#[cfg(test)]
+pub(crate) async fn bind_claimed(id: i64, instance: i64, applied: &str) -> HostResult<()> {
+    let attempt = claim_for_test(id).await;
+    bind(id, instance, applied, &attempt).await
 }
 
 /// The message of a task [`flag_stranded`] flags.
@@ -1316,11 +1416,12 @@ pub(crate) async fn preview(
 async fn admit_slot(
     host: &dyn Host,
     id: i64,
+    attempt: &store::Attempt,
     node: &str,
     start: &Start,
 ) -> HostResult<Option<WaitingView>> {
     let stored = start.stored_text();
-    tasks::transaction(async {
+    fenced(id, attempt, async {
         let cap = host
             .node(node)
             .await?
@@ -1363,6 +1464,7 @@ fn vm_limit_message(node: &str, cap: u8, position: i64) -> String {
 async fn clone_failed(
     host: &Arc<dyn Host>,
     id: i64,
+    attempt: &store::Attempt,
     node: &str,
     finished: &OperationFacts,
     start: &Start,
@@ -1372,7 +1474,7 @@ async fn clone_failed(
         let message = format!(
             "Node {node} refused the VM: the host is at its own VM limit. The start waits in its queue for a free slot."
         );
-        tasks::transaction(async {
+        fenced(id, attempt, async {
             store::requeue(
                 id,
                 INSTANCE_VM_LIMIT_REACHED,
@@ -1392,25 +1494,36 @@ async fn clone_failed(
     if finished.error_code.as_deref() == Some(INSTANCE_ROLLBACK_DESTROY_FAILED) {
         return Ok(None);
     }
-    tasks::transaction(async { Ok(store::drop_slot(id).await?) }).await?;
+    fenced(id, attempt, async { Ok(store::drop_slot(id).await?) }).await?;
     queue::wake(host, node).await;
     Ok(None)
 }
 
 /// A macOS runner start that core refused at once (an unknown, offline or non-macOS node, no free Conn port, an invalid
 /// template) made no Instance, so its reserved name goes with the request and the task is configurable again. A name
-/// whose Instance an earlier attempt made stays for the retry or the cancel. Answers whether no Instance exists.
-async fn release_refused(host: &dyn Host, id: i64, project: i64, name: &str) -> HostResult<bool> {
+/// whose Instance an earlier attempt made stays for the retry or the cancel. Answers whether no Instance exists. An
+/// attempt's refusal releases the reservation only while `attempt` still owns it; a stale attempt fails with
+/// [`ATTEMPT_SUPERSEDED`] and leaves the newer attempt's reservation as it is.
+async fn release_refused(
+    host: &dyn Host,
+    id: i64,
+    project: i64,
+    name: &str,
+    attempt: Option<&store::Attempt>,
+) -> HostResult<bool> {
     if host.restricted_instance(project, name).await?.is_some() {
         return Ok(false);
     }
-    tasks::transaction(async {
+    let work = async {
         if store::release_reservation(id).await? {
             tasks::publish(tasks::UPDATED, id).await?;
         }
         Ok(())
-    })
-    .await?;
+    };
+    match attempt {
+        Some(attempt) => fenced(id, attempt, work).await?,
+        None => tasks::transaction(work).await?,
+    }
     Ok(true)
 }
 
@@ -1525,6 +1638,8 @@ pub(crate) async fn close(
 ) -> HostResult<()> {
     let task = group(id).await?;
     end.check(&task)?;
+    // No start attempt still running may bind, wait, retry or release the reservation once the task ends.
+    tasks::transaction(async { Ok(store::invalidate_attempt(id).await?) }).await?;
     let merged = task.merged_at.is_some();
     match end {
         End::Cancel => check::cancel(&**worker, id).await?,

@@ -1307,9 +1307,14 @@ pub(crate) async fn start(
     host: &Arc<dyn Host>,
     task: i64,
     evidence: Option<&str>,
+    attempt: &crate::store::Attempt,
 ) -> HostResult<()> {
-    // The provisioning Operation owns the task lock until this handoff finishes.
+    // The provisioning Operation owns the task lock until this handoff finishes. Only the attempt that still owns the
+    // task's start moves its workflow on: a stale one fails with `tasks.attempt_superseded` and changes nothing.
     tasks::transaction(async {
+        if !crate::store::fence(task, attempt).await? {
+            return Err(crate::lifecycle::superseded());
+        }
         if prepare_start(task, evidence).await? {
             changed(task).await?;
         }
@@ -1331,6 +1336,17 @@ pub(crate) async fn start(
         publish::follow_up(Arc::clone(host), task, &resumed);
     }
     resumed
+}
+
+/// [`start`] for a test, as a newly claimed attempt that owns the task's start.
+#[cfg(test)]
+pub(crate) async fn start_claimed(
+    host: &Arc<dyn Host>,
+    task: i64,
+    evidence: Option<&str>,
+) -> HostResult<()> {
+    let attempt = crate::lifecycle::claim_for_test(task).await;
+    start(host, task, evidence, &attempt).await
 }
 
 /// Carries on with the task's pending step: a pending Project check, a publication that should start, or a queued

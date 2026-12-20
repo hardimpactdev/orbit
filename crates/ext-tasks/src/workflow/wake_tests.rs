@@ -103,9 +103,13 @@ pub(crate) struct Fake {
     /// How core refuses the next Instance destroys, while set.
     destroy_refusal: Mutex<Option<Refusal>>,
     /// How core refuses the next restricted clones, while set; otherwise the Project has no default Instance.
-    clone_refusal: Mutex<Option<Refusal>>,
+    pub(super) clone_refusal: Mutex<Option<Refusal>>,
     /// The restricted clones core was asked for.
     clones: std::sync::atomic::AtomicUsize,
+    /// While set, the next restricted clone notifies `clone_entered` and answers only once it is notified, as a slow
+    /// core does: a test holds a start attempt mid-clone with it.
+    pub(super) clone_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    pub(super) clone_entered: Arc<tokio::sync::Notify>,
     /// While set, a transaction that leaves a task publication recorded rolls back, as a failed commit would.
     rollback_publication: Mutex<bool>,
     /// Optional `task_slots` reported for the fake Linux node (`None` = uncapped).
@@ -887,7 +891,13 @@ impl Host for Fake {
         self.clones
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let refusal = self.clone_refusal.lock().unwrap().clone();
-        Box::pin(async {
+        let gate = self.clone_gate.lock().unwrap().take();
+        let entered = Arc::clone(&self.clone_entered);
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                entered.notify_one();
+                gate.notified().await;
+            }
             Err(refusal.unwrap_or_else(|| {
                 Refusal::conflict(
                     "instance.default_missing",
@@ -1349,6 +1359,8 @@ pub(crate) fn register(services: &mut laravel::container::Registrar) {
     {
         services.instance(crate::wake::WakeState::default());
         services.instance(crate::park::ParkState::default());
+        // Each test app has its own start workers: tests that run at once and share task IDs never skip a resume.
+        services.instance(crate::lifecycle::Starts::default());
         services.singleton(|_| async { Ok(Fake::default()) });
         services.singleton_as(|app| async move {
             let fake: Arc<Fake> = app.resolve::<Fake>().await?;
@@ -1601,7 +1613,7 @@ async fn a_failed_wake_flags_wake_failed_keeps_the_round_and_task_start_resumes_
 
     // task:start wakes the task instance and sends the kept round.
     *fake.wake_error.lock().unwrap() = None;
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     woken(&fake).await;
     assert_eq!(
         fake.calls(),
@@ -1628,7 +1640,7 @@ async fn task_start_recovery_wakes_before_it_resends_the_turn(_app: Application)
     .unwrap();
     store::save(group.id, &workflow).await.unwrap();
     let fake = fake("asleep").await;
-    start(&fake.host(), group.id, None).await.unwrap();
+    start_claimed(&fake.host(), group.id, None).await.unwrap();
     woken(&fake).await;
 
     assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
@@ -1785,7 +1797,7 @@ async fn republication_after_a_failed_wake_wakes_then_publishes(_app: Applicatio
     lifecycle::check_start(&task, Some(INSTANCE)).await.unwrap();
 
     let fake = fake("asleep").await;
-    start(&fake.host(), group.id, None).await.unwrap();
+    start_claimed(&fake.host(), group.id, None).await.unwrap();
     woken(&fake).await;
 
     assert_eq!(
@@ -1822,7 +1834,7 @@ async fn a_ready_task_instance_clears_a_stale_wake_failed(_app: Application) {
     .unwrap();
     // An operator woke the task instance by hand; no step is left.
     let fake = fake("awake").await;
-    start(&fake.host(), group.id, None).await.unwrap();
+    start_claimed(&fake.host(), group.id, None).await.unwrap();
 
     assert_eq!(fake.calls(), Vec::<&str>::new());
     assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
@@ -1926,7 +1938,7 @@ async fn a_turn_held_at_the_review_limit_wakes_nothing_until_task_start_releases
     );
 
     // task:start releases the one round: the task instance is woken first, then the turn goes out.
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     woken(&fake).await;
     assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
     let workflow = store::workflow(group.id).await.unwrap().unwrap();
@@ -1973,7 +1985,7 @@ async fn a_reviewer_turn_held_by_a_blocked_review_wakes_nothing_until_task_start
 
     // task:start releases the review with the operator's evidence: the task instance is woken first, then the reviewer
     // turn goes out on the same commit.
-    start(
+    start_claimed(
         &host,
         group.id,
         Some("swamp proof-verify task/start passed on Beast."),
@@ -2039,7 +2051,7 @@ async fn a_second_start_during_a_deferred_wake_refuses_its_evidence_instead_of_d
     let gate = Arc::new(tokio::sync::Notify::new());
     *fake.gate.lock().unwrap() = Some(Arc::clone(&gate));
 
-    start(&host, group.id, Some("First proof passed."))
+    start_claimed(&host, group.id, Some("First proof passed."))
         .await
         .unwrap();
     // Released and no longer blocked, in the same transaction, while the wake waits.
@@ -2052,7 +2064,7 @@ async fn a_second_start_during_a_deferred_wake_refuses_its_evidence_instead_of_d
             .review
             .held
     );
-    let refused = start(&host, group.id, Some("Second proof passed."))
+    let refused = start_claimed(&host, group.id, Some("Second proof passed."))
         .await
         .unwrap_err();
     assert_eq!(refused.code, "validation_failed", "{refused:?}");
@@ -2331,7 +2343,7 @@ async fn an_interactive_first_turn_the_conn_server_refuses_shows_the_refusal_and
         TEXT,
     ));
 
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     let task = tasks::find(group.id).await.unwrap();
     assert_eq!(attention(&task), Some(AttentionReason::TurnFailed));
     assert_eq!(
@@ -2350,7 +2362,7 @@ async fn an_interactive_first_turn_the_conn_server_refuses_shows_the_refusal_and
 
     // The Conn Server takes it now: task:start resends the same first turn, and the task is working.
     *fake.turn_refusal.lock().unwrap() = None;
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     let task = tasks::find(group.id).await.unwrap();
     assert_eq!(attention(&task), None);
     assert_eq!(interactive_view(&task).await.unwrap()["phase"], "working");
@@ -2417,9 +2429,9 @@ async fn refused_idle_thread_reconciles_last_configured_selection_including_swit
 
     // The first send on X is refused; corrected to Y, the same first turn is launched with Y and refused again.
     *fake.turn_refusal.lock().unwrap() = Some(refusal.clone());
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     set_implementer(group.id, "claude-sonnet-5-5", "low", 0).await;
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     // Back to X: the same first turn is launched with X and accepted.
     set_implementer(
         group.id,
@@ -2429,7 +2441,7 @@ async fn refused_idle_thread_reconciles_last_configured_selection_including_swit
     )
     .await;
     *fake.turn_refusal.lock().unwrap() = None;
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     assert!(turn_accepted(
         &store::workflow(group.id).await.unwrap().unwrap()
     ));
@@ -2626,7 +2638,7 @@ async fn reconcile_never_fails_turn_on_unknown_status_even_past_inactivity_windo
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     *fake.turn_status.lock().unwrap() = Some(TaskTurnStatus::Unknown);
 
     // Even 3 hours later, offline node / sleeping instance / transient 5xx (`Unknown`) must NEVER
@@ -2658,7 +2670,7 @@ async fn reconcile_seeds_legacy_turn_with_stale_updated_at_without_failing_on_fi
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     let agent = store::agent(store::agents(group.id, None).await.unwrap()[0].id)
         .await
         .unwrap();
@@ -2722,7 +2734,7 @@ async fn reconcile_probes_conn_without_holding_task_lock_and_skips_stale_commit(
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
 
     let gate = Arc::new(tokio::sync::Notify::new());
     *fake.turn_status_gate.lock().unwrap() = Some(Arc::clone(&gate));
@@ -2773,7 +2785,7 @@ async fn reconcile_flags_turn_failed_and_parks_when_conn_reports_missing_thread(
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     fake.calls.lock().unwrap().clear();
 
     *fake.turn_status.lock().unwrap() = Some(TaskTurnStatus::Failed {
@@ -2819,7 +2831,7 @@ async fn reconcile_watchdog_flags_stalls_without_killing_active_or_waiting_turns
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     let agent = store::agent(store::agents(group.id, None).await.unwrap()[0].id)
         .await
         .unwrap();
@@ -2910,7 +2922,7 @@ async fn reconcile_watchdog_flags_zero_progress_turn_and_parks(_app: Application
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     let agent = store::agent(store::agents(group.id, None).await.unwrap()[0].id)
         .await
         .unwrap();
@@ -2951,7 +2963,7 @@ async fn reconcile_watchdog_flags_ended_turn_whose_work_settled_never_arrived(_a
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     let now = Utc::now();
     let mut wf = store::workflow(group.id).await.unwrap().unwrap();
     if let Step::Agent(active) = &mut wf.step
@@ -3055,7 +3067,7 @@ async fn reconcile_watchdog_keeps_a_long_single_turn_whose_items_grow(_app: Appl
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     let agent = store::agent(store::agents(group.id, None).await.unwrap()[0].id)
         .await
         .unwrap();
@@ -3143,7 +3155,7 @@ async fn a_long_turn_whose_items_grow_moves_last_activity_at_but_never_updated_a
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     let agent = store::agent(store::agents(group.id, None).await.unwrap()[0].id)
         .await
         .unwrap();
@@ -3185,7 +3197,7 @@ async fn repeated_unchanged_metrics_never_move_last_activity_at(_app: Applicatio
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     let agent = store::agent(store::agents(group.id, None).await.unwrap()[0].id)
         .await
         .unwrap();
@@ -3250,7 +3262,7 @@ async fn live_progress_falls_back_to_acceptance_and_ends_with_a_failed_turn(_app
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     let accepted = Utc::now() + TimeDelta::hours(1);
     let set = |progress: Option<DateTime<Utc>>, failed: bool| async move {
         let mut wf = store::workflow(group.id).await.unwrap().unwrap();
@@ -3295,7 +3307,7 @@ async fn an_unreadable_workflow_state_falls_back_to_updated_at_without_failing_r
     let healthy = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, healthy.id, None).await.unwrap();
+    start_claimed(&host, healthy.id, None).await.unwrap();
     let progressed = Utc::now() + TimeDelta::hours(1);
     let mut wf = store::workflow(healthy.id).await.unwrap().unwrap();
     if let Step::Agent(active) = &mut wf.step
@@ -3357,7 +3369,7 @@ async fn reconcile_watchdog_counts_the_settle_window_from_continuation_progress(
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     let agent = store::agent(store::agents(group.id, None).await.unwrap()[0].id)
         .await
         .unwrap();
@@ -3427,7 +3439,7 @@ async fn assert_settle_waits_while_conn_holds_work(live: orbit_proto::conn::Thre
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     let agent = store::agent(store::agents(group.id, None).await.unwrap()[0].id)
         .await
         .unwrap();
@@ -3496,7 +3508,7 @@ async fn reconcile_watchdog_keeps_pending_work_across_failed_probes(_app: Applic
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     let agent = store::agent(store::agents(group.id, None).await.unwrap()[0].id)
         .await
         .unwrap();
@@ -3551,7 +3563,7 @@ async fn reconcile_watchdog_keeps_the_last_diff_across_failed_diff_reads(_app: A
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     let agent = store::agent(store::agents(group.id, None).await.unwrap()[0].id)
         .await
         .unwrap();
@@ -3600,7 +3612,7 @@ async fn reconcile_watchdog_flags_idle_turn_whose_activity_never_moves(_app: App
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     let agent = store::agent(store::agents(group.id, None).await.unwrap()[0].id)
         .await
         .unwrap();
@@ -4126,7 +4138,7 @@ async fn prompts_name_their_handoff_id_and_unusable_receipts_are_diagnosed(_app:
     store::save(group.id, &workflow).await.unwrap();
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     let first = handoff_in(&fake.prompts.lock().unwrap()[0]);
     // The handoff ID is the dispatch's Conn request ID, which the fake names the thread after.
     assert_eq!(thread_of(group.id).await, format!("thread-{first}"));
@@ -4199,7 +4211,7 @@ async fn a_receipt_read_the_node_does_not_answer_decides_nothing(_app: Applicati
     store::save(group.id, &workflow).await.unwrap();
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id, None).await.unwrap();
+    start_claimed(&host, group.id, None).await.unwrap();
     let handoff = handoff_in(&fake.prompts.lock().unwrap()[0]);
     let thread = thread_of(group.id).await;
     let event = |id: &str, event: Event| Observation {
@@ -4637,7 +4649,7 @@ async fn missed_settle(
     .unwrap();
     store::save(group.id, &workflow).await.unwrap();
     let fake = fake("awake").await;
-    start(&fake.host(), group.id, None).await.unwrap();
+    start_claimed(&fake.host(), group.id, None).await.unwrap();
     let handoff = handoff_in(&fake.prompts.lock().unwrap()[0]);
     let thread = thread_of(group.id).await;
     mark_turn_ended(group.id, Utc::now()).await;
@@ -4932,7 +4944,7 @@ async fn task_start_on_an_asleep_publish_failed_task_wakes_it_and_publishes(_app
     let fake = fake("asleep").await;
     let host = fake.host();
 
-    let refused = start(&host, group.id, None).await.unwrap_err();
+    let refused = start_claimed(&host, group.id, None).await.unwrap_err();
     assert_eq!(refused.code, "tasks.instance_waking", "{refused:?}");
     woken(&fake).await;
 

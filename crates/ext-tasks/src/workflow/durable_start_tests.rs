@@ -2,7 +2,7 @@
 //! together, a restart after that commit resends the turn, a task left without a workflow is flagged, and every
 //! `tasks.*` Operation records the task it runs for.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use chrono::Utc;
 use laravel::Application;
@@ -72,7 +72,9 @@ async fn a_restart_after_the_instance_is_bound_resends_the_saved_first_turn(_app
     let id = task("todo", NAME).await;
 
     // The copy is ready and bound; the Gateway stops before it hands the first turn to Conn.
-    crate::lifecycle::bind(id, INSTANCE, "{}").await.unwrap();
+    crate::lifecycle::bind_claimed(id, INSTANCE, "{}")
+        .await
+        .unwrap();
     let group = tasks::find(id).await.unwrap();
     assert_eq!(group.status, "running");
     assert!(group.attention.is_none());
@@ -112,7 +114,7 @@ async fn a_running_task_with_an_instance_and_no_workflow_is_flagged_and_task_sta
         .unwrap();
     // A normal running task with its workflow.
     let normal = task("todo", "task-2-copy").await;
-    crate::lifecycle::bind(normal, INSTANCE + 1, "{}")
+    crate::lifecycle::bind_claimed(normal, INSTANCE + 1, "{}")
         .await
         .unwrap();
     store::save(normal, &{
@@ -158,7 +160,7 @@ async fn a_running_task_with_an_instance_and_no_workflow_is_flagged_and_task_sta
     assert_eq!(tasks_store::stranded().await.unwrap(), Vec::<i64>::new());
 
     // `task:start` queues and sends the first turn; its acceptance clears the flag.
-    start(&host, stranded, None).await.unwrap();
+    start_claimed(&host, stranded, None).await.unwrap();
     let (prompts, request_ids) = (
         fake.prompts.lock().unwrap().clone(),
         fake.request_ids.lock().unwrap().len(),
@@ -217,7 +219,9 @@ async fn credentials_sql(statement: &'static str) {
 /// A bound task whose pending first turn waits for its Instance's credential, and the turn's saved request ID.
 async fn bound() -> (i64, Uuid) {
     let id = task("todo", NAME).await;
-    crate::lifecycle::bind(id, INSTANCE, "{}").await.unwrap();
+    crate::lifecycle::bind_claimed(id, INSTANCE, "{}")
+        .await
+        .unwrap();
     (id, pending(id).await.0)
 }
 
@@ -316,7 +320,7 @@ async fn a_revoked_credential_holds_the_first_turn_until_an_operator_reissues_it
     orbit_ext_ai_router::InstanceCredentials::reissue(&*host, INSTANCE)
         .await
         .unwrap();
-    start(&host, id, None).await.unwrap();
+    start_claimed(&host, id, None).await.unwrap();
     assert_eq!(*fake.request_ids.lock().unwrap(), [request_id]);
     assert!(tasks::find(id).await.unwrap().attention.is_none());
 }
@@ -508,7 +512,7 @@ async fn brief_review_dispatch_race_blocks_unapproved_edit(_app: Application) {
     assert_eq!((review.version, review.approved()), (Some(read + 1), false));
 
     // The durable dispatch boundary refuses: no Instance is bound, no first turn is saved, the task stays todo.
-    let refused = crate::lifecycle::bind(id, INSTANCE, "{}")
+    let refused = crate::lifecycle::bind_claimed(id, INSTANCE, "{}")
         .await
         .unwrap_err();
     assert_eq!(
@@ -555,7 +559,9 @@ async fn brief_review_dispatch_race_blocks_unapproved_edit(_app: Application) {
     )
     .await
     .unwrap();
-    crate::lifecycle::bind(id, INSTANCE, "{}").await.unwrap();
+    crate::lifecycle::bind_claimed(id, INSTANCE, "{}")
+        .await
+        .unwrap();
     assert_eq!(tasks::find(id).await.unwrap().status, "running");
     let (_, prompt) = pending(id).await;
     assert!(prompt.contains("Implement the requested work."), "{prompt}");
@@ -566,7 +572,9 @@ async fn brief_review_running_task_recovery_needs_no_fresh_approval(_app: Applic
     let fake = fake("awake").await;
     let host = fake.host();
     let (id, subtask) = queued_group().await;
-    crate::lifecycle::bind(id, INSTANCE, "{}").await.unwrap();
+    crate::lifecycle::bind_claimed(id, INSTANCE, "{}")
+        .await
+        .unwrap();
     // A todo subtask of a running task still changes: the brief moves to a version no one approved.
     tasks::update(subtask, &json!({"title": "Part, renamed"}))
         .await
@@ -678,4 +686,232 @@ async fn a_saved_and_started_backlog_task_stays_in_backlog_across_a_gateway_rest
         fake.operation_inputs().is_empty(),
         "no tasks.provision Operation started"
     );
+}
+
+/// Whether the task holds a retry of its start.
+async fn start_retry(task: i64) -> bool {
+    crate::retries::get(task, crate::retries::RetryKind::Start)
+        .await
+        .unwrap()
+        .is_some()
+}
+
+/// A requested `todo` start of Project 1, with its reservation, ready to resume.
+async fn requested_start() -> i64 {
+    let id = task("todo", NAME).await;
+    tasks_store::request_start(id, Utc::now()).await.unwrap();
+    id
+}
+
+/// Resumes the task's requested start, whose copy core holds until `gate` is notified and then refuses with a `503`
+/// that would schedule an automatic retry, and returns once the attempt is mid-clone.
+async fn attempt_mid_clone(
+    fake: &Arc<wake_tests::Fake>,
+    gate: &Arc<tokio::sync::Notify>,
+) -> tokio::task::JoinHandle<()> {
+    *fake.clone_refusal.lock().unwrap() = Some(Refusal::new(
+        503,
+        "instance.unavailable",
+        "Core did not answer.",
+    ));
+    *fake.clone_gate.lock().unwrap() = Some(Arc::clone(gate));
+    let host = fake.host();
+    let resumed = laravel::task::spawn(async move {
+        crate::lifecycle::resume_waiting(&host, None, crate::lifecycle::Claim::Wait)
+            .await
+            .unwrap();
+    });
+    tokio::time::timeout(Duration::from_secs(5), fake.clone_entered.notified())
+        .await
+        .expect("the attempt reached core's clone");
+    resumed
+}
+
+#[laravel::test(app = app)]
+async fn fencing_a_stale_attempt_binds_nothing_and_the_owning_attempt_binds(_app: Application) {
+    let id = task("todo", NAME).await;
+    let stale = crate::lifecycle::claim_for_test(id).await;
+    let owner = crate::lifecycle::claim_for_test(id).await;
+    assert_eq!(owner.generation, stale.generation + 1);
+    assert_ne!(owner.owner, stale.owner);
+
+    // The older attempt's copy came back late: it binds, flags and queues nothing.
+    let refused = crate::lifecycle::bind(id, INSTANCE, "{}", &stale)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, crate::lifecycle::ATTEMPT_SUPERSEDED);
+    assert_eq!(tasks::find(id).await.unwrap().status, "todo");
+    let binding = tasks_store::task_instance(id).await.unwrap().unwrap();
+    assert_eq!(binding.instance_id, None);
+    assert_eq!(tasks_store::applied_policy(id).await.unwrap(), None);
+    assert!(store::workflow(id).await.unwrap().is_none());
+
+    crate::lifecycle::bind(id, INSTANCE, "{}", &owner)
+        .await
+        .unwrap();
+    assert_eq!(tasks::find(id).await.unwrap().status, "running");
+    pending(id).await;
+}
+
+#[laravel::test(app = app)]
+async fn fencing_a_stale_attempt_moves_no_workflow_on(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let id = task("todo", NAME).await;
+    tasks_store::provisioned(id, INSTANCE, Utc::now())
+        .await
+        .unwrap();
+    let stale = crate::lifecycle::claim_for_test(id).await;
+    let owner = crate::lifecycle::claim_for_test(id).await;
+
+    let refused = start(&host, id, None, &stale).await.unwrap_err();
+    assert_eq!(refused.code, crate::lifecycle::ATTEMPT_SUPERSEDED);
+    assert!(store::workflow(id).await.unwrap().is_none());
+    assert!(!fake.calls().contains(&"task_turn"));
+
+    start(&host, id, None, &owner).await.unwrap();
+    assert!(store::workflow(id).await.unwrap().is_some());
+}
+
+#[laravel::test(app = app)]
+async fn fencing_a_recreated_reservation_never_matches_an_older_attempt(_app: Application) {
+    let id = task("todo", NAME).await;
+    let stale = crate::lifecycle::claim_for_test(id).await;
+    // Core refused the copy: the reservation went, and a later start made it again, its generation starting over.
+    assert!(tasks_store::release_reservation(id).await.unwrap());
+    tasks_store::reserve_instance(id, "task-1-again")
+        .await
+        .unwrap();
+    let owner = crate::lifecycle::claim_for_test(id).await;
+    assert_eq!(
+        owner.generation, stale.generation,
+        "the generation started over"
+    );
+    assert_ne!(owner.owner, stale.owner);
+
+    assert!(
+        !tasks::transaction(async { Ok(tasks_store::fence(id, &stale).await?) })
+            .await
+            .unwrap()
+    );
+    let refused = crate::lifecycle::bind(id, INSTANCE, "{}", &stale)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, crate::lifecycle::ATTEMPT_SUPERSEDED);
+    assert_eq!(
+        tasks_store::task_instance(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .instance_id,
+        None
+    );
+    crate::lifecycle::bind(id, INSTANCE, "{}", &owner)
+        .await
+        .unwrap();
+}
+
+#[laravel::test(app = app)]
+async fn fencing_a_cancel_invalidates_the_running_attempt(_app: Application) {
+    let id = task("todo", NAME).await;
+    let attempt = crate::lifecycle::claim_for_test(id).await;
+    // `task:cancel` ends the attempt's ownership before its teardown begins.
+    assert!(
+        tasks::transaction(async { Ok(tasks_store::invalidate_attempt(id).await?) })
+            .await
+            .unwrap()
+    );
+    let refused = crate::lifecycle::bind(id, INSTANCE, "{}", &attempt)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, crate::lifecycle::ATTEMPT_SUPERSEDED);
+    assert_eq!(tasks::find(id).await.unwrap().status, "todo");
+    assert!(store::workflow(id).await.unwrap().is_none());
+}
+
+#[laravel::test(app = app)]
+async fn fencing_a_stale_failure_after_a_restart_takeover_ends_flags_and_retries_nothing(
+    _app: Application,
+) {
+    let fake = fake("awake").await;
+    let id = requested_start().await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let resumed = attempt_mid_clone(&fake, &gate).await;
+
+    // A restarted Gateway's resume takes the start over while the old attempt still waits on core.
+    let owner = crate::lifecycle::claim_for_test(id).await;
+    gate.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), resumed)
+        .await
+        .expect("the stale attempt ended")
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    // The stale attempt's transient failure changed nothing: the start is still requested, unflagged, with no retry.
+    let row = tasks::find(id).await.unwrap();
+    assert_eq!(row.status, "todo");
+    assert!(row.attention.is_none(), "{:?}", row.attention);
+    let binding = tasks_store::task_instance(id).await.unwrap().unwrap();
+    assert!(binding.requested && binding.instance_id.is_none());
+    assert!(!start_retry(id).await);
+    assert!(
+        tasks::transaction(async { Ok(tasks_store::fence(id, &owner).await?) })
+            .await
+            .unwrap(),
+        "the newer attempt still owns the start"
+    );
+}
+
+#[laravel::test(app = app)]
+async fn fencing_the_owning_attempts_failure_still_flags_and_schedules_its_retry(
+    _app: Application,
+) {
+    let fake = fake("awake").await;
+    let id = requested_start().await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let resumed = attempt_mid_clone(&fake, &gate).await;
+    gate.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), resumed)
+        .await
+        .expect("the attempt ended")
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    assert_eq!(
+        tasks::find(id).await.unwrap().attention.map(|a| a.reason),
+        Some(AttentionReason::StartFailed)
+    );
+    assert!(
+        !tasks_store::task_instance(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .requested
+    );
+    assert!(start_retry(id).await);
+}
+
+#[laravel::test(app = app)]
+async fn fencing_a_cancelled_starts_late_failure_flags_and_retries_nothing(_app: Application) {
+    let fake = fake("awake").await;
+    let id = requested_start().await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let resumed = attempt_mid_clone(&fake, &gate).await;
+
+    // The task is cancelled while the attempt waits on core: its reservation goes with it.
+    tasks_store::end(id, TaskStatus::Cancelled, Utc::now())
+        .await
+        .unwrap();
+    gate.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), resumed)
+        .await
+        .expect("the stale attempt ended")
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let row = tasks::find(id).await.unwrap();
+    assert_eq!(row.status, "cancelled");
+    assert!(row.attention.is_none(), "{:?}", row.attention);
+    assert!(tasks_store::task_instance(id).await.unwrap().is_none());
+    assert!(!start_retry(id).await);
 }

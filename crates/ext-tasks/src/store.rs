@@ -547,6 +547,68 @@ pub(crate) async fn release_reservation(task: i64) -> Result<bool> {
     )
 }
 
+/// The provisioning attempt that owns a task's start: the unique owner token it claimed and the reservation's
+/// `attempt_generation` it advanced to. Only the attempt whose token and generation both still match may write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Attempt {
+    pub owner: String,
+    pub generation: i64,
+}
+
+/// Claims the task's reservation for a new provisioning attempt, in the caller's transaction: a new unique owner token
+/// and the next generation. Every earlier attempt stops matching at once, so its late writes change nothing. `None`
+/// when the task has no reservation.
+pub(crate) async fn claim_attempt(task: i64) -> Result<Option<Attempt>> {
+    let owner = uuid::Uuid::new_v4().simple().to_string();
+    let claimed = sql(
+        "UPDATE task_instances SET active_owner = ?2, attempt_generation = attempt_generation + 1
+         WHERE task_id = ?1",
+    )?
+    .bind(task)
+    .bind(&owner)
+    .update()
+    .await?;
+    if claimed == 0 {
+        return Ok(None);
+    }
+    let generation = sql("SELECT attempt_generation FROM task_instances WHERE task_id = ?1")?
+        .bind(task)
+        .scalar::<i64>()
+        .await?
+        .unwrap_or_default();
+    Ok(Some(Attempt { owner, generation }))
+}
+
+/// Whether `attempt` still owns the task's start, checked in the caller's transaction by a write that changes nothing,
+/// so the check holds the database's write lock until the transaction ends and no newer claim can come between it and
+/// the attempt's writes. A deleted reservation, or one made again, never matches: its owner token is new.
+pub(crate) async fn fence(task: i64, attempt: &Attempt) -> Result<bool> {
+    Ok(sql(
+        "UPDATE task_instances SET attempt_generation = attempt_generation
+         WHERE task_id = ?1 AND active_owner = ?2 AND attempt_generation = ?3",
+    )?
+    .bind(task)
+    .bind(&attempt.owner)
+    .bind(attempt.generation)
+    .update()
+    .await?
+        > 0)
+}
+
+/// Ends the ownership of whatever attempt owns the task's start, as a cancel or complete does before its teardown, so
+/// no attempt still running can bind, wait, retry or release the reservation afterwards. Returns whether an attempt
+/// owned it.
+pub(crate) async fn invalidate_attempt(task: i64) -> Result<bool> {
+    Ok(sql(
+        "UPDATE task_instances SET active_owner = NULL, attempt_generation = attempt_generation + 1
+         WHERE task_id = ?1 AND active_owner IS NOT NULL",
+    )?
+    .bind(task)
+    .update()
+    .await?
+        > 0)
+}
+
 /// Records that a start was requested, before it asks for its copy: a copy-admission signal that comes before the
 /// wait is recorded still finds the task.
 pub(crate) async fn request_start(task: i64, now: DateTime<Utc>) -> Result<()> {
