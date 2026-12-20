@@ -57,9 +57,12 @@ async fn native_target_budgets_are_independent_and_survive_forced_shutdown() {
             );
             hosts.push(browser);
         }
+        // Advance the shutdown deadlines without racing browser startup against virtual time.
+        tokio::time::pause();
         for browser in hosts {
             browser.close().await;
         }
+        tokio::time::resume();
     }
     std::fs::remove_dir_all(root).unwrap();
 }
