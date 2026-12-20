@@ -112,7 +112,7 @@ fn main() -> ExitCode {
     }
     // `orbit-gateway nats-config` renders NATS authorization and the optional WSS listener.
     if std::env::args().nth(1).as_deref() == Some("nats-config") {
-        return match nats_config::from_env(app::tool) {
+        return match nats_config::from_env(app::tool, app::offline_tool) {
             Ok(config) => {
                 print!("{config}");
                 ExitCode::SUCCESS

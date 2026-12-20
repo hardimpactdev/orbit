@@ -209,9 +209,12 @@ with binary.open('rb') as file:
     digest = hashlib.file_digest(file, 'sha256').hexdigest()
 (binary.parent.parent / 'release.json').write_text(json.dumps({'commit': commit, 'sha256': digest}))
 (root / 'current').symlink_to(commit[:12])
+unhealthy = Path('/run/s5-gateway-unhealthy')
+unhealthy.write_text('#!/bin/sh\nif [ "${1:-}" = "nats-config" ]; then exec /run/s5-gateway-build "$@"; fi\nexit 1\n')
+unhealthy.chmod(0o755)
 for sha, artifact, valid_digest in (
     ('a' * 40, '/bin/false', False),
-    ('b' * 40, '/bin/false', True),
+    ('b' * 40, str(unhealthy), True),
     (candidate, '/run/s5-gateway-candidate', True),
 ):
     if not sha:

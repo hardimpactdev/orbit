@@ -11,7 +11,7 @@ use tokio::process::Command;
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 use uuid::Uuid;
 
-use super::{Outcome, ResultRecord, backup, install};
+use super::{Outcome, ResultRecord, backup, broker_config, install};
 
 const SERVICE: &str = "orbit-gateway.service";
 pub(super) const ARG: &str = "release-swap";
@@ -30,6 +30,8 @@ pub(super) struct Plan {
     pub target: String,
     pub snapshot: PathBuf,
     pub restore_from: Option<PathBuf>,
+    #[serde(default)]
+    pub rollback: bool,
     pub database: PathBuf,
     pub health_url: String,
 }
@@ -149,6 +151,7 @@ async fn continue_swap(
 }
 
 trait Host {
+    async fn apply_broker_config(&mut self, commit: &str) -> Result<()>;
     fn flip(&mut self, commit: &str) -> Result<()>;
     async fn stop(&mut self) -> Result<()>;
     async fn restore(&mut self, source: &Path) -> Result<()>;
@@ -157,6 +160,20 @@ trait Host {
 }
 
 async fn switch(plan: &Plan, host: &mut impl Host, interrupted: bool) -> ResultRecord {
+    // Apply and reload the Hub host's own NATS broker config before flipping the Gateway symlink
+    // or starting the new Hub. Rolling back the Hub does not revert the broker config because
+    // the newer broker config is a superset that the older Hub accepts.
+    if !interrupted
+        && !plan.rollback
+        && let Err(err) = host.apply_broker_config(&plan.target).await
+    {
+        return ResultRecord::error(
+            Outcome::Failed,
+            "gateway.release_swap_failed",
+            format!("Could not apply the Hub's NATS broker config. {err:#}"),
+            Some(plan.snapshot.clone()),
+        );
+    }
     let candidate = async {
         ensure!(!interrupted, "the release swap was interrupted");
         if let Some(source) = &plan.restore_from {
@@ -170,6 +187,8 @@ async fn switch(plan: &Plan, host: &mut impl Host, interrupted: bool) -> ResultR
     let Err(err) = candidate else {
         return ResultRecord::verified(plan.snapshot.clone());
     };
+    // Switching back to the previous Hub intentionally keeps any applied broker config in place:
+    // the newer broker config is a superset that the previous Hub accepts.
     let recovery: Result<()> = async {
         if plan.restore_from.is_some() {
             host.stop().await?;
@@ -199,9 +218,19 @@ async fn switch(plan: &Plan, host: &mut impl Host, interrupted: bool) -> ResultR
 struct System<'a> {
     plan: &'a Plan,
     http: reqwest::Client,
+    gateway_pid: Option<u32>,
 }
 
 impl Host for System<'_> {
+    async fn apply_broker_config(&mut self, commit: &str) -> Result<()> {
+        let pid = self
+            .gateway_pid
+            .context("running Gateway process ID is unavailable")?;
+        let new_binary = install::binary(&self.plan.root, commit);
+        broker_config::apply_on_host(&new_binary, pid, &self.plan.database).await?;
+        Ok(())
+    }
+
     fn flip(&mut self, commit: &str) -> Result<()> {
         install::flip(&self.plan.root, commit)
     }
@@ -332,6 +361,7 @@ async fn worker(path: &Path) -> Result<()> {
         http: orbit_http::hardened_client(Duration::from_secs(2), Duration::from_secs(2))
             .timeout(Duration::from_secs(2))
             .build()?,
+        gateway_pid: None,
     };
     if !interrupted {
         let current = install::current(&plan.root)?;
@@ -339,12 +369,11 @@ async fn worker(path: &Path) -> Result<()> {
             current.commit == plan.previous,
             "the Gateway current link changed before the swap"
         );
-        ensure!(
-            service_pid()
-                .await
-                .is_some_and(|pid| runs_binary(pid, &install::binary(&plan.root, &plan.previous))),
-            "orbit-gateway.service is not running the selected Gateway binary"
-        );
+        let pid = service_pid()
+            .await
+            .filter(|&pid| runs_binary(pid, &install::binary(&plan.root, &plan.previous)))
+            .context("orbit-gateway.service is not running the selected Gateway binary")?;
+        host.gateway_pid = Some(pid);
         install::write_json(&started, &true)?;
     }
     let result = switch(&plan, &mut host, interrupted).await;
@@ -384,6 +413,7 @@ mod tests {
             target: "b".repeat(40),
             snapshot: root.join("snapshot"),
             restore_from: None,
+            rollback: false,
             database: root.join("gateway.db"),
             health_url: "http://127.0.0.1:8080/health".into(),
         }
@@ -416,9 +446,19 @@ mod tests {
     struct Fake {
         events: Vec<String>,
         unhealthy: Vec<String>,
+        broker_config_error: Option<String>,
     }
 
     impl Host for Fake {
+        async fn apply_broker_config(&mut self, commit: &str) -> Result<()> {
+            self.events.push(format!("broker_config:{commit}"));
+            if let Some(err) = &self.broker_config_error {
+                anyhow::bail!("{err}");
+            }
+            self.events.push("broker_reload".into());
+            Ok(())
+        }
+
         fn flip(&mut self, commit: &str) -> Result<()> {
             self.events.push(format!("flip:{commit}"));
             Ok(())
@@ -450,6 +490,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn forward_release_applies_and_reloads_broker_config_before_starting_new_hub() {
+        let root = tempfile::tempdir().unwrap();
+        let plan = plan(root.path());
+        let mut host = Fake::default();
+        let outcome = switch(&plan, &mut host, false).await;
+        assert_eq!(outcome.outcome, Outcome::Verified);
+        assert_eq!(
+            host.events,
+            [
+                format!("broker_config:{}", plan.target),
+                "broker_reload".into(),
+                format!("flip:{}", plan.target),
+                format!("probe:{}", plan.target),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn broker_config_failure_fails_before_swap_so_old_hub_keeps_running() {
+        let root = tempfile::tempdir().unwrap();
+        let plan = plan(root.path());
+        let mut host = Fake {
+            broker_config_error: Some("nats-server -t failed".into()),
+            ..Fake::default()
+        };
+        let outcome = switch(&plan, &mut host, false).await;
+        assert_eq!(outcome.outcome, Outcome::Failed);
+        assert_eq!(
+            outcome.error_code.as_deref(),
+            Some("gateway.release_swap_failed")
+        );
+        assert!(
+            outcome
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("nats-server -t failed")
+        );
+        assert_eq!(host.events, [format!("broker_config:{}", plan.target)]);
+    }
+
+    #[tokio::test]
+    async fn explicit_rollback_does_not_revert_broker_config() {
+        let root = tempfile::tempdir().unwrap();
+        let mut plan = plan(root.path());
+        plan.rollback = true;
+        let mut host = Fake::default();
+        let outcome = switch(&plan, &mut host, false).await;
+        assert_eq!(outcome.outcome, Outcome::Verified);
+        assert_eq!(
+            host.events,
+            [
+                format!("flip:{}", plan.target),
+                format!("probe:{}", plan.target),
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn a_bad_deploy_switches_back_without_touching_the_database() {
         let root = tempfile::tempdir().unwrap();
         let plan = plan(root.path());
@@ -462,6 +561,8 @@ mod tests {
         assert_eq!(
             host.events,
             [
+                format!("broker_config:{}", plan.target),
+                "broker_reload".into(),
                 format!("flip:{}", plan.target),
                 format!("probe:{}", plan.target),
                 format!("flip:{}", plan.previous),
@@ -474,6 +575,7 @@ mod tests {
     async fn a_failed_explicit_restore_reinstates_the_original_database_before_restarting() {
         let root = tempfile::tempdir().unwrap();
         let mut plan = plan(root.path());
+        plan.rollback = true;
         plan.restore_from = Some(root.path().join("previous-backup"));
         let mut host = Fake {
             unhealthy: vec![plan.target.clone()],

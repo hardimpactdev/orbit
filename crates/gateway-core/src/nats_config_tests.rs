@@ -1,6 +1,6 @@
-use super::{parse_url, render};
+use super::{parse_url, render, render_at};
 use crate::{nats_auth, pki};
-use chrono::Utc;
+use chrono::{TimeDelta, Utc};
 #[test]
 fn realtime_discovery_accepts_only_wss_urls_without_credentials() {
     for url in [
@@ -23,23 +23,113 @@ fn realtime_discovery_accepts_only_wss_urls_without_credentials() {
 }
 
 #[test]
-fn nats_config_writes_a_dns_leaf_and_replaces_the_private_pem() {
+fn nats_config_reuses_valid_pem_and_reissues_when_expiring_or_mismatched() {
     let keys = nats_auth::tests::keys();
-    let root = pki::new_root(Utc::now()).unwrap();
+    let now = Utc::now();
+    let root = pki::new_root(now).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let pem = dir.path().join("listener.pem");
     let url = parse_url("wss://nats.orbit:4223").unwrap().unwrap();
-    let render_config =
-        || render(&keys, &root, &url, "10.44.0.7:4223", pem.to_str().unwrap()).unwrap();
-    let config = render_config();
+    let config = render_at(
+        &keys,
+        &root,
+        &url,
+        "10.44.0.7:4223",
+        pem.to_str().unwrap(),
+        now,
+    )
+    .unwrap();
     assert!(config.contains("listen: \"10.44.0.7:4223\""));
     assert!(config.contains("tls { cert_file:"));
     assert!(!config.contains("BEGIN"));
     let original = std::fs::read(&pem).unwrap();
-    assert_eq!(render_config(), config);
+
+    // Still valid: the PEM is reused untouched and not re-issued.
+    assert_eq!(
+        render_at(
+            &keys,
+            &root,
+            &url,
+            "10.44.0.7:4223",
+            pem.to_str().unwrap(),
+            now + TimeDelta::days(30),
+        )
+        .unwrap(),
+        config
+    );
+    assert_eq!(
+        std::fs::read(&pem).unwrap(),
+        original,
+        "valid PEM must not be re-issued"
+    );
+
+    // Within RENEW_DAYS of expiry: the PEM is re-issued.
+    render_at(
+        &keys,
+        &root,
+        &url,
+        "10.44.0.7:4223",
+        pem.to_str().unwrap(),
+        now + TimeDelta::days(365 - pki::RENEW_DAYS + 1),
+    )
+    .unwrap();
     let renewed = std::fs::read(&pem).unwrap();
-    assert!(original != renewed);
-    let blocks = ::pem::parse_many(renewed).unwrap();
+    assert_ne!(renewed, original, "expiring PEM must be re-issued");
+
+    // A different Fleet Root CA forces re-issue.
+    let other_root = pki::new_root(now).unwrap();
+    render_at(
+        &keys,
+        &other_root,
+        &url,
+        "10.44.0.7:4223",
+        pem.to_str().unwrap(),
+        now,
+    )
+    .unwrap();
+    let rotated = std::fs::read(&pem).unwrap();
+    assert_ne!(rotated, renewed, "PEM under an old root must be re-issued");
+
+    // A different host forces re-issue (and IPv4/IPv6 SANs are verified too).
+    let ip_url = parse_url("wss://10.44.0.7:4223").unwrap().unwrap();
+    render_at(
+        &keys,
+        &other_root,
+        &ip_url,
+        "10.44.0.7:4223",
+        pem.to_str().unwrap(),
+        now,
+    )
+    .unwrap();
+    let ip_pem = std::fs::read(&pem).unwrap();
+    assert_ne!(ip_pem, rotated, "PEM for another host must be re-issued");
+    render_at(
+        &keys,
+        &other_root,
+        &ip_url,
+        "10.44.0.7:4223",
+        pem.to_str().unwrap(),
+        now + TimeDelta::days(1),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(&pem).unwrap(),
+        ip_pem,
+        "valid IP SAN PEM must be reused"
+    );
+
+    // Final DNS check and mode.
+    render_at(
+        &keys,
+        &root,
+        &url,
+        "10.44.0.7:4223",
+        pem.to_str().unwrap(),
+        now,
+    )
+    .unwrap();
+    let dns_pem = std::fs::read(&pem).unwrap();
+    let blocks = ::pem::parse_many(dns_pem).unwrap();
     assert_eq!(
         blocks.iter().map(::pem::Pem::tag).collect::<Vec<_>>(),
         ["CERTIFICATE", "PRIVATE KEY"]
