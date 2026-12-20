@@ -21,13 +21,24 @@
 //! tokens minted for its document-start script templates. They are keyed by `(PageId,
 //! DocumentId)`, never logged, and wiped when the next document commits.
 //!
+//! Document identity is decided **before** a document exists: the registry arms each page's next
+//! main-frame document with its [`DocumentId`] and its token-carrying document-start scripts
+//! ([`PageBackend::arm_document`]), and the backend injects them before the document's first
+//! script. A commit that claimed the current arm takes its id and the tokens of the scripts that
+//! ran; any other commit gets a fresh id and no tokens. Each commit re-arms the page.
+//!
+//! `ExecuteJs` and CDP commands never block the registry loop: each carries a [`Ticket`], and a
+//! backend may answer later with [`BackendEvent::JsCompleted`] or [`BackendEvent::CdpCompleted`].
+//! Requests still pending when their page closes are answered at once (`DocumentChanged`, or a
+//! CDP error), so no client waits forever.
+//!
 //! The registry does no I/O. [`Registry::handle`] and friends queue [`Outbound`] messages for the
 //! daemon to send; frame ring announcements carry a duplicate of the ring's descriptor.
 
-use crate::backend::{BackendEvent, PageBackend, PageSpec};
+use crate::backend::{ArmedScript, BackendEvent, PageBackend, PageSpec, Ticket};
 use conn_web::ipc::{FrameRingWriter, MAX_DIMENSION};
 use conn_web_proto::{
-    CdpRequest, ClientToHost, CloseReason, ConsoleAction, ConsoleLevel, ConsoleRule,
+    CdpOutcome, CdpRequest, ClientToHost, CloseReason, ConsoleAction, ConsoleLevel, ConsoleRule,
     ControllerEpoch, DialogId, DialogKind, DialogReply, DialogRequest, DocumentCommitted,
     DocumentId, ExecuteJs, FrameGeometry, FrameRingAnnouncement, HostToClient, InputEnvelope,
     InputSeq, JsOutcome, LoadingState, OpaqueBlob, PageId, PagePolicy, PageSnapshot, PickerId,
@@ -86,6 +97,22 @@ struct PendingPicker {
     request: PickerRequest,
 }
 
+/// A request a backend answers later.
+struct PendingRequest {
+    conn: ConnId,
+    request: RequestId,
+    page: PageId,
+    /// `ExecuteJs` (true) or CDP (false).
+    js: bool,
+}
+
+/// A page's next document, as armed.
+struct Armed {
+    document: DocumentId,
+    /// Template id and token, for every armed script.
+    tokens: Vec<(String, OpaqueBlob)>,
+}
+
 struct Page {
     id: PageId,
     profile: ProfileSelector,
@@ -112,6 +139,8 @@ struct Page {
     /// The current document's tokens, by template id.
     tokens: Vec<(DocumentId, String, OpaqueBlob)>,
     templates: BTreeMap<String, ScriptTokenTemplate>,
+    /// The next document, armed in the backend.
+    armed: Option<Armed>,
 }
 
 impl Page {
@@ -177,6 +206,8 @@ pub struct Registry<B> {
     pickers: BTreeMap<PickerId, PendingPicker>,
     next_page: u64,
     next_document: u64,
+    next_ticket: u64,
+    pending: BTreeMap<Ticket, PendingRequest>,
     tokens: TokenSource,
     out: Vec<Outbound>,
     shutting_down: bool,
@@ -189,6 +220,7 @@ impl<B> std::fmt::Debug for Registry<B> {
             .field("pages", &self.pages.keys().collect::<Vec<_>>())
             .field("dialogs", &self.dialogs.len())
             .field("pickers", &self.pickers.len())
+            .field("pending", &self.pending.len())
             .field("shutting_down", &self.shutting_down)
             .finish_non_exhaustive()
     }
@@ -271,6 +303,8 @@ impl<B: PageBackend> Registry<B> {
             pickers: BTreeMap::new(),
             next_page: 1,
             next_document: 1,
+            next_ticket: 1,
+            pending: BTreeMap::new(),
             tokens,
             out: Vec::new(),
             shutting_down: false,
@@ -280,6 +314,17 @@ impl<B: PageBackend> Registry<B> {
     /// The backend.
     pub fn backend(&self) -> &B {
         &self.backend
+    }
+
+    /// The backend, mutably (tests).
+    #[cfg(test)]
+    pub(crate) fn backend_mut_for_tests(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
+    /// Gives the backend back, for its own shutdown.
+    pub fn into_backend(self) -> B {
+        self.backend
     }
 
     /// True once a client asked the host to shut down.
@@ -525,11 +570,13 @@ impl<B: PageBackend> Registry<B> {
                     self.reject(conn, None, Some(page), RejectReason::InvalidArgument);
                 } else if let Some(p) = self.authorized(conn, None, page, epoch) {
                     p.templates.insert(template.id.clone(), template);
+                    self.arm(page);
                 }
             }
             ClientToHost::UnregisterScriptTemplate { page, epoch, id } => {
                 if let Some(p) = self.authorized(conn, None, page, epoch) {
                     p.templates.remove(&id);
+                    self.arm(page);
                 }
             }
         }
@@ -611,9 +658,11 @@ impl<B: PageBackend> Registry<B> {
             blob: None,
             tokens: Vec::new(),
             templates: BTreeMap::new(),
+            armed: None,
         };
         let snapshot = page.snapshot();
         self.pages.insert(id, page);
+        self.arm(id);
         self.send(
             conn,
             HostToClient::Attached {
@@ -765,8 +814,83 @@ impl<B: PageBackend> Registry<B> {
         p.ring.retire();
         self.dialogs.retain(|_, d| d.page != page);
         self.pickers.retain(|_, d| d.page != page);
+        // Nothing more can run in this page: fail its pending requests closed.
+        let orphaned: Vec<Ticket> = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| pending.page == page)
+            .map(|(ticket, _)| *ticket)
+            .collect();
+        for ticket in orphaned {
+            if let Some(pending) = self.pending.remove(&ticket) {
+                let message = if pending.js {
+                    HostToClient::JsResult {
+                        request: pending.request,
+                        outcome: JsOutcome::DocumentChanged { current: None },
+                    }
+                } else {
+                    HostToClient::CdpResult {
+                        request: pending.request,
+                        page,
+                        outcome: CdpOutcome::Error {
+                            code: -32000,
+                            message: "page closed".into(),
+                        },
+                    }
+                };
+                self.send(pending.conn, message);
+            }
+        }
         for conn in p.attached().collect::<Vec<_>>() {
             self.send(conn, HostToClient::PageClosed { page, reason });
+        }
+    }
+
+    fn ticket(&mut self) -> Ticket {
+        let ticket = Ticket(self.next_ticket);
+        self.next_ticket += 1;
+        ticket
+    }
+
+    /// Arms the page's next document with a fresh id and fresh tokens for its templates.
+    fn arm(&mut self, page: PageId) {
+        let Some(p) = self.pages.get(&page) else {
+            return;
+        };
+        let templates: Vec<ScriptTokenTemplate> = p.templates.values().cloned().collect();
+        let document = DocumentId(self.next_document);
+        self.next_document += 1;
+        let mut scripts = Vec::new();
+        let mut tokens = Vec::new();
+        for template in templates {
+            let Some(token) = (self.tokens)() else {
+                eprintln!(
+                    "conn-cef-host: no randomness for template {:?}; not injected",
+                    template.id
+                );
+                continue;
+            };
+            let literal = serde_json::Value::String(token.clone()).to_string();
+            scripts.push(ArmedScript {
+                id: template.id.clone(),
+                source: template
+                    .source
+                    .replacen(template.placeholder.as_str(), &literal, 1),
+                world: template.world,
+                origins: template.origins,
+                all_frames: template.all_frames,
+            });
+            tokens.push((template.id, OpaqueBlob(token.into_bytes())));
+        }
+        let armed = match self.backend.arm_document(page, document, &scripts) {
+            Ok(()) => Some(Armed { document, tokens }),
+            Err(err) => {
+                eprintln!("conn-cef-host: arm page {}: {err}", page.0);
+                None
+            }
+        };
+        if let Some(p) = self.pages.get_mut(&page) {
+            p.armed = armed;
         }
     }
 
@@ -813,26 +937,83 @@ impl<B: PageBackend> Registry<B> {
         let Some(p) = self.authorized(conn, Some(id), page, epoch) else {
             return;
         };
-        // Checked and run in one registry step: no commit can land in between.
+        // The registry's view first; the backend then re-checks document and origin in the
+        // renderer, immediately before it runs the script, because a commit the registry has not
+        // seen yet may already be on its way.
         let outcome = if p.document != Some(document) {
-            JsOutcome::DocumentChanged {
+            Some(JsOutcome::DocumentChanged {
                 current: p.document,
-            }
+            })
         } else if p.origin.as_deref() != Some(expected_origin.as_str()) {
-            JsOutcome::OriginMismatch {
+            Some(JsOutcome::OriginMismatch {
                 actual: p.origin.clone().unwrap_or_default(),
-            }
+            })
         } else {
-            self.backend
-                .execute_js(page, document, &world, &source, timeout_ms)
+            let ticket = self.ticket();
+            let outcome = self.backend.execute_js(
+                ticket,
+                page,
+                document,
+                &expected_origin,
+                &world,
+                &source,
+                timeout_ms,
+            );
+            if outcome.is_none() {
+                self.pending.insert(
+                    ticket,
+                    PendingRequest {
+                        conn,
+                        request: id,
+                        page,
+                        js: true,
+                    },
+                );
+            }
+            outcome
+        };
+        if let Some(outcome) = outcome {
+            self.send(
+                conn,
+                HostToClient::JsResult {
+                    request: id,
+                    outcome,
+                },
+            );
+        }
+    }
+
+    fn js_completed(&mut self, ticket: Ticket, outcome: JsOutcome) {
+        let Some(pending) = self.pending.remove(&ticket) else {
+            return;
+        };
+        // The backend knows the document changed, not what the registry calls the new one.
+        let outcome = match outcome {
+            JsOutcome::DocumentChanged { .. } => JsOutcome::DocumentChanged {
+                current: self.pages.get(&pending.page).and_then(|p| p.document),
+            },
+            other => other,
         };
         self.send(
-            conn,
+            pending.conn,
             HostToClient::JsResult {
-                request: id,
+                request: pending.request,
                 outcome,
             },
         );
+    }
+
+    fn cdp_completed(&mut self, ticket: Ticket, outcome: CdpOutcome) {
+        if let Some(pending) = self.pending.remove(&ticket) {
+            self.send(
+                pending.conn,
+                HostToClient::CdpResult {
+                    request: pending.request,
+                    page: pending.page,
+                    outcome,
+                },
+            );
+        }
     }
 
     fn input(&mut self, conn: ConnId, envelope: InputEnvelope) {
@@ -933,15 +1114,28 @@ impl<B: PageBackend> Registry<B> {
         if method.starts_with("Emulation.") {
             p.emulation.insert(method.clone());
         }
-        let outcome = self.backend.cdp(page, &method, &params);
-        self.send(
-            conn,
-            HostToClient::CdpResult {
-                request: id,
-                page,
-                outcome,
-            },
-        );
+        let ticket = self.ticket();
+        match self.backend.cdp(ticket, page, &method, &params) {
+            Some(outcome) => self.send(
+                conn,
+                HostToClient::CdpResult {
+                    request: id,
+                    page,
+                    outcome,
+                },
+            ),
+            None => {
+                self.pending.insert(
+                    ticket,
+                    PendingRequest {
+                        conn,
+                        request: id,
+                        page,
+                        js: false,
+                    },
+                );
+            }
+        }
     }
 
     fn dialog_reply(&mut self, conn: ConnId, reply: DialogReply) {
@@ -999,11 +1193,20 @@ impl<B: PageBackend> Registry<B> {
         match event {
             BackendEvent::DocumentCommitted {
                 page,
+                commit,
+                armed,
+                injected,
                 url,
                 origin,
                 can_go_back,
                 can_go_forward,
-            } => self.document_committed(page, url, origin, (can_go_back, can_go_forward)),
+            } => self.document_committed(
+                page,
+                (commit, armed, &injected),
+                url,
+                origin,
+                (can_go_back, can_go_forward),
+            ),
             BackendEvent::TitleChanged { page, title } => {
                 if let Some(p) = self.pages.get_mut(&page) {
                     p.title = title;
@@ -1060,21 +1263,47 @@ impl<B: PageBackend> Registry<B> {
                 }
             }
             BackendEvent::Crashed { page } => self.close(page, CloseReason::Crashed),
+            BackendEvent::JsCompleted { ticket, outcome } => self.js_completed(ticket, outcome),
+            BackendEvent::CdpCompleted { ticket, outcome } => self.cdp_completed(ticket, outcome),
         }
     }
 
     fn document_committed(
         &mut self,
         page: PageId,
+        (commit, armed, injected): (u64, Option<DocumentId>, &[String]),
         url: String,
         origin: String,
         (can_go_back, can_go_forward): (bool, bool),
     ) {
-        if !self.pages.contains_key(&page) {
+        let Some(p) = self.pages.get_mut(&page) else {
             return;
-        }
-        let document = DocumentId(self.next_document);
-        self.next_document += 1;
+        };
+        // The commit claimed the current arm: it is that document, holding the tokens of the
+        // scripts that ran in it. Anything else is a document no token was issued for.
+        let claimed = match (armed, p.armed.take()) {
+            (Some(claimed), Some(current)) if claimed == current.document => Some(current),
+            (_, current) => {
+                p.armed = current;
+                None
+            }
+        };
+        let (document, tokens) = match claimed {
+            Some(Armed { document, tokens }) => (
+                document,
+                tokens
+                    .into_iter()
+                    .filter(|(id, _)| injected.contains(id))
+                    .map(|(id, token)| (document, id, token))
+                    .collect(),
+            ),
+            None => {
+                let document = DocumentId(self.next_document);
+                self.next_document += 1;
+                (document, Vec::new())
+            }
+        };
+        self.backend.bind_document(page, commit, document);
         // Dialogs and pickers of the old document can no longer be answered.
         self.dialogs.retain(|_, d| d.page != page);
         self.pickers.retain(|_, d| d.page != page);
@@ -1092,41 +1321,6 @@ impl<B: PageBackend> Registry<B> {
         p.can_go_back = can_go_back;
         p.can_go_forward = can_go_forward;
         p.loading = LoadingState::Idle;
-
-        // Document-start templates for this origin, each with a fresh token.
-        let templates: Vec<ScriptTokenTemplate> = p
-            .templates
-            .values()
-            .filter(|t| t.origins.contains(&origin))
-            .cloned()
-            .collect();
-        let mut tokens = Vec::new();
-        for template in templates {
-            let Some(token) = (self.tokens)() else {
-                eprintln!(
-                    "conn-cef-host: no randomness for template {:?}; not injected",
-                    template.id
-                );
-                continue;
-            };
-            let literal = serde_json::Value::String(token.clone()).to_string();
-            let source = template
-                .source
-                .replacen(template.placeholder.as_str(), &literal, 1);
-            match self.backend.inject_document_start(
-                page,
-                document,
-                &source,
-                &template.world,
-                template.all_frames,
-            ) {
-                Ok(()) => tokens.push((document, template.id, OpaqueBlob(token.into_bytes()))),
-                Err(err) => eprintln!(
-                    "conn-cef-host: inject template {:?} into page {}: {err}",
-                    template.id, page.0
-                ),
-            }
-        }
         let Some(p) = self.pages.get_mut(&page) else {
             return;
         };
@@ -1158,6 +1352,9 @@ impl<B: PageBackend> Registry<B> {
             for message in messages {
                 self.send(to, message);
             }
+        }
+        if self.pages.get(&page).is_some_and(|p| p.armed.is_none()) {
+            self.arm(page);
         }
     }
 

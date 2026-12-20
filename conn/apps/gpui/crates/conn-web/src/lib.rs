@@ -14,6 +14,7 @@ mod cdp;
 mod context_menu;
 mod download;
 mod frame;
+pub mod host_page;
 #[cfg(target_os = "macos")]
 pub mod ipc;
 mod load_error;
@@ -687,6 +688,42 @@ impl WebRuntime {
         }
     }
 
+    /// Starts CEF for the persistent CEF host: like [`WebRuntime::start_with_options`], but
+    /// `cef_initialize` runs before this returns, in a process that runs no AppKit run loop, with
+    /// an external message pump the caller drives with [`WebRuntime::pump`] on the main thread.
+    /// The runtime reaches [`WebRuntimeState::Running`] during a later pump.
+    ///
+    /// # Errors
+    ///
+    /// As [`WebRuntime::start_with_options`].
+    pub fn start_pumped(&self, options: StartOptions) -> Result<(), WebError> {
+        #[cfg(target_os = "macos")]
+        {
+            mac::host::start_pumped(options)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = options;
+            Err(WebError::Unsupported(
+                "CEF is not supported on this platform",
+            ))
+        }
+    }
+
+    /// Runs one pass of Chromium's message loop after [`WebRuntime::start_pumped`]. Main thread
+    /// only; does nothing before the start or after [`WebRuntime::shutdown_pumped`].
+    pub fn pump(&self) {
+        #[cfg(target_os = "macos")]
+        mac::host::pump();
+    }
+
+    /// Shuts down CEF started with [`WebRuntime::start_pumped`]. Close every view and pump until
+    /// they are gone first. CEF cannot start again in this process.
+    pub fn shutdown_pumped(&self) {
+        #[cfg(target_os = "macos")]
+        mac::host::shutdown_pumped();
+    }
+
     /// Releases the panel profiles' request contexts and asks Chromium's nested message loop to
     /// exit, if running.
     pub fn quit(&self) {
@@ -889,6 +926,54 @@ impl BrowserView {
             Err(WebError::Unsupported(
                 "enable the `cef` feature on macOS to create a BrowserView",
             ))
+        }
+    }
+
+    /// A page of the persistent CEF host ([`host_page`]): [`Self::create_with_policy`], plus the
+    /// renderer binding of `host_page`. Its renderer claims document-start scripts from the arm
+    /// file at `arm` (absolute), and its renderer messages, renderer crash and console messages
+    /// reach `signals` on CEF's UI thread.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create`].
+    pub fn create_hosted(
+        bounds: Rect,
+        scale: f32,
+        url: &str,
+        profile: &BrowserProfile,
+        policy: Option<std::sync::Arc<dyn RequestPolicy>>,
+        arm: &std::path::Path,
+        signals: host_page::HostSignalSink,
+    ) -> Result<Self, WebError> {
+        #[cfg(target_os = "macos")]
+        {
+            let inner = mac::view::MacBrowserView::create_hosted(
+                bounds, scale, url, profile, policy, arm, signals,
+            )?;
+            Ok(Self { inner })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (bounds, scale, url, profile, policy, arm, signals);
+            Err(WebError::Unsupported(
+                "CEF is not supported on this platform",
+            ))
+        }
+    }
+
+    /// Sends a host page's renderer one [`host_page::BrowserMessage`] through the current main
+    /// frame. Call on the main (CEF UI) thread. Returns `false` when it could not be sent.
+    #[must_use]
+    pub fn send_host_message(&self, message: &host_page::BrowserMessage) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.inner.send_host_message(message)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = message;
+            false
         }
     }
 
