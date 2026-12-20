@@ -57,16 +57,24 @@ fn nats_config_writes_a_dns_leaf_and_replaces_the_private_pem() {
 /// `orbit-gateway nats-config` output as it was before the renderer moved to `orbit_proto::nats`, byte for byte.
 pub(crate) const GOLDEN_AUTHORIZATION: &str = r##"# Orbit NATS authorization, from `orbit-gateway nats-config`. Public keys only; the seed
 # stays in the Gateway's environment (ORBIT_NATS_SEED).
+ping_interval: 20s
+ping_max: 2
 system_account: SYS
 accounts {
 SYS { exports: [
 { service: "$SYS.REQ.SERVER.*.CONNZ", accounts: [ORBIT] }
 { service: "$SYS.REQ.SERVER.*.KICK", accounts: [ORBIT] }
+{ service: "$SYS.REQ.ACCOUNT.ORBIT.CONNZ", accounts: [ORBIT] }
+{ stream: "$SYS.ACCOUNT.ORBIT.CONNECT", accounts: [ORBIT] }
+{ stream: "$SYS.ACCOUNT.ORBIT.DISCONNECT", accounts: [ORBIT] }
 ] }
 ORBIT { jetstream: enabled, users: [ { nkey: UA245W7G3G7NWBTJMYH4X2ZGMHHPY7LNSV5DKN5VMQKJNUF4U43R47VA, allowed_connection_types: [ STANDARD ] } ]
 imports: [
 { service: { account: SYS, subject: "$SYS.REQ.SERVER.*.CONNZ" } }
 { service: { account: SYS, subject: "$SYS.REQ.SERVER.*.KICK" } }
+{ service: { account: SYS, subject: "$SYS.REQ.ACCOUNT.ORBIT.CONNZ" } }
+{ stream: { account: SYS, subject: "$SYS.ACCOUNT.ORBIT.CONNECT" } }
+{ stream: { account: SYS, subject: "$SYS.ACCOUNT.ORBIT.DISCONNECT" } }
 ]
 }
 }
