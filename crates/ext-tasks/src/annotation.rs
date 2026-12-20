@@ -16,6 +16,10 @@
 //! - [`Stage::Ended`] (merged, cancelled or otherwise ended): the reservation goes, if that task still owns it, and the
 //!   batch is accepted afresh.
 //!
+//! Held batches belong to the task that owns the reservation. A task that gives it back at its durable end before its
+//! held batches went sends nothing more; the task that takes the Project next takes them over ([`Arrival::carried`]),
+//! and a held batch sent again then is placed afresh rather than answering the task that ended.
+//!
 //! A held batch never depends on the request that brought it: [`drain`] runs at arrival and on the retries tick
 //! ([`crate::retries::scheduled`]), and delivers whatever the task's stage now admits.
 
@@ -101,6 +105,9 @@ pub(crate) struct Arrival {
     pub stage: Option<Stage>,
     /// The same batch was placed before; nothing new was recorded.
     pub replayed: bool,
+    /// Batches a task that ended before they went had held, now held by `task` as its own late batches, oldest first.
+    /// They go by `task`'s stage like any late batch.
+    pub carried: Vec<String>,
 }
 
 /// The reserved task's stage.
@@ -206,6 +213,7 @@ fn replay(found: &Placed, digest: &str) -> HostResult<Arrival> {
         route: found.route,
         stage: None,
         replayed: true,
+        carried: Vec::new(),
     })
 }
 
@@ -244,16 +252,37 @@ where
     let digest = sha256(annotations);
     // A merged or ended owner gives the Project back once; the second pass meets a free Project or a live successor.
     for _ in 0..2 {
+        let mut orphaned = false;
         if let Some(found) = placed(project, kind, batch).await? {
-            return replay(&found, &digest);
+            if found.route != Route::Held || owns(found.task).await? {
+                return replay(&found, &digest);
+            }
+            // The batch is still held by a task that gave the Project back (it merged, was cancelled or ended)
+            // before the batch went: it is placed afresh below, with the Project's other orphaned batches.
+            replay(&found, &digest)?;
+            orphaned = true;
         }
         let digest = digest.as_str();
+        let carried = std::sync::Mutex::new(Vec::new());
         let accepted = reservation::accept(project, kind, batch, || async {
             let task = create().await?;
-            record(project, kind, batch, task, None, digest, Route::Created).await?;
+            let mut moved = carry(project, kind, task).await?;
+            if moved.iter().any(|held| held == batch) {
+                // The orphaned batch itself created this task: it is the task's own, not a late batch.
+                moved.retain(|held| held != batch);
+                created(project, kind, batch, task).await?;
+            } else {
+                record(project, kind, batch, task, None, digest, Route::Created).await?;
+            }
+            *carried
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = moved;
             Ok(task)
         })
         .await?;
+        let carried = carried
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let task = match accepted {
             Acceptance::Created { task } => {
                 return Ok(Arrival {
@@ -261,6 +290,7 @@ where
                     route: Route::Created,
                     stage: None,
                     replayed: false,
+                    carried,
                 });
             }
             Acceptance::Replayed { task } => {
@@ -269,6 +299,7 @@ where
                     route: Route::Created,
                     stage: None,
                     replayed: true,
+                    carried: Vec::new(),
                 });
             }
             Acceptance::Owned { task } => task,
@@ -281,10 +312,13 @@ where
             reservation::release(task).await?;
             continue;
         }
-        let held = tasks::transaction(async {
-            // A concurrent arrival of the same batch recorded it first: answer that.
+        let (replayed, carried) = tasks::transaction(async {
+            // Batches a task that ended still held join the live owner first, the orphaned batch itself included.
+            let carried = carry(project, kind, task).await?;
+            // A concurrent arrival of the same batch recorded it first: answer that placement.
             if let Some(found) = placed(project, kind, batch).await? {
-                return replay(&found, digest).map(Err);
+                replay(&found, digest)?;
+                return Ok((!orphaned, carried));
             }
             record(
                 project,
@@ -296,29 +330,98 @@ where
                 Route::Held,
             )
             .await?;
-            Ok(Ok(()))
+            Ok((false, carried))
         })
         .await?;
-        if let Err(replayed) = held {
-            return Ok(replayed);
-        }
         if let Err(error) = drain(host, task).await {
             tracing::warn!(task, code = error.code, "Held annotations stay held");
         }
-        let route = placed(project, kind, batch)
-            .await?
-            .map_or(Route::Held, |found| found.route);
+        let found = placed(project, kind, batch).await?;
         return Ok(Arrival {
-            task,
-            route,
+            task: found.as_ref().map_or(task, |found| found.task),
+            route: found.map_or(Route::Held, |found| found.route),
             stage: Some(stage),
-            replayed: false,
+            replayed,
+            carried: carried.into_iter().filter(|held| held != batch).collect(),
         });
     }
     Err(Refusal::conflict(
         "tasks.reservation_taken",
         "The Project's annotator task changed while the batch was accepted. Retry the batch.",
     ))
+}
+
+/// Whether `task` holds a Project reservation. Only that task's held batches go; a task that gave its reservation back
+/// at its durable end, however long its teardown takes, holds none, and its batches wait for the next owner.
+async fn owns(task: i64) -> HostResult<bool> {
+    Ok(
+        store::sql("SELECT EXISTS (SELECT 1 FROM task_project_reservations WHERE task_id = ?1)")?
+            .bind(task)
+            .scalar::<bool>()
+            .await
+            .map_err(database_error)?
+            .unwrap_or(false),
+    )
+}
+
+/// Moves the batches still held by tasks of `project` that no longer own its reservation (they merged, were cancelled
+/// or ended before the batches went) to `task`, the task that holds the Project now, as late batches of its own, each
+/// to go by its stage. A delivery the earlier task began is dropped: `task` sends them under its own request ID. Returns the moved batches, oldest first. Runs in the caller's
+/// transaction.
+async fn carry(project: i64, kind: Kind, task: i64) -> HostResult<Vec<String>> {
+    macro_rules! orphaned {
+        () => {
+            "project_id = ?1 AND kind = ?2 AND route = 'held' AND task_id <> ?3
+        AND NOT EXISTS (SELECT 1 FROM task_project_reservations r
+            WHERE r.project_id = ?1 AND r.kind = ?2 AND r.task_id = task_annotation_batches.task_id)"
+        };
+    }
+    let moved = store::sql(concat!(
+        "SELECT batch_id FROM task_annotation_batches WHERE ",
+        orphaned!(),
+        " ORDER BY received_at, batch_id"
+    ))?
+    .bind(project)
+    .bind(kind.as_str())
+    .bind(task)
+    .select()
+    .await
+    .map_err(database_error)?
+    .iter()
+    .map(|row| row.try_get(0))
+    .collect::<laravel::Result<Vec<String>>>()
+    .map_err(database_error)?;
+    if !moved.is_empty() {
+        store::sql(concat!(
+            "UPDATE task_annotation_batches SET task_id = ?3, delivery_id = NULL WHERE ",
+            orphaned!()
+        ))?
+        .bind(project)
+        .bind(kind.as_str())
+        .bind(task)
+        .statement()
+        .await
+        .map_err(database_error)?;
+    }
+    Ok(moved)
+}
+
+/// Marks carried batch `batch` as the one that created `task`.
+async fn created(project: i64, kind: Kind, batch: &str, task: i64) -> HostResult<()> {
+    store::sql(
+        "UPDATE task_annotation_batches SET route = 'created', annotations = NULL, delivery_id = NULL,
+             delivered_at = ?5
+         WHERE project_id = ?1 AND kind = ?2 AND batch_id = ?3 AND task_id = ?4",
+    )?
+    .bind(project)
+    .bind(kind.as_str())
+    .bind(batch)
+    .bind(task)
+    .bind(store::ts(Utc::now()))
+    .statement()
+    .await
+    .map_err(database_error)?;
+    Ok(())
 }
 
 /// One held batch of a delivery.
@@ -485,6 +588,10 @@ async fn send_correction(
 pub(crate) async fn drain(host: &Arc<dyn Host>, task: i64) -> HostResult<usize> {
     let mut sent = 0;
     loop {
+        // A task that gave the Project back sends nothing more; its batches go to the task that takes it next.
+        if !owns(task).await? {
+            return Ok(sent);
+        }
         let group = tasks::find(task).await?;
         let route = match stage(&group).await? {
             Stage::Editing => Route::Turn,

@@ -4,11 +4,11 @@ use laravel::db::Transaction;
 /// (`crate::annotation`). Additive.
 ///
 /// The primary key `(project_id, kind, batch_id)` makes an arrival idempotent: the same batch accepted again answers
-/// its first placement, even after the task it went to ended. `task_id` is the task the batch created (`created`) or
-/// reached late. A late batch is `held` until a drain delivers it as an interactive follow-up turn (`turn`) or an
-/// open pull request's correction round (`correction`); `annotations` keeps its text until then, and `delivery_id`
-/// names the one attempt its batches are replayed under, so a retried delivery is the same turn or round. A row goes
-/// with its task and its Project.
+/// its placement, even after the task it went to ended. `task_id` is the task the batch created (`created`) or reached
+/// late; a held batch whose task gave the reservation back moves to the task that takes the Project next. A late batch
+/// is `held` until a drain delivers it as an interactive follow-up turn (`turn`) or an open pull request's correction
+/// round (`correction`); `annotations` keeps its text until then, and `delivery_id` names the one attempt its batches
+/// are replayed under, so a retried delivery is the same turn or round. A row goes with its task and its Project.
 pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     for statement in [
         "CREATE TABLE task_annotation_batches (

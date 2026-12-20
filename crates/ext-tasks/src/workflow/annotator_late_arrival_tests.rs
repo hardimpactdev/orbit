@@ -24,7 +24,8 @@ async fn first(fake: &Arc<Fake>, task: i64) {
             task,
             route: Route::Created,
             stage: None,
-            replayed: false
+            replayed: false,
+            carried: Vec::new(),
         }
     );
 }
@@ -110,7 +111,8 @@ async fn annotator_late_arrival_appends_to_a_pending_task(_app: Application) {
             task,
             route: Route::Held,
             stage: Some(Stage::Pending),
-            replayed: false
+            replayed: false,
+            carried: Vec::new(),
         }
     );
     assert_eq!(annotation::held(task).await.unwrap(), [LATE]);
@@ -146,7 +148,8 @@ async fn annotator_late_arrival_goes_as_one_idempotent_turn_while_editing(_app: 
             task: group.id,
             route: Route::Turn,
             stage: Some(Stage::Editing),
-            replayed: false
+            replayed: false,
+            carried: Vec::new(),
         }
     );
     assert_eq!(turns(&fake), 1);
@@ -331,7 +334,7 @@ async fn annotator_late_arrival_is_held_until_the_pull_request_opens_then_correc
 }
 
 #[laravel::test(app = app)]
-async fn annotator_late_arrival_after_a_merge_starts_a_fresh_task(_app: Application) {
+async fn annotator_late_arrival_held_through_a_merge_reaches_the_fresh_task(_app: Application) {
     use orbit_extension::task_pull_requests::TaskPullRequests as _;
 
     let group = task_with_instance().await;
@@ -353,16 +356,107 @@ async fn annotator_late_arrival_after_a_merge_starts_a_fresh_task(_app: Applicat
         .unwrap();
     assert_eq!(owner().await, None);
 
+    // The merge released the Project while LATE still waited for the correction checks (no approval was offered).
+    assert_eq!(annotation::held(group.id).await.unwrap(), [LATE]);
+    assert_eq!(annotation::drain(&fake.host(), group.id).await.unwrap(), 0);
+
+    // The next batch's fresh task takes LATE over as a late batch of its own.
     let fresh = new_task("backlog").await;
     let arrival = arrive(&fake, "batch-e", "Fix the menu.", fresh)
         .await
         .unwrap();
     assert_eq!((arrival.task, arrival.route), (fresh, Route::Created));
+    assert_eq!(arrival.carried, [LATE]);
     assert_eq!(owner().await, Some(fresh));
-    // A batch the merged task already took replays there and creates nothing.
+    assert_eq!(annotation::held(fresh).await.unwrap(), [LATE]);
+    assert_eq!(
+        annotation::held(group.id).await.unwrap(),
+        Vec::<String>::new()
+    );
+    // LATE sent again answers the task that holds it now, and creates nothing.
     let replay = arrive(&fake, LATE, NOTE, 0).await.unwrap();
     assert!(replay.replayed);
-    assert_eq!(replay.task, group.id);
+    assert_eq!((replay.task, replay.route), (fresh, Route::Held));
+}
+
+#[laravel::test(app = app)]
+async fn annotator_late_arrival_held_through_a_cancel_reaches_the_next_task(_app: Application) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    first(&fake, group.id).await;
+    // The task is at work: LATE is held.
+    let late = arrive(&fake, LATE, NOTE, 0).await.unwrap();
+    assert_eq!(
+        (late.route, late.stage),
+        (Route::Held, Some(Stage::Finishing))
+    );
+    // task:cancel gives the Project back before the Instance is removed; the removal still fails.
+    *fake.destroy_refusal.lock().unwrap() = Some(Refusal::new(
+        503,
+        "node.unavailable",
+        "Node dev is offline.",
+    ));
+    lifecycle::close(
+        &fake.host(),
+        group.id,
+        lifecycle::End::Cancel,
+        crate::teardown::Check::Work,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(owner().await, None);
+    assert!(tasks::find(group.id).await.unwrap().ended_at.is_none());
+    // The cancelling task sends nothing more, however long its teardown takes.
+    annotation::drain_all(&fake.host()).await.unwrap();
+    assert_eq!(annotation::held(group.id).await.unwrap(), [LATE]);
+
+    // The next batch's task takes LATE over; it goes by that task's stage, pending for now.
+    let fresh = new_task("backlog").await;
+    let arrival = arrive(&fake, "batch-c", "Fix the menu.", fresh)
+        .await
+        .unwrap();
+    assert_eq!((arrival.task, arrival.route), (fresh, Route::Created));
+    assert_eq!(arrival.carried, [LATE]);
+    assert_eq!(owner().await, Some(fresh));
+    assert_eq!(annotation::held(fresh).await.unwrap(), [LATE]);
+    assert_eq!(
+        annotation::held(group.id).await.unwrap(),
+        Vec::<String>::new()
+    );
+}
+
+#[laravel::test(app = app)]
+async fn annotator_late_arrival_held_by_an_ended_task_sent_again_starts_the_next_task(
+    _app: Application,
+) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    first(&fake, group.id).await;
+    let late = arrive(&fake, LATE, NOTE, 0).await.unwrap();
+    assert_eq!(late.route, Route::Held);
+    tasks_store::end(group.id, TaskStatus::Cancelled, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(owner().await, None);
+
+    // No other batch came: LATE sent again creates the next task itself, as that task's own batch.
+    let fresh = new_task("backlog").await;
+    let arrival = arrive(&fake, LATE, NOTE, fresh).await.unwrap();
+    assert_eq!(
+        arrival,
+        Arrival {
+            task: fresh,
+            route: Route::Created,
+            stage: None,
+            replayed: false,
+            carried: Vec::new(),
+        }
+    );
+    assert_eq!(owner().await, Some(fresh));
+    assert_eq!(annotation::held(fresh).await.unwrap(), Vec::<String>::new());
+    // Its other text is still refused.
+    let refused = arrive(&fake, LATE, "Other text.", 0).await.unwrap_err();
+    assert_eq!(refused.code, "tasks.idempotency_conflict");
 }
 
 #[laravel::test(app = app)]
@@ -390,7 +484,8 @@ async fn annotator_late_arrival_after_a_cut_off_cancel_releases_and_starts_afres
             task: fresh,
             route: Route::Created,
             stage: None,
-            replayed: false
+            replayed: false,
+            carried: Vec::new(),
         }
     );
     assert_eq!(owner().await, Some(fresh));
