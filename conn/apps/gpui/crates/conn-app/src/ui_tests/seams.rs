@@ -47,7 +47,7 @@ fn layout_widths(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> (f32, f32) {
 
 #[gpui_kit::test]
 fn add_panel_menu_fits_at_the_right_window_edge(cx: &mut TestAppContext) {
-    use conn_state::{PanelSurface, RightPanelTab};
+    use conn_state::PanelSurface;
 
     let (window, app) = mount_with_right_panel(cx);
     let minimum = size(
@@ -82,10 +82,14 @@ fn add_panel_menu_fits_at_the_right_window_edge(cx: &mut TestAppContext) {
             app.read(cx).right_panel_tabs().active(),
             Some(&PanelSurface::File("document-8.md".into()))
         );
-        window.click("right-panel-add-Mission Control", cx);
-        assert_eq!(
-            app.read(cx).right_panel_tabs().active(),
-            Some(&PanelSurface::Kind(RightPanelTab::Tasks))
+        // Browser is always offered, with or without a thread.
+        window.click("right-panel-add-Browser", cx);
+        assert!(
+            matches!(
+                app.read(cx).right_panel_tabs().active(),
+                Some(PanelSurface::Browser(_))
+            ),
+            "the new Browser tab is shown"
         );
         assert!(window.try_find_by_label("Add panel").is_none());
     })

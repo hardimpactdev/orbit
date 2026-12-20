@@ -242,7 +242,7 @@ mod tests {
     #[test]
     fn a_dist_root_is_a_static_panel_built_from_its_frozen_lockfile() {
         assert!(serves_static_build(
-            "/srv/workspace/conn/apps/gpui/panels/tasks/dist"
+            "/srv/workspace/conn/apps/gpui/panels/pull-request/dist"
         ));
         assert!(serves_static_build("dist/"));
         assert!(!serves_static_build("/srv/workspace/public"));
@@ -250,13 +250,13 @@ mod tests {
         assert_eq!(web_serve("/srv/workspace/public"), WEB_SERVE_PHP);
         assert_eq!(web_serve("/srv/workspace/panel/dist"), WEB_SERVE_STATIC);
 
-        let steps = static_build_steps("conn/apps/gpui/panels/tasks");
+        let steps = static_build_steps("conn/apps/gpui/panels/pull-request");
         assert_eq!(steps[0]["command"], "bun install --frozen-lockfile");
         assert_eq!(
             steps[0]["inputs"],
             json!([
-                "conn/apps/gpui/panels/tasks/package.json",
-                "conn/apps/gpui/panels/tasks/bun.lock"
+                "conn/apps/gpui/panels/pull-request/package.json",
+                "conn/apps/gpui/panels/pull-request/bun.lock"
             ])
         );
         assert_eq!(steps[1]["command"], "bun run build");

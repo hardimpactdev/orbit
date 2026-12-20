@@ -60,11 +60,8 @@ impl ConnApp {
                     PaletteEvent::Action(PaletteAction::OpenPanel(tab)) => {
                         app.select_right_panel_tab(tab.clone(), cx);
                     }
-                    PaletteEvent::Action(PaletteAction::OpenFleet) => {
-                        app.open_mission_control(
-                            crate::panels::mission_control::MissionControlSection::Fleet,
-                            cx,
-                        );
+                    PaletteEvent::Action(PaletteAction::OpenMissionControl) => {
+                        app.open_mission_control(cx);
                     }
                     PaletteEvent::Action(PaletteAction::SelectProject(id)) => {
                         app.select_workspace(Some(id.clone()), cx);

@@ -1,13 +1,19 @@
 # Automated Conn iOS Signing and Polar In-Place Release
 
-This folder owns the two standalone Python 3 stdlib scripts embedded and invoked by the trusted `nick` Technician (`crates/agent/src/macos/polar_release.rs`):
+This folder owns the standalone Python 3 stdlib signing and Polar delivery script embedded and invoked by the trusted `nick` Technician (`crates/agent/src/macos/polar_release.rs`):
 
 | Script | Runs where | Embedded & invoked as |
 | --- | --- | --- |
-| `conn/apps/ios/scripts/ios_release.py` | Physical signing Mac (`nick`) only (`kern.hv_vmm_present == 0`) | `/usr/local/bin/python3 -I <staged>/ios_release.py status` and `release ...` (Python 3.14.6) |
-| `conn/apps/ios/scripts/ios_guest_build.py` | Disposable VMPal clone of stopped `nick-vm` only (`kern.hv_vmm_present == 1`, `hostname -s != nick`) | `/usr/bin/python3 -I polar-build.py --orbit-archive ...` (macOS guest Python 3.9.6+) |
+| `conn/apps/ios/scripts/ios_release.py` | Physical signing Mac (`nick`) only (`kern.hv_vmm_present == 0`) | `/usr/local/bin/python3 -I <staged>/ios_release.py status` and `release ...` |
 
-No untrusted script from a checkout or guest output is ever executed on physical `nick`. Both scripts use only Python 3's standard library (zero PyYAML or third-party dependencies) and fixed standard Apple tool paths (`ios_guest_build.py` stays Python 3.9.6-compatible for the `nick-vm` guest while physical `nick` invokes `ios_release.py` via `/usr/local/bin/python3 -I`).
+No untrusted script from a checkout or build artifact is ever executed on physical `nick`. `ios_release.py` uses only Python 3's standard library (zero PyYAML or third-party dependencies) and fixed standard Apple tool paths.
+
+## End-to-End CI-Artifact Flow (Zero VMPal VMs)
+
+1. **CI Build, Attest & Verify (`.github/workflows/apple-signing-inputs.yml`)**: on a green `push` to protected `refs/heads/main` on `hardimpactdev/orbit`, `Build iOS unsigned (ios-arm64)` compiles `ConnCore.xcframework` and unsigned Release `Conn.app` (`CODE_SIGNING_ALLOWED=NO`, `OrbitAppCommit` stamped to `$GITHUB_SHA`), `Attest iOS unsigned provenance` attests the archive on GitHub-hosted Ubuntu, and `Verify iOS unsigned provenance` verifies the attestation, bundle layout, `Info.plist`, and thin arm64 iOS Mach-O before uploading `apple-signing-verified-commander-ios-arm64-<run_id>-<run_attempt>`.
+2. **Hub Discovery & Staging (`crates/gateway/src/gateway_release/polar.rs`)**: reuses the single `SigningInspection` from `signing.rs`, gates dispatch on `nick` advertising `macos.polar_release.ci_artifact`, downloads the verified outer ZIP (checking GitHub's immutable `sha256:` digest), extracts the single inner `conn-<ver>-ios-arm64-unsigned.zip`, stages it into `nick`'s JetStream in-bucket (`<prefix>-in-nick`), dispatches `PolarOrder::Prepare`, and deletes the staged object on every exit path.
+3. **Host Prepare on `nick` (`crates/agent/src/macos/polar_release.rs`)**: streams the unsigned ZIP from `nick`'s JetStream in-bucket, verifies `(sha256, bytes)`, inspects ZIP members + `Info.plist` (`OrbitAppCommit == source_commit`) + thin arm64 iOS Mach-O, reads live Polar installed build and ledger high-water via `ios_release.py status`, allocates a strictly monotonic decimal `CFBundleVersion` (`> max(installed_polar, 144, local_high_water)`), extracts with `/usr/bin/ditto`, stamps ONLY `CFBundleVersion` into `Conn.app/Info.plist` via `/usr/bin/plutil`, repacks with `/usr/bin/ditto`, verifies all non-`Info.plist` files are byte-identical and all other `Info.plist` keys are unchanged, assembles immutable v2 `evidence.json` (`conn-ios-unsigned-release-evidence/2`), and privately retains `(unsigned.zip, evidence.json)`.
+4. **Host Sign & Deliver on `nick` (`ios_release.py release`)**: revalidates the retained bundle and v2 evidence, signs with `Conn-Release.xcent` and pinned `conn.mobileprovision`, performs strict post-sign verification (certificate chain, entitlements, profile, non-executable file byte equality, stripped Mach-O equality), retains the signed archive privately, and installs in-place onto `Polar` (`app_launched: false`).
 
 ## Exact Technician Worker Contract
 
@@ -27,61 +33,39 @@ Redacted JSON stdout (`schema: "conn-ios-polar-release-result/1"`, exit `0`, zer
   "device_name": "Polar",
   "host": "nick",
   "last_good_signed": {
-    "build_number": "145",
+    "build_number": "197",
+    "ci_artifact_id": 424242,
+    "ci_unsigned_sha256": "<64-hex>",
     "commit": "<40-hex>",
-    "designkit_commit": "74bd1a005da9718a6f100479e91149bcc96822c1",
-    "release_id": "...",
+    "release_id": "polar-<40-hex>",
     "signed_archive_sha256": "<64-hex>",
-    "signed_at": "2026-12-15T22:10:00+00:00",
+    "signed_at": "2026-12-20T10:00:00+00:00",
     "unsigned_archive_sha256": "<64-hex>",
     "version": "0.1.0"
   },
   "last_verified_install": {
-    "build_number": "145",
+    "build_number": "197",
+    "ci_artifact_id": 424242,
+    "ci_unsigned_sha256": "<64-hex>",
     "commit": "<40-hex>",
-    "designkit_commit": "74bd1a005da9718a6f100479e91149bcc96822c1",
-    "installed_at": "2026-12-15T22:10:15+00:00",
-    "release_id": "...",
+    "installed_at": "2026-12-20T10:00:15+00:00",
+    "release_id": "polar-<40-hex>",
     "signed_archive_sha256": "<64-hex>",
     "unsigned_archive_sha256": "<64-hex>",
     "version": "0.1.0"
   },
-  "ledger_high_water_build": "145",
+  "ledger_high_water_build": "197",
   "pending_install": null,
-  "polar_installed_build": "145",
+  "polar_installed_build": "197",
   "polar_installed_version": "0.1.0",
   "schema": "conn-ios-polar-release-result/1",
   "status": "ok"
 }
 ```
 
-### 2. Disposable `nick-vm` Guest Build & Offscreen Tests (`ios_guest_build.py`)
+Historical `state.json` records written under evidence v1 (carrying `designkit_commit`) remain readable for status and monotonic ledger comparison without migration.
 
-Copied into the disposable VMPal clone of stopped `nick-vm` alongside clean `git archive` tarballs of the pinned `hardimpactdev/orbit` commit and approved private `DesignKit` commit (`74bd1a005da9718a6f100479e91149bcc96822c1`, never published or included in Git/CI):
-
-```sh
-/usr/bin/python3 -I polar-build.py \
-  --orbit-archive polar-orbit.tar.gz \
-  --designkit-archive polar-design-kit.tar.gz \
-  --build-number <strictly-increasing-decimal-int> \
-  --output-zip polar-unsigned.zip \
-  --work-dir polar-work-<build> \
-  [--expected-marketing-version <X.Y.Z>] \
-  [--output-report polar-build-report.json]
-```
-
-What `ios_guest_build.py` executes inside the guest (all fail closed, no signing material enters the guest):
-
-1. Verifies macOS VM guest (`kern.hv_vmm_present == 1`, `hostname -s != nick`) and validates all archive/work filenames are single safe `$HOME`-relative names (rejects path swaps and tar-slip/escaping symlinks).
-2. Extracts `orbit` into `$HOME/<work-dir>/workspace` and `design-kit` into `$HOME/<work-dir>/design-kit`, verifying `project.yml` and sibling `../../../../design-kit/DesignKit/Package.swift`.
-3. Runs `xcodegen generate --spec project.yml` from fixed guest paths (`/opt/homebrew/bin/xcodegen`, `/usr/local/bin/xcodegen`, `/usr/bin/xcodegen`; permits a Homebrew symlink only when it resolves strictly to `<prefix>/Cellar/xcodegen/<version>/bin/xcodegen` with no group/other write bits, refusing arbitrary links) and checks that generated `Conn.xcodeproj/project.pbxproj` agrees with `project.yml`.
-4. Runs `apps/ios/scripts/ios-bindings.sh --check` and `apps/ios/scripts/build-core.sh` (release `conn-ffi` for `aarch64-apple-ios` and `aarch64-apple-ios-sim` -> `ConnCore.xcframework`) with isolated `CARGO_TARGET_DIR`, `CARGO_INCREMENTAL=0`, `CARGO_BUILD_JOBS=2`.
-5. Selects an available iOS simulator runtime `>= deploymentTarget.iOS` (if a freshly cloned VM reports none on first query, performs at most one local guest-only `xcrun simctl runtime rescan` without downloading anything before failing closed), creates a dedicated disposable iOS simulator (`xcrun simctl create`), runs full `Conn` scheme simulator tests (`xcodebuild test -scheme Conn -configuration Debug -destination platform=iOS Simulator,id=<udid> CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CURRENT_PROJECT_VERSION=<build>`) offscreen (never opens Simulator.app), verifies `xcrun xcresulttool get test-results summary` and `tests` (`result == "Passed"`, `failedTests == 0`, `ConnTests` `passed > 0` with `0` skips/failures, `ConnUITests` `passed > 0` with `0` failures), and unconditionally shuts down and deletes the simulator in `finally:`.
-6. Archives generic iOS Release `Conn.app` (`xcodebuild -scheme Conn -configuration Release -sdk iphoneos -destination generic/platform=iOS CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= CODE_SIGNING_ENTITLEMENTS= PROVISIONING_PROFILE_SPECIFIER= CURRENT_PROJECT_VERSION=<build> archive`), verifies unsigned bundle/Info.plist/thin arm64 iOS Mach-O, and packages `$HOME/<output-zip>` with `/usr/bin/ditto -c -k --keepParent --norsrc --noextattr --noacl`.
-
-Back on physical `nick`, `polar_release.rs` copies `polar-unsigned.zip` out via VMPal, deletes the disposable clone, inspects the ZIP/Info.plist/arm64 Mach-O in Rust without executing guest code, derives hashes outside the guest, constructs `evidence.json` (`conn-ios-unsigned-release-evidence/1`), and privately retains both.
-
-### 3. Host Signing, Strict Verification, Retention & Polar In-Place Delivery (`ios_release.py release`)
+### 2. Host Signing, Strict Verification, Retention & Polar In-Place Delivery (`ios_release.py release`)
 
 ```sh
 /usr/local/bin/python3 -I <root-owned-in>/ios_release.py release \
@@ -138,10 +122,9 @@ All `devicectl` calls pass `--omit-deprecated-fields-in-json` alongside `--json-
 - `device info apps --device <coreDeviceIdentifier> --bundle-id com.nckrtl.conn.ios`: enforces `result.deviceIdentifier == coreDeviceIdentifier`, `result.matchingBundleIdentifier == "com.nckrtl.conn.ios"`, exactly one matching app entry with `builtByDeveloper == true`, and valid `version` + `bundleVersion` both before and independently after `device install app`.
 - `device install app`: in-place update only. Never uninstalls, never launches the app, never alters phone settings or prompts, never uploads to App Store Connect or TestFlight.
 
-## Private Retention & Approved DesignKit Pin
+## Private Retention
 
-- Approved private DesignKit commit pin: `74bd1a005da9718a6f100479e91149bcc96822c1` (enforced by `ios_release.py` and `polar_release.rs`; zero DesignKit content in Git or public CI).
-- Verified signed device archives and `.sha256` files are retained privately under `~/.local/state/conn-ios-signing/archives/` (`0700`/`0600`), with atomic `state.json` updates under exclusive lock `~/.local/state/conn-ios-signing/lock`.
+Verified signed device archives and `.sha256` files are retained privately under `~/.local/state/conn-ios-signing/archives/` (`0700`/`0600`), with atomic `state.json` updates under exclusive lock `~/.local/state/conn-ios-signing/lock`.
 
 ## Offline Verification
 

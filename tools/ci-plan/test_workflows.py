@@ -161,7 +161,7 @@ ORBIT_LINUX_RELEASE_RUNS_ON = _self_hosted_main_linux_release_runs_on("ORBIT_LIN
 REVIEWED_PR_SELF_HOSTED_RUNS_ON = {
     ("ci.yml", "release-agent-darwin"): ORBIT_NICK_RUNS_ON,
     ("conn-gpui-checks.yml", "macos"): ORBIT_NICK_RUNS_ON,
-    ("conn-ios-checks.yml", "apple"): ORBIT_NICK_RUNS_ON,
+    ("conn-ios-checks.yml", "apple"): ORBIT_STUDIO_RUNS_ON,
     ("apple-signing-inputs.yml", "build-station"): ORBIT_NICK_RUNS_ON,
     ("apple-signing-inputs.yml", "build-commander"): ORBIT_STUDIO_RUNS_ON,
     ("apple-signing-inputs.yml", "build-orbit"): ORBIT_NICK_RUNS_ON,
@@ -1030,7 +1030,7 @@ class WorkflowTests(unittest.TestCase):
         job_specs = (
             ("ci.yml", "release-agent-darwin", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", False, {}),
             ("conn-gpui-checks.yml", "macos", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", True, {}),
-            ("conn-ios-checks.yml", "apple", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", True, {}),
+            ("conn-ios-checks.yml", "apple", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", True, {}),
             ("apple-signing-inputs.yml", "build-station", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", False, {}),
             ("apple-signing-inputs.yml", "build-commander", "ORBIT_NICK_CI_ENABLED", "orbit-studio", "xcode-27", False, {}),
             ("apple-signing-inputs.yml", "build-orbit", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", False, {}),
@@ -2819,7 +2819,7 @@ class WorkflowTests(unittest.TestCase):
         order = [s.get("name") for s in panels["steps"]]
         bun = next(s for s in panels["steps"] if str(s.get("uses", "")).startswith("oven-sh/setup-bun@"))
         node = next(s for s in panels["steps"] if str(s.get("uses", "")).startswith("actions/setup-node@"))
-        self.assertEqual(bun["with"]["bun-version-file"], "conn/apps/gpui/panels/tasks/package.json")
+        self.assertEqual(bun["with"]["bun-version-file"], "conn/apps/gpui/panels/pull-request/package.json")
         self.assertEqual(str(node["with"]["node-version"]), "24")
         self.assertLess(max(panels["steps"].index(node), panels["steps"].index(bun)),
                         order.index("TypeScript bridge contract"))
@@ -3978,8 +3978,11 @@ class WorkflowTests(unittest.TestCase):
                     "CFBundlePackageType": "APPL",
                     "CFBundleShortVersionString": version,
                     "CFBundleSupportedPlatforms": ["iPhoneSimulator"] if mutate == "sim_plist_platform" else ["iPhoneOS"],
+                    "UIDeviceFamily": [1, 2],
                     "OrbitAppCommit": "0" * 40 if mutate == "wrong_commit" else sha,
                 }
+                if mutate == "disallowed_cef_key":
+                    plist_obj["CefRuntimeVersion"] = "1.0"
                 macho = (
                     make_ios_macho(platform=7) if mutate == "sim_macho"
                     else make_ios_macho(platform=1) if mutate == "macos_macho"
@@ -4027,6 +4030,7 @@ class WorkflowTests(unittest.TestCase):
             "wrong_bundle_id",
             "sim_plist_platform",
             "wrong_commit",
+            "disallowed_cef_key",
             "sim_macho",
             "macos_macho",
             "fat_macho",

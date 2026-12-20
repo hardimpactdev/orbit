@@ -13,7 +13,7 @@ source for Gateway calls and fails when the two disagree:
 - a `supported` row whose route the Gateway document does not serve, or a gap the document now
   serves;
 - a gap without an owner and a concrete reason;
-- a boundary that guards dynamic calls (the conn-orbit allowlist, the tasks panel's bridge) that
+- a boundary that guards dynamic calls (the conn-orbit allowlist, thread_filings' one call) that
   changed shape;
 - a classified non-call (the test-only panels helper) that became a call;
 - a Commander request Hub does not serve that the `commander` block does not decide: a live gap

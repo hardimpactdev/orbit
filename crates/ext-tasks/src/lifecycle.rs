@@ -1554,6 +1554,9 @@ pub(crate) async fn close(
             if check == teardown::Check::Work {
                 teardown::guard(&**worker, &task, &binding, instance, end).await?;
             }
+            // Nothing can hold the end any more: the Project's reservation goes now, before the slow removal of the
+            // Instance, and only if this task owns it. Without an Instance, `store::end` below gives it back.
+            crate::reservation::release(id).await?;
             let removed = remove(&**worker, &task, instance, end).await;
             if let Err(error) = removed {
                 if matches!(end, End::Complete) && merged {

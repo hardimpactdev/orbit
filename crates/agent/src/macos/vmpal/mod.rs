@@ -46,17 +46,15 @@ use std::time::{Duration, Instant};
 use orbit_proto::ActionError;
 use serde_json::Value;
 
-pub(crate) use cli::VmpalCommand;
+#[cfg(test)]
+use cli::VmpalCommand;
 // The Linux build of this module has no order consumer to hold a sink.
 #[cfg_attr(not(target_os = "macos"), allow(unused_imports))]
 pub(crate) use export::{BundleSink, JetStreamSink};
 use git::Origin;
 use guest::{HostSource, VmGuest};
-#[cfg(test)]
-pub(crate) use lifecycle::CmdOutput;
 use lifecycle::Services;
 pub(crate) use lifecycle::{Host, ModelFiles};
-pub(crate) use parse::{is_vm_limit_error, parse_list};
 use ports::{MIN_PORT, Ports, Reservation};
 pub(crate) use route::Routes;
 pub(crate) use system::SystemHost;
@@ -87,12 +85,6 @@ pub(crate) fn guest(
 
 /// One VM operation at a time: the host runs at most 2 VMs.
 static VM_OPERATIONS: Mutex<()> = Mutex::new(());
-
-/// Acquires the process-wide VMPal mutation lock shared with `instance.create`/`destroy` so
-/// Polar clone operations never race against Apple's 2-VM limit.
-pub(crate) fn exclusive_lock() -> MutexGuard<'static, ()> {
-    exclusive()
-}
 
 fn exclusive() -> MutexGuard<'static, ()> {
     VM_OPERATIONS

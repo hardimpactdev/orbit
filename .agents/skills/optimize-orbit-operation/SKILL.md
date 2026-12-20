@@ -60,15 +60,28 @@ For wins and rejected trials, link evidence to the mechanism, affected path, con
 
 After each merged optimization PR or completed measurement cycle, update the matching report in Orbit Documents under `reports/` before starting the next cycle. Update this skill at the same time only if a durable lesson or rule changed.
 
-## Live baseline · 19 Dec 2026
+## Live baselines · 20 Dec 2026
 
-Remeasure on the target fleet. Orbit report 339 records the 25-PR wave.
+The 31 merged optimization PRs include 25 in Wave 1 through #600 and 6 in Wave 2 (#651, #652, #667, #668, #725, #726). Remeasure on the target fleet. All phase times below are in seconds, including fields ending in `_ms`.
 
-- **`instance.replica`** — Shark 27.7–30.8 s (from 108–117 s), Sabre 30.7–37.7 s (from 85–95 s).
-- **Linux task instance `instance.create`** — 14.1–16.4 s (`from: "seed"`, Shark `container` 6.3–6.6 s).
-- **`instance.deploy`** (nested default instance, #380 / #461 / #600) — Dual-binary publish 39.3 s (`fleet` 24.1 s), unchanged 16.6–29.5 s (`fleet` 3.4–6.8 s).
-- **macOS `instance.create`** (`nick`) — Steady state 47.4–53.1 s (`start` 26–27 s, `conn` 16.1–18.1 s, `checkout` 3.3–7.9 s, `home` + `model` 0.3–1.5 s).
-- **Fleet `node.converge`** — 11.8–31.0 s (`*` 20.5 s).
+| Operation | Wall time | Phase breakdown or outcome |
+| --- | --- | --- |
+| `instance.deploy` on the nested default instance, dual binary | 29.0 s | `fleet` 17.9 (`runtime_ms` 10.7, `agents_ms` 1.0), `seed` 4.3 |
+| Nested default instance, single binary | 25.7–25.9 s | One binary changed |
+| Nested default instance, unchanged | 12.2 s | `fleet` 1.6 (`runtime_ms` 0.9), `seed` 4.4 |
+| `instance.replica` | Shark 26–35 s, Sabre 24–39 s | 0% failures, down from 32.4% at 85–117 s |
+| Linux task `instance.create` | 12.9–21.5 s | 100% from seed. Incus copy and systemd account for ~92% of `container`. Orbit file work takes ~0.4–0.6 s. |
+| macOS `instance.create` on `nick` | 35.9–36.6 s | `conn` 0.2 (70× faster than 14–22). VM `start` 26–30 and guest `checkout` 4.6–8.9 dominate. |
+| Fleet `node.converge` | Incremental 9–29 s, full 8-node agent upgrade 64.4 s | Zero lock stalls |
+
+## Wave 2 lessons
+
+- **Live attribution** (PRs #651, #725) — Use instance phase timings to spot duplicate fleet probes. Check the installed `/usr/local/sbin/fanout-fleet` in each nested outer container before crediting a change. A Rust deploy can leave the old helper in place. Refresh it via `tooling_push` or a base image rebuild.
+- **macOS restarts** (PR #652) — A `WatchPaths` reload just before Orbit’s `kickstart -k` can trigger consecutive restarts. The default 10 s `launchd` throttle (`ThrottleInterval`) can cost 14–16 s. Use `launchctl bootout` for both agents, reset state while stopped, then `bootstrap` and `kickstart` without `-k`. Inside `vmpal exec`, use `home=${HOME:-$(cd ~ && pwd)}` because an unset `$HOME` aborts under `set -u`.
+- **Independent work** (PRs #667, #668) — Fetch published Gateway and Agent binaries concurrently with `fetch_many` and `join_all`. During `seed`, stop `app-dev` and `app-prod` in parallel before stopping `gateway`. Start `gateway` first, then start both siblings in parallel. Preserve rollback on partial failure.
+- **First heartbeat** (PR #668) — Record each node’s UTC cutoff between `stop` and `start`. A cutoff taken after restart can miss the immediate heartbeat and add a full 5 s `HEARTBEAT_INTERVAL_SECS`.
+- **Readiness** (PRs #668, #725) — Probe early with capped backoff during startup settling and health checks. Preserve the full deadline and cumulative sleep budget. Check each node's Gateway-reported health (online, roles active, healthy) before hashing `/proc/$MainPID/exe`, and check `/gateway/status` after every binary matches. Verify every binary afresh on the passing round. Reuse a staged SHA-256 digest only when `stat` on pinned file descriptors confirms matching device and inode.
+- **Release selection** (PR #726) — In the isolated `python3 -I -B` bootstrap, check `<base>:tools/ci-plan/plan.py` for the exact `RELEASES_ONLY_FLAG` declaration without spawning a subprocess. Pass `--releases-only` when supported. Run the full planner for older commits. Keep `releases=` byte-identical to full output and never duplicate the path allowlist in Rust.
 
 ## Firewall allow pilot · Orbit report 257
 
@@ -102,7 +115,7 @@ On Shark offline CoW copies (`opt-fleet-ctrl` and `opt-fleet-cand`, matched 1-bo
 
 Before investigating assets or pagination, check which runs `checks.rs` matches. Earlier `pull_request` or `merge_group` runs can share the push SHA. Give the push to `main` a distinct check name (`Main deploy ready` versus `Deployment gate inactive`) so skipped checks cannot match.
 
-Keep binary readiness in `Main deploy ready` alone (#461). `Required checks` also gates Station, Polar, Chromium and signing. Honor `builds-main: false` in `publishing.json` and ignore unrelated release targets such as `orbit-dns`. Search 200 first-parent commits and wait up to 15 min for in-flight ancestor CI runs. This avoids local builds on test or docs commits (338 s in #106).
+Keep binary readiness in `Main deploy ready` alone (#461). `Required checks` also gates Station, Polar, Chromium and signing. Honor `builds-main: false` in `publishing.json` and ignore unrelated release targets such as `orbit-dns`. Search 200 first-parent commits and wait up to 15 min for in-flight ancestor CI runs. This avoids local builds on test or docs commits (338 s on the nested default instance).
 
 When `app-dev` is slow with only `changed: ['caddy load']`, check for an instance lock held by create, deploy or sleep. On isolated `app-dev` hosts, use nonblocking `try_hold_preserving_activity` in maintenance passes and post-runtime Conn reconciliation (#472). Persist deferred maintenance as drift. Retain it on real failures. Clear it after repair or deletion, or when the instance is frozen, transitioning or stopped in a nested Project.
 
@@ -128,7 +141,7 @@ In replica `Step::Finish` (#469), always wait for source `finish_migration` befo
 - Use local loopback `type: "migration", mode: "push", refresh: true` over the Unix socket. Repeated restore/prune cycles transferred about 2.6% of full-copy wire bytes. Local `type: "copy", refresh: true` rejects modified Btrfs-on-ZFS stages (`modified since most recent snapshot`) and erases ancestry on snapshot clones.
 - Clone only named snapshots (`<base>/<snap>`, `volume_only: true`). Cloning the tip leaves `@copy-<uuid>` and blocks future refreshes. Never mount or read a Btrfs refresh base directly (`btrfs rescue zero-log`, `dataset is busy`).
 - Native ZFS roots flush in the kernel on snapshot. Btrfs zvols with `zfs.block_mode=true` do not. Run `sync -f <mount>` inside the running container first. Since #407 merged, Orbit runs `sync -f /srv/inner-pool` before nested seed snapshots.
-- Keep the newest 5 paired `seed-*` snapshots by creation time on nested default instances (2 on ordinary default instances). Pass the optional `inner_base_snapshot` hint on inner `ZfsRefresh` offers to find a common ancestor across deploys. Keep the strict 2-snapshot limit on stage and wire (#416, #493).
+- Keep the newest 5 paired `seed-*` snapshots by creation time on nested default instances (2 on ordinary default instances). Pass the optional `inner_base_snapshot` hint on inner `ZfsRefresh` offers to find a common ancestor across deploys. Keep the strict 2-snapshot limit on stage and wire (PRs #416, #493).
 - Forward negotiated `inner_transfer` on `Part::Container` offers. Under the instance lock, Source still validates inner snapshot identity. Skip cloning and snapshotting `inner-<gen>` for `ZfsRefresh`. Stage it lazily on snapshot fallback (#512, `root_offer` fell from 6.5–15.2 s to 0.8–2.1 s).
 - Serialize `migrate_volume` refreshes per live volume on Source. Never run simultaneous `volume_offer` calls on one source stage. Both races reproducibly fail with `fsfreeze --freeze ...: Device or resource busy` (`opt-pr3-lab`). A failed refresh can erase the destination’s previous snapshot.
 - Overlap Destination’s `root_pull` with Source’s `inner_offer` only when `Offer::concurrent_parts` permits it during rolling upgrades. Scope relays, waiters and firewall grants by `(Uuid, Part)` (#580, hid 8.1–27.8 s of `inner_offer` per run).

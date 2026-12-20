@@ -1279,7 +1279,7 @@ export const REVIEWED_PR_SELF_HOSTED_RUNS_ON = Object.freeze([
     workflow: ".github/workflows/conn-ios-checks.yml",
     job: "apple",
     allowWorkflowCall: true,
-    runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-nick"),
+    runsOn: selfHostedMacRunsOn("ORBIT_NICK_CI_ENABLED", "orbit-studio"),
   }),
   Object.freeze({
     workflow: ".github/workflows/apple-signing-inputs.yml",

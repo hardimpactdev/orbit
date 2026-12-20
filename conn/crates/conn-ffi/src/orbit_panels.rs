@@ -1069,11 +1069,11 @@ mod tests {
     }
 
     #[test]
-    fn panel_bridge_offers_the_tasks_panel_on_mobile_and_keeps_desktop_only_panels_off_it() {
-        // The Tasks panel's registration as Orbit syncs it: Desktop and iPhone, bridge granted.
+    fn panel_bridge_offers_mission_control_on_mobile_and_keeps_desktop_only_panels_off_it() {
+        // Mission Control's registration as Orbit syncs it: Desktop and iPhone, bridge granted.
         let settings = settings(&json!([
-            { "id": "tasks-addon", "driver": "orbit", "name": "Tasks", "icon": "checklist",
-              "url": "https://tasks.orbit/app", "orbitProject": "orbit", "orbitProjectId": 3,
+            { "id": "orbit", "driver": "orbit", "name": "Mission Control", "icon": "orbit",
+              "url": "https://mission-control.orbit/app", "orbitProject": "orbit", "orbitProjectId": 3,
               "platforms": ["desktop", "mobile"], "capabilities": [CAPABILITY_API_SEND] },
             { "id": "desk", "driver": "orbit", "name": "Desk", "url": "https://desk.orbit",
               "orbitProject": "orbit", "orbitProjectId": 3, "platforms": ["desktop"],
@@ -1093,16 +1093,16 @@ mod tests {
                 .map(|panel| panel.id.clone())
                 .collect()
         };
-        assert_eq!(offered(OrbitPanelPlatform::Mobile), ["tasks-addon"]);
+        assert_eq!(offered(OrbitPanelPlatform::Mobile), ["orbit"]);
         assert_eq!(
             offered(OrbitPanelPlatform::Desktop),
-            ["tasks-addon", "desk", "legacy"]
+            ["orbit", "desk", "legacy"]
         );
         let phone: Vec<String> = mobile_panels(&settings)
             .into_iter()
             .map(|panel| panel.id)
             .collect();
-        assert_eq!(phone, ["tasks-addon"]);
+        assert_eq!(phone, ["orbit"]);
         // A desktop-only registration is not registered for the phone's bridge either.
         assert_eq!(
             bind_registration(
@@ -1116,9 +1116,9 @@ mod tests {
         assert_eq!(
             bind_registration(
                 &settings,
-                "tasks-addon",
-                "https://tasks.orbit/app",
-                "https://tasks.orbit"
+                "orbit",
+                "https://mission-control.orbit/app",
+                "https://mission-control.orbit"
             ),
             Ok(())
         );

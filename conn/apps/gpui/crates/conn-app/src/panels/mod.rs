@@ -75,8 +75,8 @@ pub(crate) use self::handover_mask::MaskIdentity;
 pub(crate) mod header;
 #[cfg(feature = "panel-web-toolbar")]
 use conn_panel_web_toolbar as web_toolbar;
-pub(crate) mod mission_control;
 mod pull_request_review;
+pub(crate) mod task_agent;
 pub(crate) use conn_panel_terminal as terminal;
 pub(crate) use conn_panel_terminal::target as terminal_target;
 #[cfg(feature = "panel-mcp")]
@@ -109,8 +109,8 @@ use self::device::DevicePanel;
 use self::diff::DiffPanel;
 use self::files::FilesPanel;
 use self::header::{PanelHeaderCallbacks, PanelHeaderProps, render_panel_header};
-use self::mission_control::{MissionControlFleet, MissionControlSection, TaskAgentCrumbs};
-pub(crate) use self::mission_control::{TaskAgentPresentation, TaskAgentPresentationPhase};
+use self::task_agent::TaskAgentCrumbs;
+pub(crate) use self::task_agent::{TaskAgentPresentation, TaskAgentPresentationPhase};
 use self::terminal::TerminalPanel;
 #[cfg(feature = "panel-web-toolbar")]
 use self::web_toolbar::WebToolbarEvent;
@@ -141,12 +141,11 @@ fn offered_addon<'a>(addons: &'a [addons::PanelAddon], id: &str) -> Option<&'a a
         .find(|addon| addon.manifest.id == id && !addon.is_hidden())
 }
 
-/// The web panel a native surface shows: Tasks shows `tasks-addon`, Pull request and the
-/// Pull requests inbox show `pull-request-addon`, and an add-on tab shows its own add-on.
+/// The web panel a native surface shows: Pull request and the Pull requests inbox show
+/// `pull-request-addon`, and an add-on tab shows its own add-on.
 #[must_use]
 pub(crate) fn surface_addon_id(tab: &RightPanelTab) -> Option<&str> {
     Some(match tab {
-        RightPanelTab::Tasks => addons::TASKS_ADDON_ID,
         RightPanelTab::PullRequests => addons::PULL_REQUEST_ADDON_ID,
         RightPanelTab::Addon(id) => id.as_str(),
         _ => return None,
@@ -181,6 +180,65 @@ pub(crate) fn mcp_client_addon(addons: &[addons::PanelAddon]) -> Option<&addons:
 #[must_use]
 pub(crate) fn linked_items_addon(addons: &[addons::PanelAddon]) -> Option<&addons::PanelAddon> {
     offered_addon(addons, addons::LINKED_ITEMS_ADDON_ID)
+}
+
+/// What an Orbit task's place says when the profile has no Mission Control add-on.
+pub(crate) const MISSION_CONTROL_MISSING: &str =
+    "Mission Control is not installed. Add the Orbit panel to your profile to open tasks.";
+
+/// The Mission Control add-on (`orbit`) that holds Orbit tasks (menu row and `K` shortcut).
+#[must_use]
+pub(crate) fn mission_control_addon(addons: &[addons::PanelAddon]) -> Option<&addons::PanelAddon> {
+    offered_addon(addons, addons::MISSION_CONTROL_ADDON_ID)
+}
+
+/// Whether `tool`'s input schema lets string property `property` take `value`: an `enum` there
+/// must list it, and a schema that closes its properties (`additionalProperties: false`) must
+/// declare it. A schema that says nothing about the property accepts it.
+fn tool_accepts(tool: &addons::PanelAddonTool, property: &str, value: &str) -> bool {
+    let schema = &tool.input_schema;
+    match schema.get("properties").and_then(|p| p.get(property)) {
+        Some(declared) => declared
+            .get("enum")
+            .and_then(serde_json::Value::as_array)
+            .is_none_or(|allowed| allowed.iter().any(|v| v.as_str() == Some(value))),
+        None => schema.get("additionalProperties") != Some(&serde_json::Value::Bool(false)),
+    }
+}
+
+/// The WebMCP call that shows Orbit task `task_id` in Mission Control, chosen from the tools its
+/// page offers, each only when its input schema admits the call: `orbit_inspect` with
+/// `kind: "task"`, else a Tasks-style `open_task`, else `orbit_navigate` to its `tasks` tab.
+/// An older Mission Control whose `orbit_inspect` kinds or `orbit_navigate` tabs do not list
+/// tasks gets none of those calls. `None` (the page has not said what it offers) gets
+/// `orbit_inspect`.
+#[must_use]
+pub(crate) fn mission_control_task_call(
+    tools: Option<&[addons::PanelAddonTool]>,
+    task_id: i64,
+) -> Option<(&'static str, serde_json::Value)> {
+    let Some(tools) = tools else {
+        return Some((
+            "orbit_inspect",
+            serde_json::json!({ "kind": "task", "id": task_id }),
+        ));
+    };
+    let find = |name: &str| tools.iter().find(|tool| tool.name == name);
+    if let Some(tool) = find("orbit_inspect").filter(|tool| tool_accepts(tool, "kind", "task")) {
+        let takes_task_id = tool.input_schema.pointer("/properties/taskId").is_some();
+        let args = if takes_task_id {
+            serde_json::json!({ "kind": "task", "taskId": task_id })
+        } else {
+            serde_json::json!({ "kind": "task", "id": task_id })
+        };
+        return Some(("orbit_inspect", args));
+    }
+    if find("open_task").is_some() {
+        return Some(("open_task", serde_json::json!({ "taskId": task_id })));
+    }
+    find("orbit_navigate")
+        .filter(|tool| tool_accepts(tool, "tab", "tasks"))
+        .map(|_| ("orbit_navigate", serde_json::json!({ "tab": "tasks" })))
 }
 
 /// What the right panel asks of the shell.
@@ -229,7 +287,7 @@ pub(crate) enum RightPanelEvent {
         /// The browser tab whose page asked, so the new tab joins that tab's thread.
         from: Option<BrowserTabId>,
     },
-    /// The Tasks panel opened a task agent's conversation as its own page: the shell holds that
+    /// A panel page opened a task agent's conversation as its own page: the shell holds that
     /// thread open (connecting its machine when needed) and hands back the chat it draws in.
     OpenTaskAgent {
         environment_id: String,
@@ -238,15 +296,11 @@ pub(crate) enum RightPanelEvent {
         /// the link with it before anything is read, woken or contacted.
         task_id: Option<i64>,
     },
-    /// The Tasks panel's agent page closed.
+    /// The panel's task agent page closed.
     CloseTaskAgent,
     /// A panel's place waits for, or lacks, its profile registration and the user pressed Retry:
     /// the shell reads the Orbit profile again.
     RetryPanelRegistration,
-    /// A page asked Mission Control's Fleet to show an Instance (`openFleetInstance`) and the
-    /// panel already selected it. The shell shows the Mission Control tab and nothing else: no
-    /// connect, wake or Hub change.
-    ShowFleet,
     /// A browser tab's title changed, so the tab strip shows it.
     BrowserTitleChanged,
     /// A browser tab committed a new address, so its thread's saved layout follows.
@@ -280,6 +334,115 @@ fn toolbar_source_location(
 fn emit_open_source(file: &str, line: Option<usize>, cx: &mut Context<'_, RightPanel>) {
     if let Some(location) = toolbar_source_location(file, line) {
         cx.emit(RightPanelEvent::OpenSource(location));
+    }
+}
+
+#[cfg(test)]
+mod mission_control_task_call_tests {
+    use super::addons::PanelAddonTool;
+    use super::mission_control_task_call;
+    use serde_json::{Value, json};
+
+    /// The `orbit` panel's tools as an older Mission Control registers them: `orbit_inspect`
+    /// kinds and `orbit_navigate` tabs without tasks.
+    fn older_orbit_tools() -> Vec<PanelAddonTool> {
+        let manifest: Value = serde_json::from_str(include_str!(
+            "../../../conn-panel-browser/src/fixtures/orbit/conn-panel.json"
+        ))
+        .expect("orbit fixture manifest");
+        serde_json::from_value(manifest["tools"].clone()).expect("orbit fixture tools")
+    }
+
+    /// The same tools once Mission Control holds tasks: `task` among the kinds and `tasks` among
+    /// the tabs.
+    fn updated_orbit_tools() -> Vec<PanelAddonTool> {
+        let mut tools = older_orbit_tools();
+        for tool in &mut tools {
+            let (property, value) = match tool.name.as_str() {
+                "orbit_inspect" => ("kind", "task"),
+                "orbit_navigate" => ("tab", "tasks"),
+                _ => continue,
+            };
+            tool.input_schema["properties"][property]["enum"]
+                .as_array_mut()
+                .expect("an enum")
+                .push(json!(value));
+        }
+        tools
+    }
+
+    fn tool(name: &str, schema: Value) -> PanelAddonTool {
+        PanelAddonTool {
+            name: name.to_owned(),
+            description: String::new(),
+            input_schema: schema,
+            annotations: None,
+        }
+    }
+
+    #[test]
+    fn the_older_orbit_fixture_gets_no_task_call_it_would_refuse() {
+        let tools = older_orbit_tools();
+        let names: Vec<_> = tools.iter().map(|tool| tool.name.as_str()).collect();
+        assert!(names.contains(&"orbit_inspect") && names.contains(&"orbit_navigate"));
+        // Neither lists tasks, and there is no `open_task`: no call at all.
+        assert_eq!(mission_control_task_call(Some(&tools), 42), None);
+
+        // A Tasks-style `open_task` next to them is the fallback, not the refused tools.
+        let mut with_open_task = tools;
+        with_open_task.push(tool("open_task", json!({"type": "object"})));
+        assert_eq!(
+            mission_control_task_call(Some(&with_open_task), 42),
+            Some(("open_task", json!({"taskId": 42})))
+        );
+    }
+
+    #[test]
+    fn the_updated_orbit_schema_gets_orbit_inspect_then_orbit_navigate() {
+        let tools = updated_orbit_tools();
+        assert_eq!(
+            mission_control_task_call(Some(&tools), 42),
+            Some(("orbit_inspect", json!({"kind": "task", "id": 42})))
+        );
+        // Without `orbit_inspect`, the Tasks tab.
+        let navigate_only: Vec<_> = tools
+            .into_iter()
+            .filter(|tool| tool.name != "orbit_inspect")
+            .collect();
+        assert_eq!(
+            mission_control_task_call(Some(&navigate_only), 42),
+            Some(("orbit_navigate", json!({"tab": "tasks"})))
+        );
+    }
+
+    #[test]
+    fn schemas_without_a_restriction_accept_the_call() {
+        // No enum on `kind`: accepted, with `taskId` when the schema names it.
+        let open = [tool(
+            "orbit_inspect",
+            json!({"type": "object", "properties": {"kind": {"type": "string"}, "taskId": {"type": "integer"}}}),
+        )];
+        assert_eq!(
+            mission_control_task_call(Some(&open), 7),
+            Some(("orbit_inspect", json!({"kind": "task", "taskId": 7})))
+        );
+        // A schema that does not mention `tab` and leaves properties open accepts it.
+        let bare = [tool("orbit_navigate", json!({"type": "object"}))];
+        assert_eq!(
+            mission_control_task_call(Some(&bare), 7),
+            Some(("orbit_navigate", json!({"tab": "tasks"})))
+        );
+        // One that closes its properties without `tab` does not.
+        let closed = [tool(
+            "orbit_navigate",
+            json!({"type": "object", "properties": {"query": {"type": "string"}}, "additionalProperties": false}),
+        )];
+        assert_eq!(mission_control_task_call(Some(&closed), 7), None);
+        // A page that has not said what it offers gets `orbit_inspect`.
+        assert_eq!(
+            mission_control_task_call(None, 7),
+            Some(("orbit_inspect", json!({"kind": "task", "id": 7})))
+        );
     }
 }
 
@@ -499,25 +662,16 @@ pub struct RightPanel {
     addon_preview_tabs: HashMap<String, Vec<BrowserTabId>>,
     #[cfg(feature = "panel-database")]
     database: Option<Entity<DatabasePanel>>,
-    /// The task agent Work shows inline in place of the `tasks-addon` page, which stays mounted
-    /// and hidden underneath. The panel writes only `Resolving` and `None`; `ConnApp` writes
-    /// the rest through [`Self::set_task_agent_presentation`].
+    /// The task agent shown inline in place of the add-on page that opened it, which stays
+    /// mounted and hidden underneath. The panel writes only `Resolving` and `None`; `ConnApp`
+    /// writes the rest through [`Self::set_task_agent_presentation`].
     task_agent: Option<TaskAgentPresentation>,
-    /// Last task id requested via [`Self::open_task`], dispatched to `tasks-addon` via WebMCP.
+    /// Last task id requested via [`Self::open_task`], dispatched to Mission Control via WebMCP.
     selected_task_id: Option<i64>,
-    /// Pending task id not yet sent to a mounted `tasks-addon` host.
+    /// Pending task id not yet sent to a mounted Mission Control host.
     pending_open_task_id: Option<i64>,
     /// Keyboard focus of the Retry a panel's place offers while it awaits its registration.
     registration_retry_focus: gpui_kit::FocusHandle,
-    /// Mission Control's shown section. Fleet hides the Work page without dropping it.
-    mission_control_section: MissionControlSection,
-    /// The native Fleet view's Hub inventory.
-    mission_control_fleet: MissionControlFleet,
-    /// The Hub Instance highlighted in Fleet. Selecting never connects, wakes or changes it.
-    fleet_selected_instance: Option<i64>,
-    /// A Hub Instance a page asked Fleet to show (`openFleetInstance`) that the inventory does not
-    /// list yet. The next Hub read that lists it selects it; until then Fleet says so.
-    fleet_requested_instance: Option<i64>,
     /// Tracks whether the Pull Requests inbox tab has been rendered at least once.
     pull_requests_opened: bool,
     /// Last view mode synced to `pull-request-addon` (`detail` vs `inbox`), so switching
@@ -577,9 +731,9 @@ impl fmt::Debug for RightPanel {
     reason = "binary crate module; public API for orchestrator wiring"
 )]
 impl RightPanel {
-    /// `ConnApp`'s one write to the task agent Work shows: `phase` for the request
+    /// `ConnApp`'s one write to the inline task agent: `phase` for the request
     /// `(task_id, thread_id)`, or `None` to clear it (an editable Commander chat took the agent
-    /// over, or the app let it go). A write for any other request, or after Work closed the
+    /// over, or the app let it go). A write for any other request, or after the panel closed the
     /// agent, is dropped, so a late reply never brings a closed agent back. Returns whether it
     /// applied.
     pub(crate) fn set_task_agent_presentation(
@@ -605,7 +759,7 @@ impl RightPanel {
         true
     }
 
-    /// The task agent Work shows, for the automation hook and tests.
+    /// The inline task agent, for the automation hook and tests.
     #[cfg(any(test, feature = "automation"))]
     pub(crate) fn task_agent_presentation(&self) -> Option<&TaskAgentPresentation> {
         self.task_agent.as_ref()
@@ -761,10 +915,6 @@ impl RightPanel {
             selected_task_id: None,
             pending_open_task_id: None,
             registration_retry_focus: cx.focus_handle().tab_index(0).tab_stop(true),
-            mission_control_section: MissionControlSection::default(),
-            mission_control_fleet: MissionControlFleet::default(),
-            fleet_selected_instance: None,
-            fleet_requested_instance: None,
             pull_requests_opened: false,
             pr_addon_last_mode: None,
             pending_pr_command: None,
@@ -1913,9 +2063,8 @@ impl RightPanel {
             )
         });
         let visible = self.surface_visible
-            && !(id == addons::TASKS_ADDON_ID && self.tasks_page_covered())
+            && !self.page_covered_by_task_agent(id)
             && (matches!(&self.tab, RightPanelTab::Addon(active_id) if active_id == id)
-                || (self.tab == RightPanelTab::Tasks && id == addons::TASKS_ADDON_ID)
                 || (id == addons::PULL_REQUEST_ADDON_ID
                     && self.tab == RightPanelTab::PullRequests));
         let serving = self.addon_serving_tab(id);
@@ -3318,28 +3467,22 @@ impl RightPanel {
         self.diff.as_ref().map(|diff| diff.read(cx).focus_state())
     }
 
-    /// Shows one Orbit task's detail in the Tasks web panel via WebMCP. The caller selects the Tasks tab.
+    /// Shows one Orbit task in Mission Control (the `orbit` add-on) via WebMCP. The caller
+    /// selects its tab; a page not mounted yet gets the task when it mounts.
     pub fn open_task(&mut self, task_id: i64, cx: &mut Context<'_, Self>) {
         self.selected_task_id = Some(task_id);
-        self.mission_control_section = MissionControlSection::Work;
-        if self.task_agent.take().is_some() {
+        // The shown thread's task agent gives way to the task; another thread's stays with it.
+        if self.page_covered_by_task_agent(addons::MISSION_CONTROL_ADDON_ID) {
+            self.task_agent = None;
             cx.emit(RightPanelEvent::CloseTaskAgent);
         }
-        if let Some(host) = self.addon_hosts.get(addons::TASKS_ADDON_ID).cloned() {
+        if let Some(host) = self
+            .addon_hosts
+            .get(addons::MISSION_CONTROL_ADDON_ID)
+            .cloned()
+        {
             self.pending_open_task_id = None;
-            host.update(cx, |panel, cx| {
-                let rx = panel.invoke_tool_with(
-                    "open_task",
-                    serde_json::json!({ "taskId": task_id }),
-                    web_panel::TOOL_CALL_TIMEOUT,
-                    web_panel::ToolCallContextScope::Any,
-                    cx,
-                );
-                cx.spawn(async move |_, _| {
-                    let _ = rx.await;
-                })
-                .detach();
-            });
+            show_task_in_mission_control(&host, task_id, self.mission_control_tools(), cx);
         } else {
             self.pending_open_task_id = Some(task_id);
         }
@@ -3347,94 +3490,21 @@ impl RightPanel {
         cx.notify();
     }
 
-    /// Whether something other than the Work page fills Mission Control: Fleet, or a task agent
-    /// Work shows inline. The page stays mounted underneath.
-    fn tasks_page_covered(&self) -> bool {
-        self.task_agent.is_some() || self.mission_control_section == MissionControlSection::Fleet
+    /// The WebMCP tools Mission Control's registration lists.
+    fn mission_control_tools(&self) -> Vec<addons::PanelAddonTool> {
+        self.addons
+            .iter()
+            .find(|addon| addon.manifest.id == addons::MISSION_CONTROL_ADDON_ID)
+            .map(|addon| addon.manifest.tools.clone())
+            .unwrap_or_default()
     }
 
-    /// Mission Control's shown section.
-    #[must_use]
-    pub(crate) fn mission_control_section(&self) -> MissionControlSection {
-        self.mission_control_section
-    }
-
-    /// Shows `section` of Mission Control. Work keeps its route and selected task; Fleet only
-    /// reads the Hub inventory. The caller selects the Tasks tab.
-    pub(crate) fn set_mission_control_section(
-        &mut self,
-        section: MissionControlSection,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if self.mission_control_section == section {
-            return;
-        }
-        self.mission_control_section = section;
-        self.sync_surface_visibility(cx);
-        cx.notify();
-    }
-
-    /// Replaces the Fleet view's Hub inventory. A highlighted Instance the Hub no longer lists
-    /// loses its highlight.
-    pub(crate) fn set_mission_control_fleet(
-        &mut self,
-        fleet: MissionControlFleet,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if self.mission_control_fleet == fleet {
-            return;
-        }
-        if self
-            .fleet_selected_instance
-            .is_some_and(|id| fleet.instance(id).is_none())
-        {
-            self.fleet_selected_instance = None;
-        }
-        if let Some(id) = self
-            .fleet_requested_instance
-            .filter(|&id| fleet.instance(id).is_some())
-        {
-            self.fleet_selected_instance = Some(id);
-            self.fleet_requested_instance = None;
-        }
-        self.mission_control_fleet = fleet;
-        cx.notify();
-    }
-
-    /// Highlights Hub Instance `instance_id` in Fleet, without connecting, waking or changing it.
-    pub(crate) fn select_fleet_instance(&mut self, instance_id: i64, cx: &mut Context<'_, Self>) {
-        self.fleet_selected_instance = Some(instance_id);
-        self.fleet_requested_instance = None;
-        cx.notify();
-    }
-
-    /// Shows Fleet with Hub Instance `instance_id` selected (`openFleetInstance`). Navigation
-    /// only: it never connects to, wakes or changes the Instance, and reads nothing from the Hub.
-    /// An id the current inventory does not list stays requested: Fleet says it is not listed,
-    /// and a later Hub read that lists it selects it. The caller selects the Tasks tab.
-    pub(crate) fn open_fleet_instance(&mut self, instance_id: i64, cx: &mut Context<'_, Self>) {
-        if self.mission_control_fleet.instance(instance_id).is_some() {
-            self.fleet_selected_instance = Some(instance_id);
-            self.fleet_requested_instance = None;
-        } else {
-            self.fleet_selected_instance = None;
-            self.fleet_requested_instance = Some(instance_id);
-        }
-        self.mission_control_section = MissionControlSection::Fleet;
-        self.sync_surface_visibility(cx);
-        cx.notify();
-    }
-
-    /// The Hub Instance a page asked Fleet to show that the inventory does not list yet.
-    #[must_use]
-    pub(crate) fn fleet_requested_instance(&self) -> Option<i64> {
-        self.fleet_requested_instance
-    }
-
-    /// The Fleet view's inventory and highlighted Instance.
-    #[must_use]
-    pub(crate) fn mission_control_fleet(&self) -> (&MissionControlFleet, Option<i64>) {
-        (&self.mission_control_fleet, self.fleet_selected_instance)
+    /// Whether the inline task agent covers the shown thread's page of add-on `id`, which stays
+    /// mounted underneath. An agent another thread opened covers nothing here.
+    fn page_covered_by_task_agent(&self, id: &str) -> bool {
+        self.task_agent
+            .as_ref()
+            .is_some_and(|agent| agent.covers(self.owner.as_ref(), id))
     }
 
     #[cfg(test)]
@@ -3510,12 +3580,10 @@ impl RightPanel {
             device.update(cx, |d, cx| d.set_visible(show_device, cx));
         }
         for (id, host) in &self.addon_hosts {
-            let is_tasks = id == addons::TASKS_ADDON_ID;
             let is_pull_request = id == addons::PULL_REQUEST_ADDON_ID;
             let show = self.surface_visible
-                && !(is_tasks && self.tasks_page_covered())
+                && !self.page_covered_by_task_agent(id)
                 && (matches!(&self.tab, RightPanelTab::Addon(active_id) if active_id == id)
-                    || (is_tasks && self.tab == RightPanelTab::Tasks)
                     || (is_pull_request && self.tab == RightPanelTab::PullRequests));
             host.update(cx, |p, cx| p.set_visible(show, cx));
         }
@@ -3615,7 +3683,6 @@ impl RightPanel {
         cx: &mut Context<'_, Self>,
     ) {
         let tab = match tab {
-            RightPanelTab::Addon(id) if id == addons::TASKS_ADDON_ID => RightPanelTab::Tasks,
             RightPanelTab::Addon(id) if id == addons::PULL_REQUEST_ADDON_ID => {
                 RightPanelTab::PullRequests
             }
@@ -3808,15 +3875,13 @@ impl RightPanel {
     }
 
     fn drop_closed_web_panel(&mut self, surface: &PanelSurface, cx: &mut Context<'_, Self>) {
-        let is_tasks = matches!(surface, PanelSurface::Kind(RightPanelTab::Tasks))
-            || matches!(
-                surface,
-                PanelSurface::Kind(RightPanelTab::Addon(id)) if id == addons::TASKS_ADDON_ID
-            );
-        if is_tasks {
-            self.selected_task_id = None;
-            self.pending_open_task_id = None;
-            if self.task_agent.take().is_some() {
+        if let PanelSurface::Kind(RightPanelTab::Addon(id)) = surface {
+            if id == addons::MISSION_CONTROL_ADDON_ID {
+                self.selected_task_id = None;
+                self.pending_open_task_id = None;
+            }
+            if self.page_covered_by_task_agent(id) {
+                self.task_agent = None;
                 cx.emit(RightPanelEvent::CloseTaskAgent);
             }
         }
@@ -3845,9 +3910,6 @@ impl RightPanel {
         } else {
             match surface {
                 PanelSurface::Kind(RightPanelTab::Addon(id)) => self.addon_hosts.remove(id),
-                PanelSurface::Kind(RightPanelTab::Tasks) => {
-                    self.addon_hosts.remove(addons::TASKS_ADDON_ID)
-                }
                 _ => None,
             }
         };
@@ -4045,24 +4107,14 @@ impl Render for RightPanel {
                     "The Database panel is not enabled in this build.",
                 )
                 .into_any_element(),
-                RightPanelTab::Tasks => self.render_tasks_surface(window, cx),
                 RightPanelTab::PullRequests => self.render_pull_request_surface(true, window, cx),
                 RightPanelTab::Device => self.ensure_device(window, cx).into_any_element(),
                 RightPanelTab::Addon(id) => {
                     let id = id.clone();
-                    if id == addons::TASKS_ADDON_ID {
-                        self.render_tasks_surface(window, cx)
-                    } else if id == addons::PULL_REQUEST_ADDON_ID {
+                    if id == addons::PULL_REQUEST_ADDON_ID {
                         self.render_pull_request_surface(true, window, cx)
                     } else {
-                        match self.ensure_addon_host(&id, window, cx) {
-                            Some(host) => host.into_any_element(),
-                            None => self.missing_addon_state(
-                                &id,
-                                format!("Add-on panel \"{id}\" is not installed."),
-                                cx,
-                            ),
-                        }
+                        self.render_addon_surface(&id, window, cx)
                     }
                 }
             }
@@ -4399,10 +4451,18 @@ impl RightPanel {
                 if let Some(id) = task_id {
                     self.selected_task_id = Some(*id);
                 }
-                // Work resolves while Hub is asked; the app writes what follows. When Hub reports
-                // an active agent (asking, awaiting approval, failed), the app clears it and opens
-                // the thread in the editable Commander chat instead (`ConnApp::open_task_agent`).
+                // The agent covers the page the user opened it from (the shown add-on tab,
+                // Mission Control otherwise) and resolves while Hub is asked; the app writes what
+                // follows. When Hub reports an active agent (asking, awaiting approval, failed),
+                // the app clears it and opens the thread in the editable Commander chat instead
+                // (`ConnApp::open_task_agent`).
+                let addon_id = match &self.tab {
+                    RightPanelTab::Addon(id) => id.clone(),
+                    _ => addons::MISSION_CONTROL_ADDON_ID.to_owned(),
+                };
                 self.task_agent = Some(TaskAgentPresentation {
+                    owner: self.owner.clone(),
+                    addon_id,
                     task_id: *task_id,
                     thread_id: thread_id.clone(),
                     title: agent_label
@@ -4420,14 +4480,6 @@ impl RightPanel {
                 cx.notify();
             }
             web_host_bridge::HostPanelAction::CloseTaskAgent => self.close_task_agent(cx),
-            web_host_bridge::HostPanelAction::OpenFleetInstance { instance_id } => {
-                // Re-check what the bridge validated: hot dispatch paths and tests reach here too.
-                if *instance_id <= 0 {
-                    return;
-                }
-                self.open_fleet_instance(*instance_id, cx);
-                cx.emit(RightPanelEvent::ShowFleet);
-            }
             web_host_bridge::HostPanelAction::OpenPullRequestCode(target) => {
                 if let Err(refusal) = self.open_pull_request_code(owner, target, cx) {
                     log::warn!(
@@ -4440,45 +4492,8 @@ impl RightPanel {
             web_host_bridge::HostPanelAction::OpenTab { .. } => {}
         }
     }
-    /// Mission Control: the `Work | Fleet` switch over the shown section.
-    fn render_tasks_surface(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) -> AnyElement {
-        let entity = cx.entity();
-        let bar = mission_control::render_section_bar(
-            &self.tokens,
-            self.mission_control_section,
-            Rc::new(move |section, _, cx| {
-                entity.update(cx, |this, cx| this.set_mission_control_section(section, cx));
-            }),
-        );
-        let body = match self.mission_control_section {
-            MissionControlSection::Work => self.render_work_surface(window, cx),
-            MissionControlSection::Fleet => {
-                let entity = cx.entity();
-                mission_control::render_fleet(
-                    &self.tokens,
-                    &self.mission_control_fleet,
-                    self.fleet_selected_instance,
-                    self.fleet_requested_instance,
-                    Rc::new(move |id, _, cx| {
-                        entity.update(cx, |this, cx| this.select_fleet_instance(id, cx));
-                    }),
-                )
-            }
-        };
-        v_flex()
-            .size_full()
-            .min_h_0()
-            .child(bar)
-            .child(div().flex_1().min_h_0().w_full().child(body))
-            .into_any_element()
-    }
-
-    /// Closes the task agent Work shows, back to the page underneath. One `CloseTaskAgent`
-    /// tells the app to let it go.
+    /// Closes the inline task agent, back to the page underneath. One `CloseTaskAgent` tells
+    /// the app to let it go.
     fn close_task_agent(&mut self, cx: &mut Context<'_, Self>) {
         self.task_agent = None;
         self.sync_surface_visibility(cx);
@@ -4486,10 +4501,12 @@ impl RightPanel {
         cx.notify();
     }
 
-    /// The agent's `Tasks` crumb: closes the agent and the selected task, back to the board.
+    /// The agent's `Tasks` crumb: closes the agent and the selected task, back to the board of
+    /// the page underneath.
     fn task_agent_back_to_board(&mut self, cx: &mut Context<'_, Self>) {
         self.selected_task_id = None;
-        if let Some(host) = self.addon_hosts.get(addons::TASKS_ADDON_ID).cloned() {
+        let covered = self.task_agent.as_ref().map(|agent| agent.addon_id.clone());
+        if let Some(host) = covered.and_then(|id| self.addon_hosts.get(&id).cloned()) {
             host.update(cx, |panel, cx| {
                 let rx = panel.invoke_tool_with(
                     "close_task",
@@ -4507,16 +4524,22 @@ impl RightPanel {
         self.close_task_agent(cx);
     }
 
-    /// Work: the registered `tasks-addon` page, or the task agent shown inline in its place.
-    fn render_work_surface(
+    /// An add-on tab: its page, or the task agent shown inline in its place. Mission Control
+    /// gets the task [`Self::open_task`] asked for once its page mounts.
+    fn render_addon_surface(
         &mut self,
+        id: &str,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        if let Some(agent) = &self.task_agent {
+        if let Some(agent) = self
+            .task_agent
+            .as_ref()
+            .filter(|agent| agent.covers(self.owner.as_ref(), id))
+        {
             let board = cx.entity();
             let task = cx.entity();
-            return mission_control::render_task_agent(
+            return task_agent::render_task_agent(
                 &self.tokens,
                 agent,
                 TaskAgentCrumbs {
@@ -4530,30 +4553,21 @@ impl RightPanel {
                 },
             );
         }
-        match self.ensure_addon_host(addons::TASKS_ADDON_ID, window, cx) {
+        match self.ensure_addon_host(id, window, cx) {
             Some(host) => {
-                if let Some(task_id) = self.pending_open_task_id.take() {
-                    host.update(cx, |panel, cx| {
-                        let rx = panel.invoke_tool_with(
-                            "open_task",
-                            serde_json::json!({ "taskId": task_id }),
-                            web_panel::TOOL_CALL_TIMEOUT,
-                            web_panel::ToolCallContextScope::Any,
-                            cx,
-                        );
-                        cx.spawn(async move |_, _| {
-                            let _ = rx.await;
-                        })
-                        .detach();
-                    });
+                if id == addons::MISSION_CONTROL_ADDON_ID
+                    && let Some(task_id) = self.pending_open_task_id.take()
+                {
+                    show_task_in_mission_control(&host, task_id, self.mission_control_tools(), cx);
                 }
                 host.into_any_element()
             }
-            None => self.missing_addon_state(
-                addons::TASKS_ADDON_ID,
-                "The Tasks panel add-on is not installed.",
-                cx,
-            ),
+            None if id == addons::MISSION_CONTROL_ADDON_ID => {
+                self.missing_addon_state(id, MISSION_CONTROL_MISSING, cx)
+            }
+            None => {
+                self.missing_addon_state(id, format!("Add-on panel \"{id}\" is not installed."), cx)
+            }
         }
     }
 
@@ -4643,6 +4657,46 @@ impl RightPanel {
 }
 
 /// Opens `url` in the default browser.
+/// Shows Orbit task `task_id` in Mission Control's page ([`mission_control_task_call`]), from the
+/// WebMCP tools the page reports, or the tools its registration lists (`registered`) when the
+/// page reports none in time. A page that offers none of the calls is left as it is.
+fn show_task_in_mission_control(
+    host: &Entity<web_panel::WebPanelHost>,
+    task_id: i64,
+    registered: Vec<addons::PanelAddonTool>,
+    cx: &mut App,
+) {
+    host.update(cx, |panel, cx| {
+        let tools = panel.wait_for_tools(web_panel::TOOL_CALL_TIMEOUT, cx);
+        cx.spawn(async move |page, cx| {
+            let tools = tools
+                .await
+                .ok()
+                .flatten()
+                .or_else(|| (!registered.is_empty()).then_some(registered));
+            let Some((tool, args)) = mission_control_task_call(tools.as_deref(), task_id) else {
+                log::info!("Mission Control offers no tool to open task #{task_id}");
+                return;
+            };
+            let Ok(result) = page.update(cx, |panel, cx| {
+                panel.invoke_tool_with(
+                    tool,
+                    args,
+                    web_panel::TOOL_CALL_TIMEOUT,
+                    web_panel::ToolCallContextScope::Any,
+                    cx,
+                )
+            }) else {
+                return;
+            };
+            if let Ok(Err(error)) = result.await {
+                log::warn!("Mission Control could not open task #{task_id} with {tool}: {error}");
+            }
+        })
+        .detach();
+    });
+}
+
 fn open_external(url: &str) {
     // Tests record the hand-off instead of opening the system browser.
     #[cfg(test)]

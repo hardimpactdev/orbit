@@ -316,6 +316,8 @@ Matching already: Pierre tree metrics (28 px rows, 5 px radius, 2 px row margin,
 
 ## 9. Tasks Panel (Orbit Board)
 
+> **Retired (20 December 2026):** the native Tasks panel below, and the `tasks-addon` web panel that replaced it, are gone. Orbit tasks live in Mission Control, the profile's `orbit` panel. This section records the original audit only.
+
 **TS Sources:** `orbit/tasks/{TasksPanel.tsx,TasksBoard.tsx,TasksInsights.tsx,TaskDetailView.tsx}`
 **Rust Sources:** `crates/conn-app/src/panels/tasks/{mod.rs,board.rs,insights.rs,charts.rs,detail.rs,format.rs}`
 

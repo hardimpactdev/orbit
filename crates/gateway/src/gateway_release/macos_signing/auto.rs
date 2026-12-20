@@ -129,6 +129,13 @@ const ZIP_LOCAL_HEADER_MAGIC: [u8; 4] = *b"PK\x03\x04";
 /// Expected Station manifest schema version matching `conn/apps/server/tools/release/release-lib.mjs`.
 const STATION_MANIFEST_SCHEMA: u32 = 1;
 
+const MINI_SIGNING_PRODUCTS: [SigningProduct; 4] = [
+    SigningProduct::AgentStation,
+    SigningProduct::DarwinTechnician,
+    SigningProduct::Commander,
+    SigningProduct::OrbitApp,
+];
+
 /// Expected Station manifest kind matching `conn/apps/server/tools/release/release-lib.mjs`.
 const STATION_MANIFEST_KIND: &str = "conn-server-macos-arm64-unsigned";
 
@@ -262,6 +269,7 @@ pub(crate) async fn settled_watermarks(gateway: &AppState) -> db::Result<Signing
         .await
         .ok()
         .map(|caller| caller.idempotency_scope);
+    let commander_ios = crate::gateway_release::polar::settled_watermark().await?;
     Ok(SigningSettledWatermarks {
         agent_station: latest_settled_watermark(
             caller_scope.as_deref(),
@@ -277,6 +285,7 @@ pub(crate) async fn settled_watermarks(gateway: &AppState) -> db::Result<Signing
             .await?,
         orbit_app: latest_settled_watermark(caller_scope.as_deref(), SigningProduct::OrbitApp)
             .await?,
+        commander_ios,
     })
 }
 
@@ -754,6 +763,10 @@ pub(crate) fn extract_and_bind_artifact_zip(
             extract_commander_outer_zip(candidate, &mut archive, expected_cef)
         }
         SigningProduct::OrbitApp => extract_orbit_outer_zip(candidate, &mut archive),
+        SigningProduct::CommanderIos => Err(SignError::PolicyViolation(
+            "CommanderIos signing inputs are orchestrated by Polar release, not mini signing"
+                .into(),
+        )),
     }
 }
 
@@ -2369,6 +2382,12 @@ pub(crate) async fn check_signing_fleet_ready(
                 });
             }
         }
+        SigningProduct::CommanderIos => {
+            return Ok(SigningFleetReadiness::NotConfigured {
+                code: error_code::POLICY_VIOLATION,
+                message: "CommanderIos is orchestrated by Polar release, not mini signing".into(),
+            });
+        }
     }
 
     // Commander managed agent Tool state and confirmed binary digest check (unchanged).
@@ -2786,7 +2805,7 @@ where
         database_path,
         target_agent_sha,
         inspection,
-        &SigningProduct::ALL,
+        &MINI_SIGNING_PRODUCTS,
         timeouts,
         RecoveryPolicy::default(),
         gate_open,
@@ -2855,7 +2874,7 @@ where
         database_path,
         target_agent_sha,
         inspection,
-        &SigningProduct::ALL,
+        &MINI_SIGNING_PRODUCTS,
         timeouts,
         recovery,
         gate_open,
@@ -3749,41 +3768,43 @@ where
                 &retained,
             )
             .await?;
-            let (artifact_key, archive_filename) =
+            if let Some((artifact_key, archive_filename)) =
                 crate::gateway_release::release_storage::product_artifact(
                     candidate.product,
                     &candidate.source_commit,
-                );
-            let mut metadata = json!({
-                "product": candidate.product.id(),
-                "source_commit": candidate.source_commit,
-                "release_version": release_version,
-                "run_id": candidate.run_id,
-                "run_attempt": candidate.run_attempt,
-            });
-            if let Some(cef) = signed_cef_runtime.as_ref()
-                && let Some(map) = metadata.as_object_mut()
+                )
             {
-                map.insert("signed_cef_runtime".into(), json!(cef));
+                let mut metadata = json!({
+                    "product": candidate.product.id(),
+                    "source_commit": candidate.source_commit,
+                    "release_version": release_version,
+                    "run_id": candidate.run_id,
+                    "run_attempt": candidate.run_attempt,
+                });
+                if let Some(cef) = signed_cef_runtime.as_ref()
+                    && let Some(map) = metadata.as_object_mut()
+                {
+                    map.insert("signed_cef_runtime".into(), json!(cef));
+                }
+                if let Some(binary) = retained.signed.binary_receipt()
+                    && let Some(map) = metadata.as_object_mut()
+                {
+                    map.insert("binary_sha256".into(), json!(binary.binary_sha256.as_str()));
+                    map.insert("binary_bytes".into(), json!(binary.binary_bytes));
+                }
+                crate::gateway_release::release_storage::publish_and_prune_after_signing(
+                    &storage_root,
+                    artifact_key,
+                    &candidate.source_commit,
+                    &archive_filename,
+                    &retained.retained.artifact,
+                    retained.signed.sha256().as_str(),
+                    retained.signed.bytes(),
+                    retained.signed.operation.id,
+                    metadata,
+                )
+                .await;
             }
-            if let Some(binary) = retained.signed.binary_receipt()
-                && let Some(map) = metadata.as_object_mut()
-            {
-                map.insert("binary_sha256".into(), json!(binary.binary_sha256.as_str()));
-                map.insert("binary_bytes".into(), json!(binary.binary_bytes));
-            }
-            crate::gateway_release::release_storage::publish_and_prune_after_signing(
-                &storage_root,
-                artifact_key,
-                &candidate.source_commit,
-                &archive_filename,
-                &retained.retained.artifact,
-                retained.signed.sha256().as_str(),
-                retained.signed.bytes(),
-                retained.signed.operation.id,
-                metadata,
-            )
-            .await;
             if matches!(
                 candidate.product,
                 SigningProduct::AgentStation | SigningProduct::Commander | SigningProduct::OrbitApp

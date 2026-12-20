@@ -1640,10 +1640,10 @@ mod tests {
 
     #[test]
     fn credentials_never_reach_annotator() {
-        let url = "http://user:SYNTHETIC_SECRET@127.0.0.1:5173/panels/tasks?bridge=local&token=SYNTHETIC_SECRET&page=2&sort=a%20b&monkey=1#SYNTHETIC_SECRET";
+        let url = "http://user:SYNTHETIC_SECRET@127.0.0.1:5173/panels/orbit?bridge=local&token=SYNTHETIC_SECRET&page=2&sort=a%20b&monkey=1#SYNTHETIC_SECRET";
         assert_eq!(
             sanitize_url(url).as_deref(),
-            Some("http://127.0.0.1:5173/panels/tasks?page=2&sort=a%20b&monkey=1")
+            Some("http://127.0.0.1:5173/panels/orbit?page=2&sort=a%20b&monkey=1")
         );
         for name in [
             "auth",
@@ -1974,14 +1974,14 @@ mod tests {
         registry.remove("tab");
         assert_eq!(publish(&browser, 1)["sessionId"], first["sessionId"]);
 
-        let panel = SurfaceState::web_panel("tasks-addon".into(), false, None);
+        let panel = SurfaceState::web_panel("linked-items-addon".into(), false, None);
         panel.load_started(url);
         let tasks = publish(&panel, 1);
-        assert_eq!(tasks["panelId"], "tasks-addon");
+        assert_eq!(tasks["panelId"], "linked-items-addon");
         assert_eq!(tasks["isPreviewRoute"], false);
         panel.invalidate();
         assert_eq!(publish(&panel, 1)["documentGeneration"], 1);
-        let preview = SurfaceState::web_panel("tasks-addon".into(), true, None);
+        let preview = SurfaceState::web_panel("linked-items-addon".into(), true, None);
         preview.load_started(url);
         assert_eq!(publish(&preview, 1)["isPreviewRoute"], true);
 

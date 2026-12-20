@@ -872,7 +872,7 @@ async fn station_delivers_upgrades_tracks_previous_and_resolves_unlinked_publica
             assert_eq!(ord.expected_bundle_id, "com.nckrtl.conn-server");
             assert!(ord.expected_cef_runtime.is_none());
             assert_eq!(ord.install_scope, MacAppInstallScope::Applications);
-            assert!(!ord.restart_if_running);
+            assert!(ord.restart_if_running);
             assert!(ord.download_url.contains("macos/station/"));
         }
     }

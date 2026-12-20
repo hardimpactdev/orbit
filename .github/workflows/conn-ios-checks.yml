@@ -5,7 +5,7 @@ name: Conn iOS checks
 # - bindings (Linux): the project's file references (self-contained, no DesignKit), the iOS script
 #   tests, and the UniFFI Swift bindings regenerated from conn-ffi and compared with
 #   ConnCore/Generated (unformatted, so no swift-format differs);
-# - apple (GitHub-hosted `xcode-27`, or dedicated `orbit-nick` runners when `ORBIT_NICK_CI_ENABLED`
+# - apple (GitHub-hosted `xcode-27`, or dedicated `orbit-studio` Mac Studio runner when `ORBIT_NICK_CI_ENABLED`
 #   is `'true'` on hardimpactdev/orbit for trusted runs): every Swift file parses in Swift 6 mode,
 #   conn-ffi builds for iOS device and simulator into ConnCore.xcframework, the full Conn scheme
 #   builds unsigned for generic/platform=iOS (`CODE_SIGNING_ALLOWED=NO`), and ConnTests runs on a
@@ -233,7 +233,7 @@ jobs:
 
   apple:
     name: iOS core and Swift (macos-arm64)
-    # Reviewed self-hosted opt-in for this job: fixed label `orbit-nick` when
+    # Reviewed self-hosted opt-in for this job: fixed label `orbit-studio` (Mac Studio only) when
     # `ORBIT_NICK_CI_ENABLED` is `'true'` on hardimpactdev/orbit for trusted human same-repo PRs,
     # same-repo PRs from `orbit-nckrtl[bot]` (user ID 331678173, type Bot) including reruns
     # by owner `nckrtl`, human pushes to main, or verified `github-merge-queue[bot]`
@@ -305,7 +305,7 @@ jobs:
       && github.event.sender.type == 'Bot'
       && github.event.sender.login == 'orbit-nckrtl[bot]'
       && github.event.sender.id == 331678173))
-      && 'orbit-nick' || 'xcode-27'
+      && 'orbit-studio' || 'xcode-27'
       }}
     timeout-minutes: 60
     defaults:

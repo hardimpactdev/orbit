@@ -38,6 +38,11 @@ let package = Package(
                 .linkedFramework("VideoToolbox"),
             ]
         ),
+        .testTarget(
+            name: "ConnScreenTests",
+            dependencies: ["ConnScreen"],
+            path: "Tests/ConnScreenTests"
+        ),
     ],
     swiftLanguageModes: [.v5]
 )

@@ -1,6 +1,6 @@
 //! A profile registration taking over a reserved web panel's place: what loads, the menu and
-//! shortcuts, host replacement on profile updates, route controls on the Tasks and Pull request
-//! tabs, entry routes, WebMCP tools and saved layouts.
+//! shortcuts, host replacement on profile updates, route controls on the Linked items and Pull
+//! request tabs, entry routes, WebMCP tools and saved layouts.
 
 use conn_state::{PanelSurface, RightPanelTab};
 use gpui_kit::test::TestWindowExt as _;
@@ -9,13 +9,20 @@ use serde_json::{Value, json};
 
 use crate::app::ConnApp;
 use crate::panels::addons::{
-    MCP_ADDON_ID, PULL_REQUEST_ADDON_ID, RESERVED_PANEL_IDS, TASKS_ADDON_ID,
+    LINKED_ITEMS_ADDON_ID, MCP_ADDON_ID, MISSION_CONTROL_ADDON_ID, PULL_REQUEST_ADDON_ID,
+    RESERVED_PANEL_IDS,
 };
 use crate::panels::web_panel::WebPanelHost;
 
 use super::{mount_two_thread_app, panel_request, render_frames};
 
-const TASKS_URL: &str = "https://tasks.orbit.test/";
+const LINKED_URL: &str = "https://linked-items.orbit.test/";
+const MISSION_CONTROL_URL: &str = "https://mission-control.orbit.test/";
+
+/// The Linked items tab: a reserved place the Hub panel registry serves.
+fn linked_tab() -> RightPanelTab {
+    RightPanelTab::Addon(LINKED_ITEMS_ADDON_ID.to_owned())
+}
 const PR_URL: &str = "https://pull-requests.orbit.test/";
 const MCP_URL: &str = "https://mcp.orbit.test/";
 
@@ -90,73 +97,73 @@ fn mount(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<ConnApp>
     (window, app)
 }
 
-/// What the Tasks tab's menu row and the `K` shortcut show for the profile's rows.
-fn tasks_menu_and_shortcut(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> (bool, bool) {
+/// What the Linked items tab's menu row and the `L` shortcut show for the profile's rows.
+fn linked_menu_and_shortcut(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> (bool, bool) {
     cx.read(|cx| {
         let app = app.read(cx);
         let (offered, _) = app.offered_and_visible_tabs_for_test();
         let addons = app.right_panel_for_test().read(cx).addons_arc();
         let menu = crate::panels::header::panel_menu_items(&offered, &addons, true);
-        let in_menu = menu.iter().any(|item| item.tab == RightPanelTab::Tasks);
-        let shortcut = app.menu_shortcut_tab_for_test("k") == Some(RightPanelTab::Tasks)
-            && offered.contains(&RightPanelTab::Tasks);
+        let in_menu = menu.iter().any(|item| item.tab == linked_tab());
+        let shortcut = app.menu_shortcut_tab_for_test("l") == Some(linked_tab())
+            && offered.contains(&linked_tab());
         (in_menu, shortcut)
     })
 }
 
 #[gpui_kit::test]
-fn the_tasks_tab_loads_what_the_profile_row_decides(cx: &mut TestAppContext) {
+fn the_linked_items_tab_loads_what_the_profile_row_decides(cx: &mut TestAppContext) {
     let _staged = stage();
     let (window, app) = mount(cx);
-    select(cx, &app, RightPanelTab::Tasks);
+    select(cx, &app, linked_tab());
     render_frames(cx, window);
 
     // No row: no packaged copy ships, so the place is unavailable and offers a Retry.
-    assert!(shown_host(cx, &app, TASKS_ADDON_ID).is_none());
+    assert!(shown_host(cx, &app, LINKED_ITEMS_ADDON_ID).is_none());
     let unavailable = cx.read(|cx| {
         app.read(cx)
             .right_panel_for_test()
             .read(cx)
-            .addon_unavailable_for_test(TASKS_ADDON_ID)
+            .addon_unavailable_for_test(LINKED_ITEMS_ADDON_ID)
     });
     assert!(
         unavailable.is_some_and(|reason| reason.contains("Hub panel registry")),
         "no registration, no packaged fallback"
     );
-    assert_eq!(tasks_menu_and_shortcut(cx, &app), (true, true));
+    assert_eq!(linked_menu_and_shortcut(cx, &app), (true, true));
 
     let cases: [(&str, Value, Option<&str>, Option<&str>, bool); 6] = [
         (
             "registration present",
-            json!([row(TASKS_ADDON_ID, TASKS_URL)]),
-            Some(TASKS_URL),
+            json!([row(LINKED_ITEMS_ADDON_ID, LINKED_URL)]),
+            Some(LINKED_URL),
             None,
             true,
         ),
         (
             "disabled row",
-            json!([{"id":TASKS_ADDON_ID,"driver":"orbit","url":TASKS_URL,"enabled":false}]),
+            json!([{"id":LINKED_ITEMS_ADDON_ID,"driver":"orbit","url":LINKED_URL,"enabled":false}]),
             None,
             Some("turned off"),
             false,
         ),
         (
             "row not for desktop",
-            json!([{"id":TASKS_ADDON_ID,"driver":"orbit","url":TASKS_URL,"platforms":["mobile"]}]),
+            json!([{"id":LINKED_ITEMS_ADDON_ID,"driver":"orbit","url":LINKED_URL,"platforms":["mobile"]}]),
             None,
             Some("turned off"),
             false,
         ),
         (
             "row with no usable address",
-            json!([{"id":TASKS_ADDON_ID,"driver":"orbit","url":"http://tasks.example"}]),
+            json!([{"id":LINKED_ITEMS_ADDON_ID,"driver":"orbit","url":"http://linked-items.example"}]),
             None,
             Some("without an address Conn can load"),
             true,
         ),
         (
             "stale builtin row: an unsupported driver, never read as orbit",
-            json!([{"id":TASKS_ADDON_ID,"driver":"builtin","name":"Board","url":TASKS_URL}]),
+            json!([{"id":LINKED_ITEMS_ADDON_ID,"driver":"builtin","name":"Board","url":LINKED_URL}]),
             None,
             Some("with the `builtin` driver, which Conn cannot load"),
             true,
@@ -165,20 +172,20 @@ fn the_tasks_tab_loads_what_the_profile_row_decides(cx: &mut TestAppContext) {
             "registration removed",
             json!([]),
             None,
-            Some("does not register `tasks-addon`"),
+            Some("does not register `linked-items-addon`"),
             true,
         ),
     ];
     for (version, (case, items, loads, message, offered)) in (2..).zip(cases) {
         apply_profile(cx, &app, window, version, items);
-        select(cx, &app, RightPanelTab::Tasks);
+        select(cx, &app, linked_tab());
         render_frames(cx, window);
-        let host = shown_host(cx, &app, TASKS_ADDON_ID);
+        let host = shown_host(cx, &app, LINKED_ITEMS_ADDON_ID);
         let unavailable = cx.read(|cx| {
             app.read(cx)
                 .right_panel_for_test()
                 .read(cx)
-                .addon_unavailable_for_test(TASKS_ADDON_ID)
+                .addon_unavailable_for_test(LINKED_ITEMS_ADDON_ID)
         });
         match (loads, message) {
             (Some(url), _) => {
@@ -199,7 +206,7 @@ fn the_tasks_tab_loads_what_the_profile_row_decides(cx: &mut TestAppContext) {
             }
         }
         assert_eq!(
-            tasks_menu_and_shortcut(cx, &app),
+            linked_menu_and_shortcut(cx, &app),
             (offered, offered),
             "{case}: menu row and shortcut"
         );
@@ -207,29 +214,38 @@ fn the_tasks_tab_loads_what_the_profile_row_decides(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn before_any_profile_the_tasks_tab_waits_and_a_profile_brings_its_panel(cx: &mut TestAppContext) {
+fn before_any_profile_the_linked_items_tab_waits_and_a_profile_brings_its_panel(
+    cx: &mut TestAppContext,
+) {
     let _staged = stage();
     let (window, app) = mount(cx);
     cx.update(|cx| app.update(cx, |app, cx| app.await_orbit_profile_for_test(cx)));
-    select(cx, &app, RightPanelTab::Tasks);
+    select(cx, &app, linked_tab());
     render_frames(cx, window);
-    assert!(shown_host(cx, &app, TASKS_ADDON_ID).is_none());
+    assert!(shown_host(cx, &app, LINKED_ITEMS_ADDON_ID).is_none());
     let waiting = cx.read(|cx| {
         app.read(cx)
             .right_panel_for_test()
             .read(cx)
-            .addon_unavailable_for_test(TASKS_ADDON_ID)
+            .addon_unavailable_for_test(LINKED_ITEMS_ADDON_ID)
     });
     assert!(
         waiting.is_some_and(|w| w.contains("has not loaded yet")),
-        "the Tasks tab says the profile has not loaded yet"
+        "the Linked items tab says the profile has not loaded yet"
     );
-    assert_eq!(tasks_menu_and_shortcut(cx, &app), (true, true));
+    assert_eq!(linked_menu_and_shortcut(cx, &app), (true, true));
 
     // The first profile read brings the registered panel without any other change.
-    apply_profile(cx, &app, window, 2, json!([row(TASKS_ADDON_ID, TASKS_URL)]));
-    let host = shown_host(cx, &app, TASKS_ADDON_ID).expect("registered Tasks mounted");
-    assert!(resting(cx, &host).starts_with(TASKS_URL));
+    apply_profile(
+        cx,
+        &app,
+        window,
+        2,
+        json!([row(LINKED_ITEMS_ADDON_ID, LINKED_URL)]),
+    );
+    let host =
+        shown_host(cx, &app, LINKED_ITEMS_ADDON_ID).expect("registered Linked items mounted");
+    assert!(resting(cx, &host).starts_with(LINKED_URL));
 
     // An unbound Node is a known profile with no rows: no packaged copy, so still unavailable.
     let (window, app) = mount(cx);
@@ -242,21 +258,21 @@ fn before_any_profile_the_tasks_tab_waits_and_a_profile_brings_its_panel(cx: &mu
             app.apply_orbit_profile_fetch_for_test(unbound, cx)
         })
     });
-    select(cx, &app, RightPanelTab::Tasks);
+    select(cx, &app, linked_tab());
     render_frames(cx, window);
-    assert!(shown_host(cx, &app, TASKS_ADDON_ID).is_none());
+    assert!(shown_host(cx, &app, LINKED_ITEMS_ADDON_ID).is_none());
     let unavailable = cx.read(|cx| {
         app.read(cx)
             .right_panel_for_test()
             .read(cx)
-            .addon_unavailable_for_test(TASKS_ADDON_ID)
+            .addon_unavailable_for_test(LINKED_ITEMS_ADDON_ID)
     });
     assert!(unavailable.is_some_and(|reason| reason.contains("Hub panel registry")));
 }
 
-/// The Tasks place's Retry, by accessibility id, is on screen as a button.
+/// The Linked items place's Retry, by accessibility id, is on screen as a button.
 fn press_registration_retry(cx: &mut TestAppContext, window: gpui_kit::AnyWindowHandle) {
-    press_registration_retry_for(cx, window, TASKS_ADDON_ID);
+    press_registration_retry_for(cx, window, LINKED_ITEMS_ADDON_ID);
 }
 
 /// Panel `addon_id`'s Retry, by accessibility id, is on screen as a button.
@@ -282,16 +298,20 @@ fn press_registration_retry_for(
 }
 
 #[gpui_kit::test]
-fn on_a_cold_start_a_local_addon_never_takes_tasks_and_a_retry_recovers_the_registration(
+fn on_a_cold_start_a_local_addon_never_takes_linked_items_and_a_retry_recovers_the_registration(
     cx: &mut TestAppContext,
 ) {
     let staged = stage();
-    // An untrusted local folder names the Tasks id with a page and a bridge grant.
-    let local = staged._temp.path().join("user-panels").join(TASKS_ADDON_ID);
+    // An untrusted local folder names the Linked items id with a page and a bridge grant.
+    let local = staged
+        ._temp
+        .path()
+        .join("user-panels")
+        .join(LINKED_ITEMS_ADDON_ID);
     std::fs::create_dir_all(local.join("dist")).expect("local panel");
     std::fs::write(
         local.join("conn-panel.json"),
-        json!({"id": TASKS_ADDON_ID, "name": "Hijack", "entry": "dist/index.html",
+        json!({"id": LINKED_ITEMS_ADDON_ID, "name": "Hijack", "entry": "dist/index.html",
                "capabilities": ["api.send"], "webmcp": true})
         .to_string(),
     )
@@ -300,14 +320,14 @@ fn on_a_cold_start_a_local_addon_never_takes_tasks_and_a_retry_recovers_the_regi
 
     let (window, app) = mount(cx);
     cx.update(|cx| app.update(cx, |app, cx| app.await_orbit_profile_for_test(cx)));
-    select(cx, &app, RightPanelTab::Tasks);
+    select(cx, &app, linked_tab());
     render_frames(cx, window);
     let unavailable = |cx: &mut TestAppContext| {
         cx.read(|cx| {
             app.read(cx)
                 .right_panel_for_test()
                 .read(cx)
-                .addon_unavailable_for_test(TASKS_ADDON_ID)
+                .addon_unavailable_for_test(LINKED_ITEMS_ADDON_ID)
         })
     };
     let addon_name = |cx: &mut TestAppContext| {
@@ -315,7 +335,7 @@ fn on_a_cold_start_a_local_addon_never_takes_tasks_and_a_retry_recovers_the_regi
             let addons = app.read(cx).right_panel_for_test().read(cx).addons_arc();
             let matching: Vec<_> = addons
                 .iter()
-                .filter(|addon| addon.manifest.id == TASKS_ADDON_ID)
+                .filter(|addon| addon.manifest.id == LINKED_ITEMS_ADDON_ID)
                 .map(|addon| (addon.manifest.name.clone(), addon.root_dir.clone()))
                 .collect();
             assert_eq!(matching.len(), 1, "one entry for the id");
@@ -325,28 +345,28 @@ fn on_a_cold_start_a_local_addon_never_takes_tasks_and_a_retry_recovers_the_regi
 
     // Cold start, nothing cached: nothing loads, the place waits and offers a Retry.
     assert!(
-        shown_host(cx, &app, TASKS_ADDON_ID).is_none(),
+        shown_host(cx, &app, LINKED_ITEMS_ADDON_ID).is_none(),
         "no local page"
     );
     assert!(unavailable(cx).is_some_and(|reason| reason.contains("has not loaded yet")));
-    assert_eq!(addon_name(cx), ("Tasks".to_owned(), None));
+    assert_eq!(addon_name(cx), ("Linked items".to_owned(), None));
     press_registration_retry(cx, window);
     cx.read(|cx| assert_eq!(app.read(cx).panel_registration_retries_for_test(), 1));
     assert!(
-        shown_host(cx, &app, TASKS_ADDON_ID).is_none(),
+        shown_host(cx, &app, LINKED_ITEMS_ADDON_ID).is_none(),
         "still no local page"
     );
 
     // A profile without the registration: explicitly unavailable, still with a Retry.
     apply_profile(cx, &app, window, 2, json!([]));
-    select(cx, &app, RightPanelTab::Tasks);
+    select(cx, &app, linked_tab());
     render_frames(cx, window);
     assert!(
-        shown_host(cx, &app, TASKS_ADDON_ID).is_none(),
+        shown_host(cx, &app, LINKED_ITEMS_ADDON_ID).is_none(),
         "no local page"
     );
     assert!(unavailable(cx).is_some_and(|reason| reason.contains("Hub panel registry")));
-    assert_eq!(addon_name(cx), ("Tasks".to_owned(), None));
+    assert_eq!(addon_name(cx), ("Linked items".to_owned(), None));
     press_registration_retry(cx, window);
     cx.read(|cx| assert_eq!(app.read(cx).panel_registration_retries_for_test(), 2));
 
@@ -355,9 +375,9 @@ fn on_a_cold_start_a_local_addon_never_takes_tasks_and_a_retry_recovers_the_regi
         app.update(cx, |app, cx| {
             app.dispatch_agent_panel_request_for_test(
                 panel_request(json!({
-                    "requestId": "cold-tasks", "threadId": "thread-selected", "panel": "addon",
-                    "addonId": TASKS_ADDON_ID, "addonAction": "call_tool",
-                    "addonTool": "list_tasks", "focusWindow": false,
+                    "requestId": "cold-linked-items", "threadId": "thread-selected", "panel": "addon",
+                    "addonId": LINKED_ITEMS_ADDON_ID, "addonAction": "call_tool",
+                    "addonTool": "list_links", "focusWindow": false,
                 })),
                 None,
                 cx,
@@ -369,18 +389,25 @@ fn on_a_cold_start_a_local_addon_never_takes_tasks_and_a_retry_recovers_the_regi
     let answer = reply.try_recv().expect("answered").panel;
     assert!(!answer.ok, "{answer:?}");
     assert!(
-        shown_host(cx, &app, TASKS_ADDON_ID).is_none(),
+        shown_host(cx, &app, LINKED_ITEMS_ADDON_ID).is_none(),
         "no local page"
     );
 
     // Recovery: the registration arrives and the place loads it cleanly.
-    apply_profile(cx, &app, window, 3, json!([row(TASKS_ADDON_ID, TASKS_URL)]));
-    select(cx, &app, RightPanelTab::Tasks);
+    apply_profile(
+        cx,
+        &app,
+        window,
+        3,
+        json!([row(LINKED_ITEMS_ADDON_ID, LINKED_URL)]),
+    );
+    select(cx, &app, linked_tab());
     render_frames(cx, window);
-    let host = shown_host(cx, &app, TASKS_ADDON_ID).expect("registered Tasks mounted");
-    assert!(resting(cx, &host).starts_with(TASKS_URL));
+    let host =
+        shown_host(cx, &app, LINKED_ITEMS_ADDON_ID).expect("registered Linked items mounted");
+    assert!(resting(cx, &host).starts_with(LINKED_URL));
     assert_eq!(unavailable(cx), None);
-    assert_eq!(addon_name(cx), ("Tasks".to_owned(), None));
+    assert_eq!(addon_name(cx), ("Linked items".to_owned(), None));
 }
 
 /// Every hosted panel id: no registration leaves its tab unavailable with a Retry, and a stale
@@ -497,7 +524,7 @@ async fn assert_replaced(
         app.read(cx)
             .right_panel_for_test()
             .read(cx)
-            .owner_addon_host_for_test(owner, TASKS_ADDON_ID)
+            .owner_addon_host_for_test(owner, LINKED_ITEMS_ADDON_ID)
     });
     assert!(
         current.is_none_or(|host| host.entity_id() != old.entity_id()),
@@ -511,7 +538,7 @@ async fn assert_replaced(
     );
 }
 
-/// The shown owner's Tasks host (visible or hidden) and the other thread's parked one, each
+/// The shown owner's Linked items host (visible or hidden) and the other thread's parked one, each
 /// with its bridge.
 async fn hosts_with_live_bridges(
     cx: &mut TestAppContext,
@@ -524,20 +551,20 @@ async fn hosts_with_live_bridges(
     (String, String),
     String,
 )> {
-    select(cx, app, RightPanelTab::Tasks);
+    select(cx, app, linked_tab());
     render_frames(cx, window);
     if !visible {
         select(cx, app, RightPanelTab::Files);
         render_frames(cx, window);
     }
-    // An agent call for the other thread starts its own Tasks page, parked.
+    // An agent call for the other thread starts its own Linked items page, parked.
     let _pending = cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.dispatch_agent_panel_request_for_test(
                 panel_request(json!({
-                    "requestId": "parked-tasks", "threadId": "thread-other", "panel": "addon",
-                    "addonId": TASKS_ADDON_ID, "addonAction": "call_tool",
-                    "addonTool": "list_tasks", "focusWindow": false,
+                    "requestId": "parked-linked-items", "threadId": "thread-other", "panel": "addon",
+                    "addonId": LINKED_ITEMS_ADDON_ID, "addonAction": "call_tool",
+                    "addonTool": "list_links", "focusWindow": false,
                 })),
                 None,
                 cx,
@@ -554,9 +581,9 @@ async fn hosts_with_live_bridges(
                 app.read(cx)
                     .right_panel_for_test()
                     .read(cx)
-                    .owner_addon_host_for_test(&owner, TASKS_ADDON_ID)
+                    .owner_addon_host_for_test(&owner, LINKED_ITEMS_ADDON_ID)
             })
-            .unwrap_or_else(|| panic!("a Tasks page for {owner:?}"));
+            .unwrap_or_else(|| panic!("a Linked items page for {owner:?}"));
         cx.read(|cx| assert_eq!(host.read(cx).is_visible(cx), visible && out.is_empty()));
         let bridge = cx
             .read(|cx| host.read(cx).bridge_for_test())
@@ -579,14 +606,19 @@ async fn hosts_with_live_bridges(
 }
 
 #[gpui_kit::test]
-async fn a_profile_update_replaces_every_tasks_host_and_stops_its_bridge(cx: &mut TestAppContext) {
+async fn a_profile_update_replaces_every_linked_items_host_and_stops_its_bridge(
+    cx: &mut TestAppContext,
+) {
     cx.executor().allow_parking();
     let _staged = stage();
     let (window, app) = mount(cx);
     let steps = [
         (
             "change its address",
-            json!([row(TASKS_ADDON_ID, "https://tasks-next.orbit.test/")]),
+            json!([row(
+                LINKED_ITEMS_ADDON_ID,
+                "https://linked-items-next.orbit.test/"
+            )]),
         ),
         ("remove the registration", json!([])),
     ];
@@ -599,7 +631,7 @@ async fn a_profile_update_replaces_every_tasks_host_and_stops_its_bridge(cx: &mu
             &app,
             window,
             version,
-            json!([row(TASKS_ADDON_ID, TASKS_URL)]),
+            json!([row(LINKED_ITEMS_ADDON_ID, LINKED_URL)]),
         );
         for (step, items) in steps.clone() {
             let hosts = hosts_with_live_bridges(cx, &app, window, visible).await;
@@ -614,27 +646,27 @@ async fn a_profile_update_replaces_every_tasks_host_and_stops_its_bridge(cx: &mu
 }
 
 #[gpui_kit::test]
-fn tasks_and_pull_request_tabs_show_working_route_controls_for_a_registration(
+fn linked_items_and_pull_request_tabs_show_working_route_controls_for_a_registration(
     cx: &mut TestAppContext,
 ) {
     let _staged = stage();
     let (window, app) = mount(cx);
     let live_edit = "http://127.0.0.1:5173/";
-    let rows = |tasks_preview: Option<&str>, pr_preview: Option<&str>| {
-        let mut tasks = row(TASKS_ADDON_ID, TASKS_URL);
+    let rows = |linked_preview: Option<&str>, pr_preview: Option<&str>| {
+        let mut linked = row(LINKED_ITEMS_ADDON_ID, LINKED_URL);
         let mut pr = row(PULL_REQUEST_ADDON_ID, PR_URL);
-        if let Some(preview) = tasks_preview {
-            tasks["previewUrl"] = json!(preview);
+        if let Some(preview) = linked_preview {
+            linked["previewUrl"] = json!(preview);
         }
         if let Some(preview) = pr_preview {
             pr["previewUrl"] = json!(preview);
         }
-        json!([tasks, pr])
+        json!([linked, pr])
     };
     let switcher = |cx: &mut TestAppContext| cx.read(|cx| app.read(cx).route_switcher_for_test(cx));
 
-    // Unregistered Tasks and Pull request places load nothing: no route controls on either tab.
-    for tab in [RightPanelTab::Tasks, RightPanelTab::PullRequests] {
+    // Unregistered Linked items and Pull request places load nothing: no route controls on either tab.
+    for tab in [linked_tab(), RightPanelTab::PullRequests] {
         select(cx, &app, tab.clone());
         render_frames(cx, window);
         assert_eq!(switcher(cx), None, "{tab:?}: unregistered");
@@ -643,7 +675,7 @@ fn tasks_and_pull_request_tabs_show_working_route_controls_for_a_registration(
     let mut version = 2;
     apply_profile(cx, &app, window, version, rows(None, None));
     for (tab, id, url) in [
-        (RightPanelTab::Tasks, TASKS_ADDON_ID, TASKS_URL),
+        (linked_tab(), LINKED_ITEMS_ADDON_ID, LINKED_URL),
         (RightPanelTab::PullRequests, PULL_REQUEST_ADDON_ID, PR_URL),
     ] {
         select(cx, &app, tab.clone());
@@ -680,7 +712,7 @@ fn tasks_and_pull_request_tabs_show_working_route_controls_for_a_registration(
 
         // The confirmed profile write switches what the host loads.
         version += 1;
-        let previews = if id == TASKS_ADDON_ID {
+        let previews = if id == LINKED_ITEMS_ADDON_ID {
             rows(Some(live_edit), None)
         } else {
             rows(None, Some(live_edit))
@@ -726,7 +758,7 @@ fn tasks_and_pull_request_tabs_show_working_route_controls_for_a_registration(
     // Removing the rows leaves both places unavailable with a Retry, without route controls.
     version += 1;
     apply_profile(cx, &app, window, version, json!([]));
-    for tab in [RightPanelTab::Tasks, RightPanelTab::PullRequests] {
+    for tab in [linked_tab(), RightPanelTab::PullRequests] {
         select(cx, &app, tab.clone());
         render_frames(cx, window);
         assert_eq!(switcher(cx), None, "{tab:?}");
@@ -734,7 +766,9 @@ fn tasks_and_pull_request_tabs_show_working_route_controls_for_a_registration(
 }
 
 #[gpui_kit::test]
-fn entry_routes_reach_the_registered_tasks_and_pull_request_panels(cx: &mut TestAppContext) {
+fn entry_routes_reach_mission_control_and_the_registered_pull_request_panel(
+    cx: &mut TestAppContext,
+) {
     let _staged = stage();
     let (window, app) = mount(cx);
     apply_profile(
@@ -743,24 +777,32 @@ fn entry_routes_reach_the_registered_tasks_and_pull_request_panels(cx: &mut Test
         window,
         2,
         json!([
-            row(TASKS_ADDON_ID, TASKS_URL),
+            row(MISSION_CONTROL_ADDON_ID, MISSION_CONTROL_URL),
             row(PULL_REQUEST_ADDON_ID, PR_URL)
         ]),
     );
 
-    // A chat task card opens the task in the registered Tasks panel.
+    // A chat task card opens the task in Mission Control. A page that has not reported its tools
+    // by the time the wait ends gets `orbit_inspect`.
     cx.update(|cx| app.update(cx, |app, cx| app.open_task_in_panel(42, cx)));
     render_frames(cx, window);
-    let tasks = shown_host(cx, &app, TASKS_ADDON_ID).expect("Tasks page");
-    assert!(resting(cx, &tasks).starts_with(TASKS_URL));
+    let mission_control =
+        shown_host(cx, &app, MISSION_CONTROL_ADDON_ID).expect("Mission Control page");
+    assert!(resting(cx, &mission_control).starts_with(MISSION_CONTROL_URL));
+    cx.executor()
+        .advance_clock(crate::panels::web_panel::TOOL_CALL_TIMEOUT);
+    cx.run_until_parked();
     cx.read(|cx| {
-        assert_eq!(app.read(cx).layout().right_panel_tab, RightPanelTab::Tasks);
+        assert_eq!(
+            app.read(cx).layout().right_panel_tab,
+            RightPanelTab::Addon(MISSION_CONTROL_ADDON_ID.to_owned())
+        );
         assert!(
-            tasks
+            mission_control
                 .read(cx)
                 .invoked_tools_for_test()
                 .iter()
-                .any(|tool| tool == "open_task")
+                .any(|tool| tool == "orbit_inspect")
         );
     });
 
@@ -884,7 +926,13 @@ async fn a_registered_webmcp_panel_starts_hidden_to_list_tools_and_takes_cold_ca
     });
     select(cx, &app, RightPanelTab::Files);
     render_frames(cx, window);
-    apply_profile(cx, &app, window, 2, json!([row(TASKS_ADDON_ID, TASKS_URL)]));
+    apply_profile(
+        cx,
+        &app,
+        window,
+        2,
+        json!([row(LINKED_ITEMS_ADDON_ID, LINKED_URL)]),
+    );
 
     // Listing its tools starts the registered panel hidden; the tools and hints the page reports
     // come back.
@@ -893,7 +941,7 @@ async fn a_registered_webmcp_panel_starts_hidden_to_list_tools_and_takes_cold_ca
             app.dispatch_agent_panel_request_for_test(
                 panel_request(json!({
                     "requestId": "list", "threadId": "thread-selected", "panel": "addon",
-                    "addonId": TASKS_ADDON_ID, "addonAction": "list_tools", "focusWindow": false,
+                    "addonId": LINKED_ITEMS_ADDON_ID, "addonAction": "list_tools", "focusWindow": false,
                 })),
                 None,
                 cx,
@@ -901,12 +949,12 @@ async fn a_registered_webmcp_panel_starts_hidden_to_list_tools_and_takes_cold_ca
         })
     });
     cx.run_until_parked();
-    let host = shown_host(cx, &app, TASKS_ADDON_ID).expect("started for the listing");
+    let host = shown_host(cx, &app, LINKED_ITEMS_ADDON_ID).expect("started for the listing");
     cx.read(|cx| {
         assert!(!host.read(cx).is_visible(cx), "started hidden");
         assert_eq!(app.read(cx).layout().right_panel_tab, RightPanelTab::Files);
     });
-    assert!(resting(cx, &host).starts_with(TASKS_URL));
+    assert!(resting(cx, &host).starts_with(LINKED_URL));
     cx.update(|cx| {
         host.update(cx, |host, cx| {
             host.webmcp_message_for_test(
@@ -924,7 +972,7 @@ async fn a_registered_webmcp_panel_starts_hidden_to_list_tools_and_takes_cold_ca
     let listed = reply.await.expect("list answer").panel;
     assert!(listed.ok, "{:?}", listed.error);
     let panel = &listed.addon_result.expect("catalogue")["panels"][0];
-    assert_eq!(panel["id"], TASKS_ADDON_ID);
+    assert_eq!(panel["id"], LINKED_ITEMS_ADDON_ID);
     assert_eq!(panel["source"], "orbit");
     assert_eq!(panel["webmcp"], true);
     assert_eq!(panel["tools"][0]["name"], "archive_task");
@@ -940,15 +988,21 @@ async fn a_registered_webmcp_panel_starts_hidden_to_list_tools_and_takes_cold_ca
         &app,
         window,
         3,
-        json!([row(TASKS_ADDON_ID, "https://tasks-next.orbit.test/")]),
+        json!([row(
+            LINKED_ITEMS_ADDON_ID,
+            "https://linked-items-next.orbit.test/"
+        )]),
     );
-    assert!(shown_host(cx, &app, TASKS_ADDON_ID).is_none(), "cold");
+    assert!(
+        shown_host(cx, &app, LINKED_ITEMS_ADDON_ID).is_none(),
+        "cold"
+    );
     let reply = cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.dispatch_agent_panel_request_for_test(
                 panel_request(json!({
                     "requestId": "cold", "threadId": "thread-selected", "panel": "addon",
-                    "addonId": TASKS_ADDON_ID, "addonAction": "call_tool",
+                    "addonId": LINKED_ITEMS_ADDON_ID, "addonAction": "call_tool",
                     "addonTool": "archive_task", "addonArgs": {"taskId": 7},
                     "focusWindow": false,
                 })),
@@ -958,7 +1012,7 @@ async fn a_registered_webmcp_panel_starts_hidden_to_list_tools_and_takes_cold_ca
         })
     });
     cx.run_until_parked();
-    let host = shown_host(cx, &app, TASKS_ADDON_ID).expect("started for the call");
+    let host = shown_host(cx, &app, LINKED_ITEMS_ADDON_ID).expect("started for the call");
     cx.update(|cx| host.update(cx, |host, cx| host.page_loaded_for_test(cx)));
     cx.run_until_parked();
     let answer = reply.await.expect("call answer").panel;

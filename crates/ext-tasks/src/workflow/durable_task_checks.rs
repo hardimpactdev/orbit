@@ -233,3 +233,128 @@ async fn durable_task_checks_keep_no_raw_output(_app: Application) {
         )]
     );
 }
+
+/// The queued reviewer prompt.
+async fn reviewer_prompt(task: i64) -> String {
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(ActiveAgent {
+        id,
+        turn: Turn::Pending {
+            prompt: Some(prompt),
+            ..
+        },
+        ..
+    }) = workflow.step
+    else {
+        panic!("expected a queued turn, found {:?}", workflow.step)
+    };
+    assert_eq!(store::agent(id).await.unwrap().role, Role::Reviewer);
+    prompt
+}
+
+fn passing_report() -> orbit_proto::instance_check::CheckReport {
+    serde_json::from_value(json!({
+        "status": "passed",
+        "exit_code": 0,
+        "steps": [{"group": "orbit", "step": "cargo test", "result": "passed"}],
+    }))
+    .unwrap()
+}
+
+/// The reviewer's prompt is built while the check settles, before its row is kept: it states the live settlement,
+/// never one read back, so a settlement whose row is not kept yet still reaches the reviewer.
+#[laravel::test(app = app)]
+async fn durable_task_checks_the_reviewer_gets_the_check_before_its_row_is_kept(_app: Application) {
+    let group = group_task().await;
+    deliver(group.id, "deliver-1", &sha(1)).await;
+    let pending = pending_check(group.id).await.unwrap().unwrap();
+    let run = task_checks::Run {
+        kind: task_checks::Kind::Command,
+        refusal: None,
+    };
+    let result = Ok(Checked {
+        exit_code: 0,
+        output: "12 passed".into(),
+        report: Some(passing_report()),
+    });
+    let settled = Box::pin(tasks::transaction(Box::pin(settle_check(
+        group.id,
+        pending.handoff_id,
+        pending.commit.clone(),
+        run,
+        result,
+    ))))
+    .await
+    .unwrap();
+    assert!(settled.is_none());
+    assert!(kept(group.id).await.is_empty(), "nothing is kept yet");
+    let prompt = reviewer_prompt(group.id).await;
+    for expected in [
+        format!(
+            "- Verified check observations (from the Gateway, for delivery handoff {} of {}):",
+            pending.handoff_id,
+            sha(1).as_str()
+        ),
+        "    - orbit / cargo test: passed".to_owned(),
+        "    | 12 passed\n".to_owned(),
+    ] {
+        assert!(prompt.contains(&expected), "{expected}\n{prompt}");
+    }
+}
+
+/// The settlement kept for the reviewer's candidate is the one the live prompt stated, minus its output.
+#[laravel::test(app = app)]
+async fn durable_task_checks_keep_the_reviewers_observation(_app: Application) {
+    let group = group_task().await;
+    deliver(group.id, "deliver-1", &sha(1)).await;
+    let secret = "cd".repeat(32);
+    let output = format!("12 passed\ntoken {secret}");
+    let operation = Uuid::new_v4();
+    let (pending, run, settled) = settle(
+        group.id,
+        Some(operation),
+        task_checks::Kind::Command,
+        |_| {
+            Ok(Checked {
+                exit_code: 0,
+                output: output.clone(),
+                report: Some(passing_report()),
+            })
+        },
+    )
+    .await;
+    assert!(settled.unwrap().is_none());
+    let prompt = reviewer_prompt(group.id).await;
+    assert!(prompt.contains("    | 12 passed\n"), "{prompt}");
+    assert!(!prompt.contains(&secret), "{prompt}");
+
+    let live = task_checks::Observation::live(
+        pending.handoff_id,
+        &pending.commit,
+        run,
+        &Ok(Checked {
+            exit_code: 0,
+            output,
+            report: Some(passing_report()),
+        }),
+    );
+    let kept = task_checks::observation(group.id, group.id, &sha(1))
+        .await
+        .unwrap()
+        .expect("the check is kept");
+    assert_eq!(kept.output, None);
+    assert_eq!(
+        task_checks::Observation {
+            output: None,
+            ..live
+        },
+        kept
+    );
+    // Another commit of the same work has no kept check.
+    assert!(
+        task_checks::observation(group.id, group.id, &sha(2))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

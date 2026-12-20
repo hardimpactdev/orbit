@@ -140,10 +140,10 @@ pub fn action_timeout(kind: &str) -> Duration {
         action::MACOS_APP_INSTALL => {
             orbit_proto::macos_app_install::ACTION_TIMEOUT + ACTION_TIMEOUT
         }
-        // nick builds unsigned Conn.app (prepare: 120m) or signs & installs on Polar (deliver: 15m),
-        // plus cleanup margin and Gateway delivery margin.
+        // nick prepares CI-built unsigned Conn.app (prepare: 10m) or signs & installs on Polar
+        // (deliver: 15m), plus cleanup margin and Gateway delivery margin.
         action::MACOS_POLAR_RELEASE => {
-            orbit_proto::polar_release::PREPARE_TIMEOUT
+            orbit_proto::polar_release::DELIVER_TIMEOUT
                 + orbit_proto::polar_release::CLEANUP_MARGIN
                 + ACTION_TIMEOUT
         }
@@ -315,7 +315,7 @@ fn ci_scaleset_run_timeout(params: &Value) -> Duration {
     )
 }
 
-/// The budget of a `macos.polar_release` order: phase timeout (120m prepare / 15m deliver) plus
+/// The budget of a `macos.polar_release` order: phase timeout (10m prepare / 15m deliver) plus
 /// cleanup margin and Gateway delivery margin.
 fn polar_release_timeout(params: &Value) -> Duration {
     use orbit_proto::polar_release as pr;
@@ -2323,7 +2323,7 @@ mod order_id_tests {
         );
         assert!(prepare > pr::PREPARE_TIMEOUT + pr::CLEANUP_MARGIN);
         assert!(deliver > pr::DELIVER_TIMEOUT + pr::CLEANUP_MARGIN);
-        assert_eq!(action_timeout(action::MACOS_POLAR_RELEASE), prepare);
+        assert_eq!(action_timeout(action::MACOS_POLAR_RELEASE), deliver);
         assert!(DURABLE.contains(&kinds::MACOS_POLAR_RELEASE));
     }
 

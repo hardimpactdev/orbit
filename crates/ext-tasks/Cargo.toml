@@ -9,6 +9,7 @@ description = "The tasks extension: task and subtask records, the todo brief con
 [dependencies]
 orbit-gateway-operations.workspace = true
 orbit-proto = { path = "../proto" }
+orbit-redact = { path = "../redact" }
 tracing.workspace = true
 orbit-extension = { path = "../extension" }
 orbit-github-repository = { path = "../github-repository" }

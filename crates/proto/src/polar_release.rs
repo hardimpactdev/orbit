@@ -5,12 +5,13 @@
 //! two strictly bounded, fail-closed phases:
 //!
 //! 1. `phase = "prepare"` ([`PolarOrder::Prepare`] -> [`PolarReceipt::Prepared`]): verifies the
-//!    physical `nick` host and active primary Aqua session, allocates and persists a strictly
-//!    monotonic decimal build number (`> installed Polar`, `> 144`, and `> local high-water`),
-//!    clones stopped `nick-vm` under VMPal's max-2 VM budget, builds an unsigned Release `Conn.app`
-//!    from pinned `hardimpactdev/orbit` and private `design-kit` commits inside the disposable
-//!    clone, copies the unsigned ZIP back to `nick`, assembles immutable release evidence on the
-//!    host, retains both privately, and unconditionally stops/deletes the disposable clone.
+//!    physical `nick` host and active primary Aqua session, streams the Hub-staged CI-attested
+//!    unsigned iOS `Conn.app` ZIP from `nick`'s JetStream in-bucket, validates its digest, ZIP
+//!    containment, `Info.plist` (`OrbitAppCommit == source_commit`), and thin arm64 iOS Mach-O,
+//!    allocates and persists a strictly monotonic decimal build number (`> installed Polar`,
+//!    `> 144`, and `> local high-water`), stamps ONLY `CFBundleVersion` via `/usr/bin/plutil` and
+//!    repacks via `/usr/bin/ditto`, assembles immutable v2 release evidence on the host, and
+//!    retains both privately with zero VMPal VMs.
 //! 2. `phase = "deliver"` ([`PolarOrder::Deliver`] -> [`PolarReceipt::Delivered`]): revalidates
 //!    the exact same successful prepared run on `nick` (binding `release_id`, `source_commit`,
 //!    `ci_run_id`, `ci_run_attempt`, `build_number`, `unsigned_sha256`, and `evidence_sha256`),
@@ -23,22 +24,23 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::macos_signing::{Sha256Hex, is_valid_source_commit};
+use crate::macos_signing::{ObjectKey, Sha256Hex, is_valid_source_commit};
 
 /// The sole Orbit physical macOS node permitted to execute `macos.polar_release`.
 pub const POLAR_HOST: &str = "nick";
 
-/// The sole stopped VMPal template VM permitted for disposable Polar release build clones.
-pub const POLAR_TEMPLATE_VM: &str = "nick-vm";
+/// Node capability advertised by `orbit-agent` builds that accept CI-built unsigned iOS artifacts
+/// over JetStream object storage in `macos.polar_release` (`phase = "prepare"`).
+///
+/// The Hub gates CI-artifact `PolarOrder::Prepare` dispatch on `nick` advertising this capability
+/// so rolling upgrades wait cleanly instead of sending an unsupported order schema.
+pub const POLAR_CI_ARTIFACT_CAPABILITY: &str = "macos.polar_release.ci_artifact";
 
 /// The sole public GitHub repository approved for Polar release builds.
 pub const APPROVED_REPOSITORY: &str = "hardimpactdev/orbit";
 
 /// The sole Git ref recorded and accepted for Polar release builds.
 pub const APPROVED_REF: &str = "refs/heads/main";
-
-/// Exact pinned private `design-kit` commit SHA staged into the disposable build clone.
-pub const APPROVED_DESIGNKIT_COMMIT: &str = "74bd1a005da9718a6f100479e91149bcc96822c1";
 
 /// Expected iOS bundle identifier for Conn on Polar.
 pub const POLAR_BUNDLE_ID: &str = "com.nckrtl.conn.ios";
@@ -50,27 +52,24 @@ pub const POLAR_TEAM_ID: &str = "9SVJ4SYB9B";
 /// (as well as strictly greater than the installed Polar build and local high-water).
 pub const POLAR_BASELINE_BUILD_NUMBER: u64 = 144;
 
-/// Maximum concurrent macOS VMs permitted on `nick` (Apple Virtualization limit).
-pub const MAX_RUNNING_VMS: usize = 2;
-
 /// Maximum unsigned `Conn.app` ZIP size accepted or retained (256 MiB, matching `ios_release.py`).
 pub const MAX_UNSIGNED_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Maximum immutable release evidence JSON size accepted or retained (8 MiB).
 pub const MAX_EVIDENCE_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Overall timeout budget for `phase = "prepare"` (120 minutes, including cleanup margin).
-pub const PREPARE_TIMEOUT: Duration = Duration::from_secs(120 * 60);
+/// Overall timeout budget for `phase = "prepare"` (10 minutes, including cleanup margin).
+pub const PREPARE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// Overall timeout budget for `phase = "deliver"` (15 minutes, including cleanup margin).
 pub const DELIVER_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
-/// Cleanup safety margin reserved inside each phase budget so disposable VMs and scratch staging
-/// are torn down before the order deadline expires.
+/// Cleanup safety margin reserved inside each phase budget so scratch staging is torn down before
+/// the order deadline expires.
 pub const CLEANUP_MARGIN: Duration = Duration::from_secs(3 * 60);
 
-/// Active work budget for `phase = "prepare"` before reserving [`CLEANUP_MARGIN`] (117 minutes).
-pub const PREPARE_WORK_BUDGET: Duration = Duration::from_secs(117 * 60);
+/// Active work budget for `phase = "prepare"` before reserving [`CLEANUP_MARGIN`] (7 minutes).
+pub const PREPARE_WORK_BUDGET: Duration = Duration::from_secs(7 * 60);
 
 /// Active work budget for `phase = "deliver"` before reserving [`CLEANUP_MARGIN`] (12 minutes).
 pub const DELIVER_WORK_BUDGET: Duration = Duration::from_secs(12 * 60);
@@ -107,9 +106,9 @@ pub const DELIVERED_RECEIPT_FIELDS: &[&str] = &[
 pub mod error_code {
     /// Order JSON or static policy validation failed before touching host tools or state.
     pub const VALIDATION_FAILED: &str = "validation.failed";
-    /// Transient: Polar device unreachable/unpaired or VMPal capacity limit reached.
+    /// Transient: Polar device unreachable/unpaired or object transfer temporarily unavailable.
     pub const UNAVAILABLE: &str = "polar.unavailable";
-    /// Transient: another Polar release or VMPal operation holds the host lock, or `nick-vm` is running.
+    /// Transient: another Polar release operation holds the host lock on `nick`.
     pub const BUSY: &str = "polar.busy";
     /// Transient: non-root daemon, inactive primary Aqua GUI session, or non-interactive Keychain locked.
     pub const SESSION_UNAVAILABLE: &str = "polar.session_unavailable";
@@ -119,7 +118,7 @@ pub mod error_code {
     pub const POLICY_VIOLATION: &str = "polar.policy_violation";
     /// Non-retryable: missing, stale, corrupt, or mismatched prepared release record, artifact, or evidence.
     pub const EVIDENCE_INVALID: &str = "polar.evidence_invalid";
-    /// Non-retryable: prepare phase failed (git staging, clone build, artifact inspection, or retention).
+    /// Non-retryable: prepare phase failed (artifact download mismatch, inspection, stamping, or retention).
     pub const PREPARE_FAILED: &str = "polar.prepare_failed";
     /// Non-retryable: deliver phase failed (ambiguous prior delivery, signing/verify failure, or Polar install failure).
     pub const DELIVER_FAILED: &str = "polar.deliver_failed";
@@ -182,6 +181,35 @@ pub fn is_valid_marketing_version(version: &str) -> bool {
     }
 }
 
+/// Hub-staged CI-verified unsigned iOS archive in `nick`'s JetStream in-bucket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolarObjectInput {
+    /// Validated JetStream object key in `<prefix>-in-nick`.
+    pub object: ObjectKey,
+    /// Exact 64-character lowercase SHA-256 of the CI-verified unsigned iOS ZIP.
+    pub sha256: Sha256Hex,
+    /// Exact byte size of the CI-verified unsigned iOS ZIP (`1..=MAX_UNSIGNED_ARCHIVE_BYTES`).
+    pub bytes: u64,
+}
+
+impl PolarObjectInput {
+    /// Validates static object input invariants.
+    ///
+    /// # Errors
+    /// Returns a human-readable diagnostic when `bytes` is zero or exceeds
+    /// [`MAX_UNSIGNED_ARCHIVE_BYTES`].
+    pub fn validate(&self) -> Result<(), String> {
+        if self.bytes == 0 || self.bytes > MAX_UNSIGNED_ARCHIVE_BYTES {
+            return Err(format!(
+                "input.bytes {} must be within 1..={MAX_UNSIGNED_ARCHIVE_BYTES}",
+                self.bytes
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Hub-approved sealed order payload for [`crate::action::MACOS_POLAR_RELEASE`].
 ///
 /// Internally tagged by `"phase"` (`"prepare"` or `"deliver"`), rejecting unknown fields so
@@ -189,17 +217,22 @@ pub fn is_valid_marketing_version(version: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PolarOrder {
-    /// Allocate build number, build unsigned Release `Conn.app` in a disposable `nick-vm` clone,
-    /// assemble and verify evidence on `nick`, and retain privately.
+    /// Stream CI-attested unsigned `Conn.app` ZIP from JetStream, validate bundle + Mach-O +
+    /// `OrbitAppCommit`, allocate monotonic build number, stamp `CFBundleVersion`, assemble
+    /// immutable v2 evidence on `nick`, and retain privately.
     Prepare {
         /// Canonical release identifier (`"polar-<40hex>"`, matching `source_commit`).
         release_id: String,
         /// Immutable 40-character lowercase Git commit SHA on `hardimpactdev/orbit` `main`.
         source_commit: String,
-        /// Positive GitHub Actions workflow run ID that passed required checks.
+        /// Positive GitHub Actions workflow run ID that produced and verified the iOS input.
         ci_run_id: u64,
         /// Positive GitHub Actions run attempt number.
         ci_run_attempt: u32,
+        /// Positive GitHub Actions artifact ID of the verified unsigned iOS input.
+        ci_artifact_id: u64,
+        /// Staged CI-verified unsigned iOS archive in `nick`'s JetStream in-bucket.
+        input: PolarObjectInput,
     },
     /// Revalidate the exact retained prepared release and run trusted `ios_release.py` to sign and
     /// install in-place on Polar without launching the app.
@@ -300,14 +333,26 @@ impl PolarOrder {
         if self.ci_run_attempt() == 0 {
             return Err("ci_run_attempt must be a positive integer".into());
         }
-        if let Self::Deliver { build_number, .. } = self {
-            let parsed = parse_build_number(build_number).ok_or_else(|| {
-                "build_number must be a positive base-10 decimal integer string".to_owned()
-            })?;
-            if parsed <= POLAR_BASELINE_BUILD_NUMBER {
-                return Err(format!(
-                    "build_number {parsed} must be strictly greater than baseline {POLAR_BASELINE_BUILD_NUMBER}"
-                ));
+        match self {
+            Self::Prepare {
+                ci_artifact_id,
+                input,
+                ..
+            } => {
+                if *ci_artifact_id == 0 {
+                    return Err("ci_artifact_id must be a positive integer".into());
+                }
+                input.validate()?;
+            }
+            Self::Deliver { build_number, .. } => {
+                let parsed = parse_build_number(build_number).ok_or_else(|| {
+                    "build_number must be a positive base-10 decimal integer string".to_owned()
+                })?;
+                if parsed <= POLAR_BASELINE_BUILD_NUMBER {
+                    return Err(format!(
+                        "build_number {parsed} must be strictly greater than baseline {POLAR_BASELINE_BUILD_NUMBER}"
+                    ));
+                }
             }
         }
         Ok(())
@@ -507,12 +552,22 @@ mod tests {
     const SAMPLE_SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const SAMPLE_SHA_C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 
+    fn sample_input() -> PolarObjectInput {
+        PolarObjectInput {
+            object: ObjectKey::parse("polar-in-0123456789ab-aaaaaaaaaaaaaaaa-a0").expect("key"),
+            sha256: Sha256Hex::parse(SAMPLE_SHA_A).expect("sha"),
+            bytes: 12_345_678,
+        }
+    }
+
     fn sample_prepare() -> PolarOrder {
         PolarOrder::Prepare {
             release_id: release_id_for_commit(SAMPLE_COMMIT).expect("valid release id"),
             source_commit: SAMPLE_COMMIT.into(),
             ci_run_id: 123_456,
             ci_run_attempt: 1,
+            ci_artifact_id: 777_888,
+            input: sample_input(),
         }
     }
 
@@ -579,12 +634,14 @@ mod tests {
             .is_err()
         );
 
-        // Mismatched release_id/commit, zero run id/attempt, bad build numbers rejected.
+        // Mismatched release_id/commit, zero run id/attempt/artifact id, bad input, and bad build numbers rejected.
         let bad_release = PolarOrder::Prepare {
             release_id: "polar-ffffffffffffffffffffffffffffffffffffffff".into(),
             source_commit: SAMPLE_COMMIT.into(),
             ci_run_id: 1,
             ci_run_attempt: 1,
+            ci_artifact_id: 777,
+            input: sample_input(),
         };
         assert!(bad_release.validate().is_err());
 
@@ -593,8 +650,44 @@ mod tests {
             source_commit: SAMPLE_COMMIT.into(),
             ci_run_id: 0,
             ci_run_attempt: 1,
+            ci_artifact_id: 777,
+            input: sample_input(),
         };
         assert!(zero_run.validate().is_err());
+
+        let zero_artifact = PolarOrder::Prepare {
+            release_id: format!("polar-{SAMPLE_COMMIT}"),
+            source_commit: SAMPLE_COMMIT.into(),
+            ci_run_id: 1,
+            ci_run_attempt: 1,
+            ci_artifact_id: 0,
+            input: sample_input(),
+        };
+        assert!(zero_artifact.validate().is_err());
+
+        for bad_bytes in [0, MAX_UNSIGNED_ARCHIVE_BYTES + 1] {
+            let bad_input = PolarOrder::Prepare {
+                release_id: format!("polar-{SAMPLE_COMMIT}"),
+                source_commit: SAMPLE_COMMIT.into(),
+                ci_run_id: 1,
+                ci_run_attempt: 1,
+                ci_artifact_id: 777,
+                input: PolarObjectInput {
+                    bytes: bad_bytes,
+                    ..sample_input()
+                },
+            };
+            assert!(bad_input.validate().is_err(), "bad bytes {bad_bytes}");
+        }
+
+        // Reject invalid object keys and unknown input fields on deserialize.
+        let mut wire_bad_obj = serde_json::to_value(sample_prepare()).expect("serialize");
+        wire_bad_obj["input"]["object"] = json!("bad.key.with.dots");
+        assert!(serde_json::from_value::<PolarOrder>(wire_bad_obj).is_err());
+
+        let mut wire_extra_input = serde_json::to_value(sample_prepare()).expect("serialize");
+        wire_extra_input["input"]["extra"] = json!(true);
+        assert!(serde_json::from_value::<PolarOrder>(wire_extra_input).is_err());
 
         for bad_build in ["", "0", "0145", "144", "143", "145.1", "-145", "abc"] {
             let deliv = PolarOrder::Deliver {

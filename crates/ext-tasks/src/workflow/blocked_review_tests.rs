@@ -77,6 +77,39 @@ fn assert_review_blocked(flag: Option<(String, String)>, commit: &Commit, capabi
     }
 }
 
+/// `prompt` states the kept check of `commit`'s own latest delivery in this work, never an earlier commit's, and no
+/// output, which is never kept.
+async fn assert_kept_check(task: i64, prompt: &str, commit: &Commit) {
+    let handoff = tasks_store::sql(
+        "SELECT max(id) FROM task_handoffs WHERE task_id = ?1 AND kind = 'delivery' AND commit_sha = ?2",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(commit.as_str())
+    .scalar::<i64>()
+    .await
+    .unwrap()
+    .unwrap();
+    let observed = format!(
+        "- Verified check observations (from the Gateway, for delivery handoff {handoff} of {}):",
+        commit.as_str()
+    );
+    assert_eq!(prompt.matches(&observed).count(), 1, "{prompt}");
+    assert_eq!(
+        prompt.matches("- Verified check observations").count(),
+        1,
+        "{prompt}"
+    );
+    for expected in [
+        "  - Status: passed, exit code 0",
+        "  - Report: none.",
+        "  - Output: not kept",
+        "instead of re-running passing checks",
+    ] {
+        assert!(prompt.contains(expected), "{expected}\n{prompt}");
+    }
+}
+
 /// The candidate is delivered and checked; the reviewer's turn is next.
 async fn checked(task: i64, n: &str, commit: &Commit) {
     deliver(task, &format!("deliver-{n}"), commit).await;
@@ -100,6 +133,7 @@ async fn a_blocked_review_keeps_the_candidate_and_counts_no_round(_app: Applicat
     let (agent, candidate, prompt) = reviewer_turn(group.id).await;
     assert_eq!((agent, candidate), (reviewer, sha(2)));
     assert!(prompt.contains("gateway_api"), "{prompt}");
+    assert_kept_check(group.id, &prompt, &sha(2)).await;
     assert!(
         prompt.contains(&format!(
             "Independently review checked commit {}",
@@ -337,6 +371,7 @@ async fn a_conflict_round_resumes_its_blocked_review(_app: Application) {
     assert!(workflow.publication_candidate().is_none());
     let (.., prompt) = reviewer_turn(group.id).await;
     assert!(prompt.contains("resolves a merge conflict"), "{prompt}");
+    assert_kept_check(group.id, &prompt, &sha(1)).await;
 
     assert!(start(group.id).await);
     review(group.id, "review-1-again", &approval_of(&sha(1))).await;
@@ -388,6 +423,7 @@ async fn a_correction_round_resumes_its_blocked_review(_app: Application) {
     assert_eq!(reviewer, first_reviewer);
     assert!(prompt.contains("correction round 1"), "{prompt}");
     assert!(prompt.contains("Rename the helper."), "{prompt}");
+    assert_kept_check(group.id, &prompt, &sha(1)).await;
 
     assert!(start(group.id).await);
     review(group.id, "review-1-again", &approval_of(&sha(1))).await;

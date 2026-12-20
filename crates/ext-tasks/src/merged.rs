@@ -1,7 +1,8 @@
 //! A merged pull request ends its task (`task/publish-and-merge`): whoever merged it (Orbit's merge step, GitHub's
 //! merge queue, a person), whatever its merged head, and whether or not the Factory extension is on.
 //!
-//! The merged webhook records `merged_at` on the open task that published the pull request, then ends the task in the
+//! The merged webhook records `merged_at` on the open task that published the pull request, and in the same transaction
+//! gives back the Project reservation the task owns ([`crate::reservation`]), then ends the task in the
 //! background through the same end as `task:complete` ([`lifecycle::close`]), as the internal Operation
 //! `tasks.complete` under the task lock. A task that only waits for review ends at once; nothing is published, and a
 //! `publish_failed` flag does not stop it. A task still at work (`running` or `reviewing`) ends at once too when the
@@ -174,6 +175,9 @@ async fn merged(
             if recorded > 0 {
                 workflow::changed(task).await?;
             }
+            // The merge is the task's durable end: its Project reservation goes with this record, before the end and
+            // the removal of its Instance run, and only if this task owns it.
+            crate::reservation::release(task).await?;
             Ok(recorded > 0 && merge_commit.is_some())
         })
         .await?;

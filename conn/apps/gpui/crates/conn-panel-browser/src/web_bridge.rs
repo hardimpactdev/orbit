@@ -2302,7 +2302,7 @@ mod tests {
     #[test]
     fn profile_panel_api_send_relays_any_url_from_registered_https_origin() {
         use crate::addons::{
-            TASKS_ADDON_ID, addon_from_orbit_panel, load_profile_addons, set_test_panels_dir,
+            PULL_REQUEST_ADDON_ID, addon_from_orbit_panel, load_profile_addons, set_test_panels_dir,
         };
         use crate::web_panel::WebPanelConfig;
         use conn_desktop::orbit::OrbitPanelDescriptor;
@@ -2340,16 +2340,16 @@ mod tests {
         let bridge =
             WebBridge::start_with_config(bridge_cfg).expect("start profile api.send bridge");
 
-        // Set up the hosted Tasks registration synchronously on the test thread so thread-local
+        // Set up the hosted Pull requests registration synchronously on the test thread so thread-local
         // dir guards never cross async boundaries.
         let tasks_temp = TempDir::new().expect("tempdir");
         let tasks_bridge = {
             let _user_guard = set_test_panels_dir(tasks_temp.path().join("empty-user"));
             let tasks_descriptor = OrbitPanelDescriptor {
-                id: TASKS_ADDON_ID.to_owned(),
-                name: "Tasks".to_owned(),
+                id: PULL_REQUEST_ADDON_ID.to_owned(),
+                name: "Pull requests".to_owned(),
                 icon: None,
-                url: "https://tasks.orbit.test".to_owned(),
+                url: "https://pull-requests.orbit.test".to_owned(),
                 preview_url: None,
                 orbit_project: None,
                 orbit_project_id: None,
@@ -2363,15 +2363,15 @@ mod tests {
             let addons = load_profile_addons(None, std::slice::from_ref(&tasks_descriptor));
             let tasks_addon = addons
                 .iter()
-                .find(|a| a.manifest.id == TASKS_ADDON_ID)
-                .expect("hosted tasks addon");
+                .find(|a| a.manifest.id == PULL_REQUEST_ADDON_ID)
+                .expect("hosted pull requests addon");
             assert!(tasks_addon.synced && !tasks_addon.bundled);
             let tasks_bridge_cfg = WebPanelConfig::for_addon(tasks_addon).bridge_config();
             assert!(
                 tasks_bridge_cfg.capabilities.contains(CAPABILITY_API_SEND),
-                "the hosted tasks panel must hold api.send"
+                "the hosted pull requests panel must hold api.send"
             );
-            WebBridge::start_with_config(tasks_bridge_cfg).expect("start tasks bridge")
+            WebBridge::start_with_config(tasks_bridge_cfg).expect("start pull requests bridge")
         };
 
         let result: Result<(), String> = conn_ui::RT.block_on(async {
@@ -2498,7 +2498,7 @@ mod tests {
             let tasks_res = client
                 .post(format!("{}/api/send", tasks_bridge.url()))
                 .header("Authorization", format!("Bearer {}", tasks_bridge.token()))
-                .header("Origin", "https://tasks.orbit.test")
+                .header("Origin", "https://pull-requests.orbit.test")
                 .json(&serde_json::json!({
                     "method": "GET",
                     "url": "https://gateway.orbit/api/v1/tasks",

@@ -1151,6 +1151,7 @@ async fn prepare_start(task: i64, evidence: Option<&str>) -> HostResult<bool> {
                     Pins {
                         round,
                         rejected: rejected.as_ref(),
+                        check: None,
                     },
                 )
                 .await?;
@@ -2827,6 +2828,7 @@ impl Workflow {
         Pins {
             round: self.merge_round.is_some() || self.correction.is_some(),
             rejected: self.review.rejected.as_ref(),
+            check: None,
         }
     }
 
@@ -4069,7 +4071,7 @@ async fn settle_and_record(
             _ => None,
         });
     let settlement = task_checks::Settlement::of(run, &result);
-    let failure = Box::pin(settle_check(task, handoff, commit.clone(), result)).await?;
+    let failure = Box::pin(settle_check(task, handoff, commit.clone(), run, result)).await?;
     let (work, operation) = checking.ok_or_else(stale_check)?;
     task_checks::record(task, work, handoff, operation, &commit, &settlement).await?;
     Ok(failure)
@@ -4077,16 +4079,21 @@ async fn settle_and_record(
 
 /// Records the check's result on the task, with the task lock and inside the caller's transaction: the reviewer's
 /// turn, a repair turn, or `check_failed`. Returns the check's failure.
+///
+/// The reviewer's turn states this check as it settles, from `run` and `result`: its row is kept only after this
+/// returns ([`settle_and_record`]), so it is never read back here.
 async fn settle_check(
     task: i64,
     handoff: i64,
     commit: Commit,
+    run: task_checks::Run,
     result: HostResult<Checked>,
 ) -> HostResult<Option<Refusal>> {
     let mut workflow = checking(task, handoff, &commit).await?;
     let failure = match result {
         Ok(Checked { exit_code: 0, .. }) => {
-            checked_delivery(task, workflow, commit).await?;
+            let observation = task_checks::Observation::live(handoff, &commit, run, &result);
+            checked_delivery(task, workflow, commit, &observation).await?;
             None
         }
         Ok(checked) if task_checks::setup_failure(&checked).is_some() => {
@@ -4330,7 +4337,13 @@ async fn review_instruction(
     Ok(instruction)
 }
 
-async fn checked_delivery(task: i64, workflow: Workflow, commit: Commit) -> HostResult<()> {
+/// Queues the reviewer's turn on checked commit `commit`, stating `check`, the check that just settled on it.
+async fn checked_delivery(
+    task: i64,
+    workflow: Workflow,
+    commit: Commit,
+    check: &task_checks::Observation,
+) -> HostResult<()> {
     let group = tasks::find(task).await?;
     let work = tasks::find(workflow.work).await?;
     let instruction = review_instruction(
@@ -4376,6 +4389,7 @@ async fn checked_delivery(task: i64, workflow: Workflow, commit: Commit) -> Host
     let pins = Pins {
         round: correction.is_some() || workflow.merge_round.is_some(),
         rejected: workflow.review.rejected.as_ref(),
+        check: Some(check),
     };
     let mut next = queue_with(
         &group,

@@ -20,11 +20,15 @@
 //! - Never silently re-signs or retries permanent failures, and never blocks or pauses Gateway
 //!   or fleet release automation.
 
+use std::fs::File;
 use std::future::Future;
+use std::io::Read as _;
+use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
+use data_encoding::HEXLOWER;
 use orbit_gateway_core::db::{
     self, Operation,
     activities::{self, NewActivity},
@@ -33,22 +37,28 @@ use orbit_gateway_core::db::{
 };
 use orbit_gateway_core::locks::{Key, ResourceKind};
 use orbit_gateway_core::macos_signing::hub_caller;
+use orbit_gateway_core::objects::{self, Place};
 use orbit_gateway_core::operations::{self, JobError, JobResult, Resumed, kinds};
 use orbit_proto::action;
-use orbit_proto::macos_signing::{Sha256Hex, is_valid_source_commit};
+use orbit_proto::macos_signing::{ObjectKey, Sha256Hex, TRANSFER_TIMEOUT, is_valid_source_commit};
 use orbit_proto::polar_release::{
-    DeliveryStatus, POLAR_HOST, PolarOrder, PolarReceipt, error_code, release_id_for_commit,
+    DeliveryStatus, MAX_UNSIGNED_ARCHIVE_BYTES, POLAR_CI_ARTIFACT_CAPABILITY, POLAR_HOST,
+    PolarObjectInput, PolarOrder, PolarReceipt, error_code, is_valid_marketing_version,
+    release_id_for_commit,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
+use super::macos_signing::auto as macos_auto;
 use crate::AppState;
 use crate::github::GitHubError;
-use crate::github::release::polar::{
-    PolarDiscovery, PolarInspection, PolarRevalidation, PolarVerificationError,
-    VerifiedPolarRelease,
+use crate::github::release::signing::{
+    ArtifactDownloadError, DownloadedArtifactZip, PolarRevalidation, ProductDiscovery,
+    SigningInspection, SigningProduct, SigningVerificationError, SigningWatermark,
+    VerifiedCiSigningInput,
 };
 
 /// Audit command recorded in `activities` for Polar release automation events.
@@ -94,6 +104,12 @@ const AGENT_INTERRUPTED_CODE: &str = orbit_gateway_core::operations::interrupt::
 /// Step key bounding `deliver` worker-ledger recovery after an agent-reported
 /// `operation.interrupted` receipt to at most one recovery probe.
 const STEP_DELIVER_INTERRUPTED_RECOVERY: &str = "deliver-interrupted-recovery";
+
+/// Local ZIP file header magic (`PK\x03\x04`).
+const ZIP_LOCAL_HEADER_MAGIC: [u8; 4] = *b"PK\x03\x04";
+
+/// Bounded timeout for deleting staged Polar input objects from `<prefix>-in-nick`.
+const OBJECT_CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Process-local wake signal so an open Polar release job in backoff rechecks immediately when
 /// automation sees a newer commit or resumes.
@@ -275,27 +291,39 @@ pub(crate) struct PolarOperationInput {
     pub source_commit: String,
     pub ci_run_id: u64,
     pub ci_run_attempt: u32,
-    pub checks_verdict_job_id: i64,
-    pub required_checks_job_id: i64,
+    pub ci_artifact_id: u64,
     pub idempotency_key: String,
     pub target_agent_sha: Option<String>,
 }
 
 impl PolarOperationInput {
     pub(crate) fn from_candidate(
-        candidate: &VerifiedPolarRelease,
+        candidate: &VerifiedCiSigningInput,
         target_agent_sha: Option<String>,
     ) -> Result<Self, String> {
+        if candidate.product != SigningProduct::CommanderIos {
+            return Err(format!(
+                "expected SigningProduct::CommanderIos candidate, got {}",
+                candidate.product.id()
+            ));
+        }
         let release_id = release_id_for_commit(&candidate.source_commit).ok_or_else(|| {
             "source_commit must be a 40-character lowercase hexadecimal Git SHA".to_owned()
         })?;
+        let ci_run_id = u64::try_from(candidate.run_id)
+            .ok()
+            .filter(|&id| id > 0)
+            .ok_or_else(|| "ci_run_id must be positive".to_owned())?;
+        let ci_artifact_id = u64::try_from(candidate.artifact_id)
+            .ok()
+            .filter(|&id| id > 0)
+            .ok_or_else(|| "ci_artifact_id must be positive".to_owned())?;
         let input = Self {
             release_id,
             source_commit: candidate.source_commit.clone(),
-            ci_run_id: candidate.run_id,
+            ci_run_id,
             ci_run_attempt: candidate.run_attempt,
-            checks_verdict_job_id: candidate.checks_verdict_job_id,
-            required_checks_job_id: candidate.required_checks_job_id,
+            ci_artifact_id,
             idempotency_key: idempotency_key(&candidate.source_commit),
             target_agent_sha,
         };
@@ -316,8 +344,8 @@ impl PolarOperationInput {
                 self.release_id
             ));
         }
-        if self.ci_run_id == 0 || self.ci_run_attempt == 0 {
-            return Err("ci_run_id and ci_run_attempt must be positive".into());
+        if self.ci_run_id == 0 || self.ci_run_attempt == 0 || self.ci_artifact_id == 0 {
+            return Err("ci_run_id, ci_run_attempt, and ci_artifact_id must be positive".into());
         }
         let expected_key = idempotency_key(&self.source_commit);
         if self.idempotency_key != expected_key {
@@ -449,8 +477,54 @@ pub(crate) async fn check_polar_host_ready(
             "waiting for {POLAR_HOST} orbit-agent update to {expected} (running={running})"
         )));
     }
+    if !gateway
+        .node_states
+        .known_roles(POLAR_HOST)
+        .supports(POLAR_CI_ARTIFACT_CAPABILITY)
+    {
+        return Ok(PolarHostReadiness::AgentOutdated(format!(
+            "waiting for {POLAR_HOST} orbit-agent to advertise capability {POLAR_CI_ARTIFACT_CAPABILITY}"
+        )));
+    }
 
     Ok(PolarHostReadiness::Ready)
+}
+
+/// Returns the newest succeeded `macos.polar_release` `(source_commit, ci_run_id, ci_run_attempt)`
+/// watermark so shared `inspect_signing_inputs_since` can stop scanning already-delivered history.
+pub(crate) async fn settled_watermark() -> db::Result<Option<SigningWatermark>> {
+    let row = db::sql(
+        "SELECT json_extract(params, '$.source_commit'),
+                json_extract(params, '$.ci_run_id'),
+                json_extract(params, '$.ci_run_attempt')
+         FROM operations
+         WHERE kind = ?1 AND status = 'succeeded'
+         ORDER BY rowid DESC LIMIT 1",
+    )?
+    .bind(kinds::MACOS_POLAR_RELEASE)
+    .select_one()
+    .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let commit: Option<String> = row.try_get(0)?;
+    let run_id: Option<i64> = row.try_get(1)?;
+    let run_attempt: Option<i64> = row.try_get(2)?;
+    let (Some(source_commit), Some(run_id), Some(run_attempt)) = (commit, run_id, run_attempt)
+    else {
+        return Ok(None);
+    };
+    let Ok(run_attempt) = u32::try_from(run_attempt) else {
+        return Ok(None);
+    };
+    if !is_valid_source_commit(&source_commit) || run_id <= 0 || run_attempt == 0 {
+        return Ok(None);
+    }
+    Ok(Some(SigningWatermark {
+        source_commit,
+        run_id,
+        run_attempt,
+    }))
 }
 
 /// Outcome of one non-blocking Polar reconciliation pass inside `automation::tick`.
@@ -474,7 +548,7 @@ pub(crate) enum PolarReconcileOutcome {
 pub(crate) async fn reconcile<G, GF>(
     gateway: &AppState,
     target_agent_sha: Option<&str>,
-    inspection: &PolarInspection,
+    inspection: &SigningInspection,
     force: bool,
     gate_open: G,
 ) -> db::Result<PolarReconcileOutcome>
@@ -500,7 +574,7 @@ where
 pub(crate) async fn reconcile_with_options<G, GF>(
     gateway: &AppState,
     target_agent_sha: Option<&str>,
-    inspection: &PolarInspection,
+    inspection: &SigningInspection,
     options: &PolarReconcileOptions<'_>,
     mut gate_open: G,
 ) -> db::Result<PolarReconcileOutcome>
@@ -521,17 +595,17 @@ where
         state.clear();
     };
 
-    let candidate = match &inspection.discovery {
-        PolarDiscovery::None => {
+    let candidate = match &inspection.commander_ios {
+        ProductDiscovery::None => {
             clear_debounce();
             return Ok(PolarReconcileOutcome::Idle);
         }
-        PolarDiscovery::Rejected(err) => {
+        ProductDiscovery::Rejected(err) => {
             clear_debounce();
             record_rejection_if_new(err).await?;
             return Ok(PolarReconcileOutcome::Idle);
         }
-        PolarDiscovery::Candidate(candidate) => candidate,
+        ProductDiscovery::Candidate(candidate) => candidate,
     };
 
     let hub = match hub_caller(gateway).await {
@@ -783,8 +857,11 @@ async fn run_polar_operation_live(
         )
     })?;
     let settings = service.settings.clone();
+    let db_path = service.settings.database_path().to_path_buf();
     let source = service.source.clone();
     let api = gateway.github_api.clone();
+    let source_for_download = service.source.clone();
+    let api_for_download = gateway.github_api.clone();
 
     run_polar_operation(
         gateway,
@@ -795,16 +872,43 @@ async fn run_polar_operation_live(
             let settings = settings.clone();
             async move { Ok(settings.current().is_ok() && is_automation_open().await?) }
         },
-        move |commit, run_id, run_attempt| {
+        move |commit, run_id, run_attempt, artifact_id| {
             let source = source.clone();
             let api = api.clone();
             async move {
                 tokio::time::timeout(
                     crate::github::release::CHECK_TIMEOUT,
-                    source.revalidate_polar_release(&api, &commit, run_id, run_attempt),
+                    source.revalidate_commander_ios(
+                        &api,
+                        &commit,
+                        run_id,
+                        run_attempt,
+                        artifact_id,
+                    ),
                 )
                 .await
                 .unwrap_or(Err(GitHubError::Unavailable))
+            }
+        },
+        move |candidate: &VerifiedCiSigningInput| {
+            let source = source_for_download.clone();
+            let api = api_for_download.clone();
+            let db_path = db_path.clone();
+            let candidate = candidate.clone();
+            async move {
+                let staging_root = macos_auto::staging_storage_root(&db_path).map_err(|err| {
+                    ArtifactDownloadError::Unavailable(format!(
+                        "polar staging root unavailable: {err}"
+                    ))
+                })?;
+                macos_auto::ensure_protected_private_dir(&staging_root).map_err(|err| {
+                    ArtifactDownloadError::Unavailable(format!(
+                        "polar staging directory unavailable: {err}"
+                    ))
+                })?;
+                source
+                    .download_signing_artifact_zip(&api, &candidate, &staging_root)
+                    .await
             }
         },
     )
@@ -813,22 +917,26 @@ async fn run_polar_operation_live(
 
 /// Core durable two-phase Polar release state machine (`prepare` -> `deliver`).
 ///
-/// Injectable `gate_open`, `revalidate`, and `backoff` allow deterministic offline testing of
-/// gating, supersession, transient retry with fresh numbered steps, uncertain replay with stable
-/// order IDs, restart recovery, and permanent failure refusal.
-pub(crate) async fn run_polar_operation<G, GF, R, RF>(
+/// Injectable `gate_open`, `revalidate`, `download_artifact`, and `backoff` allow deterministic
+/// offline testing of gating, supersession, CI-artifact download/staging/cleanup, transient retry
+/// with fresh numbered steps, uncertain replay with stable order IDs, restart recovery, and
+/// permanent failure refusal.
+pub(crate) async fn run_polar_operation<G, GF, R, RF, D, DF>(
     gateway: AppState,
     operation_id: Uuid,
     input: PolarOperationInput,
     backoff: PolarBackoff,
     gate_open: G,
     revalidate: R,
+    download_artifact: D,
 ) -> JobResult
 where
     G: FnMut() -> GF + Send,
     GF: Future<Output = db::Result<bool>> + Send,
-    R: FnMut(String, u64, u32) -> RF + Send,
+    R: FnMut(String, u64, u32, u64) -> RF + Send,
     RF: Future<Output = crate::github::Result<PolarRevalidation>> + Send,
+    D: FnMut(&VerifiedCiSigningInput) -> DF + Send,
+    DF: Future<Output = Result<DownloadedArtifactZip, ArtifactDownloadError>> + Send,
 {
     run_polar_operation_with_wake(
         gateway,
@@ -838,11 +946,16 @@ where
         polar_wake(),
         gate_open,
         revalidate,
+        download_artifact,
     )
     .await
 }
 
-async fn run_polar_operation_with_wake<G, GF, R, RF>(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "injectable wake, gate, revalidation, and artifact download closures for deterministic tests"
+)]
+async fn run_polar_operation_with_wake<G, GF, R, RF, D, DF>(
     gateway: AppState,
     operation_id: Uuid,
     input: PolarOperationInput,
@@ -850,12 +963,15 @@ async fn run_polar_operation_with_wake<G, GF, R, RF>(
     wake: &Notify,
     mut gate_open: G,
     mut revalidate: R,
+    mut download_artifact: D,
 ) -> JobResult
 where
     G: FnMut() -> GF + Send,
     GF: Future<Output = db::Result<bool>> + Send,
-    R: FnMut(String, u64, u32) -> RF + Send,
+    R: FnMut(String, u64, u32, u64) -> RF + Send,
     RF: Future<Output = crate::github::Result<PolarRevalidation>> + Send,
+    D: FnMut(&VerifiedCiSigningInput) -> DF + Send,
+    DF: Future<Output = Result<DownloadedArtifactZip, ArtifactDownloadError>> + Send,
 {
     if let Err(msg) = input.validate() {
         return Err(JobError::coded(error_code::VALIDATION_FAILED, msg));
@@ -879,6 +995,7 @@ where
         presence_rx: &mut presence_rx,
         gate_open: &mut gate_open,
         revalidate: &mut revalidate,
+        download_artifact: &mut download_artifact,
     };
 
     // Phase 1: Prepare (skipped cleanly on resume if `prepared` step is already recorded).
@@ -930,7 +1047,7 @@ enum WakePolicy {
 }
 
 enum RevalidationOutcome {
-    Eligible,
+    Eligible(Box<VerifiedCiSigningInput>),
     TransientGitHubError(GitHubError),
 }
 
@@ -939,7 +1056,7 @@ enum NickAcquire {
     Retry { watch_locks: LockWatch },
 }
 
-struct PhaseContext<'a, G, R> {
+struct PhaseContext<'a, G, R, D> {
     gateway: &'a AppState,
     operation_id: Uuid,
     input: &'a PolarOperationInput,
@@ -948,16 +1065,171 @@ struct PhaseContext<'a, G, R> {
     presence_rx: &'a mut watch::Receiver<u64>,
     gate_open: &'a mut G,
     revalidate: &'a mut R,
+    download_artifact: &'a mut D,
 }
 
-async fn run_prepare_phase<G, GF, R, RF>(
-    ctx: &mut PhaseContext<'_, G, R>,
+struct ExtractedIosUnsignedZip {
+    bytes: u64,
+    sha256: Sha256Hex,
+    payload: Vec<u8>,
+}
+
+struct PolarStagingCleanupGuard {
+    state: AppState,
+    object: Option<ObjectKey>,
+}
+
+impl PolarStagingCleanupGuard {
+    fn disarm(&mut self) {
+        self.object = None;
+    }
+}
+
+impl Drop for PolarStagingCleanupGuard {
+    fn drop(&mut self) {
+        let Some(object) = self.object.take() else {
+            return;
+        };
+        let state = self.state.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                delete_polar_object_bounded(&state, object.as_str()).await;
+            });
+        }
+    }
+}
+
+async fn delete_polar_object_bounded(state: &AppState, name: &str) {
+    if tokio::time::timeout(
+        OBJECT_CLEANUP_TIMEOUT,
+        objects::delete(state, Place::In(POLAR_HOST), name),
+    )
+    .await
+    .is_err()
+    {
+        tracing::warn!(
+            object = name,
+            timeout_secs = OBJECT_CLEANUP_TIMEOUT.as_secs(),
+            "timed out deleting staged Polar input object; it will expire by bucket max_age"
+        );
+    }
+}
+
+fn polar_input_object_key(
+    source_commit: &str,
+    sha256: &Sha256Hex,
+    attempt: u32,
+) -> Result<ObjectKey, String> {
+    let key = format!(
+        "polar-in-{}-{}-a{attempt}",
+        &source_commit[..12],
+        &sha256.as_str()[..16]
+    );
+    ObjectKey::parse(&key).ok_or_else(|| format!("invalid Polar staging object key {key:?}"))
+}
+
+fn extract_commander_ios_unsigned_zip(
+    outer_zip_path: &Path,
+) -> Result<ExtractedIosUnsignedZip, String> {
+    let file = File::open(outer_zip_path)
+        .map_err(|err| format!("open downloaded outer iOS artifact ZIP: {err}"))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|err| format!("outer GitHub iOS artifact is not a valid ZIP: {err}"))?;
+    if archive.len() != 1 {
+        return Err(format!(
+            "verified outer iOS artifact ZIP must contain exactly 1 entry, got {}",
+            archive.len()
+        ));
+    }
+
+    let entry = archive
+        .by_index(0)
+        .map_err(|err| format!("read outer iOS artifact ZIP entry: {err}"))?;
+    let name = entry
+        .name()
+        .map_err(|err| format!("invalid outer iOS artifact ZIP entry name: {err}"))?
+        .into_owned();
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name == "."
+        || name == ".."
+        || entry.is_dir()
+    {
+        return Err(format!("unsafe outer iOS artifact ZIP entry name {name:?}"));
+    }
+    if let Some(mode) = entry.unix_mode() {
+        let kind = mode & 0o170_000;
+        if kind == 0o120_000 {
+            return Err(format!(
+                "refusing symlink entry {name:?} in outer iOS artifact ZIP"
+            ));
+        }
+        if kind != 0 && kind != 0o100_000 {
+            return Err(format!(
+                "refusing non-regular entry {name:?} in outer iOS artifact ZIP"
+            ));
+        }
+    }
+    let version = name
+        .strip_prefix("conn-")
+        .and_then(|rest| rest.strip_suffix("-ios-arm64-unsigned.zip"))
+        .ok_or_else(|| format!("unexpected file {name:?} in verified iOS signing artifact"))?;
+    if !is_valid_marketing_version(version) {
+        return Err(format!(
+            "invalid iOS marketing version {version:?} in {name:?}"
+        ));
+    }
+
+    let declared_size = entry.size();
+    if declared_size == 0 || declared_size > MAX_UNSIGNED_ARCHIVE_BYTES {
+        return Err(format!(
+            "inner iOS unsigned ZIP {name:?} size {declared_size} must be within 1..={MAX_UNSIGNED_ARCHIVE_BYTES}"
+        ));
+    }
+    let mut payload = Vec::with_capacity(declared_size.min(64 * 1024 * 1024) as usize);
+    entry
+        .take(MAX_UNSIGNED_ARCHIVE_BYTES + 1)
+        .read_to_end(&mut payload)
+        .map_err(|err| format!("extract inner iOS unsigned ZIP {name:?}: {err}"))?;
+    let actual_bytes = payload.len() as u64;
+    if actual_bytes == 0 || actual_bytes > MAX_UNSIGNED_ARCHIVE_BYTES {
+        return Err(format!(
+            "extracted inner iOS unsigned ZIP {name:?} size {actual_bytes} out of bounds"
+        ));
+    }
+    if actual_bytes != declared_size {
+        return Err(format!(
+            "extracted inner iOS unsigned ZIP {name:?} size {actual_bytes} disagreed with ZIP header {declared_size}"
+        ));
+    }
+    if !payload.starts_with(&ZIP_LOCAL_HEADER_MAGIC) {
+        return Err(format!(
+            "extracted inner iOS unsigned ZIP {name:?} is missing PK local ZIP header"
+        ));
+    }
+    let sha_hex = HEXLOWER.encode(&Sha256::digest(&payload));
+    let sha256 = Sha256Hex::parse(&sha_hex)
+        .ok_or_else(|| "computed inner iOS unsigned ZIP SHA-256 invalid".to_owned())?;
+
+    Ok(ExtractedIosUnsignedZip {
+        bytes: actual_bytes,
+        sha256,
+        payload,
+    })
+}
+
+async fn run_prepare_phase<G, GF, R, RF, D, DF>(
+    ctx: &mut PhaseContext<'_, G, R, D>,
 ) -> Result<PreparedStepRecord, JobError>
 where
     G: FnMut() -> GF + Send,
     GF: Future<Output = db::Result<bool>> + Send,
-    R: FnMut(String, u64, u32) -> RF + Send,
+    R: FnMut(String, u64, u32, u64) -> RF + Send,
     RF: Future<Output = crate::github::Result<PolarRevalidation>> + Send,
+    D: FnMut(&VerifiedCiSigningInput) -> DF + Send,
+    DF: Future<Output = Result<DownloadedArtifactZip, ArtifactDownloadError>> + Send,
 {
     let mut wait_index: u32 = 0;
     let mut uncertain_replays: u32 = 0;
@@ -977,9 +1249,9 @@ where
             .await);
         }
 
-        if !check_gate_and_eligibility(ctx, &mut wait_index).await? {
+        let Some(candidate) = check_gate_and_eligibility(ctx, &mut wait_index).await? else {
             continue;
-        }
+        };
 
         let claim =
             match acquire_nick_for_dispatch(ctx.gateway, ctx.operation_id, ctx.input).await? {
@@ -992,13 +1264,187 @@ where
                 }
             };
 
+        let downloaded = match (ctx.download_artifact)(&candidate).await {
+            Ok(downloaded) => downloaded,
+            Err(ArtifactDownloadError::Unavailable(msg)) => {
+                drop(claim);
+                let delay = ctx.backoff.delay_for(wait_index);
+                wait_index = wait_index.saturating_add(1);
+                tracing::warn!(
+                    id = %ctx.operation_id,
+                    commit = %ctx.input.source_commit,
+                    artifact_id = ctx.input.ci_artifact_id,
+                    delay_secs = delay.as_secs(),
+                    message = %msg,
+                    "transient failure downloading verified CI iOS artifact; backing off"
+                );
+                let _ = record_operation_transient(
+                    ctx.operation_id,
+                    ctx.input,
+                    error_code::UNAVAILABLE,
+                    &msg,
+                )
+                .await;
+                wait_for_retry_or_return(ctx, delay, LockWatch::Ignore, WakePolicy::Backoff)
+                    .await?;
+                continue;
+            }
+            Err(ArtifactDownloadError::Integrity { message, .. }) => {
+                drop(claim);
+                return Err(fail_and_audit(
+                    ctx.operation_id,
+                    ctx.input,
+                    error_code::EVIDENCE_INVALID,
+                    message,
+                )
+                .await);
+            }
+        };
+
+        let outer_path = downloaded.file.path().to_path_buf();
+        let extracted_res =
+            tokio::task::spawn_blocking(move || extract_commander_ios_unsigned_zip(&outer_path))
+                .await;
+        drop(downloaded);
+        let extracted = match extracted_res {
+            Ok(Ok(extracted)) => extracted,
+            Ok(Err(msg)) => {
+                drop(claim);
+                return Err(fail_and_audit(
+                    ctx.operation_id,
+                    ctx.input,
+                    error_code::EVIDENCE_INVALID,
+                    msg,
+                )
+                .await);
+            }
+            Err(err) => {
+                drop(claim);
+                return Err(fail_and_audit(
+                    ctx.operation_id,
+                    ctx.input,
+                    error_code::PREPARE_FAILED,
+                    format!("iOS artifact extraction worker failed: {err}"),
+                )
+                .await);
+            }
+        };
+
+        let object_key =
+            match polar_input_object_key(&ctx.input.source_commit, &extracted.sha256, attempt) {
+                Ok(key) => key,
+                Err(msg) => {
+                    drop(claim);
+                    return Err(fail_and_audit(
+                        ctx.operation_id,
+                        ctx.input,
+                        error_code::VALIDATION_FAILED,
+                        msg,
+                    )
+                    .await);
+                }
+            };
+
+        let mut staging_guard = PolarStagingCleanupGuard {
+            state: ctx.gateway.clone(),
+            object: Some(object_key.clone()),
+        };
+
+        let mut cursor = std::io::Cursor::new(extracted.payload);
+        let put_result = tokio::time::timeout(
+            TRANSFER_TIMEOUT,
+            objects::put_verified_for_node(
+                ctx.gateway,
+                POLAR_HOST,
+                object_key.as_str(),
+                &mut cursor,
+                MAX_UNSIGNED_ARCHIVE_BYTES,
+            ),
+        )
+        .await;
+        let written = match put_result {
+            Ok(Ok(written)) => written,
+            Ok(Err(msg)) => {
+                delete_polar_object_bounded(ctx.gateway, object_key.as_str()).await;
+                staging_guard.disarm();
+                drop(claim);
+                let delay = ctx.backoff.delay_for(wait_index);
+                wait_index = wait_index.saturating_add(1);
+                tracing::warn!(
+                    id = %ctx.operation_id,
+                    commit = %ctx.input.source_commit,
+                    delay_secs = delay.as_secs(),
+                    message = %msg,
+                    "transient failure staging CI iOS unsigned ZIP into nick object bucket; backing off"
+                );
+                let _ = record_operation_transient(
+                    ctx.operation_id,
+                    ctx.input,
+                    error_code::UNAVAILABLE,
+                    &msg,
+                )
+                .await;
+                wait_for_retry_or_return(ctx, delay, LockWatch::Ignore, WakePolicy::Backoff)
+                    .await?;
+                continue;
+            }
+            Err(_) => {
+                delete_polar_object_bounded(ctx.gateway, object_key.as_str()).await;
+                staging_guard.disarm();
+                drop(claim);
+                let msg = format!(
+                    "timed out staging CI iOS unsigned ZIP into {POLAR_HOST} object bucket after {}s",
+                    TRANSFER_TIMEOUT.as_secs()
+                );
+                let delay = ctx.backoff.delay_for(wait_index);
+                wait_index = wait_index.saturating_add(1);
+                let _ = record_operation_transient(
+                    ctx.operation_id,
+                    ctx.input,
+                    error_code::UNAVAILABLE,
+                    &msg,
+                )
+                .await;
+                wait_for_retry_or_return(ctx, delay, LockWatch::Ignore, WakePolicy::Backoff)
+                    .await?;
+                continue;
+            }
+        };
+
+        if written.bytes != extracted.bytes || written.sha256 != extracted.sha256.as_str() {
+            delete_polar_object_bounded(ctx.gateway, object_key.as_str()).await;
+            staging_guard.disarm();
+            drop(claim);
+            return Err(fail_and_audit(
+                ctx.operation_id,
+                ctx.input,
+                error_code::EVIDENCE_INVALID,
+                format!(
+                    "staged CI iOS unsigned ZIP digest/length mismatch (expected {} bytes {}, got {} bytes {})",
+                    extracted.bytes,
+                    extracted.sha256.as_str(),
+                    written.bytes,
+                    written.sha256
+                ),
+            )
+            .await);
+        }
+
         let order = PolarOrder::Prepare {
             release_id: ctx.input.release_id.clone(),
             source_commit: ctx.input.source_commit.clone(),
             ci_run_id: ctx.input.ci_run_id,
             ci_run_attempt: ctx.input.ci_run_attempt,
+            ci_artifact_id: ctx.input.ci_artifact_id,
+            input: PolarObjectInput {
+                object: object_key.clone(),
+                sha256: extracted.sha256,
+                bytes: extracted.bytes,
+            },
         };
         if let Err(msg) = order.validate() {
+            delete_polar_object_bounded(ctx.gateway, object_key.as_str()).await;
+            staging_guard.disarm();
             drop(claim);
             return Err(fail_and_audit(
                 ctx.operation_id,
@@ -1011,7 +1457,10 @@ where
 
         let step_name = format!("prepare-{attempt}");
         let reply = send_polar_step(ctx.gateway, &step_name, &order).await;
-        // Release the Polar lock immediately before any backoff, audit, or next phase check.
+        // Always delete the staged input object and release the Polar lock before any backoff,
+        // audit, or next phase check.
+        delete_polar_object_bounded(ctx.gateway, object_key.as_str()).await;
+        staging_guard.disarm();
         drop(claim);
 
         match reply {
@@ -1164,14 +1613,14 @@ where
     }
 }
 
-async fn run_deliver_phase<G, GF, R, RF>(
-    ctx: &mut PhaseContext<'_, G, R>,
+async fn run_deliver_phase<G, GF, R, RF, D>(
+    ctx: &mut PhaseContext<'_, G, R, D>,
     prepared: &PreparedStepRecord,
 ) -> Result<DeliveredStepRecord, JobError>
 where
     G: FnMut() -> GF + Send,
     GF: Future<Output = db::Result<bool>> + Send,
-    R: FnMut(String, u64, u32) -> RF + Send,
+    R: FnMut(String, u64, u32, u64) -> RF + Send,
     RF: Future<Output = crate::github::Result<PolarRevalidation>> + Send,
 {
     let mut wait_index: u32 = 0;
@@ -1193,7 +1642,10 @@ where
         }
 
         // Always revalidate automation gate, GitHub eligibility, and non-supersession before deliver.
-        if !check_gate_and_eligibility(ctx, &mut wait_index).await? {
+        if check_gate_and_eligibility(ctx, &mut wait_index)
+            .await?
+            .is_none()
+        {
             continue;
         }
 
@@ -1451,17 +1903,21 @@ async fn evaluate_revalidation<R, RF>(
     revalidate: &mut R,
 ) -> Result<RevalidationOutcome, JobError>
 where
-    R: FnMut(String, u64, u32) -> RF + Send,
+    R: FnMut(String, u64, u32, u64) -> RF + Send,
     RF: Future<Output = crate::github::Result<PolarRevalidation>> + Send,
 {
     match revalidate(
         input.source_commit.clone(),
         input.ci_run_id,
         input.ci_run_attempt,
+        input.ci_artifact_id,
     )
     .await
     {
-        Ok(PolarRevalidation::Eligible(inspection)) => {
+        Ok(PolarRevalidation::Eligible {
+            inspection,
+            candidate,
+        }) => {
             if let Some(newer) = newer_or_equal_delivered_on_main(&inspection, &input.source_commit)
                 .await
                 .map_err(|err| JobError::coded("polar.db_error", operations::db_err(err)))?
@@ -1473,7 +1929,7 @@ where
                 super::automation::wake().await;
                 return Err(fail_and_audit(operation_id, input, ERROR_SUPERSEDED, msg).await);
             }
-            Ok(RevalidationOutcome::Eligible)
+            Ok(RevalidationOutcome::Eligible(candidate))
         }
         Ok(PolarRevalidation::Superseded { newer_commit, .. }) => {
             let msg = format!(
@@ -1499,17 +1955,17 @@ where
 
 /// Checks automation gate and GitHub revalidation before a phase dispatch.
 ///
-/// Returns `Ok(true)` when eligible to proceed, `Ok(false)` after sleeping a bounded backoff
-/// interval (when automation is paused/disabled or GitHub is transiently unreachable), or `Err`
-/// when permanently ineligible or superseded.
-async fn check_gate_and_eligibility<G, GF, R, RF>(
-    ctx: &mut PhaseContext<'_, G, R>,
+/// Returns `Ok(Some(candidate))` when eligible to proceed, `Ok(None)` after sleeping a bounded
+/// backoff interval (when automation is paused/disabled or GitHub is transiently unreachable), or
+/// `Err` when permanently ineligible or superseded.
+async fn check_gate_and_eligibility<G, GF, R, RF, D>(
+    ctx: &mut PhaseContext<'_, G, R, D>,
     wait_index: &mut u32,
-) -> Result<bool, JobError>
+) -> Result<Option<Box<VerifiedCiSigningInput>>, JobError>
 where
     G: FnMut() -> GF + Send,
     GF: Future<Output = db::Result<bool>> + Send,
-    R: FnMut(String, u64, u32) -> RF + Send,
+    R: FnMut(String, u64, u32, u64) -> RF + Send,
     RF: Future<Output = crate::github::Result<PolarRevalidation>> + Send,
 {
     let open = (ctx.gate_open)()
@@ -1519,11 +1975,11 @@ where
         let delay = ctx.backoff.delay_for(*wait_index);
         *wait_index = wait_index.saturating_add(1);
         wait_for_retry_or_return(ctx, delay, LockWatch::Ignore, WakePolicy::GateClosed).await?;
-        return Ok(false);
+        return Ok(None);
     }
 
     match evaluate_revalidation(ctx.operation_id, ctx.input, ctx.revalidate).await? {
-        RevalidationOutcome::Eligible => Ok(true),
+        RevalidationOutcome::Eligible(candidate) => Ok(Some(candidate)),
         RevalidationOutcome::TransientGitHubError(err) => {
             let delay = ctx.backoff.delay_for(*wait_index);
             *wait_index = wait_index.saturating_add(1);
@@ -1535,7 +1991,7 @@ where
                 "transient GitHub failure revalidating Polar eligibility; backing off"
             );
             wait_for_retry_or_return(ctx, delay, LockWatch::Ignore, WakePolicy::Backoff).await?;
-            Ok(false)
+            Ok(None)
         }
     }
 }
@@ -1684,8 +2140,8 @@ async fn record_settled_transient(phase: &str, attempt: u32, code: &str) -> Resu
 /// operation was superseded/ineligible (settling promptly if so) and never bypass the backoff
 /// deadline to re-dispatch early. Under [`WakePolicy::GateClosed`], `polar_wake()` rechecks the
 /// automation gate and returns promptly once it opens.
-async fn wait_for_retry_or_return<G, GF, R, RF>(
-    ctx: &mut PhaseContext<'_, G, R>,
+async fn wait_for_retry_or_return<G, GF, R, RF, D>(
+    ctx: &mut PhaseContext<'_, G, R, D>,
     delay: Duration,
     watch_locks: LockWatch,
     wake_policy: WakePolicy,
@@ -1693,7 +2149,7 @@ async fn wait_for_retry_or_return<G, GF, R, RF>(
 where
     G: FnMut() -> GF + Send,
     GF: Future<Output = db::Result<bool>> + Send,
-    R: FnMut(String, u64, u32) -> RF + Send,
+    R: FnMut(String, u64, u32, u64) -> RF + Send,
     RF: Future<Output = crate::github::Result<PolarRevalidation>> + Send,
 {
     let PhaseContext {
@@ -1777,7 +2233,7 @@ where
                             )
                             .await?
                             {
-                                RevalidationOutcome::Eligible => {}
+                                RevalidationOutcome::Eligible(_) => {}
                                 RevalidationOutcome::TransientGitHubError(err) => {
                                     tracing::debug!(
                                         id = %operation_id,
@@ -1875,7 +2331,7 @@ async fn polar_cooldown_deadline(
 /// Returns a previously succeeded Polar commit if it equals or descends from `candidate_commit` on
 /// `inspection.main_commits`, preventing any older commit from superseding a newer delivered build.
 async fn newer_or_equal_delivered_on_main(
-    inspection: &PolarInspection,
+    inspection: &SigningInspection,
     candidate_commit: &str,
 ) -> db::Result<Option<String>> {
     let rows = db::sql(
@@ -1943,8 +2399,7 @@ async fn fail_and_audit(
             "idempotency_key": input.idempotency_key,
             "ci_run_id": input.ci_run_id,
             "ci_run_attempt": input.ci_run_attempt,
-            "checks_verdict_job_id": input.checks_verdict_job_id,
-            "required_checks_job_id": input.required_checks_job_id,
+            "ci_artifact_id": input.ci_artifact_id,
             "outcome": outcome,
         }),
         created_at: Utc::now(),
@@ -1980,8 +2435,7 @@ async fn record_delivery_success(
             "idempotency_key": input.idempotency_key,
             "ci_run_id": delivered.ci_run_id,
             "ci_run_attempt": delivered.ci_run_attempt,
-            "checks_verdict_job_id": input.checks_verdict_job_id,
-            "required_checks_job_id": input.required_checks_job_id,
+            "ci_artifact_id": input.ci_artifact_id,
             "marketing_version": delivered.marketing_version,
             "build_number": delivered.build_number,
             "unsigned_sha256": delivered.unsigned_sha256.as_str(),
@@ -2053,7 +2507,7 @@ async fn record_operation_transient(
     Ok(())
 }
 
-async fn record_rejection_if_new(error: &PolarVerificationError) -> db::Result<()> {
+async fn record_rejection_if_new(error: &SigningVerificationError) -> db::Result<()> {
     let target_id = format!(
         "polar-{}",
         error.source_commit.as_deref().unwrap_or("unknown")
@@ -2072,12 +2526,7 @@ async fn record_rejection_if_new(error: &PolarVerificationError) -> db::Result<(
     .bind(AUDIT_COMMAND)
     .bind(&target_id)
     .bind(error.code)
-    .bind(
-        error
-            .run_id
-            .and_then(|id| i64::try_from(id).ok())
-            .unwrap_or(-1),
-    )
+    .bind(error.run_id.unwrap_or(-1))
     .bind(error.run_attempt.map(i64::from).unwrap_or(-1))
     .scalar()
     .await?;
@@ -2114,6 +2563,7 @@ async fn record_rejection_if_new(error: &PolarVerificationError) -> db::Result<(
             "source_commit": error.source_commit,
             "ci_run_id": error.run_id,
             "ci_run_attempt": error.run_attempt,
+            "ci_artifact_id": error.artifact_id,
             "outcome": "rejected",
         }),
         created_at: Utc::now(),
@@ -2123,7 +2573,7 @@ async fn record_rejection_if_new(error: &PolarVerificationError) -> db::Result<(
 }
 
 async fn record_audit_if_new(
-    candidate: &VerifiedPolarRelease,
+    candidate: &VerifiedCiSigningInput,
     key: &str,
     outcome: &'static str,
     status: &'static str,
@@ -2146,7 +2596,7 @@ async fn record_audit_if_new(
     .bind(AUDIT_COMMAND)
     .bind(&target_id)
     .bind(code.unwrap_or(""))
-    .bind(i64::try_from(candidate.run_id).unwrap_or(i64::MAX))
+    .bind(candidate.run_id)
     .bind(i64::from(candidate.run_attempt))
     .bind(outcome)
     .scalar()
@@ -2180,8 +2630,7 @@ async fn record_audit_if_new(
             "ci_run_id": candidate.run_id,
             "ci_run_number": candidate.run_number,
             "ci_run_attempt": candidate.run_attempt,
-            "checks_verdict_job_id": candidate.checks_verdict_job_id,
-            "required_checks_job_id": candidate.required_checks_job_id,
+            "ci_artifact_id": candidate.artifact_id,
             "outcome": outcome,
         }),
         created_at: Utc::now(),
