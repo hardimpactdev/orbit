@@ -20,7 +20,7 @@ use crate::{
     laravel_app::AppHandle,
     orbit_link::{HubRequest, HubTransport},
     services::{
-        annotations::{Annotations, EngineProjects},
+        annotations::{Annotations, EngineProjects, StagedAnnotation},
         clock::SystemClock,
     },
 };
@@ -37,9 +37,15 @@ struct HubState {
     next_id: i64,
     keys: HashMap<String, i64>,
     seen: Vec<HubRequest>,
+    /// Each annotation's stored screenshot: its type and bytes.
+    screenshots: HashMap<i64, (String, Vec<u8>)>,
     /// The answer to the next request, instead of serving it.
     fail_next: Option<Option<(u16, Value)>>,
+    /// The answer to a request this picks, instead of serving it: `Some(None)` unreachable.
+    fail_when: Option<FailWhen>,
 }
+
+type FailWhen = Box<dyn FnMut(&HubRequest) -> Option<Option<(u16, Value)>> + Send>;
 
 type Hub = Arc<Mutex<HubState>>;
 
@@ -125,7 +131,7 @@ fn serve(state: &mut HubState, request: &HubRequest) -> (u16, Value) {
     let Ok(id) = raw.parse::<i64>() else {
         return not_found();
     };
-    let owner = if request.method == "DELETE" {
+    let owner = if request.method == "DELETE" || request.method == "PUT" {
         json!({"environment_id": query["environment_id"], "thread_id": query["thread_id"]})
     } else {
         json!({"environment_id": body["environment_id"], "thread_id": body["thread_id"]})
@@ -137,6 +143,20 @@ fn serve(state: &mut HubState, request: &HubRequest) -> (u16, Value) {
     else {
         return not_found();
     };
+    if (request.method, action) == ("PUT", "screenshot") {
+        let upload = request.upload.clone().unwrap();
+        let stored = (upload.content_type.to_owned(), upload.bytes);
+        let view = json!({"mime": stored.0, "byte_size": stored.1.len()});
+        return match state.screenshots.get(&id) {
+            Some(had) if *had == stored => (200, json!({"data": view, "meta": {"replayed": true}})),
+            Some(_) => refusal(409, "annotation_asset.conflict", Value::Null),
+            None => {
+                state.screenshots.insert(id, stored);
+                state.rows[at]["screenshot"] = view.clone();
+                (201, json!({"data": view}))
+            }
+        };
+    }
     if request.method == "DELETE" {
         state.rows.remove(at);
         return (200, json!({"data": {"removed": true}}));
@@ -195,7 +215,8 @@ fn fake_hub() -> (Hub, HubTransport) {
     let transport: HubTransport = Arc::new(move |request: HubRequest| {
         let mut state = state.lock().unwrap();
         state.seen.push(request.clone());
-        let answer = match state.fail_next.take() {
+        let picked = state.fail_when.as_mut().and_then(|pick| pick(&request));
+        let answer = match state.fail_next.take().or(picked) {
             Some(None) => Err("unreachable".to_owned()),
             Some(Some(answer)) => Ok(answer),
             None => Ok(serve(&mut state, &request)),
@@ -1012,5 +1033,521 @@ async fn annotation_drafts_of_a_managed_project_stay_local_until_their_replay() 
         "the user's list shows the pending draft capture"
     );
     assert_eq!(listed[0]["id"], "cap-1");
+    rig.shutdown().await;
+}
+
+// 8D-1a Pt2c-ii: a managed draft's staged captures replay to the Hub on its launch.
+
+const DRAFT: &str = "draft-1";
+const LAUNCHED: &str = "thread-launched";
+
+/// The bytes a staged screenshot of `seed` holds; the fake Hub does not sniff them.
+fn shot_bytes(seed: u8) -> Vec<u8> {
+    vec![0x89, b'P', b'N', b'G', seed, seed, seed]
+}
+
+impl Rig {
+    /// Stages a pre-send capture of `draft` with an optional `data:image/<kind>` screenshot.
+    async fn stage(&self, project: &str, draft: &str, id: &str, screenshot: Option<(&str, u8)>) {
+        let mut capture = json!({"id": id, "comment": format!("Note {id}"),
+            "url": "https://App.Example.com/settings", "element": "button.save"});
+        if let Some((kind, seed)) = screenshot {
+            capture["screenshot"] = json!(format!(
+                "data:image/{kind};base64,{}",
+                conn_support::base64::encode(&shot_bytes(seed))
+            ));
+        }
+        let owner = crate::services::annotations::AnnotationOwner {
+            thread_id: None,
+            draft_id: Some(draft.into()),
+        };
+        self.annotations
+            .create_owned(project, from_json(capture).unwrap(), owner)
+            .await
+            .unwrap();
+    }
+
+    async fn staged(&self, project: &str, draft: &str) -> Vec<StagedAnnotation> {
+        self.annotations
+            .staged_drafts(project, draft)
+            .await
+            .unwrap()
+    }
+
+    /// Turns staged capture `id`'s versioned screenshot into a legacy `{id}.{extension}`, as
+    /// an older server stored it.
+    async fn make_legacy(&self, project: &str, id: &str, extension: &str) -> PathBuf {
+        let staged = self.staged(project, DRAFT).await;
+        let versioned = staged
+            .iter()
+            .find(|s| s.annotation_id == id)
+            .and_then(|s| s.screenshot.clone())
+            .unwrap();
+        // `<dir>/screenshots/<nonce>/<id>.<ext>`
+        let version_dir = versioned.parent().unwrap().to_owned();
+        let dir = version_dir.parent().unwrap().parent().unwrap();
+        let legacy = dir.join(format!("{id}.{extension}"));
+        std::fs::rename(&versioned, &legacy).unwrap();
+        std::fs::remove_dir(&version_dir).unwrap();
+        let id = id.to_owned();
+        self.app
+            .scope(async || {
+                laravel::db::query!(
+                    "UPDATE annotations SET screenshot_file = NULL WHERE annotation_id = {id}"
+                )
+                .update()
+                .await
+            })
+            .await
+            .unwrap();
+        legacy
+    }
+
+    async fn local_rows(&self) -> Vec<conn_app_db::models::Annotation> {
+        self.app
+            .scope(async || conn_app_db::models::Annotation::query().get().await)
+            .await
+            .unwrap()
+    }
+
+    async fn tombstones(&self) -> i64 {
+        self.app
+            .scope(async || {
+                laravel::db::query!("SELECT COUNT(*) AS count FROM annotation_tombstones")
+                    .select()
+                    .await
+            })
+            .await
+            .unwrap()[0]
+            .try_get::<i64>("count")
+            .unwrap()
+    }
+
+    fn fail_when(
+        &self,
+        pick: impl FnMut(&HubRequest) -> Option<Option<(u16, Value)>> + Send + 'static,
+    ) {
+        self.hub.lock().unwrap().fail_when = Some(Box::new(pick));
+    }
+
+    fn hub_writes(&self) -> usize {
+        self.seen().iter().filter(|r| r.method != "GET").count()
+    }
+
+    /// `orchestration.launchThread` of `thread` in `project`'s `folder` from draft `draft`,
+    /// through the real method table.
+    async fn launch_from_draft(
+        &self,
+        thread: &str,
+        project: &str,
+        folder: &str,
+        draft: &str,
+    ) -> Result<Value, crate::table::Failure> {
+        let deps = crate::methods::Deps {
+            engine: Some(self.engine.clone()),
+            features: crate::feature_ports::ServerFeatures {
+                annotations: Some(self.annotations.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut table = crate::table::MethodTable::new();
+        crate::methods::register_all(&mut table, &deps);
+        let Some(crate::table::Handler::Unary(launch)) = table.get("orchestration.launchThread")
+        else {
+            panic!("launchThread is registered")
+        };
+        let input = json!({
+            "commandId": format!("launch-{thread}"), "threadId": thread, "projectId": project,
+            "title": thread, "sourceDraftId": draft,
+            "modelSelection": {"instanceId": "claudeAgent", "model": "claude-haiku-4-5"},
+            "runtimeMode": "full-access", "interactionMode": "default",
+            "workspaceStrategy": {"type": "existing_folder", "folderPath": folder},
+        });
+        launch(crate::table::CallContext::default(), input).await
+    }
+
+    fn checkout_folder(&self) -> String {
+        self.dir.join("checkout").to_str().unwrap().to_owned()
+    }
+}
+
+fn defect(failure: &crate::table::Failure) -> String {
+    match failure {
+        crate::table::Failure::Die(defect) | crate::table::Failure::Fail(defect) => {
+            defect.to_string()
+        }
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn annotation_draft_replay_on_launch_sends_each_pin_and_its_screenshot_then_drops_it() {
+    let rig = Rig::new("replay", true, false).await;
+    let project = rig.checkout.clone();
+    let long_id = format!("p{}", "a".repeat(199));
+    assert_eq!(long_id.len(), 200);
+    rig.stage(&project, DRAFT, &long_id, Some(("png", 1))).await;
+    rig.stage(&project, DRAFT, "pin-jpg", Some(("jpeg", 2)))
+        .await;
+    rig.stage(&project, DRAFT, "pin-webp", Some(("webp", 3)))
+        .await;
+    rig.stage(&project, DRAFT, "pin-legacy-jpeg", Some(("png", 4)))
+        .await;
+    rig.stage(&project, DRAFT, "pin-legacy-png", Some(("png", 5)))
+        .await;
+    rig.stage(&project, DRAFT, "pin-plain", None).await;
+    rig.stage(&project, "draft-2", "pin-other-draft", Some(("png", 6)))
+        .await;
+    let legacy_jpeg = rig.make_legacy(&project, "pin-legacy-jpeg", "jpeg").await;
+    let legacy_png = rig.make_legacy(&project, "pin-legacy-png", "png").await;
+
+    let staged = rig.staged(&project, DRAFT).await;
+    let ids: Vec<&str> = staged.iter().map(|s| s.annotation_id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            long_id.as_str(),
+            "pin-jpg",
+            "pin-webp",
+            "pin-legacy-jpeg",
+            "pin-legacy-png",
+            "pin-plain"
+        ],
+        "staged by number"
+    );
+    let files: Vec<PathBuf> = staged.iter().filter_map(|s| s.screenshot.clone()).collect();
+    assert_eq!(files.len(), 5);
+    assert!(
+        files[0].to_str().unwrap().contains("/screenshots/"),
+        "versioned"
+    );
+    assert_eq!(files[3], legacy_jpeg);
+    assert_eq!(files[4], legacy_png);
+    let other_file = rig.staged(&project, "draft-2").await[0]
+        .screenshot
+        .clone()
+        .unwrap();
+    assert!(rig.seen().is_empty(), "staging calls no Hub");
+
+    let mut events = rig.annotations.subscribe_events();
+    rig.launch_from_draft(LAUNCHED, &project, &rig.checkout_folder(), DRAFT)
+        .await
+        .unwrap();
+
+    // Each pin: its intake, then its screenshot, in order.
+    let seen = rig.seen();
+    let calls: Vec<(&str, String)> = seen
+        .iter()
+        .map(|r| (r.method, r.path.split('?').next().unwrap().to_owned()))
+        .collect();
+    let post = ("POST", "/api/v1/annotations".to_owned());
+    let put = |n: i64| ("PUT", format!("/api/v1/annotations/{n}/screenshot"));
+    assert_eq!(
+        calls,
+        vec![
+            post.clone(),
+            put(1),
+            post.clone(),
+            put(2),
+            post.clone(),
+            put(3),
+            post.clone(),
+            put(4),
+            post.clone(),
+            put(5),
+            post
+        ]
+    );
+    let environment_id = rig.environment.environment_id().to_owned();
+    for (request, id) in seen.iter().filter(|r| r.method == "POST").zip(&ids) {
+        let body: Value = serde_json::from_str(request.body.as_deref().unwrap()).unwrap();
+        let capture_id = hub_capture_id(&project, id);
+        assert_eq!(capture_id.len(), 64);
+        assert!(capture_id.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(body["capture"]["capture_id"], capture_id.as_str());
+        assert_eq!(
+            request.idempotency_key.as_deref(),
+            Some(capture_id.as_str())
+        );
+        assert_eq!(body["environment_id"], environment_id.as_str());
+        assert_eq!(body["capture"]["environment_id"], environment_id.as_str());
+        assert_eq!(body["thread_id"], LAUNCHED, "owned by the launched thread");
+        assert_eq!(body["capture"]["comment"], format!("Note {id}"));
+        assert_eq!(
+            body["target"],
+            json!({"surface": "commander_browser", "origin": "https://app.example.com",
+                "expected_target": {"project_id": ORBIT_PROJECT}})
+        );
+    }
+    let uploads: Vec<(&str, Vec<u8>, String)> = seen
+        .iter()
+        .filter_map(|r| {
+            let upload = r.upload.as_ref()?;
+            Some((upload.content_type, upload.bytes.clone(), r.path.clone()))
+        })
+        .collect();
+    let types: Vec<&str> = uploads.iter().map(|u| u.0).collect();
+    assert_eq!(
+        types,
+        [
+            "image/png",
+            "image/jpeg",
+            "image/webp",
+            "image/jpeg",
+            "image/png"
+        ]
+    );
+    for (seed, upload) in (1..=5).zip(&uploads) {
+        assert_eq!(upload.1, shot_bytes(seed));
+        assert!(
+            upload.2.ends_with(&format!(
+                "?environment_id={}&thread_id={LAUNCHED}",
+                conn_support::ids::encode_component(&environment_id)
+            )),
+            "{}",
+            upload.2
+        );
+    }
+
+    // The staged rows went without tombstones, and their screenshots with them; the other
+    // draft's capture stays staged.
+    let rows = rig.local_rows().await;
+    let left: Vec<&str> = rows.iter().map(|r| r.annotation_id.as_str()).collect();
+    assert_eq!(left, ["pin-other-draft"]);
+    assert_eq!(
+        rig.tombstones().await,
+        0,
+        "a replayed capture leaves no tombstone"
+    );
+    for file in &files {
+        assert!(!file.exists(), "{} was retired", file.display());
+    }
+    assert!(other_file.exists(), "another draft's screenshot stays");
+    assert!(events.try_recv().is_ok(), "the replay announced its change");
+
+    // The user's list reads the six from the Hub and the other draft's staged capture.
+    let listed = rig.list(&project).await;
+    assert_eq!(listed.len(), 7);
+    let replayed: Vec<&Value> = listed
+        .iter()
+        .filter(|a| a["sourceThreadId"] == LAUNCHED)
+        .collect();
+    assert_eq!(replayed.len(), 6);
+    assert_eq!(
+        replayed
+            .iter()
+            .filter(|a| a["hasScreenshot"] == true)
+            .count(),
+        5
+    );
+
+    // A replayed launch finds nothing staged: no Hub write.
+    let writes = rig.hub_writes();
+    rig.launch_from_draft(LAUNCHED, &project, &rig.checkout_folder(), DRAFT)
+        .await
+        .unwrap();
+    assert_eq!(rig.hub_writes(), writes, "a replayed launch writes nothing");
+    assert_eq!(rig.local_rows().await.len(), 1);
+    rig.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn annotation_draft_replay_that_fails_midway_keeps_the_rest_staged_and_retries_cleanly() {
+    let rig = Rig::new("replay-retry", true, false).await;
+    let project = rig.checkout.clone();
+    let folder = rig.checkout_folder();
+    rig.stage(&project, DRAFT, "pin-1", Some(("png", 1))).await;
+    rig.stage(&project, DRAFT, "pin-2", Some(("png", 2))).await;
+    rig.stage(&project, DRAFT, "pin-3", None).await;
+    let pin_2_file = rig.staged(&project, DRAFT).await[1]
+        .screenshot
+        .clone()
+        .unwrap();
+
+    // The Hub cannot be reached for pin 2's intake.
+    let mut posts = 0;
+    rig.fail_when(move |request| {
+        if request.method != "POST" {
+            return None;
+        }
+        posts += 1;
+        (posts == 2).then_some(None)
+    });
+    let failure = rig
+        .launch_from_draft(LAUNCHED, &project, &folder, DRAFT)
+        .await
+        .unwrap_err();
+    assert!(
+        defect(&failure).contains("did not all reach Orbit"),
+        "{failure:?}"
+    );
+    let staged: Vec<String> = rig
+        .staged(&project, DRAFT)
+        .await
+        .into_iter()
+        .map(|s| s.annotation_id)
+        .collect();
+    assert_eq!(staged, ["pin-2", "pin-3"], "pin 1 went; pin 2 and 3 stay");
+    assert!(pin_2_file.exists());
+    assert_eq!(rig.hub.lock().unwrap().rows.len(), 1);
+
+    // The retry reaches pin 2's intake but fails its screenshot upload.
+    let mut puts = 0;
+    rig.fail_when(move |request| {
+        if request.method != "PUT" {
+            return None;
+        }
+        puts += 1;
+        (puts == 1).then(|| Some(refusal(503, "annotation_asset.store_failed", Value::Null)))
+    });
+    let failure = rig
+        .launch_from_draft(LAUNCHED, &project, &folder, DRAFT)
+        .await
+        .unwrap_err();
+    assert!(defect(&failure).contains("503"), "{failure:?}");
+    assert_eq!(
+        rig.staged(&project, DRAFT).await.len(),
+        2,
+        "pin 2 stays staged"
+    );
+    assert!(
+        pin_2_file.exists(),
+        "its screenshot stays until the Hub has it"
+    );
+    assert_eq!(rig.hub.lock().unwrap().rows.len(), 2, "pin 2 was created");
+    assert!(!rig.hub.lock().unwrap().screenshots.contains_key(&2));
+
+    // The last retry replays pin 2's intake, uploads its screenshot and sends pin 3.
+    rig.hub.lock().unwrap().fail_when = None;
+    let before = rig.seen().len();
+    rig.launch_from_draft(LAUNCHED, &project, &folder, DRAFT)
+        .await
+        .unwrap();
+    let after: Vec<(&str, Option<String>)> = rig.seen()[before..]
+        .iter()
+        .map(|r| (r.method, r.idempotency_key.clone()))
+        .collect();
+    assert_eq!(
+        after,
+        vec![
+            ("POST", Some(hub_capture_id(&project, "pin-2"))),
+            ("PUT", None),
+            ("POST", Some(hub_capture_id(&project, "pin-3"))),
+        ]
+    );
+    {
+        let hub = rig.hub.lock().unwrap();
+        assert_eq!(hub.rows.len(), 3, "no duplicate in the Hub");
+        assert_eq!(hub.screenshots.len(), 2);
+        assert_eq!(hub.screenshots[&2].1, shot_bytes(2));
+    }
+    assert!(rig.local_rows().await.is_empty(), "nothing stays staged");
+    assert!(!pin_2_file.exists());
+    assert_eq!(rig.tombstones().await, 0);
+    rig.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn annotation_draft_replay_refused_by_a_screenshot_conflict_or_an_unmappable_target_stays_staged()
+ {
+    let rig = Rig::new("replay-refused", true, false).await;
+    let project = rig.checkout.clone();
+    let folder = rig.checkout_folder();
+
+    // The Hub already holds other bytes for pin 1's screenshot: a 409, never a replacement.
+    rig.stage(&project, DRAFT, "pin-1", Some(("png", 1))).await;
+    rig.hub
+        .lock()
+        .unwrap()
+        .screenshots
+        .insert(1, ("image/png".into(), vec![9, 9, 9]));
+    let file = rig.staged(&project, DRAFT).await[0]
+        .screenshot
+        .clone()
+        .unwrap();
+    let failure = rig
+        .launch_from_draft(LAUNCHED, &project, &folder, DRAFT)
+        .await
+        .unwrap_err();
+    assert!(
+        defect(&failure).contains("already has another screenshot"),
+        "{failure:?}"
+    );
+    let rows = rig.local_rows().await;
+    assert_eq!(rows.len(), 1, "the staged row stays");
+    assert!(
+        rows[0].source_thread_id.is_none(),
+        "and is not bound locally"
+    );
+    assert!(file.exists(), "its screenshot stays");
+    assert_eq!(
+        rig.hub.lock().unwrap().screenshots[&1].1,
+        vec![9, 9, 9],
+        "the Hub's screenshot is not replaced"
+    );
+
+    // A capture Orbit cannot place fails before any Hub write and stays staged.
+    let rig2 = Rig::new("replay-unmappable", true, false).await;
+    let project = rig2.checkout.clone();
+    let owner = crate::services::annotations::AnnotationOwner {
+        thread_id: None,
+        draft_id: Some(DRAFT.into()),
+    };
+    let capture =
+        json!({"id": "pin-bad", "comment": "Plain http", "url": "http://insecure.example"});
+    rig2.annotations
+        .create_owned(&project, from_json(capture).unwrap(), owner)
+        .await
+        .unwrap();
+    rig2.stage(&project, DRAFT, "pin-good", None).await;
+    let failure = rig2
+        .launch_from_draft(LAUNCHED, &project, &rig2.checkout_folder(), DRAFT)
+        .await
+        .unwrap_err();
+    assert!(defect(&failure).contains("https"), "{failure:?}");
+    assert_eq!(rig2.hub_writes(), 0, "no Hub write");
+    let rows = rig2.local_rows().await;
+    assert_eq!(rows.len(), 2, "both stay staged");
+    assert!(rows.iter().all(|r| r.source_thread_id.is_none()));
+    rig2.shutdown().await;
+    rig.shutdown().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn annotation_draft_of_a_local_project_binds_in_sqlite_and_never_calls_the_hub() {
+    let rig = Rig::new("replay-local", true, false).await;
+    let other = rig.other.clone();
+    rig.stage(&other, DRAFT, "pin-1", Some(("png", 1))).await;
+    rig.stage(&other, DRAFT, "pin-2", None).await;
+    let folder = rig.dir.join("other").to_str().unwrap().to_owned();
+    rig.launch_from_draft(LAUNCHED, &other, &folder, DRAFT)
+        .await
+        .unwrap();
+    rig.launch_from_draft(LAUNCHED, &other, &folder, DRAFT)
+        .await
+        .unwrap();
+    assert!(rig.seen().is_empty(), "a local project never calls the Hub");
+    let rows = rig.local_rows().await;
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|r| r.source_thread_id.as_deref() == Some(LAUNCHED)),
+        "bound to the launched thread"
+    );
+    assert!(rig.staged(&other, DRAFT).await.is_empty());
+
+    // A managed project's draft is never bound locally, even when asked directly.
+    rig.stage(&rig.checkout, DRAFT, "pin-managed", None).await;
+    let error = rig
+        .annotations
+        .bind_draft(&rig.checkout, DRAFT, LAUNCHED)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, AnnotationError::Invalid { .. }),
+        "{error:?}"
+    );
+    assert_eq!(rig.staged(&rig.checkout, DRAFT).await.len(), 1);
+    assert!(rig.seen().is_empty());
     rig.shutdown().await;
 }

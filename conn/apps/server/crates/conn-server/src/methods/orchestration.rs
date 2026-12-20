@@ -10,7 +10,9 @@ use tokio::sync::mpsc;
 
 use super::Deps;
 use crate::{
-    services::annotations::{Annotations, validate_owner_id},
+    services::annotations::{
+        AnnotationError, Annotations, ManagedAnnotations, ManagedScope, validate_owner_id,
+    },
     table::{Failure, ItemStream, MethodTable},
 };
 
@@ -318,10 +320,15 @@ pub(super) fn register(table: &mut MethodTable, deps: &Deps) {
     );
 }
 
-/// The launched draft's annotations get the launched thread as their owner. It binds only
-/// those with no owner thread yet, so a replayed launch, which returns the same thread, binds
-/// nothing new and never replaces an owner. A failed bind fails the call: the thread exists,
-/// and the client's retry replays the launch and binds again.
+/// The launched draft's annotations get the launched thread as their owner. A failed bind
+/// fails the call: the thread exists, and the client's retry replays the launch, which
+/// returns the same thread, and binds again.
+///
+/// - A local project binds in SQLite ([`Annotations::bind_draft`]): only the rows with no
+///   owner thread yet, so a replayed launch binds nothing new and never replaces an owner. It
+///   never calls the Hub.
+/// - An Orbit-managed project's staged captures go to the Hub instead ([`replay_drafts`]),
+///   each removed from SQLite only after the Hub confirmed it. Nothing binds locally.
 async fn bind_draft_annotations(
     store: &Annotations,
     launched: &Value,
@@ -338,15 +345,55 @@ async fn bind_draft_annotations(
     else {
         return Ok(());
     };
-    store
-        .bind_draft(&project_id, draft_id, thread_id)
-        .await
-        .map(|_| ())
-        .map_err(|error| {
-            Failure::die(format!(
-                "Thread {thread_id} launched, but its draft's annotations were not bound: {error} Retry the launch."
-            ))
-        })
+    let not_bound = |error: AnnotationError| {
+        Failure::die(format!(
+            "Thread {thread_id} launched, but its draft's annotations were not bound: {error} Retry the launch."
+        ))
+    };
+    match store.managing_store(&project_id).await.map_err(not_bound)? {
+        None => store
+            .bind_draft(&project_id, draft_id, thread_id)
+            .await
+            .map(|_| ())
+            .map_err(not_bound),
+        Some((hub, scope)) => {
+            replay_drafts(store, hub.as_ref(), scope, draft_id, thread_id)
+                .await
+                .map(|_| ())
+                .map_err(|error| {
+                    Failure::die(format!(
+                        "Thread {thread_id} launched, but its draft's annotations did not all reach Orbit: {error} They stay on this server; retry the launch."
+                    ))
+                })
+        }
+    }
+}
+
+/// Replays the draft's staged captures to the managing store (the Orbit Hub), in order, owned
+/// by the launched thread: each is created there, with its screenshot's bytes, and only then
+/// removed from SQLite without a tombstone. The first failure stops the replay and keeps that
+/// capture and the later ones staged; a retry replays them, and the Hub answers a repeated
+/// capture or screenshot with the stored one. Returns how many staged rows it removed.
+async fn replay_drafts(
+    store: &Annotations,
+    hub: &dyn ManagedAnnotations,
+    scope: ManagedScope,
+    draft_id: &str,
+    thread_id: &str,
+) -> Result<usize, AnnotationError> {
+    validate_owner_id("threadId", thread_id)?;
+    let project_id = scope.project_id.clone();
+    let staged = store.staged_drafts(&project_id, draft_id).await?;
+    let mut removed = 0;
+    for capture in staged {
+        let id = capture.annotation_id.clone();
+        hub.replay(scope.clone(), capture, thread_id.to_owned())
+            .await?;
+        if store.remove_replayed(&project_id, draft_id, &id).await? {
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 /// T3's `withCreationProvenance` (`ws.ts`): a client's command is the user's. Only the server

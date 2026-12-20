@@ -4034,3 +4034,154 @@ async fn a_launched_draft_binds_its_annotations_once_and_never_replaces_an_owner
         .unwrap();
     assert_eq!(claimed["claimedByThreadId"], "t-new");
 }
+
+/// 8D-1a Pt2c-ii: a managed launch reads a draft's staged captures, then removes each one the
+/// managing store confirmed, without a tombstone.
+#[tokio::test(flavor = "current_thread")]
+async fn staged_draft_annotations_list_in_order_and_go_without_a_tombstone_once_replayed() {
+    let (app, store, _dir) = store("staged-replay").await;
+    let png = "data:image/png;base64,iVBORw0KGgo=";
+    let jpeg = "data:image/jpeg;base64,/9j/4AAQ";
+    store
+        .create_owned(
+            PROJECT,
+            rich_capture("b-shot", "Second", Some(png)),
+            owned_by_draft("draft-1"),
+        )
+        .await
+        .unwrap();
+    store
+        .create_owned(
+            PROJECT,
+            rich_capture("a-plain", "Third", None),
+            owned_by_draft("draft-1"),
+        )
+        .await
+        .unwrap();
+    store
+        .create_owned(
+            PROJECT,
+            rich_capture("c-legacy", "Fourth", Some(jpeg)),
+            owned_by_draft("draft-1"),
+        )
+        .await
+        .unwrap();
+    // Owned by a thread already, or by another draft: never staged for draft-1.
+    store
+        .create_owned(
+            PROJECT,
+            capture("bound"),
+            AnnotationOwner {
+                thread_id: Some("t-1".into()),
+                draft_id: Some("draft-1".into()),
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .create_owned(PROJECT, capture("other"), owned_by_draft("draft-2"))
+        .await
+        .unwrap();
+
+    // `c-legacy` keeps its screenshot as a legacy `{id}.jpeg`, as an older server wrote it.
+    let staged = store.staged_drafts(PROJECT, "draft-1").await.unwrap();
+    let versioned = staged[2].screenshot.clone().unwrap();
+    let version_dir = versioned.parent().unwrap().to_owned();
+    let dir = version_dir.parent().unwrap().parent().unwrap().to_owned();
+    let legacy = dir.join("c-legacy.jpeg");
+    std::fs::rename(&versioned, &legacy).unwrap();
+    std::fs::remove_dir(&version_dir).unwrap();
+    app.scope(async || {
+        laravel::db::query!(
+            "UPDATE annotations SET screenshot_file = NULL WHERE annotation_id = 'c-legacy'"
+        )
+        .update()
+        .await
+    })
+    .await
+    .unwrap();
+
+    let staged = store.staged_drafts(PROJECT, "draft-1").await.unwrap();
+    let ids: Vec<&str> = staged.iter().map(|s| s.annotation_id.as_str()).collect();
+    assert_eq!(ids, ["b-shot", "a-plain", "c-legacy"], "by number");
+    assert_eq!(staged[0].comment, "Second");
+    let shot = staged[0].screenshot.clone().unwrap();
+    assert!(
+        shot.to_str().unwrap().contains("/screenshots/"),
+        "versioned first"
+    );
+    assert_eq!(staged[1].screenshot, None);
+    assert_eq!(staged[2].screenshot.as_deref(), Some(legacy.as_path()));
+    let rebuilt = staged[0].capture().unwrap();
+    assert_eq!(rebuilt.id, "b-shot");
+    assert_eq!(rebuilt.comment, "Second");
+    assert_eq!(
+        rebuilt.url.as_deref(),
+        Some("http://localhost:3000/dashboard")
+    );
+    assert_eq!(rebuilt.screenshot, None);
+
+    // Only a row still staged for that draft goes.
+    assert!(
+        !store
+            .remove_replayed(PROJECT, "draft-1", "bound")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .remove_replayed(PROJECT, "draft-2", "b-shot")
+            .await
+            .unwrap()
+    );
+    let mut events = store.subscribe_events();
+    for id in ["b-shot", "a-plain", "c-legacy"] {
+        assert!(
+            store.remove_replayed(PROJECT, "draft-1", id).await.unwrap(),
+            "{id}"
+        );
+        assert_eq!(events.recv().await.unwrap().project_id, PROJECT);
+    }
+    assert!(
+        !store
+            .remove_replayed(PROJECT, "draft-1", "b-shot")
+            .await
+            .unwrap(),
+        "once"
+    );
+    assert!(
+        events.try_recv().is_err(),
+        "nothing removed, nothing announced"
+    );
+    assert!(!shot.exists(), "the versioned screenshot was retired");
+    assert!(!legacy.exists(), "the legacy screenshot was retired");
+    assert!(
+        store
+            .staged_drafts(PROJECT, "draft-1")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(ids_of(&store).await, ["bound", "other"]);
+    let tombstones = app
+        .scope(async || {
+            laravel::db::query!("SELECT annotation_id FROM annotation_tombstones")
+                .select()
+                .await
+        })
+        .await
+        .unwrap();
+    assert!(
+        tombstones.is_empty(),
+        "a replayed capture leaves no tombstone"
+    );
+    // So the same id may be captured again.
+    store
+        .create_owned(PROJECT, capture("b-shot"), owned_by_draft("draft-3"))
+        .await
+        .unwrap();
+}
+
+async fn ids_of(store: &Annotations) -> Vec<String> {
+    ids(&store.list(PROJECT).await.unwrap())
+}
