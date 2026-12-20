@@ -879,14 +879,16 @@ class SelectorTests(unittest.TestCase):
                 if not file.endswith(".rs"):
                     continue
                 source = Path(folder) / file
+                joins = join_re.findall(source.read_text(errors="ignore"))
+                if not joins:
+                    continue
                 rel = source.relative_to(repo_root).as_posix()
-                text = source.read_text(errors="ignore")
                 manifest = next((p for p in source.parents if (p / "Cargo.toml").exists()), None)
                 if manifest is None:
                     continue
                 manifest_rel = manifest.relative_to(repo_root).as_posix()
-                for m in join_re.finditer(text):
-                    target = posixpath.normpath(posixpath.join(manifest_rel, m.group(1)))
+                for joined in joins:
+                    target = posixpath.normpath(posixpath.join(manifest_rel, joined))
                     if not surfaces.under(target, "conn") and (
                         target not in surfaces.included_by(repo_root)
                         or (repo_root / target).is_dir()

@@ -6,6 +6,7 @@ conn-ios-checks.yml apple, apple-signing-inputs.yml build-station/build-commande
 conn-server-release.yml macos/verify-signed on orbit-nick), and the moved Conn workflows read
 their files from conn/."""
 
+from functools import cache
 from graphlib import TopologicalSorter
 from itertools import product
 import json
@@ -24,6 +25,7 @@ import yaml
 import gate
 import github
 import surfaces
+from test_publishing import load_workflow
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS = ROOT / ".github/workflows"
@@ -284,8 +286,9 @@ _GH_EXPR_PART = re.compile(
 )
 
 
-def eval_github_expression(expression, context):
-    """Evaluate a GitHub Actions expression with case-insensitive/numeric equality and endsWith."""
+@cache
+def _compile_github_expression(expression):
+    """Compile each routing expression once, keeping the event context out of the cache."""
     text = expression.strip()
     if text.startswith("${{") and text.endswith("}}"):
         text = text[3:-2].strip()
@@ -300,13 +303,18 @@ def eval_github_expression(expression, context):
             return " or "
         if token == "!":
             return " not "
-        return f"_GHValue({context.get(token)!r})"
+        return f"_GHValue(context.get({token!r}))"
 
-    translated = _GH_EXPR_PART.sub(replace, text)
+    return compile(_GH_EXPR_PART.sub(replace, text).strip(), "<workflow expression>", "eval")
+
+
+def eval_github_expression(expression, context):
+    """Evaluate a GitHub Actions expression with case-insensitive/numeric equality and endsWith."""
     return eval(
-        translated,
+        _compile_github_expression(expression),
         {"__builtins__": {}},
         {
+            "context": context,
             "_GHValue": _GHValue,
             "true": True,
             "false": False,
@@ -335,7 +343,7 @@ def runner_policy_problem(workflow_name, job_name, runner):
 
 
 def load(name):
-    document = yaml.safe_load((WORKFLOWS / name).read_text())
+    document = load_workflow(name)
     # YAML 1.1 reads the `on:` key as True.
     document["on"] = document.pop(True, document.get("on"))
     return document
@@ -3443,6 +3451,7 @@ class WorkflowTests(unittest.TestCase):
         import json
         import plistlib
         import tarfile
+        from textwrap import dedent
         import zipfile
 
         wf = load("apple-signing-inputs.yml")
@@ -3492,7 +3501,7 @@ class WorkflowTests(unittest.TestCase):
                 "set -euo pipefail\n"
                 f'FIXTURES="{fixtures_dir}"\n'
                 'if [[ "$1" == "attestation" && "$2" == "verify" ]]; then\n'
-                '  file="$(basename "$3")"\n'
+                '  file="${3##*/}"\n'
                 '  cat "$FIXTURES/att-$file.json"\n'
                 'elif [[ "$1" == "api" ]]; then\n'
                 '  if [[ "$*" == *"/actions/runs/"*"/artifacts"* ]]; then\n'
@@ -4310,33 +4319,35 @@ class WorkflowTests(unittest.TestCase):
                         {"stdout": json.dumps([{"artifacts": artifacts_list}]), "stderr": "", "rc": 0}
                     ]
 
-                (fixtures / "artifact-responses.json").write_text(json.dumps(artifact_responses))
-                (fixtures / "run-artifacts-responses.json").write_text(json.dumps(run_artifacts_responses))
+                # Prepare the response queues here so each gh call can replay exact bytes
+                # without starting another Python interpreter to decode the same fixtures.
+                for key, responses in (("artifact", artifact_responses), ("run-artifacts", run_artifacts_responses)):
+                    for index, response in enumerate(responses):
+                        for stream in ("stdout", "stderr"):
+                            (fixtures / f"{key}.{index}.{stream}").write_text(response.get(stream, ""))
+                        (fixtures / f"{key}.{index}.rc").write_text(str(response.get("rc", 0)))
                 (fixtures / "calls.log").write_text("")
                 (fixtures / "sleeps.log").write_text("")
 
                 gh_stub = bin_dir / "gh"
-                gh_stub.write_text(
-                    "#!/usr/bin/env python3\n"
-                    "import json, sys\n"
-                    "from pathlib import Path\n"
-                    f"fixtures = Path({str(fixtures)!r})\n"
-                    "args = sys.argv[1:]\n"
-                    "if not args or args[0] != 'api':\n"
-                    "    sys.stderr.write(f'unexpected gh invocation: {args}\\n')\n"
-                    "    sys.exit(99)\n"
-                    "is_run_list = any('/actions/runs/' in a and '/artifacts' in a for a in args)\n"
-                    "key = 'run-artifacts' if is_run_list else 'artifact'\n"
-                    "with (fixtures / 'calls.log').open('a') as fh:\n"
-                    "    fh.write(f'{key}\\n')\n"
-                    "queue_path = fixtures / f'{key}-responses.json'\n"
-                    "queue = json.loads(queue_path.read_text())\n"
-                    "resp = queue.pop(0) if len(queue) > 1 else queue[0]\n"
-                    "queue_path.write_text(json.dumps(queue))\n"
-                    "sys.stdout.write(resp.get('stdout', ''))\n"
-                    "sys.stderr.write(resp.get('stderr', ''))\n"
-                    "sys.exit(int(resp.get('rc', 0)))\n"
-                )
+                gh_stub.write_text(dedent("""\
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    cd "${0%/*}/../fixtures"
+                    [[ ${1:-} == api ]] || { echo "unexpected gh invocation: $*" >&2; exit 99; }
+                    key=artifact
+                    for arg in "$@"; do
+                        if [[ $arg == */actions/runs/* && $arg == */artifacts* ]]; then key=run-artifacts; fi
+                    done
+                    echo "$key" >> calls.log
+                    index=0
+                    if [[ -f $key.index ]]; then index=$(<"$key.index"); fi
+                    # Repeat the last response when the workflow retries.
+                    if [[ -f $key.$((index + 1)).rc ]]; then echo "$((index + 1))" > "$key.index"; fi
+                    cat "$key.$index.stdout"
+                    if [[ -s $key.$index.stderr ]]; then cat "$key.$index.stderr" >&2; fi
+                    exit "$(<"$key.$index.rc")"
+                    """))
                 gh_stub.chmod(0o755)
 
                 sleep_stub = bin_dir / "sleep"
