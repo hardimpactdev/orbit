@@ -4,6 +4,10 @@
 
 Keep this file accurate. Update it whenever a milestone lands, a proof passes, or a blocker is found.
 
+## Pins of an Orbit-managed project move to another thread, 20 December 2026
+
+The annotation popover's rows get **Move to…** (`ann-move-<id>`, `annotations.item.<n>.move`) for a pin the Orbit Hub keeps. It opens a list of the other live threads of the same Orbit Project, on this environment or another one that serves the Project, and a pick sends Hub's `annotation:reassign` through conn-orbit's new `OrbitAnnotationsClient::reassign_annotation` and its own allowlist arm (`POST /api/v1/annotations/{id}/reassign`, JSON object body only). The app decides that a thread's pins live in the Hub as Station does. The thread's environment reports its own `environmentId`, its Instance's Orbit Project (`orbitInstance.projectId`) and its served folder (`cwd`) in its server config, which `ServerConfigState` now keeps, and the thread's project is that folder. Both ends are named by the server-reported id, never the Orbit target id. A draft, an unmanaged project, an environment whose id is not known yet, a pin whose id is not a plain decimal Hub id and a revision that is not an integer of at least 1 offer no Move to…. On success the pin leaves the thread's list at once, and the destination thread gets it from its own server's list. On a `422`, `404`, `409` (`annotation.revision_conflict`, `annotations.task_archived`), `node_access.required` or no answer, the pin stays and the chat says why. Proven by `conn-orbit` `annotations::tests` and `gateway::tests::admits_annotation_reassign_only_with_a_json_object_body`, `conn-state` `the_orbit_project_and_served_folder_come_from_the_config`, `conn-annotations` tests and `conn-app` `ui_tests::annotation_queue::annotation_queue_*move*`. A live move between two threads of a managed project in the packaged app is pending.
+
 ## CEF host transport foundation (CEF Host 2a), 20 December 2026
 
 Additive groundwork for moving Chromium out of Commander into a persistent host process; nothing in `conn-app` or the in-process browser uses it yet.

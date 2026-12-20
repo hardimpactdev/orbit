@@ -21,7 +21,16 @@
 # `a_merge_held_while_running_stays_flagged_and_ends_at_the_approval`,
 # `a_merge_held_while_reviewing_ends_at_the_approval`); a pull request merged into another branch, which changes nothing
 # (`a_pull_request_merged_into_another_branch_leaves_the_task_open`); and a macOS task's VM slot freed for the queued
-# start (`a_merged_macos_task_frees_its_vm_slot_for_the_queued_start`). The unsaved-work gate itself, `force: true`,
+# start (`a_merged_macos_task_frees_its_vm_slot_for_the_queued_start`). `task:complete` ends a task only on a confirmed
+# merge and runs as `tasks.complete`: crates/gateway/src/api/extensions_tests/tasks_merge/reconcile.rs proves over a
+# mock GitHub that an open or closed-unmerged pull request is refused with `409 tasks.not_merged`, `force` included,
+# that GitHub that cannot be read refuses with `503 github.unavailable`, and that a merge whose webhook was dropped is
+# read live, recorded with its merge commit before the teardown and never archived, while a late delivery sent twice
+# ends nothing again (`task_complete_confirms_a_dropped_merge_webhook_live_and_refuses_an_unmerged_pull_request`);
+# tasks_merged_tests.rs proves `task:cancel` refused once the cleanup failed, and the `task:complete` retry keeping
+# `merged_at`; crates/ext-tasks proves the same against a fake Host and merge queue, with a merge recorded during a
+# cancel winning and the history captured before a live-confirmed completion (`workflow::wake_tests::complete_tests`,
+# `task_history_capture_runs_before_a_live_confirmed_completion_and_never_archives`). The unsaved-work gate itself, `force: true`,
 # the empty-body compatibility and the safety wake's timeout are proven in crates/ext-tasks against a fake Host
 # (`task_teardown_safety`). A Backlog draft's private source link refused for a caller without Gateway access, read
 # back as null by one, and the whole draft rolled back when its record fails are proven in crates/ext-tasks against a
@@ -53,7 +62,7 @@ cases:
       - "GET /api/v1/tasks, /tasks/{task}, and /tasks/{task}/agents return task and agent records"
       - "task:show and every task:list row carry last_activity_at, a time, beside updated_at"
       - "PATCH /api/v1/tasks/{task} updates title and brief while in backlog"
-      - "POST /tasks/{task}/start refuses a backlog task with 409 tasks.not_ready and /complete refuses with 409 tasks.not_completable"
+      - "POST /tasks/{task}/start refuses a backlog task with 409 tasks.not_ready and /complete refuses with 409 tasks.not_completable, also with force: true"
       - "POST /tasks/{task}/cancel runs Operation tasks.cancel and transitions the task to cancelled"
       - "DELETE /api/v1/tasks/{task} refuses a top-level task and removes a subtask while the parent remains in backlog"
       - "reads report hub.instance_state unassigned and hub.instance_id null for a backlog task, and unknown and null once it is cancelled, offer no wake action, and repeated reads over HTTP, the list, MCP and task:agent:list start no Operation and leave the task's agent list empty"
@@ -133,6 +142,15 @@ cases:
           - api:
               method: POST
               path: "tasks/${task_id}/complete"
+              expect:
+                status: 409
+                code: tasks.not_completable
+                request: none
+          # `force` skips only the unsaved-work check, never the lifecycle or merge checks.
+          - api:
+              method: POST
+              path: "tasks/${task_id}/complete"
+              body: {force: true}
               expect:
                 status: 409
                 code: tasks.not_completable

@@ -203,7 +203,7 @@ sequenceDiagram
     GH-)G: pull_request closed · merged<br/>webhook · end of the merge step · Gateway start
     %%> What it does:
     %%> - whoever merged it and whatever its merged head: the merge ends the task without `task:complete`, and nothing is published; a webhook that never arrived is found when Orbit's merge step ends or the Gateway starts (see `task/publish-and-merge`)
-    %%> - a merge while the task is still `running` or `reviewing` does not stop its agents: it is held and flagged `pull_request_merged`, and the task ends once the round's approval leaves it only waiting, or earlier with `task:complete` or `task:cancel`
+    %%> - a merge while the task is still `running` or `reviewing` does not stop its agents: it is held and flagged `pull_request_merged`, and the task ends once the round's approval leaves it only waiting, or earlier with `task:complete`; `task:cancel` is refused once a merge is recorded
     %%> - a pull request merged into another branch than the Project's default changes nothing
     G->>I: Destroy the task Instance and model guard<br/>instance.destroy · after the unsaved-work check
     %%> What it does:

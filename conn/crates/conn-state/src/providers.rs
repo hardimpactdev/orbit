@@ -1944,6 +1944,11 @@ pub struct ServerConfigState {
     catalog: ModelCatalog,
     scratch_workspace_root: Option<String>,
     environment_id: Option<String>,
+    /// `ServerConfig.environment.orbitInstance.projectId`: the Orbit Project this server's
+    /// Instance serves, from its `/etc/orbit/instance`.
+    orbit_project_id: Option<i64>,
+    /// `ServerConfig.cwd`: the folder this server serves.
+    cwd: Option<String>,
     model_catalog_refresh: bool,
     loaded: bool,
 }
@@ -2036,6 +2041,20 @@ impl ServerConfigState {
         self.environment_id.as_deref().filter(|id| !id.is_empty())
     }
 
+    /// `ServerConfig.environment.orbitInstance.projectId`: the Orbit Project this server's Orbit
+    /// Instance serves. `None` for a server that is not an Orbit Instance of a Project.
+    #[must_use]
+    pub fn orbit_project_id(&self) -> Option<i64> {
+        self.orbit_project_id.filter(|id| *id > 0)
+    }
+
+    /// `ServerConfig.cwd`: the folder this server serves. Station keeps the annotations of the
+    /// project at this folder in the Orbit Hub when [`Self::orbit_project_id`] names a Project.
+    #[must_use]
+    pub fn cwd(&self) -> Option<&str> {
+        self.cwd.as_deref().filter(|cwd| !cwd.is_empty())
+    }
+
     /// `environment.capabilities.modelCatalogRefresh`: the server honours `modelCatalogOnly`.
     /// An older one drops the field and would probe every provider.
     #[must_use]
@@ -2070,12 +2089,22 @@ impl ServerConfigState {
         let scratch = config.scratch_workspace_root.clone();
         let refresh = config.environment.capabilities.model_catalog_refresh == Some(true);
         let environment_id = Some(config.environment.environment_id.clone());
+        let orbit_project_id = config
+            .environment
+            .orbit_instance
+            .as_ref()
+            .map(|instance| instance.project_id);
+        let cwd = Some(config.cwd.clone());
         let config_changed = !was_loaded
             || scratch != self.scratch_workspace_root
             || refresh != self.model_catalog_refresh
-            || environment_id != self.environment_id;
+            || environment_id != self.environment_id
+            || orbit_project_id != self.orbit_project_id
+            || cwd != self.cwd;
         self.scratch_workspace_root = scratch;
         self.environment_id = environment_id;
+        self.orbit_project_id = orbit_project_id;
+        self.cwd = cwd;
         self.model_catalog_refresh = refresh;
         let settings_changed = self.settings.as_ref() != Some(&config.settings);
         self.settings = Some(config.settings.clone());
@@ -2252,6 +2281,24 @@ mod live_tests {
         assert_eq!(state.environment_id(), Some("reinstalled"));
         let change = state.apply(event(snapshot_json()));
         assert!(change.config_changed, "and back again");
+    }
+
+    #[test]
+    fn the_orbit_project_and_served_folder_come_from_the_config() {
+        let mut state = loaded();
+        assert_eq!(state.orbit_project_id(), None, "not an Orbit Instance");
+        assert!(state.cwd().is_some_and(|cwd| cwd.ends_with("/ts-project")));
+        let mut snapshot = snapshot_json();
+        snapshot["config"]["environment"]["orbitInstance"] =
+            json!({ "projectId": 78, "instanceId": 502 });
+        snapshot["config"]["cwd"] = json!("/srv/workspace");
+        let change = state.apply(event(snapshot));
+        assert!(change.config_changed);
+        assert_eq!(state.orbit_project_id(), Some(78));
+        assert_eq!(state.cwd(), Some("/srv/workspace"));
+        let change = state.apply(event(snapshot_json()));
+        assert!(change.config_changed, "and back again");
+        assert_eq!(state.orbit_project_id(), None);
     }
 
     #[test]

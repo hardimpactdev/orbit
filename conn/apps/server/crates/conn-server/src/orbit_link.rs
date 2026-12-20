@@ -592,15 +592,26 @@ pub(crate) fn configured_gateway(state_dir: &Path) -> Option<String> {
     )
 }
 
-/// One Hub request with an optional JSON body and `Idempotency-Key`: a body-bearing call
-/// the annotation routes need ([`HubAnnotationClient`]).
+/// One Hub request with an optional JSON body or binary upload and `Idempotency-Key`: a
+/// body-bearing call the annotation routes need ([`HubAnnotationClient`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HubRequest {
     pub method: &'static str,
     /// The absolute API path with its query.
     pub path: String,
+    /// A JSON body.
     pub body: Option<String>,
+    /// Binary bytes with their own `Content-Type`, instead of a JSON body.
+    pub upload: Option<HubUpload>,
     pub idempotency_key: Option<String>,
+}
+
+/// A binary request body: a screenshot's bytes and its image type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HubUpload {
+    /// `image/png`, `image/jpeg` or `image/webp`.
+    pub content_type: &'static str,
+    pub bytes: Vec<u8>,
 }
 
 /// A body-bearing Hub transport: a [`HubRequest`] to `(status, body)`, or `Err` when the
@@ -639,6 +650,10 @@ pub(crate) fn hub_transport(gateway_url: &str) -> Result<HubTransport, String> {
                 http = http
                     .header("content-type", "application/json")
                     .body(body.into_bytes());
+            } else if let Some(upload) = request.upload {
+                http = http
+                    .header("content-type", upload.content_type)
+                    .body(upload.bytes);
             }
             let response = http_client::send(http)
                 .await
@@ -671,6 +686,7 @@ pub(crate) enum HubCallError {
 #[derive(Clone, Debug, Default)]
 struct Sent {
     body: Option<Value>,
+    upload: Option<HubUpload>,
     idempotency_key: Option<String>,
 }
 
@@ -678,7 +694,7 @@ impl Sent {
     fn json(body: serde_json::Map<String, Value>) -> Self {
         Self {
             body: Some(Value::Object(body)),
-            idempotency_key: None,
+            ..Self::default()
         }
     }
 }
@@ -709,7 +725,7 @@ impl HubOwner<'_> {
 
 /// The Hub's HTTP annotation routes (`/api/v1/annotations`), as Station calls them for the
 /// Orbit Project its Instance serves: intake, list, claim, complete, release, update (PATCH),
-/// reassign and delete. Each answer is the `data` of a 2xx envelope.
+/// reassign, screenshot upload (PUT) and delete. Each answer is the `data` of a 2xx envelope.
 pub(crate) struct HubAnnotationClient {
     transport: HubTransport,
 }
@@ -744,6 +760,7 @@ impl HubAnnotationClient {
             method,
             path,
             body: sent.body.map(|body| body.to_string()),
+            upload: sent.upload,
             idempotency_key: sent.idempotency_key,
         };
         let (status, text) = (self.transport)(request)
@@ -777,6 +794,7 @@ impl HubAnnotationClient {
     pub(crate) async fn intake(&self, body: Value, key: &str) -> Result<Value, HubCallError> {
         let sent = Sent {
             body: Some(body),
+            upload: None,
             idempotency_key: Some(key.to_owned()),
         };
         self.call("POST", "/api/v1/annotations".to_owned(), sent)
@@ -888,6 +906,26 @@ impl HubAnnotationClient {
         let sent = Sent::json(body);
         self.call("POST", format!("/api/v1/annotations/{id}/reassign"), sent)
             .await
+    }
+
+    /// `annotation:screenshot:upload`: the one screenshot of `id`, which `owner` holds. The
+    /// same bytes again (the same SHA-256) replay the stored screenshot; other bytes are a
+    /// `409` conflict, never a replacement. Answers the screenshot's metadata.
+    pub(crate) async fn upload_screenshot(
+        &self,
+        id: i64,
+        owner: HubOwner<'_>,
+        upload: HubUpload,
+    ) -> Result<Value, HubCallError> {
+        let query = owner.query();
+        let sent = Sent {
+            upload: Some(upload),
+            ..Sent::default()
+        };
+        // One line: the Gateway caller scan (`contracts/gateway-inventory`) reads each line.
+        #[rustfmt::skip]
+        let put = self.call("PUT", format!("/api/v1/annotations/{id}/screenshot?{query}"), sent);
+        put.await
     }
 
     /// `annotation:delete`: `true` when this call removed it, `false` when it was gone.
@@ -1022,6 +1060,72 @@ mod tests {
                     None
                 ),
             ]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn orbit_link_hub_screenshot_upload_puts_the_bytes_with_their_image_type() {
+        let (client, seen) = hub_client(|request| match request.upload {
+            Some(_) => (201, json!({"data": {"sha256": "ab", "mime": "image/png"}})),
+            None => (400, json!({"error": {"code": "validation_failed"}})),
+        });
+        let owner = HubOwner {
+            environment_id: "env 1",
+            thread_id: "thread/1",
+        };
+        for content_type in ["image/png", "image/jpeg", "image/webp"] {
+            let upload = HubUpload {
+                content_type,
+                bytes: vec![0, 159, 146, 150, 255],
+            };
+            let answer = client.upload_screenshot(3, owner, upload).await.unwrap();
+            assert_eq!(answer["sha256"], "ab");
+        }
+        let seen = seen.lock().unwrap().clone();
+        let sent: Vec<_> = seen
+            .iter()
+            .map(|r| {
+                (
+                    r.method,
+                    r.path.as_str(),
+                    r.body.clone(),
+                    r.idempotency_key.clone(),
+                    r.upload.as_ref().map(|u| (u.content_type, u.bytes.clone())),
+                )
+            })
+            .collect();
+        let path = "/api/v1/annotations/3/screenshot?environment_id=env%201&thread_id=thread%2F1";
+        let bytes = vec![0, 159, 146, 150, 255];
+        assert_eq!(
+            sent,
+            vec![
+                ("PUT", path, None, None, Some(("image/png", bytes.clone()))),
+                ("PUT", path, None, None, Some(("image/jpeg", bytes.clone()))),
+                ("PUT", path, None, None, Some(("image/webp", bytes))),
+            ]
+        );
+
+        // A conflict keeps its status and code: another screenshot is never replaced.
+        let (client, _) = hub_client(|_| {
+            (
+                409,
+                json!({"error": {"code": "annotation_asset.conflict", "message": "m"}}),
+            )
+        });
+        let upload = HubUpload {
+            content_type: "image/png",
+            bytes: vec![1],
+        };
+        assert_eq!(
+            client
+                .upload_screenshot(3, owner, upload)
+                .await
+                .unwrap_err(),
+            HubCallError::Refused {
+                status: 409,
+                code: "annotation_asset.conflict".into(),
+                details: Value::Null,
+            }
         );
     }
 

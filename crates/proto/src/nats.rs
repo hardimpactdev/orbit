@@ -20,6 +20,18 @@ pub const ACCOUNT: &str = "ORBIT";
 /// The prefix of the `nats-server` system requests the Gateway may call through its account.
 pub const SERVER_REQUEST: &str = "$SYS.REQ.SERVER";
 
+/// The account-scoped `CONNZ` system request the Gateway calls to seed live node connections.
+pub const ACCOUNT_CONNZ: &str = "$SYS.REQ.ACCOUNT.ORBIT.CONNZ";
+
+/// The system advisory published whenever a client connects to [`ACCOUNT`].
+pub const CONNECT_ADVISORY: &str = "$SYS.ACCOUNT.ORBIT.CONNECT";
+
+/// The system advisory published whenever a client disconnects from [`ACCOUNT`].
+pub const DISCONNECT_ADVISORY: &str = "$SYS.ACCOUNT.ORBIT.DISCONNECT";
+
+/// Wildcard matching [`CONNECT_ADVISORY`] and [`DISCONNECT_ADVISORY`] on one ordered subscription.
+pub const ACCOUNT_ADVISORY_WILDCARD: &str = "$SYS.ACCOUNT.ORBIT.*";
+
 /// Where the managed broker keeps its JetStream store.
 pub const STORE_DIR: &str = "/var/lib/nats";
 
@@ -141,16 +153,24 @@ pub fn authorization(keys: &Authorization) -> String {
     format!(
         "# Orbit NATS authorization, from `orbit-gateway nats-config`. Public keys only; the seed\n\
          # stays in the Gateway's environment (ORBIT_NATS_SEED).\n\
+         ping_interval: 20s\n\
+         ping_max: 2\n\
          system_account: SYS\n\
          accounts {{\n\
            SYS {{ exports: [\n\
              {{ service: \"{SERVER_REQUEST}.*.CONNZ\", accounts: [{ACCOUNT}] }}\n\
              {{ service: \"{SERVER_REQUEST}.*.KICK\", accounts: [{ACCOUNT}] }}\n\
+             {{ service: \"{ACCOUNT_CONNZ}\", accounts: [{ACCOUNT}] }}\n\
+             {{ stream: \"{CONNECT_ADVISORY}\", accounts: [{ACCOUNT}] }}\n\
+             {{ stream: \"{DISCONNECT_ADVISORY}\", accounts: [{ACCOUNT}] }}\n\
            ] }}\n\
            {ACCOUNT} {{ jetstream: enabled, users: [ {{ nkey: {gateway}, allowed_connection_types: [ STANDARD ] }} ]\n\
              imports: [\n\
                {{ service: {{ account: SYS, subject: \"{SERVER_REQUEST}.*.CONNZ\" }} }}\n\
                {{ service: {{ account: SYS, subject: \"{SERVER_REQUEST}.*.KICK\" }} }}\n\
+               {{ service: {{ account: SYS, subject: \"{ACCOUNT_CONNZ}\" }} }}\n\
+               {{ stream: {{ account: SYS, subject: \"{CONNECT_ADVISORY}\" }} }}\n\
+               {{ stream: {{ account: SYS, subject: \"{DISCONNECT_ADVISORY}\" }} }}\n\
              ]\n\
            }}\n\
          }}\n\
@@ -229,11 +249,15 @@ mod tests {
     #[test]
     fn renders_authorization_with_public_keys_only() {
         let text = authorization(&keys());
+        assert!(text.contains("ping_interval: 20s\nping_max: 2\n"));
         assert!(text.contains(
             "authorization { auth_callout { issuer: AISSUER, account: ORBIT, auth_users: [ UGATEWAY ] } }\n"
         ));
         assert!(text.contains("{ nkey: UGATEWAY, allowed_connection_types: [ STANDARD ] }"));
         assert!(text.contains("{ service: \"$SYS.REQ.SERVER.*.KICK\", accounts: [ORBIT] }"));
+        assert!(text.contains("{ service: \"$SYS.REQ.ACCOUNT.ORBIT.CONNZ\", accounts: [ORBIT] }"));
+        assert!(text.contains("{ stream: \"$SYS.ACCOUNT.ORBIT.CONNECT\", accounts: [ORBIT] }"));
+        assert!(text.contains("{ stream: \"$SYS.ACCOUNT.ORBIT.DISCONNECT\", accounts: [ORBIT] }"));
     }
 
     #[test]

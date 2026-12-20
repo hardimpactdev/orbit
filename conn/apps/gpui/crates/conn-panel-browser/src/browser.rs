@@ -47,7 +47,7 @@ use super::browser_inline_logins::{
 use super::browser_passkeys::{self as passkeys, PasskeyGate, PasskeyMessage, PasskeyOp};
 use crate::preview_host::{BrowserHandle, PageFacts};
 use conn_annotations::{
-    AnnotationAction, AnnotationSubject, AnnotationUiState, QueuePopoverAnchor,
+    AnnotationAction, AnnotationSubject, AnnotationUiState, MoveTargets, QueuePopoverAnchor,
     QueuePopoverCallbacks, render_queue_popover,
 };
 #[cfg(feature = "panel-web-toolbar")]
@@ -932,15 +932,18 @@ impl BrowserPanel {
         annotations: Vec<AnnotationRecord>,
         claimers: conn_state::ClaimerTitles,
         project_ready: bool,
+        moves: MoveTargets,
         cx: &mut Context<'_, Self>,
     ) {
         if self.annotations.annotations == annotations
             && self.annotations.claimers == claimers
             && self.annotations.project_ready == project_ready
+            && self.annotations.moves == moves
         {
             return;
         }
-        self.annotations.sync(annotations, claimers, project_ready);
+        self.annotations
+            .sync(annotations, claimers, project_ready, moves);
         self.annotations_revision = self.annotations_revision.wrapping_add(1);
         cx.notify();
     }
@@ -3141,6 +3144,25 @@ impl BrowserPanel {
                 Rc::new(move |id, change, _, cx| {
                     entity.update(cx, |_this, cx| {
                         cx.emit(AnnotationAction::ChangeClaim { id, change });
+                        cx.notify();
+                    });
+                })
+            },
+            on_toggle_move: {
+                let entity = entity.clone();
+                Rc::new(move |moving, _, cx| {
+                    entity.update(cx, |this, cx| {
+                        this.annotations.moving = moving;
+                        cx.notify();
+                    });
+                })
+            },
+            on_reassign: {
+                let entity = entity.clone();
+                Rc::new(move |action, _, cx| {
+                    entity.update(cx, |this, cx| {
+                        this.annotations.moving = None;
+                        cx.emit(action);
                         cx.notify();
                     });
                 })

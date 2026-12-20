@@ -714,11 +714,8 @@ async fn teardown_resume(
         );
         return Err(error);
     }
-    let merged = tasks::find(task).await?.merged_at.is_some();
-    let kind = match end {
-        lifecycle::End::Complete if merged => crate::merged::KIND,
-        _ => lifecycle::CLOSE,
-    };
+    // The resumed end runs as its own Operation kind: `tasks.complete` for a completion, `tasks.cancel` for a cancel.
+    let kind = end.kind();
     let worker = Arc::clone(host);
     host.start_internal_operation_with_input(
         kind,

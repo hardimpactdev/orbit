@@ -122,7 +122,7 @@ pub(crate) async fn release(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
         return Ok(());
     }
     // A release starts only on an awake task instance; nothing counts as published meanwhile. The end of the wake
-    // starts a publication that should publish; `task:complete` answers `tasks.instance_waking` and is repeated.
+    // starts a publication that should publish.
     if !wake::ready(&**host, task).await? {
         return Err(wake::waking());
     }

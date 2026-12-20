@@ -373,7 +373,12 @@ pub struct DeclarativeBrowserPanel {
     annotator_environment: Option<String>,
     history_project: Option<String>,
     history_hostname: Option<String>,
-    annotations: Option<(Vec<AnnotationRecord>, conn_state::ClaimerTitles, bool)>,
+    annotations: Option<(
+        Vec<AnnotationRecord>,
+        conn_state::ClaimerTitles,
+        bool,
+        conn_annotations::MoveTargets,
+    )>,
     owner_key: String,
     thread_id: Option<String>,
     project_id: Option<String>,
@@ -550,9 +555,10 @@ impl DeclarativeBrowserPanel {
         annotations: Vec<AnnotationRecord>,
         claimers: conn_state::ClaimerTitles,
         project_ready: bool,
+        moves: conn_annotations::MoveTargets,
         cx: &mut Context<'_, Self>,
     ) {
-        self.annotations = Some((annotations, claimers, project_ready));
+        self.annotations = Some((annotations, claimers, project_ready, moves));
         self.refresh_active_surface_context(cx);
         cx.notify();
     }
@@ -580,8 +586,8 @@ impl DeclarativeBrowserPanel {
             );
             b.set_project(project, cx);
             b.set_workspace_root(root, cx);
-            if let Some((records, claimers, ready)) = annotations {
-                b.sync_annotations(records, claimers, ready, cx);
+            if let Some((records, claimers, ready, moves)) = annotations {
+                b.sync_annotations(records, claimers, ready, moves, cx);
             }
         });
     }
@@ -769,8 +775,8 @@ impl DeclarativeBrowserPanel {
                 b.set_environment(environment, cx);
             }
             b.set_history_context(history.0, history.1, cx);
-            if let Some((records, claimers, ready)) = annotations {
-                b.sync_annotations(records, claimers, ready, cx);
+            if let Some((records, claimers, ready, moves)) = annotations {
+                b.sync_annotations(records, claimers, ready, moves, cx);
             }
         });
 
@@ -2855,7 +2861,7 @@ mod tests {
 
         cx.update(|cx| {
             panel.update(cx, |p, cx| {
-                p.sync_annotations(Vec::new(), Default::default(), true, cx);
+                p.sync_annotations(Vec::new(), Default::default(), true, Default::default(), cx);
                 p.handle_child_outbound(
                     PanelOutbound::Render {
                         tree: sample_tree(""),

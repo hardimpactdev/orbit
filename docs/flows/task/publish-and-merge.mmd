@@ -193,7 +193,7 @@ sequenceDiagram
     else the task is still at work: running or reviewing · another head, or no head or base known
       G->>D: Hold the merge and flag it<br/>needs_attention pull_request_merged
       %%> What it does:
-      %%> - a merge that comes while a fixup, merge or correction round runs does not stop its agents: the task keeps its status, Instance and agents, nothing more is published, and the flag says "The pull request merged while the task was still at work. … the task ends once they finish. Use task:complete to end it now and remove its Instance, or task:cancel."
+      %%> - a merge that comes while a fixup, merge or correction round runs does not stop its agents: the task keeps its status, Instance and agents, nothing more is published, and the flag says "The pull request merged while the task was still at work. … the task ends once they finish. Use task:complete to end it now and remove its Instance."; `task:cancel` is refused once the merge is recorded
       %%> - the flag stays shown while the agents work: a finished turn never clears it, and when another flag (an agent's question) is cleared, it shows again
       %%> - the hold lasts until the task only waits: when the round's approval returns it to `waiting_for_review`, the task ends as above, and so does Gateway start for a held task that already waits; `task:show` offers `complete` and `cancel` meanwhile
       %%> - open point for the owner: this chart earlier ended the task at once, the round's work dying with the Instance
@@ -203,7 +203,7 @@ sequenceDiagram
     %%> What it does:
     %%> - the same check as `task:complete`: the Instance is destroyed only when its task checkout is reported and clean and no other checkout holds work
     %%> - a parked Instance is woken once, without the task lock and within 60 s, only for this read; the wake's end runs the end again, and no retry, Gateway start or second delivery wakes it again
-    %%> - unsaved, unknown or unreadable work, or a wake that fails or times out, keeps the Instance and flags `needs_attention` `unsaved_work`; `task:complete` or `task:cancel` with `force: true` removes it anyway
+    %%> - unsaved, unknown or unreadable work, or a wake that fails or times out, keeps the Instance and flags `needs_attention` `unsaved_work`; `task:complete` with `force: true` removes it anyway; `task:cancel` is refused once the merge is recorded
     G->>I: Destroy the task Instance and model guard<br/>instance.destroy
     %%> What it does:
     %%> - takes a last usage reading for every agent of an awake Instance, then destroys the Instance; core's destroy removes the task's AI Router key, so the model guard goes with it

@@ -9,9 +9,23 @@
 //! Each pin names who made it: the live thread (`sourceThreadId`) or the new-thread draft
 //! (`sourceDraftId`, which that draft's launch repeats so Station moves the pin onto the new
 //! thread). A thread or draft sees only its own pins and the project's legacy, ownerless ones.
+//!
+//! Move to… hands a pin to another thread with the Hub's `annotation:reassign`. Only a pin of an
+//! Orbit-managed project lives in the Hub: its thread's environment reports, in its own server
+//! config, the Orbit Project its Instance serves and the folder it serves, and the thread's
+//! project is that folder (as Station decides, `hub_annotations.rs`). A pin may move only to a
+//! live thread of a project managed for the same Orbit Project, so it never lands in a list that
+//! does not show it. Every environment is named by the id its own server reports, never by an
+//! Orbit target id. The moved pin leaves this thread's list at once; the destination's own list
+//! picks it up as its server lists it.
+
+use std::collections::HashSet;
 
 use conn_client::Connection;
 use conn_desktop::orbit::tasks::{PreviewRequest, TaskPreview};
+use conn_desktop::orbit::{
+    AnnotationOwner, AnnotationReassign, AnnotationReassignError, OrbitAnnotationsClient,
+};
 use conn_state::{
     AnnotationRecord, AnnotationSource, BrowserTabId, ClaimChange, PanelOwner, QueueRequest,
 };
@@ -19,7 +33,54 @@ use gpui_kit::Context;
 
 use super::ConnApp;
 use super::thread_links::LinkEnvironment;
-use crate::panels::annotations::{AnnotationAction, CreateReply};
+use crate::panels::annotations::{
+    AnnotationAction, CreateReply, MoveDestination, MoveTargets, movable_revision,
+};
+
+/// Move to… requests out to the Orbit Hub, and the client tests give the app in place of the
+/// live Gateway.
+#[derive(Default)]
+pub(super) struct AnnotationMoves {
+    #[cfg(test)]
+    client: Option<OrbitAnnotationsClient>,
+    /// Annotations whose move is out: a second click sends nothing.
+    in_flight: HashSet<String>,
+}
+
+/// Where a Hub-backed thread lives: the id its environment's server reports, and the Orbit
+/// Project that environment's Instance serves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HubHome {
+    environment_id: String,
+    orbit_project_id: i64,
+}
+
+/// Whether two folders are the same, as servers write them.
+fn same_folder(a: &str, b: &str) -> bool {
+    let trim = |path: &str| path.trim_end_matches('/').to_owned();
+    !a.is_empty() && trim(a) == trim(b)
+}
+
+/// What the chat says when a Move to… fails.
+fn move_failed(error: &AnnotationReassignError) -> String {
+    let reason = match error {
+        AnnotationReassignError::RevisionConflict { .. } => {
+            "it changed since it was shown. Try again once it refreshes.".to_owned()
+        }
+        AnnotationReassignError::TaskArchived { .. } => "its task was archived.".to_owned(),
+        AnnotationReassignError::NodeAccessRequired { .. } => {
+            "this Mac has no access to that environment in Orbit.".to_owned()
+        }
+        AnnotationReassignError::NotFound { .. } => {
+            "Orbit does not have it for this thread, or does not know that environment.".to_owned()
+        }
+        AnnotationReassignError::Unreachable { message } => {
+            format!("Orbit did not answer ({message}).")
+        }
+        other => other.to_string(),
+    };
+    format!("Could not move the annotation: {reason}")
+}
 
 /// The project queue the app follows: the open thread's project on the environment that owns
 /// it (`None` is the primary server), and the connection it subscribed on.
@@ -132,10 +193,91 @@ impl ConnApp {
                 .find_thread(thread_id)
                 .map(|thread| thread.title.clone())
         });
+        let moves = self.annotation_move_targets();
 
         self.right_panel.update(cx, |panel, cx| {
-            panel.set_annotations(shown, claimers, project_ready, cx);
+            panel.set_annotations(shown, claimers, project_ready, moves, cx);
         });
+    }
+
+    /// Where the open thread's pins can move: nowhere for a new-thread draft or a thread whose
+    /// pins stay on its Conn Server, else every other live thread of the same Orbit Project.
+    fn annotation_move_targets(&self) -> MoveTargets {
+        match self.annotation_viewer() {
+            Some(AnnotationSource::Thread(thread)) if self.draft_session(&thread).is_none() => self
+                .move_destinations(&thread)
+                .map_or(MoveTargets::Unavailable, MoveTargets::Available),
+            _ => MoveTargets::Unavailable,
+        }
+    }
+
+    /// The server config of `environment` (`None` is the primary server).
+    fn environment_config(
+        &self,
+        environment: Option<&str>,
+    ) -> Option<&conn_state::providers::ServerConfigState> {
+        match environment {
+            None => Some(self.server_config.as_ref()),
+            Some(target) => self.linked_server_config(target),
+        }
+    }
+
+    /// Where `thread_id`'s pins live in the Hub: its environment names its own id and the Orbit
+    /// Project its Instance serves, and the thread's project is the folder that server serves.
+    /// `None` for every other thread: its pins stay on its Conn Server.
+    fn hub_home(&self, thread_id: &str, live_only: bool) -> Option<HubHome> {
+        let environment = self.linked_environment_of_thread(thread_id);
+        let config = self.environment_config(environment)?;
+        let environment_id = config.environment_id()?;
+        let orbit_project_id = config.orbit_project_id()?;
+        let cwd = config.cwd()?;
+        let thread = if live_only {
+            self.shell.thread(thread_id)?
+        } else {
+            self.shell.find_thread(thread_id)?
+        };
+        let project = self
+            .shell
+            .project_in_environment(environment, &thread.project_id)?;
+        same_folder(&project.workspace_root, cwd).then(|| HubHome {
+            environment_id: environment_id.to_owned(),
+            orbit_project_id,
+        })
+    }
+
+    /// The live threads a pin of `thread_id` can move to, or `None` when its pins are not in
+    /// the Hub. Only threads managed for the same Orbit Project count, never `thread_id` itself.
+    fn move_destinations(&self, thread_id: &str) -> Option<Vec<MoveDestination>> {
+        let home = self.hub_home(thread_id, false)?;
+        let mut destinations: Vec<MoveDestination> = self
+            .shell
+            .threads
+            .iter()
+            .filter(|thread| thread.id != thread_id)
+            .filter_map(|thread| {
+                let there = self.hub_home(&thread.id, true)?;
+                (there.orbit_project_id == home.orbit_project_id).then(|| {
+                    let environment_label = match self.linked_environment_of_thread(&thread.id) {
+                        Some(target) => self.linked_environment_label(target),
+                        None => self.primary_environment_label(),
+                    };
+                    MoveDestination {
+                        environment_id: there.environment_id,
+                        thread_id: thread.id.clone(),
+                        title: thread.title.clone(),
+                        environment_label,
+                    }
+                })
+            })
+            .collect();
+        destinations.sort_by(|a, b| {
+            (&a.environment_label, &a.title, &a.thread_id).cmp(&(
+                &b.environment_label,
+                &b.title,
+                &b.thread_id,
+            ))
+        });
+        Some(destinations)
     }
 
     /// Who the followed list is shown to: the open thread, else the open new-thread draft.
@@ -358,7 +500,162 @@ impl ConnApp {
             AnnotationAction::ChangeClaim { id, change } => {
                 self.change_annotation_claim(&id, change, owner, cx);
             }
+            AnnotationAction::Reassign {
+                id,
+                expected_revision,
+                to_environment_id,
+                to_thread_id,
+            } => {
+                let to = AnnotationOwner::new(to_environment_id, to_thread_id);
+                self.reassign_annotation(id, expected_revision, to, owner, cx);
+            }
         }
+    }
+
+    /// The `annotation:reassign` request a Move to… of pin `id` from `owner`'s panel sends, or
+    /// why it sends nothing. Everything is checked again here: the panel's thread is the one on
+    /// screen, its pins live in the Hub, the pin is that thread's with the revision shown, and
+    /// `to` is one of its destinations now.
+    fn reassign_request(
+        &self,
+        id: &str,
+        expected_revision: i64,
+        to: &AnnotationOwner,
+        owner: Option<&PanelOwner>,
+    ) -> Result<AnnotationReassign, String> {
+        const FAILED: &str = "Could not move the annotation";
+        let owner = owner.ok_or_else(|| format!("{FAILED}: not connected."))?;
+        let target = self
+            .pin_target(owner)
+            .map_err(|_| format!("{FAILED}: not connected."))?;
+        let thread = target.thread.ok_or_else(|| {
+            format!("{FAILED}: send this thread's first message, then move its pins.")
+        })?;
+        if self.layout.selected_thread_id.as_deref() != Some(thread.as_str()) {
+            return Err(format!("{FAILED}: its thread is not open."));
+        }
+        let home = self
+            .hub_home(&thread, false)
+            .ok_or_else(|| format!("{FAILED}: only an Orbit-managed project's pins can move."))?;
+        let record = self
+            .shown_annotations()
+            .into_iter()
+            .find(|record| record.id == id)
+            .ok_or_else(|| format!("{FAILED}: it is no longer in this thread."))?;
+        if record.source_thread_id.as_deref() != Some(thread.as_str())
+            || movable_revision(&record) != Some(expected_revision)
+        {
+            return Err(format!(
+                "{FAILED}: it changed since it was shown. Try again once it refreshes."
+            ));
+        }
+        let known = self.move_destinations(&thread).is_some_and(|destinations| {
+            destinations.iter().any(|destination| {
+                destination.environment_id == to.environment_id
+                    && destination.thread_id == to.thread_id
+            })
+        });
+        if !known {
+            return Err(format!(
+                "{FAILED}: that thread is not another thread of this Orbit project."
+            ));
+        }
+        Ok(AnnotationReassign {
+            annotation_id: id.to_owned(),
+            from: AnnotationOwner::new(home.environment_id, thread),
+            expected_revision,
+            to: to.clone(),
+            task_id: None,
+            attempt_id: None,
+        })
+    }
+
+    /// Moves Hub-backed pin `id` from `owner`'s thread to thread `to`. On success it leaves this
+    /// thread's list at once; on any failure it stays as it was and the chat says why.
+    fn reassign_annotation(
+        &mut self,
+        id: String,
+        expected_revision: i64,
+        to: AnnotationOwner,
+        owner: Option<PanelOwner>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let request = match self.reassign_request(&id, expected_revision, &to, owner.as_ref()) {
+            Ok(request) => request,
+            Err(error) => {
+                self.show_annotation_error(owner.as_ref(), error, cx);
+                return;
+            }
+        };
+        if !self.annotation_moves.in_flight.insert(id.clone()) {
+            return;
+        }
+        let followed = self.annotation_subscription.as_ref().map(|subscription| {
+            (
+                subscription.environment.clone(),
+                subscription.project_id.clone(),
+            )
+        });
+        #[cfg(test)]
+        let client = self.annotation_moves.client.clone();
+        #[cfg(not(test))]
+        let client: Option<OrbitAnnotationsClient> = None;
+        let from_thread = request.from.thread_id.clone();
+        cx.spawn(async move |this, cx| {
+            let result = crate::live::RT
+                .spawn(conn_desktop::orbit::reassign_annotation(client, request))
+                .await
+                .unwrap_or_else(|error| {
+                    Err(AnnotationReassignError::Unreachable {
+                        message: error.to_string(),
+                    })
+                });
+            let _ = this.update(cx, |app, cx| {
+                app.annotation_moves.in_flight.remove(&id);
+                match result {
+                    Ok(_) => app.forget_moved_annotation(&id, &from_thread, followed, cx),
+                    Err(error) => {
+                        eprintln!("annotation:reassign failed: {error}");
+                        app.show_annotation_error(owner.as_ref(), move_failed(&error), cx);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Drops moved pin `id` of `thread` from the followed list, when that list is still the one
+    /// it was moved from, and shows the list without it.
+    fn forget_moved_annotation(
+        &mut self,
+        id: &str,
+        thread: &str,
+        followed: Option<(Option<String>, String)>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let current = self.annotation_subscription.as_ref().map(|subscription| {
+            (
+                subscription.environment.clone(),
+                subscription.project_id.clone(),
+            )
+        });
+        if current.is_none() || current != followed {
+            return;
+        }
+        self.annotations.retain(|record| {
+            !(record.id == id && record.source_thread_id.as_deref() == Some(thread))
+        });
+        let project = current.map(|(_, project)| project);
+        self.sync_annotations_state(project.as_deref(), cx);
+    }
+
+    /// Test helper: the Gateway client Move to… uses instead of the live one.
+    #[cfg(test)]
+    pub(crate) fn set_annotation_reassign_client_for_test(
+        &mut self,
+        client: OrbitAnnotationsClient,
+    ) {
+        self.annotation_moves.client = Some(client);
     }
 
     /// Claims annotation `id` for the thread that owns the panel, or releases or completes it.

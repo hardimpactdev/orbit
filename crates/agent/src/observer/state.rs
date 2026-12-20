@@ -149,6 +149,10 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
             }
         },
         vm_templates: Vec::new(),
+        // The observer's loop adds the agent's own facts, boot_id and sequence number.
+        agent: None,
+        boot_id: None,
+        seq: 0,
     }
 }
 
@@ -401,33 +405,61 @@ fn tools(
     ])
 }
 
-/// Decides when to read and publish: a state whose content changed, or any state when [`KEEPALIVE`] passed since the
-/// read of the last one published. Only a publish moves that time: a read that sends nothing, or a publish that fails,
-/// never puts the next one off.
-#[derive(Default)]
+/// Decides when to read and publish: a state whose content changed, a new NATS connection generation, or any state
+/// when [`KEEPALIVE`] passed since the read of the last one published. Only a publish moves that time and records the
+/// digest and generation: a read that sends nothing, or a publish that fails, never puts the next one off.
 struct Sender {
-    /// The content of the last state published and when its read started.
-    last: Option<(String, Instant)>,
+    /// The content of the last state published, when its read started, and the connected NATS generation it went out on.
+    last: Option<(String, Instant, Option<u64>)>,
+    /// Random UUID generated once per agent process start.
+    boot_id: uuid::Uuid,
+    /// Monotonic counter starting at 1 on the first put within this boot.
+    seq: u64,
+}
+
+impl Default for Sender {
+    fn default() -> Self {
+        Self::new(uuid::Uuid::new_v4())
+    }
 }
 
 impl Sender {
-    /// Whether a read at `now` is due without a change or a wake: nothing was published yet, or [`KEEPALIVE`] passed.
-    fn stale(&self, now: Instant) -> bool {
-        self.last
-            .as_ref()
-            .is_none_or(|(_, at)| now.duration_since(*at) >= KEEPALIVE)
+    fn new(boot_id: uuid::Uuid) -> Self {
+        Self {
+            last: None,
+            boot_id,
+            seq: 0,
+        }
     }
 
-    /// Whether `state`, read at `read_at`, is published.
-    fn due(&self, state: &NodeState, read_at: Instant) -> bool {
+    /// Whether a read at `now` is due without a change or a wake: nothing was published yet, the NATS connection moved
+    /// to a new connected generation, or [`KEEPALIVE`] passed.
+    fn stale(&self, now: Instant, connected_generation: Option<u64>) -> bool {
+        self.last.as_ref().is_none_or(|(_, at, generation)| {
+            (connected_generation.is_some() && *generation != connected_generation)
+                || now.duration_since(*at) >= KEEPALIVE
+        })
+    }
+
+    /// Whether `state`, read at `read_at` on `connected_generation`, is published.
+    fn due(&self, state: &NodeState, read_at: Instant, connected_generation: Option<u64>) -> bool {
         match &self.last {
-            Some((digest, _)) => *digest != content(state) || self.stale(read_at),
+            Some((digest, _, _)) => {
+                *digest != content(state) || self.stale(read_at, connected_generation)
+            }
             None => true,
         }
     }
 
-    fn sent(&mut self, state: &NodeState, read_at: Instant) {
-        self.last = Some((content(state), read_at));
+    /// Stamps `state` with this boot's identity and the next monotonic sequence number before a put.
+    fn prepare(&mut self, state: &mut NodeState) {
+        self.seq += 1;
+        state.boot_id = Some(self.boot_id);
+        state.seq = self.seq;
+    }
+
+    fn sent(&mut self, state: &NodeState, read_at: Instant, connected_generation: Option<u64>) {
+        self.last = Some((content(state), read_at, connected_generation));
     }
 }
 
@@ -457,7 +489,7 @@ fn content(state: &NodeState) -> String {
                 .as_ref()
                 .map(DnsResolutionObservation::facts),
         ),
-        &state.instance_power,
+        (&state.instance_power, &state.agent),
     ))
     .expect("state serializes");
     check::hex(&Sha256::digest(body))
@@ -480,6 +512,9 @@ fn stamp(s: &Settings) -> Vec<(String, Option<(i64, i64)>)> {
         s.role_settings_path(),
         s.runtimes_path(),
         s.station_path(),
+        orbit_agent_tools::agent_install::record_path(Path::new(&s.state))
+            .to_string_lossy()
+            .into_owned(),
         format!(
             "{}/{}/current",
             roles::runtime::root(s),
@@ -568,10 +603,14 @@ pub async fn run(
     running: crate::executor::bus::Running,
     stations: Arc<orbit_agent::conn_guest::DeferredStationSet>,
     broker: Broker,
+    facts: super::Facts,
+    mut connection: orbit_ai_forwarder::Connection,
 ) {
     let settings = Arc::new(settings);
     let mut sender = Sender::default();
     let mut tick = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
+    // Mark the current connection state seen so an already-connected startup does not race the first tick.
+    let _ = connection.borrow_and_update();
     let mut last_stamp = None;
     let mut drift_backoff = DriftBackoff::default();
     let mut drift_next: Option<Instant> = None;
@@ -580,19 +619,24 @@ pub async fn run(
         settings.wireguard_interface(),
     ));
     loop {
-        let (by_action, by_recheck) = tokio::select! {
-            _ = tick.tick() => (false, false),
-            () = changed.notified() => (true, false),
+        let (by_action, by_recheck, by_connect) = tokio::select! {
+            _ = tick.tick() => (false, false, false),
+            () = changed.notified() => (true, false, false),
+            () = orbit_agent::conn_relay::wait_for_connect(&mut connection) => (false, false, true),
             () = async {
                 match drift_next {
                     Some(at) => tokio::time::sleep_until(at.into()).await,
                     None => std::future::pending().await,
                 }
-            } => (false, true),
+            } => (false, true, false),
         };
         if by_recheck {
             drift_next = None;
         }
+        let connected_generation = {
+            let (generation, connected) = *connection.borrow_and_update();
+            connected.then_some(generation)
+        };
         let probed_at = Instant::now();
         let mut by_probe = false;
         if probes.due(probed_at) {
@@ -602,7 +646,7 @@ pub async fn run(
                 Err(err) => tracing::warn!(%err, "probe DNS resolution"),
             }
         }
-        let woken = by_action || by_recheck || by_probe;
+        let woken = by_action || by_recheck || by_probe || by_connect;
         let read_at = Instant::now();
         let s = settings.clone();
         let now_stamp = match tokio::task::spawn_blocking(move || stamp(&s)).await {
@@ -612,16 +656,26 @@ pub async fn run(
                 continue;
             }
         };
-        if !woken && !sender.stale(read_at) && last_stamp.as_ref() == Some(&now_stamp) {
+        if !woken
+            && !sender.stale(read_at, connected_generation)
+            && last_stamp.as_ref() == Some(&now_stamp)
+        {
             continue;
         }
-        let (s, n, k, b) = (settings.clone(), node.clone(), key.clone(), broker.clone());
+        let (s, n, k, b, f) = (
+            settings.clone(),
+            node.clone(),
+            key.clone(),
+            broker.clone(),
+            facts.clone(),
+        );
         let resolution = probes.latest();
         let st = stations.clone();
-        let state = match tokio::task::spawn_blocking(move || {
+        let mut state = match tokio::task::spawn_blocking(move || {
             let mut state = with_instance_stations(observe(&s, &n, &k), &st);
             state.broker = Some(b.observe(chrono::Utc::now()));
             state.dns_resolution = resolution;
+            state.agent = Some(f.agent_state());
             state
         })
         .await
@@ -646,9 +700,10 @@ pub async fn run(
         }
         last_stamp = Some(now_stamp);
         drift_next = drift_backoff.record(drift_signature(&state.roles), Instant::now(), by_action);
-        if !sender.due(&state, read_at) {
+        if !sender.due(&state, read_at, connected_generation) {
             continue;
         }
+        sender.prepare(&mut state);
         let payload = match serde_json::to_vec(&state) {
             Ok(payload) => payload,
             Err(err) => {
@@ -657,7 +712,7 @@ pub async fn run(
             }
         };
         match orbit_proto::kv::put(&js, subject.clone(), payload).await {
-            Ok(()) => sender.sent(&state, read_at),
+            Ok(()) => sender.sent(&state, read_at, connected_generation),
             Err(err) => tracing::warn!(%err, "state put failed"),
         }
     }
@@ -796,23 +851,23 @@ mod tests {
             "kernel": {"running_release": "6.8.0-85-generic", "security_update_available": false}
         }))
         .unwrap();
-        sender.sent(&state, now);
+        sender.sent(&state, now, Some(1));
         let kernel = state.kernel.as_mut().unwrap();
         kernel.observed_at = Some("2026-12-14T01:00:05Z".into());
         kernel.security_checked_at = kernel.observed_at.clone();
-        assert!(!sender.due(&state, now));
+        assert!(!sender.due(&state, now, Some(1)));
 
         state.reboot_required = true;
-        assert!(sender.due(&state, now));
-        sender.sent(&state, now);
+        assert!(sender.due(&state, now, Some(1)));
+        sender.sent(&state, now, Some(1));
         state.kernel.as_mut().unwrap().security_update_available = None;
-        assert!(sender.due(&state, now));
-        sender.sent(&state, now);
+        assert!(sender.due(&state, now, Some(1)));
+        sender.sent(&state, now, Some(1));
         let kernel = state.kernel.take();
-        assert!(sender.due(&state, now));
-        sender.sent(&state, now);
+        assert!(sender.due(&state, now, Some(1)));
+        sender.sent(&state, now, Some(1));
         state.kernel = kernel;
-        assert!(sender.due(&state, now));
+        assert!(sender.due(&state, now, Some(1)));
     }
 
     #[test]
@@ -821,12 +876,12 @@ mod tests {
         let start = Instant::now();
         let s = settings("sender");
         let state = observe(&s, "n1", &SessionKey::new().unwrap());
-        assert!(sender.due(&state, start));
-        sender.sent(&state, start);
+        assert!(sender.due(&state, start, Some(1)));
+        sender.sent(&state, start, Some(1));
 
         let mut later = state.clone();
         later.observed_at += chrono::TimeDelta::seconds(10);
-        assert!(!sender.due(&later, start + Duration::from_secs(10)));
+        assert!(!sender.due(&later, start + Duration::from_secs(10), Some(1)));
 
         let mut changed = later.clone();
         changed
@@ -834,8 +889,8 @@ mod tests {
             .get_mut("apt")
             .unwrap()
             .insert("new-package".into(), "1".into());
-        assert!(sender.due(&changed, start + Duration::from_secs(10)));
-        assert!(sender.due(&later, start + STATE_INTERVAL));
+        assert!(sender.due(&changed, start + Duration::from_secs(10), Some(1)));
+        assert!(sender.due(&later, start + STATE_INTERVAL, Some(1)));
         fs::remove_dir_all(&s.state).unwrap();
     }
 
@@ -850,25 +905,29 @@ mod tests {
         let start = Instant::now();
         let tick =
             |n: u64| start + HEARTBEAT * u32::try_from(n).unwrap() + Duration::from_millis(5);
-        sender.sent(&state, tick(0));
+        sender.sent(&state, tick(0), Some(1));
 
         // An order wakes a read before the keepalive; the state is the same, so nothing is sent.
         let woken = start + KEEPALIVE - Duration::from_secs(1);
-        assert!(!sender.due(&state, woken));
+        assert!(!sender.due(&state, woken, Some(1)));
         // A read woken after it sends the same state again.
-        assert!(sender.due(&state, start + STATE_INTERVAL - Duration::from_secs(1)));
+        assert!(sender.due(
+            &state,
+            start + STATE_INTERVAL - Duration::from_secs(1),
+            Some(1)
+        ));
 
         // The first tick on which the publish is due comes before the interval passed.
         let next = (1..)
             .map(tick)
-            .find(|at| sender.stale(*at) && sender.due(&state, *at))
+            .find(|at| sender.stale(*at, Some(1)) && sender.due(&state, *at, Some(1)))
             .unwrap();
         assert!(
             next.duration_since(tick(0)) <= STATE_INTERVAL,
             "{:?}",
             next.duration_since(tick(0))
         );
-        assert!(!sender.stale(tick(0) + KEEPALIVE - Duration::from_millis(1)));
+        assert!(!sender.stale(tick(0) + KEEPALIVE - Duration::from_millis(1), Some(1)));
         fs::remove_dir_all(&s.state).unwrap();
     }
 
@@ -1203,31 +1262,31 @@ mod tests {
         );
         state.wireguard = Some(read(Some(1_797_552_000), 100, 0));
         state.broker = Some(broker.observe(at("2026-12-18T00:00:00Z")));
-        sender.sent(&state, now);
+        sender.sent(&state, now, Some(1));
 
         // Newer handshakes, more traffic, later samples: the same facts.
         state.observed_at += chrono::TimeDelta::seconds(10);
         state.wireguard = Some(read(Some(1_797_552_120), 9_000_000, 10));
         state.broker = Some(broker.observe(at("2026-12-18T00:00:10Z")));
-        assert!(!sender.due(&state, now));
+        assert!(!sender.due(&state, now, Some(1)));
 
         // A changed broker state, a peer's first handshake or a downed interface is published.
         let mut changed = state.clone();
         changed.broker.as_mut().unwrap().state = Some(BrokerConnectionState::Disconnected);
-        assert!(sender.due(&changed, now));
+        assert!(sender.due(&changed, now, Some(1)));
         let mut changed = state.clone();
         changed.wireguard = Some(read(None, 0, 10));
-        assert!(sender.due(&changed, now));
+        assert!(sender.due(&changed, now, Some(1)));
         let mut changed = state.clone();
         changed.wireguard = Some(wireguard(
             "orbit",
             Ok(Tunnel::Down),
             at("2026-12-18T00:00:10Z"),
         ));
-        assert!(sender.due(&changed, now));
+        assert!(sender.due(&changed, now, Some(1)));
         let mut changed = state;
         changed.wireguard = None;
-        assert!(sender.due(&changed, now));
+        assert!(sender.due(&changed, now, Some(1)));
     }
 
     fn resolution(
@@ -1276,18 +1335,18 @@ mod tests {
         }))
         .unwrap();
         state.dns_resolution = Some(resolution(Resolved, Resolved, "2026-12-18T00:00:00Z"));
-        sender.sent(&state, now);
+        sender.sent(&state, now, Some(1));
 
         state.observed_at += chrono::TimeDelta::seconds(30);
         state.dns_resolution = Some(resolution(Resolved, Resolved, "2026-12-18T00:00:30Z"));
-        assert!(!sender.due(&state, now));
+        assert!(!sender.due(&state, now, Some(1)));
 
         let mut changed = state.clone();
         changed.dns_resolution = Some(resolution(Timeout, Resolved, "2026-12-18T00:00:30Z"));
-        assert!(sender.due(&changed, now));
+        assert!(sender.due(&changed, now, Some(1)));
         let mut changed = state.clone();
         changed.dns_resolution = Some(resolution(Resolved, Timeout, "2026-12-18T00:00:30Z"));
-        assert!(sender.due(&changed, now));
+        assert!(sender.due(&changed, now, Some(1)));
         let mut changed = state.clone();
         changed
             .dns_resolution
@@ -1297,10 +1356,10 @@ mod tests {
             .as_mut()
             .unwrap()
             .addresses = Some(vec!["10.6.0.4".into()]);
-        assert!(sender.due(&changed, now));
+        assert!(sender.due(&changed, now, Some(1)));
         let mut changed = state;
         changed.dns_resolution = None;
-        assert!(sender.due(&changed, now));
+        assert!(sender.due(&changed, now, Some(1)));
     }
 
     /// A hub switch moves the running client to another broker without a restart: the target follows the switch
@@ -1353,5 +1412,92 @@ mod tests {
             broker.observe(now).state,
             Some(BrokerConnectionState::Connected)
         );
+    }
+
+    fn empty_state() -> NodeState {
+        serde_json::from_value(serde_json::json!({
+            "node": "n1",
+            "observed_at": "2026-12-20T00:00:00Z",
+            "roles": {},
+            "tools": {},
+            "settings": "",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn connection_generation_bump_forces_put_even_when_digest_is_unchanged() {
+        let mut sender = Sender::default();
+        let now = Instant::now();
+        let state = empty_state();
+
+        // First connect always publishes.
+        assert!(sender.due(&state, now, Some(1)));
+        sender.sent(&state, now, Some(1));
+
+        // Same generation and unchanged state do not republish before keepalive.
+        assert!(!sender.stale(now, Some(1)));
+        assert!(!sender.due(&state, now, Some(1)));
+
+        // Disconnected alone does not force a publish before keepalive.
+        assert!(!sender.stale(now, None));
+        assert!(!sender.due(&state, now, None));
+
+        // Reconnect bumps the generation and forces a full put immediately.
+        assert!(sender.stale(now, Some(3)));
+        assert!(sender.due(&state, now, Some(3)));
+        sender.sent(&state, now, Some(3));
+        assert!(!sender.due(&state, now, Some(3)));
+    }
+
+    #[test]
+    fn seq_is_monotonic_within_one_boot() {
+        let boot_id = uuid::Uuid::new_v4();
+        let mut sender = Sender::new(boot_id);
+        let mut state = empty_state();
+
+        for expected in 1..=4 {
+            sender.prepare(&mut state);
+            assert_eq!(state.boot_id, Some(boot_id));
+            assert_eq!(state.seq, expected);
+        }
+    }
+
+    #[test]
+    fn digest_ignores_seq_and_boot_id_but_tracks_agent_fact_changes() {
+        let mut state = empty_state();
+        let started_at = at("2026-12-20T00:00:00Z");
+        state.agent = Some(orbit_proto::state::AgentState {
+            version: "0.1.0".into(),
+            started_at,
+            runtime_version: Some("v10".into()),
+            sha256: Some("a".repeat(64)),
+            install: None,
+            seal_key: "seal-pub".into(),
+        });
+        let baseline = content(&state);
+
+        // Changing seq, boot_id, or observed_at leaves the digest identical.
+        state.seq = 1;
+        state.boot_id = Some(uuid::Uuid::new_v4());
+        state.observed_at += chrono::TimeDelta::seconds(10);
+        assert_eq!(content(&state), baseline);
+
+        state.seq = 99;
+        state.boot_id = Some(uuid::Uuid::new_v4());
+        assert_eq!(content(&state), baseline);
+
+        // A real agent fact change (such as an install record after a swap) changes the digest.
+        state.agent.as_mut().unwrap().install = Some(orbit_proto::InstallRecord {
+            id: uuid::Uuid::new_v4(),
+            version: "v11".into(),
+            previous: "v10".into(),
+            outcome: orbit_proto::InstallOutcome::Installed,
+            error: None,
+            error_code: None,
+            busy_reason: None,
+            at: at("2026-12-20T00:05:00Z"),
+        });
+        assert_ne!(content(&state), baseline);
     }
 }
