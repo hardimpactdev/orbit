@@ -341,6 +341,7 @@ fn vm_candidate(rt: &tokio::runtime::Runtime) -> super::ScreenCandidate {
         host: Some("studio".to_owned()),
         server_environment_id: Some("env-mac-vm-1".to_owned()),
         connection: Some(connection),
+        pending: None,
         current: false,
         kind: super::ScreenCandidateKind::Instance,
     }
@@ -719,6 +720,7 @@ fn rejected_and_connecting_instances_render_their_short_reasons(cx: &mut TestApp
         host: Some("studio".to_owned()),
         server_environment_id: Some(key.to_owned()),
         connection: None,
+        pending: None,
         current: false,
         kind: super::ScreenCandidateKind::Instance,
     };
@@ -732,13 +734,17 @@ fn rejected_and_connecting_instances_render_their_short_reasons(cx: &mut TestApp
                 super::vm_stream::VmEntry {
                     candidate: pending_candidate("env-off", "task-539"),
                     outcome: super::vm_stream::VmProbeOutcome::Rejected(
-                        conn_client::screen::ScreenProbeRejection::ScreenSharingOff,
+                        conn_client::screen::ScreenProbeRejection::ScreenSharingOff
+                            .label()
+                            .to_owned(),
                     ),
                 },
                 super::vm_stream::VmEntry {
                     candidate: pending_candidate("env-unauth", "task-540"),
                     outcome: super::vm_stream::VmProbeOutcome::Rejected(
-                        conn_client::screen::ScreenProbeRejection::NotAuthorized,
+                        conn_client::screen::ScreenProbeRejection::NotAuthorized
+                            .label()
+                            .to_owned(),
                     ),
                 },
             ];
@@ -758,4 +764,120 @@ fn rejected_and_connecting_instances_render_their_short_reasons(cx: &mut TestApp
         shown.iter().any(|l| l == "task-540 · Not authorized"),
         "{shown:?}"
     );
+}
+
+#[gpui_kit::test]
+fn pending_failure_replaces_connecting_and_connect_resumes_probe(cx: &mut TestAppContext) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    cx.executor().allow_parking();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime");
+
+    // Loopback screen status stub that answers /.well-known/t3/environment and /api/screen/status.
+    let status_url = rt.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let head = String::from_utf8_lossy(&buf[..n]);
+                    let body = if head.starts_with("GET /.well-known/t3/environment") {
+                        r#"{"environmentId":"env-581"}"#
+                    } else if head.starts_with("GET /api/screen/status") {
+                        r#"{"available":true,"enabled":true,"socketPresent":true,"protocolVersion":1}"#
+                    } else {
+                        "{}"
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        url::Url::parse(&format!("http://{addr}")).expect("url")
+    });
+
+    let (window, panel) = mount(cx);
+    apply(cx, &panel, state("ready", 1));
+    cx.update(|cx| panel.update(cx, |p, cx| p.set_visible(true, cx)));
+
+    let make = |connection: Option<conn_client::Connection>, pending: Option<&str>| {
+        super::ScreenCandidate {
+            key: "env-581".to_owned(),
+            label: "task-581".to_owned(),
+            host: Some("studio".to_owned()),
+            server_environment_id: Some("env-581".to_owned()),
+            connection,
+            pending: pending.map(str::to_owned),
+            current: false,
+            kind: super::ScreenCandidateKind::Instance,
+        }
+    };
+
+    // 1. Connecting while pairing/connecting with no pending failure.
+    cx.update(|cx| {
+        panel.update(cx, |p, cx| {
+            p.set_screen_candidates(vec![make(None, None)], cx);
+        });
+    });
+    cx.run_until_parked();
+    let shown = labels(cx, window);
+    assert!(
+        shown.iter().any(|l| l == "task-581 · Connecting…"),
+        "initial state should be Connecting…: {shown:?}"
+    );
+
+    // 2. Pending failure turns the row into Rejected with that reason.
+    cx.update(|cx| {
+        panel.update(cx, |p, cx| {
+            p.set_screen_candidates(vec![make(None, Some("Certificate mismatch"))], cx);
+        });
+    });
+    cx.run_until_parked();
+    let shown = labels(cx, window);
+    assert!(
+        shown.iter().any(|l| l == "task-581 · Certificate mismatch"),
+        "pending failure must replace Connecting…: {shown:?}"
+    );
+
+    // 3. A later successful connect moves it on to a normal probe and opens as a usable VM.
+    let (conn, _events) = conn_client::Connection::start(
+        conn_client::ServerConfig {
+            http_base_url: status_url,
+            credential: conn_client::Credential::Bearer("tok".to_owned()),
+        },
+        rt.handle(),
+    );
+    cx.update(|cx| {
+        panel.update(cx, |p, cx| {
+            p.set_screen_candidates(vec![make(Some(conn), None)], cx);
+        });
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        cx.run_until_parked();
+        let shown = labels(cx, window);
+        if shown.iter().any(|l| l == "Open task-581 screen") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "connected candidate must probe to usable row: {shown:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    rt.shutdown_background();
 }

@@ -37,8 +37,7 @@ use conn_client::device_hub::{normalize_avcc_to_4byte_lengths, parse_avcc_record
 use conn_client::screen::{
     KeyPhase, MAX_SCREEN_CLIPBOARD_BYTES, ScreenClientError, ScreenClientEvent,
     ScreenClientMessage, ScreenCommandSender, ScreenDisplayMode, ScreenProbeOutcome,
-    ScreenProbeRejection, ScreenServerMessage, ScreenStatusResponse, ScreenTag, ScreenTccStatus,
-    mods,
+    ScreenServerMessage, ScreenStatusResponse, ScreenTag, ScreenTccStatus, mods,
 };
 use conn_video::{SurfaceFrame, VideoToolboxDecoder};
 use gpui_kit::Keystroke;
@@ -172,6 +171,9 @@ pub struct ScreenCandidate {
     /// The environment's own authenticated connection, or `None` while the Instance is
     /// demanded by discovery and still pairing or connecting.
     pub connection: Option<Connection>,
+    /// Why an unconnected discovery Instance is not connecting yet (e.g. a pairing error,
+    /// certificate mismatch, or repeated reconnect failures).
+    pub pending: Option<String>,
     /// The connection of the thread that is open.
     pub current: bool,
     /// Host environment vs Orbit Instance.
@@ -180,11 +182,12 @@ pub struct ScreenCandidate {
 
 impl ScreenCandidate {
     /// Whether `other` names the same environment over the same connection (or both are still
-    /// connecting).
+    /// connecting with the same pending reason).
     pub(super) fn same_target(&self, other: &Self) -> bool {
         self.key == other.key
             && self.server_environment_id == other.server_environment_id
             && self.kind == other.kind
+            && self.pending == other.pending
             && match (&self.connection, &other.connection) {
                 (Some(a), Some(b)) => a.is_same_connection(b),
                 (None, None) => true,
@@ -200,8 +203,9 @@ pub(super) enum VmProbeOutcome {
     Usable(ScreenStatusResponse),
     /// Demanded by device screen discovery and still pairing or connecting.
     Connecting,
-    /// `GET /api/screen/status` failed or reported screen sharing off.
-    Rejected(ScreenProbeRejection),
+    /// `GET /api/screen/status` failed, reported screen sharing off, or the candidate could not
+    /// connect yet (carrying its short user-facing reason).
+    Rejected(String),
 }
 
 impl VmProbeOutcome {
@@ -211,11 +215,11 @@ impl VmProbeOutcome {
     }
 
     /// Short status reason shown on non-usable Instance rows.
-    pub(super) const fn reason_label(&self) -> Option<&'static str> {
+    pub(super) fn reason_label(&self) -> Option<&str> {
         match self {
             Self::Usable(_) => None,
             Self::Connecting => Some("Connecting…"),
-            Self::Rejected(rejection) => Some(rejection.label()),
+            Self::Rejected(reason) => Some(reason.as_str()),
         }
     }
 }
@@ -232,15 +236,18 @@ pub(super) struct VmEntry {
 /// primary server are omitted so they do not clutter the list.
 pub(super) async fn probe_candidates(candidates: Vec<ScreenCandidate>) -> Vec<VmEntry> {
     let probes = candidates.into_iter().map(|candidate| async move {
-        let outcome = match candidate.connection.as_ref() {
-            None => VmProbeOutcome::Connecting,
-            Some(connection) => {
+        let outcome = match (candidate.connection.as_ref(), candidate.pending.as_ref()) {
+            (None, Some(reason)) => VmProbeOutcome::Rejected(reason.clone()),
+            (None, None) => VmProbeOutcome::Connecting,
+            (Some(connection), _) => {
                 match connection
                     .probe_screen_status(candidate.server_environment_id.clone())
                     .await
                 {
                     ScreenProbeOutcome::Usable(status) => VmProbeOutcome::Usable(status),
-                    ScreenProbeOutcome::Rejected(rejection) => VmProbeOutcome::Rejected(rejection),
+                    ScreenProbeOutcome::Rejected(rejection) => {
+                        VmProbeOutcome::Rejected(rejection.label().to_owned())
+                    }
                 }
             }
         };
@@ -1143,6 +1150,7 @@ mod tests {
             host: None,
             server_environment_id: None,
             connection: Some(connection.clone()),
+            pending: None,
             current: false,
             kind: ScreenCandidateKind::Host,
         };
@@ -1418,6 +1426,7 @@ mod tests {
                 host: Some("studio".to_owned()),
                 server_environment_id: Some(key.to_owned()),
                 connection,
+                pending: None,
                 current: false,
                 kind,
             }
@@ -1491,6 +1500,15 @@ mod tests {
                     ScreenCandidateKind::Instance,
                     None,
                 ),
+                ScreenCandidate {
+                    pending: Some("Certificate mismatch".to_owned()),
+                    ..make_candidate(
+                        "env-cert-mismatch",
+                        "mac-cert-mismatch",
+                        ScreenCandidateKind::Instance,
+                        None,
+                    )
+                },
             ])
             .await
         });
@@ -1527,6 +1545,18 @@ mod tests {
         assert_eq!(
             by_key.get("env-connecting").and_then(|o| o.reason_label()),
             Some("Connecting…")
+        );
+        assert_eq!(
+            by_key.get("env-cert-mismatch"),
+            Some(&&VmProbeOutcome::Rejected(
+                "Certificate mismatch".to_owned()
+            ))
+        );
+        assert_eq!(
+            by_key
+                .get("env-cert-mismatch")
+                .and_then(|o| o.reason_label()),
+            Some("Certificate mismatch")
         );
         assert_eq!(
             entries.first().map(|e| e.candidate.key.as_str()),
