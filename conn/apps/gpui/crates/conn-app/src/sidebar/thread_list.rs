@@ -15,7 +15,7 @@
 //! - Every row is a tab stop; the arrow keys move between rows (`tree.rs`, `attachSidebarTree`).
 
 use std::collections::{HashMap, HashSet};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use conn_desktop::orbit::{OrbitWorkspace, workspace_matches_project};
 use conn_state::sidebar_drag::{
@@ -34,9 +34,9 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Context, Entity, InteractiveElement as _, IntoElement as _, MouseButton, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, WindowControlArea, canvas,
-    div, px,
+    Animation, AnimationExt as _, Context, Entity, InteractiveElement as _, IntoElement as _,
+    MouseButton, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Transformation, Window, WindowControlArea, canvas, div, percentage, px,
 };
 
 use crate::a11y::ConnA11yExt as _;
@@ -77,10 +77,8 @@ pub(crate) const SIDEBAR_LAST_LINE_BOTTOM_INSET_PX: f32 =
 const SEARCH_RADIUS_PX: f32 = 6.0;
 /// `size-7` (`28px`) for `SidebarHeaderIconButton` and `SidebarTrigger`.
 const HEADER_ICON_BTN_PX: f32 = 28.0;
-/// `gap-1` (`4px`) between the download button and Settings at the right of the sidebar header.
+/// `gap-1` (`4px`) between the refresh button and Settings at the right of the sidebar header.
 const HEADER_TRAILING_GAP_PX: f32 = 4.0;
-/// The turning arc that replaces the download glyph while the new version opens.
-const UPDATE_SPINNER_PX: f32 = 13.0;
 /// A button inside the top row's rounded group, sized like the browser's nav buttons.
 const HEADER_GROUP_BTN_PX: f32 = 24.0;
 /// Inner padding of the top row's rounded button group (`TOOLBAR_INNER_PADDING_PX`).
@@ -244,7 +242,7 @@ pub(crate) fn render_thread_sidebar(
 
     // 44px transparent header above the inset thread card: Hide sidebar aligned left at `x = 90px`
     // right after traffic-light clearance, Settings aligned right with `10px` right padding.
-    // The solid download button sits `4px` left of Settings only while a verified update waits.
+    // The unboxed refresh button sits `4px` left of Settings only while a verified update waits.
     let update_btn = update.map(|update| render_update_button(update, tokens, cx));
     let sidebar_header = div()
         .flex()
@@ -930,17 +928,18 @@ pub(crate) fn render_thread_sidebar(
         .child(card)
 }
 
-/// The solid `28px` download button left of Settings: blue while the update waits, the same
-/// circular turning arc in its place while the new version opens, and destructive red with the
-/// download glyph again when the new version did not start, so a click retries.
+/// The unboxed `28px` refresh button left of Settings, sized and hovered like the gear: a quiet
+/// blue refresh glyph while the update waits, the same glyph turning in place while the new
+/// version opens, and a static destructive red one when the new version did not start, so a
+/// click retries.
 fn render_update_button(
     update: SidebarUpdate<'_>,
     tokens: &Tokens,
     cx: &mut Context<'_, ConnApp>,
 ) -> gpui_kit::AnyElement {
     use crate::app::HandoverUiState;
-    // `(fill, spinner, ax_label, tooltip)`.
-    let (fill, spinner, ax_label, tooltip) = match update.state {
+    // `(tint, spinner, ax_label, tooltip)`.
+    let (tint, spinner, ax_label, tooltip) = match update.state {
         HandoverUiState::Idle => (
             tokens.info,
             false,
@@ -966,13 +965,18 @@ fn render_update_button(
             "The new version did not start. Click to try again".to_owned(),
         ),
     };
-    let bg = hsla(fill);
-    let hover_bg = hsla_alpha(fill, 0.85);
-    let glyph = gpui_kit::white();
+    let hover_bg = hsla(tokens.sidebar_row_hover);
+    let refresh = icons::concept("superhero/refresh.svg", icons::CHROME_ICON_PX, hsla(tint));
     let content = if spinner {
-        crate::chat::spinner::TurningArc::new(UPDATE_SPINNER_PX, glyph).into_any_element()
+        refresh
+            .with_animation(
+                "sidebar-update-spin",
+                Animation::new(Duration::from_secs(1)).repeat(),
+                |icon, delta| icon.with_transformation(Transformation::rotate(percentage(delta))),
+            )
+            .into_any_element()
     } else {
-        icons::chrome(IconName::Download, glyph).into_any_element()
+        refresh.into_any_element()
     };
 
     div()
@@ -985,7 +989,6 @@ fn render_update_button(
         .size(px(HEADER_ICON_BTN_PX))
         .flex_shrink_0()
         .rounded(px(ROW_RADIUS_PX))
-        .bg(bg)
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
