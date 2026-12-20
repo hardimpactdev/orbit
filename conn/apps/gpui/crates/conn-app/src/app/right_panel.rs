@@ -469,7 +469,7 @@ impl ConnApp {
         let tab = if self.thread_has_project(&owner.thread) || !self.tab_needs_project(&tab) {
             tab
         } else {
-            RightPanelTab::Tasks
+            RightPanelTab::Browser
         };
         // A named tab is one of this thread's desktop tabs: it shows when the thread does,
         // not the tab the thread showed last.
@@ -908,12 +908,13 @@ impl ConnApp {
         !self.is_scratch_project(project_id, root)
     }
 
-    /// `tab`, normalized (`Addon("tasks-addon")` → Tasks, `Addon("pull-request-addon")` →
-    /// Pull requests), or Tasks when the shown thread has no project and `tab` is an add-on that needs one.
+    /// `tab`, normalized (the retired `Addon("tasks-addon")` → Mission Control,
+    /// `Addon("pull-request-addon")` → Pull requests), or Browser when the shown thread has no
+    /// project and `tab` is an add-on that needs one.
     pub(super) fn tab_for_shown_thread(&self, tab: RightPanelTab) -> RightPanelTab {
         let tab = match tab {
-            RightPanelTab::Addon(id) if id == crate::panels::addons::TASKS_ADDON_ID => {
-                RightPanelTab::Tasks
+            RightPanelTab::Addon(id) if id == conn_state::RETIRED_TASKS_ADDON_ID => {
+                RightPanelTab::Addon(crate::panels::addons::MISSION_CONTROL_ADDON_ID.to_owned())
             }
             RightPanelTab::Addon(id) if id == crate::panels::addons::PULL_REQUEST_ADDON_ID => {
                 RightPanelTab::PullRequests
@@ -923,7 +924,7 @@ impl ConnApp {
         if self.shown_thread_has_project() || !self.tab_needs_project(&tab) {
             tab
         } else {
-            RightPanelTab::Tasks
+            RightPanelTab::Browser
         }
     }
 
@@ -1069,8 +1070,8 @@ impl ConnApp {
         self.sidebar.remember_widths(sidebar, panel);
     }
 
-    /// Surfaces the add menu enables, by Conn's rules (`SURFACE_DISABLED_REASONS`): Browser and
-    /// Tasks are always available; thread-scoped native surfaces (including Pull request, which
+    /// Surfaces the add menu enables, by Conn's rules (`SURFACE_DISABLED_REASONS`): Browser is
+    /// always available; thread-scoped native surfaces (including Pull request, which
     /// renders Conn's link/empty state when no PR is attached yet) need a thread. A thread without
     /// a project has them all, Files too: it browses the thread's folder. Add-ons honor their
     /// manifest's `needsProject` flag (so `linked-items-addon`, `api-addon`, and `mcp-addon` with
@@ -1084,7 +1085,7 @@ impl ConnApp {
             .filter(crate::panels::is_tab_enabled)
             .filter(|tab| !crate::panels::tab_hidden_by_profile(tab, &self.panel_addons))
             .filter(|tab| match tab {
-                RightPanelTab::Browser | RightPanelTab::Tasks => true,
+                RightPanelTab::Browser => true,
                 _ => thread,
             })
             .collect();
@@ -1182,6 +1183,8 @@ pub(crate) fn resolve_menu_shortcut_tab(
         Some(crate::panels::mcp_client_addon(addons))
     } else if key.eq_ignore_ascii_case("l") {
         Some(crate::panels::linked_items_addon(addons))
+    } else if key.eq_ignore_ascii_case("k") {
+        Some(crate::panels::mission_control_addon(addons))
     } else {
         None
     };

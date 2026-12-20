@@ -77,8 +77,6 @@ pub(crate) fn panel_tab_label<'a>(tab: &'a RightPanelTab, addons: &'a [PanelAddo
         RightPanelTab::Terminal => "Terminal",
         RightPanelTab::Browser => "Browser",
         RightPanelTab::Database => "Database",
-        // Mission Control: Work (`tasks-addon`) and the native Fleet view.
-        RightPanelTab::Tasks => "Mission Control",
         RightPanelTab::PullRequests => "Pull requests",
         RightPanelTab::Device => "Device",
         RightPanelTab::File => "File",
@@ -139,7 +137,7 @@ fn surface_icon(asset: &'static str, color: Hsla) -> gpui_kit::AnyElement {
 }
 
 /// Icon asset for a right-panel tab: superheroicons 16/solid through Conn's manifest
-/// (`Globe` browser (globe with grid), `Database`, `ListTodo` checklist, `TerminalSquare`,
+/// (`Globe` browser (globe with grid), `Database`, `TerminalSquare`,
 /// `Files`, `FileDiff`, pull request, `Smartphone`); an add-on uses its manifest icon.
 #[must_use]
 pub(crate) fn panel_tab_icon_path(tab: &RightPanelTab, addons: &[PanelAddon]) -> &'static str {
@@ -149,7 +147,6 @@ pub(crate) fn panel_tab_icon_path(tab: &RightPanelTab, addons: &[PanelAddon]) ->
         RightPanelTab::Terminal => "superhero/terminal-window.svg",
         RightPanelTab::Browser => "superhero/globe.svg",
         RightPanelTab::Database => "superhero/database.svg",
-        RightPanelTab::Tasks => "superhero/checklist.svg",
         RightPanelTab::PullRequests => "superhero/pull-request.svg",
         RightPanelTab::Device => "superhero/phone.svg",
         RightPanelTab::File => "superhero/file.svg",
@@ -246,17 +243,15 @@ pub(crate) fn panel_menu_items(
         })
         .collect();
 
-    // Installed add-ons follow as catalog rows, each once. The API, MCP and Linked items add-ons
-    // keep their `R`, `I` and `L` shortcuts (`RightPanelTab::menu_shortcut`).
+    // Installed add-ons follow as catalog rows, each once. The API, MCP, Linked items and Mission
+    // Control add-ons keep their `R`, `I`, `L` and `K` shortcuts (`RightPanelTab::menu_shortcut`).
     for addon in addons {
         if addon.is_hidden() || (!has_project && addon.manifest.needs_project) {
             continue;
         }
-        // `RightPanelTab::Tasks` (`K`) and `RightPanelTab::PullRequests` (`P`) already own their
-        // canonical menu slots and mount `tasks-addon` / `pull-request-addon`.
-        if addon.manifest.id == super::addons::TASKS_ADDON_ID
-            || addon.manifest.id == super::addons::PULL_REQUEST_ADDON_ID
-        {
+        // `RightPanelTab::PullRequests` (`P`) already owns its canonical menu slot and mounts
+        // `pull-request-addon`.
+        if addon.manifest.id == super::addons::PULL_REQUEST_ADDON_ID {
             continue;
         }
         let tab = RightPanelTab::Addon(addon.manifest.id.clone());
@@ -1284,7 +1279,6 @@ mod tests {
             vec![
                 ("Browser", "B"),
                 ("Database", "Q"),
-                ("Mission Control", "K"),
                 ("Terminal", "T"),
                 ("Files", "F"),
                 ("Diff", "D"),
@@ -1305,6 +1299,7 @@ mod tests {
             ("api-addon", "R"),
             ("mcp-addon", "I"),
             ("linked-items-addon", "L"),
+            ("orbit", "K"),
         ] {
             assert_eq!(RightPanelTab::Addon(id.to_owned()).menu_shortcut(), key);
             assert_eq!(RightPanelTab::from_menu_shortcut(key), None);
@@ -1314,25 +1309,26 @@ mod tests {
     #[test]
     fn catalog_shortcuts_resolve_only_to_installed_offered_addons() {
         let resolve = crate::app::resolve_menu_shortcut_tab;
-        // Not installed: `R`, `I` and `L` open nothing, and no menu row appears.
-        for key in ["r", "R", "i", "I", "l", "L"] {
+        // Not installed: `R`, `I`, `L` and `K` open nothing, and no menu row appears.
+        for key in ["r", "R", "i", "I", "l", "L", "k", "K"] {
             assert_eq!(resolve(key, &[]), None, "{key} with no add-on installed");
         }
         let empty = panel_menu_items(&RightPanelTab::MENU_ORDER, &[], true);
         assert!(empty.iter().all(|row| row.tab.addon_id().is_none()));
         // Built-ins still resolve, Pull requests on `P` among them.
         assert_eq!(resolve("p", &[]), Some(RightPanelTab::PullRequests));
-        assert_eq!(resolve("K", &[]), Some(RightPanelTab::Tasks));
 
         let installed = vec![
             sample_addon("api-addon", "API", Some("webhook"), false),
             sample_addon("mcp-addon", "MCP Client", Some("mcp"), false),
             sample_addon("linked-items-addon", "Linked items", Some("link"), false),
+            sample_addon("orbit", "Mission Control", Some("orbit"), false),
         ];
         for (key, id) in [
             ("r", "api-addon"),
             ("I", "mcp-addon"),
             ("l", "linked-items-addon"),
+            ("k", "orbit"),
         ] {
             assert_eq!(
                 resolve(key, &installed),
@@ -1360,9 +1356,10 @@ mod tests {
                 ("api-addon", "R", true),
                 ("mcp-addon", "I", false),
                 ("linked-items-addon", "L", false),
+                ("orbit", "K", false),
             ]
         );
-        assert_eq!(rows.len(), RightPanelTab::MENU_ORDER.len() + 3);
+        assert_eq!(rows.len(), RightPanelTab::MENU_ORDER.len() + 4);
 
         // An add-on the profile hides: no row and no shortcut.
         let mut hidden = installed;
@@ -1377,7 +1374,7 @@ mod tests {
 
     #[test]
     fn menu_and_launcher_share_one_item_list() {
-        let items = panel_menu_items(&[RightPanelTab::Browser, RightPanelTab::Tasks], &[], true);
+        let items = panel_menu_items(&[RightPanelTab::Browser, RightPanelTab::Diff], &[], true);
         let order: Vec<RightPanelTab> = items.iter().map(|item| item.tab.clone()).collect();
         let expected: Vec<RightPanelTab> = RightPanelTab::MENU_ORDER
             .into_iter()
@@ -1389,7 +1386,7 @@ mod tests {
             .filter(|item| item.available)
             .map(|item| item.label.as_str())
             .collect();
-        assert_eq!(available, ["Browser", "Mission Control"]);
+        assert_eq!(available, ["Browser", "Diff"]);
         let pull_requests = items
             .iter()
             .find(|item| item.tab == RightPanelTab::PullRequests)

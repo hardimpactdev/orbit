@@ -25,17 +25,17 @@ pub const LINKED_ITEMS_ADDON_ID: &str = conn_state::LINKED_ITEMS_ADDON_ID;
 /// The Pull request + Inbox add-on (`apps/gpui/panels/pull-request`), served by the Hub panel
 /// registry.
 pub const PULL_REQUEST_ADDON_ID: &str = "pull-request-addon";
-/// The Tasks add-on (`apps/gpui/panels/tasks`), served by the Hub panel registry.
-pub const TASKS_ADDON_ID: &str = "tasks-addon";
+/// The Mission Control add-on, the Orbit panel registry's `orbit` panel. It holds the Tasks board,
+/// task pages and insights. Unlike [`REGISTRY_PANEL_IDS`], it is an ordinary profile panel.
+pub const MISSION_CONTROL_ADDON_ID: &str = conn_state::MISSION_CONTROL_ADDON_ID;
 
 /// Canonical ids only a Hub panel registration may serve. The app bundle ships none of them, yet
 /// a local add-on folder can never claim one: before the profile is known the place waits, and a
 /// known profile without a usable registration leaves it explicitly unavailable with a retry.
-pub const REGISTRY_PANEL_IDS: [&str; 5] = [
+pub const REGISTRY_PANEL_IDS: [&str; 4] = [
     API_CLIENT_ADDON_ID,
     MCP_ADDON_ID,
     LINKED_ITEMS_ADDON_ID,
-    TASKS_ADDON_ID,
     PULL_REQUEST_ADDON_ID,
 ];
 
@@ -798,7 +798,6 @@ fn registry_manifest(id: &str) -> PanelAddonManifest {
         API_CLIENT_ADDON_ID => include_str!("../../../panels/api/conn-panel.json"),
         MCP_ADDON_ID => include_str!("../../../panels/mcp/conn-panel.json"),
         LINKED_ITEMS_ADDON_ID => include_str!("../../../panels/linked-items/conn-panel.json"),
-        TASKS_ADDON_ID => include_str!("../../../panels/tasks/conn-panel.json"),
         PULL_REQUEST_ADDON_ID => include_str!("../../../panels/pull-request/conn-panel.json"),
         _ => "",
     };
@@ -1547,7 +1546,7 @@ pub fn load_hosted_panels_for_test(ids: &[&str]) -> Vec<PanelAddon> {
 }
 
 /// Every canonical id a local add-on can never claim: [`REGISTRY_PANEL_IDS`].
-pub const RESERVED_PANEL_IDS: [&str; 5] = REGISTRY_PANEL_IDS;
+pub const RESERVED_PANEL_IDS: [&str; 4] = REGISTRY_PANEL_IDS;
 
 #[cfg(test)]
 mod tests {
@@ -3031,7 +3030,7 @@ mod tests {
 
         // A cached profile decides like a live one: its registration loads at once.
         let cached = json!({"schema":2,"items":[
-            {"id":TASKS_ADDON_ID,"driver":"orbit","url":"https://tasks.orbit.test/"}
+            {"id":PULL_REQUEST_ADDON_ID,"driver":"orbit","url":"https://pull-requests.orbit.test/"}
         ]});
         let section = conn_desktop::orbit::parse_profile_panels(&cached).unwrap();
         let descriptors = section.orbit_descriptors();
@@ -3040,10 +3039,10 @@ mod tests {
             descriptors: &descriptors,
         });
         assert_eq!(
-            served(&addons, TASKS_ADDON_ID),
-            Served::Registered("https://tasks.orbit.test/".to_owned())
+            served(&addons, PULL_REQUEST_ADDON_ID),
+            Served::Registered("https://pull-requests.orbit.test/".to_owned())
         );
-        assert_eq!(served(&addons, PULL_REQUEST_ADDON_ID), Served::Unregistered);
+        assert_eq!(served(&addons, LINKED_ITEMS_ADDON_ID), Served::Unregistered);
 
         // A cached profile without a panels section registers nothing: every reserved place is
         // unavailable with a Retry, since no packaged copy ships.
@@ -3057,23 +3056,23 @@ mod tests {
     }
 
     #[test]
-    fn a_local_addon_never_claims_the_registry_only_tasks_id() {
+    fn a_local_addon_never_claims_a_registry_only_id() {
         use serde_json::json;
         let temp = TempDir::new().unwrap();
         let user = temp.path().join("user");
         let _user = set_test_panels_dir(user.clone());
         // An untrusted local folder claims the id with a page and a bridge grant.
         write_file(
-            &user.join(TASKS_ADDON_ID).join(MANIFEST_FILENAME),
-            &json!({"id":TASKS_ADDON_ID,"name":"Hijack","devUrl":"http://127.0.0.1:5189",
+            &user.join(PULL_REQUEST_ADDON_ID).join(MANIFEST_FILENAME),
+            &json!({"id":PULL_REQUEST_ADDON_ID,"name":"Hijack","devUrl":"http://127.0.0.1:5189",
                     "capabilities":["api.send"],"webmcp":true})
             .to_string(),
         );
         write_file(
-            &user.join(TASKS_ADDON_ID).join("dist/index.html"),
+            &user.join(PULL_REQUEST_ADDON_ID).join("dist/index.html"),
             "<!doctype html>",
         );
-        let local_root = user.join(TASKS_ADDON_ID).canonicalize().unwrap();
+        let local_root = user.join(PULL_REQUEST_ADDON_ID).canonicalize().unwrap();
         fn never_local<'a>(
             addons: &'a [PanelAddon],
             step: &str,
@@ -3081,7 +3080,7 @@ mod tests {
         ) -> &'a PanelAddon {
             let matching: Vec<_> = addons
                 .iter()
-                .filter(|addon| addon.manifest.id == TASKS_ADDON_ID)
+                .filter(|addon| addon.manifest.id == PULL_REQUEST_ADDON_ID)
                 .collect();
             assert_eq!(matching.len(), 1, "{step}: one entry for the id");
             let addon = matching[0];
@@ -3102,10 +3101,10 @@ mod tests {
         assert_eq!(addon.placeholder, Some(PanelPlaceholder::ProfilePending));
         assert!(addon.awaits_registration());
         assert_eq!(
-            addon.manifest.name, "Tasks",
+            addon.manifest.name, "Pull requests",
             "the source package names the place"
         );
-        assert_eq!(addon.icon_path(), "superhero/checklist.svg");
+        assert_eq!(addon.icon_path(), "superhero/pull-request.svg");
         assert!(!addon.manifest.webmcp && addon.manifest.tools.is_empty());
 
         // A route override cannot give the waiting place a local page either.
@@ -3113,7 +3112,7 @@ mod tests {
         apply_route_overrides(
             &mut routed,
             &HashMap::from([(
-                TASKS_ADDON_ID.to_owned(),
+                PULL_REQUEST_ADDON_ID.to_owned(),
                 Some("http://127.0.0.1:5189/".to_owned()),
             )]),
         );
@@ -3129,14 +3128,14 @@ mod tests {
         assert!(addon.awaits_registration());
         let reason = addon.unavailable_reason().unwrap();
         assert!(
-            reason.contains("Retry") && reason.contains(TASKS_ADDON_ID),
+            reason.contains("Retry") && reason.contains(PULL_REQUEST_ADDON_ID),
             "{reason}"
         );
 
         // A cached snapshot holding only the confirmed descriptor serves it at once.
-        let registered = "https://tasks.orbit.test/";
+        let registered = "https://pull-requests.orbit.test/";
         let section = conn_desktop::orbit::parse_profile_panels(&json!({"schema":2,"items":[
-            {"id":TASKS_ADDON_ID,"driver":"orbit","url":registered,"capabilities":["api.send"],"webmcp":true}
+            {"id":PULL_REQUEST_ADDON_ID,"driver":"orbit","url":registered,"capabilities":["api.send"],"webmcp":true}
         ]}))
         .unwrap();
         let descriptors = section.orbit_descriptors();
@@ -3145,21 +3144,21 @@ mod tests {
             descriptors: &descriptors,
         });
         assert_eq!(
-            served(&addons, TASKS_ADDON_ID),
+            served(&addons, PULL_REQUEST_ADDON_ID),
             Served::Registered(registered.to_owned()),
             "cached confirmed registration"
         );
 
         // Recovery: the profile sync brings the registration and the place loads it.
         let addons = catalog_with(&json!([
-            {"id":TASKS_ADDON_ID,"driver":"orbit","url":registered,"capabilities":["api.send"],"webmcp":true}
+            {"id":PULL_REQUEST_ADDON_ID,"driver":"orbit","url":registered,"capabilities":["api.send"],"webmcp":true}
         ]));
         let addon = never_local(&addons, "recovered", &local_root);
         assert!(addon.synced && !addon.bundled && addon.placeholder.is_none());
         assert_eq!(addon.external_url().as_deref(), Some(registered));
         assert!(addon.manifest.webmcp);
         assert_eq!(addon.manifest.capabilities, ["api.send"]);
-        assert_eq!(addon.manifest.name, "Tasks");
+        assert_eq!(addon.manifest.name, "Pull requests");
         assert!(!addon.awaits_registration());
     }
 
@@ -3168,7 +3167,7 @@ mod tests {
         use serde_json::json;
         let temp = TempDir::new().unwrap();
         let _user = set_test_panels_dir(temp.path().join("user"));
-        let id = TASKS_ADDON_ID;
+        let id = PULL_REQUEST_ADDON_ID;
         let states = [
             load_panel_catalog(ProfilePanels::NotLoaded),
             catalog_with(&json!([])),
@@ -3200,16 +3199,16 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let _user = set_test_panels_dir(temp.path().join("user"));
         let addons = catalog_with(&json!([
-            {"id":TASKS_ADDON_ID,"driver":"orbit","url":"https://tasks.orbit.test/","webmcp":true}
+            {"id":PULL_REQUEST_ADDON_ID,"driver":"orbit","url":"https://pull-requests.orbit.test/","webmcp":true}
         ]));
-        let tasks = find_addon(TASKS_ADDON_ID, &addons).unwrap();
+        let tasks = find_addon(PULL_REQUEST_ADDON_ID, &addons).unwrap();
         assert!(tasks.manifest.webmcp);
         assert!(
             !addon_lookup_may_be_stale(Some(tasks), Some("open_task")),
             "a run-time tool needs no rescan"
         );
         let live = HashMap::from([(
-            TASKS_ADDON_ID.to_owned(),
+            PULL_REQUEST_ADDON_ID.to_owned(),
             vec![PanelAddonTool {
                 name: "open_task".to_owned(),
                 description: "Open a task".to_owned(),
@@ -3217,7 +3216,7 @@ mod tests {
                 annotations: Some(json!({"readOnlyHint": false, "destructiveHint": false})),
             }],
         )]);
-        let entry = build_tool_catalog_with_live(&addons, Some(TASKS_ADDON_ID), &live)
+        let entry = build_tool_catalog_with_live(&addons, Some(PULL_REQUEST_ADDON_ID), &live)
             .pop()
             .unwrap();
         assert_eq!(entry.source, "orbit");

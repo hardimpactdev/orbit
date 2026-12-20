@@ -1686,23 +1686,23 @@ mod tests {
         );
         assert_eq!(web(&instance(None), &p)["serve"], "php");
         // A static panel's `.env` and sources stay outside its served `dist/`.
-        let p = project(Some("conn/apps/gpui/panels/tasks/dist"), "monorepo");
+        let p = project(Some("conn/apps/gpui/panels/pull-request/dist"), "monorepo");
         // Every plan that carries `web` (create, deploy, transfer import) serves it statically.
         assert_eq!(
             web(&instance(None), &p),
             json!({
-                "root": "/srv/workspace/conn/apps/gpui/panels/tasks/dist",
-                "application": "/srv/workspace/conn/apps/gpui/panels/tasks",
+                "root": "/srv/workspace/conn/apps/gpui/panels/pull-request/dist",
+                "application": "/srv/workspace/conn/apps/gpui/panels/pull-request",
                 "serve": "static",
             })
         );
         assert_eq!(
             application(&instance(None), &p),
-            "/srv/workspace/conn/apps/gpui/panels/tasks"
+            "/srv/workspace/conn/apps/gpui/panels/pull-request"
         );
         assert_eq!(
             web_root(&instance(None), &p).as_deref(),
-            Some("/srv/workspace/conn/apps/gpui/panels/tasks/dist")
+            Some("/srv/workspace/conn/apps/gpui/panels/pull-request/dist")
         );
         let p = project(Some("."), "laravel-package");
         assert_eq!(application(&instance(None), &p), "/srv/workspace");

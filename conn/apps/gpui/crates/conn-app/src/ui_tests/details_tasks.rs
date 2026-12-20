@@ -221,7 +221,9 @@ async fn open_older_task(cx: &mut TestAppContext, db: Option<&std::path::Path>) 
         assert!(app.layout().right_panel_open);
         assert_eq!(
             app.layout().right_panel_tab,
-            conn_state::RightPanelTab::Tasks
+            conn_state::RightPanelTab::Addon(
+                crate::panels::addons::MISSION_CONTROL_ADDON_ID.to_owned()
+            )
         );
         assert_eq!(
             app.right_panel_for_test()

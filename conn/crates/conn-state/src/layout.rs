@@ -22,6 +22,12 @@ pub const API_ADDON_ID: &str = "api-addon";
 pub const MCP_ADDON_ID: &str = "mcp-addon";
 /// Catalog id of the Linked items add-on (formerly the built-in `"linked-items"` surface).
 pub const LINKED_ITEMS_ADDON_ID: &str = "linked-items-addon";
+/// Catalog id of the Mission Control add-on (the Orbit panel registry's `"orbit"` panel). It
+/// holds the Tasks board, task pages and insights and keeps their `K` shortcut.
+pub const MISSION_CONTROL_ADDON_ID: &str = "orbit";
+/// Id of the retired Tasks add-on. Saved `"tasks"` and `"addon:tasks-addon"` tabs decode to it
+/// so older layouts still load; the desktop drops such tabs when it restores them.
+pub const RETIRED_TASKS_ADDON_ID: &str = "tasks-addon";
 
 /// Top-level right-panel surfaces matching Conn desktop (`RightPanelTabs.tsx`, `rightPanelStore.ts`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -31,7 +37,6 @@ pub enum RightPanelTab {
     Terminal,
     Browser,
     Database,
-    Tasks,
     /// Unified Orbit Hub-backed pull requests surface (inbox overview + detail view).
     PullRequests,
     Device,
@@ -65,7 +70,6 @@ impl RightPanelTab {
             Self::Terminal => Cow::Borrowed("terminal"),
             Self::Browser => Cow::Borrowed("browser"),
             Self::Database => Cow::Borrowed("database"),
-            Self::Tasks => Cow::Borrowed("tasks"),
             Self::PullRequests => Cow::Borrowed("pull-requests"),
             Self::Device => Cow::Borrowed("device"),
             Self::File => Cow::Borrowed("file"),
@@ -76,7 +80,9 @@ impl RightPanelTab {
     /// Parses the wire/storage representation produced by [`Self::as_serialized_str`].
     ///
     /// The retired built-in strings `"api"`, `"mcp"` and `"linked-items"` decode straight into
-    /// their catalog add-ons, so a saved session restores one canonical identity.
+    /// their catalog add-ons, so a saved session restores one canonical identity. The retired
+    /// `"tasks"` surface decodes as the retired Tasks add-on ([`RETIRED_TASKS_ADDON_ID`]), which
+    /// clients drop on restore.
     #[must_use]
     pub fn from_serialized_str(raw: &str) -> Option<Self> {
         match raw {
@@ -87,7 +93,7 @@ impl RightPanelTab {
             "api" => Some(Self::Addon(API_ADDON_ID.to_owned())),
             "database" => Some(Self::Database),
             "mcp" => Some(Self::Addon(MCP_ADDON_ID.to_owned())),
-            "tasks" => Some(Self::Tasks),
+            "tasks" => Some(Self::Addon(RETIRED_TASKS_ADDON_ID.to_owned())),
             // Legacy `"pull-request"` sessions and tabs migrate directly into the unified tab.
             "pull-request" | "pull-requests" => Some(Self::PullRequests),
             "linked-items" => Some(Self::Addon(LINKED_ITEMS_ADDON_ID.to_owned())),
@@ -171,12 +177,12 @@ impl RightPanelTab {
     /// every thread, with or without a project: Files browses the folder the agent runs in, and
     /// a No project thread has one too (Nick, 2026-12-03). Only an add-on can ask for a project.
     ///
-    /// Only real built-ins are listed. The API, MCP and Linked items surfaces are catalog
-    /// add-ons; they keep their `R`, `I` and `L` shortcuts through [`Self::menu_shortcut`].
-    pub const MENU_ORDER: [Self; 8] = [
+    /// Only real built-ins are listed. The API, MCP, Linked items and Mission Control surfaces
+    /// are catalog add-ons; they keep their `R`, `I`, `L` and `K` shortcuts through
+    /// [`Self::menu_shortcut`].
+    pub const MENU_ORDER: [Self; 7] = [
         Self::Browser,
         Self::Database,
-        Self::Tasks,
         Self::Terminal,
         Self::Files,
         Self::Diff,
@@ -190,7 +196,6 @@ impl RightPanelTab {
         match self {
             Self::Browser => "B",
             Self::Database => "Q",
-            Self::Tasks => "K",
             Self::Terminal => "T",
             Self::Files => "F",
             Self::Diff => "D",
@@ -200,6 +205,7 @@ impl RightPanelTab {
                 API_ADDON_ID => "R",
                 MCP_ADDON_ID => "I",
                 LINKED_ITEMS_ADDON_ID => "L",
+                MISSION_CONTROL_ADDON_ID => "K",
                 _ => "",
             },
             Self::File => "",
@@ -207,7 +213,7 @@ impl RightPanelTab {
     }
 
     /// The built-in surface whose menu shortcut is `key` (case-insensitive). Add-on shortcuts
-    /// (`R`, `I`, `L`) resolve against the installed catalog, not here.
+    /// (`R`, `I`, `L`, `K`) resolve against the installed catalog, not here.
     #[must_use]
     pub fn from_menu_shortcut(key: &str) -> Option<Self> {
         Self::MENU_ORDER
@@ -383,7 +389,7 @@ mod surface_tests {
         let surface = PanelSurface::File("docs/status.md".into());
         assert_eq!(surface.kind(), RightPanelTab::File);
         assert_eq!(surface.file_path(), Some("docs/status.md"));
-        assert_eq!(PanelSurface::Kind(RightPanelTab::Tasks).file_path(), None);
+        assert_eq!(PanelSurface::Kind(RightPanelTab::Diff).file_path(), None);
     }
 
     #[test]
@@ -417,7 +423,6 @@ mod surface_tests {
             (RightPanelTab::Terminal, "\"terminal\""),
             (RightPanelTab::Browser, "\"browser\""),
             (RightPanelTab::Database, "\"database\""),
-            (RightPanelTab::Tasks, "\"tasks\""),
             (RightPanelTab::PullRequests, "\"pull-requests\""),
             (RightPanelTab::Device, "\"device\""),
             (RightPanelTab::File, "\"file\""),
@@ -481,8 +486,23 @@ mod surface_tests {
     }
 
     #[test]
+    fn retired_tasks_surface_decodes_as_the_retired_tasks_addon() {
+        let retired = RightPanelTab::Addon(RETIRED_TASKS_ADDON_ID.to_owned());
+        for raw in ["\"tasks\"", "\"addon:tasks-addon\""] {
+            let decoded: RightPanelTab = serde_json::from_str(raw).expect("decode retired tab");
+            assert_eq!(decoded, retired, "retired `{raw}`");
+        }
+        assert_eq!(retired.menu_shortcut(), "");
+        assert!(!RightPanelTab::MENU_ORDER.contains(&retired));
+        // `K` now belongs to the Mission Control add-on, which resolves against the catalog.
+        let mission_control = RightPanelTab::Addon(MISSION_CONTROL_ADDON_ID.to_owned());
+        assert_eq!(mission_control.menu_shortcut(), "K");
+        assert_eq!(RightPanelTab::from_menu_shortcut("k"), None);
+    }
+
+    #[test]
     fn menu_order_lists_only_real_builtins_and_keeps_pull_requests() {
-        assert_eq!(RightPanelTab::MENU_ORDER.len(), 8);
+        assert_eq!(RightPanelTab::MENU_ORDER.len(), 7);
         assert!(
             RightPanelTab::MENU_ORDER
                 .iter()

@@ -572,9 +572,7 @@ impl ConnApp {
         let mut pr_in_flight: Option<tokio::sync::watch::Receiver<bool>> = None;
         let mut pr_prerequisite: Option<(&'static str, serde_json::Value)> = None;
         if shown {
-            let display_tab = if canonical_id == crate::panels::addons::TASKS_ADDON_ID {
-                conn_state::RightPanelTab::Tasks
-            } else if canonical_id == crate::panels::addons::PULL_REQUEST_ADDON_ID {
+            let display_tab = if canonical_id == crate::panels::addons::PULL_REQUEST_ADDON_ID {
                 let active_is_inbox =
                     self.right_panel_surface().kind() == conn_state::RightPanelTab::PullRequests;
                 let (tab, in_flight, prereq) = self.right_panel.update(cx, |panel, _| {

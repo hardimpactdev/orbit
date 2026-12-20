@@ -1,6 +1,6 @@
-//! A task agent's conversation, shown read-only as a page of the Tasks panel (Nick, 2026-11-30):
-//! the agent of an Orbit task runs in the task's copy, a machine the user did not link, so its
-//! thread never takes over the main chat or lists in the sidebar. While the page is open the
+//! A task agent's conversation, shown read-only as a page of the task panel that opened it
+//! (Nick, 2026-11-30): the agent of an Orbit task runs in the task's copy, a machine the user did
+//! not link, so its thread never takes over the main chat or lists in the sidebar. While the page is open the
 //! app holds that thread open and its machine connected (a reason in [`ConnApp::linked_demand`])
 //! and feeds the page's own chat.
 //!
@@ -36,15 +36,15 @@ use super::thread_links::LinkEnvironment;
 use crate::chat::ChatView;
 use crate::panels::TaskAgentPresentationPhase;
 
-/// The agent conversation the Tasks panel shows.
+/// The agent conversation the task panel shows.
 pub(super) struct TaskAgentView {
     /// The Orbit target it runs on, or the primary environment's id.
     pub(super) environment: String,
     pub(super) thread: String,
-    /// The thread as the Tasks panel asked for it. With `task_id` it keys every write to the
+    /// The thread as the task panel asked for it. With `task_id` it keys every write to the
     /// panel's [`crate::panels::TaskAgentPresentation`], even after Hub names the live thread.
     requested_thread: String,
-    /// The task the Tasks panel opened it from, when it named one.
+    /// The task the task panel opened it from, when it named one.
     task_id: Option<i64>,
     /// The page's read-only chat.
     chat: Entity<ChatView>,
@@ -69,7 +69,7 @@ enum TaskAgentPhase {
     Ended(String),
 }
 
-/// What the Tasks panel's agent page shows, for the automation hook and tests.
+/// What the task panel's agent page shows, for the automation hook and tests.
 #[cfg(any(test, feature = "automation"))]
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -91,10 +91,10 @@ pub(crate) struct TaskAgentSnapshot {
     pub(crate) resolving: bool,
     /// The task the page was opened for.
     pub(crate) task_id: Option<i64>,
-    /// The refusal Mission Control's Work draws in place of the conversation (only a
+    /// The refusal the panel draws in place of the conversation (only a
     /// `Refused` presentation).
     pub(crate) overlay_error: Option<String>,
-    /// Whether Work draws the conversation (only a `ReadOnly` presentation).
+    /// Whether the panel draws the conversation (only a `ReadOnly` presentation).
     pub(crate) shows_conversation: bool,
 }
 
@@ -144,7 +144,7 @@ impl ConnApp {
             resolve: None,
             generation,
         });
-        // Work already shows this request resolving (the panel wrote it when the page asked).
+        // The panel already shows this request resolving (the panel wrote it when the page asked).
         // Whatever the last page held is let go while this one resolves.
         self.sync_linked_environments(cx);
         self.sync_open_threads(cx);
@@ -278,8 +278,8 @@ impl ConnApp {
         cx.notify();
     }
 
-    /// Opens the page's conversation: Work draws its read-only chat, and its machine is held and
-    /// connected (never woken).
+    /// Opens the page's conversation: the panel draws its read-only chat, and its machine is held
+    /// and connected (never woken).
     fn open_live_task_agent(&mut self, cx: &mut Context<'_, Self>) {
         let primary = self.primary_environment_id();
         let Some(view) = self.task_agent.as_mut() else {
@@ -325,10 +325,10 @@ impl ConnApp {
         cx.notify();
     }
 
-    /// Closes the Tasks panel's agent page: its thread and, when nothing else needs it, its
+    /// Closes the task panel's agent page: its thread and, when nothing else needs it, its
     /// machine are let go.
-    /// When Work still shows it (an editable Commander chat took it over), Work clears it in
-    /// the same update, so it never stays resolving.
+    /// When the panel still shows it (an editable Commander chat took it over), the panel clears
+    /// it in the same update, so it never stays resolving.
     pub(crate) fn close_task_agent(&mut self, cx: &mut Context<'_, Self>) {
         if self.task_agent.is_none() {
             return;
@@ -339,9 +339,9 @@ impl ConnApp {
         self.sync_open_threads(cx);
     }
 
-    /// Writes `phase` (or `None`) to what Mission Control's Work shows for this page, keyed on
-    /// the request the panel opened. Work drops it when it closed the agent or opened another,
-    /// so a late reply never brings a closed agent back.
+    /// Writes `phase` (or `None`) to what the panel shows for this page, keyed on the request
+    /// the panel opened. The panel drops it when it closed the agent or opened another, so a late
+    /// reply never brings a closed agent back.
     fn present_task_agent(
         &self,
         phase: Option<TaskAgentPresentationPhase>,

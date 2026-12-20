@@ -692,7 +692,7 @@ fn action_icon(action: &PaletteAction) -> IconName {
         PaletteAction::ToggleSidebar => IconName::PanelLeft,
         PaletteAction::ToggleRightPanel => IconName::PanelRight,
         PaletteAction::OpenPanel(tab) => right_panel_tab_icon(tab),
-        PaletteAction::OpenFleet => right_panel_tab_icon(&RightPanelTab::Tasks),
+        PaletteAction::OpenMissionControl => IconName::Check,
         PaletteAction::SelectProject(_) => IconName::Folder,
         PaletteAction::OpenSettings => IconName::Settings,
     }
@@ -706,7 +706,6 @@ fn right_panel_tab_icon(tab: &RightPanelTab) -> IconName {
         RightPanelTab::Browser => IconName::Globe,
         RightPanelTab::Database => IconName::Database,
         RightPanelTab::Addon(_) => IconName::Plug,
-        RightPanelTab::Tasks => IconName::Check,
         RightPanelTab::PullRequests => IconName::GitPullRequest,
         RightPanelTab::Device => IconName::Smartphone,
         RightPanelTab::File => IconName::File,

@@ -8,31 +8,20 @@ use crate::header::details_card::{DetailsCopyTarget, thread_cwd};
 use super::ConnApp;
 
 impl ConnApp {
+    /// Shows Orbit task `task_id` in Mission Control (the `orbit` add-on). Without the add-on,
+    /// its tab says Mission Control is not installed.
     pub(crate) fn open_task_in_panel(&mut self, task_id: i64, cx: &mut Context<'_, Self>) {
         self.right_panel
             .update(cx, |panel, cx| panel.open_task(task_id, cx));
-        self.select_right_panel_tab(RightPanelTab::Tasks, cx);
+        self.open_mission_control(cx);
     }
 
-    /// Opens Mission Control on `section`. Work keeps its route and selected task.
-    pub(crate) fn open_mission_control(
-        &mut self,
-        section: crate::panels::mission_control::MissionControlSection,
-        cx: &mut Context<'_, Self>,
-    ) {
-        self.right_panel.update(cx, |panel, cx| {
-            panel.set_mission_control_section(section, cx)
-        });
-        self.select_right_panel_tab(RightPanelTab::Tasks, cx);
-    }
-
-    /// Hands the latest Hub inventory to Mission Control's Fleet view. Display only: nothing here
-    /// connects to, wakes or changes an Instance.
-    pub(crate) fn push_mission_control_fleet(&mut self, cx: &mut Context<'_, Self>) {
-        let fleet =
-            crate::panels::mission_control::MissionControlFleet::from_fleet(&self.orbit.fleet);
-        self.right_panel
-            .update(cx, |panel, cx| panel.set_mission_control_fleet(fleet, cx));
+    /// Opens the Mission Control add-on's tab, which keeps its own route.
+    pub(crate) fn open_mission_control(&mut self, cx: &mut Context<'_, Self>) {
+        self.select_right_panel_tab(
+            RightPanelTab::Addon(crate::panels::addons::MISSION_CONTROL_ADDON_ID.to_owned()),
+            cx,
+        );
     }
 
     /// Toggles the top-right Thread Details card and loads its data when it opens.
