@@ -31,11 +31,13 @@ usage() { printf 'usage: %s [--plan | --report <file>]\n' "$0" >&2; exit 2; }
 mode=run
 report=""
 case "$#:${1:-}" in
-  0:) ;;
+  0:) report=${ORBIT_CHECK_REPORT_PATH:-} ;;
   1:--plan) mode=plan ;;
   2:--report) report=$2 ;;
   *) usage ;;
 esac
+# Nested checks must not overwrite this run’s report.
+unset ORBIT_CHECK_REPORT_PATH
 [ "$mode" = plan ] || [ "$#" -eq 0 ] || [ -n "$report" ] || usage
 # The report path is the caller's: a relative one is resolved against the folder the script started in.
 case "$report" in

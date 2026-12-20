@@ -4,8 +4,7 @@
 //! 1. Resolve the workspace and the application folder physically; the folder must be inside the workspace.
 //! 2. Read the checkout: the delivery's commit at HEAD, on its branch when the order names one, with a clean work tree.
 //! 3. On a merge round, the candidate must be a new commit holding both the prior PR head and the pinned base.
-//! 4. Run the Project command, if any, as the task agent's account. When it is exactly `monorepo/task-check.sh`, it also
-//!    writes its structured report to a temporary file the platform provides, which is read back, bounded, and removed.
+//! 4. Run the Project command, if any, as the task agent's account. Offer it a private report file, then read and remove it.
 //! 5. Read the checkout again: a command that exited 0 but changed it fails the check.
 //!
 //! A checkout that differs is the task agent's to fix: a failed check (`exit_code: 1`) that says what differs. A step that
@@ -100,17 +99,26 @@ pub trait Steps {
     fn checkpoint(&self) -> Result<(), ActionError> {
         Ok(())
     }
-    /// A new, empty file outside the checkout that the command's account may write, for its report. `None` when the
-    /// platform keeps no report, and the command then runs unchanged.
+    /// Only platforms with a private report path opt in to report collection.
     fn report_file(&self) -> Result<Option<String>, ActionError> {
         Ok(None)
     }
-    /// At most [`orbit_proto::instance_check::REPORT_BYTES`] + 1 bytes of the report file, `None` when it cannot be read.
     fn read_report(&self, _path: &str) -> Option<Vec<u8>> {
         None
     }
-    /// Removes the report file, as well as it can.
     fn remove_report(&self, _path: &str) {}
+}
+
+/// A mode-0600 file directly under the guest's sticky temporary directory.
+pub const REPORT_FILE: &str = "umask 077 && /usr/bin/mktemp /tmp/orbit-check-report.XXXXXXXXXXXX";
+
+/// Only accept a single mktemp basename, including for cleanup after a failed command.
+pub fn report_path(code: i64, raw: Vec<u8>) -> Option<String> {
+    let text = String::from_utf8(raw).ok()?;
+    let path = text.strip_suffix('\n')?;
+    let suffix = path.strip_prefix("/tmp/orbit-check-report.")?;
+    (code == 0 && suffix.len() == 12 && suffix.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .then(|| path.to_owned())
 }
 
 /// Whether `command` is the task check script alone, with no argument of its own, so a report flag may be added.
@@ -118,25 +126,23 @@ pub fn reports(command: &str) -> bool {
     REPORTING_COMMANDS.contains(&command.trim())
 }
 
-/// Runs `command`, with `--report` to a temporary file when it is the task check script and the platform provides
-/// one; then the report read back, when it agrees with the command's status. The file goes in every case.
+/// Offer every command the report path. Keep the explicit flag for older scripts.
 fn run_command(
     steps: &dyn Steps,
     folder: &str,
     command: &str,
 ) -> Result<(i64, Vec<u8>, Option<CheckReport>), ActionError> {
-    if !reports(command) {
-        let (code, output) = steps.run(folder, command)?;
-        return Ok((code, output, None));
-    }
     let Some(path) = steps.report_file()? else {
         let (code, output) = steps.run(folder, command)?;
         return Ok((code, output, None));
     };
-    let ran = steps.run(
-        folder,
-        &format!("{} --report {}", command.trim(), quoted(&path)),
-    );
+    let mut script = format!("export ORBIT_CHECK_REPORT_PATH={}\n", quoted(&path));
+    if reports(command) {
+        script.push_str(&format!("{} --report {}", command.trim(), quoted(&path)));
+    } else {
+        script.push_str(command);
+    }
+    let ran = steps.run(folder, &script);
     let raw = ran.as_ref().ok().and_then(|_| steps.read_report(&path));
     steps.remove_report(&path);
     let (code, output) = ran?;
@@ -145,7 +151,7 @@ fn run_command(
 }
 
 /// `text` as one single-quoted shell word.
-fn quoted(text: &str) -> String {
+pub fn quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
@@ -416,7 +422,10 @@ mod tests {
         let fake = Fake::new(clean(), clean());
         let answer = checked(&fake, &order(Some("task/7")));
         assert_eq!((answer.exit_code, answer.output.as_str()), (0, "ok\n"));
-        assert_eq!(*fake.calls.borrow(), ["resolve", "read", "run", "read"]);
+        assert_eq!(
+            *fake.calls.borrow(),
+            ["resolve", "read", "report_file", "run", "read"]
+        );
         let mut failing = Fake::new(clean(), clean());
         failing.ran = Ok((124, b"slow\n".to_vec()));
         assert_eq!(checked(&failing, &order(None)).exit_code, 124);
@@ -585,6 +594,14 @@ mod tests {
     }
 
     #[test]
+    fn report_paths_are_single_mktemp_names() {
+        for suffix in ["../workspace", "1234567890/.", "12345678901\n", ""] {
+            let raw = format!("/tmp/orbit-check-report.{suffix}\n");
+            assert!(super::report_path(0, raw.into_bytes()).is_none());
+        }
+    }
+
+    #[test]
     fn task_check_reads_bounded_report_and_cleans_temp_file() {
         for command in ["monorepo/task-check.sh", "./monorepo/task-check.sh"] {
             let (fake, order) = reporting(
@@ -605,7 +622,9 @@ mod tests {
             );
             assert_eq!(
                 *fake.commands.borrow(),
-                [format!("{command} --report '/tmp/orbit-check-report.abc'")]
+                [format!(
+                    "export ORBIT_CHECK_REPORT_PATH='/tmp/orbit-check-report.abc'\n{command} --report '/tmp/orbit-check-report.abc'"
+                )]
             );
             assert!(fake.files.borrow().is_empty(), "the report file is removed");
         }
@@ -641,12 +660,16 @@ mod tests {
             "cd .. && monorepo/task-check.sh",
             "bash monorepo/task-check.sh",
         ] {
-            let (fake, order) =
-                reporting(command, (2, b"usage\n"), report_json("setup_failure", 2));
+            let (fake, order) = reporting(command, (2, b"usage\n"), Vec::new());
             let answer = checked(&fake, &order);
             assert_eq!((answer.exit_code, answer.report), (2, None), "{command}");
-            assert_eq!(*fake.commands.borrow(), [command.to_owned()]);
-            assert!(!fake.calls.borrow().contains(&"report_file"), "{command}");
+            assert_eq!(
+                *fake.commands.borrow(),
+                [format!(
+                    "export ORBIT_CHECK_REPORT_PATH='/tmp/orbit-check-report.abc'\n{command}"
+                )]
+            );
+            assert!(fake.files.borrow().is_empty());
         }
         // A platform with no report file runs the script as configured.
         let mut fake = Fake::new(clean(), clean());

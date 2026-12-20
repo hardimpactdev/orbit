@@ -195,6 +195,48 @@ impl Steps for TaskClone<'_> {
             })?;
         ran(&output)
     }
+
+    fn report_file(&self) -> Result<Option<String>, ActionError> {
+        let (code, raw) = self.run("/", task_check::REPORT_FILE)?;
+        Ok(task_check::report_path(code, raw))
+    }
+
+    /// VMPal keeps only the last 16 KiB as text. Read in base64 chunks so a split UTF-8 character survives.
+    fn read_report(&self, path: &str) -> Option<Vec<u8>> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        const CHUNK: usize = 12 * 1024;
+        let mut raw = Vec::new();
+        loop {
+            let count = CHUNK.min(orbit_proto::instance_check::REPORT_BYTES + 1 - raw.len());
+            let command = format!(
+                r#"/usr/bin/perl -MFcntl=:DEFAULT -MMIME::Base64 -e '
+                sysopen(my $f, $ARGV[0], O_RDONLY | O_NOFOLLOW | O_NONBLOCK) or exit 1;
+                -f $f && -o $f && (stat $f)[3] == 1 or exit 1;
+                defined sysseek($f, $ARGV[1], 0) or exit 1;
+                defined sysread($f, my $data, $ARGV[2]) or exit 1;
+                print encode_base64($data, "");
+            ' {} {} {count}"#,
+                task_check::quoted(path),
+                raw.len()
+            );
+            let (code, encoded) = self.run("/", &command).ok()?;
+            if code != 0 {
+                return None;
+            }
+            let bytes = STANDARD.decode(encoded).ok()?;
+            if bytes.len() > count {
+                return None;
+            }
+            raw.extend_from_slice(&bytes);
+            if bytes.len() < count || raw.len() > orbit_proto::instance_check::REPORT_BYTES {
+                return Some(raw);
+            }
+        }
+    }
+
+    fn remove_report(&self, path: &str) {
+        let _ = self.run("/", &format!("/bin/rm -rf -- {}", task_check::quoted(path)));
+    }
 }
 
 /// The command's status and output from its launcher's run: only a launcher that exited 0 with a status on standard
@@ -262,6 +304,25 @@ mod tests {
         let mut value = order(commit, Some(command));
         value["branch"] = json!("task");
         answer(host, &value)
+    }
+
+    #[test]
+    fn guest_report_survives_the_launcher_output_limit_and_is_removed() {
+        let guest = LocalGuest::new();
+        let head = guest.repository();
+        // A single launcher read would lose the opening brace and verdict.
+        let command = r#"
+printf '%s' "$ORBIT_CHECK_REPORT_PATH"
+printf '{"status":"passed","exit_code":0,%20000s"steps":[{"group":"rust","step":"test","result":"passed","seconds":3.4}]}' '' > "$ORBIT_CHECK_REPORT_PATH"
+"#;
+        let answer = checked(&guest, &head, command).expect("ran");
+        assert_eq!(answer.exit_code, 0);
+        assert_eq!(answer.report.unwrap().steps[0].seconds, Some(3.4));
+        assert!(answer.output.starts_with("/tmp/orbit-check-report."));
+        assert_eq!(
+            std::fs::symlink_metadata(answer.output).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
     }
 
     #[test]
