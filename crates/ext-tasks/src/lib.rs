@@ -824,13 +824,67 @@ mod tests {
 
     laravel::db::migrations!(fn test_migrations = "database/test_migrations");
 
-    /// An in-memory database with the extension's tables and the Project columns it reads.
+    fn private_dir() -> tempfile::Builder<'static, 'static> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let mut builder = tempfile::Builder::new();
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+        builder
+    }
+
+    fn migrated_database() -> Vec<u8> {
+        let dir = private_dir().tempdir().unwrap();
+        let path = dir.path().join("template.db");
+        let app = builder(ConnectionConfig::new("sqlite::memory:").max_connections(1)).create();
+        laravel::testing::__run(app.scope(async || {
+            laravel::db::migrate().await.unwrap();
+            store::sql("VACUUM INTO ?1")
+                .unwrap()
+                .bind(path.to_str().unwrap())
+                .statement()
+                .await
+                .unwrap();
+        }));
+        std::fs::read(path).unwrap()
+    }
+
+    /// Each application owns a writable copy of the Tasks schema and its test Project columns.
     pub(crate) fn app() -> Application {
         app_with(|_| {})
     }
 
-    /// [`app`] with the test's own `services` bound too, such as a Host.
+    /// [`app`] with the test's own services bound too, such as a Host.
     pub(crate) fn app_with(services: fn(&mut laravel::container::Registrar)) -> Application {
+        use laravel::config::database::{SqliteJournalMode, SqliteOptions, SqliteSynchronous};
+
+        // Remove even copies held by a retained application when the test thread exits.
+        thread_local! {
+            static ROOT: tempfile::TempDir = private_dir().tempdir().unwrap();
+        }
+        static TEMPLATE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        // Keep the migration runtime separate from the caller's Tokio runtime.
+        let template =
+            TEMPLATE.get_or_init(|| std::thread::spawn(migrated_database).join().unwrap());
+        let dir = ROOT.with(|root| private_dir().tempdir_in(root).unwrap());
+        let path = dir.path().join("tasks.db");
+        std::fs::write(&path, template).unwrap();
+        let database = ConnectionConfig::sqlite(
+            SqliteOptions::new()
+                .filename(path)
+                .journal_mode(SqliteJournalMode::Wal)
+                .synchronous(SqliteSynchronous::Normal)
+                .busy_timeout(std::time::Duration::from_secs(5)),
+        )
+        .max_connections(1);
+        builder(database)
+            .with_services(move |registrar| {
+                registrar.instance(dir);
+            })
+            .with_services(services)
+            .create()
+    }
+
+    fn builder(database: ConnectionConfig) -> laravel::foundation::ApplicationBuilder {
         let mut migrations = test_migrations();
         migrations.add(Tasks.migrations());
         Application::configure()
@@ -842,17 +896,12 @@ mod tests {
                     laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc),
                 ),
             ]))
-            .with_config(|config, _| {
-                config
-                    .database
-                    .add_connection("tasks", ConnectionConfig::new("sqlite::memory:"));
+            .with_config(move |config, _| {
+                config.database.add_connection("tasks", database);
                 config.database.default = "tasks".into();
             })
             .with_migrations(migrations)
             .with_services(orbit_extension::testing::register)
-            .with_services(services)
-            .refresh_database()
-            .create()
     }
 
     async fn task(parent: Option<(i64, i64)>) -> i64 {
