@@ -899,8 +899,28 @@ async fn interactive_mac_task_end_to_end_incremental_edits_mcp_conn_relay_and_ex
         assert_eq!(approved["status"], "waiting_for_review");
         assert_eq!(approved["instance_id"], instance_id);
 
+        // The final approval publishes the task's one ready pull request at once, holding the task lock while it runs.
+        // Let that publication settle before the duplicate Finish.
+        for _ in 0..500 {
+            if count("SELECT COUNT(*) FROM operations WHERE kind = 'tasks.sync' AND status NOT IN ('queued', 'running')").await
+                == 1
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(count("SELECT COUNT(*) FROM operations WHERE kind = 'tasks.sync'").await, 1, "one publication");
+
         // Duplicate Finish after Reviewer approval stays idempotent and never starts a second check.
-        let (post_fin, is_err) = tool(&s, "task-finish", json!({"task": task_id})).await;
+        let mut finish_attempt = tool(&s, "task-finish", json!({"task": task_id})).await;
+        for _ in 0..100 {
+            if !(finish_attempt.1 && finish_attempt.0["error"]["code"] == "extension.busy") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            finish_attempt = tool(&s, "task-finish", json!({"task": task_id})).await;
+        }
+        let (post_fin, is_err) = finish_attempt;
         assert!(!is_err, "{post_fin}");
         lifecycle_done(&app, &post_fin["operation"], "tasks.finish").await;
         assert_eq!(
@@ -2243,13 +2263,21 @@ async fn interactive_web_task_edits_a_private_linux_preview_until_finish() {
         let reviewer_run = conn_state.sends.lock().unwrap().iter()
             .rfind(|(t, _, _)| t == "thread-2").unwrap().1.clone();
         finish_on(DEV, instance_id as u64, "web-review", "thread-2", reviewer_run, approval_receipt(COMMIT_2)).await;
-        let approved = show(&s, &json!(task_id)).await;
+        // The final approval publishes the task's one ready pull request at once. The fake node exports no task branch,
+        // so that publication fails and flags `publish_failed`; nothing merges.
+        let mut approved = show(&s, &json!(task_id)).await;
+        for _ in 0..500 {
+            if approved["attention"]["reason"] == "publish_failed" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            approved = show(&s, &json!(task_id)).await;
+        }
         assert_eq!(approved["status"], "waiting_for_review");
-        assert_eq!(approved["pr_mode"], "review_before_pr");
-        assert_eq!(approved["pull_request"], Value::Null, "no pull request, push or merge");
+        assert_eq!(approved["attention"]["reason"], "publish_failed", "{approved}");
+        assert_eq!(approved["pull_request"], Value::Null, "no pull request or merge");
         assert_eq!(approved["interactive"]["preview"]["url"], url, "the preview stays through review");
-        let kinds: Vec<_> = s.bus.agent().unwrap().runs().into_iter().map(|r| r.kind).collect();
-        assert!(!kinds.iter().any(|k| k.contains("push") || k.contains("export")), "{kinds:?}");
+        assert_eq!(count("SELECT COUNT(*) FROM operations WHERE kind = 'tasks.sync'").await, 1, "one publication");
 
         // Cancel destroys the copy, withdraws only its Route and ends the preview.
         let (status, body) = call(&s, Method::POST, &format!("{T}/{task_id}/cancel"), None).await;

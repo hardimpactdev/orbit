@@ -54,6 +54,15 @@ mod model;
 mod park;
 mod pricing;
 mod publish;
+/// The migration that drops the publish modes, for the test that it keeps every publication.
+#[cfg(test)]
+#[expect(dead_code, reason = "the test runs only its statements again")]
+#[expect(
+    clippy::duplicate_mod,
+    reason = "the test reads the statements from the migration itself, which `tasks_migrations` also loads"
+)]
+#[path = "../database/migrations/2026_12_19_990000_drop_task_publish_modes.rs"]
+mod publish_modes_migration;
 mod pulls;
 mod queue;
 mod receipt;
@@ -393,7 +402,6 @@ impl Extension for Tasks {
             TaskOrchestration::NAME,
             roles::PROJECT_SETTING,
             check::SETTING,
-            publish::PROJECT_SETTING,
             runner::PROJECT_SETTING,
         ]
     }
@@ -406,10 +414,6 @@ impl Extension for Tasks {
                 (
                     roles::PROJECT_SETTING.to_owned(),
                     roles::project_view(project).await?,
-                ),
-                (
-                    publish::PROJECT_SETTING.to_owned(),
-                    json!(publish::project_mode(project).await?),
                 ),
                 (
                     check::SETTING.to_owned(),
@@ -435,9 +439,6 @@ impl Extension for Tasks {
             }
             if let Some(value) = changes.get(roles::PROJECT_SETTING) {
                 roles::set_project(project, value).await?;
-            }
-            if let Some(value) = changes.get(publish::PROJECT_SETTING) {
-                publish::set_project_mode(project, value).await?;
             }
             if let Some(value) = changes.get(check::SETTING) {
                 check::set_command(project, value).await?;
@@ -652,16 +653,11 @@ async fn history_route(
 }
 
 async fn update_route(
-    host: Inject<dyn Host>,
     Path(task): Path<String>,
     body: Result<Json<Value>, JsonRejection>,
 ) -> Result<Json<Value>, Refusal> {
     let Json(body) = body.map_err(|e| validation(e.body_text()))?;
     let task = tasks::task_id(&json!(task))?;
-    let _lock = body
-        .get("pr_mode")
-        .map(|_| host.try_lock(SLUG, &task.to_string()))
-        .transpose()?;
     Ok(data(tasks::update(task, &body).await?))
 }
 
@@ -867,7 +863,6 @@ mod tests {
                 status: "backlog",
                 deliverables: None,
                 issue: None,
-                pr_mode: None,
                 runner: None,
                 mode: None,
                 ready_at: None,
@@ -1214,7 +1209,6 @@ mod tests {
                 status: "todo",
                 deliverables: None,
                 issue: None,
-                pr_mode: None,
                 runner: None,
                 mode: None,
                 ready_at: None,
@@ -1412,7 +1406,6 @@ mod tests {
                 status,
                 deliverables: None,
                 issue: None,
-                pr_mode: None,
                 runner: None,
                 mode: None,
                 ready_at: ready_at.map(|s| t0 + chrono::Duration::seconds(s)),

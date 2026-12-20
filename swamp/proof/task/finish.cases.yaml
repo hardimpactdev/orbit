@@ -1,7 +1,8 @@
 # Explicit interactive finish (`task:finish`, POST /api/v1/tasks/{task}/finish):
 # enforces interactive opt-in, unstarted/ended guards, and clean cancellation of interactive tasks; an interactive web
-# task's Finish hands its latest candidate to the check and independent review and, under review_before_pr, holds it
-# without publication, and its cancel removes the copy, its private preview Route and the preview.
+# task's Finish hands its latest candidate to the check and independent review, whose final approval schedules the
+# task's one ready pull request at once while Finish itself publishes nothing, and its cancel removes the copy, its
+# private preview Route and the preview.
 command: task:finish
 chart: task/finish
 target: gateway
@@ -118,20 +119,20 @@ cases:
               path: "tasks/${interactive_id}/finish"
               expect: {status: 409, code: tasks.not_finishable, request: none}
 
-  - id: interactive-web-finish-holds-the-reviewed-candidate-and-cancel-removes-the-preview
+  - id: interactive-web-finish-publishes-the-reviewed-candidate-and-cancel-removes-the-preview
     batch: web-task-finish
     exclusive: true
     timeout: 3600
     covers:
       - "task:finish while the first turn of an interactive web task works is refused 409 (tasks.turn_in_progress or tasks.dispatch_unacknowledged) and starts nothing"
       - "after two turns (markers A and B), task:finish hands the latest candidate (B's commit) to tasks.check and an independent review"
-      - "under the default review_before_pr policy the approved task waits in waiting_for_review with no tasks.publish: Finish pushes, opens and merges nothing"
+      - "the final approval schedules the task's ready pull request at once (tasks.sync starts) and the task stays in waiting_for_review: Finish itself pushes, opens and merges nothing"
       - "once finishing, task:turn is refused 409 tasks.already_finishing; a repeated task:finish answers already_finishing with the same candidate"
       - "the copy and its private preview stay through check and review and serve A and B"
       - "task:cancel destroys the copy and its container, withdraws its private Route and ends the preview; the default stays"
     summary: >-
       Hold an interactive web task's first turn to see an early Finish refused, add marker B, Finish and wait for the
-      reviewed candidate to be held without publication, then cancel and see the copy, Route and preview gone.
+      reviewed candidate's publication to start, then cancel and see the copy, Route and preview gone.
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
       - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
@@ -297,6 +298,13 @@ cases:
                   - {path: data.status, equals: waiting_for_review}
                   - {path: data.interactive.phase, equals: finishing}
                   - {path: data.interactive.candidate_commit, equals: "${commit_b}"}
+          # Every final approval publishes: the reviewer's approval starts the task's one ready-PR publication.
+          - api:
+              method: GET
+              path: operations
+              query: {kind: tasks.sync}
+              until_seconds: 300
+              expect: {status: 200, json: [{path: data, min_len: 1}]}
           - api:
               method: POST
               path: "tasks/${web.id}/finish"
@@ -332,12 +340,12 @@ cases:
                   - {path: data, len: 1}
                   - {path: data.0.id, equals: "${turn_b_op}"}
                   - {path: data.0.status, equals: succeeded}
-          # review_before_pr: no publication, so no push and no pull request (this batch runs no other task).
+          # The approval, not Finish, started the publication; nothing merges it (this batch runs no other task).
           - api:
               method: GET
               path: operations
-              query: {kind: tasks.publish}
-              expect: {status: 200, request: none, json: [{path: data, len: 0}]}
+              query: {kind: tasks.sync}
+              expect: {status: 200, request: none, json: [{path: data, min_len: 1}]}
           - api:
               method: GET
               path: "tasks/${web.id}"

@@ -540,7 +540,6 @@ async fn interactive_edit_turns_do_not_count_and_the_review_after_finish_does(_a
             status: "running",
             deliverables: None,
             issue: None,
-            pr_mode: None,
             runner: None,
             mode: Some(crate::model::TaskMode::Interactive),
             ready_at: None,

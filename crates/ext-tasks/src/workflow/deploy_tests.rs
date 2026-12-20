@@ -84,7 +84,6 @@ async fn merged_task(merge_commit_sha: Option<&str>) -> i64 {
             status: "completed",
             deliverables: None,
             issue: None,
-            pr_mode: Some(publish::Mode::PrWhenDone),
             runner: None,
             mode: None,
             ready_at: None,

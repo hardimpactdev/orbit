@@ -417,7 +417,6 @@ pub(super) async fn conflict_task(
         .bind(json!({
             "work": task,
             "orchestration": {"implementer_agent": "per_subtask", "reviewer_agent": "per_task_group"},
-            "checked_mode": "pr_when_done",
             "step": {"Approved": HEAD}
         }).to_string())
         .statement()
@@ -881,7 +880,6 @@ async fn awaiting_feedback(task: i64, instance: i64, number: u64) {
         .bind(json!({
             "work": task,
             "orchestration": {"implementer_agent": "per_subtask", "reviewer_agent": "per_task_group"},
-            "checked_mode": "review_before_pr",
             "step": {"Approved": HEAD}
         }).to_string())
         .statement().await.unwrap();

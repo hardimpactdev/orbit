@@ -399,14 +399,13 @@ async fn checked_task(
     app: &Application,
     s: &TestState,
     project: i64,
-    mode: Option<&str>,
     candidate: &str,
 ) -> (Value, u64, String) {
     let task = create_unqueued(
         s,
         json!({
             "project_id": project, "title": "Fix checkout", "status": "todo", "brief": READY,
-            "deliverables": command(), "pr_mode": mode,
+            "deliverables": command(),
         }),
     )
     .await["id"]
@@ -508,7 +507,7 @@ async fn parked(app: &Application, instance: i64) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
-async fn live_nats_tasks_publication_uses_exact_reviewed_branch_and_respects_release_mode() {
+async fn live_nats_tasks_publication_uses_exact_reviewed_branch_and_publishes_every_approval() {
     let live = crate::nats_auth::tests::Live::start(&[]).await;
     let git = Git::new();
     let (github, api) = GitHub::start(Arc::clone(&git)).await;
@@ -574,6 +573,7 @@ async fn live_nats_tasks_publication_uses_exact_reviewed_branch_and_respects_rel
             .await
             .unwrap();
 
+        // The publish mode is gone: a Project refuses the old setting, and every approval publishes.
         let (status, body) = call(
             &s,
             axum::http::Method::PATCH,
@@ -581,10 +581,13 @@ async fn live_nats_tasks_publication_uses_exact_reviewed_branch_and_respects_rel
             Some(json!({"task_pr_mode": "pr_when_done"})),
         )
         .await;
-        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
-        assert_eq!(body["data"]["task_pr_mode"], "pr_when_done");
+        assert_eq!(
+            status,
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "{body}"
+        );
 
-        let (task, instance, branch) = checked_task(&app, &s, project, None, &git.candidate).await;
+        let (task, instance, branch) = checked_task(&app, &s, project, &git.candidate).await;
         observe(
             &s,
             instance,
@@ -624,21 +627,8 @@ async fn live_nats_tasks_publication_uses_exact_reviewed_branch_and_respects_rel
         parked(&app, i64::try_from(instance).unwrap()).await;
         assert_eq!(show(&s, &task).await["status"], "waiting_for_review");
 
-        let (manual, instance, branch) =
-            checked_task(&app, &s, project, Some("review_before_pr"), &git.candidate).await;
-        let first = last_op("tasks.sync").await.unwrap().id;
-        observe(
-            &s,
-            instance,
-            "reviewer",
-            "approved",
-            review(&git.candidate, "Edited title", "Edited body"),
-        )
-        .await;
-        assert_eq!(last_op("tasks.sync").await.unwrap().id, first);
-        assert_eq!(show(&s, &manual).await["status"], "waiting_for_review");
-        assert!(git.remote_head(&branch).is_none());
-        // Model a previously opened draft on this same task branch.
+        // A previously opened draft on the task branch is the pull request the approval publishes to.
+        let (adopted, instance, branch) = checked_task(&app, &s, project, &git.candidate).await;
         let remote = git.remote.to_str().unwrap();
         self::git(&git.guest, &["push", remote, &branch]);
         let mut existing = github.pull(&branch, true);
@@ -649,24 +639,25 @@ async fn live_nats_tasks_publication_uses_exact_reviewed_branch_and_respects_rel
             .lock()
             .unwrap()
             .insert(branch.clone(), existing);
-        let (status, release) = call(
+        observe(
             &s,
-            axum::http::Method::POST,
-            &format!("{T}/{manual}/complete"),
-            None,
+            instance,
+            "reviewer",
+            "approved",
+            review(&git.candidate, "Edited title", "Edited body"),
         )
         .await;
-        assert_eq!(status, axum::http::StatusCode::ACCEPTED, "{release}");
-        let done = lifecycle_done(&app, &release["data"], "tasks.cancel").await;
-        assert_eq!(
-            done.status,
-            orbit_extension::OperationStatus::Succeeded,
-            "{done:?}"
-        );
-        assert_eq!(show(&s, &manual).await["pull_request"]["number"], 42);
+        let published = publication_result(&app, &s, &adopted).await;
+        assert_eq!(published["pull_request"]["number"], 42, "{published}");
+        assert_eq!(published["status"], "waiting_for_review");
+        // Published and only waiting, it parks; nothing publishes the same commit again.
+        let synced = last_op("tasks.sync").await.unwrap().id;
+        parked(&app, i64::try_from(instance).unwrap()).await;
+        assert_eq!(last_op("tasks.sync").await.unwrap().id, synced);
+        assert_eq!(show(&s, &adopted).await["status"], "waiting_for_review");
+        assert_eq!(show(&s, &adopted).await["pull_request"]["number"], 42);
 
-        let (drifted, instance, branch) =
-            checked_task(&app, &s, project, None, &git.candidate).await;
+        let (drifted, instance, branch) = checked_task(&app, &s, project, &git.candidate).await;
         git.drift.store(true, Ordering::SeqCst);
         observe(
             &s,

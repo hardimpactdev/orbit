@@ -1,16 +1,17 @@
-# Correction of an approved task, held or published (`task:request-changes`, POST /api/v1/tasks/{task}/request-changes
-# and MCP `task-request-changes`): validates the body before it looks up the task, refuses every caller without Gateway access
-# and every task that is not a top-level automated task held in waiting_for_review with a current approval, and never
-# offers the action or an approval identifier on an ineligible read. Refusals start no Operation, record no request_id
-# and change nothing on the task.
+# Correction of an approved task on its open pull request (`task:request-changes`, POST
+# /api/v1/tasks/{task}/request-changes and MCP `task-request-changes`): validates the body before it looks up the task,
+# refuses every caller without Gateway access and every task that is not a top-level automated task waiting for review
+# with a current, published approval, and never offers the action or an approval identifier on an ineligible read.
+# Refusals start no Operation, record no request_id and change nothing on the task. Every final approval publishes its
+# ready pull request, so no approval is held unpublished for a correction.
 #
-# Not proven here, and an explicit gap until an isolated agent provider can drive a task to a held approval: the
-# admitted path. Approval revoked, feedback delivered once, changed checked commit, fresh independent reviewer, new
-# held approval and review_approval_id, replay after a lost response and restart, 409 tasks.idempotency_conflict,
-# 409 tasks.approval_stale, 409 tasks.publication_started, 409 tasks.instance_unavailable, a concurrent complete and no
-# publication, and on a published approval the fixup round that wakes the sleeping copy as trusted GitHub feedback does,
-# with replay and busy, merged and ended tasks refused, are proven by the Gateway's isolated workflow tests in
-# crates/gateway/src/api/tasks_request_changes_tests.rs. The 16,000-character feedback bound and a nil request_id are
+# Not proven here, and an explicit gap until an isolated agent provider and GitHub can drive a task to a published
+# approval: the admitted path. On a published approval, the fixup round that wakes the sleeping copy as trusted GitHub
+# feedback does, an approval whose publication has not finished refused with 409 tasks.publication_started, 409
+# tasks.approval_stale, busy, merged and ended tasks refused, and a pull request GitHub cannot confirm answered 503
+# github.unavailable with nothing recorded, are proven by the Gateway's isolated workflow tests in
+# crates/gateway/src/api/tasks_request_changes_tests.rs and the merge queue tests in
+# crates/gateway/src/api/extensions_tests/tasks_merge. The 16,000-character feedback bound and a nil request_id are
 # unit-tested in crates/ext-tasks/src/correction.rs.
 command: task:request-changes
 chart: task/request-changes
@@ -24,7 +25,7 @@ cases:
     batch: enrolled-nodes
     exclusive: true
     covers:
-      - "GET /api/v1/tasks/{task} offers no request_changes action and a null hub.review_approval_id on a task without a held approval"
+      - "GET /api/v1/tasks/{task} offers no request_changes action and a null hub.review_approval_id on a task without a published approval"
       - "POST /api/v1/tasks/{task}/request-changes refuses blank feedback, a missing review_approval_id, a non-UUID request_id, a body that is not an object and unknown fields such as feedback_base or merge_round with 422 validation_failed"
       - "POST /api/v1/tasks/{task}/request-changes refuses a task ID that is not a whole number with 422 validation_failed, and validates the body before it looks up the task"
       - "POST /api/v1/tasks/{task}/request-changes refuses a task that is not waiting for review with 409 tasks.not_correctable"

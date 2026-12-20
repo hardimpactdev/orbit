@@ -59,9 +59,9 @@ fn refused() -> Refusal {
     Refusal::new(502, "github.unavailable", "GitHub did not answer.")
 }
 
-/// `group` waits for review on an approval in `pr_when_done`, whose automatic publication GitHub refuses once.
+/// `group` waits for review on an approval whose automatic publication GitHub refuses once.
 async fn failed_publication(fake: &Arc<Fake>, group: &Row) {
-    approved_unpublished(group, Some(publish::Mode::PrWhenDone), None).await;
+    approved_unpublished(group, None).await;
     *fake.publish_refusal.lock().unwrap() = Some(refused());
     publish::schedule(fake.host(), group.id);
     until(fake, || async {
@@ -151,7 +151,7 @@ async fn repeated_publication_failures_stop_at_the_budget_and_keep_the_flag(_app
 #[laravel::test(app = app)]
 async fn a_conflict_round_publish_failed_is_never_retried_automatically(_app: Application) {
     let group = task_with_instance().await;
-    approved_unpublished(&group, Some(publish::Mode::PrWhenDone), None).await;
+    approved_unpublished(&group, None).await;
     let mut workflow = store::workflow(group.id).await.unwrap().unwrap();
     workflow.merge_round = Some(MergeRound {
         head: commit(HEAD),
@@ -565,7 +565,6 @@ async fn waiting_start() -> i64 {
             status: "todo",
             deliverables: None,
             issue: None,
-            pr_mode: Some(publish::Mode::PrWhenDone),
             runner: None,
             mode: None,
             ready_at: None,

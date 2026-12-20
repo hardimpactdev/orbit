@@ -514,7 +514,6 @@ pub(super) async fn insert_task(parent: Option<(i64, i64)>) -> Row {
             status: if parent.is_some() { "todo" } else { "running" },
             deliverables: None,
             issue: None,
-            pr_mode: None,
             runner: None,
             mode: None,
             ready_at: None,
@@ -1268,8 +1267,15 @@ async fn reconcile_flags_an_unpublished_merge_round(_app: Application) {
     .unwrap();
     workflow.step = Step::Approved(commit.clone());
     store::save(group.id, &workflow).await.unwrap();
-    // Without a publication reason the approved commit waits for task:complete.
-    assert_eq!(recovery_of(group.id).await, Recovery::None);
+    // Every approval publishes: one that did not publish is flagged, and the restart replays it.
+    assert_eq!(
+        recovery_of(group.id).await,
+        Recovery::Flag {
+            operation: None,
+            reason: AttentionReason::PublishFailed,
+            message: "Task publication did not finish. Use task:start to retry it.",
+        }
+    );
 
     workflow.merge_round = Some(MergeRound {
         head: Commit::parse(OTHER).unwrap(),
@@ -1320,7 +1326,6 @@ async fn running_task(title: &'static str) -> i64 {
             status: "running",
             deliverables: None,
             issue: None,
-            pr_mode: None,
             runner: None,
             mode: None,
             ready_at: None,
@@ -1687,7 +1692,6 @@ async fn interactive_workflow_pauses_in_idle_between_turns_and_preserves_old_row
             status: "running",
             deliverables: None,
             issue: None,
-            pr_mode: None,
             runner: None,
             mode: Some(crate::model::TaskMode::Interactive),
             ready_at: None,
@@ -1753,7 +1757,6 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
             status: "running",
             deliverables: None,
             issue: None,
-            pr_mode: None,
             runner: None,
             mode: Some(crate::model::TaskMode::Interactive),
             ready_at: None,
@@ -1783,7 +1786,6 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
         last_failed_check_commit: None,
         same_failed_commit_streak: 0,
         setup_recoveries: None,
-        checked_mode: None,
         merge_round: None,
         feedback_base: None,
         conflict_implementer: None,
@@ -1881,10 +1883,10 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
 }
 
 /// Every verified approval mints its own identifier, even of a commit approved before, so an older identifier never
-/// matches again. A correction pins the hold: its approval is never a publication candidate, whatever the publish
-/// mode, and recovery never flags it for publication.
+/// matches again. Every approval, a correction round's too, is a publication candidate, and recovery flags one that did
+/// not publish.
 #[laravel::test(app = app)]
-async fn each_approval_gets_a_new_identifier_and_a_correction_stays_held(_app: Application) {
+async fn each_approval_gets_a_new_identifier_and_every_approval_publishes(_app: Application) {
     project().await;
     let group = insert_task(None).await;
     let review = || receipt::read::<Review>(&present(&approved(HEAD))).unwrap();
@@ -1913,26 +1915,25 @@ async fn each_approval_gets_a_new_identifier_and_a_correction_stays_held(_app: A
     );
     assert!(!first.contains(HEAD) && !second.contains(HEAD));
 
-    workflow.checked_mode = Some(publish::Mode::PrWhenDone);
     assert!(workflow.publication_candidate().is_some());
+    // A correction round recorded before every approval published publishes its approval too.
     workflow.correction = Some(CorrectionRound {
         round: 1,
         request_id: Uuid::new_v4(),
         prior_candidate: Commit::parse(OTHER).unwrap(),
         reviewer_started: true,
     });
-    assert!(workflow.publication_candidate().is_none());
+    assert!(workflow.publication_candidate().is_some());
     store::save(group.id, &workflow).await.unwrap();
-    tasks_store::sql("UPDATE tasks SET pr_mode = 'pr_when_done' WHERE id = ?1")
-        .unwrap()
-        .bind(group.id)
-        .statement()
-        .await
-        .unwrap();
-    assert!(!should_publish(group.id).await.unwrap());
-    assert_eq!(recovery_of(group.id).await, Recovery::None);
+    assert!(should_publish(group.id).await.unwrap());
+    assert!(matches!(
+        recovery_of(group.id).await,
+        Recovery::Flag {
+            reason: AttentionReason::PublishFailed,
+            ..
+        }
+    ));
     let held = held_approval(group.id).await.unwrap().unwrap();
-    assert!(held.held);
     assert_eq!(held.approval_id.as_deref(), Some(second.as_str()));
 }
 

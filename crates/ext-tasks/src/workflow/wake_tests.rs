@@ -1375,7 +1375,7 @@ fn commit(text: &str) -> Commit {
     Commit::parse(text).unwrap()
 }
 
-/// A top-level task with its task instance and a Project in `pr_when_done` mode.
+/// A top-level task with its task instance.
 async fn task_with_instance() -> Row {
     tasks_store::sql(
         "INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')",
@@ -1393,7 +1393,6 @@ async fn task_with_instance() -> Row {
             status: "running",
             deliverables: None,
             issue: None,
-            pr_mode: Some(publish::Mode::PrWhenDone),
             runner: None,
             mode: None,
             ready_at: None,
@@ -2131,7 +2130,6 @@ pub(super) async fn interactive_started() -> Row {
             status: "running",
             deliverables: None,
             issue: None,
-            pr_mode: None,
             runner: None,
             mode: Some(crate::model::TaskMode::Interactive),
             ready_at: None,
@@ -3322,7 +3320,6 @@ async fn an_unreadable_workflow_state_falls_back_to_updated_at_without_failing_r
                 status: "running",
                 deliverables: None,
                 issue: None,
-                pr_mode: Some(publish::Mode::PrWhenDone),
                 runner: None,
                 mode: None,
                 ready_at: None,
@@ -4382,13 +4379,8 @@ async fn task_wake_of_an_awake_task_instance_needs_no_node_task_slot(_app: Appli
     assert_eq!(reserved_slots(&host).await, 0);
 }
 
-/// `group` approved `HEAD` with a review receipt and waits for review, unpublished. A `checked_mode` of `pr_when_done`
-/// publishes the approval on its own; `None` waits for an explicit release.
-async fn approved_unpublished(
-    group: &Row,
-    checked_mode: Option<publish::Mode>,
-    publish_operation: Option<Uuid>,
-) {
+/// `group` approved `HEAD` with a review receipt and waits for review, unpublished: the approval publishes on its own.
+async fn approved_unpublished(group: &Row, publish_operation: Option<Uuid>) {
     let mut workflow = queue(
         group,
         group,
@@ -4416,7 +4408,6 @@ async fn approved_unpublished(
     .await
     .unwrap();
     workflow.step = Step::Approved(commit(HEAD));
-    workflow.checked_mode = checked_mode;
     workflow.publish_operation = publish_operation;
     store::save(group.id, &workflow).await.unwrap();
     store::progress(group.id, group.id, TaskStatus::WaitingForReview)
@@ -4435,7 +4426,7 @@ const PUBLICATION: [&str; 3] = [
 #[laravel::test(app = app)]
 async fn task_wake_on_a_publish_failed_task_retries_the_publication(_app: Application) {
     let group = task_with_instance().await;
-    approved_unpublished(&group, None, None).await;
+    approved_unpublished(&group, None).await;
     tasks_store::flag(
         group.id,
         AttentionReason::PublishFailed,
@@ -4516,12 +4507,7 @@ async fn gateway_start_clears_a_publication_step_that_no_longer_runs(_app: Appli
 #[laravel::test(app = app)]
 async fn gateway_start_replays_an_interrupted_automatic_publication(_app: Application) {
     let group = task_with_instance().await;
-    approved_unpublished(
-        &group,
-        Some(publish::Mode::PrWhenDone),
-        Some(Uuid::new_v4()),
-    )
-    .await;
+    approved_unpublished(&group, Some(Uuid::new_v4())).await;
     let fake = fake("awake").await;
 
     reconcile(&fake.host()).await.unwrap();
@@ -4549,7 +4535,7 @@ async fn gateway_start_replays_an_interrupted_automatic_publication(_app: Applic
 #[laravel::test(app = app)]
 async fn a_failed_wake_keeps_publish_failed_and_the_next_task_wake_publishes(_app: Application) {
     let group = task_with_instance().await;
-    approved_unpublished(&group, None, None).await;
+    approved_unpublished(&group, None).await;
     tasks_store::flag(
         group.id,
         AttentionReason::PublishFailed,
@@ -4601,7 +4587,7 @@ async fn a_failed_wake_keeps_publish_failed_and_the_next_task_wake_publishes(_ap
 #[laravel::test(app = app)]
 async fn a_refused_task_wake_on_a_publish_failed_task_records_no_wake_request(_app: Application) {
     let group = task_with_instance().await;
-    approved_unpublished(&group, None, None).await;
+    approved_unpublished(&group, None).await;
     tasks_store::flag(
         group.id,
         AttentionReason::PublishFailed,
@@ -4920,7 +4906,7 @@ async fn the_watchdog_buffers_no_stale_settle_for_a_turn_left_pending(_app: Appl
 
 /// `group` waits for review on an unpublished approval flagged `publish_failed`.
 async fn publish_failed(group: &Row) {
-    approved_unpublished(group, None, None).await;
+    approved_unpublished(group, None).await;
     tasks_store::flag(
         group.id,
         AttentionReason::PublishFailed,
@@ -4970,7 +4956,7 @@ async fn task_start_refuses_a_conflict_round_publish_failed_and_an_unflagged_wai
     _app: Application,
 ) {
     let group = task_with_instance().await;
-    approved_unpublished(&group, None, None).await;
+    approved_unpublished(&group, None).await;
     let fake = fake("awake").await;
     let not_ready = || async {
         let task = tasks::find(group.id).await.unwrap();

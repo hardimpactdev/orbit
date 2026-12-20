@@ -1,4 +1,5 @@
-//! Receipt-gated publication. The task lock holds the approval steady across all three Operations.
+//! Receipt-gated publication. Every final approval publishes one ready pull request; the task lock holds the approval
+//! steady across all three Operations, and a commit the pull request already carries is not published again.
 
 use std::{future::Future, sync::Arc, time::Duration};
 
@@ -10,95 +11,10 @@ use orbit_extension::{
     task_publication::{TaskPublicationHook, TaskPublished},
 };
 use orbit_proto::instance_check::Commit;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::{SLUG, model::AttentionReason, store, tasks, wake, workflow};
 
-pub(crate) const PROJECT_SETTING: &str = "task_pr_mode";
 const TIMEOUT: Duration = Duration::from_mins(10);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Mode {
-    #[default]
-    ReviewBeforePr,
-    PrWhenDone,
-}
-
-impl Mode {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::ReviewBeforePr => "review_before_pr",
-            Self::PrWhenDone => "pr_when_done",
-        }
-    }
-}
-
-fn stored_mode(text: &str) -> HostResult<Mode> {
-    match text {
-        "review_before_pr" => Ok(Mode::ReviewBeforePr),
-        "pr_when_done" => Ok(Mode::PrWhenDone),
-        _ => Err(Refusal::new(
-            500,
-            "tasks.publish_mode_invalid",
-            "The configured task publish mode is invalid.",
-        )),
-    }
-}
-
-pub(crate) fn parse_mode(value: &Value) -> Result<Option<Mode>, &'static str> {
-    serde_json::from_value(value.clone())
-        .map_err(|_| "must be review_before_pr, pr_when_done, or null")
-}
-
-pub(crate) async fn project_mode(project: i64) -> HostResult<Option<Mode>> {
-    store::sql("SELECT mode FROM task_project_publish_modes WHERE project_id = ?1")?
-        .bind(project)
-        .scalar::<String>()
-        .await
-        .map_err(crate::database_error)?
-        .as_deref()
-        .map(stored_mode)
-        .transpose()
-}
-
-pub(crate) async fn set_project_mode(project: i64, value: &Value) -> HostResult<()> {
-    let mode = parse_mode(value).map_err(crate::validation)?;
-    if let Some(mode) = mode {
-        store::sql(
-            "INSERT INTO task_project_publish_modes (project_id, mode) VALUES (?1, ?2)
-                    ON CONFLICT (project_id) DO UPDATE SET mode = excluded.mode",
-        )?
-        .bind(project)
-        .bind(mode.as_str())
-        .statement()
-        .await
-        .map_err(crate::database_error)?;
-    } else {
-        store::sql("DELETE FROM task_project_publish_modes WHERE project_id = ?1")?
-            .bind(project)
-            .statement()
-            .await
-            .map_err(crate::database_error)?;
-    }
-    Ok(())
-}
-
-pub(crate) async fn mode(task: &store::Row) -> HostResult<Mode> {
-    if let Some(mode) = &task.pr_mode {
-        return stored_mode(mode);
-    }
-    if let Some(mode) = project_mode(task.project_id).await? {
-        return Ok(mode);
-    }
-    std::env::var("ORBIT_TASKS_PR_MODE")
-        .ok()
-        .as_deref()
-        .map(stored_mode)
-        .transpose()
-        .map(Option::unwrap_or_default)
-}
 
 pub(crate) async fn pull_request(task: i64) -> HostResult<Option<TaskPullRequest>> {
     store::sql("SELECT pull_request FROM task_publications WHERE task_id = ?1")?
@@ -448,7 +364,6 @@ mod tests {
                 status: "backlog",
                 deliverables: None,
                 issue: None,
-                pr_mode: None,
                 runner: None,
                 mode: None,
                 ready_at: None,
@@ -470,5 +385,66 @@ mod tests {
         let later = first + TimeDelta::hours(2);
         record(task, &pull(8, 'c'), later).await.unwrap();
         assert_eq!(published_at(task).await, Some(store::ts(later)));
+    }
+
+    /// The forward migration drops the publish modes and keeps every recorded publication as it was.
+    #[laravel::test(app = crate::tests::app)]
+    async fn dropping_the_publish_modes_keeps_every_publication(_app: Application) {
+        let database = laravel::db::default_connection().unwrap();
+        database
+            .query("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')")
+            .statement()
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let task = store::insert(
+            &store::New {
+                project_id: 1,
+                parent: None,
+                title: "t",
+                brief: "b",
+                status: "waiting_for_review",
+                deliverables: None,
+                issue: None,
+                runner: None,
+                mode: None,
+                ready_at: None,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        record(task, &pull(7, 'a'), now).await.unwrap();
+        // The schema as the earlier chain left it, with a mode on the task and its Project.
+        for statement in [
+            "CREATE TABLE task_project_publish_modes (
+                project_id INTEGER PRIMARY KEY REFERENCES projects (id) ON DELETE CASCADE,
+                mode TEXT NOT NULL
+            )",
+            "INSERT INTO task_project_publish_modes (project_id, mode) VALUES (1, 'review_before_pr')",
+            "ALTER TABLE tasks ADD COLUMN pr_mode TEXT",
+            "UPDATE tasks SET pr_mode = 'pr_when_done'",
+        ] {
+            database.query(statement).statement().await.unwrap();
+        }
+
+        for statement in crate::publish_modes_migration::STATEMENTS {
+            database.query(statement).statement().await.unwrap();
+        }
+
+        let stored = pull_request(task).await.unwrap().unwrap();
+        assert_eq!((stored.number, stored.commit), (7, pull(7, 'a').commit));
+        assert_eq!(published_at(task).await, Some(store::ts(now)));
+        assert_eq!(tasks::find(task).await.unwrap().id, task);
+        let left: i64 = store::sql(
+            "SELECT (SELECT count(*) FROM sqlite_master WHERE name = 'task_project_publish_modes')
+                 + (SELECT count(*) FROM pragma_table_info('tasks') WHERE name = 'pr_mode')",
+        )
+        .unwrap()
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(left, 0);
     }
 }

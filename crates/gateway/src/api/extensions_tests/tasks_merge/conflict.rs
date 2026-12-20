@@ -103,7 +103,7 @@ async fn resolve_conflicts_refuses_unsafe_rounds_on_request_and_event_without_st
         db::sql("UPDATE tasks SET status = 'running' WHERE id = ?1").unwrap().bind(task).statement().await.unwrap();
         refused(&s, task, "tasks.merge_round_unavailable").await;
         db::sql("UPDATE tasks SET status = 'waiting_for_review' WHERE id = ?1").unwrap().bind(task).statement().await.unwrap();
-        // After the review_before_pr completion the task Instance is gone: nothing is provisioned.
+        // After `task:complete` the task Instance is gone: nothing is provisioned.
         db::sql("UPDATE task_instances SET instance_id = NULL WHERE task_id = ?1").unwrap().bind(task).statement().await.unwrap();
         refused(&s, task, "tasks.instance_unavailable").await;
         assert_eq!(signed_sync(&s, &github).await["data"]["handled"], "ignored");

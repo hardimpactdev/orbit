@@ -67,7 +67,6 @@ pub(crate) struct Row {
     pub status: String,
     pub deliverables: Option<Vec<Deliverable>>,
     pub issue: Option<i64>,
-    pub pr_mode: Option<String>,
     /// The task's own macOS runner; none inherits its Project's.
     pub runner: Option<crate::runner::Runner>,
     /// Execution mode (`automated` when stored as NULL or `automated`, else `interactive`).
@@ -114,7 +113,7 @@ fn row(r: &SqlRow) -> Result<Row> {
         }),
         None => None,
     };
-    let mode = match r.try_get::<Option<String>>(20)? {
+    let mode = match r.try_get::<Option<String>>(19)? {
         Some(text) => text
             .parse::<TaskMode>()
             .map_err(|error| laravel::Error::msg(format!("stored task mode {text:?}: {error}")))?,
@@ -133,8 +132,7 @@ fn row(r: &SqlRow) -> Result<Row> {
             .map(|text| Deliverable::from_stored(&text))
             .transpose()?,
         issue: r.try_get(8)?,
-        pr_mode: r.try_get(17)?,
-        runner: crate::runner::Runner::from_columns(r.try_get(18)?, r.try_get(19)?),
+        runner: crate::runner::Runner::from_columns(r.try_get(17)?, r.try_get(18)?),
         mode,
         attention,
         ready_at: opt_time(r, 12)?,
@@ -142,15 +140,15 @@ fn row(r: &SqlRow) -> Result<Row> {
         ended_at: opt_time(r, 14)?,
         created_at: parse_time(&r.try_get::<String>(15)?)?,
         updated_at: parse_time(&r.try_get::<String>(16)?)?,
-        merged_at: opt_time(r, 21)?,
-        admission_refusal: r.try_get(22)?,
-        archived_at: opt_time(r, 23)?,
+        merged_at: opt_time(r, 20)?,
+        admission_refusal: r.try_get(21)?,
+        archived_at: opt_time(r, 22)?,
         deploy: Box::new(Deploy {
-            merge_commit_sha: r.try_get(24)?,
-            deployed_at: opt_time(r, 25)?,
-            commit: r.try_get(26)?,
-            release_id: r.try_get(27)?,
-            outcome: r.try_get(28)?,
+            merge_commit_sha: r.try_get(23)?,
+            deployed_at: opt_time(r, 24)?,
+            commit: r.try_get(25)?,
+            release_id: r.try_get(26)?,
+            outcome: r.try_get(27)?,
         }),
     })
 }
@@ -160,7 +158,7 @@ macro_rules! select {
     ($tail:literal) => {
         sql(concat!(
             "SELECT id, project_id, parent_id, position, title, brief, status, deliverables, issue, \
-             attention_reason, attention_message, attention_since, ready_at, started_at, ended_at, created_at, updated_at, pr_mode, runner_node, runner_template, mode, merged_at, admission_refusal, archived_at, \
+             attention_reason, attention_message, attention_since, ready_at, started_at, ended_at, created_at, updated_at, runner_node, runner_template, mode, merged_at, admission_refusal, archived_at, \
              merge_commit_sha, deployed_at, deploy_commit, deploy_release_id, deploy_outcome \
              FROM tasks ",
             $tail
@@ -235,7 +233,6 @@ pub(crate) struct New<'a> {
     pub status: &'a str,
     pub deliverables: Option<&'a [Deliverable]>,
     pub issue: Option<i64>,
-    pub pr_mode: Option<crate::publish::Mode>,
     pub runner: Option<&'a crate::runner::Runner>,
     pub mode: Option<TaskMode>,
     pub ready_at: Option<DateTime<Utc>>,
@@ -251,8 +248,8 @@ fn stored_mode(mode: TaskMode) -> Option<&'static str> {
 pub(crate) async fn insert(new: &New<'_>, now: DateTime<Utc>) -> Result<i64> {
     let id = sql(
         "INSERT INTO tasks (project_id, parent_id, position, title, brief, status, deliverables, issue, ready_at,
-             created_at, updated_at, pr_mode, runner_node, runner_template, mode)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13, ?14) RETURNING id",
+             created_at, updated_at, runner_node, runner_template, mode)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11, ?12, ?13) RETURNING id",
     )?
     .bind(new.project_id)
     .bind(new.parent.map(|(p, _)| p))
@@ -264,7 +261,6 @@ pub(crate) async fn insert(new: &New<'_>, now: DateTime<Utc>) -> Result<i64> {
     .bind(new.issue)
     .bind(new.ready_at.map(ts))
     .bind(ts(now))
-    .bind(new.pr_mode.map(crate::publish::Mode::as_str))
     .bind(new.runner.map(|r| r.node.as_str()))
     .bind(new.runner.map(|r| r.vm_template.as_str()))
     .bind(new.mode.and_then(stored_mode))
@@ -276,8 +272,8 @@ pub(crate) async fn insert(new: &New<'_>, now: DateTime<Utc>) -> Result<i64> {
 /// Writes the fields `task:update` changes.
 pub(crate) async fn save(r: &Row, now: DateTime<Utc>) -> Result<()> {
     sql(
-        "UPDATE tasks SET title = ?2, brief = ?3, status = ?4, deliverables = ?5, ready_at = ?6, updated_at = ?7, pr_mode = ?8,
-            runner_node = ?9, runner_template = ?10, mode = ?11
+        "UPDATE tasks SET title = ?2, brief = ?3, status = ?4, deliverables = ?5, ready_at = ?6, updated_at = ?7,
+            runner_node = ?8, runner_template = ?9, mode = ?10
          WHERE id = ?1",
     )?
     .bind(r.id)
@@ -287,7 +283,6 @@ pub(crate) async fn save(r: &Row, now: DateTime<Utc>) -> Result<()> {
     .bind(deliverables_text(r.deliverables.as_deref()))
     .bind(r.ready_at.map(ts))
     .bind(ts(now))
-    .bind(r.pr_mode.as_deref())
     .bind(r.runner.as_ref().map(|r| r.node.as_str()))
     .bind(r.runner.as_ref().map(|r| r.vm_template.as_str()))
     .bind(stored_mode(r.mode))
