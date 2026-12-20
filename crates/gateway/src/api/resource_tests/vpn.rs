@@ -186,24 +186,22 @@ async fn enrollment_adds_a_hub_peer_before_check_in_and_revokes_it_on_timeout(ap
     assert_eq!(node.wireguard_public_key, Some(key(33)));
     assert!(!node.has_checked_in());
     let now = Utc::now();
-    let heartbeat = orbit_proto::Heartbeat {
-        node: node.name,
-        version: "0.1.0".into(),
-        started_at: now,
-        sent_at: now,
-        runtime_version: Some(AGENT_COMMIT.into()),
-        sha256: Some("b".repeat(64)),
-        install: None,
-        seal_key: agent.seal_key("fresh"),
-    };
-    crate::presence::take_put(
-        &s,
-        "fresh",
-        &serde_json::to_vec(&heartbeat).unwrap(),
-        now,
-        now,
-    )
-    .await;
+    let observed: orbit_proto::state::NodeState = serde_json::from_value(json!({
+        "node": node.name,
+        "observed_at": now,
+        "roles": {},
+        "tools": {},
+        "settings": "s",
+        "agent": {
+            "version": "0.1.0",
+            "started_at": now,
+            "runtime_version": AGENT_COMMIT,
+            "sha256": "b".repeat(64),
+            "seal_key": agent.seal_key("fresh"),
+        },
+    }))
+    .unwrap();
+    crate::presence::test_node_state_put(&s, observed, now, true).await;
     s.bus.release_held();
 
     let outcome = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
