@@ -79,10 +79,11 @@ const DEEP_VERIFY_TIMEOUT: Duration = Duration::from_secs(120);
 const PGREP_TIMEOUT: Duration = Duration::from_secs(10);
 const LAUNCHCTL_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Bounded handover wait budget after restarting a launchd-managed Station job (120 * 250ms = 30s),
-/// covering graceful SIGTERM drain plus launchd's default ThrottleInterval.
-const RESTART_HANDOVER_MAX_CHECKS: usize = 120;
-const RESTART_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Bounded handover wait `(max_checks, interval)` after `launchctl kickstart -k` (30s in prod).
+#[cfg(not(test))]
+const RESTART_POLL: (usize, Duration) = (120, Duration::from_millis(250));
+#[cfg(test)]
+const RESTART_POLL: (usize, Duration) = (3, Duration::ZERO);
 
 /// Maximum byte length allowed for a symlink target stored inside an `.app` ZIP archive.
 const MAX_SYMLINK_TARGET_BYTES: u64 = 4096;
@@ -410,29 +411,12 @@ fn classify_reqwest_error(err: &reqwest::Error) -> &'static str {
     }
 }
 
-/// How launchd is asked to replace a running Station service, chosen from its plist's `KeepAlive`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LaunchdRestartKind {
-    /// Plist has an active `KeepAlive` condition; `SIGTERM` lets launchd spawn the replacement.
-    Sigterm,
-    /// Plist has no `KeepAlive` that would restart it; `kickstart -k` restarts it directly.
-    Kickstart,
-}
-
 /// Parsed top-level fields from `launchctl print gui/<uid>/<label>`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct LaunchdJobStatus {
     state: Option<String>,
     pid: Option<u32>,
-    plist_path: Option<PathBuf>,
     program: Option<PathBuf>,
-}
-
-/// Outcome of the post-swap Station service restart step.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ServiceRestartOutcome {
-    NotRestarted,
-    Restarted,
 }
 
 /// Verification, launchd control, and process-observation seam for macOS `.app` bundles.
@@ -473,28 +457,12 @@ pub(crate) trait BundleVerifier: Send + Sync {
         controls: &RunControls,
     ) -> Result<Option<String>, ActionError>;
 
-    /// Reads a launchd job plist as JSON (`plutil -convert json -o - -- <path>`).
-    fn read_plist_json(
-        &self,
-        plist_path: &Path,
-        controls: &RunControls,
-    ) -> Result<Value, ActionError>;
-
-    /// Runs `launchctl kill SIGTERM <target>` or `launchctl kickstart -k <target>`.
-    fn launchctl_restart(
-        &self,
-        target: &str,
-        kind: LaunchdRestartKind,
-        controls: &RunControls,
-    ) -> Result<(), ActionError>;
+    /// Runs `launchctl kickstart -k <target>` (sends `SIGTERM` to the running instance and starts
+    /// the replacement).
+    fn launchctl_kickstart(&self, target: &str, controls: &RunControls) -> Result<(), ActionError>;
 
     /// Returns the resolved executable path of `pid` (via `proc_pidpath` on macOS).
     fn process_executable_path(&self, pid: u32) -> Option<PathBuf>;
-
-    /// Poll schedule `(max_checks, interval)` while waiting for the replacement process.
-    fn restart_poll_schedule(&self) -> (usize, Duration) {
-        (RESTART_HANDOVER_MAX_CHECKS, RESTART_POLL_INTERVAL)
-    }
 }
 
 /// Real macOS bundle verifier invoking fixed `/usr/bin/codesign`, `/usr/bin/plutil`,
@@ -502,13 +470,12 @@ pub(crate) trait BundleVerifier: Send + Sync {
 pub(crate) struct SystemBundleVerifier;
 
 impl SystemBundleVerifier {
-    fn run_fixed_coded(
+    fn run_fixed(
         tool: &str,
         args: &[&str],
         timeout: Duration,
         controls: &RunControls,
         context: &str,
-        err_code: &'static str,
     ) -> Result<ToolOutput, ActionError> {
         check_not_fenced(controls)?;
         let runner = SystemToolRunner {
@@ -520,26 +487,9 @@ impl SystemBundleVerifier {
         runner.run(&argv, timeout).map_err(|err| match err {
             ToolRunError::Cancelled => orbit_proto::rpc::cancelled(),
             ToolRunError::Failed(detail) => {
-                ActionError::coded(err_code, format!("{context}: {detail}"))
+                ActionError::coded(error_code::VERIFY_FAILED, format!("{context}: {detail}"))
             }
         })
-    }
-
-    fn run_fixed(
-        tool: &str,
-        args: &[&str],
-        timeout: Duration,
-        controls: &RunControls,
-        context: &str,
-    ) -> Result<ToolOutput, ActionError> {
-        Self::run_fixed_coded(
-            tool,
-            args,
-            timeout,
-            controls,
-            context,
-            error_code::VERIFY_FAILED,
-        )
     }
 }
 
@@ -645,96 +595,66 @@ impl BundleVerifier for SystemBundleVerifier {
         target: &str,
         controls: &RunControls,
     ) -> Result<Option<String>, ActionError> {
-        let out = Self::run_fixed_coded(
+        let out = Self::run_fixed(
             LAUNCHCTL_PATH,
             &["print", target],
             LAUNCHCTL_TIMEOUT,
             controls,
             "launchctl print",
-            error_code::SWAP_FAILED,
-        )?;
+        )
+        .map_err(remap_swap_error)?;
         Ok(out.success.then_some(out.stdout))
     }
 
-    fn read_plist_json(
-        &self,
-        plist_path: &Path,
-        controls: &RunControls,
-    ) -> Result<Value, ActionError> {
-        let plist_str = path_str(plist_path, error_code::SWAP_FAILED)?;
-        let out = Self::run_fixed_coded(
-            PLUTIL_PATH,
-            &["-convert", "json", "-o", "-", "--", plist_str],
-            LAUNCHCTL_TIMEOUT,
-            controls,
-            "plutil convert launchd plist",
-            error_code::SWAP_FAILED,
-        )?;
-        if !out.success {
-            return Err(ActionError::coded(
-                error_code::SWAP_FAILED,
-                "plutil convert launchd plist failed",
-            ));
-        }
-        serde_json::from_str(&out.stdout).map_err(|_| {
-            ActionError::coded(error_code::SWAP_FAILED, "launchd plist JSON parse failed")
-        })
-    }
-
-    fn launchctl_restart(
-        &self,
-        target: &str,
-        kind: LaunchdRestartKind,
-        controls: &RunControls,
-    ) -> Result<(), ActionError> {
-        let (args, label): (&[&str], &str) = match kind {
-            LaunchdRestartKind::Sigterm => (&["kill", "SIGTERM", target], "launchctl kill SIGTERM"),
-            LaunchdRestartKind::Kickstart => (&["kickstart", "-k", target], "launchctl kickstart"),
-        };
-        let out = Self::run_fixed_coded(
+    fn launchctl_kickstart(&self, target: &str, controls: &RunControls) -> Result<(), ActionError> {
+        let out = Self::run_fixed(
             LAUNCHCTL_PATH,
-            args,
+            &["kickstart", "-k", target],
             LAUNCHCTL_TIMEOUT,
             controls,
-            label,
-            error_code::SWAP_FAILED,
-        )?;
-        if !out.success {
-            let code = out
-                .code
-                .map_or_else(|| "signal".to_owned(), |c| c.to_string());
-            return Err(ActionError::coded(
-                error_code::SWAP_FAILED,
-                format!("{label} {target} failed (exit status {code})"),
-            ));
+            "launchctl kickstart",
+        )
+        .map_err(remap_swap_error)?;
+        if out.success {
+            return Ok(());
         }
-        Ok(())
+        let code = out
+            .code
+            .map_or_else(|| "signal".to_owned(), |c| c.to_string());
+        Err(ActionError::coded(
+            error_code::SWAP_FAILED,
+            format!("launchctl kickstart -k {target} failed (exit status {code})"),
+        ))
     }
 
     fn process_executable_path(&self, pid: u32) -> Option<PathBuf> {
-        pid_executable_path(pid)
+        #[cfg(target_os = "macos")]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt as _;
+
+            let pid = libc::c_int::try_from(pid).ok()?;
+            let mut buf = vec![0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+            let size = u32::try_from(buf.len()).ok()?;
+            // SAFETY: `buf` is writable for `size` bytes and outlives the call.
+            let written = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), size) };
+            buf.truncate(usize::try_from(written).ok().filter(|n| *n > 0)?);
+            Some(PathBuf::from(OsString::from_vec(buf)))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = pid;
+            None
+        }
     }
 }
 
-#[cfg(target_os = "macos")]
-fn pid_executable_path(pid: u32) -> Option<PathBuf> {
-    use std::ffi::OsString;
-    use std::os::unix::ffi::OsStringExt as _;
-
-    let pid = libc::c_int::try_from(pid).ok()?;
-    let mut buffer = vec![0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    let size = u32::try_from(buffer.len()).ok()?;
-    // SAFETY: `buffer` is writable for `size` bytes and outlives the call.
-    let written = unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), size) };
-    let written = usize::try_from(written).ok().filter(|n| *n > 0)?;
-    buffer.truncate(written);
-    let path = PathBuf::from(OsString::from_vec(buffer));
-    Some(fs::canonicalize(&path).unwrap_or(path))
-}
-
-#[cfg(not(target_os = "macos"))]
-fn pid_executable_path(_pid: u32) -> Option<PathBuf> {
-    None
+fn remap_swap_error(err: ActionError) -> ActionError {
+    if err.code() == orbit_proto::rpc::CANCELLED {
+        err
+    } else {
+        ActionError::coded(error_code::SWAP_FAILED, err.message().to_owned())
+    }
 }
 
 /// RAII staging directory guard: removes `<state_dir>/app-install-staging/<uuid>` cleanly via
@@ -1050,7 +970,7 @@ async fn execute_install(
             verifier.as_ref(),
             &post_controls,
         );
-        let restart_outcome = swap_with_rollback(
+        let restarted = swap_with_rollback(
             &post_env,
             &dest_dir,
             &staged_app_path,
@@ -1086,10 +1006,7 @@ async fn execute_install(
             )
         })?;
 
-        let running_relaunch_needed = match restart_outcome {
-            ServiceRestartOutcome::Restarted => false,
-            ServiceRestartOutcome::NotRestarted => verifier.is_app_running(post_order.app),
-        };
+        let running_relaunch_needed = !restarted && verifier.is_app_running(post_order.app);
         Ok(AppInstallReceipt {
             app: post_order.app,
             outcome: AppInstallOutcome::Installed,
@@ -2033,7 +1950,7 @@ fn swap_with_rollback(
     user_owner: Option<(u32, u32)>,
     verifier: &dyn BundleVerifier,
     controls: &RunControls,
-) -> Result<ServiceRestartOutcome, ActionError> {
+) -> Result<bool, ActionError> {
     let rollback_app_root = env.rollback_app_root(order.app);
     let dest_dev = fs::symlink_metadata(dest_dir)
         .map_err(|_| {
@@ -2264,39 +2181,30 @@ fn swap_with_rollback(
 
     // 4c. When requested for Station, restart any running launchd job pointing into this bundle
     //     and confirm the replacement runs the new executable BEFORE pruning older rollback copies.
-    let restart_outcome =
-        restart_station_if_running(env, live_app_path, order, verifier, controls)?;
+    let restarted = restart_station_if_running(env, live_app_path, order, verifier, controls)?;
 
     // 5. Prune older rollback directories, keeping at most MAX_ROLLBACK_COPIES (1).
     //    `sibling_old` (if cross-mount) drops cleanly here while `rollback_app` remains retained.
     prune_rollback_dirs(&rollback_app_root, MAX_ROLLBACK_COPIES);
-    Ok(restart_outcome)
+    Ok(restarted)
 }
 
-/// Parses top-level `state`, `pid`, `path`, and `program` lines from `launchctl print`.
-/// Deeper-indented nested blocks (endpoints, environment) are skipped.
+/// Parses top-level `state`, `pid`, and `program` lines from `launchctl print`
+/// (skipping deeper-indented blocks such as endpoints and environment).
 fn parse_launchctl_print(text: &str) -> LaunchdJobStatus {
-    let mut status = LaunchdJobStatus {
-        state: None,
-        pid: None,
-        plist_path: None,
-        program: None,
-    };
+    let mut status = LaunchdJobStatus::default();
     for line in text.lines() {
-        let Some(top) = line.strip_prefix('\t') else {
-            continue;
-        };
-        if top.starts_with(['\t', ' ']) {
-            continue;
-        }
-        let Some((key, value)) = top.split_once(" = ") else {
+        let Some((key, value)) = line
+            .strip_prefix('\t')
+            .filter(|t| !t.starts_with(['\t', ' ']))
+            .and_then(|t| t.split_once(" = "))
+        else {
             continue;
         };
         let value = value.trim();
         match key.trim() {
             "state" if !value.is_empty() => status.state = Some(value.to_owned()),
             "pid" => status.pid = value.parse().ok().filter(|pid| *pid > 0),
-            "path" if !value.is_empty() => status.plist_path = Some(PathBuf::from(value)),
             "program" if !value.is_empty() => status.program = Some(PathBuf::from(value)),
             _ => {}
         }
@@ -2304,96 +2212,27 @@ fn parse_launchctl_print(text: &str) -> LaunchdJobStatus {
     status
 }
 
-fn plist_program(plist: &Value) -> Option<PathBuf> {
-    plist
-        .get("Program")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            plist
-                .get("ProgramArguments")
-                .and_then(Value::as_array)
-                .and_then(|args| args.first())
-                .and_then(Value::as_str)
-        })
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-}
-
-/// Returns whether the plist's `KeepAlive` setting will cause launchd to respawn the job after a
-/// clean `SIGTERM` exit.
-fn plist_keep_alive_will_restart(plist: &Value, path_exists: impl Fn(&Path) -> bool) -> bool {
-    match plist.get("KeepAlive") {
-        Some(Value::Bool(keep_alive)) => *keep_alive,
-        Some(Value::Object(dict)) => {
-            let path_state_holds = dict
-                .get("PathState")
-                .and_then(Value::as_object)
-                .is_some_and(|paths| {
-                    !paths.is_empty()
-                        && paths.iter().all(|(path, want)| {
-                            want.as_bool()
-                                .is_some_and(|expected| path_exists(Path::new(path)) == expected)
-                        })
-                });
-            path_state_holds || dict.get("SuccessfulExit").and_then(Value::as_bool) == Some(true)
-        }
-        _ => false,
-    }
-}
-
-fn path_is_inside_bundle(candidate: &Path, bundle_root: &Path) -> bool {
-    if candidate.starts_with(bundle_root) {
-        return true;
-    }
-    match (fs::canonicalize(candidate), fs::canonicalize(bundle_root)) {
-        (Ok(c), Ok(b)) => c.starts_with(b),
-        _ => false,
-    }
-}
-
-fn executable_matches_bundle(exe_path: &Path, live_app_path: &Path, main_exec: &Path) -> bool {
-    if path_is_inside_bundle(exe_path, live_app_path) {
-        return true;
-    }
-    match (fs::metadata(exe_path), fs::metadata(main_exec)) {
-        (Ok(exe_meta), Ok(want_meta)) => {
-            exe_meta.dev() == want_meta.dev() && exe_meta.ino() == want_meta.ino()
-        }
-        _ => false,
-    }
-}
-
-fn read_job_plist(
-    verifier: &dyn BundleVerifier,
-    path: &Path,
-    controls: &RunControls,
-) -> Result<Option<Value>, ActionError> {
-    match verifier.read_plist_json(path, controls) {
-        Ok(value) => Ok(Some(value)),
-        Err(err) if err.code() == orbit_proto::rpc::CANCELLED => Err(err),
-        Err(_) => Ok(None),
-    }
-}
-
-/// Restarts any loaded, currently-running Station LaunchAgent whose program points into
-/// `live_app_path`, choosing `launchctl kill SIGTERM` vs `launchctl kickstart -k` from its plist,
-/// and confirms the replacement PID runs from the new bundle before returning.
+/// Restarts any loaded, running Station LaunchAgent pointing into `live_app_path` via
+/// `launchctl kickstart -k` (which sends `SIGTERM` and spawns its replacement) and confirms the
+/// replacement PID's executable matches the new bundle's `(dev, ino)`.
 fn restart_station_if_running(
     env: &InstallEnv,
     live_app_path: &Path,
     order: &AppInstallOrder,
     verifier: &dyn BundleVerifier,
     controls: &RunControls,
-) -> Result<ServiceRestartOutcome, ActionError> {
-    if !order.restart_if_running || order.app != ApprovedMacApp::Station {
-        return Ok(ServiceRestartOutcome::NotRestarted);
-    }
-    let Some(uid) = env.primary_user_uid() else {
-        return Ok(ServiceRestartOutcome::NotRestarted);
+) -> Result<bool, ActionError> {
+    let Some(uid) = env
+        .primary_user_uid()
+        .filter(|_| order.restart_if_running && order.app == ApprovedMacApp::Station)
+    else {
+        return Ok(false);
     };
 
-    let main_exec = live_app_path.join(order.app.main_executable_path());
-    let (max_checks, poll_interval) = verifier.restart_poll_schedule();
+    let want_id = fs::metadata(live_app_path.join(order.app.main_executable_path()))
+        .ok()
+        .map(|m| (m.dev(), m.ino()));
+    let (max_checks, poll_interval) = RESTART_POLL;
     let mut restarted_any = false;
 
     for label in orbit_agent::conn_guest::host::LAUNCHD_LABELS {
@@ -2403,87 +2242,48 @@ fn restart_station_if_running(
             continue;
         };
         let job = parse_launchctl_print(&print_out);
-
-        // Leave loaded services that are not currently running alone.
         let Some(old_pid) = job.pid.filter(|_| job.state.as_deref() == Some("running")) else {
             continue;
         };
-
-        let plist_path = job.plist_path.clone().or_else(|| {
-            env.user_home_dir
-                .as_ref()
-                .map(|home| home.join(format!("Library/LaunchAgents/{label}.plist")))
-                .filter(|path| path.is_file())
-        });
-
-        let mut plist: Option<Value> = None;
-        let program = match job.program {
-            Some(p) => p,
-            None => {
-                let Some(path) = plist_path.as_deref() else {
-                    continue;
-                };
-                let loaded = read_job_plist(verifier, path, controls)?;
-                let Some(p) = loaded.as_ref().and_then(plist_program) else {
-                    continue;
-                };
-                plist = loaded;
-                p
-            }
-        };
-        if !path_is_inside_bundle(&program, live_app_path) {
+        if !job
+            .program
+            .as_deref()
+            .is_some_and(|p| p.starts_with(live_app_path))
+        {
             continue;
         }
-        if plist.is_none()
-            && let Some(path) = plist_path.as_deref()
-        {
-            plist = read_job_plist(verifier, path, controls)?;
-        }
 
-        let restart_kind = match plist.as_ref() {
-            Some(p) if plist_keep_alive_will_restart(p, Path::exists) => {
-                LaunchdRestartKind::Sigterm
-            }
-            _ => LaunchdRestartKind::Kickstart,
-        };
-        verifier.launchctl_restart(&target, restart_kind, controls)?;
+        verifier.launchctl_kickstart(&target, controls)?;
 
         let mut confirmed = false;
         for attempt in 0..max_checks {
             check_not_fenced(controls)?;
-            if let Some(after_out) = verifier.launchctl_print(&target, controls)? {
-                let after = parse_launchctl_print(&after_out);
-                if after.state.as_deref() == Some("running")
-                    && let Some(new_pid) = after.pid
-                    && new_pid != old_pid
-                    && let Some(exe_path) = verifier.process_executable_path(new_pid)
-                    && executable_matches_bundle(&exe_path, live_app_path, &main_exec)
-                {
-                    confirmed = true;
-                    break;
-                }
+            if let Some(after) = verifier
+                .launchctl_print(&target, controls)?
+                .map(|out| parse_launchctl_print(&out))
+                && after.state.as_deref() == Some("running")
+                && let Some(new_pid) = after.pid.filter(|p| *p != old_pid)
+                && let Some(exe) = verifier.process_executable_path(new_pid)
+                && fs::metadata(&exe).ok().map(|m| (m.dev(), m.ino())) == want_id
+                && want_id.is_some()
+            {
+                confirmed = true;
+                break;
             }
             if attempt + 1 < max_checks && !poll_interval.is_zero() {
                 std::thread::sleep(poll_interval);
             }
         }
-
         if !confirmed {
             return Err(ActionError::coded(
                 error_code::SWAP_FAILED,
-                format!(
-                    "managed Station launchd job {target} did not come up on the new bundle after restart"
-                ),
+                format!("managed Station launchd job {target} did not come up on the new bundle"),
             ));
         }
         restarted_any = true;
     }
 
-    Ok(if restarted_any {
-        ServiceRestartOutcome::Restarted
-    } else {
-        ServiceRestartOutcome::NotRestarted
-    })
+    Ok(restarted_any)
 }
 
 /// Moves a retired legacy bundle into a fresh rollback slot under its legacy directory name.
@@ -3008,8 +2808,6 @@ mod tests {
     struct FakeLaunchdJob {
         print_before: String,
         print_after: Option<String>,
-        plist_path: PathBuf,
-        plist: Value,
         replacement_pid: Option<(u32, PathBuf)>,
     }
 
@@ -3025,7 +2823,7 @@ mod tests {
         verify_calls: Mutex<Vec<(PathBuf, bool)>>,
         launchd_jobs: Mutex<BTreeMap<String, FakeLaunchdJob>>,
         restarted_targets: Mutex<BTreeSet<String>>,
-        restart_calls: Mutex<Vec<(String, LaunchdRestartKind)>>,
+        kickstart_calls: Mutex<Vec<String>>,
         pid_paths: Mutex<BTreeMap<u32, PathBuf>>,
     }
 
@@ -3042,7 +2840,7 @@ mod tests {
                 verify_calls: Mutex::new(Vec::new()),
                 launchd_jobs: Mutex::new(BTreeMap::new()),
                 restarted_targets: Mutex::new(BTreeSet::new()),
-                restart_calls: Mutex::new(Vec::new()),
+                kickstart_calls: Mutex::new(Vec::new()),
                 pid_paths: Mutex::new(BTreeMap::new()),
             }
         }
@@ -3157,32 +2955,12 @@ mod tests {
             }
         }
 
-        fn read_plist_json(
-            &self,
-            plist_path: &Path,
-            _controls: &RunControls,
-        ) -> Result<Value, ActionError> {
-            self.launchd_jobs
-                .lock()
-                .unwrap()
-                .values()
-                .find(|job| job.plist_path == plist_path)
-                .map(|job| job.plist.clone())
-                .ok_or_else(|| {
-                    ActionError::coded(error_code::SWAP_FAILED, "fake launchd plist missing")
-                })
-        }
-
-        fn launchctl_restart(
+        fn launchctl_kickstart(
             &self,
             target: &str,
-            kind: LaunchdRestartKind,
             _controls: &RunControls,
         ) -> Result<(), ActionError> {
-            self.restart_calls
-                .lock()
-                .unwrap()
-                .push((target.to_owned(), kind));
+            self.kickstart_calls.lock().unwrap().push(target.to_owned());
             self.restarted_targets
                 .lock()
                 .unwrap()
@@ -3201,10 +2979,6 @@ mod tests {
 
         fn process_executable_path(&self, pid: u32) -> Option<PathBuf> {
             self.pid_paths.lock().unwrap().get(&pid).cloned()
-        }
-
-        fn restart_poll_schedule(&self) -> (usize, Duration) {
-            (3, Duration::ZERO)
         }
     }
 
@@ -4335,25 +4109,57 @@ mod tests {
         }
     }
 
-    fn fake_launchctl_print(
-        target: &str,
-        state: &str,
-        pid: Option<u32>,
-        plist_path: &Path,
-        program: &Path,
-    ) -> String {
+    fn fake_launchctl_print(target: &str, state: &str, pid: Option<u32>, program: &Path) -> String {
         let pid_line = pid.map_or_else(String::new, |p| format!("\tpid = {p}\n"));
         format!(
             "{target} = {{\n\
-             \tpath = {}\n\
              \tstate = {state}\n\
              \tprogram = {}\n\
              {pid_line}\
              \t\tstate = active\n\
              }}\n",
-            plist_path.display(),
             program.display(),
         )
+    }
+
+    async fn spawn_station_archives(
+        specs: &[(&str, &str, &str)],
+    ) -> (
+        LocalHttpTestFetcher,
+        tokio::task::JoinHandle<()>,
+        Vec<AppInstallOrder>,
+    ) {
+        let mut router = Router::new();
+        let mut orders = Vec::with_capacity(specs.len());
+        for &(version, commit, path) in specs {
+            let (zip, sha) = build_station_zip(
+                "com.nckrtl.conn-server",
+                version,
+                commit,
+                Some("AppIcon"),
+                Some(format!("icns-{version}").as_bytes()),
+                None,
+            );
+            let len = zip.len() as u64;
+            let payload = Arc::new(zip);
+            router = router.route(
+                &format!("/{path}"),
+                get({
+                    let p = Arc::clone(&payload);
+                    move || {
+                        let b = (*p).clone();
+                        async move { (StatusCode::OK, b) }
+                    }
+                }),
+            );
+            orders.push(make_station_order(version, commit, len, &sha, path));
+        }
+        let (base_url, server) = spawn_archive_server(router).await;
+        let fetcher = LocalHttpTestFetcher {
+            base_url,
+            requests: Arc::new(AtomicUsize::new(0)),
+        };
+        (fetcher, server, orders)
     }
 
     #[tokio::test]
@@ -4410,34 +4216,24 @@ mod tests {
         let uid = env.primary_user_uid().unwrap();
         let live_app = env.system_applications_dir.join("Conn Server.app");
         let live_exec_path = live_app.join("Contents/MacOS/conn-server");
-        let plist_path = tmp.path().join("com.nckrtl.conn-server.plist");
         let target = format!("gui/{uid}/com.nckrtl.conn-server");
         let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
         verifier.running.store(true, Ordering::SeqCst);
         verifier.set_launchd_job(
             &target,
             FakeLaunchdJob {
-                print_before: fake_launchctl_print(
-                    &target,
-                    "running",
-                    Some(1001),
-                    &plist_path,
-                    &live_exec_path,
-                ),
+                print_before: fake_launchctl_print(&target, "running", Some(1001), &live_exec_path),
                 print_after: Some(fake_launchctl_print(
                     &target,
                     "running",
                     Some(1002),
-                    &plist_path,
                     &live_exec_path,
                 )),
-                plist_path: plist_path.clone(),
-                plist: json!({ "KeepAlive": true }),
                 replacement_pid: Some((1002, live_exec_path.clone())),
             },
         );
 
-        // Initial install of Conn Server.app v1 with restart_if_running = true restarts the
+        // Initial install of Conn Server.app v1 with restart_if_running = true kickstarts the
         // loaded running LaunchAgent onto the new bundle and clears running_relaunch_needed.
         let order_v1 = make_station_order(
             "0.8.1",
@@ -4464,8 +4260,8 @@ mod tests {
         assert!(receipt_v1.previous_commit.is_none());
         assert!(!receipt_v1.running_relaunch_needed);
         assert_eq!(
-            *verifier.restart_calls.lock().unwrap(),
-            vec![(target.clone(), LaunchdRestartKind::Sigterm)]
+            *verifier.kickstart_calls.lock().unwrap(),
+            vec![target.clone()]
         );
         assert!(live_app.join("Contents/MacOS/conn-server").is_file());
         assert!(live_app.join("Contents/Resources/AppIcon.icns").is_file());
@@ -4492,27 +4288,18 @@ mod tests {
         assert_eq!(receipt_same.outcome, AppInstallOutcome::Unchanged);
         assert_eq!(requests.load(Ordering::SeqCst), 1);
 
-        // Upgrading to v2 (with CFBundleIconFile = AppIcon.icns) swaps atomically, restarts the
+        // Upgrading to v2 (with CFBundleIconFile = AppIcon.icns) swaps atomically, kickstarts the
         // LaunchAgent onto PID 1003, and retains v1 rollback copy.
         verifier.set_launchd_job(
             &target,
             FakeLaunchdJob {
-                print_before: fake_launchctl_print(
-                    &target,
-                    "running",
-                    Some(1002),
-                    &plist_path,
-                    &live_exec_path,
-                ),
+                print_before: fake_launchctl_print(&target, "running", Some(1002), &live_exec_path),
                 print_after: Some(fake_launchctl_print(
                     &target,
                     "running",
                     Some(1003),
-                    &plist_path,
                     &live_exec_path,
                 )),
-                plist_path,
-                plist: json!({ "KeepAlive": true }),
                 replacement_pid: Some((1003, live_exec_path.clone())),
             },
         );
@@ -4538,7 +4325,7 @@ mod tests {
         assert_eq!(receipt_v2.outcome, AppInstallOutcome::Installed);
         assert_eq!(receipt_v2.previous_commit.as_deref(), Some(COMMIT_V1));
         assert!(!receipt_v2.running_relaunch_needed);
-        assert_eq!(verifier.restart_calls.lock().unwrap().len(), 2);
+        assert_eq!(verifier.kickstart_calls.lock().unwrap().len(), 2);
         assert_eq!(requests.load(Ordering::SeqCst), 2);
         let live_exec = fs::read_to_string(live_app.join("Contents/MacOS/conn-server")).unwrap();
         assert!(live_exec.contains(COMMIT_V2));
@@ -4559,244 +4346,73 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn station_restart_requested_and_done_uses_sigterm_or_kickstart_from_plist() {
-        let (v1_zip, v1_sha) = build_station_zip(
-            "com.nckrtl.conn-server",
-            "0.8.1",
-            COMMIT_V1,
-            Some("AppIcon"),
-            Some(b"icns-v1"),
-            None,
-        );
-        let (v2_zip, v2_sha) = build_station_zip(
-            "com.nckrtl.conn-server",
-            "0.8.2",
-            COMMIT_V2,
-            Some("AppIcon"),
-            Some(b"icns-v2"),
-            None,
-        );
-        let p_v1 = Arc::new(v1_zip);
-        let p_v2 = Arc::new(v2_zip);
-        let router = Router::new()
-            .route(
-                "/v1.zip",
-                get({
-                    let p = Arc::clone(&p_v1);
-                    move || {
-                        let b = (*p).clone();
-                        async move { (StatusCode::OK, b) }
-                    }
-                }),
-            )
-            .route(
-                "/v2.zip",
-                get({
-                    let p = Arc::clone(&p_v2);
-                    move || {
-                        let b = (*p).clone();
-                        async move { (StatusCode::OK, b) }
-                    }
-                }),
-            );
-        let (base_url, server) = spawn_archive_server(router).await;
-        let fetcher = LocalHttpTestFetcher {
-            base_url,
-            requests: Arc::new(AtomicUsize::new(0)),
-        };
-
+    async fn station_restart_requested_and_done_kickstarts_running_job() {
+        let (fetcher, server, orders) =
+            spawn_station_archives(&[("0.8.1", COMMIT_V1, "v1.zip")]).await;
         let tmp = tempfile::tempdir().unwrap();
         let env = test_env(&tmp);
         let uid = env.primary_user_uid().unwrap();
         let live_app = env.system_applications_dir.join("Conn Server.app");
         let live_exec = live_app.join("Contents/MacOS/conn-server");
-        let userdata_dir = tmp.path().join("userdata");
-        fs::create_dir_all(&userdata_dir).unwrap();
+        let target = format!("gui/{uid}/com.t3tools.t3code.service");
 
-        // Case 1: mini's label (com.t3tools.t3code.service) with KeepAlive PathState holding ->
-        // uses `launchctl kill SIGTERM` and confirms the replacement PID runs the new bundle.
-        let t3_target = format!("gui/{uid}/com.t3tools.t3code.service");
-        let t3_plist = tmp.path().join("com.t3tools.t3code.service.plist");
-        let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
+        let verifier = Arc::new(FakeVerifier::new(live_app));
         verifier.running.store(true, Ordering::SeqCst);
         verifier.set_launchd_job(
-            &t3_target,
+            &target,
             FakeLaunchdJob {
-                print_before: fake_launchctl_print(
-                    &t3_target,
-                    "running",
-                    Some(2001),
-                    &t3_plist,
-                    &live_exec,
-                ),
+                print_before: fake_launchctl_print(&target, "running", Some(2001), &live_exec),
                 print_after: Some(fake_launchctl_print(
-                    &t3_target,
+                    &target,
                     "running",
                     Some(2002),
-                    &t3_plist,
                     &live_exec,
                 )),
-                plist_path: t3_plist.clone(),
-                plist: json!({
-                    "RunAtLoad": false,
-                    "KeepAlive": {
-                        "PathState": {
-                            userdata_dir.display().to_string(): true
-                        }
-                    }
-                }),
-                replacement_pid: Some((2002, live_exec.clone())),
+                replacement_pid: Some((2002, live_exec)),
             },
         );
 
-        let order_v1 = make_station_order("0.8.1", COMMIT_V1, p_v1.len() as u64, &v1_sha, "v1.zip");
-        let r1: AppInstallReceipt = serde_json::from_value(
+        let receipt: AppInstallReceipt = serde_json::from_value(
             run_with_deps(
                 &env,
                 &fetcher,
                 verifier.clone(),
-                &serde_json::to_value(&order_v1).unwrap(),
+                &serde_json::to_value(&orders[0]).unwrap(),
                 &RunControls::default(),
             )
             .await
-            .expect("v1 with PathState KeepAlive should succeed"),
+            .expect("restart requested and done should succeed"),
         )
         .unwrap();
-        assert!(!r1.running_relaunch_needed);
-        assert_eq!(
-            *verifier.restart_calls.lock().unwrap(),
-            vec![(t3_target.clone(), LaunchdRestartKind::Sigterm)]
-        );
-
-        // Case 2: plist without KeepAlive that would restart it -> uses `launchctl kickstart -k`.
-        verifier.restart_calls.lock().unwrap().clear();
-        verifier.set_launchd_job(
-            &t3_target,
-            FakeLaunchdJob {
-                print_before: fake_launchctl_print(
-                    &t3_target,
-                    "running",
-                    Some(2002),
-                    &t3_plist,
-                    &live_exec,
-                ),
-                print_after: Some(fake_launchctl_print(
-                    &t3_target,
-                    "running",
-                    Some(2003),
-                    &t3_plist,
-                    &live_exec,
-                )),
-                plist_path: t3_plist,
-                plist: json!({ "RunAtLoad": true, "KeepAlive": false }),
-                replacement_pid: Some((2003, live_exec)),
-            },
-        );
-        let order_v2 = make_station_order("0.8.2", COMMIT_V2, p_v2.len() as u64, &v2_sha, "v2.zip");
-        let r2: AppInstallReceipt = serde_json::from_value(
-            run_with_deps(
-                &env,
-                &fetcher,
-                verifier.clone(),
-                &serde_json::to_value(&order_v2).unwrap(),
-                &RunControls::default(),
-            )
-            .await
-            .expect("v2 without KeepAlive should succeed via kickstart -k"),
-        )
-        .unwrap();
-        assert!(!r2.running_relaunch_needed);
-        assert_eq!(
-            *verifier.restart_calls.lock().unwrap(),
-            vec![(t3_target, LaunchdRestartKind::Kickstart)]
-        );
+        assert!(!receipt.running_relaunch_needed);
+        assert_eq!(*verifier.kickstart_calls.lock().unwrap(), vec![target]);
 
         server.abort();
     }
 
     #[tokio::test]
     async fn station_restart_leaves_unloaded_stopped_or_foreign_jobs_alone() {
-        let (v1_zip, v1_sha) = build_station_zip(
-            "com.nckrtl.conn-server",
-            "0.8.1",
-            COMMIT_V1,
-            Some("AppIcon"),
-            Some(b"icns-v1"),
-            None,
-        );
-        let (v2_zip, v2_sha) = build_station_zip(
-            "com.nckrtl.conn-server",
-            "0.8.2",
-            COMMIT_V2,
-            Some("AppIcon"),
-            Some(b"icns-v2"),
-            None,
-        );
-        let (v3_zip, v3_sha) = build_station_zip(
-            "com.nckrtl.conn-server",
-            "0.8.3",
-            COMMIT_V3,
-            Some("AppIcon"),
-            Some(b"icns-v3"),
-            None,
-        );
-        let p_v1 = Arc::new(v1_zip);
-        let p_v2 = Arc::new(v2_zip);
-        let p_v3 = Arc::new(v3_zip);
-        let router = Router::new()
-            .route(
-                "/v1.zip",
-                get({
-                    let p = Arc::clone(&p_v1);
-                    move || {
-                        let b = (*p).clone();
-                        async move { (StatusCode::OK, b) }
-                    }
-                }),
-            )
-            .route(
-                "/v2.zip",
-                get({
-                    let p = Arc::clone(&p_v2);
-                    move || {
-                        let b = (*p).clone();
-                        async move { (StatusCode::OK, b) }
-                    }
-                }),
-            )
-            .route(
-                "/v3.zip",
-                get({
-                    let p = Arc::clone(&p_v3);
-                    move || {
-                        let b = (*p).clone();
-                        async move { (StatusCode::OK, b) }
-                    }
-                }),
-            );
-        let (base_url, server) = spawn_archive_server(router).await;
-        let fetcher = LocalHttpTestFetcher {
-            base_url,
-            requests: Arc::new(AtomicUsize::new(0)),
-        };
-
+        let (fetcher, server, orders) = spawn_station_archives(&[
+            ("0.8.1", COMMIT_V1, "v1.zip"),
+            ("0.8.2", COMMIT_V2, "v2.zip"),
+            ("0.8.3", COMMIT_V3, "v3.zip"),
+        ])
+        .await;
         let tmp = tempfile::tempdir().unwrap();
         let env = test_env(&tmp);
         let uid = env.primary_user_uid().unwrap();
         let live_app = env.system_applications_dir.join("Conn Server.app");
         let live_exec = live_app.join("Contents/MacOS/conn-server");
         let target = format!("gui/{uid}/com.nckrtl.conn-server");
-        let plist_path = tmp.path().join("com.nckrtl.conn-server.plist");
         let verifier = Arc::new(FakeVerifier::new(live_app));
 
-        // 1. No launchd job loaded at all: installs cleanly without invoking launchctl restart.
-        let order_v1 = make_station_order("0.8.1", COMMIT_V1, p_v1.len() as u64, &v1_sha, "v1.zip");
+        // 1. No launchd job loaded: installs cleanly without kickstarting.
         let r1: AppInstallReceipt = serde_json::from_value(
             run_with_deps(
                 &env,
                 &fetcher,
                 verifier.clone(),
-                &serde_json::to_value(&order_v1).unwrap(),
+                &serde_json::to_value(&orders[0]).unwrap(),
                 &RunControls::default(),
             )
             .await
@@ -4804,32 +4420,23 @@ mod tests {
         )
         .unwrap();
         assert!(!r1.running_relaunch_needed);
-        assert!(verifier.restart_calls.lock().unwrap().is_empty());
+        assert!(verifier.kickstart_calls.lock().unwrap().is_empty());
 
         // 2. Loaded job pointing into the bundle, but NOT running (no PID): left alone.
         verifier.set_launchd_job(
             &target,
             FakeLaunchdJob {
-                print_before: fake_launchctl_print(
-                    &target,
-                    "not running",
-                    None,
-                    &plist_path,
-                    &live_exec,
-                ),
+                print_before: fake_launchctl_print(&target, "not running", None, &live_exec),
                 print_after: None,
-                plist_path: plist_path.clone(),
-                plist: json!({ "KeepAlive": false }),
                 replacement_pid: None,
             },
         );
-        let order_v2 = make_station_order("0.8.2", COMMIT_V2, p_v2.len() as u64, &v2_sha, "v2.zip");
         let r2: AppInstallReceipt = serde_json::from_value(
             run_with_deps(
                 &env,
                 &fetcher,
                 verifier.clone(),
-                &serde_json::to_value(&order_v2).unwrap(),
+                &serde_json::to_value(&orders[1]).unwrap(),
                 &RunControls::default(),
             )
             .await
@@ -4837,7 +4444,7 @@ mod tests {
         )
         .unwrap();
         assert!(!r2.running_relaunch_needed);
-        assert!(verifier.restart_calls.lock().unwrap().is_empty());
+        assert!(verifier.kickstart_calls.lock().unwrap().is_empty());
 
         // 3. Running job whose program points OUTSIDE the destination bundle: left alone.
         verifier.set_launchd_job(
@@ -4847,183 +4454,98 @@ mod tests {
                     &target,
                     "running",
                     Some(3001),
-                    &plist_path,
                     Path::new("/usr/local/bin/conn-server"),
                 ),
                 print_after: None,
-                plist_path,
-                plist: json!({ "KeepAlive": true }),
                 replacement_pid: None,
             },
         );
-        let order_v3 = make_station_order("0.8.3", COMMIT_V3, p_v3.len() as u64, &v3_sha, "v3.zip");
         run_with_deps(
             &env,
             &fetcher,
             verifier.clone(),
-            &serde_json::to_value(&order_v3).unwrap(),
+            &serde_json::to_value(&orders[2]).unwrap(),
             &RunControls::default(),
         )
         .await
         .expect("install with job pointing outside destination bundle should leave it alone");
-        assert!(verifier.restart_calls.lock().unwrap().is_empty());
+        assert!(verifier.kickstart_calls.lock().unwrap().is_empty());
 
         server.abort();
     }
 
     #[tokio::test]
     async fn station_restart_fails_without_pruning_rollback_when_replacement_never_comes_up() {
-        let (v1_zip, v1_sha) = build_station_zip(
-            "com.nckrtl.conn-server",
-            "0.8.1",
-            COMMIT_V1,
-            Some("AppIcon"),
-            Some(b"icns-v1"),
-            None,
-        );
-        let (v2_zip, v2_sha) = build_station_zip(
-            "com.nckrtl.conn-server",
-            "0.8.2",
-            COMMIT_V2,
-            Some("AppIcon"),
-            Some(b"icns-v2"),
-            None,
-        );
-        let (v3_zip, v3_sha) = build_station_zip(
-            "com.nckrtl.conn-server",
-            "0.8.3",
-            COMMIT_V3,
-            Some("AppIcon"),
-            Some(b"icns-v3"),
-            None,
-        );
-        let p_v1 = Arc::new(v1_zip);
-        let p_v2 = Arc::new(v2_zip);
-        let p_v3 = Arc::new(v3_zip);
-        let router = Router::new()
-            .route(
-                "/v1.zip",
-                get({
-                    let p = Arc::clone(&p_v1);
-                    move || {
-                        let b = (*p).clone();
-                        async move { (StatusCode::OK, b) }
-                    }
-                }),
-            )
-            .route(
-                "/v2.zip",
-                get({
-                    let p = Arc::clone(&p_v2);
-                    move || {
-                        let b = (*p).clone();
-                        async move { (StatusCode::OK, b) }
-                    }
-                }),
-            )
-            .route(
-                "/v3.zip",
-                get({
-                    let p = Arc::clone(&p_v3);
-                    move || {
-                        let b = (*p).clone();
-                        async move { (StatusCode::OK, b) }
-                    }
-                }),
-            );
-        let (base_url, server) = spawn_archive_server(router).await;
-        let fetcher = LocalHttpTestFetcher {
-            base_url,
-            requests: Arc::new(AtomicUsize::new(0)),
-        };
-
+        let (fetcher, server, orders) = spawn_station_archives(&[
+            ("0.8.1", COMMIT_V1, "v1.zip"),
+            ("0.8.2", COMMIT_V2, "v2.zip"),
+            ("0.8.3", COMMIT_V3, "v3.zip"),
+        ])
+        .await;
         let tmp = tempfile::tempdir().unwrap();
         let env = test_env(&tmp);
         let uid = env.primary_user_uid().unwrap();
         let live_app = env.system_applications_dir.join("Conn Server.app");
         let live_exec = live_app.join("Contents/MacOS/conn-server");
         let target = format!("gui/{uid}/com.t3tools.t3code.service");
-        let plist_path = tmp.path().join("com.t3tools.t3code.service.plist");
-        let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
+        let verifier = Arc::new(FakeVerifier::new(live_app));
 
         // Seed v1 then upgrade to v2 (no job loaded yet) so 1 rollback copy (v1) exists on disk.
-        let order_v1 = make_station_order("0.8.1", COMMIT_V1, p_v1.len() as u64, &v1_sha, "v1.zip");
-        run_with_deps(
-            &env,
-            &fetcher,
-            verifier.clone(),
-            &serde_json::to_value(&order_v1).unwrap(),
-            &RunControls::default(),
-        )
-        .await
-        .expect("v1 seed");
-        let order_v2 = make_station_order("0.8.2", COMMIT_V2, p_v2.len() as u64, &v2_sha, "v2.zip");
-        run_with_deps(
-            &env,
-            &fetcher,
-            verifier.clone(),
-            &serde_json::to_value(&order_v2).unwrap(),
-            &RunControls::default(),
-        )
-        .await
-        .expect("v2 seed");
-
+        for order in &orders[..2] {
+            run_with_deps(
+                &env,
+                &fetcher,
+                verifier.clone(),
+                &serde_json::to_value(order).unwrap(),
+                &RunControls::default(),
+            )
+            .await
+            .expect("seed install");
+        }
         let rollback_root = env.rollback_app_root(ApprovedMacApp::Station);
         assert_eq!(fs::read_dir(&rollback_root).unwrap().count(), 1);
 
-        // Now upgrade to v3 while the LaunchAgent is running, but the replacement never comes up
-        // (stays `not running` after SIGTERM).
+        // Upgrade to v3 while running, but replacement never comes up (`not running`).
         verifier.set_launchd_job(
             &target,
             FakeLaunchdJob {
-                print_before: fake_launchctl_print(
-                    &target,
-                    "running",
-                    Some(4001),
-                    &plist_path,
-                    &live_exec,
-                ),
+                print_before: fake_launchctl_print(&target, "running", Some(4001), &live_exec),
                 print_after: Some(fake_launchctl_print(
                     &target,
                     "not running",
                     None,
-                    &plist_path,
                     &live_exec,
                 )),
-                plist_path: plist_path.clone(),
-                plist: json!({ "KeepAlive": true }),
                 replacement_pid: None,
             },
         );
-        let order_v3 = make_station_order("0.8.3", COMMIT_V3, p_v3.len() as u64, &v3_sha, "v3.zip");
         let err = run_with_deps(
             &env,
             &fetcher,
             verifier.clone(),
-            &serde_json::to_value(&order_v3).unwrap(),
+            &serde_json::to_value(&orders[2]).unwrap(),
             &RunControls::default(),
         )
         .await
         .expect_err("install must fail when replacement never comes up");
         assert_eq!(err.code(), error_code::SWAP_FAILED);
         assert_eq!(
-            *verifier.restart_calls.lock().unwrap(),
-            vec![(target.clone(), LaunchdRestartKind::Sigterm)]
+            *verifier.kickstart_calls.lock().unwrap(),
+            vec![target.clone()]
         );
 
-        // Older rollback copies MUST NOT be pruned on handover failure (both v1 and v2 stay).
+        // Older rollback copies MUST NOT be pruned on handover failure (both v1 and v2 stay),
+        // and persisted local receipt must still record v2.
         assert_eq!(
             fs::read_dir(&rollback_root).unwrap().count(),
             2,
             "older rollback copy must not be pruned when restart handover fails"
         );
-        // Persisted local receipt must still record v2 (not v3).
         let persisted = read_installed_record(&env.receipt_path(ApprovedMacApp::Station))
             .expect("v2 receipt remains");
         assert_eq!(persisted.source_commit, COMMIT_V2);
 
-        // Also verify a replacement PID whose executable is still inside a rollback copy is
-        // rejected (never mistaken for the new bundle).
+        // Replacement PID still pointing at a rollback copy's inode must also fail handover.
         let stale_rollback_exec = fs::read_dir(&rollback_root)
             .unwrap()
             .next()
@@ -5034,22 +4556,13 @@ mod tests {
         verifier.set_launchd_job(
             &target,
             FakeLaunchdJob {
-                print_before: fake_launchctl_print(
-                    &target,
-                    "running",
-                    Some(4001),
-                    &plist_path,
-                    &live_exec,
-                ),
+                print_before: fake_launchctl_print(&target, "running", Some(4001), &live_exec),
                 print_after: Some(fake_launchctl_print(
                     &target,
                     "running",
                     Some(4002),
-                    &plist_path,
                     &live_exec,
                 )),
-                plist_path,
-                plist: json!({ "KeepAlive": true }),
                 replacement_pid: Some((4002, stale_rollback_exec)),
             },
         );
@@ -5057,7 +4570,7 @@ mod tests {
             &env,
             &fetcher,
             verifier,
-            &serde_json::to_value(&order_v3).unwrap(),
+            &serde_json::to_value(&orders[2]).unwrap(),
             &RunControls::default(),
         )
         .await
