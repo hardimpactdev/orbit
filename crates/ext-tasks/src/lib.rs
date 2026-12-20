@@ -16,6 +16,7 @@
 //! - A Project with tasks that have not ended cannot be destroyed (`project.has_task_groups`); otherwise its task
 //!   history goes with it.
 
+mod annotation;
 mod archive;
 /// The migration that creates `task_attention_events`, for the tests of its backfill.
 #[cfg(test)]
