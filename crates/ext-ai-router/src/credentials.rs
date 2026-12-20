@@ -521,6 +521,8 @@ mod tests {
             status: "active".into(),
             power: "running".into(),
             busy: false,
+            starting_commit: None,
+            vm_template: None,
         };
         assert!(serves(&instance, "dev"));
         assert!(!serves(&instance, "other"));

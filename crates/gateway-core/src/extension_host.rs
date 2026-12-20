@@ -740,6 +740,7 @@ impl<S: Resources> Host for GatewayHost<S> {
             let busy =
                 crate::operations::instances::busy(id, &crate::operations::instances::busy_kinds())
                     .await;
+            let vm_template = instances::vm_template(id).await.map_err(db_error)?;
             Ok(instances::get(id).await.map_err(db_error)?.map(|i| {
                 let production = i.is_production();
                 InstanceFacts {
@@ -754,6 +755,8 @@ impl<S: Resources> Host for GatewayHost<S> {
                     status: i.status,
                     power: i.power,
                     busy,
+                    starting_commit: i.starting_commit,
+                    vm_template,
                 }
             }))
         })

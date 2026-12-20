@@ -986,6 +986,40 @@ pub(crate) async fn set_applied_policy(task: i64, policy: Option<&str>) -> Resul
     Ok(())
 }
 
+/// Records what the task's copy actually started from, in the caller's fenced transaction. A value the copy did not
+/// report keeps the one recorded before, so a replayed start never erases it.
+pub(crate) async fn record_actual_base(
+    task: i64,
+    commit: Option<&str>,
+    vm_template: Option<&str>,
+) -> Result<()> {
+    sql(
+        "UPDATE task_instances SET actual_base_commit = COALESCE(?2, actual_base_commit),
+            actual_vm_template = COALESCE(?3, actual_vm_template)
+         WHERE task_id = ?1",
+    )?
+    .bind(task)
+    .bind(commit)
+    .bind(vm_template)
+    .statement()
+    .await?;
+    Ok(())
+}
+
+/// The commit and `VMPal` template the task's copy was recorded starting from, if any.
+pub(crate) async fn actual_base(task: i64) -> Result<(Option<String>, Option<String>)> {
+    let Some(row) = sql(
+        "SELECT actual_base_commit, actual_vm_template FROM task_instances WHERE task_id = ?1",
+    )?
+    .bind(task)
+    .select_one()
+    .await?
+    else {
+        return Ok((None, None));
+    };
+    Ok((row.try_get(0)?, row.try_get(1)?))
+}
+
 pub(crate) async fn provisioned(task: i64, instance: i64, now: DateTime<Utc>) -> Result<()> {
     sql(
         "UPDATE task_instances SET instance_id = ?2, start_requested_at = NULL, waiting_code = NULL,

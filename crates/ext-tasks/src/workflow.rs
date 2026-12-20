@@ -1055,10 +1055,21 @@ async fn first_turn(task: i64) -> HostResult<Workflow> {
 
 /// Saves a newly bound task's first implementer turn, pending, in the caller's transaction: the transaction that binds
 /// the task's Instance. A restart after it commits resends the turn with its saved request ID ([`reconcile`]), so no
-/// running task is left with an Instance and no workflow. A task that already has a workflow keeps it.
-pub(crate) async fn queue_first_turn(task: i64) -> HostResult<()> {
+/// running task is left with an Instance and no workflow. A task that already has a workflow keeps it. `note`, such as
+/// the base recheck's drift note, goes at the end of the first turn's prompt.
+pub(crate) async fn queue_first_turn(task: i64, note: Option<&str>) -> HostResult<()> {
     if store::workflow(task).await?.is_none() {
-        store::save(task, &first_turn(task).await?).await?;
+        let mut workflow = first_turn(task).await?;
+        if let Some(note) = note
+            && let Step::Agent(active) = &mut workflow.step
+            && let Turn::Pending {
+                prompt: Some(prompt),
+                ..
+            } = &mut active.turn
+        {
+            let _ = write!(prompt, "\n\n{note}");
+        }
+        store::save(task, &workflow).await?;
     }
     Ok(())
 }
