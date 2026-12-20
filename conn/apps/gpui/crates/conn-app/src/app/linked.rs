@@ -1469,6 +1469,7 @@ impl ConnApp {
                 host: self.orbit.node.as_ref().map(|n| n.name.clone()),
                 server_environment_id: self.server_config.environment_id().map(str::to_owned),
                 connection: Some(connection),
+                pending: None,
                 current: current.is_none(),
                 kind: conn_panel_device::ScreenCandidateKind::Host,
             });
@@ -1515,6 +1516,7 @@ impl ConnApp {
                 key: id,
                 label,
                 connection: Some(connection),
+                pending: None,
                 kind: if is_instance {
                     conn_panel_device::ScreenCandidateKind::Instance
                 } else {
@@ -1538,12 +1540,37 @@ impl ConnApp {
                     host: target.node_name().map(str::to_owned),
                     server_environment_id: Some(target.server_id.clone()),
                     connection: None,
+                    pending: self.pending_screen_reason(&target.server_id),
                     current: current.as_deref() == Some(target.server_id.as_str()),
                     kind: conn_panel_device::ScreenCandidateKind::Instance,
                 });
             }
         }
         candidates
+    }
+
+    /// Why an unconnected screen-discovery Instance is not connecting yet: a recorded pairing
+    /// failure, a certificate mismatch on its held connection, or repeated reconnect failures.
+    fn pending_screen_reason(&self, environment_id: &str) -> Option<String> {
+        if let Some(failure) = self.linked.pair_failures.get(environment_id) {
+            return Some(failure.error.clone());
+        }
+        if self
+            .linked
+            .set
+            .as_ref()
+            .and_then(|set| set.connection(environment_id))
+            .is_some_and(Connection::trust_rejected)
+        {
+            return Some("Certificate mismatch".to_owned());
+        }
+        if matches!(
+            self.linked.statuses.get(environment_id),
+            Some(ConnectionStatus::Reconnecting { attempt }) if *attempt >= 3
+        ) {
+            return Some("Can't connect".to_owned());
+        }
+        None
     }
 
     /// Hands [`Self::screen_candidates`] to the right panel.
@@ -2752,12 +2779,9 @@ impl ConnApp {
             self.linked.freshly_paired.remove(&environment_id);
         }
         self.watch_linked_status(&environment_id, &status, cx);
-        let was_connected = matches!(
-            self.linked.statuses.get(&environment_id),
-            Some(ConnectionStatus::Connected)
-        );
+        let changed = self.linked.statuses.get(&environment_id) != Some(&status);
         self.linked.statuses.insert(environment_id.clone(), status);
-        if was_connected != connected {
+        if changed {
             self.sync_screen_candidates(cx);
         }
         if connected
@@ -2906,6 +2930,7 @@ impl ConnApp {
                 wait_ms / 1000
             );
         }
+        self.sync_screen_candidates(cx);
         self.fail_pending_child_of(
             environment_id,
             format!("Couldn’t connect to {label}: {error}"),

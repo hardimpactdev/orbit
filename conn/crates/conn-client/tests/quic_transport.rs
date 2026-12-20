@@ -39,19 +39,20 @@ async fn next_connected(events: &mut tokio::sync::mpsc::Receiver<ClientEvent>) {
     }
 }
 
-/// Minimal HTTP/WS test server that answers `GET /.well-known/t3/environment` with a bogus
-/// QUIC endpoint (forcing UDP/QUIC handshake failure) and then accepts `/ws?orchestrationProtocol=3`
-/// (or rejects v3 with 426 and accepts v2).
+/// Minimal HTTP/WS test server that answers `GET /.well-known/t3/environment` with a matching
+/// closed UDP port (forcing UDP/QUIC handshake failure on the same port) and then accepts
+/// `/ws?orchestrationProtocol=3` (or rejects v3 with 426 and accepts v2).
 async fn start_fallback_server(support_v3: bool) -> Result<Url, Box<dyn std::error::Error>> {
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-
-    // Pick a closed UDP port by binding then dropping a socket, and advertise a syntactically
-    // valid 64-hex certSha256 so UDP/QUIC fails as a transport error (not a trust/pin error)
-    // and exercises automatic fast fallback to WS v3 / WS v2.
-    let bogus_udp = std::net::UdpSocket::bind("127.0.0.1:0")?;
-    let closed_port = bogus_udp.local_addr()?.port();
-    drop(bogus_udp);
+    // Pick a loopback TCP port whose matching UDP port is unoccupied, so QUIC is genuinely
+    // attempted and fails as a transport error (not skipped for port translation).
+    let (listener, addr, closed_port) = loop {
+        let candidate = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = candidate.local_addr()?;
+        if let Ok(udp) = std::net::UdpSocket::bind(("127.0.0.1", addr.port())) {
+            drop(udp);
+            break (candidate, addr, addr.port());
+        }
+    };
 
     tokio::spawn(async move {
         loop {

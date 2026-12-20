@@ -1286,6 +1286,205 @@ fn device_panel_demands_awake_macos_instances_while_open_and_releases_on_close(
     });
 }
 
+#[gpui_kit::test]
+fn device_discovery_pending_reasons_and_recovery_to_connected_probe(cx: &mut TestAppContext) {
+    use conn_client::{ConnectionStatus, Credential, ServerConfig};
+    use conn_desktop::orbit::tasks::PowerState;
+    use conn_desktop::orbit::{OrbitFleet, OrbitServerTarget, OrbitTargetKind, OrbitTargetStatus};
+    use conn_state::RightPanelTab;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    cx.executor().allow_parking();
+    let mut fleet = OrbitFleet::from_targets(
+        vec![
+            OrbitServerTarget {
+                server_id: "env-studio".to_owned(),
+                label: "studio".to_owned(),
+                url: "http://10.44.0.18:3773".to_owned(),
+                server_version: None,
+                registered_by: Some("studio".to_owned()),
+                status: OrbitTargetStatus::Registered,
+                cleanup_pending: false,
+                kind: OrbitTargetKind::Node {
+                    node_name: "studio".to_owned(),
+                    roles: Vec::new(),
+                    is_primary_agent: false,
+                },
+            },
+            OrbitServerTarget {
+                server_id: "env-mac-581".to_owned(),
+                label: "task-581".to_owned(),
+                url: "http://10.44.0.18:3800".to_owned(),
+                server_version: None,
+                registered_by: Some("studio".to_owned()),
+                status: OrbitTargetStatus::Registered,
+                cleanup_pending: false,
+                kind: OrbitTargetKind::Instance {
+                    instance_id: 581,
+                    instance_name: "task-581".to_owned(),
+                    project_id: Some(1),
+                    project_name: Some("orbit".to_owned()),
+                    project_slug: Some("orbit".to_owned()),
+                    node_name: Some("studio".to_owned()),
+                    instance_url: None,
+                    power_state: Some(PowerState::Running),
+                },
+            },
+        ],
+        None,
+    );
+    fleet.registry_nodes = serde_json::from_value(serde_json::json!([
+        {"name": "studio", "host": "10.44.0.18", "wireguard_ip": "10.44.0.18", "online": true, "platform": "macos"}
+    ]))
+    .expect("registry nodes");
+
+    let (_, app) = mount_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.select_thread("thread-selected", cx);
+            app.set_fleet_for_test(fleet);
+            app.select_right_panel_tab(RightPanelTab::Device, cx);
+        });
+    });
+
+    let pending_reason = |cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            app.read(cx)
+                .screen_candidates_for_test()
+                .into_iter()
+                .find(|c| c.key == "env-mac-581")
+                .map(|c| (c.connection.is_some(), c.pending))
+        })
+    };
+
+    // Initial discovery row: Connecting… (no connection, no pending error).
+    assert_eq!(pending_reason(cx), Some((false, None)));
+
+    // 1. Pairing failure surfaces its error immediately.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.pairing_failed_for_test("env-mac-581", "Orbit refused session", cx);
+        });
+    });
+    assert_eq!(
+        pending_reason(cx),
+        Some((false, Some("Orbit refused session".to_owned())))
+    );
+
+    // 2. Repeated reconnect (attempts 1..2 stay Connecting, attempt >= 3 reports "Can't connect").
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            // Clear the earlier pairing failure by simulating a Connected then Reconnecting edge.
+            app.set_linked_status_for_test("env-mac-581", ConnectionStatus::Connected, cx);
+            app.set_linked_status_for_test(
+                "env-mac-581",
+                ConnectionStatus::Reconnecting { attempt: 2 },
+                cx,
+            );
+        });
+    });
+    assert_eq!(
+        pending_reason(cx),
+        Some((false, None)),
+        "attempt 2 stays Connecting…"
+    );
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_linked_status_for_test(
+                "env-mac-581",
+                ConnectionStatus::Reconnecting { attempt: 3 },
+                cx,
+            );
+        });
+    });
+    assert_eq!(
+        pending_reason(cx),
+        Some((false, Some("Can't connect".to_owned())))
+    );
+
+    // 3. A held connection whose QUIC pin fails surfaces "Certificate mismatch".
+    let trust_reject_url = crate::live::RT.block_on(async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let body = serde_json::json!({
+            "environmentId": "env-mac-581",
+            "binaryProtocolVersion": 3,
+            "quic": {
+                "port": addr.port(),
+                "certSha256": "invalid-pin-must-reject",
+                "alpn": "conn-v3"
+            }
+        })
+        .to_string();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        url::Url::parse(&format!("http://{addr}")).expect("url")
+    });
+
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.connect_linked_for_test(
+                "env-mac-581",
+                ServerConfig {
+                    http_base_url: trust_reject_url,
+                    credential: Credential::Bearer("tok".to_owned()),
+                },
+                cx,
+            );
+        });
+    });
+
+    let quic_disabled = std::env::var("CONN_QUIC").ok().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        )
+    });
+    if !quic_disabled {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            cx.run_until_parked();
+            if pending_reason(cx) == Some((false, Some("Certificate mismatch".to_owned()))) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "held connection with QUIC trust_rejected must surface Certificate mismatch, got {:?}",
+                pending_reason(cx)
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    // 4. A later Connected edge moves the candidate to a live connection with pending: None.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_linked_status_for_test("env-mac-581", ConnectionStatus::Connected, cx);
+        });
+    });
+    assert_eq!(
+        pending_reason(cx),
+        Some((true, None)),
+        "Connected moves candidate onto its live connection for normal probing"
+    );
+}
+
 // --- 2B-3: the Tasks panel's agent page on an empty device cache -----------------------------
 //
 // These run the real app on a fresh `threads.sqlite3` in an isolated config directory (never

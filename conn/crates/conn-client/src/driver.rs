@@ -698,17 +698,29 @@ pub(crate) async fn fetch_environment_discovery(base: &url::Url) -> Option<Envir
 
 fn should_try_quic(
     preference: ProtocolPreference,
+    http_base_url: &url::Url,
     discovery: Option<&EnvironmentDiscovery>,
 ) -> bool {
     if quic_env_override() == Some(false) {
         return false;
     }
+    let Some(quic) = discovery.and_then(|d| d.quic.as_ref()) else {
+        return false;
+    };
+    // A different URL port means the HTTP endpoint is translated (a forward or proxy), so the
+    // advertised in-guest UDP port is not known to exist on this host. Skip QUIC before dialing
+    // instead of risking a misrouted UDP handshake against another server on the same host.
+    if http_base_url.port_or_known_default() != Some(quic.port) {
+        debug!(
+            url_port = ?http_base_url.port_or_known_default(),
+            quic_port = quic.port,
+            "conn-client skipping QUIC: advertised port differs from HTTP URL port"
+        );
+        return false;
+    }
     match preference {
         ProtocolPreference::JsonWsV2 | ProtocolPreference::BinaryWsV3 => false,
-        ProtocolPreference::QuicThenBinaryWsV3 => true,
-        ProtocolPreference::Auto => {
-            quic_env_override() == Some(true) || discovery.and_then(|d| d.quic.as_ref()).is_some()
-        }
+        ProtocolPreference::QuicThenBinaryWsV3 | ProtocolPreference::Auto => true,
     }
 }
 
@@ -1057,8 +1069,11 @@ pub(crate) async fn run(
         let mut quic_session: Option<QuicTransport> = None;
         let mut ws_v3_already_tried = false;
 
-        if should_try_quic(guards.protocol, discovery.as_ref())
-            && let Some(quic_info) = discovery.as_ref().and_then(|d| d.quic.as_ref())
+        if should_try_quic(
+            guards.protocol,
+            &state.config.http_base_url,
+            discovery.as_ref(),
+        ) && let Some(quic_info) = discovery.as_ref().and_then(|d| d.quic.as_ref())
         {
             let skip_quic = state
                 .udp_negative_hint
@@ -3670,6 +3685,62 @@ mod tests {
                 }
             ),
             "Live(Replace) must arrive AFTER Synchronized, got {second:?}"
+        );
+    }
+
+    #[test]
+    fn should_try_quic_requires_matching_url_port() {
+        if quic_env_override() == Some(false) {
+            return;
+        }
+        let discovery = EnvironmentDiscovery {
+            environment_id: "env-1".to_owned(),
+            binary_protocol_version: Some(3),
+            quic: Some(conn_proto::QuicEndpointInfo {
+                port: 3773,
+                cert_sha256: "a".repeat(64),
+                alpn: "conn-v3".to_owned(),
+            }),
+        };
+
+        let same_port = url::Url::parse("http://10.44.0.18:3773").expect("url");
+        let translated_port = url::Url::parse("http://10.44.0.18:3800").expect("url");
+        let https_default_port = url::Url::parse("https://conn.example.test").expect("url");
+
+        for pref in [
+            ProtocolPreference::Auto,
+            ProtocolPreference::QuicThenBinaryWsV3,
+        ] {
+            assert!(
+                should_try_quic(pref, &same_port, Some(&discovery)),
+                "matching port must try QUIC for {pref:?}"
+            );
+            assert!(
+                !should_try_quic(pref, &translated_port, Some(&discovery)),
+                "translated port must skip QUIC for {pref:?}"
+            );
+            assert!(
+                !should_try_quic(pref, &https_default_port, Some(&discovery)),
+                "default 443 port != 3773 must skip QUIC for {pref:?}"
+            );
+        }
+
+        let https_matching = EnvironmentDiscovery {
+            environment_id: "env-2".to_owned(),
+            binary_protocol_version: Some(3),
+            quic: Some(conn_proto::QuicEndpointInfo {
+                port: 443,
+                cert_sha256: "a".repeat(64),
+                alpn: "conn-v3".to_owned(),
+            }),
+        };
+        assert!(
+            should_try_quic(
+                ProtocolPreference::Auto,
+                &https_default_port,
+                Some(&https_matching),
+            ),
+            "known default port 443 matching quic.port must try QUIC"
         );
     }
 }
