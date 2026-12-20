@@ -30,8 +30,7 @@ pub fn ruleset(table: &Ruleset) -> String {
 }
 
 /// Formats a single [`Rule`] as one `nft` statement line (without leading indentation).
-#[must_use]
-pub fn rule(r: &Rule) -> String {
+fn rule(r: &Rule) -> String {
     let mut parts = format_exprs(&r.exprs);
     if !r.comment.is_empty() {
         parts.push(format!("comment \"{}\"", r.comment));

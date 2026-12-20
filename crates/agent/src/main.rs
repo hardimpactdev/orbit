@@ -71,8 +71,7 @@ use anyhow::Context;
 use chrono::{DateTime, Utc};
 #[cfg(target_os = "linux")]
 use orbit_proto::{
-    DEFAULT_AGENT_UNIT, DEFAULT_NAME_PREFIX, DEFAULT_SUBJECT_PREFIX, is_name_prefix,
-    is_subject_token, subject,
+    DEFAULT_AGENT_UNIT, DEFAULT_SUBJECT_PREFIX, is_name_prefix, is_subject_token, subject,
 };
 #[cfg(target_os = "linux")]
 use std::time::Duration;
@@ -95,68 +94,24 @@ pub struct Config {
 #[cfg(target_os = "linux")]
 impl Config {
     fn from_env() -> anyhow::Result<Self> {
-        let var =
-            |name: &str, default: &str| std::env::var(name).unwrap_or_else(|_| default.into());
-        let port = |name: &str, default: u16| -> anyhow::Result<u16> {
-            match std::env::var(name) {
-                Ok(v) => v
-                    .parse()
-                    .ok()
-                    .filter(|p| *p > 0)
-                    .with_context(|| format!("{name} must be a port number")),
-                Err(_) => Ok(default),
-            }
-        };
-        let opt_str = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
-        let prefix = var("ORBIT_NAME_PREFIX", DEFAULT_NAME_PREFIX);
-        let nats_url = var("ORBIT_NATS_URL", "nats://127.0.0.1:4222");
-        let nats_port =
-            nats_port(&nats_url).context("ORBIT_NATS_URL must name a valid NATS server address")?;
-        let firewall_ports = transport_ports(std::env::var("ORBIT_FIREWALL_PORTS"))?;
+        Self::from_env_with(|name| std::env::var(name).ok())
+    }
+
+    pub(crate) fn from_env_with(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        let var = |name: &str, default: &str| get(name).unwrap_or_else(|| default.into());
+        let roles = executor::roles::Settings::from_env(&get)?;
         Ok(Self {
-            roles: executor::roles::Settings {
-                firewall_ports,
-                agent_nats_port: nats_port,
-                http_port: orbit_proto::role_settings::DEFAULT_CADDY_HTTP_PORT,
-                https_port: orbit_proto::role_settings::DEFAULT_CADDY_HTTPS_PORT,
-                websocket_port: port("ORBIT_WEBSOCKET_PORT", 8790)?,
-                postgres_port: port("ORBIT_POSTGRES_PORT", 5432)?,
-                mailpit_smtp_port: orbit_proto::role_settings::DEFAULT_MAILPIT_SMTP_PORT,
-                mailpit_ui_port: orbit_proto::role_settings::DEFAULT_MAILPIT_UI_PORT,
-                varnish_port: orbit_proto::role_settings::DEFAULT_VARNISH_PORT,
-                varnish_admin_port: orbit_proto::role_settings::DEFAULT_VARNISH_ADMIN_PORT,
-                varnish_origin_port: orbit_proto::role_settings::DEFAULT_VARNISH_ORIGIN_PORT,
-                varnish_memory_mb: orbit_proto::role_settings::DEFAULT_VARNISH_MEMORY_MB,
-                varnish_ignore_cookies: orbit_proto::role_settings::default_varnish_ignore_cookies(
-                ),
-                state: format!("/var/lib/{prefix}/agent"),
-                instance_proxy: opt_str("ORBIT_INSTANCE_PROXY"),
-                instance_project: None,
-                instance_pool: None,
-                zfs_parent_dataset: None,
-                zfs_arc_max: None,
-                release_pool_size: None,
-                role_settings: None,
-                runtimes: None,
-                station: None,
-                station_url: executor::roles::EphemeralUrl::none(),
-                broker: None,
-                pki: None,
-                agent: executor::roles::AgentBinary::current()
-                    .context("read the running agent binary")?,
-                wireguard_interface: opt_str("ORBIT_WIREGUARD_INTERFACE"),
-                prefix,
-            },
-            nats_url,
-            nats_credentials: std::env::var_os("ORBIT_NATS_CREDENTIALS")
+            roles,
+            nats_url: var("ORBIT_NATS_URL", executor::roles::DEFAULT_NATS_URL),
+            nats_credentials: get("ORBIT_NATS_CREDENTIALS")
                 .context(
                     "ORBIT_NATS_CREDENTIALS is required: the file with the node's NATS nkey seed",
                 )?
                 .into(),
-            node: std::env::var("ORBIT_NODE").context("ORBIT_NODE is required")?,
+            node: get("ORBIT_NODE").context("ORBIT_NODE is required")?,
             subject_prefix: var("ORBIT_SUBJECT_PREFIX", DEFAULT_SUBJECT_PREFIX),
             agent_unit: var("ORBIT_AGENT_UNIT", DEFAULT_AGENT_UNIT),
-            hibernation: wake::idle::Settings::from_env(|name| std::env::var(name).ok())?,
+            hibernation: wake::idle::Settings::from_env(&get)?,
         })
     }
 
@@ -387,18 +342,6 @@ async fn connect_nats(
     .with_context(|| format!("connect to NATS at {}", config.nats_url))?;
     refresh.attach(&client);
     Ok(client)
-}
-
-#[cfg(target_os = "linux")]
-fn transport_ports(
-    configured: Result<String, std::env::VarError>,
-) -> anyhow::Result<Option<orbit_proto::firewall::TransportPorts>> {
-    match configured {
-        Ok(raw) => serde_json::from_str(&raw).ok().map(Some),
-        Err(std::env::VarError::NotPresent) => Some(None),
-        Err(_) => None,
-    }
-    .context("ORBIT_FIREWALL_PORTS must contain the Gateway's transport ports")
 }
 
 /// Restores the saved netlink firewall table BEFORE connecting to NATS so host policy and saved deny rules are
@@ -856,7 +799,9 @@ mod tests {
     #[test]
     fn missing_transport_environment_leaves_ports_unconfigured() {
         assert_eq!(
-            transport_ports(Err(std::env::VarError::NotPresent)).unwrap(),
+            executor::roles::Settings::from_env(|_| None)
+                .unwrap()
+                .firewall_ports,
             None
         );
     }
