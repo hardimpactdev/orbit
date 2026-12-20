@@ -6429,20 +6429,22 @@ mod tests {
 
     #[test]
     fn converge_leaves_pinned_stopped_and_unrecorded_containers_alone() {
+        // Instance IDs no other test holds: converge takes each container's process-wide instance lock, and a parallel
+        // test holding the same ID would make it skip that container.
         let items = [
-            container("instance-3", "Running", Some("10.253.0.30")),
-            container("instance-4", "Stopped", None),
-            container("instance-5", "Frozen", None),
-            container("instance-6", "Running", None),
+            container("instance-6433", "Running", Some("10.253.0.30")),
+            container("instance-6434", "Stopped", None),
+            container("instance-6435", "Frozen", None),
+            container("instance-6436", "Running", None),
         ];
         let out = pin_running_addresses(
             &mut Maintenance::development(),
             &items,
             "orbit",
             &recorded(&[
-                ("instance-3", "10.253.0.30"),
-                ("instance-4", "10.253.0.40"),
-                ("instance-5", "10.253.0.50"),
+                ("instance-6433", "10.253.0.30"),
+                ("instance-6434", "10.253.0.40"),
+                ("instance-6435", "10.253.0.50"),
             ]),
             |name| panic!("read {name}"),
             |name, _| panic!("pin {name}"),
