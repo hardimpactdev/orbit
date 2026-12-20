@@ -826,8 +826,11 @@ async fn attempt(
     // Every start path claims the task's start for this attempt before it changes anything: a manual, resumed, queued
     // or retried attempt that ran before stops matching, so its late completion has no effect. A task with no
     // reservation yet is claimed when provisioning reserves its name.
-    let mut owner = tasks::transaction(async { Ok(store::claim_attempt(id).await?) }).await?;
-    match provision(host, id, start, trigger, &mut admitted, &mut owner).await {
+    let mut owner = match tasks::transaction(async { Ok(store::claim_attempt(id).await?) }).await? {
+        Some(attempt) => Owner::Claimed(attempt),
+        None => Owner::Unclaimed,
+    };
+    match Box::pin(provision(host, id, start, trigger, &mut admitted, &mut owner)).await {
         Ok(Provisioned::Instance(instance, attempt)) => {
             admitted.signal();
             if let Err(error) = workflow::start(host, id, evidence.as_deref(), &attempt).await {
@@ -869,11 +872,25 @@ async fn attempt(
                     start_retry(&**host, id, &error, kept).await?
                 }
             };
-            end_wait(id, owner.as_ref(), trigger, &error, retry).await?;
+            end_wait(id, &owner, trigger, &error, retry).await?;
             admitted.signal();
             Err(error)
         }
     }
+}
+
+/// What a provisioning attempt holds of the task's start, for the writes its failure makes.
+#[derive(Debug, Clone, Default)]
+enum Owner {
+    /// No reservation existed to claim: the attempt failed before it reserved the task's name.
+    #[default]
+    Unclaimed,
+    /// The attempt owns the start while this claim still matches.
+    Claimed(store::Attempt),
+    /// The attempt that owned the start gave its reservation back itself, after core refused its copy before any
+    /// Instance existed. Its failure still ends the request, flags and retries, unless a newer start reserved the name
+    /// again since.
+    Released,
 }
 
 /// The refusal of a provisioning attempt whose task start a newer attempt or a cancel took over. The attempt stops
@@ -894,6 +911,8 @@ async fn fenced<T: Send>(
     attempt: &store::Attempt,
     work: impl Future<Output = HostResult<T>> + Send,
 ) -> HostResult<T> {
+    // Boxed, so the check adds no copy of a large `work` to every caller's future.
+    let work = Box::pin(work);
     tasks::transaction(async {
         if !store::fence(id, attempt).await? {
             return Err(superseded());
@@ -996,12 +1015,12 @@ async fn turn_failed(
 /// attempt that failed before any reservation existed to claim.
 async fn end_wait(
     id: i64,
-    attempt: Option<&store::Attempt>,
+    owner: &Owner,
     trigger: Trigger,
     error: &Refusal,
     retry: Option<StartRetry>,
 ) -> HostResult<()> {
-    let work = async {
+    let work = Box::pin(async {
         // A transient failure keeps the requested start policy for its retry; any other ends it.
         let kept = match retry {
             Some(_) => store::StartPolicy::Keep,
@@ -1034,10 +1053,19 @@ async fn end_wait(
             tasks::publish(tasks::UPDATED, id).await?;
         }
         Ok(())
-    };
-    match attempt {
-        Some(attempt) => fenced(id, attempt, work).await,
-        None => tasks::transaction(work).await,
+    });
+    match owner {
+        Owner::Claimed(attempt) => fenced(id, attempt, work).await,
+        Owner::Released => {
+            tasks::transaction(async {
+                if store::task_instance(id).await?.is_some() {
+                    return Err(superseded());
+                }
+                work.await
+            })
+            .await
+        }
+        Owner::Unclaimed => tasks::transaction(work).await,
     }
 }
 
@@ -1053,10 +1081,13 @@ async fn provision(
     start: Option<Start>,
     trigger: Trigger,
     admitted: &mut AdmissionSignal,
-    owner: &mut Option<store::Attempt>,
+    owner: &mut Owner,
 ) -> HostResult<Provisioned> {
     let requested = start.is_some();
-    let claimed = owner.clone();
+    let claimed = match owner {
+        Owner::Claimed(attempt) => Some(attempt.clone()),
+        Owner::Unclaimed | Owner::Released => None,
+    };
     let (project, binding, target, attempt) = tasks::transaction(async {
         let task = group(id).await?;
         let binding = store::task_instance(id).await?;
@@ -1103,7 +1134,7 @@ async fn provision(
         Ok((task.project_id, binding, target, attempt))
     })
     .await?;
-    *owner = Some(attempt.clone());
+    *owner = Owner::Claimed(attempt.clone());
     let runner = target.runner().cloned();
     // A start without a policy keeps the one its waiting start stored.
     let start = match (start, binding.start_policy.as_deref()) {
@@ -1259,6 +1290,8 @@ async fn provision(
             if let Some(runner) = &runner
                 && release_refused(&**host, id, project, &name, Some(&attempt)).await?
             {
+                // This attempt gave the reservation back itself: its failure still ends the request.
+                *owner = Owner::Released;
                 // The reservation held the slot: the host's queue can use it now.
                 queue::wake(host, &runner.node).await;
             }
@@ -1514,12 +1547,12 @@ async fn release_refused(
     if host.restricted_instance(project, name).await?.is_some() {
         return Ok(false);
     }
-    let work = async {
+    let work = Box::pin(async {
         if store::release_reservation(id).await? {
             tasks::publish(tasks::UPDATED, id).await?;
         }
         Ok(())
-    };
+    });
     match attempt {
         Some(attempt) => fenced(id, attempt, work).await?,
         None => tasks::transaction(work).await?,
