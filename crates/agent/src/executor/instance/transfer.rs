@@ -621,6 +621,8 @@ fn development_import(ctx: &Context, params: &Value) -> Result<Value, String> {
             .and_then(|()| match &p.conn {
                 Some(conn) => {
                     super::conn::migrate_stopped_unit(&ctx.roles.effective(), &project, &name)?;
+                    // The export names the source node: the Instance boots naming this one.
+                    super::conn::write_orbit_instance(&project, &name, conn)?;
                     super::conn::publish(
                         &project,
                         &name,
@@ -773,11 +775,11 @@ struct PublishConnParams {
 pub fn transfer_publish_conn(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p: PublishConnParams = parse(params)?;
     p.conn.check()?;
-    super::conn::publish(
-        &project(&ctx.roles),
-        &container_name(p.instance_id),
-        &p.conn,
-    )?;
+    let (project, name) = (project(&ctx.roles), container_name(p.instance_id));
+    if super::conn::write_orbit_instance(&project, &name, &p.conn)? {
+        super::conn::signal_reload(&project, &name);
+    }
+    super::conn::publish(&project, &name, &p.conn)?;
     Ok(json!({}))
 }
 

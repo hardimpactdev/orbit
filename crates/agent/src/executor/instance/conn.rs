@@ -11,6 +11,10 @@
 //!   proxy device, and adds the workspace as its project once. Answers `{environment_id, version}`.
 //! - Before a copy's first start ([`prepare_copy`]): the copy's own proxy port and unit. The seed holds its default's, and
 //!   two proxies on one port would stop the copy's start.
+//! - `/etc/orbit/instance` ([`Conn::orbit_instance_file`]): the Instance's Orbit Project and identity, which Conn Server
+//!   reads for its `orbitInstance`. [`start`], [`prepare_copy`] (before the copy's server first boots) and a transfer's
+//!   import and publication write it; `instance.dev_env` rewrites its `ORBIT_URL` when the domain changes. It is
+//!   separate from `/etc/orbit/instance.env` and holds no secret.
 //! - `conn.session_issue` ([`session_issue`]): one session that lasts until revoked, through the server's own CLI as
 //!   `agent`. Its token leaves the node only sealed to the key the order names.
 //! - `conn.session_revoke` ([`session_revoke`]): revokes the sessions under the given subjects through the server's HTTP API, which closes their open
@@ -130,6 +134,184 @@ pub struct Conn {
     pub label: String,
     /// The title of the workspace's project.
     pub title: String,
+    /// The Orbit Project's id, for `/etc/orbit/instance`. An older Gateway order leaves out every identity field.
+    #[serde(default)]
+    pub project_id: Option<u64>,
+    /// The Instance's id.
+    #[serde(default)]
+    pub instance_id: Option<u64>,
+    /// The Orbit Project's slug.
+    #[serde(default)]
+    pub project_slug: Option<String>,
+    /// The Instance's name.
+    #[serde(default)]
+    pub instance_name: Option<String>,
+    /// The node that serves the Instance: a transfer's destination.
+    #[serde(default)]
+    pub node_name: Option<String>,
+    /// The Instance's `https://<primary Route domain>`.
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+/// The root-owned file Conn Server reads for its `orbitInstance` (`conn-server/src/environment.rs`). It is not
+/// `instance.env`, the dev servers' `EnvironmentFile`: the two never merge.
+pub(crate) const ORBIT_INSTANCE_PATH: &str = "/etc/orbit/instance";
+
+/// A value Conn Server takes verbatim: one line of printable characters without leading or trailing blanks or quote.
+fn plain_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 255
+        && value.trim() == value
+        && !value.starts_with('"')
+        && value.chars().all(|c| !c.is_control())
+}
+
+/// `ORBIT_PROJECT_NAME` quoted as Conn Server's `orbit_project_name` reads it: `\`, `"` and `$` escaped, newlines as
+/// `\n` and `\r`, nothing expanded. `None` for a name Conn Server would drop (blank or with other controls).
+fn quoted_project_name(name: &str) -> Option<String> {
+    if name.trim().is_empty()
+        || name
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\r')
+    {
+        return None;
+    }
+    let mut out = String::with_capacity(name.len() + 2);
+    out.push('"');
+    for c in name.chars() {
+        match c {
+            '\\' | '"' | '$' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    Some(out)
+}
+
+/// An `http`/`https` URL of printable characters without blanks.
+fn orbit_url(url: &str) -> bool {
+    (url.starts_with("https://") || url.starts_with("http://"))
+        && url.len() <= 2048
+        && url.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// Replaces the `ORBIT_URL` line of a rendered `/etc/orbit/instance` with `url`'s, or drops it for none. Every other
+/// line stays as it was.
+pub(crate) fn with_orbit_url(file: &str, url: Option<&str>) -> String {
+    let mut out: String = file
+        .lines()
+        .filter(|line| {
+            line.split_once('=')
+                .is_none_or(|(key, _)| key.trim() != "ORBIT_URL")
+        })
+        .flat_map(|line| [line, "\n"])
+        .collect();
+    if let Some(url) = url.filter(|u| orbit_url(u)) {
+        out.push_str(&format!("ORBIT_URL={url}\n"));
+    }
+    out
+}
+
+impl Conn {
+    /// The container's `/etc/orbit/instance`, or `None` for an order without the Instance's ids (an older Gateway). The
+    /// ids are positive decimals without leading zeros; an optional fact Conn Server would refuse is left out.
+    pub fn orbit_instance_file(&self) -> Option<String> {
+        let project_id = self.project_id.filter(|id| *id > 0)?;
+        let instance_id = self.instance_id.filter(|id| *id > 0)?;
+        let mut out = format!(
+            "# Managed by Orbit.\nORBIT_PROJECT_ID={project_id}\nORBIT_INSTANCE_ID={instance_id}\n"
+        );
+        let plain = |key: &str, value: &Option<String>, out: &mut String| {
+            if let Some(value) = value.as_deref().filter(|v| plain_value(v)) {
+                out.push_str(&format!("{key}={value}\n"));
+            }
+        };
+        plain("ORBIT_PROJECT", &self.project_slug, &mut out);
+        if let Some(name) = quoted_project_name(&self.title) {
+            out.push_str(&format!("ORBIT_PROJECT_NAME={name}\n"));
+        }
+        plain("ORBIT_INSTANCE", &self.instance_name, &mut out);
+        plain("ORBIT_NODE", &self.node_name, &mut out);
+        Some(with_orbit_url(&out, self.url.as_deref()))
+    }
+}
+
+/// Writes `conn`'s `/etc/orbit/instance` (root, `0644`, published atomically in a running container) when the order
+/// names the Instance's ids. Answers whether the file changed.
+pub(super) fn write_orbit_instance(project: &str, name: &str, conn: &Conn) -> Result<bool, String> {
+    let Some(content) = conn.orbit_instance_file() else {
+        return Ok(false);
+    };
+    incus::push_file_changed(
+        project,
+        name,
+        ORBIT_INSTANCE_PATH,
+        0,
+        0,
+        "0644",
+        content.as_bytes(),
+    )
+}
+
+/// Tells a running Conn Server to re-read `/etc/orbit/instance` (`docs/orbit-instance-reload.md`). Best effort: its
+/// inotify watch and two-second poll pick the file up anyway. Conn Server 0.4.0 and older stop on `SIGHUP`, so only a
+/// running server whose binary reports a later version gets it.
+pub(super) fn signal_reload(project: &str, name: &str) {
+    let Ok(out) = exec(
+        project,
+        name,
+        15,
+        &["sh", "-c", SERVICE_VERSION_SCRIPT, "sh", UNIT],
+    ) else {
+        return;
+    };
+    let mut lines = out.lines();
+    let (Some(pid), Some(version)) = (lines.next(), lines.next()) else {
+        return;
+    };
+    if !pid.bytes().all(|b| b.is_ascii_digit()) || pid.is_empty() || !reloads_on_sighup(version) {
+        return;
+    }
+    let _ = exec(project, name, 15, &["kill", "-HUP", "--", pid]);
+}
+
+/// Prints the main process id of the active unit `$1` and its binary's `--version` line; nothing when it does not run.
+const SERVICE_VERSION_SCRIPT: &str = r#"
+set -eu
+props=$(systemctl show --property=ActiveState --property=MainPID -- "$1")
+active=$(printf '%s\n' "$props" | sed -n 's/^ActiveState=//p')
+pid=$(printf '%s\n' "$props" | sed -n 's/^MainPID=//p')
+case "$pid" in
+    ''|*[!0-9]*|0) exit 0 ;;
+esac
+[ "$active" = active ] || exit 0
+printf '%s\n' "$pid"
+"/proc/$pid/exe" --version 2>/dev/null | head -n 1
+"#;
+
+/// Whether a `conn-server X.Y.Z ...` version line names a server that reloads on `SIGHUP`: any release after 0.4.0.
+pub(crate) fn reloads_on_sighup(version_line: &str) -> bool {
+    let Some(version) = version_line
+        .strip_prefix("conn-server ")
+        .and_then(|rest| rest.split_whitespace().next())
+    else {
+        return false;
+    };
+    let core = version.split(['-', '+']).next().unwrap_or_default();
+    let parts: Vec<u64> = match core.split('.').map(str::parse).collect() {
+        Ok(parts) => parts,
+        Err(_) => return false,
+    };
+    let [major, minor, patch] = parts[..] else {
+        return false;
+    };
+    (major, minor, patch) > (0, 4, 0)
 }
 
 impl Conn {
@@ -287,6 +469,15 @@ pub fn prepare_copy(
     } else {
         remove_socket_unit_files(&client, project, name)?;
     }
+    // The seed holds its default's `/etc/orbit/instance`: the copy names itself before its server first boots, or,
+    // for an order without its ids, names no Instance rather than its default.
+    if conn.orbit_instance_file().is_none() {
+        let path = FilePath::new(project, name, ORBIT_INSTANCE_PATH).map_err(incus_error)?;
+        client
+            .delete_file(path, Instant::now() + Duration::from_secs(30))
+            .map_err(incus_error)?;
+    }
+    write_orbit_instance(project, name, conn)?;
     publish(project, name, conn)
 }
 
@@ -540,6 +731,7 @@ pub fn start(
     let (active_id, pinned_binary) = roles::runtime::ensure_host_station(&s, station_use(started))?;
     let socket_activation = binary_supports_socket_activation(Path::new(&pinned_binary));
     let environment_changed = sync_model_env(ctx, project, name)?;
+    let identity_changed = write_orbit_instance(project, name, conn)?;
     let socket_changed = if socket_activation {
         write_socket_unit(&client, project, name)?
     } else {
@@ -563,6 +755,10 @@ pub fn start(
     )?;
     if !socket_activation && remove_socket_unit_files(&client, project, name)? {
         let _ = exec(project, name, 30, &["systemctl", "daemon-reload"]);
+    }
+    if identity_changed && !changed {
+        // A server that kept running re-reads its Orbit facts.
+        signal_reload(project, name);
     }
     // Best-effort one-time cleanup of legacy per-container `/opt/conn-server` only after the
     // service is confirmed running from `<runtime_root>/conn-server/...`.
@@ -1769,6 +1965,340 @@ mod tests {
             port: 4801,
             label: "feature.shop".into(),
             title: "Shop".into(),
+            project_id: None,
+            instance_id: None,
+            project_slug: None,
+            instance_name: None,
+            node_name: None,
+            url: None,
+        }
+    }
+
+    /// The `conn` order the Gateway sends for Instance `instance_id` named `name` on `node`.
+    fn order(instance_id: u64, name: &str, node: &str, url: Option<&str>) -> Conn {
+        serde_json::from_value(json!({
+            "listen": "10.44.0.10", "port": 4801, "label": format!("{name}.shop"),
+            "title": "Shop \"Main\" $HOME \\ 50%", "project_id": 12, "instance_id": instance_id,
+            "project_slug": "shop", "instance_name": name, "node_name": node, "url": url,
+        }))
+        .unwrap()
+    }
+
+    /// Conn Server's `parse_orbit_instance` and `orbit_project_name` (`conn-server/src/environment.rs`), line for line,
+    /// so the rendered file is proved against the reader's contract. Answers the parsed facts by key.
+    fn conn_server_parse(text: &str) -> Option<BTreeMap<&'static str, String>> {
+        use std::collections::HashMap;
+        let fields: HashMap<_, _> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.starts_with('#'))
+            .filter_map(|line| line.split_once('='))
+            .map(|(key, value)| (key.trim(), value.trim()))
+            .collect();
+        let field = |name| fields.get(name).copied().filter(|value| !value.is_empty());
+        let id = |name| {
+            let value = field(name)?;
+            if value.starts_with('0') || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            let number = value.parse::<i64>().ok()?;
+            (number <= 9_007_199_254_740_991).then_some(number)
+        };
+        let project_name = |value: &str| -> Option<String> {
+            let Some(quoted) = value.strip_prefix('"') else {
+                return Some(value.to_owned());
+            };
+            let mut chars = quoted.strip_suffix('"')?.chars();
+            let mut name = String::new();
+            while let Some(ch) = chars.next() {
+                name.push(match ch {
+                    '\\' => match chars.next()? {
+                        ch @ ('\\' | '"' | '$') => ch,
+                        'n' => '\n',
+                        'r' => '\r',
+                        _ => return None,
+                    },
+                    '"' => return None,
+                    ch => ch,
+                });
+            }
+            (!name.trim().is_empty()).then_some(name)
+        };
+        let mut out = BTreeMap::new();
+        out.insert("project_id", id("ORBIT_PROJECT_ID")?.to_string());
+        out.insert("instance_id", id("ORBIT_INSTANCE_ID")?.to_string());
+        let url =
+            field("ORBIT_URL").filter(|v| v.starts_with("https://") || v.starts_with("http://"));
+        for (key, value) in [
+            ("project_slug", field("ORBIT_PROJECT").map(str::to_owned)),
+            (
+                "project_name",
+                field("ORBIT_PROJECT_NAME").and_then(project_name),
+            ),
+            ("instance_name", field("ORBIT_INSTANCE").map(str::to_owned)),
+            ("node_name", field("ORBIT_NODE").map(str::to_owned)),
+            ("url", url.map(str::to_owned)),
+        ] {
+            if let Some(value) = value {
+                out.insert(key, value);
+            }
+        }
+        Some(out)
+    }
+
+    #[test]
+    fn the_orbit_instance_file_names_the_instance_as_conn_server_reads_it() {
+        let file = order(345, "feature-x", "shark", Some("https://x.shop.orbit"))
+            .orbit_instance_file()
+            .unwrap();
+        assert_eq!(
+            file,
+            "# Managed by Orbit.\nORBIT_PROJECT_ID=12\nORBIT_INSTANCE_ID=345\nORBIT_PROJECT=shop\n\
+             ORBIT_PROJECT_NAME=\"Shop \\\"Main\\\" \\$HOME \\\\ 50%\"\nORBIT_INSTANCE=feature-x\n\
+             ORBIT_NODE=shark\nORBIT_URL=https://x.shop.orbit\n"
+        );
+        let parsed = conn_server_parse(&file).unwrap();
+        assert_eq!(parsed["project_id"], "12");
+        assert_eq!(parsed["instance_id"], "345");
+        assert_eq!(parsed["project_slug"], "shop");
+        assert_eq!(parsed["project_name"], "Shop \"Main\" $HOME \\ 50%");
+        assert_eq!(parsed["instance_name"], "feature-x");
+        assert_eq!(parsed["node_name"], "shark");
+        assert_eq!(parsed["url"], "https://x.shop.orbit");
+        assert!(!file.contains("APP_URL"), "never merged with instance.env");
+    }
+
+    #[test]
+    fn project_names_with_shell_syntax_and_newlines_round_trip_unexpanded() {
+        for name in [
+            "Shop",
+            "$(rm -rf /) `id` ${HOME}",
+            "a\\nb \"quoted\" 'single'",
+            "line\nbreak\rreturn",
+            "  padded  ",
+            "#hash = equals",
+            "Ünïcødé ✓",
+        ] {
+            let conn = Conn {
+                title: name.into(),
+                ..order(7, "t", "n", None)
+            };
+            let file = conn.orbit_instance_file().unwrap();
+            assert_eq!(file.lines().count(), 7, "{name:?} stays on one line");
+            assert_eq!(
+                conn_server_parse(&file).unwrap()["project_name"],
+                name,
+                "{name:?}"
+            );
+        }
+        // A blank name or one with other control characters is left out; the ids still parse.
+        for name in ["   ", "bell\u{7}"] {
+            let conn = Conn {
+                title: name.into(),
+                ..order(7, "t", "n", None)
+            };
+            let file = conn.orbit_instance_file().unwrap();
+            assert!(!file.contains("ORBIT_PROJECT_NAME"), "{name:?}");
+            assert_eq!(conn_server_parse(&file).unwrap()["instance_id"], "7");
+        }
+    }
+
+    #[test]
+    fn the_url_is_optional_and_only_http_or_https() {
+        let none = order(8, "t", "n", None).orbit_instance_file().unwrap();
+        assert!(!none.contains("ORBIT_URL"));
+        assert!(!conn_server_parse(&none).unwrap().contains_key("url"));
+        for bad in [
+            "ftp://x",
+            "https://a b",
+            "x.shop.orbit",
+            "https://x\nORBIT_INSTANCE_ID=1",
+        ] {
+            let file = order(8, "t", "n", Some(bad)).orbit_instance_file().unwrap();
+            assert!(!file.contains("ORBIT_URL"), "{bad:?}");
+            assert_eq!(conn_server_parse(&file).unwrap()["instance_id"], "8");
+        }
+    }
+
+    #[test]
+    fn an_order_without_ids_writes_no_file_and_older_orders_still_parse() {
+        let old: Conn = serde_json::from_value(json!({
+            "listen": "10.44.0.10", "port": 4801, "label": "feature.shop", "title": "Shop",
+        }))
+        .unwrap();
+        old.check().unwrap();
+        assert_eq!(old.orbit_instance_file(), None);
+        // Zero is not a positive id.
+        assert_eq!(
+            Conn {
+                instance_id: Some(0),
+                ..order(1, "t", "n", None)
+            }
+            .orbit_instance_file(),
+            None
+        );
+        // Optional facts that would break a line are left out, never written raw.
+        let file = Conn {
+            instance_name: Some("x\nORBIT_INSTANCE_ID=1".into()),
+            node_name: Some(" padded".into()),
+            ..order(9, "t", "n", None)
+        }
+        .orbit_instance_file()
+        .unwrap();
+        assert!(!file.contains("ORBIT_INSTANCE="));
+        assert!(!file.contains("ORBIT_NODE"));
+        assert_eq!(conn_server_parse(&file).unwrap()["instance_id"], "9");
+    }
+
+    /// A copy's file replaces its seed's whole: nothing of the default's id or name survives.
+    #[test]
+    fn a_copy_overwrites_the_default_instance_file_it_inherited() {
+        let seed = order(3, "default", "shark", Some("https://shop.orbit"))
+            .orbit_instance_file()
+            .unwrap();
+        let copy = order(345, "task-746", "shark", None)
+            .orbit_instance_file()
+            .unwrap();
+        assert_ne!(seed, copy);
+        let parsed = conn_server_parse(&copy).unwrap();
+        assert_eq!(parsed["instance_id"], "345");
+        assert_eq!(parsed["instance_name"], "task-746");
+        assert!(!parsed.contains_key("url"), "not the default's URL");
+        assert!(!copy.contains("ORBIT_INSTANCE_ID=3\n"));
+        assert!(!copy.contains("default"));
+    }
+
+    /// A transfer's destination order names the new node; the rest of the identity stays.
+    #[test]
+    fn a_transfer_names_the_destination_node() {
+        let source = order(345, "feature-x", "shark", Some("https://x.shop.orbit"));
+        let moved = order(345, "feature-x", "beast", Some("https://x.shop.orbit"));
+        let (before, after) = (
+            conn_server_parse(&source.orbit_instance_file().unwrap()).unwrap(),
+            conn_server_parse(&moved.orbit_instance_file().unwrap()).unwrap(),
+        );
+        assert_eq!(before["node_name"], "shark");
+        assert_eq!(after["node_name"], "beast");
+        let mut rest = after.clone();
+        rest.insert("node_name", "shark".into());
+        assert_eq!(rest, before);
+    }
+
+    #[test]
+    fn with_orbit_url_replaces_only_the_url_line() {
+        let file = order(345, "feature-x", "shark", Some("https://old.shop.orbit"))
+            .orbit_instance_file()
+            .unwrap();
+        let renamed = with_orbit_url(&file, Some("https://new.shop.orbit"));
+        assert_eq!(
+            renamed,
+            file.replace("https://old.shop.orbit", "https://new.shop.orbit")
+        );
+        let dropped = with_orbit_url(&file, None);
+        assert_eq!(
+            dropped,
+            file.replace("ORBIT_URL=https://old.shop.orbit\n", "")
+        );
+        assert_eq!(
+            with_orbit_url(&renamed, Some("https://new.shop.orbit")),
+            renamed
+        );
+        let added = with_orbit_url(&dropped, Some("https://new.shop.orbit"));
+        assert_eq!(
+            conn_server_parse(&added).unwrap()["url"],
+            "https://new.shop.orbit"
+        );
+    }
+
+    /// A container for `dev_env::apply`: its files by path, whether it runs, what ran and how often Conn was told to
+    /// reload.
+    struct Container {
+        files: BTreeMap<String, String>,
+        running: bool,
+        reloads: usize,
+    }
+
+    impl super::super::dev_env::Target for Container {
+        fn write(&mut self, path: &str, content: &str) -> Result<bool, String> {
+            Ok(self.files.insert(path.into(), content.into()).as_deref() != Some(content))
+        }
+        fn running(&mut self) -> Result<bool, String> {
+            Ok(self.running)
+        }
+        fn run(&mut self, _argv: &[&str]) -> Result<(), String> {
+            Ok(())
+        }
+        fn read(&mut self, path: &str) -> Result<Option<String>, String> {
+            Ok(self.files.get(path).cloned())
+        }
+        fn reload_conn(&mut self) {
+            self.reloads += 1;
+        }
+    }
+
+    /// A rename's (or a Route change's) `instance.dev_env` points `ORBIT_URL` at the new domain beside `instance.env`,
+    /// and tells a running Conn Server to reload; the two files stay apart.
+    #[test]
+    fn a_rename_rewrites_the_orbit_url_and_reloads_a_running_server() {
+        use super::super::dev_env::{self, DevEnv};
+        let file = order(345, "feature-x", "shark", Some("https://old.shop.orbit"))
+            .orbit_instance_file()
+            .unwrap();
+        let mut c = Container {
+            files: BTreeMap::from([(ORBIT_INSTANCE_PATH.to_owned(), file.clone())]),
+            running: true,
+            reloads: 0,
+        };
+        let env = |domain: &str| DevEnv {
+            domain: Some(domain.into()),
+            ..DevEnv::default()
+        };
+        dev_env::apply("orbit", &mut c, &env("new.shop.orbit")).unwrap();
+        let rewritten = &c.files[ORBIT_INSTANCE_PATH];
+        assert_eq!(
+            conn_server_parse(rewritten).unwrap()["url"],
+            "https://new.shop.orbit"
+        );
+        assert_eq!(rewritten, &file.replace("old.shop.orbit", "new.shop.orbit"));
+        assert!(!rewritten.contains("APP_URL"));
+        assert!(!c.files["/etc/orbit/instance.env"].contains("ORBIT_INSTANCE_ID"));
+        assert_eq!(c.reloads, 1);
+        // The same domain again changes nothing and signals nothing.
+        dev_env::apply("orbit", &mut c, &env("new.shop.orbit")).unwrap();
+        assert_eq!(c.reloads, 1);
+
+        // A sleeping container gets the file on wake without a signal; one without the file gets none.
+        c.running = false;
+        dev_env::apply("orbit", &mut c, &env("later.shop.orbit")).unwrap();
+        assert!(c.files[ORBIT_INSTANCE_PATH].contains("ORBIT_URL=https://later.shop.orbit\n"));
+        assert_eq!(c.reloads, 1);
+        let mut bare = Container {
+            files: BTreeMap::new(),
+            running: true,
+            reloads: 0,
+        };
+        dev_env::apply("orbit", &mut bare, &env("x.shop.orbit")).unwrap();
+        assert!(!bare.files.contains_key(ORBIT_INSTANCE_PATH));
+        assert_eq!(bare.reloads, 0);
+    }
+
+    #[test]
+    fn only_conn_servers_after_0_4_0_get_sighup() {
+        for yes in [
+            "conn-server 0.4.1 (T3 server 1 contract, contract digest abc)",
+            "conn-server 0.7.7",
+            "conn-server 1.0.0-rc.1 (x)",
+        ] {
+            assert!(reloads_on_sighup(yes), "{yes}");
+        }
+        for no in [
+            "conn-server 0.4.0",
+            "conn-server 0.3.9 (x)",
+            "t3 0.9.0",
+            "",
+            "conn-server x.y",
+        ] {
+            assert!(!reloads_on_sighup(no), "{no}");
         }
     }
 
