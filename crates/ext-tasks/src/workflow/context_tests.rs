@@ -246,6 +246,7 @@ async fn review_prompts_pin_the_task_subtask_and_repair_diffs(_app: Application)
         context::Pins {
             round: false,
             rejected: Some(&rejected),
+            check: None,
         },
     )
     .await
@@ -304,6 +305,7 @@ async fn a_whole_task_round_keeps_the_completed_subtasks_deliverables(_app: Appl
         context::Pins {
             round: true,
             rejected: None,
+            check: None,
         },
     )
     .await
@@ -421,4 +423,325 @@ fn identical_endpoints_give_no_empty_diff() {
         !rendered.contains(&format!("git diff {FIRST} {FIRST}")),
         "{rendered}"
     );
+}
+
+/// The Project command's run on `CANDIDATE` for delivery handoff 7, as it settles.
+fn live(kind: task_checks::Kind, checked: Checked) -> task_checks::Observation {
+    task_checks::Observation::live(
+        7,
+        &commit(CANDIDATE),
+        task_checks::Run {
+            kind,
+            refusal: None,
+        },
+        &Ok(checked),
+    )
+}
+
+fn report(raw: &Value) -> orbit_proto::instance_check::CheckReport {
+    serde_json::from_value(raw.clone()).unwrap()
+}
+
+fn rendered(check: task_checks::Observation) -> String {
+    context::render(&Facts {
+        candidate: Some(commit(CANDIDATE)),
+        check: Some(check),
+        ..Facts::default()
+    })
+}
+
+#[test]
+fn a_passing_check_states_its_report_output_and_how_to_use_them() {
+    let prompt = rendered(live(
+        task_checks::Kind::Command,
+        Checked {
+            exit_code: 0,
+            output: "cargo test\n\u{1b}[32mok\u{1b}[0m 12 passed\n".into(),
+            report: Some(report(&json!({
+                "status": "passed",
+                "exit_code": 0,
+                "failures": {"check": 0, "setup": 0},
+                "steps": [{"group": "orbit", "step": "cargo test", "result": "passed"}],
+            }))),
+        },
+    ));
+    for expected in [
+        &format!(
+            "- Verified check observations (from the Gateway, for delivery handoff 7 of {CANDIDATE}):"
+        ),
+        "  - Ran: the Project's task_check command.",
+        "  - Status: passed, exit code 0",
+        "  - Summary: The Project check passed.",
+        "  - Report: passed, exit code 0, 0 check and 0 setup failures, 1 steps.",
+        "    - orbit / cargo test: passed",
+        "  - Output (redacted tail, last 2 lines):\n    | cargo test\n    | ok 12 passed\n",
+        "instead of re-running passing checks to transcribe their results",
+        "rerun a check only to close a genuine gap in this evidence",
+    ] {
+        assert!(prompt.contains(expected), "{expected}\n{prompt}");
+    }
+    assert!(!prompt.contains("Classification"), "{prompt}");
+    assert!(!prompt.contains('\u{1b}'), "{prompt}");
+}
+
+#[test]
+fn a_command_without_a_report_and_a_commandless_check_say_so() {
+    let missing = rendered(live(
+        task_checks::Kind::Command,
+        Checked {
+            exit_code: 0,
+            output: String::new(),
+            report: None,
+        },
+    ));
+    assert!(
+        missing.contains("  - Report: none. The command sent no structured report"),
+        "{missing}"
+    );
+    assert!(missing.contains("  - Output: empty."), "{missing}");
+
+    let commandless = rendered(live(
+        task_checks::Kind::Verification,
+        Checked {
+            exit_code: 0,
+            output: "HEAD verified".into(),
+            report: None,
+        },
+    ));
+    for expected in [
+        "  - Ran: no command. The Project's task_check is null",
+        "typed `command` deliverables were not run",
+        "The candidate commit verified. The Project has no check command.",
+    ] {
+        assert!(commandless.contains(expected), "{expected}\n{commandless}");
+    }
+    assert!(!commandless.contains("Report:"), "{commandless}");
+}
+
+/// Exit code 2 alone is an ordinary check failure; only a valid setup-failure report classifies a setup failure.
+#[test]
+fn only_a_setup_report_classifies_a_setup_failure() {
+    let exit_two = rendered(live(
+        task_checks::Kind::Command,
+        Checked {
+            exit_code: 2,
+            output: "usage".into(),
+            report: None,
+        },
+    ));
+    assert!(
+        exit_two.contains("  - Classification: check failure."),
+        "{exit_two}"
+    );
+    assert!(!exit_two.contains("setup failure"), "{exit_two}");
+
+    let setup = rendered(live(
+        task_checks::Kind::Command,
+        Checked {
+            exit_code: 2,
+            output: "no docker".into(),
+            report: Some(report(&json!({
+                "status": "setup_failure",
+                "exit_code": 2,
+                "failures": {"check": 0, "setup": 1},
+                "steps": [{"group": "conn", "step": "docker", "result": "failed", "failure": "setup"}],
+            }))),
+        },
+    ));
+    for expected in [
+        "  - Classification: setup failure, declared by a valid structured report",
+        "    - conn / docker: failed (setup)",
+    ] {
+        assert!(setup.contains(expected), "{expected}\n{setup}");
+    }
+}
+
+/// The raw output is bounded and redacted on its own: the last lines, each cut, and credential-like runs removed.
+#[test]
+fn the_output_tail_is_bounded_and_redacted() {
+    let secret = "ab".repeat(32);
+    let mut output = String::new();
+    for n in 1..=100 {
+        let _ = writeln!(output, "line {n}");
+    }
+    let _ = writeln!(output, "token {secret}");
+    output.push_str(&"x".repeat(500));
+    let check = live(
+        task_checks::Kind::Command,
+        Checked {
+            exit_code: 0,
+            output,
+            report: None,
+        },
+    );
+    let tail = check.output.as_ref().unwrap();
+    assert_eq!(tail.lines.len(), task_checks::OUTPUT_LINES);
+    assert_eq!(tail.omitted, 102 - task_checks::OUTPUT_LINES);
+    assert!(
+        tail.lines
+            .iter()
+            .all(|line| line.chars().count() <= task_checks::OUTPUT_LINE_CHARS)
+    );
+    let last = tail.lines.last().unwrap();
+    assert!(last.ends_with('…'), "{last}");
+    let prompt = rendered(check);
+    assert!(!prompt.contains(&secret), "{prompt}");
+    assert!(
+        prompt.contains("  - Output (redacted tail, last 64 lines, 38 earlier lines omitted):"),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("| line 38\n"), "{prompt}");
+    assert!(prompt.contains("| line 39\n"), "{prompt}");
+}
+
+/// Records a delivery handoff of `commit` in `work` and the Gateway check that settled it.
+async fn kept_check(group: i64, work: i64, commit: &Commit, status: &str) -> i64 {
+    let agent = store::agent_for(group, work, Role::Implementer, AgentScope::PerSubtask)
+        .await
+        .unwrap();
+    let handoff = tasks_store::sql(
+        "INSERT INTO task_handoffs (task_id, work_id, agent_id, run_id, kind, commit_sha, receipt, created_at)
+         VALUES (?1, ?2, ?3, ?5, 'delivery', ?4, '{}', '2026-12-20T00:00:00Z') RETURNING id",
+    )
+    .unwrap()
+    .bind(group)
+    .bind(work)
+    .bind(agent)
+    .bind(commit.as_str())
+    .bind(format!("run-{status}"))
+    .scalar::<i64>()
+    .await
+    .unwrap()
+    .unwrap();
+    let result = Ok(Checked {
+        exit_code: i64::from(status != "passed"),
+        output: "raw output never kept".into(),
+        report: Some(report(&json!({
+            "status": if status == "passed" { "passed" } else { "check_failure" },
+            "exit_code": i64::from(status != "passed"),
+            "steps": [{"group": "orbit", "step": format!("{status} step"), "result": "passed"}],
+        }))),
+    });
+    let run = task_checks::Run {
+        kind: task_checks::Kind::Command,
+        refusal: None,
+    };
+    task_checks::record(
+        group,
+        work,
+        handoff,
+        Some(Uuid::now_v7()),
+        commit,
+        &task_checks::Settlement::of(run, &result),
+    )
+    .await
+    .unwrap();
+    handoff
+}
+
+/// The reviewer prompt `work` queues on [`CANDIDATE`] with `pins`.
+async fn review_prompt(group: &Row, work: &Row, pins: context::Pins<'_>) -> String {
+    let workflow = queue_with(
+        group,
+        work,
+        TaskOrchestration::default(),
+        Role::Reviewer,
+        Some(commit(CANDIDATE)),
+        "Review.",
+        None,
+        pins,
+    )
+    .await
+    .unwrap();
+    pending_prompt(&workflow).to_owned()
+}
+
+/// A rebuilt review prompt states the kept check of its own piece of work, delivery and candidate, never another's,
+/// and never output; a re-review and a correction review state the live check.
+#[laravel::test(app = app)]
+async fn review_prompts_state_the_candidates_own_check(_app: Application) {
+    project().await;
+    let group = task(None, "Work", None).await;
+    let first = task(Some((group.id, 1)), "First", None).await;
+    let second = task(Some((group.id, 2)), "Second", None).await;
+    instance(group.id).await;
+    // Another piece of work's check of the same commit, and this work's check of another commit.
+    kept_check(group.id, first.id, &commit(CANDIDATE), "other-work").await;
+    kept_check(group.id, second.id, &commit(REJECTED), "other-commit").await;
+
+    let prompt = review_prompt(&group, &second, context::Pins::default()).await;
+    assert!(
+        prompt.contains(&format!(
+            "- Verified check observations: none kept for {CANDIDATE}."
+        )),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("other-work"), "{prompt}");
+
+    let handoff = kept_check(group.id, second.id, &commit(CANDIDATE), "passed").await;
+    let prompt = review_prompt(&group, &second, context::Pins::default()).await;
+    for expected in [
+        &format!(
+            "- Verified check observations (from the Gateway, for delivery handoff {handoff} of {CANDIDATE}):"
+        ),
+        "  - Status: passed, exit code 0",
+        "    - orbit / passed step: passed",
+        "  - Output: not kept",
+    ] {
+        assert!(prompt.contains(expected), "{expected}\n{prompt}");
+    }
+    for absent in ["other-work", "other-commit", "raw output never kept"] {
+        assert!(!prompt.contains(absent), "{absent}\n{prompt}");
+    }
+
+    // A re-review and a correction round's review state the check as it settled, with its output.
+    review(
+        group.id,
+        second.id,
+        json!({
+            "verdict": "changes_requested",
+            "commit": REJECTED,
+            "blocking_findings": [{"category": "regression", "description": "Empty carts crash."}],
+        }),
+    )
+    .await;
+    let rejected = commit(REJECTED);
+    let current = live(
+        task_checks::Kind::Command,
+        Checked {
+            exit_code: 0,
+            output: "fresh output".into(),
+            report: None,
+        },
+    );
+    for pins in [
+        context::Pins {
+            round: false,
+            rejected: Some(&rejected),
+            check: Some(&current),
+        },
+        context::Pins {
+            round: true,
+            rejected: None,
+            check: Some(&current),
+        },
+    ] {
+        let prompt = review_prompt(&group, &second, pins).await;
+        for expected in [
+            "for delivery handoff 7 of",
+            "    | fresh output\n",
+            "  - Report: none.",
+        ] {
+            assert!(prompt.contains(expected), "{expected}\n{prompt}");
+        }
+        assert!(!prompt.contains("passed step"), "{prompt}");
+    }
+
+    // The evidence read projection carries the failure class and the bounded report.
+    let checks = task_checks::list(group.id, Some(second.id)).await.unwrap();
+    let kept = checks.last().unwrap();
+    assert_eq!(kept["failure"], Value::Null);
+    assert_eq!(kept["report"]["steps"][0]["step"], "passed step");
+    let other = &checks[0];
+    assert_eq!(other["failure"], "check");
 }

@@ -9,6 +9,12 @@ use super::tests::{
 };
 use super::*;
 
+/// A run of the Project command that was not refused.
+const COMMAND_RUN: task_checks::Run = task_checks::Run {
+    kind: task_checks::Kind::Command,
+    refusal: None,
+};
+
 pub(super) fn sha(n: u8) -> Commit {
     Commit::parse(&format!("{n:040x}")).unwrap()
 }
@@ -65,11 +71,16 @@ pub(super) async fn run_check(task: i64) -> Option<Refusal> {
         output: refused.unwrap_or("ok").into(),
         report: None,
     });
+    let run = task_checks::Run {
+        kind: task_checks::Kind::Command,
+        refusal: refused,
+    };
     Box::pin(tasks::transaction(async {
-        Box::pin(settle_check(
+        Box::pin(settle_and_record(
             task,
             pending.handoff_id,
             pending.commit,
+            run,
             result,
         ))
         .await
@@ -233,10 +244,16 @@ async fn consecutive_identical_sha_check_failures_fail_fast(_app: Application) {
         output: "tests failed".into(),
         report: None,
     });
-    let err = settle_check(same.id, pending.handoff_id, pending.commit, failed)
-        .await
-        .unwrap()
-        .expect("check failed");
+    let err = settle_check(
+        same.id,
+        pending.handoff_id,
+        pending.commit,
+        COMMAND_RUN,
+        failed,
+    )
+    .await
+    .unwrap()
+    .expect("check failed");
     assert_eq!(err.code, "tasks.check_failed");
     assert!(flagged(same.id).await.is_none());
 
@@ -247,10 +264,16 @@ async fn consecutive_identical_sha_check_failures_fail_fast(_app: Application) {
         output: "tests failed again".into(),
         report: None,
     });
-    let err = settle_check(same.id, pending.handoff_id, pending.commit, failed)
-        .await
-        .unwrap()
-        .expect("check failed");
+    let err = settle_check(
+        same.id,
+        pending.handoff_id,
+        pending.commit,
+        COMMAND_RUN,
+        failed,
+    )
+    .await
+    .unwrap()
+    .expect("check failed");
     assert_eq!(err.code, "tasks.check_failed");
     let (reason, message) = flagged(same.id).await.expect("fast-failed check_failed");
     assert_eq!(reason, "check_failed");
@@ -271,10 +294,16 @@ async fn distinct_failing_commits_keep_the_three_repair_attempt_budget(_app: App
             report: None,
         });
         assert!(
-            settle_check(distinct.id, pending.handoff_id, pending.commit, failed)
-                .await
-                .unwrap()
-                .is_some()
+            settle_check(
+                distinct.id,
+                pending.handoff_id,
+                pending.commit,
+                COMMAND_RUN,
+                failed
+            )
+            .await
+            .unwrap()
+            .is_some()
         );
         assert!(flagged(distinct.id).await.is_none(), "round {n}");
     }
@@ -287,10 +316,16 @@ async fn distinct_failing_commits_keep_the_three_repair_attempt_budget(_app: App
         report: None,
     });
     assert!(
-        settle_check(distinct.id, pending.handoff_id, pending.commit, failed)
-            .await
-            .unwrap()
-            .is_some()
+        settle_check(
+            distinct.id,
+            pending.handoff_id,
+            pending.commit,
+            COMMAND_RUN,
+            failed
+        )
+        .await
+        .unwrap()
+        .is_some()
     );
     assert_eq!(flagged(distinct.id).await.unwrap().0, "check_failed");
 }
@@ -661,10 +696,16 @@ async fn task_start_after_an_exhausted_repair_streak_sends_a_new_implementer_tur
             output: "tests failed".into(),
             report: None,
         });
-        settle_check(group.id, pending.handoff_id, pending.commit, failed)
-            .await
-            .unwrap()
-            .expect("check failed");
+        settle_check(
+            group.id,
+            pending.handoff_id,
+            pending.commit,
+            COMMAND_RUN,
+            failed,
+        )
+        .await
+        .unwrap()
+        .expect("check failed");
     }
     let (reason, message) = flagged(group.id).await.unwrap();
     assert_eq!(reason, "check_failed");
@@ -695,10 +736,16 @@ async fn task_start_after_a_check_that_could_not_run_checks_again(_app: Applicat
         "instance.check_candidate_unavailable",
         "The application folder is missing.",
     ));
-    settle_check(group.id, pending.handoff_id, pending.commit, unavailable)
-        .await
-        .unwrap()
-        .expect("the check could not run");
+    settle_check(
+        group.id,
+        pending.handoff_id,
+        pending.commit,
+        COMMAND_RUN,
+        unavailable,
+    )
+    .await
+    .unwrap()
+    .expect("the check could not run");
     assert_eq!(flagged(group.id).await.unwrap().0, "check_failed");
     assert_eq!(failure_counters(group.id).await, (0, 0, None));
 

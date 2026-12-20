@@ -9,6 +9,10 @@
 //! A failed command run also keeps its failure class. It is `setup` only when the node sent a valid structured report of
 //! `monorepo/task-check.sh` declaring a setup failure, never from the exit status alone: any other command exiting 2 is
 //! an ordinary `check` failure. The report itself is kept bounded and redacted, as the node sent it ([`CheckReport`]).
+//!
+//! The independent reviewer is told what the check verified ([`Observation`]): the live settlement as it settles, or the
+//! kept row of the same piece of work, delivery and commit when a later prompt is rebuilt. The raw output tail reaches
+//! only the live prompt, bounded and redacted on its own ([`Output`]); it is never kept.
 
 use chrono::Utc;
 use orbit_extension::HostResult;
@@ -20,6 +24,11 @@ use crate::store::{sql, ts};
 
 /// The node's answer when the candidate is not the clean, exact commit the check was ordered on.
 const CANDIDATE_UNAVAILABLE: &str = "instance.check_candidate_unavailable";
+
+/// The most lines of a check's output tail a reviewer is shown: the last ones.
+pub(crate) const OUTPUT_LINES: usize = 64;
+/// The most characters of one output line a reviewer is shown.
+pub(crate) const OUTPUT_LINE_CHARS: usize = 160;
 
 /// What the Gateway ordered for a delivery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +52,14 @@ impl Kind {
         match self {
             Self::Command => "command",
             Self::Verification => "verification",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "command" => Some(Self::Command),
+            "verification" => Some(Self::Verification),
+            _ => None,
         }
     }
 }
@@ -144,6 +161,147 @@ impl Settlement {
     }
 }
 
+/// The tail of a check's raw output as a reviewer sees it: redacted, every control character replaced, at most
+/// [`OUTPUT_LINES`] lines of at most [`OUTPUT_LINE_CHARS`] characters each. Bounded on its own, whatever the report says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Output {
+    pub lines: Vec<String>,
+    /// Earlier lines left out to keep the last [`OUTPUT_LINES`].
+    pub omitted: usize,
+}
+
+impl Output {
+    pub(crate) fn of(raw: &str) -> Self {
+        let redacted = orbit_redact::redact_credentials(raw);
+        let mut lines: Vec<String> = redacted.lines().map(output_line).collect();
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        let leading = lines.iter().take_while(|line| line.is_empty()).count();
+        lines.drain(..leading);
+        let omitted = lines.len().saturating_sub(OUTPUT_LINES);
+        lines.drain(..omitted);
+        Self { lines, omitted }
+    }
+}
+
+/// One output line without control or line separator characters or trailing blanks, cut to [`OUTPUT_LINE_CHARS`].
+fn output_line(text: &str) -> String {
+    let line: String = text
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let line = line.trim_end();
+    if line.chars().count() <= OUTPUT_LINE_CHARS {
+        return line.to_owned();
+    }
+    let mut cut: String = line.chars().take(OUTPUT_LINE_CHARS - 1).collect();
+    cut.push('…');
+    cut
+}
+
+/// What the Gateway's check of a delivered candidate verified, as the independent reviewer is told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Observation {
+    /// The delivery handoff the check settled.
+    pub handoff: i64,
+    pub commit: Commit,
+    pub kind: Kind,
+    /// As [`Settlement::of`] names it.
+    pub status: String,
+    pub exit_code: Option<i64>,
+    pub summary: String,
+    /// `check` or `setup` for a failed run.
+    pub failure: Option<String>,
+    /// The bounded, redacted report of a command run that sent one.
+    pub report: Option<CheckReport>,
+    /// The live output tail; `None` when the observation is rebuilt from its kept row, which never holds output.
+    pub output: Option<Output>,
+}
+
+impl Observation {
+    /// The check of delivery `handoff` on `commit` as it settles: the same settlement [`record`] keeps, and the output
+    /// tail of a run that was not refused.
+    pub(crate) fn live(
+        handoff: i64,
+        commit: &Commit,
+        run: Run,
+        result: &HostResult<Checked>,
+    ) -> Self {
+        let settlement = Settlement::of(run, result);
+        let (report, output) = match (run.refusal, result) {
+            (None, Ok(checked)) => (
+                checked.report.clone().map(CheckReport::bounded),
+                Some(Output::of(&checked.output)),
+            ),
+            _ => (None, None),
+        };
+        Self {
+            handoff,
+            commit: commit.clone(),
+            kind: settlement.kind,
+            status: settlement.status.to_owned(),
+            exit_code: settlement.exit_code,
+            summary: settlement.summary,
+            failure: settlement.failure.map(str::to_owned),
+            report,
+            output,
+        }
+    }
+}
+
+/// The kept check of `commit` in piece of work `work` of task group `task`, for a rebuilt reviewer prompt: the latest
+/// settlement of a delivery handoff of that same work and commit. `None` when none is kept.
+pub(crate) async fn observation(
+    task: i64,
+    work: i64,
+    commit: &Commit,
+) -> HostResult<Option<Observation>> {
+    use crate::database_error as db;
+    let rows = sql(
+        "SELECT c.handoff_id, c.kind, c.status, c.exit_code, c.safe_summary, c.failure, c.report
+         FROM task_checks c
+         JOIN task_handoffs h ON h.id = c.handoff_id AND h.task_id = c.task_id AND h.work_id = c.work_id
+                              AND h.kind = 'delivery' AND h.commit_sha = c.commit_sha
+         WHERE c.task_id = ?1 AND c.work_id = ?2 AND c.commit_sha = ?3
+         ORDER BY c.id DESC LIMIT 1",
+    )?
+    .bind(task)
+    .bind(work)
+    .bind(commit.as_str())
+    .select()
+    .await
+    .map_err(crate::database_error)?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let kind: String = row.try_get(1).map_err(db)?;
+    let Some(kind) = Kind::parse(&kind) else {
+        return Ok(None);
+    };
+    Ok(Some(Observation {
+        handoff: row.try_get(0).map_err(db)?,
+        commit: commit.clone(),
+        kind,
+        status: row.try_get(2).map_err(db)?,
+        exit_code: row.try_get(3).map_err(db)?,
+        summary: row.try_get(4).map_err(db)?,
+        failure: row.try_get(5).map_err(db)?,
+        report: row
+            .try_get::<Option<String>>(6)
+            .map_err(db)?
+            .and_then(|report| serde_json::from_str::<CheckReport>(&report).ok())
+            .map(CheckReport::bounded),
+        output: None,
+    }))
+}
+
 /// Keeps `settlement` of the check of delivery `handoff` on `commit` in piece of work `work` of task group `task`.
 /// Called inside the settlement's transaction; a replay of a settlement already kept changes nothing.
 pub(crate) async fn record(
@@ -192,7 +350,8 @@ pub(crate) async fn record(
 /// The kept Gateway checks of task group `group`, or of its piece of work `work` only, oldest first.
 pub(crate) async fn list(group: i64, work: Option<i64>) -> HostResult<Vec<Value>> {
     sql(
-        "SELECT id, work_id, handoff_id, operation_id, kind, commit_sha, status, exit_code, safe_summary, created_at
+        "SELECT id, work_id, handoff_id, operation_id, kind, commit_sha, status, exit_code, safe_summary, created_at,
+                failure, report
          FROM task_checks WHERE task_id = ?1 AND (?2 IS NULL OR work_id = ?2) ORDER BY id",
     )?
     .bind(group)
@@ -215,6 +374,11 @@ pub(crate) async fn list(group: i64, work: Option<i64>) -> HostResult<Vec<Value>
             "exit_code": row.try_get::<Option<i64>>(7).map_err(db)?,
             "summary": row.try_get::<String>(8).map_err(db)?,
             "created_at": row.try_get::<String>(9).map_err(db)?,
+            "failure": row.try_get::<Option<String>>(10).map_err(db)?,
+            "report": row
+                .try_get::<Option<String>>(11)
+                .map_err(db)?
+                .and_then(|report| serde_json::from_str::<Value>(&report).ok()),
         }))
     })
     .collect()
