@@ -1078,7 +1078,7 @@ fn layout_toggles_selection_and_width_clamping() {
     layout.set_sidebar_width(50.0);
     assert_eq!(
         layout.sidebar_width, SIDEBAR_MIN_WIDTH,
-        "sidebar_width should clamp to min 200"
+        "sidebar_width should clamp to the minimum"
     );
     layout.set_sidebar_width(999.0);
     assert_eq!(

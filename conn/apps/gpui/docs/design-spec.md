@@ -16,7 +16,7 @@ Use the [desktop design lab](../../../tools/design-labs/lab-gpui/README.md) for 
 | Fixed right header controls inset | `11px` | `--workspace-controls-right`; aligns last header toggle over panel's last group button |
 | Inner panel border | `0.5px` | `8%` black (light) / `8%` white (dark); no top highlight |
 | Panel seam divider | `1px` | Replaces both adjacent `0.5px` inner borders; two-tone (switches color at `44px` header height) |
-| Sidebar minimum width | `180px` | Railless sidebar (`SIDEBAR_MIN_WIDTH = 180px`); `Hide`/`Show sidebar` locked at `x = 90px`, `Settings` in header |
+| Sidebar minimum width | `208px` | Railless sidebar (`SIDEBAR_MIN_WIDTH = 208px`); `Hide`/`Show sidebar` locked at `x = 90px`, update button and `Settings` in header, all `28px` with `20px` clearance |
 | User chat bubble & details/hover cards | `14px` / `16px` | `ThreadDetailsCard` and `ThreadHoverCard` both use `14px`; user bubble uses `14px` (`--radius-bubble`) |
 | Floating surface (`dropdown-glass`) corner | `12px` (`rounded-xl`) | Rows inside: `8px` (`rounded-lg`), dividers: `--glass-divider` (`fg` @ 8%) |
 | Inset scrollbar | `16px` lane, `6px` thumb | Fully pill-rounded thumb, `5px` inset from card edges |

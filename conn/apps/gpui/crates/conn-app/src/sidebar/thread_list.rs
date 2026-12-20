@@ -274,6 +274,7 @@ pub(crate) fn render_thread_sidebar(
                 .items_center()
                 .justify_center()
                 .size(px(HEADER_ICON_BTN_PX))
+                .flex_shrink_0()
                 .rounded(px(ROW_RADIUS_PX))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
@@ -302,6 +303,7 @@ pub(crate) fn render_thread_sidebar(
                         .items_center()
                         .justify_center()
                         .size(px(HEADER_ICON_BTN_PX))
+                        .flex_shrink_0()
                         .rounded(px(ROW_RADIUS_PX))
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover_bg))
@@ -935,7 +937,7 @@ fn render_update_button(
     update: SidebarUpdate<'_>,
     tokens: &Tokens,
     cx: &mut Context<'_, ConnApp>,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
+) -> impl gpui_kit::IntoElement {
     use crate::app::HandoverUiState;
     // `(fill, spinner, ax_label, tooltip)`.
     let (fill, spinner, ax_label, tooltip) = match update.state {
@@ -3455,6 +3457,27 @@ fn thread_fields_match_search(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The least free room between Hide sidebar and the trailing group at the minimum width.
+    const SIDEBAR_HEADER_MIN_CLEARANCE_PX: f32 = 20.0;
+
+    #[test]
+    fn the_minimum_sidebar_width_fits_every_header_control_at_full_size() {
+        // Traffic lights, Hide sidebar, then the update button, its gap and Settings.
+        let controls = SIDEBAR_TOGGLE_LEFT_OFFSET_PX
+            + HEADER_ICON_BTN_PX
+            + HEADER_ICON_BTN_PX
+            + HEADER_TRAILING_GAP_PX
+            + HEADER_ICON_BTN_PX
+            + SIDEBAR_HEADER_RIGHT_INSET_PX;
+        assert_eq!(controls, 188.0, "the header's control budget");
+        assert!(
+            controls + SIDEBAR_HEADER_MIN_CLEARANCE_PX <= conn_state::SIDEBAR_MIN_WIDTH,
+            "{} px minimum sidebar must fit {controls} px of 28 px controls plus {} px clearance",
+            conn_state::SIDEBAR_MIN_WIDTH,
+            SIDEBAR_HEADER_MIN_CLEARANCE_PX,
+        );
+    }
 
     #[test]
     fn thread_search_matches_title_project_and_branch() {
