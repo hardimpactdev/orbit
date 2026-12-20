@@ -85,8 +85,8 @@ pub(crate) fn setup_failure(checked: &Checked) -> Option<&CheckReport> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Settlement {
     kind: Kind,
-    status: &'static str,
-    exit_code: Option<i64>,
+    pub(crate) status: &'static str,
+    pub(crate) exit_code: Option<i64>,
     summary: String,
     /// `check` or `setup` for a failed run, else `None`.
     failure: Option<&'static str>,
@@ -207,7 +207,7 @@ fn output_line(text: &str) -> String {
 }
 
 /// What the Gateway's check of a delivered candidate verified, as the independent reviewer is told.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Observation {
     /// The delivery handoff the check settled.
     pub handoff: i64,

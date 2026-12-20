@@ -47,17 +47,33 @@ code=0
 exit "$code"
 "#;
 
-/// A new private file for the check script's report, outside the checkout, named on standard output.
-const REPORT_FILE: &str =
-    r#"umask 077 && /usr/bin/mktemp "${TMPDIR:-/tmp}/orbit-check-report.XXXXXX""#;
-/// At most `$2` bytes of the report file `$1`.
-const REPORT_READ: &str = r#"/usr/bin/head -c "$2" -- "$1""#;
-/// Removes the report file `$1`.
-const REPORT_REMOVE: &str = r#"/bin/rm -f -- "$1""#;
+/// Open without following links or blocking on a FIFO. Check the opened descriptor before reading.
+const REPORT_READ: &str = r#"/usr/bin/python3 -IS -c '
+import os, stat, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+info = os.fstat(fd)
+if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid():
+    sys.stdout.buffer.write(os.fdopen(fd, "rb").read(int(sys.argv[2])))
+' "$1" "$2""#;
+/// The command may have replaced its private file with a directory or link.
+const REPORT_REMOVE: &str = r#"/bin/rm -rf -- "$1""#;
+
+#[derive(Clone, Copy)]
+enum Execution {
+    Cancellable,
+    ReportFile,
+}
 
 /// Runs an argv in the container: in a folder, with standard input, within a time. Answers its exit status and at most
 /// the last `limit` bytes of its standard output.
-type Exec<'a> = dyn Fn(&[String], &str, Option<&[u8]>, Duration, usize) -> Result<(i64, Vec<u8>), ActionError>
+type Exec<'a> = dyn Fn(
+        &[String],
+        &str,
+        Option<&[u8]>,
+        Duration,
+        usize,
+        Execution,
+    ) -> Result<(i64, Vec<u8>), ActionError>
     + 'a;
 
 /// The task instance's checkout and execs, for [`task_check::check`].
@@ -75,7 +91,14 @@ impl Steps for Instance<'_> {
             task_check::RESOLVE,
             &["orbit-resolve", self.workspace, application],
         );
-        match (self.exec)(&argv, self.workspace, None, RESOLVE_TIMEOUT, OUTPUT_BYTES)? {
+        match (self.exec)(
+            &argv,
+            self.workspace,
+            None,
+            RESOLVE_TIMEOUT,
+            OUTPUT_BYTES,
+            Execution::Cancellable,
+        )? {
             (0, stdout) => task_check::resolved(&stdout).ok_or_else(task_check::unavailable),
             _ => Err(task_check::unavailable()),
         }
@@ -142,6 +165,7 @@ impl Steps for Instance<'_> {
             Some(command.as_bytes()),
             TIMEOUT,
             OUTPUT_BYTES,
+            Execution::Cancellable,
         )
     }
 
@@ -150,29 +174,29 @@ impl Steps for Instance<'_> {
     }
 
     fn report_file(&self) -> Result<Option<String>, ActionError> {
-        let argv = agent_argv(REPORT_FILE, &["orbit-report"]);
-        let (code, stdout) =
-            (self.exec)(&argv, self.workspace, None, RESOLVE_TIMEOUT, OUTPUT_BYTES)?;
-        let path = String::from_utf8(stdout).ok();
-        let path = path.as_deref().and_then(|text| text.strip_suffix('\n'));
-        match path {
-            Some(path)
-                if code == 0
-                    && path.starts_with('/')
-                    && !path.contains(['\n', '\0'])
-                    && !task_check::inside(self.workspace, path) =>
-            {
-                Ok(Some(path.to_owned()))
-            }
-            // No private file: the command runs as configured, with no report.
-            _ => Ok(None),
-        }
+        let argv = agent_argv(task_check::REPORT_FILE, &["orbit-report"]);
+        let (code, stdout) = (self.exec)(
+            &argv,
+            "/",
+            None,
+            RESOLVE_TIMEOUT,
+            OUTPUT_BYTES,
+            Execution::ReportFile,
+        )?;
+        Ok(task_check::report_path(code, stdout))
     }
 
     fn read_report(&self, path: &str) -> Option<Vec<u8>> {
         let limit = REPORT_BYTES + 1;
         let argv = agent_argv(REPORT_READ, &["orbit-report", path, &limit.to_string()]);
-        match (self.exec)(&argv, self.workspace, None, RESOLVE_TIMEOUT, limit) {
+        match (self.exec)(
+            &argv,
+            "/",
+            None,
+            RESOLVE_TIMEOUT,
+            limit,
+            Execution::Cancellable,
+        ) {
             Ok((0, raw)) => Some(raw),
             _ => None,
         }
@@ -180,12 +204,18 @@ impl Steps for Instance<'_> {
 
     fn remove_report(&self, path: &str) {
         let argv = agent_argv(REPORT_REMOVE, &["orbit-report", path]);
-        if let Err(error) = (self.exec)(&argv, self.workspace, None, RESOLVE_TIMEOUT, OUTPUT_BYTES)
-        {
-            tracing::warn!(
-                code = error.code(),
-                "Could not remove the task check report file"
-            );
+        if !matches!(
+            (self.exec)(
+                &argv,
+                "/",
+                None,
+                RESOLVE_TIMEOUT,
+                OUTPUT_BYTES,
+                Execution::ReportFile
+            ),
+            Ok((0, _))
+        ) {
+            tracing::warn!("Could not remove the task check report file");
         }
     }
 }
@@ -230,32 +260,40 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
     let project = project_of(&ctx.roles, order.instance_id)?;
     let name = container_name(order.instance_id);
     let signal = cancellation::signal().unwrap_or_default();
-    let exec =
-        |argv: &[String], cwd: &str, stdin: Option<&[u8]>, timeout: Duration, limit: usize| {
-            let cmd = LocalCommand {
-                argv,
-                uid: 0,
-                gid: 0,
-                cwd,
-                stdin,
-                max_output: limit,
-            };
-            let result = Local::default().exec_read_stdout_cancellable(
-                &project,
-                &name,
-                &cmd,
-                Instant::now() + timeout,
-                &signal,
-                move |reader: &mut dyn BufRead| output_tail(reader, limit),
-            );
-            cancellation::checkpoint()?;
-            result.map(|ran| (ran.code, ran.stdout)).map_err(|error| {
-                ActionError::coded(
-                    error.code,
-                    "Could not run the Project check in the Instance.",
-                )
-            })
+    let exec = |argv: &[String],
+                cwd: &str,
+                stdin: Option<&[u8]>,
+                timeout: Duration,
+                limit: usize,
+                execution: Execution| {
+        let cmd = LocalCommand {
+            argv,
+            uid: 0,
+            gid: 0,
+            cwd,
+            stdin,
+            max_output: limit,
         };
+        let local = Local::default();
+        let deadline = Instant::now() + timeout;
+        let read = move |reader: &mut dyn BufRead| output_tail(reader, limit);
+        let result = match execution {
+            Execution::Cancellable => {
+                let result = local
+                    .exec_read_stdout_cancellable(&project, &name, &cmd, deadline, &signal, read);
+                cancellation::checkpoint()?;
+                result
+            }
+            // Cancellation must not lose the allocated path or interrupt its removal.
+            Execution::ReportFile => local.exec_read_stdout(&project, &name, &cmd, deadline, read),
+        };
+        result.map(|ran| (ran.code, ran.stdout)).map_err(|error| {
+            ActionError::coded(
+                error.code,
+                "Could not run the Project check in the Instance.",
+            )
+        })
+    };
     let instance = Instance {
         workspace: WORKSPACE,
         at: Some(git_at(&project, &name)?),
@@ -331,6 +369,7 @@ mod tests {
         stdin: Option<&[u8]>,
         _: Duration,
         limit: usize,
+        _: super::Execution,
     ) -> Result<(i64, Vec<u8>), ActionError> {
         let bash = argv.iter().position(|arg| arg == "/bin/bash").unwrap();
         let mut child = Command::new(&argv[bash])
@@ -398,6 +437,7 @@ mod tests {
         let first = repository(ws);
         let passed = check(ws, &first, Some("task"), "cat version");
         assert_eq!((passed.exit_code, passed.output.as_str()), (0, "first"));
+        assert!(passed.report.is_none());
         let failed = check(ws, &first, None, "echo failure >&2; exit 7");
         assert_eq!((failed.exit_code, failed.output.as_str()), (7, "failure\n"));
         assert_eq!(check(ws, &first, None, "exit 124").exit_code, 124);
@@ -722,6 +762,54 @@ mod tests {
             argv[argv.len() - 2..],
             ["orbit-check", "/etc/profile.d/90-orbit-runtime.sh"]
         );
+    }
+
+    #[test]
+    fn wrapped_command_reports_timings_but_a_symlink_cannot_supply_a_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        repository(ws);
+        let script = ws.join("app/monorepo/task-check.sh");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(
+            &script,
+            r#"#!/bin/bash
+test "$#" = 0 || exit 9
+printf '%s' "$ORBIT_CHECK_REPORT_PATH"
+cat report.json > "$ORBIT_CHECK_REPORT_PATH"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let target = ws.join("app/report.json");
+        let raw = r#"{"status":"passed","exit_code":0,"steps":[{"group":"rust","step":"test","result":"passed","seconds":3.4}]}"#;
+        std::fs::write(&target, raw).unwrap();
+        git(ws, &["add", "-A"]);
+        git(ws, &["commit", "-qm", "report"]);
+        let head = git(ws, &["rev-parse", "HEAD"]);
+        let answer = check(
+            ws,
+            &head,
+            None,
+            r#"case "$(uname -s)" in Linux) exec monorepo/task-check.sh ;; esac"#,
+        );
+        assert_eq!(answer.exit_code, 0);
+        let report = answer.report.unwrap();
+        assert_eq!(report.steps[0].seconds, Some(3.4));
+        assert_eq!(report.steps[0].step, "test");
+        assert!(!Path::new(&answer.output).exists());
+
+        let linked = check(
+            ws,
+            &head,
+            None,
+            r#"printf '%s' "$ORBIT_CHECK_REPORT_PATH"
+ln -sf "$PWD/report.json" "$ORBIT_CHECK_REPORT_PATH""#,
+        );
+        assert_eq!((linked.exit_code, linked.report), (0, None));
+        assert!(Path::new(&linked.output).symlink_metadata().is_err());
+        assert_eq!(std::fs::read_to_string(target).unwrap(), raw);
     }
 
     #[test]

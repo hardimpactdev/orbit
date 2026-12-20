@@ -131,18 +131,20 @@ pub enum FailureClass {
 }
 
 /// One step of a report: its group, its catalogue label and its result. Never its command, output or message.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CheckStep {
     pub group: String,
     pub step: String,
     pub result: StepResult,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<FailureClass>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<f64>,
 }
 
 /// The bounded, redacted metadata of a `monorepo/task-check.sh --report` run: the verdict, its exit status, the failure
 /// counts and at most [`REPORT_STEPS`] step summaries. It never carries raw commands, messages or output.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CheckReport {
     pub status: CheckStatus,
     pub exit_code: i64,
@@ -186,6 +188,9 @@ impl CheckReport {
         for step in &mut self.steps {
             step.group = plain(&step.group);
             step.step = plain(&step.step);
+            step.seconds = step
+                .seconds
+                .filter(|s| (0.0..=TIMEOUT.as_secs_f64()).contains(s));
         }
         self
     }
@@ -249,6 +254,26 @@ mod tests {
         assert_eq!(serde_json::to_value(&check).unwrap(), newer);
     }
 
+    #[test]
+    fn step_timing_is_optional_and_bounded() {
+        let old = json!({"group":"rust","step":"test","result":"passed"});
+        let mut step: super::CheckStep = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(step.seconds, None);
+        assert_eq!(serde_json::to_value(&step).unwrap(), old);
+        step.seconds = Some(12.3);
+        let wire = serde_json::to_value(&step).unwrap();
+        assert_eq!(wire["seconds"], 12.3);
+        assert_eq!(
+            serde_json::from_value::<super::CheckStep>(wire).unwrap(),
+            step
+        );
+        for bad in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 3601.0] {
+            let mut report = setup_report();
+            report.steps[0].seconds = Some(bad);
+            assert_eq!(report.bounded().steps[0].seconds, None);
+        }
+    }
+
     fn setup_report() -> CheckReport {
         CheckReport {
             status: CheckStatus::SetupFailure,
@@ -259,6 +284,7 @@ mod tests {
                 step: "setup".into(),
                 result: StepResult::Failed,
                 failure: Some(FailureClass::Setup),
+                seconds: None,
             }],
         }
     }

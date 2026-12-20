@@ -99,11 +99,12 @@ class TaskCheckTests(unittest.TestCase):
         self.git("commit", "-qm", text)
         return self.git("rev-parse", "HEAD")
 
-    def run_check(self, *args, base=None, mac=False, nats=None, tmpdir=None):
+    def run_check(self, *args, base=None, mac=False, nats=None, tmpdir=None, report_path=None):
         # The documented command, started from a `docs` application folder.
         command = " ".join(["cd", shlex.quote(str(self.repo)), "&&"]
                            + ([f"TASK_CHECK_BASE={shlex.quote(base)}"] if base is not None else [])
                            + ([f"TMPDIR={shlex.quote(tmpdir)}"] if tmpdir is not None else [])
+                           + ([f"ORBIT_CHECK_REPORT_PATH={shlex.quote(report_path)}"] if report_path is not None else [])
                            + ["monorepo/task-check.sh", *map(shlex.quote, args)])
         folder = str(self.repo / "docs")
         if mac:
@@ -299,6 +300,19 @@ class TaskCheckTests(unittest.TestCase):
         code, out, seen = self.run_check("--report", "rel.json")
         self.assertEqual((code, seen),
                          (0, f"run --strict --task-check --diff {self.first}..{self.second} --report {self.repo / 'rel.json'}"), out)
+
+    def test_environment_report_is_used_unless_explicit(self):
+        default = self.tmp / "environment report.json"
+        explicit = self.tmp / "explicit.json"
+        for mac in (False, True):
+            for args, target in (((), default), (("--report", str(explicit)), explicit)):
+                with self.subTest(mac=mac, args=args):
+                    code, out, seen = self.run_check(*args, base=self.first, mac=mac, report_path=str(default))
+                    self.assertEqual(code, 0, out)
+                    self.assertEqual(seen, f"run --strict --task-check --diff {self.first}..{self.second} --report {target}")
+                    self.assertEqual(json.loads(target.read_text()), {"stub": 0})
+                    target.unlink()
+                    self.assertFalse(default.exists())
 
     def test_check_py_exit_codes_pass_through(self):
         self.git("update-ref", "refs/remotes/origin/main", self.first)
