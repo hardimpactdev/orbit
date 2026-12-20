@@ -54,6 +54,8 @@ pub(super) struct HandoverSlot {
     mask_task: Option<Task<()>>,
     /// When the guest's primary connection started, until its shell synced (`handover.log`).
     connect_started: Option<Instant>,
+    /// When that connection's first shell item came (`handover.log`).
+    first_shell_item: Option<Duration>,
     /// How many handovers started (tests).
     #[cfg(test)]
     pub(super) starts: usize,
@@ -614,20 +616,55 @@ impl ConnApp {
         let waiting = handover::waiting();
         if waiting {
             self.handover.connect_started = Some(Instant::now());
+            self.handover.first_shell_item = None;
         }
         waiting
     }
 
-    /// The primary shell synced: logs how long the guest's connection took to get there.
-    pub(super) fn note_guest_shell_synced(&mut self) {
-        if let Some(started) = self.handover.connect_started.take()
-            && handover::waiting()
-        {
+    /// The guest's primary engine opened (or failed to), off the main thread.
+    pub(super) fn note_primary_engine_open(&self, took: Duration, opened: bool) {
+        if self.handover.connect_started.is_some() && handover::waiting() {
             handover::note(format_args!(
-                "shell_synced connect_to_shell_ms={}",
-                started.elapsed().as_millis()
+                "engine_opened engine_open_ms={} ok={opened}",
+                took.as_millis()
             ));
         }
+    }
+
+    /// A primary shell item arrived while the guest's connection is traced.
+    pub(super) fn trace_primary_shell_item(&mut self) {
+        if let Some(started) = self.handover.connect_started {
+            self.handover
+                .first_shell_item
+                .get_or_insert_with(|| started.elapsed());
+        }
+    }
+
+    /// The primary shell synced: logs how long the guest's connection took to get there, when
+    /// its first shell item came, and the transport it uses.
+    pub(super) fn note_guest_shell_synced(&mut self) {
+        let Some(started) = self.handover.connect_started.take() else {
+            return;
+        };
+        if !handover::waiting() {
+            return;
+        }
+        let first_item = self.handover.first_shell_item.take();
+        let transport = match self
+            .connection
+            .as_ref()
+            .map(conn_client::Connection::active_transport)
+        {
+            Some(conn_client::TransportKind::QuicV3) => "quic",
+            Some(conn_client::TransportKind::WebSocketBinaryV3) => "ws3",
+            Some(conn_client::TransportKind::WebSocketJsonV2) => "ws2",
+            None => "none",
+        };
+        handover::note(format_args!(
+            "shell_synced connect_to_shell_ms={} first_item_ms={} transport={transport}",
+            started.elapsed().as_millis(),
+            first_item.map_or_else(|| "none".to_owned(), |at| at.as_millis().to_string()),
+        ));
     }
 
     /// The outgoing app cancelled (this copy quits), or exited without cancelling (it crashed:

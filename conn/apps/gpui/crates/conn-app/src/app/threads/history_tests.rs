@@ -168,7 +168,7 @@ async fn offline_pages_return_after_eviction_and_new_events(cx: &mut TestAppCont
                 credential: Credential::Bearer("test".into()),
             };
             let (connection, _events) = Connection::start(config, crate::live::RT.handle());
-            app.start_engine(ENV, connection, cx);
+            app.start_engine_now_for_test(ENV, connection, cx);
             app.select_thread(THREAD, cx);
         })
     });
@@ -438,7 +438,7 @@ fn mount_workgroup_thread(
             };
             app.server_url = Some(ENV.to_owned());
             app.shell = conn_state::ShellState::default();
-            app.start_engine(ENV, connection, cx);
+            app.start_engine_now_for_test(ENV, connection, cx);
             app.apply_thread_item(Some(ENV), THREAD, None, init_stream);
             app.set_shell(crate::ui_tests::kitchen_sink_shell(), cx);
             app.select_thread(THREAD, cx);

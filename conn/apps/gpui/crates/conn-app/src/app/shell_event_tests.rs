@@ -1016,3 +1016,73 @@ fn shell_event_bench(cx: &mut TestAppContext) {
     time_batch("linked (1,710 threads): one thread.updated", Some("mini"));
     time_batch("linked (35 threads): one thread.updated", Some("vm"));
 }
+
+/// A new primary connection connects the machine of the thread on screen at once, and every
+/// other machine only once its own shell synchronized, failed, or the hold ran out.
+#[gpui_kit::test]
+fn background_linked_connections_wait_for_the_primary_shell_but_the_shown_owner_does_not(
+    cx: &mut TestAppContext,
+) {
+    // A synced shell refreshes the work demand on the runtime thread.
+    cx.executor().allow_parking();
+    let (_window, app) = mount_app(cx);
+    let planned = ["mini", "nick-vm", "office"];
+    let admitted =
+        |cx: &mut TestAppContext| cx.read(|cx| app.read(cx).admitted_linked_for_test(&planned));
+    let hold = |cx: &mut TestAppContext| {
+        cx.update(|cx| app.update(cx, |app, cx| app.hold_background_linked(cx)));
+    };
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.add_linked_shell_for_test(
+                "mini",
+                "mini",
+                crate::ui_tests::linked_mini_shell("/work/mini", "Mini thread"),
+                cx,
+            );
+            // The launch restores a thread `mini` lists, before any shell merged it.
+            app.layout.selected_thread_id = None;
+            app.pending_restore_thread_id = Some("thread-mini".to_owned());
+        });
+    });
+    assert_eq!(admitted(cx), planned, "nothing holds before a connection");
+
+    hold(cx);
+    assert_eq!(admitted(cx), ["mini"], "only the restored thread's machine");
+
+    let synchronized = ClientEvent::Shell(from_json(json!({"kind": "synchronized"})).unwrap());
+    cx.update(|cx| app.update(cx, |app, cx| app.apply_event_for_test(synchronized, cx)));
+    cx.run_until_parked();
+    assert_eq!(
+        admitted(cx),
+        planned,
+        "the primary shell synced: every machine connects"
+    );
+
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            // The synced shell opened the restored thread: nothing is on screen now.
+            app.pending_restore_thread_id = None;
+            app.layout.selected_thread_id = None;
+        });
+    });
+
+    // The limit releases them, should the shell never sync.
+    hold(cx);
+    assert!(
+        admitted(cx).is_empty(),
+        "nothing on screen lists on a machine"
+    );
+    cx.executor()
+        .advance_clock(super::linked::BACKGROUND_HOLD_LIMIT);
+    cx.run_until_parked();
+    assert_eq!(admitted(cx), planned);
+
+    // So does a primary connection that reconnects or fails.
+    hold(cx);
+    assert!(admitted(cx).is_empty());
+    let reconnecting =
+        ClientEvent::Status(conn_client::ConnectionStatus::Reconnecting { attempt: 1 });
+    cx.update(|cx| app.update(cx, |app, cx| app.apply_event_for_test(reconnecting, cx)));
+    assert_eq!(admitted(cx), planned);
+}
