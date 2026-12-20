@@ -607,6 +607,9 @@ pub struct ReviewedPullRequest {
     pub title: String,
     /// The body from the approved receipt.
     pub body: String,
+    /// The task's recorded pull request, when it has one: only that pull request, still open, may carry the commit.
+    /// Its publication fails rather than open another pull request when it closed or was replaced.
+    pub pull_request: Option<u64>,
 }
 
 /// A ready GitHub pull request for a task branch.

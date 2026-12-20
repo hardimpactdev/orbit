@@ -350,9 +350,11 @@ async fn hub_state(
     if End::Cancel.check(task).is_ok() {
         hub.available_actions.push(TaskAction::Cancel);
     }
-    if let Some(approval) = crate::correction::offer(host, task).await {
+    if let Some(offer) = crate::correction::offer(host, task).await {
         hub.available_actions.push(TaskAction::RequestChanges);
-        hub.review_approval_id = Some(approval);
+        hub.head_sha = Some(offer.head_sha.as_str().to_owned());
+        // Deprecated: kept for the hosted Tasks panel until it sends `head_sha`.
+        hub.review_approval_id = offer.approval_id;
     }
     if crate::wake::offered(&observed, binding) {
         hub.available_actions.push(TaskAction::Wake);

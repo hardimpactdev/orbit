@@ -1100,9 +1100,20 @@ async fn task_webhook_reactions_run_once_with_tasks_and_factory_enabled() {
     .await;
 }
 
-/// `task:request-changes` with `request_id` on task `task`, bound to the fixture's approval.
+/// `task:request-changes` with `request_id` on task `task`, bound to the fixture's published head. It still carries the
+/// deprecated approval identifier the hosted Tasks panel sends, which is ignored.
 async fn request_changes(s: &TestState, task: i64, request_id: &str) -> (StatusCode, Value) {
-    let body = json!({"review_approval_id": "a1", "feedback": REQUEST, "request_id": request_id});
+    request_changes_with(s, task, request_id, HEAD, REQUEST).await
+}
+
+async fn request_changes_with(
+    s: &TestState,
+    task: i64,
+    request_id: &str,
+    head: &str,
+    feedback: &str,
+) -> (StatusCode, Value) {
+    let body = json!({"head_sha": head, "review_approval_id": "a1", "feedback": feedback, "request_id": request_id});
     call(
         s,
         Method::POST,
@@ -1131,18 +1142,34 @@ async fn task_request_changes_on_a_published_pr_checks_and_dequeues_it_live_then
         instances::set_power(instance, instances::power::ASLEEP, Utc::now()).await.unwrap();
         let request = "0195e6a0-0000-7000-8000-0000000000a1";
 
-        // A pull request GitHub closed or moved since its recorded publication takes no round.
+        // A pull request GitHub closed, merged or moved since its recorded publication takes no round.
         type Change = fn(&mut Value);
-        let cases: [(Change, Change); 2] = [
-            (|pull| pull["state"] = json!("closed"), |pull| pull["state"] = json!("open")),
-            (|pull| pull["head"]["sha"] = json!(MOVED), |pull| pull["head"]["sha"] = json!(HEAD)),
+        let cases: [(Change, Change, &str); 3] = [
+            (|pull| pull["state"] = json!("closed"), |pull| pull["state"] = json!("open"), "tasks.pull_request_not_open"),
+            (
+                |pull| {
+                    pull["state"] = json!("closed");
+                    pull["merged"] = json!(true);
+                    pull["merged_at"] = json!("2026-12-15T00:00:00Z");
+                },
+                |pull| {
+                    pull["state"] = json!("open");
+                    pull["merged"] = json!(false);
+                    pull["merged_at"] = Value::Null;
+                },
+                "tasks.pull_request_not_open",
+            ),
+            (|pull| pull["head"]["sha"] = json!(MOVED), |pull| pull["head"]["sha"] = json!(HEAD), "tasks.head_moved"),
         ];
-        for (change, undo) in cases {
+        for (change, undo, expected) in cases {
             change(github.lock().unwrap().pulls.get_mut(&61).unwrap());
             let (status, body) = request_changes(&s, task, request).await;
-            assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "tasks.publication_started"), "{body}");
+            assert_eq!((status, code(&body)), (StatusCode::CONFLICT, expected), "{body}");
             undo(github.lock().unwrap().pulls.get_mut(&61).unwrap());
         }
+        // A head that is not the published one is stale before GitHub is asked.
+        let (status, body) = request_changes_with(&s, task, request, MOVED, REQUEST).await;
+        assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "tasks.head_moved"), "{body}");
         // A queued pull request that GitHub will not dequeue records nothing, so the same request_id can retry.
         {
             let mut github = github.lock().unwrap();
@@ -1150,7 +1177,7 @@ async fn task_request_changes_on_a_published_pr_checks_and_dequeues_it_live_then
             github.dequeue_fails = true;
         }
         let (status, body) = request_changes(&s, task, request).await;
-        assert_eq!((status, code(&body)), (StatusCode::SERVICE_UNAVAILABLE, "github.unavailable"), "{body}");
+        assert_eq!((status, code(&body)), (StatusCode::SERVICE_UNAVAILABLE, "tasks.github_unavailable"), "{body}");
         assert_eq!(corrections(&s, task).await, json!([]));
         assert!(subtasks(&s, task).await.is_empty());
         assert!(operations("tasks.request_changes").await.is_empty());
@@ -1163,6 +1190,11 @@ async fn task_request_changes_on_a_published_pr_checks_and_dequeues_it_live_then
         assert_eq!(settled(&app, op.id, task).await.status, db::Status::Succeeded);
         let (status, replay) = request_changes(&s, task, request).await;
         assert_eq!((status, &replay["data"]["id"]), (StatusCode::ACCEPTED, &body["data"]["id"]), "{replay}");
+        // The same request_id with another feedback or head is a conflict, not a second round.
+        for (head, feedback) in [(HEAD, "Something else."), (MOVED, REQUEST)] {
+            let (status, conflict) = request_changes_with(&s, task, request, head, feedback).await;
+            assert_eq!((status, code(&conflict)), (StatusCode::CONFLICT, "tasks.idempotency_conflict"), "{conflict}");
+        }
         // The round wakes the sleeping copy, then sends the fix-up turn, as trusted GitHub feedback does.
         for _ in 0..200 {
             if !runs(&s, rpc::kind::TASK_TURN).is_empty() {
@@ -1189,6 +1221,16 @@ async fn task_request_changes_on_a_published_pr_checks_and_dequeues_it_live_then
         assert_eq!((&work[0]["status"], &work[1]["status"]), (&json!("completed"), &json!("running")), "{work:?}");
         let recorded = corrections(&s, task).await;
         assert_eq!((&recorded[0]["outcome"], &recorded[0]["candidate_commit"]), (&json!("approved"), &json!(MOVED)));
+        // The round names its head, never an approval.
+        assert_eq!((&recorded[0]["head_sha"], &recorded[0]["review_approval_id"]), (&json!(HEAD), &Value::Null));
+        assert_eq!(recorded.as_array().unwrap().len(), 1);
+
+        // After the pull request advanced, the identical retry still answers the original Operation and records nothing.
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(MOVED);
+        let (status, replay) = request_changes(&s, task, request).await;
+        assert_eq!((status, &replay["data"]["id"]), (StatusCode::ACCEPTED, &body["data"]["id"]), "{replay}");
+        assert_eq!(corrections(&s, task).await.as_array().unwrap().len(), 1);
+        assert_eq!(operations("tasks.request_changes").await.len(), 1);
     }).await;
 }
 

@@ -252,8 +252,10 @@ async fn record(task: i64, pull: &TaskPullRequest, now: DateTime<Utc>) -> HostRe
 async fn publish(
     host: &Arc<dyn Host>,
     task: i64,
-    review: ReviewedPullRequest,
+    mut review: ReviewedPullRequest,
 ) -> HostResult<PublishedPullRequest> {
+    // A revision goes to the pull request the task already published, never to a new one.
+    review.pull_request = pull_request(task).await?.map(|pull| pull.number);
     let instance = store::task_instance(task)
         .await?
         .and_then(|binding| binding.instance_id)

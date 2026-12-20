@@ -25067,7 +25067,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Sends an approved task back for one round on its own copy and branch. Every final approval publishes the task's ready pull request, so only an approval that is the head of the task's open pull request, with no publication, conflict round, merge or attention holding the task, takes a round: the fixup round trusted GitHub feedback starts. GitHub must still show the pull request open on that head, a queued pull request leaves the merge queue before anything is recorded, a sleeping task instance wakes, and the approved fixup is published to the same pull request. Bind the request to the approval `task:show` names in `hub.review_approval_id`. The approval is revoked in the same step that records the request, so `task:complete` refuses the task until a new approval exists. The implementer receives the exact feedback once with the prior candidate, the Project check requires a changed commit, and a fresh independent reviewer reviews the whole combined candidate. The new approval gets a new `review_approval_id` and is published to the same pull request. Repeat a `request_id` with the same `feedback` and `review_approval_id` to get the original Operation back after a lost response, a restart or later rounds.",
+        "description": "Sends an approved task back for one round on its own copy, branch and pull request. Every final approval publishes the task's ready pull request, so only the head of the task's open pull request, with no publication, conflict round or attention holding the task, takes a round: the fixup round trusted GitHub feedback starts. Bind the request to that head with `head_sha`, as `task:show` names it in `hub.head_sha`. The caller's Gateway access is checked before anything else. GitHub must still show the pull request open on that head; a queued pull request leaves the merge queue before anything is recorded, a sleeping task instance wakes, and the round's implementer, the Project check and a fresh independent reviewer run before the approved fixup is pushed to the same branch without force and published to the same pull request. A pull request that closed, was replaced or moved during the round is never replaced by a new one: the publication fails and flags `publish_failed`. The approval is revoked in the same step that records the request, so `task:complete` refuses the task until a new approval exists. The implementer receives the exact feedback once with the prior candidate, and the Project check requires a changed commit. Repeat a `request_id` with the same `head_sha` and `feedback` to get the original Operation back after a lost response, a restart, later rounds or a pull request that advanced since. `review_approval_id` is deprecated: it is ignored when sent with `head_sha`, and a request that names it without `head_sha` is refused (`tasks.head_sha_required`).",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -25080,16 +25080,21 @@
               "schema": {
                 "type": "object",
                 "required": [
-                  "review_approval_id",
+                  "head_sha",
                   "feedback",
                   "request_id"
                 ],
                 "properties": {
+                  "head_sha": {
+                    "type": "string",
+                    "pattern": "^([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$",
+                    "description": "The head of the task's open pull request to correct, as `hub.head_sha` on `task:show` names it. A head that moved since is refused (`tasks.head_moved`)."
+                  },
                   "review_approval_id": {
                     "type": "string",
-                    "minLength": 1,
                     "maxLength": 128,
-                    "description": "The approval to correct, as `hub.review_approval_id` on `task:show` names it. Only the current approval is accepted."
+                    "deprecated": true,
+                    "description": "Deprecated: send `head_sha`. Ignored when sent with `head_sha`."
                   },
                   "feedback": {
                     "type": "string",
@@ -25110,7 +25115,7 @@
         },
         "responses": {
           "202": {
-            "description": "Accepted. Returns the `tasks.request_changes` Operation. Its result names `task_id`, `request_id`, `round`, the revoked `review_approval_id`, `prior_candidate_commit`, `feedback_sha256` and `replayed`, never a receipt.",
+            "description": "Accepted. Returns the `tasks.request_changes` Operation. Its result names `task_id`, `request_id`, `round`, `head_sha`, `prior_candidate_commit` (the same head), `feedback_sha256` and `replayed`, never a receipt.",
             "content": {
               "application/json": {
                 "schema": {
@@ -25126,7 +25131,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Tasks is disabled (`extension.disabled`), another task command holds the task (`extension.busy`), the record is a subtask (`tasks.subtask_lifecycle`), the task is interactive or not waiting for review with an approved candidate (`tasks.not_correctable`), the approval is not the idle head of the open pull request, its publication has not finished, or trusted feedback waits (`tasks.publication_started`), the task has no active restricted copy of its own (`tasks.instance_unavailable`), `review_approval_id` is not the current approval (`tasks.approval_stale`), or `request_id` was used with a different `feedback` or `review_approval_id` (`tasks.idempotency_conflict`).",
+            "description": "Tasks is disabled (`extension.disabled`), another task command holds the task (`extension.busy`), the record is a subtask (`tasks.subtask_lifecycle`), the task is interactive or not waiting for review with an approved candidate (`tasks.not_correctable`), the task has no open published pull request, or GitHub shows it closed or merged (`tasks.pull_request_not_open`), the approval is not the idle head of the open pull request, its publication has not finished, or trusted feedback waits (`tasks.publication_started`), `head_sha` is not the open pull request's head (`tasks.head_moved`), the task has no active restricted copy of its own (`tasks.instance_unavailable`), or `request_id` was used with a different `head_sha` or `feedback` (`tasks.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -25136,7 +25141,7 @@
             }
           },
           "422": {
-            "description": "Invalid task ID, `review_approval_id`, `feedback` or `request_id` (`validation_failed`).",
+            "description": "A request without `head_sha`, such as one naming only the deprecated `review_approval_id` (`tasks.head_sha_required`), or an invalid task ID, `head_sha`, `review_approval_id`, `feedback` or `request_id` (`validation_failed`). Checked before any replay or record.",
             "content": {
               "application/json": {
                 "schema": {
@@ -25146,7 +25151,7 @@
             }
           },
           "503": {
-            "description": "On a published pull request, GitHub could not be read or did not dequeue it (`github.unavailable`). Nothing was recorded.",
+            "description": "GitHub could not confirm the pull request or did not take it out of the merge queue (`tasks.github_unavailable`). Nothing was recorded; retry with the same `request_id`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -36897,6 +36902,7 @@
               "instance_state",
               "instance_id",
               "available_actions",
+              "head_sha",
               "review_approval_id"
             ],
             "properties": {
@@ -36965,12 +36971,19 @@
                   "description": "Transitions offered by the task read."
                 }
               },
+              "head_sha": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The open pull request's head while `request_changes` is offered, otherwise null. Send it as `head_sha` with task:request-changes, which refuses a head that moved since."
+              },
               "review_approval_id": {
                 "type": [
                   "string",
                   "null"
                 ],
-                "description": "The current verified approval while `request_changes` is offered, otherwise null. Opaque and unique to each approval, never derived from its commit: a new approval of the same commit has a new identifier."
+                "description": "Deprecated: send `head_sha` instead. The current verified approval while `request_changes` is offered, otherwise null. task:request-changes ignores it."
               }
             },
             "description": "Read-only snapshot for Hub. Commands recheck admission when invoked.",
@@ -36983,6 +36996,7 @@
         "required": [
           "round",
           "request_id",
+          "head_sha",
           "review_approval_id",
           "feedback",
           "feedback_sha256",
@@ -37004,9 +37018,17 @@
             "format": "uuid",
             "description": "The caller's request identity."
           },
-          "review_approval_id": {
+          "head_sha": {
             "type": "string",
-            "description": "The approval this request revoked."
+            "description": "The open pull request's head the round corrected, the same as `prior_candidate_commit`."
+          },
+          "review_approval_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "deprecated": true,
+            "description": "The approval a round recorded before requests named `head_sha`; null for later rounds."
           },
           "feedback": {
             "type": "string",

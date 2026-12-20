@@ -166,7 +166,7 @@ async fn a_backlog_task_shows_its_full_record_and_readiness(app: Application) {
         shown.as_object_mut().unwrap().remove("hub").unwrap(),
         json!({
             "power": "unknown", "setup": "unknown", "station": "unknown", "instance_state": "unassigned",
-            "instance_id": null, "available_actions": ["cancel"], "review_approval_id": null,
+            "instance_id": null, "available_actions": ["cancel"], "head_sha": null, "review_approval_id": null,
         })
     );
     assert_eq!(shown, *task);
@@ -2607,7 +2607,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
             assert_eq!(shown["data"], show(&s, task).await);
             assert_eq!(shown["data"]["hub"], json!({
                 "power": "awake", "setup": "ready", "station": "usable", "instance_state": "awake", "instance_id": instance,
-                "available_actions": ["start", "cancel"], "review_approval_id": null,
+                "available_actions": ["start", "cancel"], "head_sha": null, "review_approval_id": null,
             }));
             if ending == "complete" {
                 let now = chrono::Utc::now();
@@ -2615,7 +2615,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                 let sleeping = show(&s, task).await;
                 assert_eq!(sleeping["hub"], json!({
                     "power": "asleep", "setup": "ready", "station": "unavailable", "instance_state": "asleep", "instance_id": instance,
-                    "available_actions": ["start", "cancel", "wake"], "review_approval_id": null,
+                    "available_actions": ["start", "cancel", "wake"], "head_sha": null, "review_approval_id": null,
                 }));
                 assert_eq!(db::instances::get(instance).await.unwrap().unwrap().power, "asleep");
                 db::instances::set_power(instance, "awake", now).await.unwrap();

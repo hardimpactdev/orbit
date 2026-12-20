@@ -2931,6 +2931,7 @@ pub(crate) async fn approved_review(task: i64) -> HostResult<Option<ReviewedPull
             commit,
             title,
             body,
+            pull_request: None,
         })),
         _ => Err(Refusal::conflict(
             "tasks.approval_unavailable",
