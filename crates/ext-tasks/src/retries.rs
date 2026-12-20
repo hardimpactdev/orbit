@@ -335,7 +335,12 @@ pub(crate) async fn scheduled() -> HostResult<()> {
         .await
         .map_err(crate::database_error)?
         .into();
-    tick(&host).await
+    tick(&host).await?;
+    // Late annotations a task held go once its stage admits them: an open pull request or an editing turn.
+    if host.extension_enabled(SLUG).await? {
+        crate::annotation::drain_all(&host).await?;
+    }
+    Ok(())
 }
 
 /// Runs every retry due now.

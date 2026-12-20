@@ -3941,6 +3941,12 @@ mod check_interruption_tests;
 #[path = "deploy_tests.rs"]
 mod deploy_tests;
 
+#[path = "annotator_reservation_tests.rs"]
+mod annotator_reservation_tests;
+
+#[path = "annotator_late_arrival_tests.rs"]
+mod annotator_late_arrival_tests;
+
 /// A `task:wake` wake whose task instance was replaced after the request was accepted and before its job ran sends
 /// nothing to the node and fails with `tasks.instance_unavailable`; the task keeps no running wake.
 #[laravel::test(app = app)]
