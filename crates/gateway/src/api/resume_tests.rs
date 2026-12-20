@@ -166,15 +166,12 @@ fn restart(
     between: impl AsyncFnOnce(&TestState),
     check: impl AsyncFnOnce(Value, Vec<Run>),
 ) {
-    let dir = std::env::temp_dir().join(format!("orbit-gateway-resume-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
+    let (_dir, path) = crate::app::test_database();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(answer);
 
     let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
     let id = laravel::testing::__run(first.scope(async || {
-        crate::app::migrate().await.unwrap();
         let state = state(&first).await;
         let (method, uri, body) = setup(&agent, &state).await;
         match held {
@@ -258,7 +255,6 @@ fn restart(
         assert_eq!(steps, 0, "the finished Operation kept its steps");
         check(done, runs).await;
     }));
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Node `n` (10.0.0.7: app-dev, database, websocket, vpn) and node `db2` (10.0.0.8: database), both online with the
@@ -525,7 +521,6 @@ fn node_converge_resumes_after_sigkill() {
     if let Some(path) = std::env::var_os(DB) {
         let app = crate::app::testing_on(std::path::Path::new(&path), KEY, Arc::clone(&agent));
         laravel::testing::__run(app.scope(async || {
-            crate::app::migrate().await.unwrap();
             let state = state(&app).await;
             db::insert_node("n", "n", &[], Utc::now()).await.unwrap();
             db::set_role("n", "database", "failed", Utc::now())
@@ -551,8 +546,7 @@ fn node_converge_resumes_after_sigkill() {
         return;
     }
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("gateway.db");
+    let (_dir, path) = crate::app::test_database();
     let (id, receipt): (String, orbit_proto::Receipt) = laravel::testing::__run(async {
         let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
             .args(["--ignored", "--exact", TEST, "--nocapture"])
@@ -641,13 +635,11 @@ fn converge_of_several_nodes_resumes_and_each_node_converges_once() {
 
 #[test]
 fn a_converge_that_stored_no_plan_plans_from_the_next_report() {
-    let dir = std::env::temp_dir().join(format!("orbit-gateway-resume-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let (_dir, path) = crate::app::test_database();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(answer);
-    let app = crate::app::testing_on(&dir.join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
-        crate::app::migrate().await.unwrap();
         let state = state(&app).await;
         fleet(&agent).await;
         crate::api::resource_tests::mailpit::seed_ready_route(&state, "n").await;
@@ -666,7 +658,6 @@ fn a_converge_that_stored_no_plan_plans_from_the_next_report() {
         assert_eq!(done["result"]["nodes"]["n"]["status"], "unchanged");
         assert!(agent.runs().is_empty());
     }));
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A resumed converge whose stored plan has no work still binds the node's services to its bridge: it waits for the
@@ -674,13 +665,11 @@ fn a_converge_that_stored_no_plan_plans_from_the_next_report() {
 /// the step's own order id.
 #[test]
 fn a_resumed_converge_with_an_empty_plan_rebinds_from_the_next_report() {
-    let dir = std::env::temp_dir().join(format!("orbit-gateway-resume-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let (_dir, path) = crate::app::test_database();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(answer);
-    let app = crate::app::testing_on(&dir.join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
-        crate::app::migrate().await.unwrap();
         let state = state(&app).await;
         fleet(&agent).await;
         let server = ddb::get_server("pg").await.unwrap().unwrap();
@@ -717,20 +706,17 @@ fn a_resumed_converge_with_an_empty_plan_rebinds_from_the_next_report() {
             format!("{}.database-server.create.rebind-{}", op.id, server.id)
         );
     }));
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A resumed converge whose stored plan has no work, on a node with no state in the node state bucket, binds its
 /// database server again rather than drop a rebind whose bridge address it cannot compare.
 #[test]
 fn a_resumed_converge_without_a_node_state_rebinds_rather_than_drop_a_rebind() {
-    let dir = std::env::temp_dir().join(format!("orbit-gateway-resume-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let (_dir, path) = crate::app::test_database();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(answer);
-    let app = crate::app::testing_on(&dir.join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
-        crate::app::migrate().await.unwrap();
         let state = state(&app).await;
         fleet(&agent).await;
         let server = ddb::get_server("pg").await.unwrap().unwrap();
@@ -768,20 +754,17 @@ fn a_resumed_converge_without_a_node_state_rebinds_rather_than_drop_a_rebind() {
             format!("{}.database-server.create.rebind-{}", op.id, server.id)
         );
     }));
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// `node.converge` names each database server on the node with the Gateway's status, so the agent starts only the
 /// containers of active servers again: never one whose create failed.
 #[test]
 fn node_converge_names_each_database_server_with_its_status() {
-    let dir = std::env::temp_dir().join(format!("orbit-gateway-resume-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let (_dir, path) = crate::app::test_database();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(answer);
-    let app = crate::app::testing_on(&dir.join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
-        crate::app::migrate().await.unwrap();
         let state = state(&app).await;
         fleet(&agent).await;
         let now = Utc::now();
@@ -818,7 +801,6 @@ fn node_converge_names_each_database_server_with_its_status() {
             ])
         );
     }));
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// What a node.add across a Gateway restart came to.
@@ -858,9 +840,7 @@ fn node_add_across_a_restart(
     const HUB_KEY: &str = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
     const PEER_KEY: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
 
-    let dir = std::env::temp_dir().join(format!("orbit-gateway-resume-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
+    let (_dir, path) = crate::app::test_database();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(|kind, params| {
         Ok(match kind {
@@ -881,7 +861,6 @@ fn node_add_across_a_restart(
 
     let first = app();
     let id = laravel::testing::__run(first.scope(async || {
-        crate::app::migrate().await.unwrap();
         let state = state(&first).await;
         if !heartbeat_first {
             let now = Utc::now();
@@ -971,7 +950,6 @@ fn node_add_across_a_restart(
         assert_eq!(node.version.as_deref(), Some("0.1.0"));
         (done, roles_of_n().await, node.nats_key)
     }));
-    std::fs::remove_dir_all(&dir).unwrap();
     let mut orders: Vec<_> = agent.runs().iter().map(|r| r.order.clone()).collect();
     orders.sort();
     orders.dedup();
@@ -1106,10 +1084,7 @@ fn node_add_resumes_a_role_install_in_flight_and_sends_the_next_role_under_its_o
 /// `node.add` does not skip it and completes `apply_on` before marking `websocket` active.
 #[test]
 fn node_add_resumes_websocket_registry_apply_without_skipping_role() {
-    let dir =
-        std::env::temp_dir().join(format!("orbit-gateway-resume-ws-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
+    let (_dir, path) = crate::app::test_database();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(answer);
     let bootstrap = Arc::new(crate::bootstrap::testing::FakeBootstrap::default());
@@ -1118,7 +1093,6 @@ fn node_add_resumes_websocket_registry_apply_without_skipping_role() {
 
     let first = app();
     let id = laravel::testing::__run(first.scope(async || {
-        crate::app::migrate().await.unwrap();
         let state = state(&first).await;
         agent.hold_kind(action::WEBSOCKET_LISTENER);
         let body = json!({
@@ -1172,19 +1146,13 @@ fn node_add_resumes_websocket_registry_apply_without_skipping_role() {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].node, "n");
     }));
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A resumed `node.add` reclaims the per-node lock, refusing concurrent mutations on that node with
 /// `409 operation.target_busy`.
 #[test]
 fn resumed_node_add_holds_the_per_node_lock() {
-    let dir = std::env::temp_dir().join(format!(
-        "orbit-gateway-resume-lock-{}",
-        uuid::Uuid::new_v4()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
+    let (_dir, path) = crate::app::test_database();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(answer);
     let bootstrap = Arc::new(crate::bootstrap::testing::FakeBootstrap::default());
@@ -1194,7 +1162,6 @@ fn resumed_node_add_holds_the_per_node_lock() {
     // 1. Start node.add and stop while node.setup is in flight.
     let first = app();
     let add_id = laravel::testing::__run(first.scope(async || {
-        crate::app::migrate().await.unwrap();
         let state = state(&first).await;
         agent.hold_kind(action::NODE_SETUP);
         let body = json!({"name": "n", "host": "10.0.0.9", "wireguard_ip": "10.44.0.9", "ssh_host_fingerprint": FP});
@@ -1254,7 +1221,6 @@ fn resumed_node_add_holds_the_per_node_lock() {
         let done = finished(&state, &add_id).await;
         assert_eq!(done["status"], "succeeded", "{done}");
     }));
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Seeds online node `n` with the given `(role, status)` entries and the fake agent's seal key.
@@ -1275,15 +1241,12 @@ async fn seed_online_node_with_roles(agent: &Agent, roles: &[(&str, &str)]) {
 /// `node.remove` before deleting the node.
 #[test]
 fn online_node_remove_removes_assigned_roles_including_failed_in_order_before_node_remove() {
-    let dir = std::env::temp_dir().join(format!("orbit-node-remove-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
+    let (_dir, path) = crate::app::test_database();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(answer);
 
     let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
-        crate::app::migrate().await.unwrap();
         let state = state(&app).await;
         // Insert in non-canonical order and include a failed role to verify canonical order and
         // that failed roles are also removed (Orbit's NodeRemovalPlan removes every recorded role).
@@ -1350,7 +1313,6 @@ fn online_node_remove_removes_assigned_roles_including_failed_in_order_before_no
             "expected all non-protected role removals in Orbit's order before node.remove: {runs:?}"
         );
     }));
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// When a role removal refuses (for example `instance.host_busy` from an Incus container still on
@@ -1369,15 +1331,12 @@ fn online_node_remove_keeps_node_and_records_when_a_role_removal_refuses() {
         answer(kind, params)
     }
 
-    let dir = std::env::temp_dir().join(format!("orbit-node-remove-busy-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
+    let (_dir, path) = crate::app::test_database();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(refuse_app_dev);
 
     let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
-        crate::app::migrate().await.unwrap();
         let state = state(&app).await;
         seed_online_node_with_roles(&agent, &[("app-dev", "active"), ("websocket", "active")])
             .await;
@@ -1422,7 +1381,6 @@ fn online_node_remove_keeps_node_and_records_when_a_role_removal_refuses() {
             "removal claim released on failure"
         );
     }));
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Finding 2 regression test: an `instance.transfer` whose rollback is cut short by a Gateway
@@ -1456,18 +1414,12 @@ fn instance_transfer_resumed_mid_rollback_finishes_rollback_keeps_source_and_fai
         })
     }
 
-    let dir = std::env::temp_dir().join(format!(
-        "orbit-transfer-mid-rollback-{}",
-        uuid::Uuid::new_v4()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
+    let (_dir, path) = crate::app::test_database();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(transfer_answer);
 
     let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
     let (op_id, inst_id, route_id) = laravel::testing::__run(first.scope(async || {
-        crate::app::migrate().await.unwrap();
         let state = state(&first).await;
         let now = Utc::now();
         for (node, host) in [("src", "10.0.0.11"), ("dst", "10.0.0.12")] {
@@ -1652,7 +1604,6 @@ fn instance_transfer_resumed_mid_rollback_finishes_rollback_keeps_source_and_fai
                 .is_none()
         );
     }));
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A single-node production `instance.transfer` whose destination import fails, and whose rollback is cut short by a
@@ -1689,19 +1640,13 @@ fn instance_transfer_production_resumed_mid_rollback_restores_the_source_release
         })
     }
 
-    let dir = std::env::temp_dir().join(format!(
-        "orbit-transfer-production-rollback-{}",
-        uuid::Uuid::new_v4()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
+    let (_dir, path) = crate::app::test_database();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(transfer_answer);
     let artifact = format!("sha256:{}", "c".repeat(64));
 
     let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
     let (op_id, inst_id) = laravel::testing::__run(first.scope(async || {
-        crate::app::migrate().await.unwrap();
         let state = state(&first).await;
         let now = Utc::now();
         for (node, host) in [("src", "10.0.0.11"), ("dst", "10.0.0.12")] {
@@ -1866,7 +1811,6 @@ fn instance_transfer_production_resumed_mid_rollback_restores_the_source_release
             )]
         );
     }));
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A Gateway restart while the destination imports the server: the resumed transfer sends the same import again, the
@@ -1918,18 +1862,12 @@ fn database_server_transfer_resumes_after_a_restart_mid_import() {
 /// marking the Instance `active` with a `failed` Route.
 #[test]
 fn instance_create_resumed_mid_rollback_stays_failed_and_keeps_route_withdrawn() {
-    let dir = std::env::temp_dir().join(format!(
-        "orbit-create-mid-rollback-{}",
-        uuid::Uuid::new_v4()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
+    let (_dir, path) = crate::app::test_database();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(answer);
 
     let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
-        crate::app::migrate().await.unwrap();
         let state = state(&app).await;
         let inst_id = fleet(&agent).await;
         let now = Utc::now();
@@ -1991,7 +1929,6 @@ fn instance_create_resumed_mid_rollback_stays_failed_and_keeps_route_withdrawn()
             agent.runs()
         );
     }));
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Finding 1a: when `node:add [app-dev, websocket]` fails partway leaving both roles `failed`,
@@ -1999,18 +1936,12 @@ fn instance_create_resumed_mid_rollback_stays_failed_and_keeps_route_withdrawn()
 /// order before `node.remove`.
 #[test]
 fn online_node_remove_removes_all_failed_roles_after_partial_node_add() {
-    let dir = std::env::temp_dir().join(format!(
-        "orbit-node-remove-failed-1a-{}",
-        uuid::Uuid::new_v4()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
+    let (_dir, path) = crate::app::test_database();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(answer);
 
     let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
-        crate::app::migrate().await.unwrap();
         let state = state(&app).await;
         seed_online_node_with_roles(&agent, &[("websocket", "failed"), ("app-dev", "failed")])
             .await;
@@ -2043,7 +1974,6 @@ fn online_node_remove_removes_all_failed_roles_after_partial_node_add() {
             ]
         );
     }));
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Finding 1c: when `app-dev` is `active` and `websocket` is `failed` (with its role mark on
@@ -2051,18 +1981,12 @@ fn online_node_remove_removes_all_failed_roles_after_partial_node_add() {
 /// `websocket` in canonical order so shared Caddy/Runtime are also cleaned up before `node.remove`.
 #[test]
 fn online_node_remove_removes_active_and_failed_roles_together() {
-    let dir = std::env::temp_dir().join(format!(
-        "orbit-node-remove-mixed-1c-{}",
-        uuid::Uuid::new_v4()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
+    let (_dir, path) = crate::app::test_database();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(answer);
 
     let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
-        crate::app::migrate().await.unwrap();
         let state = state(&app).await;
         seed_online_node_with_roles(&agent, &[("app-dev", "active"), ("websocket", "failed")])
             .await;
@@ -2106,7 +2030,6 @@ fn online_node_remove_removes_active_and_failed_roles_together() {
             ]
         );
     }));
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Finding 2: when `role.remove` succeeds for `app-dev` and `websocket` and then `node.remove`
@@ -2124,18 +2047,12 @@ fn online_node_remove_deletes_removed_roles_and_websocket_nodes_when_node_remove
         answer(kind, params)
     }
 
-    let dir = std::env::temp_dir().join(format!(
-        "orbit-node-remove-partial-2-{}",
-        uuid::Uuid::new_v4()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
+    let (_dir, path) = crate::app::test_database();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(refuse_node_remove);
 
     let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
-        crate::app::migrate().await.unwrap();
         let state = state(&app).await;
         seed_online_node_with_roles(&agent, &[("app-dev", "active"), ("websocket", "active")])
             .await;
@@ -2193,7 +2110,6 @@ fn online_node_remove_deletes_removed_roles_and_websocket_nodes_when_node_remove
         assert_eq!(raw_ws_rows, 0);
         assert!(!db::node_removal::claimed("n").await.unwrap());
     }));
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Finding 2 (mid-role failure): when `app-dev` removal succeeds and `websocket` removal fails,
@@ -2208,18 +2124,12 @@ fn online_node_remove_deletes_first_role_and_fails_remaining_when_second_role_fa
         answer(kind, params)
     }
 
-    let dir = std::env::temp_dir().join(format!(
-        "orbit-node-remove-partial-role-{}",
-        uuid::Uuid::new_v4()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
+    let (_dir, path) = crate::app::test_database();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(refuse_websocket);
 
     let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
-        crate::app::migrate().await.unwrap();
         let state = state(&app).await;
         seed_online_node_with_roles(&agent, &[("app-dev", "active"), ("websocket", "active")])
             .await;
@@ -2249,7 +2159,6 @@ fn online_node_remove_deletes_first_role_and_fails_remaining_when_second_role_fa
         assert!(wdb::role_holders().await.unwrap().is_empty());
         assert!(!db::node_removal::claimed("n").await.unwrap());
     }));
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 fn assert_wire_order_is_sealed(order: &orbit_proto::Order, forbidden: &[&str]) {
@@ -2299,13 +2208,11 @@ fn assert_wire_order_is_sealed(order: &orbit_proto::Order, forbidden: &[&str]) {
 
 #[test]
 fn database_create_wire_order_seals_owner_password_and_opens_for_the_agent() {
-    let dir = std::env::temp_dir().join(format!("orbit-gateway-seal-db-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let (_dir, path) = crate::app::test_database();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(answer);
-    let app = crate::app::testing_on(&dir.join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
-        crate::app::migrate().await.unwrap();
         let state = state(&app).await;
         fleet(&agent).await;
 
@@ -2348,18 +2255,15 @@ fn database_create_wire_order_seals_owner_password_and_opens_for_the_agent() {
         assert_eq!(runs[0]["password"], d.password.as_str());
         assert_operations_hold_none_of(&[d.password.as_str(), "admin-secret"]).await;
     }));
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
 fn every_order_kind_sent_by_the_gateway_seals_all_secret_fields_on_the_wire() {
-    let dir = std::env::temp_dir().join(format!("orbit-gateway-seal-all-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let (_dir, path) = crate::app::test_database();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(|_, _| Ok(json!({})));
-    let app = crate::app::testing_on(&dir.join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
-        crate::app::migrate().await.unwrap();
         let state = state(&app).await;
         fleet(&agent).await;
 
@@ -2413,21 +2317,15 @@ fn every_order_kind_sent_by_the_gateway_seals_all_secret_fields_on_the_wire() {
             assert_eq!(run.params, expected);
         }
     }));
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
 fn secret_bearing_endpoints_emit_no_plain_secrets_on_the_wire() {
-    let dir = std::env::temp_dir().join(format!(
-        "orbit-gateway-seal-endpoints-{}",
-        uuid::Uuid::new_v4()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
+    let (_dir, path) = crate::app::test_database();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
     let agent = Agent::new(answer);
-    let app = crate::app::testing_on(&dir.join("gateway.db"), &key, Arc::clone(&agent));
+    let app = crate::app::testing_on(&path, &key, Arc::clone(&agent));
     laravel::testing::__run(app.scope(async || {
-        crate::app::migrate().await.unwrap();
         let state = state(&app).await;
         let instance = fleet(&agent).await;
 
@@ -2545,7 +2443,6 @@ fn secret_bearing_endpoints_emit_no_plain_secrets_on_the_wire() {
         }
         assert_operations_hold_none_of(&secrets).await;
     }));
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// The attachments travel in the `instance.create` order, which the node carries out before the setup steps: a Gateway
@@ -2690,9 +2587,7 @@ fn instance_create_resumes_mid_attach_after_gateway_restart() {
 
 #[test]
 fn production_branch_head_deploy_resumes_with_its_recorded_commit_after_a_new_push() {
-    let dir = std::env::temp_dir().join(format!("orbit-gateway-resume-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("gateway.db");
+    let (_dir, path) = crate::app::test_database();
     let key = Encrypter::generate_key(Cipher::Aes256Cbc);
 
     let initial_live = "1".repeat(40);
@@ -2719,7 +2614,6 @@ fn production_branch_head_deploy_resumes_with_its_recorded_commit_after_a_new_pu
 
     let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
     let (op_id, instance_id) = laravel::testing::__run(first.scope(async || {
-        crate::app::migrate().await.unwrap();
         let s = state(&first).await;
         let now = Utc::now();
         db::insert_node("prod", "h", &[], now).await.unwrap();
@@ -2841,7 +2735,6 @@ fn production_branch_head_deploy_resumes_with_its_recorded_commit_after_a_new_pu
             "resumed deploy switched commits: {deploy_commits:?}"
         );
     }));
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Node `lone` (10.0.0.9: vpn), online with the agent's seal key.

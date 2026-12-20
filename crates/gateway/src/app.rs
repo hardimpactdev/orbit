@@ -523,8 +523,75 @@ pub(crate) fn with_realtime_access_hook(mut state: AppState) -> AppState {
     state
 }
 
-/// A test application: an in-memory database that each test migrates and rolls back, a fresh
-/// `APP_KEY`, and a NATS client that never reaches a server.
+#[cfg(test)]
+fn private_test_dir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap()
+}
+
+/// Each test owns a writable copy. Restarts reopen that same file until the directory drops.
+#[cfg(test)]
+pub(crate) fn test_database() -> (tempfile::TempDir, std::path::PathBuf) {
+    // MCP dispatch can retain the application through its router. The test thread removes
+    // any directories still held by such applications when the test ends.
+    thread_local! {
+        static ROOT: tempfile::TempDir = private_test_dir();
+    }
+    let dir = ROOT.with(|root| tempfile::tempdir_in(root).unwrap());
+    let path = dir.path().join("gateway.db");
+    initialize_test_database(&path);
+    (dir, path)
+}
+
+/// A restarted Gateway must see the previous Gateway's writes, including its WAL.
+#[cfg(test)]
+fn initialize_test_database(path: &std::path::Path) {
+    use std::io::Write as _;
+
+    static TEMPLATE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let mut file = match std::fs::File::create_new(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return,
+        Err(error) => panic!("create test database {}: {error}", path.display()),
+    };
+    let template = TEMPLATE.get_or_init(|| {
+        // The synchronous builder can run inside a Tokio runtime. Give migrations their own runtime.
+        std::thread::spawn(migrated_database)
+            .join()
+            .expect("build the Gateway test database")
+    });
+    file.write_all(template).unwrap();
+}
+
+#[cfg(test)]
+fn migrated_database() -> Vec<u8> {
+    use laravel::crypt::{Cipher, Encrypter};
+
+    let dir = private_test_dir();
+    let path = dir.path().join("template.db");
+    let env = Env::from_iter([
+        ("APP_ENV", "testing".to_owned()),
+        ("APP_KEY", Encrypter::generate_key(Cipher::Aes256Cbc)),
+    ]);
+    let app = configure(
+        "127.0.0.1:8080",
+        env,
+        ConnectionConfig::new("sqlite::memory:").max_connections(1),
+    )
+    .create();
+    laravel::testing::__run(app.scope(async || {
+        migrate().await.unwrap();
+        // VACUUM INTO produces a complete snapshot without a WAL or journal to copy.
+        crate::gateway_release::backup::vacuum(&path).await.unwrap();
+    }));
+    std::fs::read(path).unwrap()
+}
+
+/// A test application with a private database, a fresh key and an offline NATS client.
 #[cfg(test)]
 pub fn testing() -> Application {
     testing_with(|_| {})
@@ -588,24 +655,22 @@ pub(crate) fn testing_builder(
         ("APP_ENV", "testing".to_owned()),
         ("APP_KEY", Encrypter::generate_key(Cipher::Aes256Cbc)),
     ]);
-    configure(
-        "127.0.0.1:8080",
-        env,
-        ConnectionConfig::new("sqlite::memory:"),
-    )
-    .refresh_database()
-    .with_services(move |services| {
-        let change = change.clone();
-        services.singleton(move |_| {
+    let (dir, path) = test_database();
+    configure("127.0.0.1:8080", env, sqlite(path.to_str().unwrap())).with_services(
+        move |services| {
+            services.instance(dir);
             let change = change.clone();
-            async move {
-                api::tests::seed_serving().await?;
-                let mut state = with_access_hooks(AppState::offline().await);
-                change(&mut state);
-                Ok(state)
-            }
-        });
-    })
+            services.singleton(move |_| {
+                let change = change.clone();
+                async move {
+                    api::tests::seed_serving().await?;
+                    let mut state = with_access_hooks(AppState::offline().await);
+                    change(&mut state);
+                    Ok(state)
+                }
+            });
+        },
+    )
 }
 
 /// A test Gateway on the SQLite file `path`, whose orders `agent` takes: two of them in turn on one file are a Gateway
@@ -645,6 +710,7 @@ pub fn testing_on_changed(
     bootstrap: Arc<crate::bootstrap::testing::FakeBootstrap>,
     change: fn(&mut AppState),
 ) -> Application {
+    initialize_test_database(path);
     let env = Env::from_iter([
         ("APP_ENV", "testing".to_owned()),
         ("APP_KEY", key.to_owned()),
