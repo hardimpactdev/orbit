@@ -70,7 +70,7 @@ BUNDLE_NAME = "Conn.app"
 BUNDLE_ID = "com.nckrtl.conn.ios"
 EXECUTABLE_NAME = "Conn"
 # The name the Home Screen shows; the executable, bundle and module are Conn too.
-DISPLAY_NAME = "Conn"
+DISPLAY_NAME = "Commander"
 EXECUTABLE_PATH = f"{BUNDLE_NAME}/{EXECUTABLE_NAME}"
 INFO_PLIST_PATH = f"{BUNDLE_NAME}/Info.plist"
 EMBEDDED_PROFILE_PATH = f"{BUNDLE_NAME}/embedded.mobileprovision"

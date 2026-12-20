@@ -30,7 +30,7 @@ targets:
     info:
       path: Conn/Info.plist
       properties:
-        CFBundleDisplayName: Conn
+        CFBundleDisplayName: Commander
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         UILaunchScreen:
@@ -38,9 +38,9 @@ targets:
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
-        NSLocalNetworkUsageDescription: Conn connects to your Factory on the local network.
-        NSMicrophoneUsageDescription: Conn records your voice to dictate messages.
-        NSSpeechRecognitionUsageDescription: Conn uses speech recognition on this device to turn your dictation into text.
+        NSLocalNetworkUsageDescription: Commander connects to your Factory on the local network.
+        NSMicrophoneUsageDescription: Commander records your voice to dictate messages.
+        NSSpeechRecognitionUsageDescription: Commander uses speech recognition on this device to turn your dictation into text.
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
           NSAllowsLocalNetworking: true
