@@ -39,8 +39,9 @@ fn replica_app() -> Application {
                     }
                     "cleanup" => json!({"generation":p["plan"]["generation"]}),
                     "cleanup_source_stage"
-                        if stale_stage_receipt
-                            .swap(false, std::sync::atomic::Ordering::Relaxed) =>
+                        if p["plan"]["snapshot"] != "seed-0000006"
+                            && stale_stage_receipt
+                                .swap(false, std::sync::atomic::Ordering::Relaxed) =>
                     {
                         json!({"generation":p["plan"]["generation"]})
                     }
@@ -80,13 +81,24 @@ fn replica_app() -> Application {
                     {
                         json!({"sealed":"fixture","operation":"fixture","inner_transfer":"zfs_refresh"})
                     }
+                    "stage_inner" => json!({
+                        "generation":p["plan"]["generation"], "inner_transfer":"zfs_refresh",
+                        "snapshot_digest":"a".repeat(64)
+                    }),
+                    "offer_staged_inner" => {
+                        assert_eq!(p["action"]["staged"]["generation"], p["plan"]["generation"]);
+                        json!({"sealed":"fixture","operation":"inner","inner_transfer":"zfs_refresh"})
+                    }
+                    "offer" if p["plan"]["snapshot"] == "seed-0000004" => {
+                        json!({"sealed":"fixture","operation":"root","concurrent_parts":true})
+                    }
                     "offer"
                         if matches!(
                             p["plan"]["snapshot"].as_str(),
                             Some("seed-0000006" | "seed-0000007")
                         ) =>
                     {
-                        json!({"sealed":"fixture","operation":"root","concurrent_parts":true})
+                        json!({"sealed":"fixture","operation":"root","stage_inner":true})
                     }
                     "pull_root_refresh" if p["plan"]["snapshot"] == "seed-0000007" => {
                         return Err(orbit_proto::ActionError::coded(
@@ -807,6 +819,127 @@ async fn replica_cleanup_retries_retired_generations_and_preserves_held_and_curr
     let count = agent.runs().len();
     assert!(!cleanup(&s).await.unwrap());
     assert_eq!(agent.runs().len(), count);
+}
+
+#[laravel::test(app=replica_app)]
+async fn replica_cleanup_serializes_each_node_and_generation_only(app: Application) {
+    use crate::{db::replicas, operations::replicas::cleanup};
+    let s = state(&app).await;
+    let (id, _, first) = nested_fixture(&s).await;
+    idb::set_seed(id, "seed-0000006", "0000006", Utc::now())
+        .await
+        .unwrap();
+    let second = set(&s, id, "remote", true).await;
+    assert_eq!(done(&s, &second).await["status"], "succeeded");
+    done(&s, &set(&s, id, "remote", false).await).await;
+    // Two generations on both nodes, plus two inner stages and one root stage.
+    assert_eq!(replicas::pending().await.unwrap().len(), 7);
+    let agent = s.bus.agent().unwrap();
+    let start = agent.runs().len();
+    agent.hold_kind(action::INSTANCE_REPLICA);
+    let inspect = async {
+        while agent.pending_count() < 4 {
+            agent.wait_for_held_receipt().await;
+        }
+        let runs = agent.runs();
+        let held = &runs[start..];
+        assert_eq!(held.len(), 4);
+        for generation in [&first, &second["id"]] {
+            for node in ["dev", "remote"] {
+                assert!(held.iter().any(|r| r.node == node
+                    && r.params["plan"]["generation"] == *generation
+                    && r.params["action"]["step"] == "cleanup"));
+            }
+        }
+        s.bus.release_held();
+    };
+    let (retry, ()) = tokio::join!(cleanup(&s), inspect);
+    assert!(!retry.unwrap());
+    assert_eq!(agent.runs().len() - start, 7);
+    assert!(replicas::pending().await.unwrap().is_empty());
+}
+
+#[laravel::test(app=replica_app)]
+async fn replica_cleanup_drains_in_flight_stage_removal_after_a_database_error(app: Application) {
+    use crate::{
+        db::replicas,
+        locks::{Key, ResourceKind},
+        operations::replicas::cleanup,
+    };
+    let s = state(&app).await;
+    let (id, _) = fixture(&s).await;
+    idb::set_seed(id, "seed-0000005", "0000005", Utc::now())
+        .await
+        .unwrap();
+    let op = set(&s, id, "remote", true).await;
+    assert_eq!(done(&s, &op).await["status"], "succeeded");
+    let mut other = replicas::pending().await.unwrap().pop().unwrap().plan;
+    assert!(!cleanup(&s).await.unwrap()); // Clear the source's temporary copy.
+    done(&s, &set(&s, id, "remote", false).await).await;
+
+    // One group has a generation followed by its root stage. Another has just a root stage.
+    other.instance_id += 1;
+    other.generation = uuid::Uuid::new_v4();
+    replicas::track_stages(&other, Part::Container)
+        .await
+        .unwrap();
+    db::sql(
+        "CREATE TRIGGER refuse_generation_ack BEFORE DELETE ON instance_replica_resources
+             WHEN OLD.generation = json_extract(OLD.plan, '$.generation')
+             BEGIN SELECT RAISE(ABORT, 'generation acknowledgement failed'); END",
+    )
+    .unwrap()
+    .statement()
+    .await
+    .unwrap();
+
+    let agent = s.bus.agent().unwrap();
+    let start = agent.runs().len();
+    agent.hold_kind(action::INSTANCE_REPLICA);
+    let mut drain = std::pin::pin!(cleanup(&s));
+    let inspect = async {
+        while agent.pending_count() < 2 {
+            agent.wait_for_held_receipt().await;
+        }
+        let runs = agent.runs();
+        let held = &runs[start..];
+        let generation = held
+            .iter()
+            .find(|r| r.params["action"]["step"] == "cleanup")
+            .unwrap();
+        let stage = held
+            .iter()
+            .find(|r| r.params["action"]["step"] == "remove_root_stage")
+            .unwrap();
+        assert!(s.bus.release_order(&generation.order));
+        // The next order in the failed group proves SQLite has rejected its acknowledgement.
+        while agent.pending_count() < 2 {
+            agent.wait_for_held_receipt().await;
+        }
+        let key = Key::new(
+            ResourceKind::Extension("replica-stage"),
+            format!("{}:remote", other.instance_id),
+        );
+        assert!(s.locks.has_claim(&key));
+        let (node, receipt) = agent.take_pending(&stage.order).unwrap();
+        assert!(s.bus.deliver_receipt(&node, receipt));
+        s.bus.release_held();
+    };
+    tokio::select! {
+        result = &mut drain => panic!("cleanup returned with a stage removal in flight: {result:?}"),
+        () = inspect => {}
+    }
+    assert!(drain.await.unwrap());
+    let left = replicas::pending().await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert!(left[0].stage.is_none());
+    db::sql("DROP TRIGGER refuse_generation_ack")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    assert!(!cleanup(&s).await.unwrap());
+    assert!(replicas::pending().await.unwrap().is_empty());
 }
 
 #[laravel::test(app=replica_app)]
@@ -1828,7 +1961,7 @@ async fn replication_negotiates_each_inner_offer_without_remembering_node_capabi
 }
 
 #[laravel::test(app=replica_app)]
-async fn replica_overlap_drains_both_receipts_before_finish_or_failure(app: Application) {
+async fn replica_overlap_defers_the_inner_offer_until_a_slow_root_finishes(app: Application) {
     let s = state(&app).await;
     let (id, _, _) = nested_fixture(&s).await;
     let agent = s.bus.agent().unwrap();
@@ -1862,22 +1995,26 @@ async fn replica_overlap_drains_both_receipts_before_finish_or_failure(app: Appl
             .unwrap();
         let inner = orders
             .iter()
-            .find(|r| {
-                r.params["action"]["step"] == "offer" && r.params["action"]["part"] == "inner"
-            })
+            .find(|r| r.params["action"]["step"] == "stage_inner")
             .unwrap();
+        assert_eq!(inner.node, "dev");
+        assert!(inner.params["action"].get("recipient").is_none());
         let tracked = db::sql("SELECT count(*) FROM instance_replica_resources WHERE generation GLOB 'inner-stage:*' AND json_extract(plan,'$.generation')=?1")
             .unwrap().bind(op["id"].as_str().unwrap()).scalar::<i64>().await.unwrap();
         assert_eq!(tracked, Some(2));
-        assert!(s.bus.release_order(&root.order));
-        tokio::task::yield_now().await;
+        let (early, late) = if commit == "0000007" {
+            (root, inner) // Even a failed root must drain the staging order.
+        } else {
+            (inner, root)
+        };
+        assert!(s.bus.release_order(&early.order));
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_secs(7000)).await;
+        tokio::time::resume();
         assert_eq!(runs().len(), 5);
         agent.hold(false);
-        let (node, receipt) = agent.take_pending(&inner.order).unwrap();
-        assert!(
-            s.bus.deliver_receipt(&node, receipt),
-            "inner offer was cancelled"
-        );
+        let (node, receipt) = agent.take_pending(&late.order).unwrap();
+        assert!(s.bus.deliver_receipt(&node, receipt), "order was cancelled");
         let result = done(&s, &op).await;
         let orders = runs();
         let tail: Vec<_> = orders[5..]
@@ -1894,6 +2031,7 @@ async fn replica_overlap_drains_both_receipts_before_finish_or_failure(app: Appl
                 tail,
                 [
                     "finish",
+                    "offer_staged_inner",
                     "pull_inner_refresh",
                     "finish",
                     "inspect",
@@ -1901,7 +2039,8 @@ async fn replica_overlap_drains_both_receipts_before_finish_or_failure(app: Appl
                 ]
             );
             assert_eq!(orders[5].params["action"]["operation"], "root");
-            assert_eq!(orders[7].params["action"]["part"], "inner");
+            assert_eq!(orders[7].params["action"]["offer"]["operation"], "inner");
+            assert_eq!(orders[8].params["action"]["part"], "inner");
         }
     }
 }
