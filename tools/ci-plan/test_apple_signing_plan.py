@@ -454,6 +454,14 @@ class SelectionTests(unittest.TestCase):
         self.assertIn('expected_host_macos = {"conn-cef-host", "conn-cef-helper", "conn-cef-renderer"}', script)
         self.assertIn('nested_macos = {"conn-app", "conn-browser-panel", "conn-database-helper"}', script)
         self.assertIn("mixed Commander layout", script)
+        # conn-panel-service is an optional, non-empty flat helper in both layouts; the exact
+        # required sets above stay unchanged so bundles without it remain valid.
+        self.assertIn('optional_macos = {"conn-panel-service"}', script)
+        self.assertIn("required_macos_entries = macos_entries - optional_macos", script)
+        self.assertIn("if required_macos_entries != nested_macos:", script)
+        self.assertIn("if required_macos_entries != legacy_macos:", script)
+        self.assertIn("must be non-empty", script)
+        self.assertNotIn("conn-panel-service", script.split("expected_host_macos = ", 1)[1].split("\n", 1)[0])
         # Any _CodeSignature entry, in the outer or the nested bundle, is rejected.
         self.assertIn('any("_CodeSignature" in name for name in names)', script)
         # OrbitCef* stays validated on the outer Commander.app plist only.

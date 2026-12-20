@@ -3723,7 +3723,7 @@ class WorkflowTests(unittest.TestCase):
         sample_cef_bytes = 142345678
         sample_cef_url = f"https://github.com/hardimpactdev/orbit/releases/download/{sample_cef_tag}/conn-cef-macos-arm64.zip"
 
-        def run_commander(mutate=None, *, pin_status="pinned", layout="legacy"):
+        def run_commander(mutate=None, *, pin_status="pinned", layout="legacy", panel_service=False):
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
                 work = tmp_path / "work"
@@ -3813,10 +3813,20 @@ class WorkflowTests(unittest.TestCase):
                             zf.writestr(f"{host}/Contents/MacOS/rogue", b"rogue")
                         if mutate == "nested_codesig":
                             zf.writestr(f"{host}/Contents/_CodeSignature/CodeResources", b"sig")
+                        if mutate == "panel_service_in_cef_host":
+                            zf.writestr(f"{host}/Contents/MacOS/conn-panel-service", b"panel")
                     if mutate != "missing_helper":
                         zf.writestr(f"{app}/Contents/MacOS/conn-database-helper", b"db")
+                    # Optional lazy panel session daemon, flat in Contents/MacOS in both layouts.
+                    if panel_service or mutate == "empty_panel_service":
+                        zf.writestr(
+                            f"{app}/Contents/MacOS/conn-panel-service",
+                            b"" if mutate == "empty_panel_service" else b"panel",
+                        )
                     if mutate == "extra_macos_bin":
                         zf.writestr(f"{app}/Contents/MacOS/rogue", b"rogue")
+                    if mutate == "misnamed_panel_service":
+                        zf.writestr(f"{app}/Contents/MacOS/conn-panel-services", b"panel")
                     if mutate == "codesig":
                         zf.writestr(f"{app}/Contents/_CodeSignature/CodeResources", b"sig")
                     if mutate == "stray_top_level_entry":
@@ -3914,6 +3924,40 @@ class WorkflowTests(unittest.TestCase):
             with self.subTest(commander_nested_negative=bad, status=status):
                 proc, _ = run_commander(bad, pin_status=status, layout="nested")
                 self.assertNotEqual(proc.returncode, 0, bad)
+
+        # Optional conn-panel-service: accepted present (non-empty) or absent in both layouts,
+        # while unknown executables, an empty daemon, mixed layouts and signatures still fail.
+        for layout in ("legacy", "nested"):
+            for status in ("pinned", "unpinned-bootstrap"):
+                for panel_service in (False, True):
+                    with self.subTest(
+                        commander_panel_service_positive=layout, status=status, present=panel_service
+                    ):
+                        proc, out = run_commander(
+                            pin_status=status, layout=layout, panel_service=panel_service
+                        )
+                        self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+                        self.assertIn(f"cef_pin_status={status}", out)
+            for bad, panel_service in (
+                ("empty_panel_service", False),
+                ("extra_macos_bin", True),
+                ("misnamed_panel_service", False),
+                ("misnamed_panel_service", True),
+                ("missing_helper", True),
+                ("codesig", True),
+            ):
+                with self.subTest(commander_panel_service_negative=bad, layout=layout, present=panel_service):
+                    proc, _ = run_commander(bad, layout=layout, panel_service=panel_service)
+                    self.assertNotEqual(proc.returncode, 0, (bad, layout))
+        for bad in ("nested_mixed_flat_cef", "nested_codesig", "nested_extra_host_bin", "panel_service_in_cef_host"):
+            for panel_service in (False, True):
+                with self.subTest(commander_panel_service_nested_negative=bad, present=panel_service):
+                    proc, _ = run_commander(bad, layout="nested", panel_service=panel_service)
+                    self.assertNotEqual(proc.returncode, 0, bad)
+        proc, _ = run_commander("missing_cef_helper", layout="legacy", panel_service=True)
+        self.assertNotEqual(proc.returncode, 0)
+        proc, _ = run_commander("empty_panel_service", layout="nested")
+        self.assertIn("conn-panel-service must be non-empty", proc.stdout + proc.stderr)
 
         # ---- 3b. Commander pinned Chromium GitHub release metadata lookup (two-stage bootstrap) ----
         cef_lookup = next(
