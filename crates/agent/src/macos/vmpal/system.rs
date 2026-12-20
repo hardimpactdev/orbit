@@ -1,8 +1,9 @@
 //! The real [`Host`]: runs the bundled `vmpal` CLI with bounded time and output.
 
+use std::os::unix::process::ExitStatusExt as _;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::cli::{VmpalCommand, argv};
 use super::lifecycle::{CmdOutput, Host};
@@ -51,11 +52,19 @@ impl SystemHost {
     }
 
     /// Runs `argv` within `limit`, killing its process group on timeout or cancellation.
-    fn run_argv(&self, argv: &[String], limit: Duration) -> Result<CmdOutput, String> {
+    fn run_argv(
+        &self,
+        argv: &[String],
+        limit: Duration,
+        deadline: Option<Instant>,
+    ) -> Result<CmdOutput, String> {
         let mut run =
             orbit_command::BoundedCommand::from_argv(argv, limit).ok_or("empty vmpal command")?;
         run.output_limit(OUTPUT_LIMIT)
             .on_overflow(orbit_command::Overflow::Truncate);
+        if let Some(deadline) = deadline {
+            run.deadline(deadline).sensitive();
+        }
         if let Some(cancel) = &self.cancel {
             run.cancel_on(Arc::clone(cancel));
         }
@@ -63,6 +72,7 @@ impl SystemHost {
             Ok(out) => Ok(CmdOutput {
                 success: out.success(),
                 code: out.code(),
+                signal: out.status.signal(),
                 stdout: out.stdout_lossy(),
                 stderr: out.stderr_lossy(),
             }),
@@ -138,7 +148,15 @@ impl Host for SystemHost {
     }
 
     fn run(&self, command: &VmpalCommand) -> Result<CmdOutput, String> {
-        self.run_argv(&argv(self.run_as, command), self.limit(command))
+        self.run_argv(&argv(self.run_as, command), self.limit(command), None)
+    }
+
+    fn run_until(&self, command: &VmpalCommand, deadline: Instant) -> Result<CmdOutput, String> {
+        self.run_argv(
+            &argv(self.run_as, command),
+            self.limit(command),
+            Some(deadline),
+        )
     }
 }
 
@@ -175,10 +193,26 @@ mod tests {
     }
 
     #[test]
+    fn an_expired_session_deadline_prevents_spawn_even_with_host_grace() {
+        let command = VmpalCommand::Exec {
+            name: "x".into(),
+            cwd: None,
+            timeout: Duration::from_secs(5),
+            command: vec!["/bin/true".into()],
+        };
+        assert_eq!(
+            SystemHost::new(None)
+                .run_until(&command, Instant::now())
+                .unwrap_err(),
+            "timed out"
+        );
+    }
+
+    #[test]
     fn a_run_past_its_limit_is_killed_promptly() {
         let started = Instant::now();
         let error = SystemHost::new(None)
-            .run_argv(&sleeper(), Duration::from_millis(200))
+            .run_argv(&sleeper(), Duration::from_millis(200), None)
             .unwrap_err();
         assert_eq!(error, "timed out");
         assert!(started.elapsed() < Duration::from_secs(10));
@@ -197,7 +231,7 @@ mod tests {
         });
         let started = Instant::now();
         assert_eq!(
-            host.run_argv(&sleeper(), QUICK_LIMIT).unwrap_err(),
+            host.run_argv(&sleeper(), QUICK_LIMIT, None).unwrap_err(),
             "cancelled"
         );
         assert!(started.elapsed() < Duration::from_secs(10));

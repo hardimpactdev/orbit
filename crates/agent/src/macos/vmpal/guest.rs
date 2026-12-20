@@ -30,7 +30,7 @@
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use orbit_agent::conn_guest::{self, Guest, RevokeParams};
 use orbit_agent::conn_relay::{MAX_RECEIPT_BYTES, file_id};
@@ -42,8 +42,9 @@ use zeroize::Zeroizing;
 use serde_json::Value;
 
 use super::cli::VmpalCommand;
-use super::lifecycle::{CmdOutput, Host, clone_instances, describe};
+use super::lifecycle::{CmdOutput, Host, describe};
 use super::names::clone_name;
+use super::parse::parse_list;
 use super::ports::Ports;
 
 /// The server the template carries, run as the guest user.
@@ -61,7 +62,7 @@ pub(crate) const GUEST_CONN_WORKSPACE_ROOT: &str = "/Users/Shared/srv/workspace"
 /// The guest account's LaunchAgent that runs Conn Server.
 pub(crate) const GUEST_CONN_LAUNCH_AGENT: &str = "com.nckrtl.conn-server";
 
-/// A fixed script's wait for the guest: a Git read, a bundle unpack or export, a Conn Server CLI call or a receipt read.
+/// A fixed script's wait for the guest: a Git read, a bundle unpack or export, or a receipt read.
 pub(crate) const SCRIPT_TIMEOUT: Duration = Duration::from_secs(60);
 /// A file copy of a bundle the size cap allows.
 pub(crate) const COPY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -102,7 +103,24 @@ fn forward(ports: &Ports, instance: u64) -> Result<SocketAddrV4, String> {
 impl<S: HostSource> VmGuest<S> {
     /// `conn.session_revoke` on the clone's Conn Server ([`revoke`]).
     pub(crate) fn session_revoke(&self, p: &RevokeParams) -> Result<Value, String> {
-        revoke(self.source.host()?.as_ref(), &self.ports, p)
+        let host = self
+            .source
+            .host()
+            .map_err(|_| "vmpal list: account unavailable")?;
+        revoke(host.as_ref(), &self.ports, p)
+    }
+
+    pub(crate) fn cli_until(
+        &self,
+        instance: u64,
+        args: &[&str],
+        deadline: Instant,
+    ) -> Result<Zeroizing<String>, String> {
+        let host = self
+            .source
+            .host()
+            .map_err(|_| format!("{}: account unavailable", cli_step(args)))?;
+        conn_cli(host.as_ref(), instance, args, deadline)
     }
 }
 
@@ -110,23 +128,35 @@ impl<S: HostSource> VmGuest<S> {
 /// refuses the sessions' new requests and closes their open sockets, which ends the streams the private route carries.
 /// A clone VMPal no longer lists holds none.
 pub(crate) fn revoke(host: &dyn Host, ports: &Ports, p: &RevokeParams) -> Result<Value, String> {
-    if !clone_instances(host)?.contains(&p.instance_id) {
+    let deadline = conn_guest::session_deadline();
+    let list = session_output(host, &VmpalCommand::List, "vmpal list", deadline)?;
+    let clones = parse_list(&list).map_err(|_| "vmpal list: invalid VM list")?;
+    let name = clone_name(p.instance_id);
+    if !clones.iter().any(|vm| vm.name == name) {
         return Ok(p.none_held());
     }
     conn_guest::session_revoke(
-        &|args| conn_cli(host, p.instance_id, args),
+        &|args, deadline| conn_cli(host, p.instance_id, args, deadline),
         &|| forward(ports, p.instance_id),
         p,
+        deadline,
     )
 }
 
 /// Runs the server's CLI in the clone of `instance`, on the clone's own state. Only the CLI's output is read: a failure
 /// names its exit, never its output, which can hold a token.
-pub(crate) fn conn_cli(
+fn conn_cli(
     host: &dyn Host,
     instance: u64,
     args: &[&str],
+    deadline: Instant,
 ) -> Result<Zeroizing<String>, String> {
+    let step = cli_step(args);
+    let timeout = deadline.saturating_duration_since(Instant::now());
+    // VMPal rounds every sub-second timeout up to a second. Do not start a mutation then.
+    if timeout < Duration::from_secs(1) {
+        return Err(format!("{step}: timed out"));
+    }
     let argv = [GUEST_CONN_BINARY]
         .into_iter()
         .chain(args.iter().copied())
@@ -136,24 +166,56 @@ pub(crate) fn conn_cli(
     let command = VmpalCommand::Exec {
         name: clone_name(instance),
         cwd: None,
-        timeout: SCRIPT_TIMEOUT,
+        timeout,
         command: argv,
     };
+    session_output(host, &command, step, deadline)
+}
+
+// Only fixed labels may enter a receipt. Arguments can include a client label or a session id.
+fn cli_step(args: &[&str]) -> &'static str {
+    match args {
+        ["auth", "session", "list", ..] => "vmpal exec: conn-server auth session list",
+        ["auth", "session", "revoke", ..] => "vmpal exec: conn-server auth session revoke",
+        ["auth", "session", "issue", ..] => "vmpal exec: conn-server auth session issue",
+        _ => "vmpal exec",
+    }
+}
+
+fn session_output(
+    host: &dyn Host,
+    command: &VmpalCommand,
+    step: &'static str,
+    deadline: Instant,
+) -> Result<Zeroizing<String>, String> {
     let CmdOutput {
         success,
+        code,
+        signal,
         stdout,
         stderr,
-        ..
-    } = host
-        .run(&command)
-        .map_err(|e| format!("conn-server exec: {e}"))?;
+    } = host.run_until(command, deadline).map_err(|error| {
+        let reason = match error.as_str() {
+            "timed out" => "timed out",
+            "cancelled" => "cancelled",
+            _ if error.starts_with("cannot start:") => "spawn failed",
+            _ if error.starts_with("cannot wait:") => "wait failed",
+            _ => "execution failed",
+        };
+        format!("{step}: {reason}")
+    })?;
     let stdout = Zeroizing::new(stdout);
     let _stderr = Zeroizing::new(stderr);
     if success {
-        Ok(stdout)
-    } else {
-        Err("conn-server exited with a failure".into())
+        return Ok(stdout);
     }
+    Err(match (code, signal) {
+        (Some(124), _) => format!("{step}: exit 124 (timed out)"),
+        (Some(125), _) => format!("{step}: exit 125 (could not run)"),
+        (Some(code), _) => format!("{step}: exit {code}"),
+        (_, Some(signal)) => format!("{step}: signal {signal}"),
+        _ => format!("{step}: no exit status"),
+    })
 }
 
 /// Reads the receipt named `handoff` from the clone's checkout.
@@ -193,7 +255,7 @@ impl<S: HostSource> Guest for VmGuest<S> {
     }
 
     fn cli(&self, instance: u64, args: &[&str]) -> Result<Zeroizing<String>, String> {
-        conn_cli(self.source.host()?.as_ref(), instance, args)
+        self.cli_until(instance, args, conn_guest::session_deadline())
     }
 
     fn receipt(&self, instance: u64, handoff: &str) -> ReceiptFile {
@@ -345,16 +407,25 @@ mod tests {
     fn the_cli_runs_in_the_clone_on_its_own_state_with_no_token_in_the_arguments() {
         let host = FakeHost::default();
         host.answer("exec", ok(r#"{"sessionId":"s","token":"t"}"#));
-        let out = conn_cli(&host, 7, &["auth", "session", "list", "--json"]).unwrap();
+        let out = conn_cli(
+            &host,
+            7,
+            &["auth", "session", "list", "--json"],
+            Instant::now() + Duration::from_secs(7),
+        )
+        .unwrap();
         assert_eq!(out.as_str(), r#"{"sessionId":"s","token":"t"}"#);
         let runs = host.runs.borrow();
+        let args = runs[0].args();
+        let seconds = args[3].strip_suffix('s').unwrap().parse::<u64>().unwrap();
+        assert!((1..=7).contains(&seconds));
         assert_eq!(
-            runs[0].args(),
+            args,
             [
                 "exec",
                 "orbit-task-7",
                 "--timeout",
-                "60s",
+                args[3].as_str(),
                 "--",
                 GUEST_CONN_BINARY,
                 "auth",
@@ -368,18 +439,66 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_cli_names_its_exit_and_never_its_output() {
+    fn a_failed_cli_names_only_the_step_and_status() {
+        let secret = "Authorization: Bearer secret https://example.invalid/";
+        let failed = |code, signal| {
+            Ok(CmdOutput {
+                code,
+                signal,
+                stdout: secret.into(),
+                stderr: secret.into(),
+                success: false,
+            })
+        };
+        for (verb, result, reason) in [
+            ("list", failed(Some(1), None), "exit 1"),
+            (
+                "revoke",
+                failed(Some(125), None),
+                "exit 125 (could not run)",
+            ),
+            ("issue", failed(Some(124), None), "exit 124 (timed out)"),
+            ("issue", failed(None, Some(9)), "signal 9"),
+            ("list", Err("timed out".into()), "timed out"),
+            ("revoke", Err(secret.into()), "execution failed"),
+            (
+                "issue",
+                Err(format!("cannot start: {secret}")),
+                "spawn failed",
+            ),
+        ] {
+            let host = FakeHost::default();
+            host.answer("exec", result);
+            let error = conn_cli(
+                &host,
+                7,
+                &["auth", "session", verb, secret],
+                conn_guest::session_deadline(),
+            )
+            .unwrap_err();
+            assert_eq!(
+                error,
+                format!("vmpal exec: conn-server auth session {verb}: {reason}")
+            );
+        }
+        assert_eq!(cli_step(&["auth", "session", secret]), "vmpal exec");
+    }
+
+    #[test]
+    fn no_guest_command_starts_without_a_whole_second_left() {
         let host = FakeHost::default();
-        host.answer("exec", exit_error("token=hunter2 denied"));
-        let error = conn_cli(&host, 7, &["auth"]).unwrap_err();
-        assert!(!error.contains("hunter2"), "{error}");
-        let host = FakeHost::default();
-        host.answer("exec", Err("timed out".into()));
-        assert!(
-            conn_cli(&host, 7, &["auth"])
-                .unwrap_err()
-                .contains("timed out")
+        let error = conn_cli(
+            &host,
+            7,
+            &["auth", "session", "issue"],
+            Instant::now() + Duration::from_millis(500),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "vmpal exec: conn-server auth session issue: timed out"
         );
+        assert!(host.runs.borrow().is_empty());
     }
 
     #[test]
@@ -545,6 +664,7 @@ pub(crate) mod local {
         CmdOutput {
             success: output.status.success(),
             code: output.status.code(),
+            signal: std::os::unix::process::ExitStatusExt::signal(&output.status),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         }
@@ -554,6 +674,7 @@ pub(crate) mod local {
         CmdOutput {
             success: false,
             code: Some(1),
+            signal: None,
             stdout: String::new(),
             stderr: stderr.into(),
         }

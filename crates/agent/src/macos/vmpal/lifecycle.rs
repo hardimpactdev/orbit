@@ -46,6 +46,7 @@ pub(crate) struct CmdOutput {
     pub(crate) success: bool,
     /// The exit status; `None` when a signal ended the process.
     pub(crate) code: Option<i32>,
+    pub(crate) signal: Option<i32>,
     pub(crate) stdout: String,
     pub(crate) stderr: String,
 }
@@ -54,6 +55,14 @@ pub(crate) struct CmdOutput {
 pub(crate) trait Host {
     /// Runs one `vmpal` subcommand. `Err` means it could not run to an exit status (spawn failure, timeout).
     fn run(&self, command: &VmpalCommand) -> Result<CmdOutput, String>;
+
+    /// Bounds the host process as well as any timeout inside the VM.
+    fn run_until(&self, command: &VmpalCommand, deadline: Instant) -> Result<CmdOutput, String> {
+        if Instant::now() >= deadline {
+            return Err("timed out".into());
+        }
+        self.run(command)
+    }
 
     /// Copies `contents` to `guest_path` (relative to the guest account's home) in the running clone `name`, with
     /// `vmpal cp`. The host stages the bytes in a private file that exists only for the copy.
@@ -1016,6 +1025,7 @@ pub(crate) mod fake {
         Ok(CmdOutput {
             success: true,
             code: Some(0),
+            signal: None,
             stdout: stdout.into(),
             stderr: String::new(),
         })
@@ -1025,6 +1035,7 @@ pub(crate) mod fake {
         Ok(CmdOutput {
             success: false,
             code: Some(1),
+            signal: None,
             stdout: String::new(),
             stderr: stderr.into(),
         })

@@ -113,9 +113,17 @@ pub fn running_since(project: &str, name: &str) -> Result<Option<String>, String
 
 /// The container and its effective devices, including devices inherited from its profiles.
 pub fn read(project: &str, name: &str) -> Result<Option<ExpandedInstance>, String> {
+    read_with_limit(project, name, 30)
+}
+
+pub(super) fn read_with_limit(
+    project: &str,
+    name: &str,
+    secs: u64,
+) -> Result<Option<ExpandedInstance>, String> {
     let read = orbit_incus::instance_read(&InstanceQuery {
         devices: true,
-        ..InstanceQuery::new(project, name, 30).map_err(incus_error)?
+        ..InstanceQuery::new(project, name, secs).map_err(incus_error)?
     })
     .map_err(incus_error)?;
     let InstanceRead::Present {

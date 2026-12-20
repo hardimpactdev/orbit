@@ -10,7 +10,7 @@ use std::future::Future;
 use std::io::{BufRead as _, BufReader, Read, Write as _};
 use std::net::{SocketAddrV4, TcpStream};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 
@@ -27,6 +27,16 @@ pub mod register;
 
 /// Runs the server's CLI in the guest with the given arguments and answers its standard output.
 pub type Cli<'a> = &'a dyn Fn(&[&str]) -> Result<Zeroizing<String>, String>;
+
+/// Every CLI call in a guest order receives the same absolute deadline.
+pub type SessionCli<'a> = &'a dyn Fn(&[&str], Instant) -> Result<Zeroizing<String>, String>;
+
+/// One budget per guest order. The Gateway allows 60 s, including a possible 30 s
+/// JetStream redelivery. Leave 5 s for dispatch, process cleanup and the reply.
+#[must_use]
+pub fn session_deadline() -> Instant {
+    Instant::now() + Duration::from_secs(25)
+}
 
 /// The server's port inside the guest.
 pub const PORT: u16 = 3773;
@@ -107,12 +117,60 @@ pub fn http_with_headers(
     extra_headers: &[(&str, &str)],
     body: Option<&str>,
 ) -> Result<(u16, String), String> {
-    let mut stream = TcpStream::connect_timeout(&at.into(), Duration::from_secs(5))
+    http_until(at, method, path, bearer, extra_headers, body, None)
+}
+
+// A socket timeout applies to one system call. Recompute it for each fragment so a
+// slow peer cannot renew the order's budget during write_all or read_to_end.
+struct HttpStream {
+    stream: TcpStream,
+    deadline: Option<Instant>,
+}
+
+fn remaining(deadline: Option<Instant>, secs: u64) -> std::io::Result<Duration> {
+    let limit = Duration::from_secs(secs);
+    let left = deadline.map_or(limit, |end| {
+        end.saturating_duration_since(Instant::now()).min(limit)
+    });
+    if left.is_zero() {
+        return Err(std::io::ErrorKind::TimedOut.into());
+    }
+    Ok(left)
+}
+
+impl Read for HttpStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream
+            .set_read_timeout(Some(remaining(self.deadline, 15)?))?;
+        self.stream.read(buf)
+    }
+}
+
+impl std::io::Write for HttpStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stream
+            .set_write_timeout(Some(remaining(self.deadline, 15)?))?;
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+fn http_until(
+    at: SocketAddrV4,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: Option<&str>,
+    deadline: Option<Instant>,
+) -> Result<(u16, String), String> {
+    let timeout = remaining(deadline, 5).map_err(|_| "timed out")?;
+    let stream = TcpStream::connect_timeout(&at.into(), timeout)
         .map_err(|e| format!("connect {at}: {e}"))?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(15)))
-        .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(15))))
-        .map_err(|e| e.to_string())?;
+    let mut stream = HttpStream { stream, deadline };
     let mut request = Zeroizing::new(format!(
         "{method} {path} HTTP/1.0\r\nHost: {at}\r\nAccept: application/json\r\n"
     ));
@@ -216,8 +274,8 @@ pub fn issue(cli: Cli<'_>, args: &[&str]) -> Result<Issued, String> {
     argv.extend_from_slice(args);
     argv.push("--json");
     let answer = cli(&argv)?;
-    let doc: Value = serde_json::from_str(&answer)
-        .map_err(|_| "conn.session_failed: the server's answer is not JSON")?;
+    let doc: Value =
+        serde_json::from_str(&answer).map_err(|_| "conn.session_failed: issue: invalid JSON")?;
     let sid = doc["sessionId"].as_str().filter(|i| session_id(i));
     let token = doc["token"]
         .as_str()
@@ -227,7 +285,7 @@ pub fn issue(cli: Cli<'_>, args: &[&str]) -> Result<Issued, String> {
             id: sid.to_owned(),
             token: Zeroizing::new(token.to_owned()),
         }),
-        _ => Err("conn.session_failed: the server answered no session".into()),
+        _ => Err("conn.session_failed: issue: the server answered no session".into()),
     }
 }
 
@@ -237,8 +295,8 @@ pub fn issue(cli: Cli<'_>, args: &[&str]) -> Result<Issued, String> {
 /// The CLI failed or listed a session without an id.
 pub fn drop_subject(cli: Cli<'_>, subject: &str) -> Result<(), String> {
     let list = cli(&["auth", "session", "list", "--json"])?;
-    let sessions: Vec<Value> =
-        serde_json::from_str(&list).map_err(|e| format!("conn.session_failed: list: {e}"))?;
+    let sessions: Vec<Value> = serde_json::from_str(&list)
+        .map_err(|_| "conn.session_failed: list: invalid session list")?;
     for s in sessions
         .iter()
         .filter(|s| s["subject"].as_str() == Some(subject))
@@ -246,7 +304,7 @@ pub fn drop_subject(cli: Cli<'_>, subject: &str) -> Result<(), String> {
         let sid = s["sessionId"]
             .as_str()
             .filter(|i| session_id(i))
-            .ok_or("conn.session_failed: a listed session has no id")?;
+            .ok_or("conn.session_failed: list: a session has no id")?;
         cli(&["auth", "session", "revoke", sid])?;
     }
     Ok(())
@@ -713,8 +771,14 @@ impl IssueParams {
 ///
 /// # Errors
 /// The CLI failed or the token could not be sealed.
-pub fn session_issue(cli: Cli<'_>, p: &IssueParams) -> Result<Value, String> {
-    issue_sealed(cli, &p.subject, &p.label, &p.seal_to)
+pub fn session_issue(cli: SessionCli<'_>, p: &IssueParams) -> Result<Value, String> {
+    let deadline = session_deadline();
+    issue_sealed(
+        &|args| cli(args, deadline),
+        &p.subject,
+        &p.label,
+        &p.seal_to,
+    )
 }
 
 /// A session that lasts until revoked under `subject`, its token sealed to `seal_to`, by whichever Conn Server `cli`
@@ -789,13 +853,15 @@ impl RevokeParams {
 /// # Errors
 /// `conn.revocation_failed` when the list, the revoking session or a revoke fails.
 pub fn session_revoke(
-    cli: Cli<'_>,
+    run: SessionCli<'_>,
     at: &dyn Fn() -> Result<SocketAddrV4, String>,
     p: &RevokeParams,
+    deadline: Instant,
 ) -> Result<Value, String> {
+    let cli: Cli<'_> = &|args| run(args, deadline);
     let list = cli(&["auth", "session", "list", "--json"])?;
-    let sessions: Vec<Value> =
-        serde_json::from_str(&list).map_err(|e| format!("conn.revocation_failed: list: {e}"))?;
+    let sessions: Vec<Value> = serde_json::from_str(&list)
+        .map_err(|_| "conn.revocation_failed: list: invalid session list")?;
     let targets = select(&sessions, &p.subjects)?;
     if targets.is_empty() {
         return Ok(p.none_held());
@@ -815,9 +881,18 @@ pub fn session_revoke(
     }
     let revoker = issue(cli, &args)?;
     let ids: Vec<String> = targets.iter().map(|(_, id)| id.clone()).collect();
-    let outcome = revoke_each(at, &revoker.token, &ids);
+    let outcome = revoke_each_until(at, &revoker.token, &ids, deadline);
     // The revoker ends with the call, whatever the revokes did; a failed logout leaves it to its five minutes.
-    if http(at, "POST", "/api/auth/logout", Some(&revoker.token), None).map(|(s, _)| s) != Ok(200) {
+    let logout = http_until(
+        at,
+        "POST",
+        "/api/auth/logout",
+        Some(&revoker.token),
+        &[],
+        None,
+        Some(deadline),
+    );
+    if !matches!(logout, Ok((200, _))) {
         tracing::warn!(
             instance = p.instance_id,
             "conn: the revoking session did not log out; it ends in 5 minutes"
@@ -846,7 +921,7 @@ fn select(sessions: &[Value], subjects: &[String]) -> Result<Vec<(String, String
         let id = s["sessionId"]
             .as_str()
             .filter(|i| session_id(i))
-            .ok_or("conn.revocation_failed: a listed session has no id")?;
+            .ok_or("conn.revocation_failed: list: a session has no id")?;
         out.push((sub.to_owned(), id.to_owned()));
     }
     Ok(out)
@@ -857,20 +932,31 @@ fn select(sessions: &[Value], subjects: &[String]) -> Result<Vec<(String, String
 /// # Errors
 /// `conn.revocation_failed` when the server cannot be reached or refuses a revoke.
 pub fn revoke_each(at: SocketAddrV4, token: &str, ids: &[String]) -> Result<(), String> {
+    revoke_each_until(at, token, ids, session_deadline())
+}
+
+fn revoke_each_until(
+    at: SocketAddrV4,
+    token: &str,
+    ids: &[String],
+    deadline: Instant,
+) -> Result<(), String> {
     for id in ids {
         let body = json!({"sessionId": id}).to_string();
-        let (status, answer) = http(
+        let (status, answer) = http_until(
             at,
             "POST",
             "/api/auth/clients/revoke",
             Some(token),
+            &[],
             Some(&body),
+            Some(deadline),
         )
-        .map_err(|e| format!("conn.revocation_failed: {e}"))?;
+        .map_err(|e| format!("conn.revocation_failed: revoke: {e}"))?;
         let doc: Value = serde_json::from_str(&answer).unwrap_or(Value::Null);
         if status != 200 || doc["revoked"].as_bool().is_none() {
             return Err(format!(
-                "conn.revocation_failed: the server answered {status} for session {id}"
+                "conn.revocation_failed: revoke: the server answered {status}"
             ));
         }
     }
@@ -1264,7 +1350,15 @@ mod tests {
             seal_to: seal.public(),
         };
         p.check().unwrap();
-        let answer = session_issue(&|a| script.run(a), &p).unwrap();
+        let first = std::cell::OnceCell::new();
+        let answer = session_issue(
+            &|args, deadline| {
+                assert_eq!(deadline, *first.get_or_init(|| deadline));
+                script.run(args)
+            },
+            &p,
+        )
+        .unwrap();
         let words: Vec<String> = script
             .calls
             .borrow()
@@ -1279,6 +1373,7 @@ mod tests {
                 "auth session issue"
             ]
         );
+        assert_eq!(answer.as_object().unwrap().len(), 2);
         assert_eq!(answer["session_id"], SID);
         // The token leaves only sealed, and only the holder of the key reads it.
         let text = answer.to_string();
@@ -1289,6 +1384,15 @@ mod tests {
         assert_eq!(
             serde_json::from_slice::<Value>(&plain).unwrap(),
             json!({"token": "secret-token"})
+        );
+    }
+
+    #[test]
+    fn an_unexpected_list_value_never_enters_a_session_error() {
+        let script = Script::new(r#""Authorization: Bearer secret""#);
+        assert_eq!(
+            drop_subject(&|a| script.run(a), "mine").unwrap_err(),
+            "conn.session_failed: list: invalid session list"
         );
     }
 
@@ -1548,6 +1652,16 @@ mod tests {
     #[test]
     fn a_revoke_sends_the_bearer_only_in_its_header_and_reads_the_servers_verdict() {
         let id = "34b47148-e42d-4eb9-ba80-136a207be51f".to_owned();
+        assert_eq!(
+            revoke_each_until(
+                SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 1),
+                "secret",
+                std::slice::from_ref(&id),
+                Instant::now()
+            )
+            .unwrap_err(),
+            "conn.revocation_failed: revoke: timed out"
+        );
         let (at, seen) =
             serve_once("HTTP/1.1 200 OK\r\ncontent-length: 16\r\n\r\n{\"revoked\":true}");
         assert_eq!(revoke_each(at, "tok-1", std::slice::from_ref(&id)), Ok(()));
