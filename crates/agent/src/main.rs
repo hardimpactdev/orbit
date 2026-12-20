@@ -512,10 +512,11 @@ async fn serve() -> anyhow::Result<()> {
     .context("settle an interrupted agent install")?;
     // Presence and state are raw puts on the node's own KV keys; the node holds no JetStream API.
     let js = async_nats::jetstream::new(client.clone());
+    let facts = observer::Facts::read(&config.node, started_at, &config.roles, seal.public());
     tokio::spawn(observer::run(
         js.clone(),
         orbit_proto::kv::presence_subject(&config.subject_prefix, &config.node),
-        observer::Facts::read(&config.node, started_at, &config.roles, seal.public()),
+        facts.clone(),
     ));
     let logs = {
         let (prefix, node) = (config.subject_prefix.clone(), config.node.clone());
@@ -576,6 +577,8 @@ async fn serve() -> anyhow::Result<()> {
             hub_switch::Store::in_state_dir(&config.roles.state),
             client.clone(),
         ),
+        facts,
+        connected.clone(),
     ));
     // A seed download the last run cut off left its archive behind; no order runs yet.
     executor::instance::sweep_seed_archives(&config.roles.state);

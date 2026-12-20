@@ -42,7 +42,8 @@ pub fn tool_manager_list(ctx: &Context, params: &Value) -> Result<Value, String>
 use crate::executor::roles;
 use orbit_agent_tools::agent_install::{self, Health, runtime};
 
-/// What every heartbeat carries about the agent itself; read once at start.
+/// What every heartbeat and node state report carries about the agent itself; read once at start.
+#[derive(Clone)]
 pub struct Facts {
     node: String,
     started_at: DateTime<Utc>,
@@ -73,16 +74,28 @@ impl Facts {
         }
     }
 
-    fn heartbeat(&self) -> Heartbeat {
-        Heartbeat {
-            node: self.node.clone(),
+    pub fn agent_state(&self) -> orbit_proto::state::AgentState {
+        orbit_proto::state::AgentState {
             version: crate::VERSION.into(),
             started_at: self.started_at,
-            sent_at: Utc::now(),
             runtime_version: self.runtime_version.clone(),
             sha256: self.sha256.clone(),
             install: install_record(&self.state),
             seal_key: self.seal_key.clone(),
+        }
+    }
+
+    fn heartbeat(&self) -> Heartbeat {
+        let agent = self.agent_state();
+        Heartbeat {
+            node: self.node.clone(),
+            version: agent.version,
+            started_at: agent.started_at,
+            sent_at: Utc::now(),
+            runtime_version: agent.runtime_version,
+            sha256: agent.sha256,
+            install: agent.install,
+            seal_key: agent.seal_key,
         }
     }
 }
@@ -122,5 +135,44 @@ pub async fn run(js: async_nats::jetstream::Context, subject: String, facts: Fac
             }
             Err(err) => tracing::warn!(%err, "heartbeat put failed"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_state_and_heartbeat_carry_the_same_facts() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = InstallRecord {
+            id: uuid::Uuid::new_v4(),
+            version: "v2".into(),
+            previous: "v1".into(),
+            outcome: orbit_proto::InstallOutcome::Installed,
+            error: None,
+            error_code: None,
+            busy_reason: None,
+            at: Utc::now(),
+        };
+        agent_install::write_json(&agent_install::record_path(dir.path()), &record).unwrap();
+
+        let facts = Facts {
+            node: "n1".into(),
+            started_at: Utc::now(),
+            state: dir.path().to_path_buf(),
+            runtime_version: Some("v2".into()),
+            sha256: Some("b".repeat(64)),
+            seal_key: "seal-pub".into(),
+        };
+        let state = facts.agent_state();
+        let hb = facts.heartbeat();
+        assert_eq!(state.version, hb.version);
+        assert_eq!(state.started_at, hb.started_at);
+        assert_eq!(state.runtime_version, hb.runtime_version);
+        assert_eq!(state.sha256, hb.sha256);
+        assert_eq!(state.install, hb.install);
+        assert_eq!(state.install, Some(record));
+        assert_eq!(state.seal_key, hb.seal_key);
     }
 }

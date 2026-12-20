@@ -122,6 +122,9 @@ impl MacContext {
             dns_resolution: None,
             instance_power: BTreeMap::new(),
             vm_templates,
+            agent: None,
+            boot_id: None,
+            seq: 0,
         }
     }
 

@@ -25,7 +25,7 @@ use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use futures::StreamExt as _;
 use orbit_agent_tools::agent_install::{self, Health, launchd, runtime};
-use orbit_proto::state::STATE_INTERVAL_SECS;
+use orbit_proto::state::{AgentState, STATE_INTERVAL_SECS};
 use orbit_proto::{
     DEFAULT_SUBJECT_PREFIX, HEARTBEAT_INTERVAL_SECS, Heartbeat, InstallRecord, kv, managed, rpc,
     subject,
@@ -97,6 +97,37 @@ impl AgentFacts {
                 tracing::warn!(%err, "could not resolve the agent's own binary");
                 Self::default()
             }
+        }
+    }
+
+    fn agent_state(&self, state: &Path, started_at: DateTime<Utc>, seal_key: &str) -> AgentState {
+        AgentState {
+            version: crate::VERSION.into(),
+            started_at,
+            runtime_version: self.runtime_version.clone(),
+            sha256: self.sha256.clone(),
+            install: install_record(state),
+            seal_key: seal_key.to_owned(),
+        }
+    }
+
+    fn heartbeat(
+        &self,
+        node: &str,
+        state: &Path,
+        started_at: DateTime<Utc>,
+        seal_key: &str,
+    ) -> Heartbeat {
+        let agent = self.agent_state(state, started_at, seal_key);
+        Heartbeat {
+            node: node.to_owned(),
+            version: agent.version,
+            started_at: agent.started_at,
+            sent_at: Utc::now(),
+            runtime_version: agent.runtime_version,
+            sha256: agent.sha256,
+            install: agent.install,
+            seal_key: agent.seal_key,
         }
     }
 }
@@ -581,22 +612,14 @@ async fn serve(
     let mut presence_loop = tokio::spawn({
         let js = js.clone();
         let node = node.clone();
+        let agent = agent.clone();
         let seal_public = seal_public.clone();
         let state = PathBuf::from(&state_dir);
         async move {
             let mut tick = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
             loop {
                 tick.tick().await;
-                let hb = Heartbeat {
-                    node: node.clone(),
-                    version: env!("CARGO_PKG_VERSION").into(),
-                    started_at,
-                    sent_at: Utc::now(),
-                    runtime_version: agent.runtime_version.clone(),
-                    sha256: agent.sha256.clone(),
-                    install: install_record(&state),
-                    seal_key: seal_public.clone(),
-                };
+                let hb = agent.heartbeat(&node, &state, started_at, &seal_public);
                 let Ok(payload) = serde_json::to_vec(&hb) else {
                     continue;
                 };
@@ -608,25 +631,44 @@ async fn serve(
         }
     });
 
+    let boot_id = uuid::Uuid::new_v4();
     let mut state_loop = tokio::spawn({
         let js = js.clone();
         let ctx = Arc::clone(&ctx);
         let changed = Arc::clone(&changed);
+        let state = PathBuf::from(&state_dir);
+        let mut connection = connection.clone();
         async move {
             let mut tick = tokio::time::interval(Duration::from_secs(STATE_INTERVAL_SECS));
+            // Mark the current connection state seen so an already-connected startup does not race the first tick.
+            let _ = connection.borrow_and_update();
+            let mut seq: u64 = 0;
             loop {
                 tokio::select! {
                     _ = tick.tick() => {}
                     _ = changed.notified() => {}
+                    () = orbit_agent::conn_relay::wait_for_connect(&mut connection) => {}
                 }
                 // A state sync follows a boot, a wake or a clone change; the bridge may be up by now.
                 ai_forwarder::wake();
-                let ctx_run = Arc::clone(&ctx);
-                let Ok(report) =
-                    tokio::task::spawn_blocking(move || ctx_run.build_node_state()).await
+                let (ctx_run, agent_run, state_run, seal_run) = (
+                    Arc::clone(&ctx),
+                    agent.clone(),
+                    state.clone(),
+                    seal_public.clone(),
+                );
+                let Ok(mut report) = tokio::task::spawn_blocking(move || {
+                    let mut report = ctx_run.build_node_state();
+                    report.agent = Some(agent_run.agent_state(&state_run, started_at, &seal_run));
+                    report
+                })
+                .await
                 else {
                     continue;
                 };
+                seq += 1;
+                report.boot_id = Some(boot_id);
+                report.seq = seq;
                 if let Ok(payload) = serde_json::to_vec(&report)
                     && let Err(err) = kv::put(&js, state_subj.clone(), payload).await
                 {
@@ -1535,6 +1577,26 @@ local-bin v0.1.0 (/Users/nckrtl/src/local-bin):
             Some(Path::new("/opt/orbit-agent/live/bin/orbit-agent"))
         );
         assert_eq!(health.sent_at, now);
+    }
+
+    #[test]
+    fn agent_state_and_heartbeat_carry_the_same_facts() {
+        let dir = tempfile::tempdir().unwrap();
+        let started_at = Utc::now();
+        let facts = AgentFacts {
+            runtime_version: Some("v7".into()),
+            sha256: Some("a".repeat(64)),
+            exe: Some(PathBuf::from("/opt/orbit-agent/live/bin/orbit-agent")),
+            awaiting_fixed_path: false,
+        };
+        let state = facts.agent_state(dir.path(), started_at, "seal-pub");
+        let hb = facts.heartbeat("nick", dir.path(), started_at, "seal-pub");
+        assert_eq!(state.version, hb.version);
+        assert_eq!(state.started_at, hb.started_at);
+        assert_eq!(state.runtime_version, hb.runtime_version);
+        assert_eq!(state.sha256, hb.sha256);
+        assert_eq!(state.install, hb.install);
+        assert_eq!(state.seal_key, hb.seal_key);
     }
 
     #[test]

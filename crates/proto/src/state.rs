@@ -18,6 +18,11 @@ pub use orbit_gateway_operations::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
 
 /// Whether `ip` is a public routable unicast IPv4 or IPv6 address (excludes loopback/stub,
 /// RFC1918 private, CGNAT `100.64.0.0/10`, link-local, ULA, multicast, broadcast, unspecified,
@@ -144,6 +149,35 @@ pub struct NodeState {
     /// sorted. Linux nodes and older macOS agents report none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vm_templates: Vec<String>,
+    /// Facts about the running agent itself, matching [`crate::Heartbeat`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentState>,
+    /// Random UUID generated once per agent process start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<Uuid>,
+    /// Monotonic counter starting at 1 and incrementing on every [`NodeState`] put within one boot.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub seq: u64,
+}
+
+/// Facts about the running agent itself, matching [`crate::Heartbeat`] so Hub can read them from
+/// [`NodeState`] without a separate periodic heartbeat.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentState {
+    pub version: String,
+    pub started_at: DateTime<Utc>,
+    /// The agent folder version the agent runs from (`/opt/<prefix>-agent/<version>`), or
+    /// `None` when it runs from elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_version: Option<String>,
+    /// The SHA-256 of the running agent binary, as lowercase hex.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// The last swap of the agent Tool on this node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install: Option<crate::InstallRecord>,
+    /// The public half of the node's seal key (base64 X25519).
+    pub seal_key: String,
 }
 
 impl Serialize for NodeState {
@@ -335,6 +369,9 @@ mod tests {
             firewall: None,
             instance_power: BTreeMap::new(),
             vm_templates: Vec::new(),
+            agent: None,
+            boot_id: None,
+            seq: 0,
         }
     }
 
@@ -746,5 +783,56 @@ mod tests {
             (public.source, public.outcome, public.addresses),
             (None, None, None)
         );
+    }
+
+    #[test]
+    fn agent_boot_id_and_seq_default_on_old_json_and_round_trip() {
+        let legacy: NodeState = serde_json::from_value(serde_json::json!({
+            "node": "n1",
+            "observed_at": "2026-12-20T00:00:00Z",
+            "roles": {},
+            "tools": {},
+            "settings": "s",
+        }))
+        .unwrap();
+        assert_eq!(legacy.agent, None);
+        assert_eq!(legacy.boot_id, None);
+        assert_eq!(legacy.seq, 0);
+
+        let older = serde_json::to_value(state()).unwrap();
+        assert!(older.get("agent").is_none());
+        assert!(older.get("boot_id").is_none());
+        assert!(older.get("seq").is_none());
+
+        let mut s = state();
+        let boot_id = Uuid::new_v4();
+        let started_at = Utc::now();
+        s.agent = Some(AgentState {
+            version: "0.1.0".into(),
+            started_at,
+            runtime_version: Some("v42".into()),
+            sha256: Some("a".repeat(64)),
+            install: Some(crate::InstallRecord {
+                id: Uuid::new_v4(),
+                version: "v42".into(),
+                previous: "v41".into(),
+                outcome: crate::InstallOutcome::Installed,
+                error: None,
+                error_code: None,
+                busy_reason: None,
+                at: started_at,
+            }),
+            seal_key: "base64-seal-key".into(),
+        });
+        s.boot_id = Some(boot_id);
+        s.seq = 7;
+
+        let report = serde_json::to_value(&s).unwrap();
+        assert_eq!(report["boot_id"], boot_id.to_string());
+        assert_eq!(report["seq"], 7);
+        assert_eq!(report["agent"]["version"], "0.1.0");
+        assert_eq!(report["agent"]["runtime_version"], "v42");
+        assert_eq!(report["agent"]["seal_key"], "base64-seal-key");
+        assert_eq!(serde_json::from_value::<NodeState>(report).unwrap(), s);
     }
 }
