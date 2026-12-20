@@ -235,6 +235,11 @@ impl Network {
         release
     }
 
+    /// Whether a page read has taken the gate [`Self::hold`] set, so it now waits on it.
+    fn held_read_started(&self) -> bool {
+        self.gate.lock().expect("gate").is_none()
+    }
+
     fn upgrades(&self) -> Vec<String> {
         self.upgrades.lock().expect("upgrades").clone()
     }
@@ -591,19 +596,37 @@ fn task_preview_revalidates_after_the_probe(cx: &mut TestAppContext) {
     f.hub.set_task(PREVIEW_TASK, vec![live(PREVIEW_TASK)]);
     let release = network.hold();
     f.start_switch(cx, PREVIEW_TASK, "web");
-    render_frames(cx, f.window);
+    f.until_probe_holds(cx, &network);
     f.hub
         .edit(|section| section["items"][0]["enabled"] = json!(false));
     f.read_profile_without_settling(cx, PROFILE);
     let _ = release.send(());
     f.settle(cx);
     let outcome = f.last(cx).expect("settled");
-    assert!(outcome.is_err_and(|error| error.contains("panel changed")));
+    assert!(
+        outcome
+            .as_ref()
+            .is_err_and(|error| error.contains("panel changed")),
+        "{outcome:?}"
+    );
     assert_eq!(f.hub.patches(), 0);
     assert!(f.tracked(cx).is_empty());
 }
 
 impl Fixture {
+    /// Waits until the switch's probe is parked on `network`'s held page read, so the first
+    /// fresh read and its panel check have passed and a change now lands during the probe.
+    fn until_probe_holds(&self, cx: &mut TestAppContext, network: &Network) {
+        for _ in 0..400 {
+            render_frames(cx, self.window);
+            if network.held_read_started() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the switch never reached its probe");
+    }
+
     fn read_profile_without_settling(&self, cx: &mut TestAppContext, profile_id: i64) {
         let fetch = self.hub.fetch(profile_id);
         cx.update(|cx| {
@@ -623,7 +646,7 @@ fn orbit_sync_profile_rebinding_during_a_switch_refuses_it(cx: &mut TestAppConte
     f.offer(cx, PREVIEW_TASK);
     let release = network.hold();
     f.start_switch(cx, PREVIEW_TASK, "web");
-    render_frames(cx, f.window);
+    f.until_probe_holds(cx, &network);
     f.read_profile_without_settling(cx, PROFILE + 1);
     let _ = release.send(());
     f.settle(cx);
