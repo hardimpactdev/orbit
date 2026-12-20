@@ -1,11 +1,17 @@
 //! Personal GitHub pull request writes and viewer-overlay reads executed strictly on Hub with
 //! the caller's decrypted user token (`ghu_` or personal token). No token ever leaves Hub.
 
+use std::collections::HashMap;
+
 use laravel::http::client::reqwest::{Method, StatusCode};
-use orbit_github_pr::{graphql::user::PULL_REQUEST_VIEWER_OVERLAY, normalize::encode_component};
+use orbit_github_pr::{
+    graphql::user::{PULL_REQUEST_ACTIVITY_VIEWER_OVERLAY, PULL_REQUEST_VIEWER_OVERLAY},
+    normalize::{array, encode_component, nodes, text},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::{MAX_GRAPHQL_ERROR_SUMMARY_CHARS, sanitize_diagnostic_text};
 use crate::github::{BODY_LIMIT, Repository, request, request_with_accept, send_bounded};
 
 #[derive(Debug, Clone)]
@@ -51,15 +57,21 @@ async fn user_graphql(
     if let Some(errors) = body.get("errors").and_then(Value::as_array)
         && !errors.is_empty()
     {
-        let msg = errors[0]
+        let raw_msg = errors[0]
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or("GitHub GraphQL error");
+        let msg = sanitize_diagnostic_text(raw_msg, MAX_GRAPHQL_ERROR_SUMMARY_CHARS);
+        let msg = if msg.is_empty() {
+            "GitHub GraphQL error".to_owned()
+        } else {
+            msg
+        };
         let kind = errors[0].get("type").and_then(Value::as_str).unwrap_or("");
         return Err(match kind {
-            "NOT_FOUND" => PrWriteError::NotFound(msg.to_owned()),
-            "FORBIDDEN" => PrWriteError::Forbidden(msg.to_owned()),
-            _ => PrWriteError::Validation(msg.to_owned()),
+            "NOT_FOUND" => PrWriteError::NotFound(msg),
+            "FORBIDDEN" => PrWriteError::Forbidden(msg),
+            _ => PrWriteError::Validation(msg),
         });
     }
     body.get("data")
@@ -91,11 +103,16 @@ fn map_status_error(status: StatusCode, body: &Value) -> Result<(), PrWriteError
     if status.is_success() {
         return Ok(());
     }
-    let msg = body
+    let raw_msg = body
         .get("message")
         .and_then(Value::as_str)
-        .unwrap_or("GitHub rejected the request.")
-        .to_owned();
+        .unwrap_or("GitHub rejected the request.");
+    let msg = sanitize_diagnostic_text(raw_msg, MAX_GRAPHQL_ERROR_SUMMARY_CHARS);
+    let msg = if msg.is_empty() {
+        "GitHub rejected the request.".to_owned()
+    } else {
+        msg
+    };
     Err(match status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => PrWriteError::Forbidden(msg),
         StatusCode::NOT_FOUND => PrWriteError::NotFound(msg),
@@ -128,11 +145,13 @@ pub async fn apply_viewer_overlay(
     {
         Ok(data) => data,
         Err(err) => {
+            let safe_error =
+                sanitize_diagnostic_text(&err.to_string(), MAX_GRAPHQL_ERROR_SUMMARY_CHARS);
             tracing::warn!(
                 owner = %repo.owner,
                 repo = %repo.name,
                 number,
-                error = %err,
+                error = %safe_error,
                 "PR viewer overlay GraphQL failed; serving read-only detail"
             );
             return;
@@ -175,6 +194,26 @@ pub(crate) fn merge_viewer_overlay(detail: &mut Value, data: &Value) {
         .get("isDraft")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    // Only allow deleting branches that live in the base repository itself (never a fork or
+    // deleted head repository, where deleting `refs/heads/{headBranch}` on the base repo would
+    // remove an unrelated upstream branch with the same name).
+    let is_cross_repo = detail
+        .get("isCrossRepository")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let base_repo = detail
+        .get("repository")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let head_repo = detail
+        .get("headRepositoryNameWithOwner")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let same_repo_head =
+        !is_cross_repo && !base_repo.is_empty() && head_repo.eq_ignore_ascii_case(base_repo);
+
     let mut actions: Vec<&'static str> = Vec::new();
     if state == "open" {
         if can_write_repo && !is_draft {
@@ -195,7 +234,7 @@ pub(crate) fn merge_viewer_overlay(detail: &mut Value, data: &Value) {
     } else if state == "closed" && (viewer_did_author || can_write_repo) {
         actions.push("reopen");
     }
-    if state != "open" && can_write_repo {
+    if state != "open" && can_write_repo && same_repo_head {
         actions.push("delete-branch");
     }
 
@@ -219,28 +258,28 @@ pub(crate) fn merge_viewer_overlay(detail: &mut Value, data: &Value) {
                 "resolve": can_write_repo || viewer_did_author,
                 "verdicts": verdicts,
                 "requestReviewers": can_write_repo || viewer_did_author,
-                "updateMethods": if viewer_can_update_branch { json!(["merge", "rebase"]) } else { json!([]) },
+                "updateMethods": if viewer_can_update_branch { json!(["merge"]) } else { json!([]) },
                 "labels": can_write_repo,
                 "editChangeRequest": viewer_can_update || viewer_did_author || can_write_repo,
             }),
         );
         if let Some(caps) = obj.get_mut("capabilities").and_then(Value::as_object_mut) {
+            let mut cap_actions = vec![
+                "merge",
+                "ready",
+                "draft",
+                "close",
+                "reopen",
+                "update-branch",
+            ];
+            if same_repo_head {
+                cap_actions.push("delete-branch");
+            }
             caps.insert("comment".to_owned(), json!(true));
             caps.insert("reactions".to_owned(), json!(true));
-            caps.insert("deleteBranch".to_owned(), json!(true));
-            caps.insert("updateMethods".to_owned(), json!(["merge", "rebase"]));
-            caps.insert(
-                "actions".to_owned(),
-                json!([
-                    "merge",
-                    "ready",
-                    "draft",
-                    "close",
-                    "reopen",
-                    "delete-branch",
-                    "update-branch"
-                ]),
-            );
+            caps.insert("deleteBranch".to_owned(), json!(same_repo_head));
+            caps.insert("updateMethods".to_owned(), json!(["merge"]));
+            caps.insert("actions".to_owned(), json!(cap_actions));
             caps.insert(
                 "review".to_owned(),
                 json!({
@@ -259,16 +298,186 @@ pub(crate) fn merge_viewer_overlay(detail: &mut Value, data: &Value) {
     }
 }
 
-/// Loads a PR's GraphQL node ID, head SHA, and head ref name for ownership & conflict checks.
+fn normalized_reaction_content(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_uppercase().as_str() {
+        "THUMBS_UP" => Some("thumbs-up"),
+        "THUMBS_DOWN" => Some("thumbs-down"),
+        "LAUGH" => Some("laugh"),
+        "HOORAY" => Some("hooray"),
+        "CONFUSED" => Some("confused"),
+        "HEART" => Some("heart"),
+        "ROCKET" => Some("rocket"),
+        "EYES" => Some("eyes"),
+        _ => None,
+    }
+}
+
+fn extract_reaction_flags(raw: &Value) -> HashMap<&'static str, bool> {
+    let mut flags = HashMap::new();
+    for group in array(raw.get("reactionGroups")) {
+        if let Some(content) = normalized_reaction_content(text(group, "content")) {
+            flags.insert(
+                content,
+                group.get("viewerHasReacted") == Some(&Value::Bool(true)),
+            );
+        }
+    }
+    flags
+}
+
+fn apply_reaction_flags(
+    reactions_val: Option<&mut Value>,
+    flags: Option<&HashMap<&'static str, bool>>,
+    viewer: Option<&str>,
+) {
+    let Some(items) = reactions_val.and_then(Value::as_array_mut) else {
+        return;
+    };
+    for item in items {
+        let Some(obj) = item.as_object_mut() else {
+            continue;
+        };
+        if let Some(flags) = flags
+            && let Some(content) = obj.get("content").and_then(Value::as_str)
+            && let Some(&reacted) = flags.get(content)
+        {
+            obj.insert("viewerHasReacted".to_owned(), json!(reacted));
+        }
+        if let Some(login) = viewer
+            && let Some(actors) = obj.get_mut("actors").and_then(Value::as_array_mut)
+        {
+            actors.retain(|actor| {
+                actor
+                    .as_str()
+                    .is_none_or(|a| !a.eq_ignore_ascii_case(login))
+            });
+        }
+    }
+}
+
+/// Fetches the viewer's reaction state (`PULL_REQUEST_ACTIVITY_VIEWER_OVERLAY`) and merges it
+/// onto a caller-local clone of cached `activity` JSON without mutating `DetailCache`.
+pub async fn apply_activity_viewer_overlay(
+    api: &str,
+    token: &str,
+    repo: &Repository,
+    number: i64,
+    activity: &mut Value,
+) {
+    let data = match user_graphql(
+        api,
+        token,
+        PULL_REQUEST_ACTIVITY_VIEWER_OVERLAY.query,
+        json!({
+            "owner": repo.owner,
+            "name": repo.name,
+            "number": number,
+        }),
+    )
+    .await
+    {
+        Ok(data) => data,
+        Err(err) => {
+            let safe_error =
+                sanitize_diagnostic_text(&err.to_string(), MAX_GRAPHQL_ERROR_SUMMARY_CHARS);
+            tracing::warn!(
+                owner = %repo.owner,
+                repo = %repo.name,
+                number,
+                error = %safe_error,
+                "PR activity viewer overlay GraphQL failed; using login-matched reaction state"
+            );
+            return;
+        }
+    };
+    merge_activity_viewer_overlay(activity, &data);
+}
+
+/// Pure merge of a `PULL_REQUEST_ACTIVITY_VIEWER_OVERLAY` GraphQL `data` payload onto a cloned
+/// `PullRequestActivity` JSON object.
+pub(crate) fn merge_activity_viewer_overlay(activity: &mut Value, data: &Value) {
+    let viewer = data
+        .pointer("/viewer/login")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(pr) = data
+        .pointer("/repository/pullRequest")
+        .filter(|v| !v.is_null())
+    else {
+        return;
+    };
+
+    let pr_flags = extract_reaction_flags(pr);
+    let mut by_id: HashMap<&str, HashMap<&'static str, bool>> = HashMap::new();
+    for key in ["comments", "reviews"] {
+        for item in nodes(pr.get(key).unwrap_or(&Value::Null)) {
+            let id = text(item, "id").trim();
+            if !id.is_empty() {
+                by_id.insert(id, extract_reaction_flags(item));
+            }
+        }
+    }
+    for thread in nodes(pr.get("reviewThreads").unwrap_or(&Value::Null)) {
+        for item in nodes(thread.get("comments").unwrap_or(&Value::Null)) {
+            let id = text(item, "id").trim();
+            if !id.is_empty() {
+                by_id.insert(id, extract_reaction_flags(item));
+            }
+        }
+    }
+
+    let Some(obj) = activity.as_object_mut() else {
+        return;
+    };
+    apply_reaction_flags(obj.get_mut("reactions"), Some(&pr_flags), viewer);
+    if let Some(comments) = obj.get_mut("comments").and_then(Value::as_array_mut) {
+        for comment in comments {
+            let id = text(comment, "id").trim().to_owned();
+            let flags = by_id.get(id.as_str());
+            apply_reaction_flags(comment.get_mut("reactions"), flags, viewer);
+        }
+    }
+    if let Some(threads) = obj.get_mut("reviewThreads").and_then(Value::as_array_mut) {
+        for thread in threads {
+            if let Some(comments) = thread.get_mut("comments").and_then(Value::as_array_mut) {
+                for comment in comments {
+                    let id = text(comment, "id").trim().to_owned();
+                    let flags = by_id.get(id.as_str());
+                    apply_reaction_flags(comment.get_mut("reactions"), flags, viewer);
+                }
+            }
+        }
+    }
+}
+
+struct PrIdentity {
+    id: String,
+    head_sha: String,
+    head_ref: String,
+    base_repository: String,
+    is_cross_repository: bool,
+    head_repository: Option<String>,
+}
+
+/// Loads a PR's GraphQL node ID, head SHA, head ref name, and head/base repository identity for
+/// ownership, conflict, and same-repository branch deletion checks.
 async fn pr_identity(
     api: &str,
     token: &str,
     repo: &Repository,
     number: i64,
-) -> Result<(String, String, String), PrWriteError> {
+) -> Result<PrIdentity, PrWriteError> {
     const Q: &str = r#"query OrbitPrId($owner: String!, $name: String!, $number: Int!) {
       repository(owner: $owner, name: $name) {
-        pullRequest(number: $number) { id headRefOid headRefName }
+        nameWithOwner
+        pullRequest(number: $number) {
+          id
+          headRefOid
+          headRefName
+          isCrossRepository
+          headRepository { nameWithOwner }
+        }
       }
     }"#;
     let data = user_graphql(
@@ -278,6 +487,13 @@ async fn pr_identity(
         json!({ "owner": repo.owner, "name": repo.name, "number": number }),
     )
     .await?;
+    let base_repository = data
+        .pointer("/repository/nameWithOwner")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{}/{}", repo.owner, repo.name));
     let pr = data
         .pointer("/repository/pullRequest")
         .filter(|v| !v.is_null())
@@ -297,7 +513,24 @@ async fn pr_identity(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_owned();
-    Ok((id, head_sha, head_ref))
+    let is_cross_repository = pr
+        .get("isCrossRepository")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let head_repository = pr
+        .pointer("/headRepository/nameWithOwner")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok(PrIdentity {
+        id,
+        head_sha,
+        head_ref,
+        base_repository,
+        is_cross_repository,
+        head_repository,
+    })
 }
 
 fn check_expected_head(actual: &str, expected: Option<&str>) -> Result<(), PrWriteError> {
@@ -324,7 +557,10 @@ pub async fn run_pr_action(
 ) -> Result<Value, PrWriteError> {
     let owner = encode_component(&repo.owner);
     let name = encode_component(&repo.name);
-    let (pr_node_id, head_sha, head_ref) = pr_identity(api, token, repo, number).await?;
+    let identity = pr_identity(api, token, repo, number).await?;
+    let pr_node_id = identity.id;
+    let head_sha = identity.head_sha;
+    let head_ref = identity.head_ref;
     match action {
         "merge" => {
             check_expected_head(&head_sha, expected_head)?;
@@ -406,6 +642,19 @@ pub async fn run_pr_action(
             if head_ref.is_empty() {
                 return Err(PrWriteError::Validation(
                     "Pull request has no head branch to delete.".to_owned(),
+                ));
+            }
+            let same_repo_head = !identity.is_cross_repository
+                && identity
+                    .head_repository
+                    .as_deref()
+                    .is_some_and(|head_repo| {
+                        head_repo.eq_ignore_ascii_case(&identity.base_repository)
+                    });
+            if !same_repo_head {
+                return Err(PrWriteError::Forbidden(
+                    "Cannot delete a pull request branch from a fork or missing head repository."
+                        .to_owned(),
                 ));
             }
             let encoded_ref = head_ref
@@ -653,7 +902,7 @@ pub async fn toggle_reaction(
     let gql_content = graphql_reaction_content(content)?;
     let target_id = match subject_id.map(str::trim).filter(|s| !s.is_empty()) {
         Some(id) => id.to_owned(),
-        None => pr_identity(api, token, repo, number).await?.0,
+        None => pr_identity(api, token, repo, number).await?.id,
     };
     let mutation = if reacted {
         r#"mutation OrbitAddReaction($subjectId: ID!, $content: ReactionContent!) {

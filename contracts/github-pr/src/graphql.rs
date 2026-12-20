@@ -483,8 +483,62 @@ pub mod user {
   }
 }"#,
     };
+    /// Lightweight viewer overlay for a pull request's reaction state layered onto cached activity.
+    pub const PULL_REQUEST_ACTIVITY_VIEWER_OVERLAY: GraphQlOperation = GraphQlOperation {
+        name: "OrbitUserPrActivityViewerOverlay",
+        query: r#"query OrbitUserPrActivityViewerOverlay(
+  $owner: String!
+  $name: String!
+  $number: Int!
+) {
+  viewer { login }
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reactionGroups {
+        content
+        viewerHasReacted
+      }
+      comments(first: 100) {
+        nodes {
+          id
+          reactionGroups {
+            content
+            viewerHasReacted
+          }
+        }
+      }
+      reviews(first: 100) {
+        nodes {
+          id
+          reactionGroups {
+            content
+            viewerHasReacted
+          }
+        }
+      }
+      reviewThreads(first: 100) {
+        nodes {
+          comments(first: 50) {
+            nodes {
+              id
+              reactionGroups {
+                content
+                viewerHasReacted
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}"#,
+    };
+
     /// Every viewer-aware operation in this module (used by unit tests to enforce GitHub schema compliance).
-    pub const ALL: &[GraphQlOperation] = &[PULL_REQUEST_VIEWER_OVERLAY];
+    pub const ALL: &[GraphQlOperation] = &[
+        PULL_REQUEST_VIEWER_OVERLAY,
+        PULL_REQUEST_ACTIVITY_VIEWER_OVERLAY,
+    ];
 }
 
 #[cfg(test)]
@@ -1058,6 +1112,7 @@ mod tests {
             "ReactionGroup",
             TypeKind::Object(&[
                 ("content", "ReactionContent!"),
+                ("viewerHasReacted", "Boolean!"),
                 ("reactors", "ReactorConnection!"),
             ]),
         );

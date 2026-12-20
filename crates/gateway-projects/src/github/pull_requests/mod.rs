@@ -198,14 +198,29 @@ fn parse_rate_limit(
     None
 }
 
-/// Formats a safe, single-line, length-bounded summary of GitHub GraphQL `errors[*].message`.
+/// Redacts credentials, collapses whitespace to a single line, and caps character length.
+///
+/// Always redacts *before* truncation so a cut can never split a secret below its pattern threshold.
+pub(crate) fn sanitize_diagnostic_text(raw: &str, max_chars: usize) -> String {
+    let redacted = orbit_redact::redact_credentials(raw);
+    let collapsed: String = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    let truncated: String = collapsed
+        .chars()
+        .take(max_chars.saturating_sub(3))
+        .collect();
+    format!("{truncated}...")
+}
+
+/// Formats a safe, redacted, single-line, length-bounded summary of GitHub GraphQL
+/// `errors[*].message`.
 pub(crate) fn summarize_graphql_errors(errors: &[Value]) -> String {
     let mut unique = Vec::with_capacity(MAX_GRAPHQL_ERROR_MESSAGES);
     for err in errors {
-        let collapsed: String = text(err, "message")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let redacted = orbit_redact::redact_credentials(text(err, "message"));
+        let collapsed: String = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
         if collapsed.is_empty() || unique.contains(&collapsed) {
             continue;
         }
@@ -284,22 +299,36 @@ async fn execute_graphql(
             );
             return Err(PrReadError::RateLimited(parse_rate_limit(answer.headers())));
         }
-        let is_not_found = errors.iter().any(|e| text(e, "type") == "NOT_FOUND");
-        if is_not_found
+        let is_pr_operation = matches!(
+            operation,
+            installation::PULL_REQUEST_SUMMARY
+                | installation::PULL_REQUEST_DETAIL
+                | installation::PULL_REQUEST_ACTIVITY
+        );
+        let missing_repo = payload
+            .pointer("/data/repository")
+            .is_none_or(Value::is_null);
+        let missing_pr = is_pr_operation
             && payload
                 .pointer("/data/repository/pullRequest")
-                .is_none_or(Value::is_null)
-        {
-            return Err(PrReadError::NotFound("Pull request not found.".into()));
+                .is_none_or(Value::is_null);
+        let is_not_found = errors.iter().any(|e| text(e, "type") == "NOT_FOUND");
+        if is_not_found && (missing_repo || missing_pr) {
+            let msg = if is_pr_operation {
+                "Pull request not found."
+            } else {
+                "Repository not found."
+            };
+            return Err(PrReadError::NotFound(msg.into()));
         }
-        if payload.get("data").is_none_or(Value::is_null) {
+        if payload.get("data").is_none_or(Value::is_null) || missing_repo || missing_pr {
             tracing::warn!(
                 operation = operation.name,
                 owner = %repository.owner,
                 repo = %repository.name,
                 error_count = errors.len(),
                 error_summary = %summary_msg,
-                "GitHub GraphQL returned errors without data"
+                "GitHub GraphQL returned errors without usable data"
             );
             let message = if summary_msg.is_empty() {
                 "GitHub GraphQL returned errors without data.".into()
@@ -797,15 +826,16 @@ pub(crate) fn normalize_pr_activity(data: &Value, number: i64) -> Result<Value, 
 
     let mut comments: Vec<Value> = Vec::new();
     for comment in nodes(raw.get("comments").unwrap_or(&Value::Null)) {
-        if comment.get("isMinimized") == Some(&Value::Bool(true)) {
+        if comment.is_null() || comment.get("isMinimized") == Some(&Value::Bool(true)) {
             continue;
         }
+        let id = trimmed(comment.get("id"));
         let created = trimmed(comment.get("createdAt"));
-        if created.is_null() {
+        if id.is_null() || created.is_null() {
             continue;
         }
         comments.push(json!({
-            "id": comment.get("id"),
+            "id": id,
             "kind": "issue-comment",
             "author": normalize::actor(comment.get("author"), "github.com"),
             "body": text(comment, "body"),
@@ -819,19 +849,23 @@ pub(crate) fn normalize_pr_activity(data: &Value, number: i64) -> Result<Value, 
     }
 
     for review in nodes(raw.get("reviews").unwrap_or(&Value::Null)) {
-        if review.get("isMinimized") == Some(&Value::Bool(true)) {
+        if review.is_null() || review.get("isMinimized") == Some(&Value::Bool(true)) {
             continue;
         }
+        let id = trimmed(review.get("id"));
         let submitted = trimmed(review.get("submittedAt"));
         let verdict = matches!(
             text(review, "state"),
             "APPROVED" | "CHANGES_REQUESTED" | "DISMISSED"
         );
-        if submitted.is_null() || (text(review, "body").trim().is_empty() && !verdict) {
+        if id.is_null()
+            || submitted.is_null()
+            || (text(review, "body").trim().is_empty() && !verdict)
+        {
             continue;
         }
         comments.push(json!({
-            "id": review.get("id"),
+            "id": id,
             "kind": "review",
             "author": normalize::actor(review.get("author"), "github.com"),
             "body": text(review, "body"),
@@ -848,10 +882,18 @@ pub(crate) fn normalize_pr_activity(data: &Value, number: i64) -> Result<Value, 
     let review_threads: Vec<Value> = nodes(raw.get("reviewThreads").unwrap_or(&Value::Null))
         .iter()
         .filter_map(|t| {
+            if t.is_null() {
+                return None;
+            }
             let loaded = nodes(t.get("comments").unwrap_or(&Value::Null));
             let visible: Vec<&Value> = loaded
                 .iter()
-                .filter(|c| c.get("isMinimized") != Some(&Value::Bool(true)))
+                .filter(|c| {
+                    !c.is_null()
+                        && c.get("isMinimized") != Some(&Value::Bool(true))
+                        && !trimmed(c.get("id")).is_null()
+                        && !trimmed(c.get("createdAt")).is_null()
+                })
                 .collect();
             if text(t, "path").trim().is_empty()
                 || text(t, "id").trim().is_empty()
@@ -863,7 +905,7 @@ pub(crate) fn normalize_pr_activity(data: &Value, number: i64) -> Result<Value, 
                 .iter()
                 .map(|c| {
                     let mut obj = json!({
-                        "id": c.get("id"),
+                        "id": trimmed(c.get("id")),
                         "author": normalize::actor(c.get("author"), "github.com"),
                         "body": text(c, "body"),
                         "createdAt": trimmed(c.get("createdAt")),
@@ -885,7 +927,8 @@ pub(crate) fn normalize_pr_activity(data: &Value, number: i64) -> Result<Value, 
                 .pointer("/comments/totalCount")
                 .and_then(Value::as_u64)
                 .unwrap_or(loaded.len() as u64)
-                .saturating_sub(hidden);
+                .saturating_sub(hidden)
+                .max(thread_comments.len() as u64);
             let side = if text(t, "diffSide").eq_ignore_ascii_case("LEFT") {
                 "left"
             } else {
@@ -974,6 +1017,56 @@ pub(crate) fn normalize_pr_activity(data: &Value, number: i64) -> Result<Value, 
         "commits": commits,
         "reactions": reactions(raw, ""),
     }))
+}
+
+/// Applies `viewer_login` reaction matching onto a caller-local clone of cached `activity` JSON
+/// (PR, comments, reviews, and review thread comments), setting `viewerHasReacted` and excluding
+/// the viewer from `actors` without mutating the shared viewer-free `DetailCache`.
+pub fn apply_viewer_login_to_activity(activity: &mut Value, viewer_login: &str) {
+    let login = viewer_login.trim();
+    if login.is_empty() {
+        return;
+    }
+    let apply_list = |reactions_val: Option<&mut Value>| {
+        let Some(items) = reactions_val.and_then(Value::as_array_mut) else {
+            return;
+        };
+        for item in items {
+            let Some(obj) = item.as_object_mut() else {
+                continue;
+            };
+            let Some(actors) = obj.get_mut("actors").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            let before = actors.len();
+            actors.retain(|actor| {
+                actor
+                    .as_str()
+                    .is_none_or(|a| !a.eq_ignore_ascii_case(login))
+            });
+            if actors.len() != before {
+                obj.insert("viewerHasReacted".to_owned(), json!(true));
+            }
+        }
+    };
+    let Some(obj) = activity.as_object_mut() else {
+        return;
+    };
+    apply_list(obj.get_mut("reactions"));
+    if let Some(comments) = obj.get_mut("comments").and_then(Value::as_array_mut) {
+        for comment in comments {
+            apply_list(comment.get_mut("reactions"));
+        }
+    }
+    if let Some(threads) = obj.get_mut("reviewThreads").and_then(Value::as_array_mut) {
+        for thread in threads {
+            if let Some(comments) = thread.get_mut("comments").and_then(Value::as_array_mut) {
+                for comment in comments {
+                    apply_list(comment.get_mut("reactions"));
+                }
+            }
+        }
+    }
 }
 
 /// Fetches viewer-free pull request activity (comments, reviews, review threads, commits).
@@ -1315,30 +1408,43 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        MAX_GRAPHQL_ERROR_SUMMARY_CHARS, normalize_pr_activity, normalize_pr_detail,
+        DetailCache, MAX_GRAPHQL_ERROR_SUMMARY_CHARS, apply_viewer_login_to_activity,
+        normalize_pr_activity, normalize_pr_detail, sanitize_diagnostic_text,
         summarize_graphql_errors, writes,
     };
     use crate::github::Repository;
 
     #[test]
-    fn summarize_graphql_errors_joins_deduplicates_and_bounds_length() {
+    fn summarize_graphql_errors_joins_deduplicates_redacts_and_bounds_length() {
+        let ghs_token = "ghs_FakeSecretToken1234567890abcd";
+        let ghp_token = "ghp_AnotherSecretToken9876543210wxyz";
         let errors = vec![
-            json!({"message": "Field 'name' doesn't exist on type 'Actor'"}),
-            json!({"message": "Field 'name' doesn't exist on type 'Actor'"}),
-            json!({"message": "  Fields 'name' conflict\n  because they return differing types  "}),
+            json!({"message": format!("Field 'name' doesn't exist on type 'Actor' (token {ghs_token})")}),
+            json!({"message": format!("Field 'name' doesn't exist on type 'Actor' (token {ghs_token})")}),
+            json!({"message": format!("  Fields 'name' conflict\n  Bearer {ghp_token}  ")}),
             json!({"message": "Third error"}),
             json!({"message": "Fourth error is excluded"}),
         ];
         let summary = summarize_graphql_errors(&errors);
+        assert!(
+            !summary.contains(ghs_token) && !summary.contains(ghp_token),
+            "tokens must be redacted from GraphQL summary: {summary}"
+        );
         assert_eq!(
             summary,
-            "Field 'name' doesn't exist on type 'Actor'; Fields 'name' conflict because they return differing types; Third error"
+            "Field 'name' doesn't exist on type 'Actor' (token [REDACTED]); Fields 'name' conflict Bearer [REDACTED]; Third error"
         );
 
-        let long_msg = "x".repeat(500);
-        let bounded = summarize_graphql_errors(&[json!({"message": long_msg})]);
-        assert_eq!(bounded.chars().count(), MAX_GRAPHQL_ERROR_SUMMARY_CHARS);
-        assert!(bounded.ends_with("..."));
+        // Redaction must run BEFORE truncation so a token straddling the cut boundary is never
+        // partially preserved.
+        let boundary_msg = format!("{} {ghs_token} tail", "x".repeat(225));
+        let sanitized = sanitize_diagnostic_text(&boundary_msg, MAX_GRAPHQL_ERROR_SUMMARY_CHARS);
+        assert!(
+            !sanitized.contains("ghs_") && !sanitized.contains("FakeSecret"),
+            "token at truncation boundary must be fully redacted: {sanitized}"
+        );
+        assert_eq!(sanitized.chars().count(), MAX_GRAPHQL_ERROR_SUMMARY_CHARS);
+        assert!(sanitized.ends_with("..."));
     }
 
     #[test]
@@ -1546,10 +1652,7 @@ mod tests {
         assert_eq!(detail["viewer"], "reviewer1");
         assert_eq!(detail["capabilities"]["comment"], true);
         assert_eq!(detail["capabilities"]["reactions"], true);
-        assert_eq!(
-            detail["capabilities"]["updateMethods"],
-            json!(["merge", "rebase"])
-        );
+        assert_eq!(detail["capabilities"]["updateMethods"], json!(["merge"]));
         let actions: Vec<&str> = detail["viewerPermissions"]["actions"]
             .as_array()
             .expect("actions array")
@@ -1562,8 +1665,450 @@ mod tests {
         assert!(actions.contains(&"update-branch"), "actions: {actions:?}");
         assert_eq!(
             detail["viewerPermissions"]["updateMethods"],
-            json!(["merge", "rebase"])
+            json!(["merge"])
         );
+    }
+
+    #[test]
+    fn fork_and_missing_head_prs_hide_delete_branch_and_only_advertise_merge_update_method() {
+        let repo = Repository::parse("hardimpactdev/orbit").expect("valid repo");
+        let overlay = json!({
+            "viewer": { "login": "maintainer" },
+            "repository": {
+                "viewerPermission": "ADMIN",
+                "pullRequest": {
+                    "viewerDidAuthor": false,
+                    "viewerCanUpdate": true,
+                    "viewerCanUpdateBranch": true
+                }
+            }
+        });
+
+        // Merged fork PR whose head branch name (`release`) collides with an upstream branch.
+        let fork_data: Value = serde_json::from_str(
+            r#"{
+                "repository": {
+                    "databaseId": 500,
+                    "nameWithOwner": "hardimpactdev/orbit",
+                    "mergeCommitAllowed": true,
+                    "squashMergeAllowed": true,
+                    "rebaseMergeAllowed": true,
+                    "autoMergeAllowed": true,
+                    "pullRequest": {
+                        "id": "PR_FORK",
+                        "number": 801,
+                        "title": "Fork PR",
+                        "body": "",
+                        "url": "https://github.com/hardimpactdev/orbit/pull/801",
+                        "state": "MERGED",
+                        "isDraft": false,
+                        "headRefName": "release",
+                        "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "baseRefName": "main",
+                        "baseRefOid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        "createdAt": "2026-12-17T10:00:00Z",
+                        "updatedAt": "2026-12-17T12:00:00Z",
+                        "closedAt": "2026-12-17T12:00:00Z",
+                        "mergedAt": "2026-12-17T12:00:00Z",
+                        "additions": 1,
+                        "deletions": 0,
+                        "changedFiles": 1,
+                        "mergeable": "UNKNOWN",
+                        "mergeStateStatus": "CLEAN",
+                        "reviewDecision": null,
+                        "isCrossRepository": true,
+                        "maintainerCanModify": false,
+                        "headRepository": { "nameWithOwner": "contributor/orbit" },
+                        "autoMergeRequest": null,
+                        "author": { "__typename": "User", "login": "contrib", "avatarUrl": null },
+                        "labels": { "nodes": [] },
+                        "reviewRequests": { "nodes": [] },
+                        "latestReviews": { "nodes": [] },
+                        "commits": { "nodes": [] }
+                    }
+                }
+            }"#,
+        )
+        .expect("valid fork json");
+
+        let mut fork_detail = normalize_pr_detail(78, &repo, &fork_data, 801).expect("fork detail");
+        writes::merge_viewer_overlay(&mut fork_detail, &overlay);
+        assert_eq!(fork_detail["capabilities"]["deleteBranch"], false);
+        assert!(
+            !fork_detail["capabilities"]["actions"]
+                .as_array()
+                .expect("cap actions")
+                .iter()
+                .any(|a| a == "delete-branch"),
+            "fork PR capabilities must not include delete-branch"
+        );
+        assert!(
+            !fork_detail["viewerPermissions"]["actions"]
+                .as_array()
+                .expect("viewer actions")
+                .iter()
+                .any(|a| a == "delete-branch"),
+            "fork PR viewerPermissions must not include delete-branch"
+        );
+        assert_eq!(
+            fork_detail["capabilities"]["updateMethods"],
+            json!(["merge"])
+        );
+        assert_eq!(
+            fork_detail["viewerPermissions"]["updateMethods"],
+            json!(["merge"])
+        );
+
+        // Deleted-fork PR (`headRepository: null`, even if `isCrossRepository: false`) also hides deleteBranch.
+        let mut missing_head_data = fork_data.clone();
+        missing_head_data["repository"]["pullRequest"]["isCrossRepository"] = json!(false);
+        missing_head_data["repository"]["pullRequest"]["headRepository"] = Value::Null;
+        let mut missing_head_detail =
+            normalize_pr_detail(78, &repo, &missing_head_data, 801).expect("missing head detail");
+        writes::merge_viewer_overlay(&mut missing_head_detail, &overlay);
+        assert_eq!(missing_head_detail["capabilities"]["deleteBranch"], false);
+        assert!(
+            !missing_head_detail["viewerPermissions"]["actions"]
+                .as_array()
+                .expect("viewer actions")
+                .iter()
+                .any(|a| a == "delete-branch")
+        );
+
+        // Same-repository merged PR DOES allow delete-branch.
+        let mut same_repo_data = fork_data;
+        same_repo_data["repository"]["pullRequest"]["isCrossRepository"] = json!(false);
+        same_repo_data["repository"]["pullRequest"]["headRepository"] =
+            json!({ "nameWithOwner": "HardImpactDev/Orbit" });
+        let mut same_repo_detail =
+            normalize_pr_detail(78, &repo, &same_repo_data, 801).expect("same repo detail");
+        writes::merge_viewer_overlay(&mut same_repo_detail, &overlay);
+        assert_eq!(same_repo_detail["capabilities"]["deleteBranch"], true);
+        assert!(
+            same_repo_detail["viewerPermissions"]["actions"]
+                .as_array()
+                .expect("viewer actions")
+                .iter()
+                .any(|a| a == "delete-branch")
+        );
+    }
+
+    #[test]
+    fn shared_cached_activity_overlays_per_viewer_reaction_state_without_mutating_cache() {
+        let data: Value = serde_json::from_str(
+            r#"{
+                "repository": {
+                    "pullRequest": {
+                        "author": { "__typename": "User", "login": "nckrtl", "avatarUrl": null },
+                        "reactionGroups": [
+                            {
+                                "content": "ROCKET",
+                                "reactors": {
+                                    "totalCount": 2,
+                                    "nodes": [
+                                        { "__typename": "User", "login": "alice" },
+                                        { "__typename": "User", "login": "charlie" }
+                                    ]
+                                }
+                            },
+                            {
+                                "content": "THUMBS_UP",
+                                "reactors": {
+                                    "totalCount": 15,
+                                    "nodes": [
+                                        { "__typename": "User", "login": "charlie" }
+                                    ]
+                                }
+                            }
+                        ],
+                        "comments": {
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [
+                                {
+                                    "id": "IC_1",
+                                    "body": "Great work",
+                                    "createdAt": "2026-12-17T10:30:00Z",
+                                    "lastEditedAt": null,
+                                    "url": "https://github.com/hardimpactdev/orbit/pull/709#issuecomment-1",
+                                    "isMinimized": false,
+                                    "author": { "__typename": "User", "login": "alice", "avatarUrl": null },
+                                    "reactionGroups": [
+                                        {
+                                            "content": "THUMBS_UP",
+                                            "reactors": {
+                                                "totalCount": 1,
+                                                "nodes": [{ "__typename": "User", "login": "alice" }]
+                                            }
+                                        }
+                                    ]
+                                }
+                            ]
+                        },
+                        "reviews": {
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [
+                                {
+                                    "id": "PRR_1",
+                                    "state": "APPROVED",
+                                    "body": "LGTM",
+                                    "submittedAt": "2026-12-17T11:00:00Z",
+                                    "lastEditedAt": null,
+                                    "url": "https://github.com/hardimpactdev/orbit/pull/709#pullrequestreview-1",
+                                    "isMinimized": false,
+                                    "author": { "__typename": "User", "login": "bob", "avatarUrl": null },
+                                    "reactionGroups": [
+                                        {
+                                            "content": "HEART",
+                                            "reactors": {
+                                                "totalCount": 1,
+                                                "nodes": [{ "__typename": "User", "login": "bob" }]
+                                            }
+                                        }
+                                    ]
+                                }
+                            ]
+                        },
+                        "reviewThreads": {
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [
+                                {
+                                    "id": "PRRT_1",
+                                    "path": "src/lib.rs",
+                                    "line": 10,
+                                    "diffSide": "RIGHT",
+                                    "isResolved": false,
+                                    "isOutdated": false,
+                                    "comments": {
+                                        "totalCount": 1,
+                                        "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                        "nodes": [
+                                            {
+                                                "id": "PRRC_1",
+                                                "body": "Nice catch",
+                                                "createdAt": "2026-12-17T11:00:00Z",
+                                                "lastEditedAt": null,
+                                                "url": "https://github.com/hardimpactdev/orbit/pull/709#discussion_r1",
+                                                "isMinimized": false,
+                                                "author": { "__typename": "User", "login": "bob", "avatarUrl": null },
+                                                "pullRequestReview": null,
+                                                "reactionGroups": [
+                                                    {
+                                                        "content": "EYES",
+                                                        "reactors": {
+                                                            "totalCount": 2,
+                                                            "nodes": [
+                                                                { "__typename": "User", "login": "alice" },
+                                                                { "__typename": "User", "login": "bob" }
+                                                            ]
+                                                        }
+                                                    }
+                                                ]
+                                            }
+                                        ]
+                                    }
+                                }
+                            ]
+                        },
+                        "commits": { "nodes": [] }
+                    }
+                }
+            }"#,
+        )
+        .expect("valid activity json");
+
+        let cache = DetailCache::default();
+        let cached_base = normalize_pr_activity(&data, 709).expect("activity normalized");
+        cache.insert(78, 709, "activity", "", cached_base);
+
+        // Viewer 1: Alice (via login match + authoritative GraphQL overlay, including >10 reactor THUMBS_UP).
+        let mut alice_view = cache
+            .get(78, 709, "activity", "")
+            .expect("cache hit for alice");
+        apply_viewer_login_to_activity(&mut alice_view, "alice");
+        let alice_overlay: Value = serde_json::from_str(
+            r#"{
+                "viewer": { "login": "alice" },
+                "repository": {
+                    "pullRequest": {
+                        "reactionGroups": [
+                            { "content": "ROCKET", "viewerHasReacted": true },
+                            { "content": "THUMBS_UP", "viewerHasReacted": true }
+                        ],
+                        "comments": {
+                            "nodes": [{ "id": "IC_1", "reactionGroups": [{ "content": "THUMBS_UP", "viewerHasReacted": true }] }]
+                        },
+                        "reviews": {
+                            "nodes": [{ "id": "PRR_1", "reactionGroups": [{ "content": "HEART", "viewerHasReacted": false }] }]
+                        },
+                        "reviewThreads": {
+                            "nodes": [{ "comments": { "nodes": [{ "id": "PRRC_1", "reactionGroups": [{ "content": "EYES", "viewerHasReacted": true }] }] } }]
+                        }
+                    }
+                }
+            }"#,
+        )
+        .expect("alice overlay");
+        writes::merge_activity_viewer_overlay(&mut alice_view, &alice_overlay);
+
+        assert_eq!(alice_view["reactions"][0]["viewerHasReacted"], true);
+        assert_eq!(alice_view["reactions"][0]["actors"], json!(["charlie"]));
+        assert_eq!(
+            alice_view["reactions"][1]["viewerHasReacted"], true,
+            "authoritative overlay catches reactions beyond first 10 actors"
+        );
+        assert_eq!(
+            alice_view["comments"][0]["reactions"][0]["viewerHasReacted"],
+            true
+        );
+        assert_eq!(
+            alice_view["comments"][1]["reactions"][0]["viewerHasReacted"],
+            false
+        );
+        assert_eq!(
+            alice_view["reviewThreads"][0]["comments"][0]["reactions"][0]["viewerHasReacted"],
+            true
+        );
+        assert_eq!(
+            alice_view["reviewThreads"][0]["comments"][0]["reactions"][0]["actors"],
+            json!(["bob"])
+        );
+
+        // Viewer 2: Bob reads from the SAME cache entry and sees his own reaction state.
+        let mut bob_view = cache
+            .get(78, 709, "activity", "")
+            .expect("cache hit for bob");
+        apply_viewer_login_to_activity(&mut bob_view, "bob");
+        assert_eq!(bob_view["reactions"][0]["viewerHasReacted"], false);
+        assert_eq!(
+            bob_view["reactions"][0]["actors"],
+            json!(["alice", "charlie"])
+        );
+        assert_eq!(bob_view["reactions"][1]["viewerHasReacted"], false);
+        assert_eq!(
+            bob_view["comments"][0]["reactions"][0]["viewerHasReacted"],
+            false
+        );
+        assert_eq!(
+            bob_view["comments"][1]["reactions"][0]["viewerHasReacted"],
+            true
+        );
+        assert_eq!(
+            bob_view["reviewThreads"][0]["comments"][0]["reactions"][0]["viewerHasReacted"],
+            true
+        );
+        assert_eq!(
+            bob_view["reviewThreads"][0]["comments"][0]["reactions"][0]["actors"],
+            json!(["alice"])
+        );
+
+        // Shared cache itself stays strictly viewer-free.
+        let unauthed = cache
+            .get(78, 709, "activity", "")
+            .expect("cache remains untouched");
+        assert_eq!(unauthed["reactions"][0]["viewerHasReacted"], false);
+        assert_eq!(
+            unauthed["comments"][0]["reactions"][0]["viewerHasReacted"],
+            false
+        );
+        assert_eq!(
+            unauthed["comments"][1]["reactions"][0]["viewerHasReacted"],
+            false
+        );
+        assert_eq!(
+            unauthed["reviewThreads"][0]["comments"][0]["reactions"][0]["viewerHasReacted"],
+            false
+        );
+    }
+
+    #[test]
+    fn normalize_pr_activity_drops_null_and_incomplete_comment_nodes() {
+        let data: Value = serde_json::from_str(
+            r#"{
+                "repository": {
+                    "pullRequest": {
+                        "author": { "__typename": "User", "login": "nckrtl", "avatarUrl": null },
+                        "reactionGroups": [],
+                        "comments": {
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [
+                                null,
+                                { "id": null, "body": "missing id", "createdAt": "2026-12-17T10:00:00Z", "isMinimized": false },
+                                { "id": "IC_valid", "body": "valid", "createdAt": "2026-12-17T10:05:00Z", "isMinimized": false, "author": null, "reactionGroups": [] }
+                            ]
+                        },
+                        "reviews": {
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [
+                                null,
+                                { "id": null, "state": "APPROVED", "body": "no id", "submittedAt": "2026-12-17T10:10:00Z", "isMinimized": false }
+                            ]
+                        },
+                        "reviewThreads": {
+                            "pageInfo": { "hasNextPage": false, "endCursor": null },
+                            "nodes": [
+                                null,
+                                {
+                                    "id": "PRRT_all_null",
+                                    "path": "src/a.rs",
+                                    "line": 5,
+                                    "diffSide": "RIGHT",
+                                    "isResolved": false,
+                                    "isOutdated": false,
+                                    "comments": { "totalCount": 1, "nodes": [null] }
+                                },
+                                {
+                                    "id": "PRRT_missing_id",
+                                    "path": "src/b.rs",
+                                    "line": 6,
+                                    "diffSide": "RIGHT",
+                                    "isResolved": false,
+                                    "isOutdated": false,
+                                    "comments": {
+                                        "totalCount": 1,
+                                        "nodes": [{ "id": null, "body": "phantom", "createdAt": "2026-12-17T10:15:00Z", "isMinimized": false }]
+                                    }
+                                },
+                                {
+                                    "id": "PRRT_mixed",
+                                    "path": "src/c.rs",
+                                    "line": 7,
+                                    "diffSide": "RIGHT",
+                                    "isResolved": false,
+                                    "isOutdated": false,
+                                    "comments": {
+                                        "totalCount": 2,
+                                        "nodes": [
+                                            null,
+                                            { "id": "PRRC_ok", "body": "real comment", "createdAt": "2026-12-17T10:20:00Z", "isMinimized": false, "author": null, "reactionGroups": [] }
+                                        ]
+                                    }
+                                }
+                            ]
+                        },
+                        "commits": { "nodes": [] }
+                    }
+                }
+            }"#,
+        )
+        .expect("valid partial activity json");
+
+        let activity = normalize_pr_activity(&data, 709).expect("partial activity normalized");
+        let comments = activity["comments"].as_array().expect("comments array");
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0]["id"], "IC_valid");
+
+        let threads = activity["reviewThreads"].as_array().expect("threads array");
+        assert_eq!(
+            threads.len(),
+            1,
+            "all-null and missing-id threads must be omitted: {threads:?}"
+        );
+        assert_eq!(threads[0]["id"], "PRRT_mixed");
+        assert_eq!(threads[0]["commentCount"], 1);
+        let thread_comments = threads[0]["comments"].as_array().expect("thread comments");
+        assert_eq!(thread_comments.len(), 1);
+        assert_eq!(thread_comments[0]["id"], "PRRC_ok");
+        assert_eq!(activity["commentCount"], 2);
     }
 
     #[test]
