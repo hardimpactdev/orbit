@@ -6635,3 +6635,89 @@ async fn task_show_evidence_of_an_ended_task_is_read_from_its_records_only() {
     })
     .await;
 }
+
+/// `task:annotator-batch:create` over HTTP, and never as an MCP tool: an external Annotator's batch creates the Project's
+/// interactive annotator task in backlog with its start requested, replays its placement, and a late batch is held
+/// without changing the brief; a missing Project, a thread on Entry 2 and an unreachable environment on Entry 1 are
+/// refused with nothing recorded.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn tasks_annotator_batches_create_hold_and_replay_over_http_only(app: Application) {
+    const B: &str = "/api/v1/tasks/annotator-batches";
+    let (s, project) = ready(&app).await;
+    let batch = |id: &str, text: &str| json!({"project_id": project, "batch_id": id, "entry": "annotator", "annotations": text});
+    let tasks = async || -> i64 {
+        db::sql("SELECT COUNT(*) FROM tasks")
+            .unwrap()
+            .scalar::<i64>()
+            .await
+            .unwrap()
+            .unwrap()
+    };
+
+    let mut missing = batch("a", "Fix the footer.");
+    missing["project_id"] = json!(999_999);
+    let (status, body) = call(&s, Method::POST, B, Some(missing)).await;
+    assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "not_found"));
+    let mut threaded = batch("a", "Fix the footer.");
+    threaded["source_environment_id"] = json!("env-1");
+    let (status, body) = call(&s, Method::POST, B, Some(threaded)).await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::UNPROCESSABLE_ENTITY, "validation_failed")
+    );
+    let entry_one = json!({"project_id": project, "batch_id": "t", "entry": "thread",
+        "annotations": "Fix the footer.", "source_environment_id": "env-missing", "source_thread_id": "thread-7"});
+    let (status, body) = call(&s, Method::POST, B, Some(entry_one)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(tasks().await, 0);
+
+    let (status, created) = call(&s, Method::POST, B, Some(batch("a", "Fix the footer."))).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["data"]["task_id"].clone();
+    assert_eq!(created["data"]["route"], "created");
+    assert_eq!(created["data"]["status"], "backlog");
+    let task = show(&s, &id).await;
+    assert_eq!(task["mode"], "interactive");
+    assert!(task["start_requested_at"].is_string(), "{task}");
+    assert_eq!(task["deliverables"][0]["id"], "annotations-addressed");
+
+    let (status, replayed) = call(&s, Method::POST, B, Some(batch("a", "Fix the footer."))).await;
+    assert_eq!(status, StatusCode::OK, "{replayed}");
+    assert_eq!(
+        (&replayed["data"]["task_id"], &replayed["data"]["replayed"]),
+        (&id, &json!(true))
+    );
+    let (status, body) = call(&s, Method::POST, B, Some(batch("a", "Other text."))).await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "tasks.idempotency_conflict")
+    );
+    let (status, late) = call(&s, Method::POST, B, Some(batch("b", "The logo overlaps."))).await;
+    assert_eq!(status, StatusCode::OK, "{late}");
+    assert_eq!(
+        late["data"],
+        json!({"task_id": id, "route": "held", "stage": "pending", "replayed": false, "carried": [],
+            "held_batches": ["b"], "status": "backlog"})
+    );
+    assert_eq!(show(&s, &id).await["brief"], task["brief"]);
+    assert_eq!(tasks().await, 1);
+
+    // HTTP only: MCP has no tool for it.
+    let res = s
+        .app
+        .request(Method::POST, "/mcp")
+        .json(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}))
+        .await;
+    let listed: Value = serde_json::from_str(&res.text()).unwrap();
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert!(names.contains(&"task-create"), "{names:?}");
+    assert!(
+        !names.iter().any(|name| name.contains("annotator")),
+        "{names:?}"
+    );
+}

@@ -1,0 +1,140 @@
+# Annotation batches for a Project's annotator task (`task:annotator-batch:create`, POST
+# /api/v1/tasks/annotator-batches, HTTP only): an external Annotator's batch (Entry 2) that finds the Project free creates
+# an interactive backlog task with its start requested, the same batch replays its placement, other annotations under its
+# ID are refused, a late batch is held without changing the brief, and a missing Project or a thread on Entry 2 is
+# refused with nothing recorded.
+#
+# The automatic brief review after the commit, Entry 1's environment and Gateway access checks with its private source
+# link, and the delivery of a held batch as one turn once the task edits are proved by the ext-tasks tests in
+# crates/ext-tasks/src/workflow/annotator_intake_tests.rs
+# (`annotator_entry_one_creates_an_interactive_backlog_task_promoted_after_commit`,
+# `annotator_entry_two_reserves_the_project_caps_its_brief_and_replays`,
+# `annotator_late_batch_stays_held_while_pending_then_goes_once_as_a_turn`), against a fake read-only reviewer: a proof
+# fleet has no Conn thread to name and no model to ask.
+command: task:annotator-batch:create
+chart: task/annotator-batch
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: annotator-batch-creates-holds-and-replays
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "POST /api/v1/tasks/annotator-batches refuses a missing Project with 404 not_found and records nothing"
+      - "POST /api/v1/tasks/annotator-batches refuses source_thread_id on entry annotator with 422 validation_failed"
+      - "an Entry 2 batch that finds the Project free answers 201 with route created and an interactive backlog task with its start requested"
+      - "the same batch_id with the same annotations answers 200 with replayed true and the same task"
+      - "the same batch_id with other annotations answers 409 tasks.idempotency_conflict"
+      - "a late batch for a backlog task answers 200 with route held, stage pending and held_batches, and leaves the brief unchanged"
+    summary: Create an annotator task from an external batch, replay it, refuse a conflict, and hold a late batch.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, slug: proof-tasks-annotator-proj}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: tasks/annotator-batches
+              body: {project_id: 999999999, batch_id: proof-missing, entry: annotator, annotations: Fix the footer.}
+              expect: {status: 404, code: not_found, request: none}
+          - api:
+              method: POST
+              path: tasks/annotator-batches
+              body: {project_id: "${proj.id}", batch_id: proof-a, entry: annotator, annotations: Fix the footer., source_thread_id: thread-7}
+              expect: {status: 422, code: validation_failed, request: none}
+        expect:
+          - unchanged: {since: act, what: [operations]}
+          - sqlite_facts:
+              query: "SELECT task_id FROM task_project_reservations WHERE project_id = ${proj.id}"
+              expect:
+                - {path: count, equals: 0}
+      - act:
+          - api:
+              method: POST
+              path: tasks/annotator-batches
+              body: {project_id: "${proj.id}", batch_id: proof-a, entry: annotator, annotations: PROOF-ANNOTATION-A Fix the footer.}
+              save: {data.task_id: task_id}
+              expect:
+                status: 201
+                request: none
+                json:
+                  - {path: data.route, equals: created}
+                  - {path: data.replayed, equals: false}
+                  - {path: data.status, equals: backlog}
+                  - {path: data.held_batches, equals: []}
+          - api:
+              method: POST
+              path: tasks/annotator-batches
+              body: {project_id: "${proj.id}", batch_id: proof-a, entry: annotator, annotations: PROOF-ANNOTATION-A Fix the footer.}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.task_id, equals: "${task_id}"}
+                  - {path: data.replayed, equals: true}
+          - api:
+              method: POST
+              path: tasks/annotator-batches
+              body: {project_id: "${proj.id}", batch_id: proof-a, entry: annotator, annotations: Other text.}
+              expect: {status: 409, code: tasks.idempotency_conflict, request: none}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${task_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.mode, equals: interactive}
+                  - {path: data.start_requested_at, not_null: true}
+                  - {path: data.title, equals: "Annotations: PROOF-ANNOTATION-A Fix the footer."}
+                  - {path: data.deliverables.0.id, equals: annotations-addressed}
+          - sqlite_facts:
+              query: "SELECT task_id FROM task_project_reservations WHERE project_id = ${proj.id} AND kind = 'annotator'"
+              expect:
+                - {path: count, equals: 1}
+                - {path: rows.0.task_id, equals: "${task_id}"}
+      - act:
+          - api:
+              method: POST
+              path: tasks/annotator-batches
+              body: {project_id: "${proj.id}", batch_id: proof-b, entry: annotator, annotations: PROOF-ANNOTATION-B the header overlaps the logo.}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.task_id, equals: "${task_id}"}
+                  - {path: data.route, equals: held}
+                  - {path: data.stage, equals: pending}
+                  - {path: data.held_batches, equals: [proof-b]}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${task_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.brief_review.version, equals: 1}
+          - sqlite_facts:
+              query: "SELECT route FROM task_annotation_batches WHERE project_id = ${proj.id} AND batch_id = 'proof-b'"
+              expect:
+                - {path: rows.0.route, equals: held}
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${task_id}/cancel"
+              expect:
+                status: 202
+                operation:
+                  - {path: kind, equals: tasks.cancel}
+                  - {path: status, equals: succeeded}
+        expect:
+          - sqlite_facts:
+              query: "SELECT task_id FROM task_project_reservations WHERE project_id = ${proj.id}"
+              expect:
+                - {path: count, equals: 0}

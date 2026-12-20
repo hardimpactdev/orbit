@@ -41,7 +41,7 @@ use crate::{
 };
 
 /// The longest annotation text one batch may carry.
-const ANNOTATIONS_MAX: usize = 12_000;
+pub(crate) const ANNOTATIONS_MAX: usize = 12_000;
 /// The longest text one delivery sends: below both `task:turn`'s prompt and `task:request-changes`' feedback limits.
 const DELIVERY_MAX: usize = 14_000;
 
@@ -91,13 +91,6 @@ impl Route {
 
 /// How [`arrive`] placed a batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the annotation batch entry (8C-1b) accepts batches"
-    )
-)]
 pub(crate) struct Arrival {
     pub task: i64,
     pub route: Route,
@@ -221,13 +214,6 @@ fn replay(found: &Placed, digest: &str) -> HostResult<Arrival> {
 /// reservation, `create` makes the task in the acceptance's transaction and the batch is recorded with it. Otherwise
 /// the batch is held under the reserved task, or the reservation of an ended task goes and the batch is accepted
 /// afresh, and the held batches go wherever the task's stage admits them.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the annotation batch entry (8C-1b) accepts batches"
-    )
-)]
 pub(crate) async fn arrive<F, Fut>(
     host: &Arc<dyn Host>,
     project: i64,
@@ -651,13 +637,6 @@ pub(crate) async fn drain_all(host: &Arc<dyn Host>) -> HostResult<()> {
 }
 
 /// The batches `task` still holds, oldest first.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the annotation batch entry (8C-1b) reads the held batches"
-    )
-)]
 pub(crate) async fn held(task: i64) -> HostResult<Vec<String>> {
     store::sql(
         "SELECT batch_id FROM task_annotation_batches WHERE task_id = ?1 AND route = 'held'

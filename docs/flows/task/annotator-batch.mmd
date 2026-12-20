@@ -1,0 +1,75 @@
+sequenceDiagram
+  %% command: task:annotator-batch:create
+  %% scope: one annotation batch for a Project's annotator task, from the owning Conn thread (Entry 1) or an external Annotator (Entry 2)
+  %% internal: the automatic read-only brief review of the created task and the delivery of held batches run after the batch's commit and on the retries tick
+  %% not built yet: the Annotator Mac client and the Mac Commander view that send and show batches
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% lane R icon=server pill=review tone=amber
+  participant C as HTTP<br/>owning thread · Annotator
+  participant G as Gateway<br/>tasks extension
+  participant D as Database<br/>tasks · reservations · batches
+  participant R as Brief reviewer<br/>read-only model call
+  C->>G: task:annotator-batch:create<br/>POST /api/v1/tasks/annotator-batches
+  %%> Request:
+  %%> - `POST /api/v1/tasks/annotator-batches` with `project_id`, `batch_id`, `entry`, `annotations` and, optionally, `title`, `brief` and `deliverables`
+  %%> - Entry 1 (`entry: thread`) also names `source_environment_id` and `source_thread_id`; Entry 2 (`entry: annotator`) names neither
+  %%> - HTTP only: there is no MCP tool
+  Note over G: Validate and authorize<br/>before any transaction
+  %%> Checks:
+  %%> - WireGuard peer identity and Gateway access (`403`), the `tasks` switch (`409 extension.disabled`)
+  %%> - every field, no unknown member, `annotations` at most 12000 characters, `batch_id` 1 to 200 (`422 validation_failed`)
+  %%> - Entry 1 requires both thread IDs; Entry 2 refuses them, so an external capture never attaches to a thread (`422 validation_failed`)
+  %%> - the Project exists (`404 not_found`)
+  %%> - Entry 1: an identified caller (`403 peer.identity_unknown`) that reaches the Conn environment (`403 tasks.source_environment_denied`, missing or denied alike) and holds Gateway access (`403 node_access.required`)
+  %%> - every check that asks the Host runs here: the transactions below ask it nothing
+  alt refused
+    G--xC: Error reply<br/>403 · 404 · 409 · 422
+    %%> Errors:
+    %%> - nothing is recorded
+  else the batch_id was accepted before
+    G->>D: Read the batch's placement
+    alt same annotations
+      G-->>C: 200 OK<br/>the first placement · replayed: true
+    else other annotations
+      G--xC: 409 tasks.idempotency_conflict
+    end
+  else the Project is free
+    G->>D: One transaction<br/>reserve the Project · create the task · record the batch
+    %%> What it does:
+    %%> - takes the Project's annotator reservation, one per `(project_id, annotator)`, in the database
+    %%> - creates an interactive task in `backlog`: its title and brief from `title` and `brief` or from the annotations, cut to 160 and 8000 characters; without `deliverables` one review deliverable, `annotations-addressed`
+    %%> - Entry 1 records the private source link `orbit://thread/{environment}/{thread}`, read back only with Gateway access
+    %%> - records the requested start (`start_requested_at`) and the batch as `created`
+    %%> - a concurrent batch that took the Project first rolls this one back (`409 tasks.reservation_taken`; retry the batch)
+    D-->>G: Committed
+    G-->>C: 201 Created<br/>task_id · route: created · status: backlog
+    G->>R: Review brief version 1<br/>after the commit · no tools
+    %%> What it does:
+    %%> - the automatic read-only brief review, as for a Save and start
+    alt approved
+      R-->>G: approved
+      G->>D: Move the task to todo<br/>todo brief contract · queue its start
+    else changes requested
+      R-->>G: changes_requested · findings
+      G->>D: Hold the task in backlog<br/>ambiguity or scope conflict
+    end
+  else the Project's annotator task holds it
+    G->>D: Hold the batch under the task<br/>route held
+    alt the task is in backlog or todo
+      Note over G: The batch waits<br/>the brief stays as it is
+      %%> What it does:
+      %%> - the batch never joins the brief; it goes as the task's first follow-up turn once the task edits
+    else the task edits
+      G->>D: Send the held batches as one turn<br/>task:turn's admission
+    else the task works or is reviewed
+      Note over G: The batch waits<br/>the candidate stays frozen
+    else the pull request is open
+      G->>D: Send the held batches as a correction round<br/>task:request-changes' checks
+    else the task has ended
+      G->>D: Give the reservation back<br/>accept the batch afresh
+    end
+    G-->>C: 200 OK<br/>route · stage · held_batches · status
+  end

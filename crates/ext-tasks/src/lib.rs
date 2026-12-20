@@ -3,6 +3,8 @@
 //!
 //! - Routes, relative to `/api/v1`: `GET /tasks` (`task:list`), `POST /tasks` (`task:create`), `GET /tasks/{task}`
 //!   (`task:show`), `PATCH /tasks/{task}` (`task:update`) and `DELETE /tasks/{task}` (`task:destroy`).
+//! - Annotation batches: `POST /tasks/annotator-batches` (`task:annotator-batch:create`, HTTP only); see
+//!   [`annotator_batch`].
 //! - Archive: `POST /tasks/{task}/archive` (`task:archive`) deletes an ended task's temporary conversation history and
 //!   keeps its results; see [`archive`].
 //! - Agents: `GET /tasks/{task}/agents` (`task:agent:list`).
@@ -17,6 +19,7 @@
 //!   history goes with it.
 
 mod annotation;
+mod annotator_batch;
 mod archive;
 /// The migration that creates `task_attention_events`, for the tests of its backfill.
 #[cfg(test)]
@@ -142,6 +145,12 @@ impl Extension for Tasks {
     fn routes(&self, route: &mut Api<'_>) {
         route.get("task:list", "/tasks", list_route);
         route.post("task:create", "/tasks", create_route);
+        route.post(
+            "task:annotator-batch:create",
+            "/tasks/annotator-batches",
+            annotator_batch_route,
+        );
+        route.http_only("task:annotator-batch:create");
         route.get("task:show", "/tasks/{task}", show_route);
         route.get("task:agent:list", "/tasks/{task}/agents", agents_route);
         route.get("task:history", "/tasks/{task}/history", history_route);
@@ -624,6 +633,23 @@ async fn create_route(
         data(tasks::create(Some(by), &body).await?),
     )
         .into_response())
+}
+
+/// `task:annotator-batch:create` knows its caller: a thread's batch needs its environment access and Gateway access.
+async fn annotator_batch_route(
+    RequestExtension(caller): RequestExtension<Caller>,
+    host: Inject<dyn Host>,
+    body: Result<Json<Value>, JsonRejection>,
+) -> Result<Response, Refusal> {
+    let Json(body) = body.map_err(|e| validation(e.body_text()))?;
+    let host: std::sync::Arc<dyn Host> = host.into();
+    let (created, answer) = annotator_batch::create(&host, &caller, &body).await?;
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, data(answer)).into_response())
 }
 
 async fn show_route(
