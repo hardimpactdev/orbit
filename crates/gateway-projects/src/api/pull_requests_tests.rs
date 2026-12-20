@@ -345,11 +345,26 @@ async fn lookup_detail_activity_diff_and_refresh_work_against_mock_github(app: A
     )
     .await;
     assert_eq!(status, StatusCode::OK, "detail: {detail}");
-    assert_eq!(
-        detail["data"]["data"]["summary"]["title"],
-        "Fix station merge batch"
+    let detail_data = &detail["data"]["data"];
+    assert!(
+        detail_data.get("summary").is_none(),
+        "detail payload must be flat, not wrapped in `summary`: {detail_data}"
     );
-    assert_eq!(detail["data"]["data"]["checks"][0]["status"], "success");
+    assert_eq!(detail_data["provider"], "github");
+    assert_eq!(detail_data["projectId"], project.id.to_string());
+    assert_eq!(detail_data["projectTitle"], project.name);
+    assert_eq!(detail_data["repository"], "hardimpactdev/orbit");
+    assert_eq!(detail_data["number"], 383);
+    assert_eq!(detail_data["title"], "Fix station merge batch");
+    assert_eq!(detail_data["state"], "open");
+    assert_eq!(detail_data["isDraft"], false);
+    assert_eq!(
+        detail_data["mergeCapabilities"],
+        json!({"merge": true, "squash": true, "rebase": false})
+    );
+    assert!(detail_data["capabilities"].is_object());
+    assert!(detail_data["viewerPermissions"].is_object());
+    assert_eq!(detail_data["checks"][0]["status"], "success");
 
     // Activity view
     let (status, activity) = call(
@@ -360,7 +375,14 @@ async fn lookup_detail_activity_diff_and_refresh_work_against_mock_github(app: A
     )
     .await;
     assert_eq!(status, StatusCode::OK, "activity: {activity}");
-    assert!(activity["data"]["data"]["comments"].is_array());
+    let activity_data = &activity["data"]["data"];
+    assert_eq!(activity_data["author"]["login"], "nckrtl");
+    assert!(activity_data["comments"].is_array());
+    assert_eq!(activity_data["commentCount"], 0);
+    assert_eq!(activity_data["commentsTruncated"], false);
+    assert_eq!(activity_data["reviewThreadsTruncated"], false);
+    assert!(activity_data["reviewThreads"].is_array());
+    assert!(activity_data["commits"].is_array());
 
     // Diff view
     let (status, diff) = call(
@@ -556,5 +578,58 @@ async fn oauth_pkce_state_node_grants_and_pr_write_guards_work(app: Application)
     assert!(
         matches!(cross_pr, Err(writes::PrWriteError::Forbidden(_))),
         "cross-PR review thread must return Forbidden: {cross_pr:?}"
+    );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn graphql_errors_without_data_surface_bounded_message(app: Application) {
+    let s = state(&app).await;
+    store_app_with_secret(TEST_KEY, Some("whsec-test")).await;
+    seed_project("orbit", "OR", "hardimpactdev/orbit").await;
+
+    let _http = client::fake()
+        .with(
+            "api.github.com/repos/hardimpactdev/orbit/installation",
+            json!({"id": 42}),
+        )
+        .with(
+            "api.github.com/app/installations/42/access_tokens",
+            FakeResponse::default().status(201).json(json!({
+                "token": "ghs_secret_must_never_leak",
+                "expires_at": (Utc::now() + TimeDelta::minutes(59)).to_rfc3339(),
+                "permissions": {
+                    "pull_requests": "read",
+                    "checks": "read",
+                    "statuses": "read"
+                }
+            })),
+        )
+        .with("api.github.com/graphql", |_req: &Request| {
+            FakeResponse::default().json(json!({
+                "errors": [
+                    { "message": "Field 'name' doesn't exist on type 'Actor'" },
+                    { "message": "Fields 'name' conflict because they return differing types 'String' and 'String!'." }
+                ]
+            }))
+        })
+        .prevent_stray_requests();
+
+    let (status, body) = call(
+        &s,
+        Method::GET,
+        "/api/v1/pull-requests/orbit/383?view=detail",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "body: {body}");
+    assert_eq!(body["error"]["code"], "github.unavailable");
+    let message = body["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        message.contains("Field 'name' doesn't exist on type 'Actor'"),
+        "expected GraphQL error detail to surface, got: {message}"
+    );
+    assert!(
+        !message.contains("ghs_secret_must_never_leak"),
+        "error message must never leak tokens"
     );
 }

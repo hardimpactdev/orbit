@@ -114,7 +114,7 @@ pub async fn apply_viewer_overlay(
     number: i64,
     detail: &mut Value,
 ) {
-    let Ok(data) = user_graphql(
+    let data = match user_graphql(
         api,
         token,
         PULL_REQUEST_VIEWER_OVERLAY.query,
@@ -125,9 +125,25 @@ pub async fn apply_viewer_overlay(
         }),
     )
     .await
-    else {
-        return;
+    {
+        Ok(data) => data,
+        Err(err) => {
+            tracing::warn!(
+                owner = %repo.owner,
+                repo = %repo.name,
+                number,
+                error = %err,
+                "PR viewer overlay GraphQL failed; serving read-only detail"
+            );
+            return;
+        }
     };
+    merge_viewer_overlay(detail, &data);
+}
+
+/// Pure merge of a `PULL_REQUEST_VIEWER_OVERLAY` GraphQL `data` payload onto a canonical flat
+/// `PullRequestDetail` JSON object.
+pub(crate) fn merge_viewer_overlay(detail: &mut Value, data: &Value) {
     let viewer = data
         .pointer("/viewer/login")
         .and_then(Value::as_str)
@@ -211,6 +227,8 @@ pub async fn apply_viewer_overlay(
         if let Some(caps) = obj.get_mut("capabilities").and_then(Value::as_object_mut) {
             caps.insert("comment".to_owned(), json!(true));
             caps.insert("reactions".to_owned(), json!(true));
+            caps.insert("deleteBranch".to_owned(), json!(true));
+            caps.insert("updateMethods".to_owned(), json!(["merge", "rebase"]));
             caps.insert(
                 "actions".to_owned(),
                 json!([

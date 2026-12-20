@@ -402,6 +402,17 @@ async fn show(
         }
     };
 
+    if view == "detail"
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("projectId".to_owned(), json!(project.id.to_string()));
+        obj.insert("projectTitle".to_owned(), json!(project.name));
+        obj.insert(
+            "workspaceRoot".to_owned(),
+            json!(project.root.as_deref().unwrap_or("")),
+        );
+    }
+
     let (_login, can_write, profile_id) =
         caller_viewer_summary(caller.as_ref().map(|Extension(c)| c)).await?;
     if view == "detail"
