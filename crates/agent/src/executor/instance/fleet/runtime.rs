@@ -565,7 +565,7 @@ pub(super) const PLANNER_MODULES: [&str; 3] = ["surfaces.py", "publishing.py", "
 /// [`PLANNER_MODULES`] are copied from `base`'s Git objects (`git show <commit>:<path>`, raw blobs) into a private
 /// `mktemp -d` folder. Python runs isolated (`-I`: no environment, user site, working directory or script folder on the
 /// path; `-B`: no bytecode) with only that folder added, so nothing of the checked-out branch is imported. `base` is a
-/// checked commit id.
+/// checked commit id. Only planners declaring the flag in that private copy receive it.
 pub(super) fn planner_command(base: &str) -> String {
     let modules = PLANNER_MODULES.join(" ");
     format!(
@@ -573,7 +573,12 @@ pub(super) fn planner_command(base: &str) -> String {
          && for f in {modules}; do if git cat-file -e {base}:tools/ci-plan/$f 2>/dev/null; then \
          git show {base}:tools/ci-plan/$f > \"$d/$f\" || ok=0; fi; done \
          && test \"$ok\" = 1 && python3 -I -B -c 'import runpy, sys; p = sys.argv[1]; sys.path.insert(0, p); \
-         sys.argv = [p + \"/plan.py\"] + sys.argv[2:]; runpy.run_path(sys.argv[0], run_name=\"__main__\")' \"$d\" {base}; \
+         sys.argv = [p + \"/plan.py\"] + sys.argv[2:]; \
+         import json, pathlib; flag = \"--releases-only\"; \
+         declaration = (\"RELEASES_ONLY_FLAG = \" + json.dumps(flag)).encode(); \
+         supported = declaration in pathlib.Path(sys.argv[0]).read_bytes().splitlines(); \
+         sys.argv += [flag] if supported else []; \
+         runpy.run_path(sys.argv[0], run_name=\"__main__\")' \"$d\" {base}; \
          rc=$?; rm -rf \"$d\"; exit $rc"
     )
 }
@@ -741,6 +746,33 @@ mod tests {
     use std::time::{Duration, Instant};
 
     const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    #[test]
+    fn only_a_planner_declaring_release_only_support_receives_the_flag() {
+        for (declaration, expected) in [
+            ("", format!("{COMMIT}\n")),
+            (
+                r#"RELEASES_ONLY_FLAG = "--releases-only""#,
+                format!("{COMMIT} --releases-only\n"),
+            ),
+        ] {
+            // Supply the trusted blob and no siblings. Run the actual isolated bootstrap.
+            let script = format!(
+                "git() {{ test \"$1\" = show && printf '%s\\n' '{declaration}' 'import sys' 'print(*sys.argv[1:])'; }}\n{}",
+                planner_command(COMMIT)
+            );
+            let output = std::process::Command::new("bash")
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+        }
+    }
 
     struct Builds {
         fail_gateway: bool,
