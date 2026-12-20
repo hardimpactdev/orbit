@@ -90,7 +90,8 @@ pub mod error_code {
     pub const ARCHIVE_INVALID: &str = "macos_app_install.archive_invalid";
     /// Deep `codesign`, Team ID, authority chain, helper signature, or `Info.plist` verification failed.
     pub const VERIFY_FAILED: &str = "macos_app_install.verify_failed";
-    /// Atomic swap into the target Applications folder or rollback restoration failed.
+    /// Atomic swap into the target Applications folder, rollback restoration, or managed service
+    /// restart handover failed.
     pub const SWAP_FAILED: &str = "macos_app_install.swap_failed";
     /// Persisting local install receipt state failed.
     pub const STATE_FAILED: &str = "macos_app_install.state_failed";
@@ -235,13 +236,15 @@ impl ApprovedMacApp {
 
     /// Whether `restart_if_running = true` is permitted for this app.
     ///
-    /// Always `false` for [`Self::Commander`], [`Self::Station`], and [`Self::Orbit`] so active
-    /// desktop sessions, running `conn-server`, and running menu-bar `OrbitApp` processes are
-    /// never force-killed during atomic `.app` swaps.
+    /// Allowed for [`Self::Station`] so a launchd-managed `conn-server` swaps onto the new bundle
+    /// before older rollback copies are pruned. Always `false` for [`Self::Commander`] and
+    /// [`Self::Orbit`] so active desktop sessions and menu-bar `OrbitApp` processes are never
+    /// force-killed during atomic `.app` swaps.
     #[must_use]
     pub const fn allows_restart_if_running(self) -> bool {
         match self {
-            Self::Commander | Self::Station | Self::Orbit => false,
+            Self::Station => true,
+            Self::Commander | Self::Orbit => false,
         }
     }
 
@@ -516,7 +519,8 @@ pub struct AppInstallOrder {
     pub expected_cef_runtime: Option<SignedCefRuntimeBinding>,
     /// Target Applications folder (`/Applications` or `~/Applications`).
     pub install_scope: MacAppInstallScope,
-    /// Whether to restart the app if currently running (must be `false` for `Commander`).
+    /// Whether to restart a managed service if currently running (permitted only for `Station`;
+    /// must be `false` for `Commander` and `Orbit`).
     #[serde(default)]
     pub restart_if_running: bool,
 }
@@ -653,7 +657,8 @@ pub struct AppInstallReceipt {
     /// Previously installed commit SHA recorded before this install, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_commit: Option<String>,
-    /// True when the app is currently running and requires a user relaunch to pick up the new binary.
+    /// True when the app is still running on a previous binary and requires a relaunch to pick up
+    /// the new bundle (`false` when not running or when a managed service was restarted cleanly).
     pub running_relaunch_needed: bool,
 }
 
@@ -1025,7 +1030,7 @@ mod tests {
         assert!(app.expected_helpers().is_empty());
         assert!(app.expected_helper_paths().is_empty());
         assert!(!app.allows_cef_runtime());
-        assert!(!app.allows_restart_if_running());
+        assert!(app.allows_restart_if_running());
     }
 
     #[test]
@@ -1082,7 +1087,7 @@ mod tests {
     }
 
     #[test]
-    fn valid_station_order_and_receipt_round_trip_and_reject_cef_or_restart() {
+    fn valid_station_order_and_receipt_round_trip_and_allow_restart_while_rejecting_cef() {
         let station_order = AppInstallOrder {
             app: ApprovedMacApp::Station,
             source_commit: SAMPLE_COMMIT.into(),
@@ -1128,10 +1133,12 @@ mod tests {
         wrong_bundle.expected_bundle_id = "com.nckrtl.conn".into();
         assert!(wrong_bundle.validate().is_err());
 
-        // Station must reject restart_if_running = true.
-        let mut bad_restart = station_order.clone();
-        bad_restart.restart_if_running = true;
-        assert!(bad_restart.validate().is_err());
+        // Station allows restart_if_running = true so launchd-managed services swap cleanly.
+        let mut with_restart = station_order.clone();
+        with_restart.restart_if_running = true;
+        with_restart
+            .validate()
+            .expect("Station must allow restart_if_running = true");
 
         // Valid Station receipt matches /Applications/Conn Server.app and rejects Commander path.
         let receipt = AppInstallReceipt {

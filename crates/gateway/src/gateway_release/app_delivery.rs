@@ -1196,7 +1196,7 @@ async fn reconcile_node(
         expected_team_id: app.team_id().to_owned(),
         expected_cef_runtime: meta.expected_cef_runtime.clone(),
         install_scope: MacAppInstallScope::Applications,
-        restart_if_running: false,
+        restart_if_running: app == ApprovedMacApp::Station,
     };
     if let Err(err) = order.validate() {
         drop(claim);
