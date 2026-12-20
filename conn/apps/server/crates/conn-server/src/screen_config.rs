@@ -8,7 +8,7 @@
 //! every `GET /api/screen/*`, and every second while a viewer watches, so a change needs no
 //! restart and `disable` closes live viewers.
 //!
-//! `conn-server screen install-agent [<ConnScreen.app>]` installs the helper's LaunchAgent for
+//! `conn-server screen install-agent [<Factory Portal.app>]` installs the helper's LaunchAgent for
 //! a guest image. It leaves `screen.json` alone: the screen view stays off until `enable`.
 
 use std::{
@@ -77,7 +77,7 @@ pub fn default_config_path(home: &Path) -> PathBuf {
     home.join(".conn").join("screen.json")
 }
 
-/// `<home>/.conn/run/screen.sock`, where `ConnScreen.app` listens.
+/// `<home>/.conn/run/screen.sock`, where `Factory Portal.app` listens.
 #[must_use]
 pub fn default_socket_path(home: &Path) -> PathBuf {
     home.join(".conn").join("run").join("screen.sock")
@@ -155,7 +155,7 @@ pub fn cli_main(args: &[String]) -> i32 {
 }
 
 const USAGE: &str =
-    "usage: conn-server screen <status|enable|disable|install-agent [<ConnScreen.app>]>";
+    "usage: conn-server screen <status|enable|disable|install-agent [<Factory Portal.app>]>";
 
 fn run_cli(args: &[String], paths: &ScreenPaths, supported: bool) -> Result<String, (i32, String)> {
     if let [word, rest @ ..] = args
@@ -163,11 +163,11 @@ fn run_cli(args: &[String], paths: &ScreenPaths, supported: bool) -> Result<Stri
         && rest.len() <= 1
     {
         if !supported {
-            return Err((1, "the screen helper needs macOS".into()));
+            return Err((1, "Factory Portal needs macOS".into()));
         }
         let app = match rest.first() {
             Some(app) => PathBuf::from(app),
-            None => bundled_helper().ok_or((1, "name the ConnScreen.app to install".into()))?,
+            None => bundled_helper().ok_or((1, "name the Factory Portal.app to install".into()))?,
         };
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -225,18 +225,18 @@ fn run_cli(args: &[String], paths: &ScreenPaths, supported: bool) -> Result<Stri
 /// The helper's launchd label and bundle ID.
 pub const AGENT_LABEL: &str = "com.nckrtl.conn-screen";
 
-/// `Conn Server.app/Contents/Helpers/ConnScreen.app`, beside this executable.
+/// `Conn Server.app/Contents/Helpers/Factory Portal.app`, beside this executable.
 fn bundled_helper() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let app = exe
         .parent()?
         .parent()?
         .join("Helpers")
-        .join("ConnScreen.app");
+        .join("Factory Portal.app");
     app.is_dir().then_some(app)
 }
 
-/// Fills the LaunchAgent template that ships in `ConnScreen.app/Contents/Resources`.
+/// Fills the LaunchAgent template that ships in `Factory Portal.app/Contents/Resources`.
 fn render_agent(template: &str, app: &Path, socket: &Path, log: &Path) -> Result<String, String> {
     let mut plist = template.to_owned();
     for (placeholder, path) in [
@@ -271,7 +271,7 @@ fn install_agent(
     let app = std::fs::canonicalize(app)
         .map_err(|error| format!("cannot find {}: {error}", app.display()))?;
     if !app.join("Contents/MacOS/ConnScreen").is_file() {
-        return Err(format!("{} is not a ConnScreen.app", app.display()));
+        return Err(format!("{} is not a Factory Portal.app", app.display()));
     }
     let template_path = app.join(format!("Contents/Resources/{AGENT_LABEL}.plist"));
     let template = std::fs::read_to_string(&template_path)
@@ -285,7 +285,7 @@ fn install_agent(
     let socket = config
         .socket_path
         .unwrap_or_else(|| default_socket_path(home));
-    let log = home.join("Library/Logs/ConnScreen.log");
+    let log = home.join("Library/Logs/factory-portal.log");
     let plist = render_agent(&template, &app, &socket, &log)?;
     let agent = home.join(format!("Library/LaunchAgents/{AGENT_LABEL}.plist"));
     let io_error = |path: &Path| {
@@ -299,20 +299,72 @@ fn install_agent(
     for dir in [log.parent(), agent.parent()].into_iter().flatten() {
         std::fs::create_dir_all(dir).map_err(io_error(dir))?;
     }
-    conn_support::fs::write_private(&agent, plist.as_bytes()).map_err(io_error(&agent))?;
     let uid = rustix::process::getuid().as_raw();
-    let agent_arg = agent.to_string_lossy();
     // A loaded older copy goes first; when none is loaded this fails, which is fine.
     let _ = launchctl(&["bootout", &format!("gui/{uid}/{AGENT_LABEL}")]);
+    if let Some(launch_agents_dir) = agent.parent() {
+        remove_legacy_conn_screen_agents(launch_agents_dir, uid, &launchctl);
+    }
+    conn_support::fs::write_private(&agent, plist.as_bytes()).map_err(io_error(&agent))?;
+    let agent_arg = agent.to_string_lossy();
     match launchctl(&["bootstrap", &format!("gui/{uid}"), &agent_arg]) {
         Ok(true) => Ok(format!(
-            "installed {} (socket {}); run `conn-server screen enable` to turn the screen view on",
+            "installed Factory Portal LaunchAgent {} (socket {}); run `conn-server screen enable` to turn the screen view on",
             agent.display(),
             socket.display()
         )),
         Ok(false) => Err(format!("launchctl bootstrap gui/{uid} {agent_arg} failed")),
         Err(error) => Err(format!("cannot run launchctl: {error}")),
     }
+}
+
+/// Removes any leftover LaunchAgent plist that still points at `ConnScreen.app`, booting out its
+/// job first if its label differs from [`AGENT_LABEL`].
+fn remove_legacy_conn_screen_agents(
+    launch_agents_dir: &Path,
+    uid: u32,
+    launchctl: &impl Fn(&[&str]) -> io::Result<bool>,
+) {
+    let Ok(entries) = std::fs::read_dir(launch_agents_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("plist") {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let Ok(contents) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if !contents.contains("ConnScreen.app/Contents/MacOS/ConnScreen") {
+            continue;
+        }
+        if let Some(label) = extract_plist_label(&contents)
+            && label != AGENT_LABEL
+        {
+            let _ = launchctl(&["bootout", &format!("gui/{uid}/{label}")]);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Reads the `<string>` value of `<key>Label</key>` from an XML plist when it is a safe launchd
+/// label.
+fn extract_plist_label(plist: &str) -> Option<&str> {
+    let after_key = plist.split_once("<key>Label</key>")?.1;
+    let after_open = after_key.split_once("<string>")?.1;
+    let label = after_open.split_once("</string>")?.0.trim();
+    let valid = !label.is_empty()
+        && label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'));
+    valid.then_some(label)
 }
 
 /// Makes the socket's folder private, since the helper refuses one that others may enter.
@@ -496,7 +548,7 @@ mod tests {
     fn install_agent_fills_the_template_and_bootstraps_it() {
         let dir = Scratch::new();
         let home = dir.path().join("home");
-        let app = dir.path().join("A & B").join("ConnScreen.app");
+        let app = dir.path().join("A & B").join("Factory Portal.app");
         std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
         std::fs::create_dir_all(app.join("Contents/Resources")).unwrap();
         std::fs::write(app.join("Contents/MacOS/ConnScreen"), b"").unwrap();
@@ -516,8 +568,8 @@ mod tests {
         })
         .unwrap();
         assert!(
-            text.contains("screen enable"),
-            "says it is still off: {text}"
+            text.contains("Factory Portal") && text.contains("screen enable"),
+            "names Factory Portal and says it is still off: {text}"
         );
         let plist =
             std::fs::read_to_string(home.join(format!("Library/LaunchAgents/{AGENT_LABEL}.plist")))
@@ -534,7 +586,7 @@ mod tests {
         let socket = home.join(".conn/run/screen.sock");
         assert!(plist.contains(&format!("<string>{}</string>", socket.display())));
         assert!(
-            plist.contains("Library/Logs/ConnScreen.log"),
+            plist.contains("Library/Logs/factory-portal.log"),
             "logs: {plist}"
         );
         #[cfg(unix)]
@@ -559,11 +611,93 @@ mod tests {
         );
         assert!(
             install_agent(&paths, &home, dir.path(), |_| Ok(true)).is_err(),
-            "a folder that is not ConnScreen.app is refused"
+            "a folder that is not Factory Portal.app is refused"
         );
         assert!(
             render_agent("<string>__NEW__</string>", &app, &socket, &socket).is_err(),
             "an unknown placeholder is refused"
+        );
+    }
+
+    #[test]
+    fn install_agent_removes_leftover_conn_screen_launch_agents() {
+        let dir = Scratch::new();
+        let home = dir.path().join("home");
+        let agents_dir = home.join("Library/LaunchAgents");
+        std::fs::create_dir_all(&agents_dir).unwrap();
+
+        let legacy_same = agents_dir.join(format!("{AGENT_LABEL}.plist"));
+        std::fs::write(
+            &legacy_same,
+            "<plist><dict><key>Label</key><string>com.nckrtl.conn-screen</string>\
+             <key>ProgramArguments</key><array><string>/opt/conn-screen/ConnScreen.app/Contents/MacOS/ConnScreen</string></array>\
+             </dict></plist>",
+        )
+        .unwrap();
+        let legacy_extra = agents_dir.join("com.nckrtl.legacy-screen.plist");
+        std::fs::write(
+            &legacy_extra,
+            "<plist><dict><key>Label</key><string>com.nckrtl.legacy-screen</string>\
+             <key>ProgramArguments</key><array><string>/opt/conn-screen/ConnScreen.app/Contents/MacOS/ConnScreen</string></array>\
+             </dict></plist>",
+        )
+        .unwrap();
+        let unrelated = agents_dir.join("com.nckrtl.conn-server.plist");
+        std::fs::write(
+            &unrelated,
+            "<plist><dict><key>Label</key><string>com.nckrtl.conn-server</string></dict></plist>",
+        )
+        .unwrap();
+
+        let app = dir.path().join("Factory Portal.app");
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        std::fs::create_dir_all(app.join("Contents/Resources")).unwrap();
+        std::fs::write(app.join("Contents/MacOS/ConnScreen"), b"").unwrap();
+        std::fs::write(
+            app.join(format!("Contents/Resources/{AGENT_LABEL}.plist")),
+            include_str!("../../../macos/ConnScreen/Resources/com.nckrtl.conn-screen.plist"),
+        )
+        .unwrap();
+        let paths = ScreenPaths {
+            config: Some(home.join(".conn/screen.json")),
+            default_socket: None,
+        };
+        let calls = std::sync::Mutex::new(Vec::new());
+        install_agent(&paths, &home, &app, |args| {
+            calls.lock().unwrap().push(args.join(" "));
+            Ok(true)
+        })
+        .unwrap();
+
+        let installed = std::fs::read_to_string(&legacy_same).unwrap();
+        assert!(
+            installed.contains("Factory Portal.app/Contents/MacOS/ConnScreen"),
+            "replaced with Factory Portal.app: {installed}"
+        );
+        assert!(
+            !legacy_extra.exists(),
+            "leftover ConnScreen.app plist was removed"
+        );
+        assert!(unrelated.exists(), "unrelated LaunchAgent is kept");
+        let calls = calls.into_inner().unwrap();
+        assert!(
+            calls
+                .iter()
+                .any(|call| call.ends_with("/com.nckrtl.conn-screen")
+                    && call.starts_with("bootout ")),
+            "booted out main label: {calls:?}"
+        );
+        assert!(
+            calls.iter().any(|call| {
+                call.ends_with("/com.nckrtl.legacy-screen") && call.starts_with("bootout ")
+            }),
+            "booted out leftover legacy label: {calls:?}"
+        );
+        assert!(
+            calls
+                .last()
+                .is_some_and(|call| call.starts_with("bootstrap gui/")),
+            "bootstrapped new plist last: {calls:?}"
         );
     }
 

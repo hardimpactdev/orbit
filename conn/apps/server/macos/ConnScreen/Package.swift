@@ -1,7 +1,7 @@
 // swift-tools-version: 6.0
 import PackageDescription
 
-// ConnScreen (Agent Station Screen): the macOS screen helper of Agent Station. See README.md.
+// Factory Portal (executable `ConnScreen`): the macOS screen helper of Factory. See README.md.
 //
 // Language mode: Swift 5. The code keeps its mutable state on serial dispatch queues
 // (`@unchecked Sendable` classes), which Swift 6 strict concurrency cannot prove, and the

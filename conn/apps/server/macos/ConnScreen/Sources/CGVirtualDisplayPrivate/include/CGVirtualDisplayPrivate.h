@@ -1,6 +1,6 @@
 // CoreGraphics' virtual display classes. They are private: macOS ships them in
 // CoreGraphics.framework (its SDK stub exports the four classes) but declares them in no public
-// header. Only the members ConnScreen uses are declared here.
+// header. Only the members Factory Portal uses are declared here.
 //
 // A virtual display is a real display to the window server: it has a CGDirectDisplayID, a mode,
 // a place in the arrangement, and ScreenCaptureKit lists it. It lives as long as its

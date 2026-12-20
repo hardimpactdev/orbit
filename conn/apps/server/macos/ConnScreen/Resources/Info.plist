@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>Agent Station Screen</string>
+	<string>Factory Portal</string>
 	<key>CFBundleExecutable</key>
 	<string>ConnScreen</string>
 	<key>CFBundleIdentifier</key>
@@ -13,7 +13,7 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>Agent Station Screen</string>
+	<string>Factory Portal</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -25,8 +25,8 @@
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>
-	<string>Part of Agent Station.</string>
+	<string>Part of Factory.</string>
 	<key>NSScreenCaptureUsageDescription</key>
-	<string>Agent Station Screen streams this Mac's screen to Commander.</string>
+	<string>Factory Portal streams this Mac's screen to Commander.</string>
 </dict>
 </plist>

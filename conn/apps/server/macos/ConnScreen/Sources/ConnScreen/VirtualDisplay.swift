@@ -195,7 +195,7 @@ final class VirtualDisplayController: @unchecked Sendable {
     private func makeDisplay() -> CGVirtualDisplay? {
         let descriptor = CGVirtualDisplayDescriptor()
         descriptor.queue = queue
-        descriptor.name = "Agent Station Screen"
+        descriptor.name = "Factory Portal"
         descriptor.maxPixelsWide = Self.maxPixelsWide
         descriptor.maxPixelsHigh = Self.maxPixelsHigh
         // About 110 points per inch, like a Retina laptop panel.

@@ -389,7 +389,7 @@ impl VmHello {
         }
         (!missing.is_empty()).then(|| {
             format!(
-                "Grant Agent Station Screen {} in the VM's System Settings › Privacy & Security.",
+                "Grant Factory Portal {} in the VM's System Settings › Privacy & Security.",
                 missing.join(" and ")
             )
         })
@@ -1326,8 +1326,10 @@ mod tests {
         assert!(
             hello
                 .missing_grants()
-                .is_some_and(|m| m.contains("Accessibility") && !m.contains("Recording")),
-            "names only the missing grant"
+                .is_some_and(|m| m.contains("Factory Portal")
+                    && m.contains("Accessibility")
+                    && !m.contains("Recording")),
+            "names Factory Portal and only the missing grant"
         );
     }
 

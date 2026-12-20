@@ -5,7 +5,7 @@
 #   ├── Info.plist          com.nckrtl.conn-server, LSUIElement (no Dock icon)
 #   ├── MacOS/conn-server
 #   ├── Resources/          AppIcon.icns (Conn's macOS icon), sdk-host/
-#   └── Helpers/ConnScreen.app   only with --with-screen: the screen view's capture helper
+#   └── Helpers/Factory Portal.app  only with --with-screen: Factory Portal (the screen capture helper)
 #
 # Why: macOS privacy grants (Screen Recording, Files and Folders, ...) for a bare executable
 # are keyed by its path, so each new install path asks again and shows no icon. The bundle
@@ -19,7 +19,7 @@
 #   --commit  the git commit the binary was built from, kept in ConnServerCommit
 #   --unsigned  assemble the complete bundle without signing it. The release workflow builds this
 #             on a GitHub-hosted Mac; the separate signer (tools/release/sign-macos.sh) signs it.
-#   --with-screen  build macos/ConnScreen with swift and embed it as Contents/Helpers/ConnScreen.app
+#   --with-screen  build macos/ConnScreen with swift and embed it as Contents/Helpers/Factory Portal.app
 #             (com.nckrtl.conn-screen), signed before the outer bundle. Signed local builds only: the
 #             release signer's Station policy (macos.app_sign) admits no nested bundle yet.
 #   CONN_SIGN_IDENTITY  codesign identity (default: the Developer ID Application identity)
@@ -29,6 +29,7 @@ set -euo pipefail
 BUNDLE_ID="com.nckrtl.conn-server"
 NAME="Conn Server"
 SCREEN_BUNDLE_ID="com.nckrtl.conn-screen"
+SCREEN_NAME="Factory Portal"
 IDENTITY="${CONN_SIGN_IDENTITY:-Developer ID Application: Nick Retel (9SVJ4SYB9B)}"
 here="$(cd "$(dirname "$0")/.." && pwd)"
 # The Mac and iPhone apps share one icon (apps/gpui/scripts/make-icon.sh renders it).
@@ -55,7 +56,7 @@ done
 [[ -f "$icon_icns" ]] || fail "no icon at $icon_icns"
 if ((with_screen)); then
   ((unsigned)) && fail "--with-screen needs a signed build: the release signer admits no nested bundle yet"
-  [[ -f "$screen_pkg/Package.swift" ]] || fail "no ConnScreen package at $screen_pkg"
+  [[ -f "$screen_pkg/Package.swift" ]] || fail "no Factory Portal package at $screen_pkg"
   command -v swift >/dev/null || fail "--with-screen needs swift (Xcode or the Command Line Tools)"
 fi
 
@@ -102,12 +103,12 @@ cp "$icon_icns" "$app/Contents/Resources/AppIcon.icns"
 
 # The screen helper: its own bundle, so macOS keys its Screen Recording and Accessibility grants
 # to com.nckrtl.conn-screen. Built outside the source tree, in the work folder.
-helper="$app/Contents/Helpers/ConnScreen.app"
+helper="$app/Contents/Helpers/$SCREEN_NAME.app"
 if ((with_screen)); then
   screen_build=(swift build -c release --arch arm64 --package-path "$screen_pkg" --scratch-path "$work/screen-build")
-  "${screen_build[@]}" >&2 || fail "swift build of ConnScreen failed"
+  "${screen_build[@]}" >&2 || fail "swift build of Factory Portal failed"
   screen_bin="$("${screen_build[@]}" --show-bin-path)/ConnScreen"
-  [[ -x "$screen_bin" ]] || fail "swift build made no ConnScreen at $screen_bin"
+  [[ -x "$screen_bin" ]] || fail "swift build made no ConnScreen binary at $screen_bin"
   mkdir -p "$helper/Contents/MacOS" "$helper/Contents/Resources"
   ditto "$screen_bin" "$helper/Contents/MacOS/ConnScreen"
   sed -e "s|__VERSION__|$version|g" -e "s|__BUILD__|$build|g" \

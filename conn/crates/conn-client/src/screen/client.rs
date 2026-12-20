@@ -141,7 +141,7 @@ pub enum ScreenClientError {
     Forbidden,
     #[error("the server refused this session's credentials")]
     Unauthorized,
-    #[error("the Mac's screen helper is not running")]
+    #[error("Factory Portal is not running on this Mac")]
     HelperUnavailable,
     #[error("too many viewers are watching this screen")]
     Busy,

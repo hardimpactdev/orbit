@@ -3,10 +3,10 @@ import Darwin
 import Foundation
 
 let usage = """
-Usage: ConnScreen [--socket <path>] | --request-permissions | --self-test | --help
+Usage: Factory Portal [--socket <path>] | --request-permissions | --self-test | --help
 
 Serves the Mac's display as H.264 (its own, or a virtual one sized to the viewer) and injects
-input for Agent Station, over a Unix socket.
+input for Factory, over a Unix socket.
 
   --socket <path>         The socket to bind when launchd did not pass one
                           (default: ~/.conn/run/screen.sock).

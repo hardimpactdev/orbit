@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  LaunchAgent template for ConnScreen. `conn-server screen install-agent` replaces the APP_PATH
-  (the ConnScreen.app bundle), SOCKET_PATH (usually ~/.conn/run/screen.sock, expanded) and
-  LOG_PATH (~/Library/Logs/ConnScreen.log) placeholders, creates the socket's folder with mode
+  LaunchAgent template for Factory Portal. `conn-server screen install-agent` replaces the APP_PATH
+  (the Factory Portal.app bundle), SOCKET_PATH (usually ~/.conn/run/screen.sock, expanded) and
+  LOG_PATH (~/Library/Logs/factory-portal.log) placeholders, creates the socket's folder with mode
   0700, and loads it with `launchctl bootstrap gui/<uid>`. launchd passes the
   helper the listening socket. On macOS 27 it starts the helper once at load. There is no
   KeepAlive: after the helper exits, the next connection starts it again.

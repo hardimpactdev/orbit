@@ -36,7 +36,7 @@ enum Permissions {
         print("post_events: \(events)")
         print("accessibility: \(accessibility)")
         if !(screen && events && accessibility) {
-            print("Grant the missing permissions in System Settings > Privacy & Security, then restart Agent Station Screen.")
+            print("Grant the missing permissions in System Settings > Privacy & Security, then restart Factory Portal.")
         }
     }
 }
