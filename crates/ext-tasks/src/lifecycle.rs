@@ -830,7 +830,16 @@ async fn attempt(
         Some(attempt) => Owner::Claimed(attempt),
         None => Owner::Unclaimed,
     };
-    match Box::pin(provision(host, id, start, trigger, &mut admitted, &mut owner)).await {
+    match Box::pin(provision(
+        host,
+        id,
+        start,
+        trigger,
+        &mut admitted,
+        &mut owner,
+    ))
+    .await
+    {
         Ok(Provisioned::Instance(instance, attempt)) => {
             admitted.signal();
             if let Err(error) = workflow::start(host, id, evidence.as_deref(), &attempt).await {
