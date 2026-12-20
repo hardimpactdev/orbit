@@ -293,20 +293,66 @@ pub fn testing_with(change: fn(&mut AppState)) -> Application {
     with_routes(builder(change), |_| {}).create()
 }
 
-pub fn builder(
-    change: impl Fn(&mut AppState) + Clone + Send + Sync + 'static,
-) -> ApplicationBuilder {
+fn test_app(database: ConnectionConfig) -> ApplicationBuilder {
     let env = Env::from_iter([
         ("APP_ENV", "testing".to_owned()),
         ("APP_KEY", Encrypter::generate_key(Cipher::Aes256Cbc)),
     ]);
-    crate::app::configure(
-        "127.0.0.1:8080",
-        env,
-        ConnectionConfig::new("sqlite::memory:"),
-    )
-    .refresh_database()
+    crate::app::configure("127.0.0.1:8080", env, database)
+}
+
+fn private_dir() -> tempfile::Builder<'static, 'static> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut builder = tempfile::Builder::new();
+    builder.permissions(std::fs::Permissions::from_mode(0o700));
+    builder
+}
+
+fn migrated_database() -> Vec<u8> {
+    let dir = private_dir().tempdir().expect("create template directory");
+    let path = dir.path().join("template.db");
+    let app = test_app(ConnectionConfig::new("sqlite::memory:").max_connections(1)).create();
+    laravel::testing::__run(app.scope(async || {
+        laravel::db::migrate()
+            .await
+            .expect("run Gateway migrations");
+        db::sql("VACUUM INTO ?1")
+            .expect("open Gateway database")
+            .bind(path.to_str().expect("UTF-8 template path"))
+            .statement()
+            .await
+            .expect("snapshot Gateway database");
+    }));
+    std::fs::read(path).expect("read Gateway template")
+}
+
+pub fn builder(
+    change: impl Fn(&mut AppState) + Clone + Send + Sync + 'static,
+) -> ApplicationBuilder {
+    // A router can retain the application beyond the test. The test thread owns the final cleanup.
+    thread_local! {
+        static ROOT: tempfile::TempDir = private_dir().tempdir().expect("create test root");
+    }
+    static TEMPLATE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    let template = TEMPLATE.get_or_init(|| {
+        // The builder may already be inside Tokio. Run migrations on a separate runtime.
+        std::thread::spawn(migrated_database)
+            .join()
+            .expect("build Gateway template")
+    });
+    let dir = ROOT.with(|root| {
+        private_dir()
+            .tempdir_in(root)
+            .expect("create test directory")
+    });
+    let path = dir.path().join("gateway.db");
+    std::fs::write(&path, template).expect("copy Gateway template");
+    test_app(crate::app::sqlite(
+        path.to_str().expect("UTF-8 test database path"),
+    ))
     .with_services(move |services| {
+        services.instance(dir);
         let change = change.clone();
         services.singleton(move |_| {
             let change = change.clone();
