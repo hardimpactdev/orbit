@@ -545,68 +545,6 @@ impl ApprovedHelper {
         }
     }
 
-    /// Bundle-relative target path passed to `/usr/bin/codesign` when signing and verifying this
-    /// helper (the nested `.app` root for bundle helpers, or the executable path for flat helpers).
-    #[must_use]
-    pub const fn signing_target_path(self) -> &'static str {
-        match self.nested_bundle_path() {
-            Some(bundle) => bundle,
-            None => self.relative_path(),
-        }
-    }
-
-    /// Bundle-relative `_CodeSignature` directory created when signing a nested `.app` helper.
-    #[must_use]
-    pub const fn code_signature_dir(self) -> Option<&'static str> {
-        match self {
-            Self::ConnBrowserPanel
-            | Self::ConnDatabaseHelper
-            | Self::ConnCefHelper
-            | Self::ConnCefRenderer => None,
-            Self::FactoryPortal => {
-                Some("Contents/Helpers/Factory Portal.app/Contents/_CodeSignature")
-            }
-        }
-    }
-
-    /// Bundle-relative `Info.plist` path for a nested `.app` helper.
-    #[must_use]
-    pub const fn nested_info_plist_path(self) -> Option<&'static str> {
-        match self {
-            Self::ConnBrowserPanel
-            | Self::ConnDatabaseHelper
-            | Self::ConnCefHelper
-            | Self::ConnCefRenderer => None,
-            Self::FactoryPortal => Some("Contents/Helpers/Factory Portal.app/Contents/Info.plist"),
-        }
-    }
-
-    /// Expected `CFBundleExecutable` value inside a nested `.app` helper's `Info.plist`.
-    #[must_use]
-    pub const fn nested_executable_name(self) -> Option<&'static str> {
-        match self {
-            Self::ConnBrowserPanel
-            | Self::ConnDatabaseHelper
-            | Self::ConnCefHelper
-            | Self::ConnCefRenderer => None,
-            Self::FactoryPortal => Some("ConnScreen"),
-        }
-    }
-
-    /// Required non-empty resource files inside a nested `.app` helper bundle.
-    #[must_use]
-    pub const fn nested_required_resources(self) -> &'static [&'static str] {
-        match self {
-            Self::ConnBrowserPanel
-            | Self::ConnDatabaseHelper
-            | Self::ConnCefHelper
-            | Self::ConnCefRenderer => &[],
-            Self::FactoryPortal => &[
-                "Contents/Helpers/Factory Portal.app/Contents/Resources/com.nckrtl.conn-screen.plist",
-            ],
-        }
-    }
-
     /// Exact code-signing identifier embedded when signing this helper.
     #[must_use]
     pub const fn identifier(self) -> &'static str {
@@ -1291,8 +1229,20 @@ impl AppSignReceipt {
                 return Err(format!("receipt lists duplicate signed helper {helper:?}"));
             }
         }
-        let want_helpers: BTreeSet<ApprovedHelper> =
-            order.bundle.required_helpers().iter().copied().collect();
+        let permitted: BTreeSet<ApprovedHelper> =
+            order.bundle.permitted_helpers().iter().copied().collect();
+        let mut want_helpers = BTreeSet::new();
+        for &helper in &order.helpers {
+            if !permitted.contains(&helper) {
+                return Err(format!(
+                    "order lists disallowed helper {helper:?} for bundle {:?}",
+                    order.bundle
+                ));
+            }
+            if !want_helpers.insert(helper) {
+                return Err(format!("order lists duplicate helper {helper:?}"));
+            }
+        }
         if got_helpers != want_helpers {
             return Err(format!(
                 "receipt signed_helpers {got_helpers:?} do not match approved helpers {want_helpers:?}"

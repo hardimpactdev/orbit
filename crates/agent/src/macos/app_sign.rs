@@ -2837,7 +2837,6 @@ fn validate_bundle_policy(
     source_commit: &str,
     signed_cef_runtime: Option<&SignedCefRuntimeBinding>,
     info_plist_xml: &str,
-    helper_plists: &BTreeMap<ApprovedHelper, String>,
     bundle_root: &str,
     allow_code_signature: bool,
 ) -> Result<(), ActionError> {
@@ -3033,7 +3032,9 @@ fn validate_bundle_policy(
 
         match &entry.kind {
             EntryKind::Dir => {
-                if is_disallowed_nested_bundle_dir_for(rel, &allowed_nested_bundles) {
+                if !allowed_nested_bundles.contains(rel.as_str())
+                    && is_disallowed_nested_bundle_dir(rel)
+                {
                     return Err(ActionError::coded(
                         error_code::POLICY_VIOLATION,
                         format!(
@@ -3095,65 +3096,6 @@ fn validate_bundle_policy(
         }
     }
 
-    for &helper in helpers {
-        let Some(nested_plist_path) = helper.nested_info_plist_path() else {
-            continue;
-        };
-        if !matches!(
-            inventory.get(nested_plist_path),
-            Some(TreeEntry {
-                kind: EntryKind::File { size, .. },
-                ..
-            }) if *size > 0
-        ) {
-            return Err(ActionError::coded(
-                error_code::POLICY_VIOLATION,
-                format!("{nested_plist_path}: required nested helper Info.plist is missing"),
-            ));
-        }
-        let Some(nested_xml) = helper_plists.get(&helper) else {
-            return Err(ActionError::coded(
-                error_code::POLICY_VIOLATION,
-                format!("{nested_plist_path}: nested helper Info.plist was not loaded"),
-            ));
-        };
-        let nested_plist = parse_top_level_plist_values(nested_xml)?;
-        let check_nested = |key: &str, want: &str| -> Result<(), ActionError> {
-            match nested_plist.strings.get(key).map(String::as_str) {
-                Some(actual) if actual == want => Ok(()),
-                Some(_) => Err(ActionError::coded(
-                    error_code::POLICY_VIOLATION,
-                    format!("{nested_plist_path} {key} does not match expected policy value"),
-                )),
-                None => Err(ActionError::coded(
-                    error_code::POLICY_VIOLATION,
-                    format!("{nested_plist_path} is missing required key {key}"),
-                )),
-            }
-        };
-        check_nested("CFBundleIdentifier", helper.identifier())?;
-        if let Some(exec_name) = helper.nested_executable_name() {
-            check_nested("CFBundleExecutable", exec_name)?;
-        }
-        check_nested("CFBundlePackageType", "APPL")?;
-        check_nested("CFBundleShortVersionString", release_version)?;
-
-        for &res_rel in helper.nested_required_resources() {
-            match inventory.get(res_rel) {
-                Some(TreeEntry {
-                    kind: EntryKind::File { size, .. },
-                    ..
-                }) if *size > 0 => {}
-                _ => {
-                    return Err(ActionError::coded(
-                        error_code::POLICY_VIOLATION,
-                        format!("{res_rel}: required nested helper resource is missing or empty"),
-                    ));
-                }
-            }
-        }
-    }
-
     let required_icon = bundle.icon_relative_path();
     match inventory.get(required_icon) {
         Some(TreeEntry {
@@ -3204,13 +3146,6 @@ fn validate_bundle_policy(
     }
 
     Ok(())
-}
-
-fn is_disallowed_nested_bundle_dir_for(rel: &str, allowed_bundles: &BTreeSet<&str>) -> bool {
-    if allowed_bundles.contains(rel) {
-        return false;
-    }
-    is_disallowed_nested_bundle_dir(rel)
 }
 
 /// Rejects nested code bundle directories (`.app`, `.xpc`, `.framework`, `.appex`, `.plugin`,
@@ -3308,10 +3243,10 @@ fn verify_signed_tree_diff(
         }
     }
 
-    let mut allowed_sig_dirs: Vec<&str> = vec!["Contents/_CodeSignature"];
+    let mut allowed_sig_dirs: Vec<String> = vec!["Contents/_CodeSignature".to_owned()];
     for helper in helpers {
-        if let Some(dir) = helper.code_signature_dir() {
-            allowed_sig_dirs.push(dir);
+        if let Some(nested) = helper.nested_bundle_path() {
+            allowed_sig_dirs.push(format!("{nested}/Contents/_CodeSignature"));
         }
     }
 
@@ -3322,7 +3257,7 @@ fn verify_signed_tree_diff(
         let under_sig_dir = allowed_sig_dirs.iter().any(|dir| {
             rel == dir
                 || rel
-                    .strip_prefix(dir)
+                    .strip_prefix(dir.as_str())
                     .is_some_and(|rest| rest.starts_with('/'))
         });
         if !under_sig_dir {
@@ -3333,7 +3268,7 @@ fn verify_signed_tree_diff(
         }
     }
 
-    for sig_dir in allowed_sig_dirs {
+    for sig_dir in &allowed_sig_dirs {
         let code_resources = format!("{sig_dir}/CodeResources");
         match signed.get(&code_resources) {
             Some(TreeEntry {
@@ -4755,6 +4690,95 @@ fn run_with_controls_inner(
     }
 }
 
+fn nested_helper_plist_targets(
+    helpers: &[ApprovedHelper],
+    prefix: &str,
+) -> Vec<(ApprovedHelper, String, String)> {
+    helpers
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &helper)| {
+            helper.nested_bundle_path().map(|nested| {
+                (
+                    helper,
+                    format!("{nested}/Contents/Info.plist"),
+                    format!("{prefix}-helper-plist-{idx}"),
+                )
+            })
+        })
+        .collect()
+}
+
+fn load_and_validate_nested_helper_plists(
+    scratch: &SigningScratch,
+    tools: &ToolContext<'_>,
+    inventory: &BTreeMap<String, TreeEntry>,
+    targets: &[(ApprovedHelper, String, String)],
+    release_version: &str,
+    err_code: &'static str,
+) -> Result<(), ActionError> {
+    for (helper, plist_rel, in_name) in targets {
+        let Some(nested) = helper.nested_bundle_path() else {
+            continue;
+        };
+        if !matches!(
+            inventory.get(plist_rel.as_str()),
+            Some(TreeEntry {
+                kind: EntryKind::File { size, .. },
+                ..
+            }) if *size > 0
+        ) {
+            return Err(ActionError::coded(
+                err_code,
+                format!("{plist_rel}: required nested helper Info.plist is missing"),
+            ));
+        }
+        let path = scratch.in_file_path(in_name);
+        let path_s = path_str(&path, err_code)?;
+        let out = tools.run(
+            PLUTIL_PATH,
+            &["-convert", "xml1", "-o", "-", path_s],
+            QUICK_TOOL_TIMEOUT,
+            err_code,
+            "plutil convert helper Info.plist",
+        )?;
+        let parsed =
+            parse_top_level_plist_values(&out.stdout).map_err(|err| err.with_code(err_code))?;
+        let exec_name = helper
+            .relative_path()
+            .rsplit('/')
+            .next()
+            .unwrap_or_default();
+        for (key, want) in [
+            ("CFBundleIdentifier", helper.identifier()),
+            ("CFBundleExecutable", exec_name),
+            ("CFBundlePackageType", "APPL"),
+            ("CFBundleShortVersionString", release_version),
+        ] {
+            if parsed.strings.get(key).map(String::as_str) != Some(want) {
+                return Err(ActionError::coded(
+                    err_code,
+                    format!("{plist_rel} {key} does not match expected policy value"),
+                ));
+            }
+        }
+        let launchd_plist = format!("{nested}/Contents/Resources/{}.plist", helper.identifier());
+        if !matches!(
+            inventory.get(launchd_plist.as_str()),
+            Some(TreeEntry {
+                kind: EntryKind::File { size, .. },
+                ..
+            }) if *size > 0
+        ) {
+            return Err(ActionError::coded(
+                err_code,
+                format!("{launchd_plist}: required nested helper resource is missing or empty"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn run_app_sign_body(
     order: AppSignOrder,
     objects: &dyn ObjectChannel,
@@ -4804,15 +4828,7 @@ fn run_app_sign_body(
     let baseline_exe_names: Vec<String> = (0..allowed_executables.len())
         .map(|idx| format!("baseline-exe-{idx}"))
         .collect();
-    let nested_helper_plists: Vec<(ApprovedHelper, &'static str, String)> = sorted_helpers
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, &helper)| {
-            helper
-                .nested_info_plist_path()
-                .map(|rel| (helper, rel, format!("baseline-helper-plist-{idx}")))
-        })
-        .collect();
+    let nested_helper_plists = nested_helper_plist_targets(&sorted_helpers, "baseline");
     let mut baseline_captures: Vec<ZipCaptureTarget<'_>> =
         Vec::with_capacity(1 + allowed_executables.len() + nested_helper_plists.len());
     baseline_captures.push(ZipCaptureTarget {
@@ -4827,7 +4843,7 @@ fn run_app_sign_body(
     }
     for (_, rel, in_name) in &nested_helper_plists {
         baseline_captures.push(ZipCaptureTarget {
-            bundle_rel: rel,
+            bundle_rel: rel.as_str(),
             in_file_name: in_name.as_str(),
         });
     }
@@ -4854,31 +4870,6 @@ fn run_app_sign_body(
         error_code::POLICY_VIOLATION,
         "plutil convert Info.plist",
     )?;
-    let mut baseline_helper_plists = BTreeMap::new();
-    for &(helper, rel, ref in_name) in &nested_helper_plists {
-        if !matches!(
-            baseline.get(rel),
-            Some(TreeEntry {
-                kind: EntryKind::File { .. },
-                ..
-            })
-        ) {
-            return Err(ActionError::coded(
-                error_code::POLICY_VIOLATION,
-                format!("{rel} is missing from bundle"),
-            ));
-        }
-        let path = scratch.in_file_path(in_name);
-        let path_s = path_str(&path, error_code::POLICY_VIOLATION)?;
-        let out = tools.run(
-            PLUTIL_PATH,
-            &["-convert", "xml1", "-o", "-", path_s],
-            QUICK_TOOL_TIMEOUT,
-            error_code::POLICY_VIOLATION,
-            "plutil convert helper Info.plist",
-        )?;
-        baseline_helper_plists.insert(helper, out.stdout);
-    }
     validate_bundle_policy(
         &baseline,
         order.bundle,
@@ -4887,9 +4878,16 @@ fn run_app_sign_body(
         &order.source_commit,
         order.signed_cef_runtime.as_ref(),
         &plist_out.stdout,
-        &baseline_helper_plists,
         bundle_name,
         false,
+    )?;
+    load_and_validate_nested_helper_plists(
+        scratch,
+        &tools,
+        &baseline,
+        &nested_helper_plists,
+        &order.release_version,
+        error_code::POLICY_VIOLATION,
     )?;
 
     // 5. Create mutable subdirectories strictly as primary_user and extract immutable input ZIP.
@@ -4933,7 +4931,11 @@ fn run_app_sign_body(
     check_not_fenced(controls)?;
     let app_dir = scratch.work_dir.join(bundle_name);
     for (idx, &helper) in sorted_helpers.iter().enumerate() {
-        let helper_path = app_dir.join(helper.signing_target_path());
+        let helper_path = app_dir.join(
+            helper
+                .nested_bundle_path()
+                .unwrap_or_else(|| helper.relative_path()),
+        );
         let helper_str = path_str(&helper_path, error_code::SIGN_FAILED)?;
         let req_arg = format!("=designated => {}", helper.designated_requirement());
         let ent_path =
@@ -5041,15 +5043,7 @@ fn run_app_sign_body(
     let signed_exe_names: Vec<String> = (0..allowed_executables.len())
         .map(|idx| format!("signed-exe-{idx}"))
         .collect();
-    let signed_nested_helper_plists: Vec<(ApprovedHelper, &'static str, String)> = sorted_helpers
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, &helper)| {
-            helper
-                .nested_info_plist_path()
-                .map(|rel| (helper, rel, format!("signed-helper-plist-{idx}")))
-        })
-        .collect();
+    let signed_nested_helper_plists = nested_helper_plist_targets(&sorted_helpers, "signed");
     let mut signed_captures: Vec<ZipCaptureTarget<'_>> =
         Vec::with_capacity(1 + allowed_executables.len() + signed_nested_helper_plists.len());
     signed_captures.push(ZipCaptureTarget {
@@ -5064,7 +5058,7 @@ fn run_app_sign_body(
     }
     for (_, rel, in_name) in &signed_nested_helper_plists {
         signed_captures.push(ZipCaptureTarget {
-            bundle_rel: rel,
+            bundle_rel: rel.as_str(),
             in_file_name: in_name.as_str(),
         });
     }
@@ -5091,31 +5085,6 @@ fn run_app_sign_body(
         error_code::VERIFY_FAILED,
         "plutil convert signed Info.plist",
     )?;
-    let mut signed_helper_plists = BTreeMap::new();
-    for &(helper, rel, ref in_name) in &signed_nested_helper_plists {
-        if !matches!(
-            verified_tree.get(rel),
-            Some(TreeEntry {
-                kind: EntryKind::File { .. },
-                ..
-            })
-        ) {
-            return Err(ActionError::coded(
-                error_code::VERIFY_FAILED,
-                format!("{rel} is missing from signed bundle"),
-            ));
-        }
-        let path = scratch.in_file_path(in_name);
-        let path_s = path_str(&path, error_code::VERIFY_FAILED)?;
-        let out = tools.run(
-            PLUTIL_PATH,
-            &["-convert", "xml1", "-o", "-", path_s],
-            QUICK_TOOL_TIMEOUT,
-            error_code::VERIFY_FAILED,
-            "plutil convert signed helper Info.plist",
-        )?;
-        signed_helper_plists.insert(helper, out.stdout);
-    }
     validate_bundle_policy(
         &verified_tree,
         order.bundle,
@@ -5124,11 +5093,18 @@ fn run_app_sign_body(
         &order.source_commit,
         order.signed_cef_runtime.as_ref(),
         &verify_plist_out.stdout,
-        &signed_helper_plists,
         bundle_name,
         true,
     )
     .map_err(|err| err.with_code(error_code::VERIFY_FAILED))?;
+    load_and_validate_nested_helper_plists(
+        scratch,
+        &tools,
+        &verified_tree,
+        &signed_nested_helper_plists,
+        &order.release_version,
+        error_code::VERIFY_FAILED,
+    )?;
     verify_signed_tree_diff(&baseline, &verified_tree, order.bundle, &sorted_helpers)?;
     verify_signed_executables(
         tools,
@@ -5157,7 +5133,11 @@ fn run_app_sign_body(
 
     let verify_app = scratch.verify_dir.join(bundle_name);
     for &helper in &sorted_helpers {
-        let verify_helper = verify_app.join(helper.signing_target_path());
+        let verify_helper = verify_app.join(
+            helper
+                .nested_bundle_path()
+                .unwrap_or_else(|| helper.relative_path()),
+        );
         verify_signed_target(
             tools,
             &verify_helper,

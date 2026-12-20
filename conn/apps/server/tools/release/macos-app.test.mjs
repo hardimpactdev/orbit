@@ -290,6 +290,8 @@ PY
   return { root, fromDir, outDir, stubsDir, homeDir, logFile, helperExePayload, run, zipBundle };
 }
 
+const HELPER_EXEC = `${R.BUNDLE_NAME}/Contents/Helpers/Factory Portal.app/Contents/MacOS/ConnScreen`;
+
 /**
  * Mirrors crates/agent/src/macos/app_sign.rs checks (`inspect_zip_containment`,
  * `scan_extracted_bundle`, and `validate_bundle_policy`) for ApprovedBundle::Station.
@@ -311,7 +313,7 @@ function assertAppSignCompliant(zipPath, { version = V, commit = SHA } = {}) {
       NodeAssert.equal(m.mode, 0o755, `${m.path} dir mode ${m.mode.toString(8)}`);
     } else {
       NodeAssert.equal(m.type, "file", `${m.path} type ${m.type}`);
-      if (m.path === R.APP_EXECUTABLE || m.path === R.HELPER_EXECUTABLE) {
+      if (m.path === R.APP_EXECUTABLE || m.path === HELPER_EXEC) {
         NodeAssert.equal(m.mode, 0o755, `${m.path} exe mode ${m.mode.toString(8)}`);
         NodeAssert.ok(R.isArm64MachO(m.data), `${m.path} must be arm64 Mach-O`);
       } else {
@@ -349,15 +351,13 @@ test("macos-app.sh --unsigned: normalizes spurious +x on SDK resources, writable
         NodeFS.chmodSync(outDir, 0o2775);
       },
     });
-    const res = fx.run(["--commit", SHA, "--unsigned", "--with-screen"], { umaskCmd });
+    const res = fx.run(["--commit", SHA, "--unsigned"], { umaskCmd });
     NodeAssert.equal(res.status, 0, `umask ${umaskCmd}: ${res.stderr}`);
     const appDir = res.stdout.trim();
     NodeAssert.equal(appDir, NodePath.join(fx.outDir, R.BUNDLE_NAME));
     // Must never invoke codesign or security in --unsigned mode.
     NodeAssert.doesNotMatch(res.log, /^(codesign|security)\b/m);
     NodeAssert.ok(!NodeFS.existsSync(NodePath.join(appDir, "Contents/_CodeSignature")));
-    NodeAssert.ok(!NodeFS.existsSync(NodePath.join(appDir, `${R.HELPER_REL}/Contents/_CodeSignature`)));
-    NodeAssert.ok(NodeFS.existsSync(NodePath.join(appDir, `${R.HELPER_REL}/Contents/MacOS/ConnScreen`)));
 
     // Zip the staged bundle as the release workflow does, generate manifest, and verify one exact payload.
     const zipPath = fx.zipBundle(appDir, NodePath.join(fx.root, N.unsignedZip));
@@ -400,29 +400,18 @@ test("macos-app.sh --unsigned: normalizes spurious +x on SDK resources, writable
       sha256: R.sha256(SDK_MJS_BYTES),
     });
 
-    // Simulated signing of that exact ZIP (adding _CodeSignature + signature bytes on conn-server
-    // and nested Factory Portal.app) matches the manifest with zero mode drift.
+    // Simulated signing of that exact ZIP (adding _CodeSignature + signature bytes on conn-server)
+    // matches the manifest with zero mode drift.
     const signedExe = Buffer.concat([ARM64_MACHO, Buffer.from("devid-sig")]);
-    const signedHelperExe = Buffer.concat([ARM64_MACHO, Buffer.from("portal-sig")]);
     const signedEntries = R.entries([
-      ...members.map((m) => (
-        m.path === R.APP_EXECUTABLE ? { ...m, size: signedExe.length, data: signedExe } :
-        m.path === R.HELPER_EXECUTABLE ? { ...m, size: signedHelperExe.length, data: signedHelperExe } :
-        m
-      )),
+      ...members.map((m) => (m.path === R.APP_EXECUTABLE ? { ...m, size: signedExe.length, data: signedExe } : m)),
       { path: `${R.BUNDLE_NAME}/Contents/_CodeSignature`, type: "dir", mode: 0o755, size: 0 },
       { path: `${R.BUNDLE_NAME}/Contents/_CodeSignature/CodeResources`, type: "file", mode: 0o644, size: 8, data: Buffer.from("<plist/>") },
-      { path: `${R.HELPER_BUNDLE}/Contents/_CodeSignature`, type: "dir", mode: 0o755, size: 0 },
-      { path: `${R.HELPER_BUNDLE}/Contents/_CodeSignature/CodeResources`, type: "file", mode: 0o644, size: 8, data: Buffer.from("<plist/>") },
     ]);
     NodeAssert.deepEqual(
       R.signedProblems(manifest.entries, signedEntries, {
         unsigned: { original: ARM64_MACHO, stripped: ARM64_MACHO },
         signed: { original: signedExe, stripped: ARM64_MACHO },
-        helper: {
-          unsigned: { original: ARM64_MACHO, stripped: ARM64_MACHO },
-          signed: { original: signedHelperExe, stripped: ARM64_MACHO },
-        },
       }),
       [],
     );
@@ -562,6 +551,8 @@ test("macos-app.sh --with-screen: embeds Factory Portal.app in both --unsigned a
   NodeAssert.match(uPlist, new RegExp(`<key>CFBundleShortVersionString</key><string>${V}</string>`));
   NodeAssert.doesNotMatch(uPlist, /__VERSION__|__BUILD__/);
   NodeAssert.ok(NodeFS.existsSync(NodePath.join(uHelper, "Contents/Resources/com.nckrtl.conn-screen.plist")));
+  const uZip = fx.zipBundle(u.stdout.trim(), NodePath.join(fx.root, "with-screen-unsigned.zip"));
+  assertAppSignCompliant(uZip, { version: V, commit: SHA });
 
   // Unsigned mode still refuses a non-arm64 helper binary.
   writeFile(fx.helperExePayload, X64_MACHO, 0o644);

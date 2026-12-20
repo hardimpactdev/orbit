@@ -83,24 +83,8 @@ const PLIST = (commit = SHA) => `<?xml version="1.0" encoding="UTF-8"?>
 </plist>
 `;
 
-const HELPER_PLIST = `<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0">
-<dict>
-  <key>CFBundleDisplayName</key><string>Factory Portal</string>
-  <key>CFBundleExecutable</key><string>${R.HELPER_EXECUTABLE_NAME}</string>
-  <key>CFBundleIdentifier</key><string>${R.HELPER_BUNDLE_ID}</string>
-  <key>CFBundleName</key><string>Factory Portal</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>${V}</string>
-  <key>CFBundleVersion</key><string>0.7.5</string>
-  <key>LSUIElement</key><true/>
-</dict>
-</plist>
-`;
-
-function app({ extra = [], commit, exe = MACHO, helperExe = MACHO } = {}) {
+function app({ extra = [], commit, exe = MACHO } = {}) {
   const a = R.BUNDLE_NAME;
-  const h = R.HELPER_BUNDLE;
   return [
     { path: a, type: "dir" },
     { path: `${a}/Contents`, type: "dir" },
@@ -112,14 +96,6 @@ function app({ extra = [], commit, exe = MACHO, helperExe = MACHO } = {}) {
     { path: `${a}/Contents/Resources/sdk-host`, type: "dir" },
     { path: `${a}/Contents/Resources/sdk-host/index.mjs`, type: "file", data: "//" },
     { path: `${a}/Contents/Resources/sdk-host/package.json`, type: "file", data: "{}" },
-    { path: `${a}/Contents/Helpers`, type: "dir" },
-    { path: h, type: "dir" },
-    { path: `${h}/Contents`, type: "dir" },
-    { path: `${h}/Contents/Info.plist`, type: "file", data: HELPER_PLIST },
-    { path: `${h}/Contents/MacOS`, type: "dir" },
-    { path: `${h}/Contents/MacOS/${R.HELPER_EXECUTABLE_NAME}`, type: "file", mode: 0o755, data: helperExe },
-    { path: `${h}/Contents/Resources`, type: "dir" },
-    { path: `${h}/Contents/Resources/${R.HELPER_BUNDLE_ID}.plist`, type: "file", data: "<plist/>" },
     ...extra,
   ];
 }
@@ -418,15 +394,12 @@ test("shell names: the scripts' file names equal release-lib.mjs names()", () =>
   }
 });
 
-test("signer: signs inside-out with the release's designated requirements and no entitlements", () => {
+test("signer: signs with the release's designated requirement and no entitlements", () => {
   const text = NodeFS.readFileSync(NodePath.join(here, "sign-macos.sh"), "utf8");
-  const lines = text.split("\n");
-  const idx = lines.reduce((acc, l, i) => (/codesign --force --sign "\$identity"/.test(l) ? [...acc, i] : acc), []);
-  NodeAssert.equal(idx.length, 2, "expected Developer ID codesign calls for nested helper and outer app");
-  const helperCall = `${lines[idx[0]]}\n${lines[idx[0] + 1]}`;
-  const appCall = `${lines[idx[1]]}\n${lines[idx[1] + 1]}`;
-  NodeAssert.match(helperCall, /--options runtime --timestamp \\\n\s+--requirements "=designated => \$\(release requirement --identifier com\.nckrtl\.conn-screen\)" "\$helper"/);
-  NodeAssert.match(appCall, /--options runtime --timestamp \\\n\s+--requirements "=designated => \$\(release requirement\)" "\$app"/);
+  const line = text.split("\n").find((l) => /codesign --force --sign "\$identity"/.test(l));
+  NodeAssert.ok(line, "no Developer ID codesign line");
+  const call = text.slice(text.indexOf(line)).split("\n").slice(0, 2).join("\n");
+  NodeAssert.match(call, /--options runtime --timestamp \\\n\s+--requirements "=designated => \$\(release requirement\)" "\$app"/);
   const code = text.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
   NodeAssert.doesNotMatch(code, /--entitlements/);
   NodeAssert.doesNotMatch(code, /gh release (upload|create|edit|delete)/);
@@ -443,17 +416,7 @@ Authority=Apple Root CA
 Timestamp=12 Dec 2026 at 10:00:00
 TeamIdentifier=9SVJ4SYB9B
 `;
-const HELPER_DETAILS = `Executable=/x/Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/MacOS/ConnScreen
-Identifier=com.nckrtl.conn-screen
-CodeDirectory v=20500 size=1 flags=0x10000(runtime) hashes=1+7 location=embedded
-Authority=Developer ID Application: Example (9SVJ4SYB9B)
-Authority=Developer ID Certification Authority
-Authority=Apple Root CA
-Timestamp=12 Dec 2026 at 10:00:00
-TeamIdentifier=9SVJ4SYB9B
-`;
 const PRINTED_DR = `designated => ${R.designatedRequirement().replaceAll(" exists", " /* exists */")}`;
-const PRINTED_HELPER_DR = `designated => ${R.designatedRequirement(R.HELPER_BUNDLE_ID).replaceAll(" exists", " /* exists */")}`;
 
 // Model signatures on opposite sides of a 16 KiB boundary.
 // The stand-in strips the command, signature and eight alignment bytes. Both
@@ -499,42 +462,20 @@ function verify(fake = {}, candidate = executable(0x2400), linker = executable(0
   write("ditto", 'python3 -I -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "${@: -2:1}" "${@: -1}"');
   write("codesign", `
 echo "codesign $*" >> "$FAKE_LOG"
-target="\${@: -1}"
 case "$*" in
   "--verify "*) exit "$FAKE_VERIFY" ;;
-  "-dvv "*)
-    case "$target" in
-      *"/Factory Portal.app") printf '%s' "$FAKE_HELPER_DETAILS" >&2 ;;
-      *) printf '%s' "$FAKE_DETAILS" >&2 ;;
-    esac
-    ;;
-  "-d -r- "*)
-    case "$target" in
-      *"/Factory Portal.app") printf '%s\\n' "$FAKE_HELPER_DR" >&2 ;;
-      *) printf '%s\\n' "$FAKE_DR" >&2 ;;
-    esac
-    ;;
+  "-dvv "*) printf '%s' "$FAKE_DETAILS" >&2 ;;
+  "-d -r- "*) printf '%s\\n' "$FAKE_DR" >&2 ;;
   "-d --entitlements - --xml "*) printf '%s' "$FAKE_ENTITLEMENTS" ;;
   "--remove-signature "*) cp "$HOME/\${2##*/}" "$2" ;;
   *) echo "unexpected codesign $*" >&2; exit 98 ;;
 esac`);
   NodeFS.writeFileSync(NodePath.join(root, "unsigned-exe"), linker.stripped);
   NodeFS.writeFileSync(NodePath.join(root, "signed-exe"), candidate.stripped);
-  NodeFS.writeFileSync(NodePath.join(root, "unsigned-helper-exe"), linker.stripped);
-  NodeFS.writeFileSync(NodePath.join(root, "signed-helper-exe"), candidate.stripped);
-  const unsigned = artifact(NodePath.join(root, "unsigned"), { members: app({ exe: linker.original, helperExe: linker.original }) });
+  const unsigned = artifact(NodePath.join(root, "unsigned"), { members: app({ exe: linker.original }) });
   const signedDir = NodePath.join(root, "signed");
   NodeFS.mkdirSync(signedDir);
-  const signedBytes = zipOf(app({
-    exe: candidate.original,
-    helperExe: candidate.original,
-    extra: [
-      { path: `${R.BUNDLE_NAME}/Contents/_CodeSignature`, type: "dir" },
-      { path: `${R.BUNDLE_NAME}/Contents/_CodeSignature/CodeResources`, type: "file", data: "<plist/>" },
-      { path: `${R.HELPER_BUNDLE}/Contents/_CodeSignature`, type: "dir" },
-      { path: `${R.HELPER_BUNDLE}/Contents/_CodeSignature/CodeResources`, type: "file", data: "<plist/>" },
-    ],
-  }));
+  const signedBytes = zipOf(app({ exe: candidate.original, extra: [{ path: `${R.BUNDLE_NAME}/Contents/_CodeSignature`, type: "dir" }, { path: `${R.BUNDLE_NAME}/Contents/_CodeSignature/CodeResources`, type: "file", data: "<plist/>" }] }));
   NodeFS.writeFileSync(NodePath.join(signedDir, N.macosZip), signedBytes);
   NodeFS.writeFileSync(NodePath.join(signedDir, `${N.macosZip}.sha256`), `${R.sha256(signedBytes)}  ${N.macosZip}\n`);
   const log = NodePath.join(root, "log");
@@ -545,9 +486,7 @@ esac`);
     FAKE_LOG: log,
     FAKE_VERIFY: "0",
     FAKE_DETAILS: DETAILS,
-    FAKE_HELPER_DETAILS: HELPER_DETAILS,
     FAKE_DR: PRINTED_DR,
-    FAKE_HELPER_DR: PRINTED_HELPER_DR,
     FAKE_ENTITLEMENTS: "",
     ...fake,
   };
@@ -561,7 +500,6 @@ test("verify-signed: tests the explicit Developer ID requirement and refuses ent
   NodeAssert.equal(good.status, 0, good.stderr);
   NodeAssert.match(good.stdout, /ok designated requirement/);
   NodeAssert.match(good.stdout, /ok no entitlements/);
-  NodeAssert.ok(good.log.includes(`codesign --verify --strict --deep --verbose=2 --test-requirement =${R.designatedRequirement(R.HELPER_BUNDLE_ID)} `), good.log);
   NodeAssert.ok(good.log.includes(`codesign --verify --strict --deep --verbose=2 --test-requirement =${R.designatedRequirement()} `), good.log);
   // codesign says the requirement is not met (another team, a non-Apple anchor, ...).
   NodeAssert.notEqual(verify({ FAKE_VERIFY: "3" }).status, 0);
@@ -585,7 +523,7 @@ test("verify-signed: accepts retained page rounding but refuses a re-signed inst
   const accepted = verify({}, candidate);
   NodeAssert.equal(accepted.status, 0, accepted.stderr);
   NodeAssert.match(accepted.stdout, /ok verified __LINKEDIT\.vmsize rounding/);
-  NodeAssert.equal(accepted.log.match(/codesign --remove-signature/g)?.length, 4);
+  NodeAssert.equal(accepted.log.match(/codesign --remove-signature/g)?.length, 2);
   for (const bytes of [candidate.original, candidate.stripped]) bytes[0x1000] ^= 1;
   const changed = verify({}, candidate);
   NodeAssert.equal(changed.status, 1);

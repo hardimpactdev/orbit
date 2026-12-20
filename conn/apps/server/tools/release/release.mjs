@@ -176,23 +176,9 @@ try {
         stripped: NodeFS.readFileSync(need(`stripped-${side}`)),
       });
       const pair = { unsigned: executable("unsigned"), signed: executable("signed") };
-      if (options["unsigned-helper-exe"] || options["signed-helper-exe"]) {
-        pair.helper = {
-          unsigned: {
-            original: NodeFS.readFileSync(need("unsigned-helper-exe")),
-            stripped: NodeFS.readFileSync(need("stripped-unsigned-helper")),
-          },
-          signed: {
-            original: NodeFS.readFileSync(need("signed-helper-exe")),
-            stripped: NodeFS.readFileSync(need("stripped-signed-helper")),
-          },
-        };
-      }
       const problems = Release.signedProblems(manifest.entries, signed, pair);
       report(problems, "ok the signed bundle is the unsigned one plus its signature");
-      if (!pair.unsigned.stripped.equals(pair.signed.stripped) || (pair.helper && !pair.helper.unsigned.stripped.equals(pair.helper.signed.stripped))) {
-        console.log("ok verified __LINKEDIT.vmsize rounding");
-      }
+      if (!pair.unsigned.stripped.equals(pair.signed.stripped)) console.log("ok verified __LINKEDIT.vmsize rounding");
       break;
     }
     case "check-signature": {
@@ -206,11 +192,11 @@ try {
       break;
     }
     case "requirement": {
-      console.log(Release.designatedRequirement(options.identifier));
+      console.log(Release.designatedRequirement());
       break;
     }
     case "check-requirement": {
-      report(Release.requirementProblems(NodeFS.readFileSync(need("file"), "utf8"), options.identifier), "ok designated requirement");
+      report(Release.requirementProblems(NodeFS.readFileSync(need("file"), "utf8")), "ok designated requirement");
       break;
     }
     case "check-entitlements": {

@@ -680,14 +680,7 @@ jobs:
               names = zf.namelist()
               if any("_CodeSignature" in name for name in names):
                   raise SystemExit(f"{zip_name}: unsigned Station archive contains _CodeSignature")
-              helper_root = "Conn Server.app/Contents/Helpers/Factory Portal.app"
-              for required in (
-                  "Conn Server.app/Contents/Info.plist",
-                  "Conn Server.app/Contents/MacOS/conn-server",
-                  f"{helper_root}/Contents/Info.plist",
-                  f"{helper_root}/Contents/MacOS/ConnScreen",
-                  f"{helper_root}/Contents/Resources/com.nckrtl.conn-screen.plist",
-              ):
+              for required in ("Conn Server.app/Contents/Info.plist", "Conn Server.app/Contents/MacOS/conn-server"):
                   if required not in names:
                       raise SystemExit(f"{zip_name}: missing {required}")
               info = plistlib.loads(zf.read("Conn Server.app/Contents/Info.plist"))
@@ -697,13 +690,6 @@ jobs:
                   or info.get("ConnServerCommit") != sha
               ):
                   raise SystemExit(f"{zip_name}: Info.plist metadata mismatch")
-              helper_info = plistlib.loads(zf.read(f"{helper_root}/Contents/Info.plist"))
-              if (
-                  helper_info.get("CFBundleIdentifier") != "com.nckrtl.conn-screen"
-                  or helper_info.get("CFBundleExecutable") != "ConnScreen"
-                  or helper_info.get("CFBundleShortVersionString") != version
-              ):
-                  raise SystemExit(f"{zip_name}: Factory Portal Info.plist metadata mismatch")
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"zip_name={zip_name}\n")

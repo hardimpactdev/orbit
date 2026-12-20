@@ -18,9 +18,7 @@
 set -euo pipefail
 
 BUNDLE_ID="com.nckrtl.conn-server"
-HELPER_BUNDLE_ID="com.nckrtl.conn-screen"
 APP="Conn Server.app"
-HELPER_REL="Contents/Helpers/Factory Portal.app"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 fail() { echo "verify-signed: $*" >&2; exit 1; }
 release() { node "$here/release.mjs" "$@"; }
@@ -63,32 +61,16 @@ mkdir "$work/u" "$work/s"
 ditto -x -k --norsrc --noextattr --noacl "$unsigned_zip" "$work/u"
 ditto -x -k --norsrc --noextattr --noacl "$signed_zip" "$work/s"
 app="$work/s/$APP"
-helper="$app/$HELPER_REL"
 
 # Trust: a Developer ID signature must satisfy the release's designated requirement (Apple's root,
 # the Developer ID intermediate and leaf OIDs, team 9SVJ4SYB9B, the bundle id), tested by
 # codesign itself, and must embed that same requirement. An ad-hoc rehearsal can only be held to
-# its identifier. Check both the nested Factory Portal helper and the outer Conn Server bundle.
+# its identifier.
 if ((adhoc)); then
-  helper_requirement="identifier \"$HELPER_BUNDLE_ID\""
   requirement="identifier \"$BUNDLE_ID\""
 else
-  helper_requirement="$(release requirement --identifier "$HELPER_BUNDLE_ID")"
   requirement="$(release requirement)"
 fi
-codesign --verify --strict --deep --verbose=2 --test-requirement "=$helper_requirement" "$helper"
-codesign -dvv "$helper" >"$work/helper-details" 2>&1
-cat "$work/helper-details"
-if ((adhoc)); then
-  release check-signature --details "$work/helper-details" --identifier "$HELPER_BUNDLE_ID" --adhoc
-else
-  release check-signature --details "$work/helper-details" --identifier "$HELPER_BUNDLE_ID" --team "$team"
-  codesign -d -r- "$helper" >"$work/helper-requirements" 2>&1
-  release check-requirement --file "$work/helper-requirements" --identifier "$HELPER_BUNDLE_ID"
-fi
-codesign -d --entitlements - --xml "$helper" >"$work/helper-entitlements" 2>/dev/null
-release check-entitlements --file "$work/helper-entitlements"
-
 codesign --verify --strict --deep --verbose=2 --test-requirement "=$requirement" "$app"
 codesign -dvv "$app" >"$work/details" 2>&1
 cat "$work/details"
@@ -103,24 +85,16 @@ fi
 codesign -d --entitlements - --xml "$app" >"$work/entitlements" 2>/dev/null
 release check-entitlements --file "$work/entitlements"
 
-# The executables carry their signatures inside; compare both without one.
+# The executable carries its signature inside; compare both without one.
 unsigned_exe="$work/u/$APP/Contents/MacOS/conn-server"
 signed_exe="$app/Contents/MacOS/conn-server"
-unsigned_helper_exe="$work/u/$APP/$HELPER_REL/Contents/MacOS/ConnScreen"
-signed_helper_exe="$helper/Contents/MacOS/ConnScreen"
 cp "$unsigned_exe" "$work/unsigned-exe"
 cp "$signed_exe" "$work/signed-exe"
-cp "$unsigned_helper_exe" "$work/unsigned-helper-exe"
-cp "$signed_helper_exe" "$work/signed-helper-exe"
 codesign --remove-signature "$work/unsigned-exe"
 codesign --remove-signature "$work/signed-exe"
-codesign --remove-signature "$work/unsigned-helper-exe"
-codesign --remove-signature "$work/signed-helper-exe"
 release compare-signed --manifest "$manifest" --signed-zip "$signed_zip" \
   --unsigned-exe "$unsigned_exe" --signed-exe "$signed_exe" \
-  --stripped-unsigned "$work/unsigned-exe" --stripped-signed "$work/signed-exe" \
-  --unsigned-helper-exe "$unsigned_helper_exe" --signed-helper-exe "$signed_helper_exe" \
-  --stripped-unsigned-helper "$work/unsigned-helper-exe" --stripped-signed-helper "$work/signed-helper-exe"
+  --stripped-unsigned "$work/unsigned-exe" --stripped-signed "$work/signed-exe"
 
 if ((run)); then
   reported="$(env -i HOME="$work/home" PATH=/usr/bin:/bin "$app/Contents/MacOS/conn-server" --version)"

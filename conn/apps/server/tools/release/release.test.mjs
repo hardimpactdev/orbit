@@ -107,28 +107,8 @@ function infoPlist({ version = V, commit = SHA, id = R.BUNDLE_ID, build = "0.7.5
 `;
 }
 
-function helperInfoPlist({ version = V, id = R.HELPER_BUNDLE_ID, build = "0.7.5" } = {}) {
-  return `<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleDisplayName</key><string>Factory Portal</string>
-  <key>CFBundleExecutable</key><string>${R.HELPER_EXECUTABLE_NAME}</string>
-  <key>CFBundleIdentifier</key><string>${id}</string>
-  <key>CFBundleName</key><string>Factory Portal</string>
-  <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>${version}</string>
-  <key>CFBundleVersion</key><string>${build}</string>
-  <key>LSUIElement</key><true/>
-</dict>
-</plist>
-`;
-}
-
-function app({ plist = {}, helperPlist = {}, exe = MACHO, helperExe = MACHO, extra = [], signed = false } = {}) {
+function app({ plist = {}, exe = MACHO, extra = [], signed = false } = {}) {
   const a = R.BUNDLE_NAME;
-  const h = R.HELPER_BUNDLE;
-  const helperVersion = helperPlist.version ?? plist.version ?? V;
   return [
     { path: a, type: "dir" },
     { path: `${a}/Contents`, type: "dir" },
@@ -140,20 +120,7 @@ function app({ plist = {}, helperPlist = {}, exe = MACHO, helperExe = MACHO, ext
     { path: `${a}/Contents/Resources/sdk-host`, type: "dir" },
     { path: `${a}/Contents/Resources/sdk-host/index.mjs`, type: "file", data: "// host" },
     { path: `${a}/Contents/Resources/sdk-host/package.json`, type: "file", data: "{}" },
-    { path: `${a}/Contents/Helpers`, type: "dir" },
-    { path: h, type: "dir" },
-    { path: `${h}/Contents`, type: "dir" },
-    { path: `${h}/Contents/Info.plist`, type: "file", data: helperInfoPlist({ version: helperVersion, ...helperPlist }) },
-    { path: `${h}/Contents/MacOS`, type: "dir" },
-    { path: `${h}/Contents/MacOS/${R.HELPER_EXECUTABLE_NAME}`, type: "file", mode: 0o755, data: helperExe },
-    { path: `${h}/Contents/Resources`, type: "dir" },
-    { path: `${h}/Contents/Resources/${R.HELPER_BUNDLE_ID}.plist`, type: "file", data: "<plist/>" },
-    ...(signed ? [
-      { path: `${a}/Contents/_CodeSignature`, type: "dir" },
-      { path: `${a}/Contents/_CodeSignature/CodeResources`, type: "file", data: "<plist/>" },
-      { path: `${h}/Contents/_CodeSignature`, type: "dir" },
-      { path: `${h}/Contents/_CodeSignature/CodeResources`, type: "file", data: "<plist/>" },
-    ] : []),
+    ...(signed ? [{ path: `${a}/Contents/_CodeSignature`, type: "dir" }, { path: `${a}/Contents/_CodeSignature/CodeResources`, type: "file", data: "<plist/>" }] : []),
     ...extra,
   ];
 }
@@ -433,29 +400,20 @@ test("check-tree: an extracted folder must equal the manifest, symlinks included
   NodeAssert.match(bad.stderr, /planted: not in the manifest/);
 });
 
-test("signed comparison: only _CodeSignature and the executables' signatures may differ", () => {
+test("signed comparison: only _CodeSignature and the executable's signature may differ", () => {
   const unsigned = R.entries(R.zipMembers(zip(app())));
   const signedExe = Buffer.concat([MACHO, Buffer.from("signature")]);
-  const signedHelperExe = Buffer.concat([MACHO, Buffer.from("helper-sig")]);
-  const signed = R.entries(R.zipMembers(zip(app({ signed: true, exe: signedExe, helperExe: signedHelperExe }))));
-  const same = {
-    unsigned: { original: MACHO, stripped: MACHO },
-    signed: { original: signedExe, stripped: MACHO },
-    helper: {
-      unsigned: { original: MACHO, stripped: MACHO },
-      signed: { original: signedHelperExe, stripped: MACHO },
-    },
-  };
+  const signed = R.entries(R.zipMembers(zip(app({ signed: true, exe: signedExe }))));
+  const same = { unsigned: { original: MACHO, stripped: MACHO }, signed: { original: signedExe, stripped: MACHO } };
   NodeAssert.deepEqual(R.signedProblems(unsigned, signed, same), []);
   NodeAssert.match(R.signedProblems(unsigned, signed, { ...same, signed: { original: signedExe, stripped: signedExe } })[0], /differs beyond its signature/);
-  NodeAssert.match(R.signedProblems(unsigned, signed, { ...same, helper: { unsigned: { original: MACHO, stripped: MACHO }, signed: { original: signedHelperExe, stripped: signedHelperExe } } })[0], /differs beyond its signature/);
   NodeAssert.match(R.signedProblems(unsigned, signed, {})[0], /missing executable comparison/);
   NodeAssert.match(R.signedProblems(unsigned, signed, { ...same, signed: same.unsigned })[0], /differs from archive/);
-  const changed = R.entries(R.zipMembers(zip(app({ signed: true, exe: signedExe, helperExe: signedHelperExe, plist: { build: "1" } }))));
+  const changed = R.entries(R.zipMembers(zip(app({ signed: true, exe: signedExe, plist: { build: "1" } }))));
   NodeAssert.match(R.signedProblems(unsigned, changed, same)[0], /Info.plist: contents changed/);
-  const added = R.entries(R.zipMembers(zip(app({ signed: true, exe: signedExe, helperExe: signedHelperExe, extra: [{ path: `${R.BUNDLE_NAME}/Contents/Resources/new`, type: "file", data: "x" }] }))));
+  const added = R.entries(R.zipMembers(zip(app({ signed: true, exe: signedExe, extra: [{ path: `${R.BUNDLE_NAME}/Contents/Resources/new`, type: "file", data: "x" }] }))));
   NodeAssert.ok(R.signedProblems(unsigned, added, same).some((p) => /added by signing/.test(p)));
-  const chmod = R.entries(R.zipMembers(zip(app({ signed: true, exe: signedExe, helperExe: signedHelperExe }).map((m) => (m.path.endsWith("index.mjs") ? { ...m, mode: 0o755 } : m)))));
+  const chmod = R.entries(R.zipMembers(zip(app({ signed: true, exe: signedExe }).map((m) => (m.path.endsWith("index.mjs") ? { ...m, mode: 0o755 } : m)))));
   NodeAssert.ok(R.signedProblems(unsigned, chmod, same).some((p) => /mode 644 became 755/.test(p)));
   NodeAssert.ok(problems(R.zipMembers(zip(app({ signed: true }))), "macos-signed").length === 0);
   NodeAssert.ok(problems(R.zipMembers(zip(app())), "macos-signed").some((p) => /CodeResources: missing/.test(p)));

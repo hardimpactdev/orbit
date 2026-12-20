@@ -158,28 +158,6 @@ const USAGE: &str =
     "usage: conn-server screen <status|enable|disable|install-agent [<Factory Portal.app>]>";
 
 fn run_cli(args: &[String], paths: &ScreenPaths, supported: bool) -> Result<String, (i32, String)> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|home| home.is_absolute());
-    let bundled = bundled_helper();
-    run_cli_with(
-        args,
-        paths,
-        supported,
-        home.as_deref(),
-        bundled.as_deref(),
-        launchctl,
-    )
-}
-
-fn run_cli_with(
-    args: &[String],
-    paths: &ScreenPaths,
-    supported: bool,
-    home: Option<&Path>,
-    bundled: Option<&Path>,
-    launchctl: impl Fn(&[&str]) -> io::Result<bool>,
-) -> Result<String, (i32, String)> {
     if let [word, rest @ ..] = args
         && word == "install-agent"
         && rest.len() <= 1
@@ -189,12 +167,13 @@ fn run_cli_with(
         }
         let app = match rest.first() {
             Some(app) => PathBuf::from(app),
-            None => bundled
-                .map(Path::to_path_buf)
-                .ok_or((1, "name the Factory Portal.app to install".into()))?,
+            None => bundled_helper().ok_or((1, "name the Factory Portal.app to install".into()))?,
         };
-        let home = home.ok_or((1, "HOME is not set".into()))?;
-        return install_agent(paths, home, &app, launchctl).map_err(|error| (1, error));
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|home| home.is_absolute())
+            .ok_or((1, "HOME is not set".into()))?;
+        return install_agent(paths, &home, &app, launchctl).map_err(|error| (1, error));
     }
     let [word] = args else {
         return Err((2, USAGE.into()));
@@ -215,7 +194,7 @@ fn run_cli_with(
                 "config": config_path,
                 "socket": socket,
                 "socketPresent": present,
-                "bundledHelper": bundled,
+                "bundledHelper": supported.then(bundled_helper).flatten(),
             })
             .to_string())
         }
@@ -249,8 +228,7 @@ pub const AGENT_LABEL: &str = "com.nckrtl.conn-screen";
 
 /// `Conn Server.app/Contents/Helpers/Factory Portal.app`, beside this executable.
 fn bundled_helper() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    bundled_helper_for(&exe)
+    bundled_helper_for(&std::env::current_exe().ok()?)
 }
 
 fn bundled_helper_for(exe: &Path) -> Option<PathBuf> {
@@ -795,125 +773,24 @@ mod tests {
     }
 
     #[test]
-    fn bundled_helper_is_found_from_app_bundle_and_used_by_install_agent_and_status() {
+    fn bundled_helper_resolves_directly_and_across_symlinks() {
         let dir = Scratch::new();
-        let home = dir.path().join("home");
         let bundle = dir.path().join("Conn Server.app");
         let exe = bundle.join("Contents/MacOS/conn-server");
         let helper = bundle.join("Contents/Helpers/Factory Portal.app");
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
         std::fs::write(&exe, b"").unwrap();
-        assert_eq!(bundled_helper_for(&exe), None, "absent helper returns None");
+        assert_eq!(bundled_helper_for(&exe), None);
 
         std::fs::create_dir_all(helper.join("Contents/MacOS")).unwrap();
-        std::fs::create_dir_all(helper.join("Contents/Resources")).unwrap();
         std::fs::write(helper.join("Contents/MacOS/ConnScreen"), b"").unwrap();
-        std::fs::write(
-            helper.join(format!("Contents/Resources/{AGENT_LABEL}.plist")),
-            include_str!("../../../macos/ConnScreen/Resources/com.nckrtl.conn-screen.plist"),
-        )
-        .unwrap();
+        assert_eq!(bundled_helper_for(&exe), Some(helper.clone()));
 
-        let found = bundled_helper_for(&exe).expect("bundled helper inside Conn Server.app");
-        assert_eq!(found, helper);
-
-        #[cfg(unix)]
-        {
-            let link = dir.path().join("conn-server-link");
-            std::os::unix::fs::symlink(&exe, &link).unwrap();
-            assert_eq!(
-                bundled_helper_for(&link).map(|p| std::fs::canonicalize(p).unwrap()),
-                Some(std::fs::canonicalize(&helper).unwrap()),
-                "symlinked conn-server still finds the bundled helper"
-            );
-        }
-
-        let paths = ScreenPaths {
-            config: Some(home.join(".conn/screen.json")),
-            default_socket: Some(home.join(".conn/run/screen.sock")),
-        };
-
-        let status_with: serde_json::Value = serde_json::from_str(
-            &run_cli_with(
-                &args("status"),
-                &paths,
-                true,
-                Some(&home),
-                Some(&found),
-                |_| Ok(true),
-            )
-            .unwrap(),
-        )
-        .unwrap();
+        let link = dir.path().join("current");
+        std::os::unix::fs::symlink(exe.parent().unwrap(), &link).unwrap();
         assert_eq!(
-            status_with["bundledHelper"],
-            found.to_string_lossy().as_ref(),
-            "status reports bundledHelper path when present"
-        );
-
-        let status_without: serde_json::Value = serde_json::from_str(
-            &run_cli_with(&args("status"), &paths, true, Some(&home), None, |_| {
-                Ok(true)
-            })
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            status_without["bundledHelper"],
-            serde_json::Value::Null,
-            "status reports null bundledHelper when absent"
-        );
-
-        let calls = std::sync::Mutex::new(Vec::new());
-        let installed_msg = run_cli_with(
-            &args("install-agent"),
-            &paths,
-            true,
-            Some(&home),
-            Some(&found),
-            |args| {
-                calls.lock().unwrap().push(args.join(" "));
-                Ok(true)
-            },
-        )
-        .unwrap();
-        assert!(
-            installed_msg.contains("Factory Portal"),
-            "install-agent without path installs bundled helper: {installed_msg}"
-        );
-        let plist =
-            std::fs::read_to_string(home.join(format!("Library/LaunchAgents/{AGENT_LABEL}.plist")))
-                .unwrap();
-        let canonical_helper = std::fs::canonicalize(&helper).unwrap();
-        assert!(
-            plist.contains(&format!(
-                "<string>{}/Contents/MacOS/ConnScreen</string>",
-                canonical_helper.display()
-            )),
-            "LaunchAgent points at bundled Factory Portal.app: {plist}"
-        );
-        let calls = calls.into_inner().unwrap();
-        assert!(
-            calls
-                .last()
-                .is_some_and(|c| c.starts_with("bootstrap gui/")),
-            "bootstrapped LaunchAgent: {calls:?}"
-        );
-
-        let missing_err = run_cli_with(
-            &args("install-agent"),
-            &paths,
-            true,
-            Some(&home),
-            None,
-            |_| Ok(true),
-        )
-        .unwrap_err();
-        assert_eq!(missing_err.0, 1);
-        assert!(
-            missing_err.1.contains("Factory Portal.app"),
-            "missing bundled helper asks for a path: {}",
-            missing_err.1
+            bundled_helper_for(&link.join("conn-server")),
+            Some(std::fs::canonicalize(&helper).unwrap())
         );
     }
 }

@@ -274,16 +274,11 @@ app="$work/x/$APP"
 release check-tree "$app" --manifest "$work/in/$n_unsignedManifest"
 
 # ---- 3. sign ----------------------------------------------------------------------------------
-# Inside out: nested Factory Portal.app first, then outer Conn Server.app.
 # No --entitlements: the signature grants none (verify-signed.sh refuses any).
-helper="$app/Contents/Helpers/Factory Portal.app"
 if ((rehearse)); then
-  codesign --force --sign - --options runtime --timestamp=none "$helper"
   codesign --force --sign - --options runtime --timestamp=none "$app"
 else
   security find-identity -v -p codesigning | grep -qF "($TEAM)" || fail "no signing identity of team $TEAM"
-  codesign --force --sign "$identity" --options runtime --timestamp \
-    --requirements "=designated => $(release requirement --identifier com.nckrtl.conn-screen)" "$helper"
   codesign --force --sign "$identity" --options runtime --timestamp \
     --requirements "=designated => $(release requirement)" "$app"
 fi
