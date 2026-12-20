@@ -36,7 +36,7 @@ Use the [fan-out guide](../../../dev/fanout/README.md) on an authorized host. Ve
 
 ## Check the diff
 
-Always scope checks with `python3 monorepo/check.py plan --worktree`. For changes to `docs/flows/*.mmd`, run:
+Always scope checks with `python3 monorepo/check.py plan --worktree`. Never edit `tools/ci-plan/surfaces.py` or `monorepo/test_check.py` unless explicitly in scope. For changes to `docs/flows/*.mmd`, run:
 
 ```sh
 python3 docs/flows/build.py
@@ -46,7 +46,7 @@ node --test docs/flows/render_test.mjs tools/sequence-diagram/test/conn-site.tes
 python3 swamp/proof/runner/runner.py validate
 ```
 
-Use `CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0` on 12 GiB feature instances. Run multi-test `orbit-gateway` suites with `RUST_TEST_THREADS=2`. Four unrelated `linux_placement::*` tests stalled at default concurrency. If `schedules/tests.rs` fails in the full `orbit-agent` binary suite on a feature instance, reproduce in a clean login shell first. Profiles can prepend Cargo or Orbit paths to `PATH`.
+Run Rust benchmarks on Shark with `CARGO_BUILD_JOBS=4 CARGO_INCREMENTAL=0`. Use `CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0` on 12 GiB feature instances. Run multi-test `orbit-gateway` suites with `RUST_TEST_THREADS=2`. Four unrelated `linux_placement::*` tests stalled at default concurrency. If `schedules/tests.rs` fails in the full `orbit-agent` binary suite on a feature instance, reproduce in a clean login shell first. Profiles can prepend Cargo or Orbit paths to `PATH`.
 
 ## Decide and hand back
 
@@ -62,7 +62,7 @@ After each merged optimization PR or completed measurement cycle, update the mat
 
 ## Live baselines · 20 Dec 2026
 
-The 31 merged optimization PRs include 25 in Wave 1 through #600 and 6 in Wave 2 (#651, #652, #667, #668, #725, #726). Remeasure on the target fleet. All phase times below are in seconds, including fields ending in `_ms`.
+The 38 merged optimization PRs include 25 in Wave 1 through #600, 6 in Wave 2 (#651, #652, #667, #668, #725, #726) and 7 in Wave 3 (#741, #742, #749, #751, #752, #761, #764). Including the two skill syncs (#645, #731), 40/40 consecutive PRs passed CI on the first run and merged. Opus 5.5 independently reviewed all 40. Remeasure on the target fleet. All phase times below are in seconds, including fields ending in `_ms`.
 
 | Operation | Wall time | Phase breakdown or outcome |
 | --- | --- | --- |
@@ -72,7 +72,19 @@ The 31 merged optimization PRs include 25 in Wave 1 through #600 and 6 in Wave 2
 | `instance.replica` | Shark 26–35 s, Sabre 24–39 s | 0% failures, down from 32.4% at 85–117 s |
 | Linux task `instance.create` | 12.9–21.5 s | 100% from seed. Incus copy and systemd account for ~92% of `container`. Orbit file work takes ~0.4–0.6 s. |
 | macOS `instance.create` on `nick` | 35.9–36.6 s | `conn` 0.2 (70× faster than 14–22). VM `start` 26–30 and guest `checkout` 4.6–8.9 dominate. |
-| Fleet `node.converge` | Incremental 9–29 s, full 8-node agent upgrade 64.4 s | Zero lock stalls |
+| Fleet `node.converge` | Median ~10 s, full 8-node agent upgrade 64.4 s | 100% `ok` after 6/6 `tool.agent_update_busy` failures |
+| Linux `tasks.check` | 14–15 min before tuning | Two steps took 81–93% combined. `orbit / test` fell from 572.6 to 192.4 s and live NATS from 219.9 to 40.7 s. |
+
+## Wave 3 lessons
+
+- **Busy agent swaps** (PR #741, `944b3298c7`) — If orders outlast the drain deadline, report `BusyReason::ActiveOrders` through the existing install record and heartbeat. Let release automation retry each busy node after 30, 60 and 120 s.
+- **Check receipts** (PR #742, `6ac1601d90`) — Time each `tasks.check` step before tuning Clippy or compilation. Honoring `ORBIT_CHECK_REPORT_PATH` fixed `report: null` on Linux `orbit` checks. Read bounded per-step `seconds` from the redacted `OperationOutput`.
+- **Gateway inventory** (PR #749, `939c0830f9`) — Collect callers and non-calls in one pass with `validate_with_non_calls`. Cache scans only for read-only checkouts (39.8 to 30.6 s on Shark, 41.4 to 29.3 s live).
+- **Cargo features** (PR #751, `68d5d86707`) — A smaller `cargo test -p` set can change feature unification and recompile 24–40 crates (119–138 s). For live NATS, reuse the `orbit / test` package list plus any extra `nats_packages` (0.5 s warm build, zero recompiles). Run with `--test-threads=4` (5.4 s on smaller suites).
+- **Compiler flags** — Measure with the same cache first. Under `sccache`, `CARGO_PROFILE_TEST_DEBUG=0` added 2.3 s (207.9 versus 205.6 s).
+- **SQLite fixtures** (PR #752, `d95ee4072c`) — Profile before tuning parallelism. Per-test `.refresh_database()` migrations on `sqlite::memory:` took 94.1% of CPU (2,866 s in kernel space). Under `#[cfg(test)]`, migrate once, cache a `VACUUM INTO` snapshot in `OnceLock<Vec<u8>>` and give each test a private WAL database copy under a `0700` directory. The 1,047 `orbit-gateway` tests ran in 48.54 s, down from 422.55 s (8.7× faster, 41 fewer lines).
+- **Shared fixtures** (PR #761, `d4839dc6f5`) — Applying the same pattern in `gateway-core::testing` and `ext-tasks` cut test time from 77.2 to 25.4 s for four core siblings (3×) and from 157.4 to 87.8 s across all 13 affected crates (−69.6 s).
+- **Idle timeouts** (PR #764, `40a63eccfd`) — Preserve the failure under test. Use `tokio::time::pause()` around deadlines in `conn-mcp` and `conn-preview`. In `conn-provider-claude`, keep the pre-init error stream open through retry and let only teardown exit early. Removing three 8–20 s waits cut test time from 49.4 to 23.0 s (−26.4 s, +15/−4 test lines).
 
 ## Wave 2 lessons
 
