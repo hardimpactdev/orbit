@@ -3,7 +3,8 @@
 //!
 //! `instance.create` runs its phases in this order, and a failure in any of them deletes the clone:
 //!
-//! 1. `clone`, `network`, `start`: the clone of the template, `shared` NAT with the Conn Server forward, and a boot.
+//! 1. `clone`, `network`, `start`: the clone of the stopped template, `shared` NAT with the Conn Server forward, no
+//!    clipboard, drag-and-drop or shared folder, and a boot.
 //! 2. The AI forwarder admits the clone before one transfer installs both sets of files.
 //!    `home` installs the order's `agent_home_files` under the guest account's `~/.orbit`.
 //! 3. `model`: `~/.config/orbit/model.env` and
@@ -33,8 +34,10 @@ use super::cli::{DisplayPreset, GUEST_CONN_PORT, VmpalCommand};
 use super::done;
 use super::git::{FirstCheckout, Origin, apply_guest_bundle, prepare_host_bundle};
 use super::guest::{GUEST_CONN_LAUNCH_AGENT, GUEST_CONN_STATE, GuestFile, GuestVm};
-use super::names::{clone_name, orbit_clone_instance, validate_template_name};
-use super::parse::{VmEntry, is_vm_limit_error, orphans, parse_list, parse_status};
+use super::names::{clone_name, is_converge_clone, orbit_clone_instance, validate_template_name};
+use super::parse::{
+    VmEntry, is_vm_limit_error, orphans, parse_info, parse_list, parse_status, templates,
+};
 use super::ports::MIN_PORT;
 
 /// What one `vmpal` run answered.
@@ -316,11 +319,22 @@ pub(crate) fn create(
     let name = clone_name(params.instance_id);
 
     let listed = list(host).map_err(|e| failed("clone", e))?;
-    if !listed.iter().any(|vm| vm.name == template.name) {
+    let Some(source) = listed.iter().find(|vm| vm.name == template.name) else {
         return Err(invalid(format!(
             "vm template {} does not exist on this node",
             template.name
         )));
+    };
+    // A running template's disk is still changing, so a clone of it would not be the sealed template.
+    if !source.is_stopped() {
+        return Err(failed(
+            "clone",
+            format!(
+                "vm template {} is {}, not stopped: only a stopped template is cloned",
+                template.name,
+                source.state.as_deref().unwrap_or("in an unknown state")
+            ),
+        ));
     }
     if listed.iter().any(|vm| vm.name == name) {
         remove_clone(host, &name)
@@ -358,7 +372,9 @@ pub(crate) fn create(
         host_port,
         display: Some(DisplayPreset::Retina1440x900),
     };
-    checked(host, &configure).map_err(|e| rollback(failed("network", e)))?;
+    checked(host, &configure)
+        .and_then(|_| isolate(host, &name))
+        .map_err(|e| rollback(failed("network", e)))?;
     phases["network"] = done(started.elapsed());
 
     let (address, environment, commit) = std::thread::scope(|scope| {
@@ -421,6 +437,39 @@ pub(crate) fn create(
         "conn": conn,
         "phases": phases,
     }))
+}
+
+/// Proves the clone shares nothing with the host before it boots: `Configure` turned the clipboard and drag-and-drop
+/// off, and each shared folder `info` lists is removed. `info` must then show no clipboard, no drag-and-drop and no
+/// shared folder; anything else fails closed.
+fn isolate(host: &dyn Host, name: &str) -> Result<(), String> {
+    let info = VmpalCommand::Info {
+        name: name.to_owned(),
+    };
+    let posture = parse_info(&checked(host, &info)?.stdout)?;
+    if posture.is_isolated() {
+        return Ok(());
+    }
+    for folder in posture.shared_folders {
+        checked(
+            host,
+            &VmpalCommand::Unshare {
+                name: name.to_owned(),
+                folder,
+            },
+        )?;
+    }
+    let posture = parse_info(&checked(host, &info)?.stdout)?;
+    if posture.is_isolated() {
+        Ok(())
+    } else {
+        Err(format!(
+            "the clone still shares with the host (clipboard {}, drag-and-drop {}, shared folders {})",
+            posture.clipboard,
+            posture.drag_and_drop,
+            posture.shared_folders.len()
+        ))
+    }
 }
 
 /// Boot and configure the guest while the host prepares the optional Git bundle.
@@ -737,6 +786,49 @@ pub(crate) fn reconcile_orphans(
     first_error.map_or(Ok(removed), Err)
 }
 
+/// Deletes every converge work and verify clone VMPal holds: no converge outlives the agent process that ran it. A
+/// clone that is not stopped is turned off first. Task clones, templates and user VMs are never touched.
+///
+/// Returns the clones removed. One clone that cannot be removed does not stop the rest; the first failure is returned
+/// after the sweep.
+///
+/// # Errors
+/// The list could not be read, or a clone could not be removed.
+pub(crate) fn sweep_converge_orphans(host: &dyn Host) -> Result<Vec<String>, String> {
+    let mut removed = Vec::new();
+    let mut first_error = None;
+    for vm in list(host)?
+        .into_iter()
+        .filter(|vm| is_converge_clone(&vm.name))
+    {
+        if !vm.is_stopped() {
+            let stop = VmpalCommand::Stop {
+                name: vm.name.clone(),
+                force: true,
+            };
+            // `delete --force` turns a running VM off as well, so a failed stop only leaves that to the delete.
+            if let Err(error) = checked(host, &stop) {
+                tracing::warn!(vm = %vm.name, %error, "could not stop a leftover converge clone");
+            }
+        }
+        match remove_clone(host, &vm.name) {
+            Ok(()) => removed.push(vm.name),
+            Err(e) => {
+                first_error.get_or_insert(format!("{}: {e}", vm.name));
+            }
+        }
+    }
+    first_error.map_or(Ok(removed), Err)
+}
+
+/// The sealed templates VMPal holds: stopped VMs that are not Orbit's ephemeral clones, sorted.
+///
+/// # Errors
+/// The list could not be read.
+pub(crate) fn vm_templates(host: &dyn Host) -> Result<Vec<String>, String> {
+    Ok(templates(&list(host)?))
+}
+
 /// The Instance IDs of the Orbit clones VMPal holds.
 ///
 /// # Errors
@@ -938,6 +1030,10 @@ pub(crate) mod fake {
         })
     }
 
+    /// `info --json` of a clone that shares nothing with the host.
+    const ISOLATED_INFO: &str =
+        r#"{"settings":{"clipboard":false,"dragAndDrop":false,"sharedFolders":[]}}"#;
+
     /// `list --json` as the real CLI prints it.
     pub(crate) fn list_of(names: &[&str]) -> String {
         let vms: Vec<Value> = names
@@ -1066,6 +1162,7 @@ pub(crate) mod fake {
                     ok(&list_of(&names))
                 }
                 VmpalCommand::Status { .. } => ok(r#"{"state":"running"}"#),
+                VmpalCommand::Info { .. } => ok(ISOLATED_INFO),
                 // The first checkout's script answers the commit it was asked to check out, its fourth argument.
                 VmpalCommand::Exec { command, .. }
                     if command.get(2).map(String::as_str) == Some(CONN_READY_SCRIPT) =>
@@ -1086,7 +1183,9 @@ pub(crate) mod fake {
                     ok(&format!("{}\n", command[7]))
                 }
                 VmpalCommand::Configure { .. }
+                | VmpalCommand::Unshare { .. }
                 | VmpalCommand::Start { .. }
+                | VmpalCommand::Stop { .. }
                 | VmpalCommand::Exec { .. }
                 | VmpalCommand::Copy { .. } => ok(""),
             }
@@ -1196,8 +1295,8 @@ mod tests {
     }
 
     /// The lifecycle words of a create without a checkout, after `list` and before nothing else.
-    const PLAIN_CREATE: [&str; 9] = [
-        "list", "clone", "set", "start", "status", // the VM
+    const PLAIN_CREATE: [&str; 10] = [
+        "list", "clone", "set", "info", "start", "status", // the VM
         "cp", "exec", // the model files
         "exec", "exec", // Conn Server restart and readiness
     ];
@@ -1229,8 +1328,17 @@ mod tests {
         assert!(host.has_vm("mac-base"));
         let set = host.runs.borrow()[2].args();
         assert_eq!(
-            set[set.len() - 4..],
-            ["--forward", "41000:3773", "--display", "1440x900@2x"]
+            set[set.len() - 8..],
+            [
+                "--forward",
+                "41000:3773",
+                "--clipboard",
+                "off",
+                "--drag-and-drop",
+                "off",
+                "--display",
+                "1440x900@2x"
+            ]
         );
     }
 
@@ -1366,7 +1474,7 @@ mod tests {
     fn assert_clean(host: &FakeHost) {
         let home = host.guest_home.as_ref().unwrap();
         let runs = host.runs.borrow();
-        let VmpalCommand::Copy { from, .. } = &runs[5] else {
+        let VmpalCommand::Copy { from, .. } = &runs[6] else {
             panic!("missing copy")
         };
         assert!(!std::path::Path::new(from).parent().unwrap().exists());
@@ -1395,7 +1503,7 @@ mod tests {
         params["agent_home_files"][1]["content"] = json!(content);
         run(&host, &params).unwrap();
         assert_eq!(&host.words()[..PLAIN_CREATE.len()], PLAIN_CREATE);
-        assert_eq!(position(&host, "kickstart"), 7);
+        assert_eq!(position(&host, "kickstart"), 8);
         assert_eq!(host.copies.borrow().len(), 1);
         assert_clean(&host);
         let mode = |path| home.path().join(path).metadata().unwrap().mode() & 0o7777;
@@ -1664,7 +1772,7 @@ fi"#,
         assert_eq!(error.phase(), Some("model"));
         assert_eq!(
             host.words(),
-            ["list", "clone", "set", "start", "status", "delete"]
+            ["list", "clone", "set", "info", "start", "status", "delete"]
         );
         assert!(host.copies.borrow().is_empty());
         assert!(!host.has_vm("orbit-task-7"));
@@ -1916,6 +2024,76 @@ fi"#,
     }
 
     #[test]
+    fn a_template_that_is_not_stopped_is_never_cloned() {
+        for state in ["running", "starting", "stopping"] {
+            let host = FakeHost::with_template("mac-base");
+            host.answer(
+                "list",
+                ok(&json!({"vms": [{"name": "mac-base", "state": state}]}).to_string()),
+            );
+            let error = run(&host, &order(json!({}))).unwrap_err();
+            assert_eq!(error.phase(), Some("clone"), "{state}");
+            assert!(error.message().contains("not stopped"), "{state}");
+            assert!(error.message().contains(state), "{state}");
+            assert_eq!(host.words(), ["list"], "{state}");
+        }
+        // The state is read without regard to case.
+        let host = FakeHost::with_template("mac-base");
+        host.answer(
+            "list",
+            ok(r#"{"vms":[{"name":"mac-base","state":"Stopped"}]}"#),
+        );
+        run(&host, &order(json!({}))).unwrap();
+    }
+
+    #[test]
+    fn shared_folders_are_removed_before_the_clone_boots() {
+        let host = FakeHost::with_template("mac-base");
+        host.answer(
+            "info",
+            ok(r#"{"settings":{"clipboard":false,"dragAndDrop":false,
+                "sharedFolders":["/Users/nick/Code",{"path":"/Volumes/Data","name":"data"}]}}"#),
+        );
+        run(&host, &order(json!({}))).unwrap();
+        assert_eq!(
+            host.words()[..7],
+            ["list", "clone", "set", "info", "set", "set", "info"]
+        );
+        let unshared: Vec<Vec<String>> = host.runs.borrow()[4..6]
+            .iter()
+            .map(VmpalCommand::args)
+            .collect();
+        assert_eq!(
+            unshared,
+            [
+                ["set", "orbit-task-7", "--unshare", "/Users/nick/Code"],
+                ["set", "orbit-task-7", "--unshare", "/Volumes/Data"],
+            ]
+        );
+        assert!(position(&host, "--unshare") < position(&host, "start"));
+    }
+
+    #[test]
+    fn a_clone_that_still_shares_with_the_host_is_removed_before_it_boots() {
+        let cases = [
+            r#"{"settings":{"clipboard":false,"dragAndDrop":false,"sharedFolders":["/Users/nick"]}}"#,
+            r#"{"settings":{"clipboard":true,"dragAndDrop":false,"sharedFolders":[]}}"#,
+            r#"{"settings":{"clipboard":false,"dragAndDrop":true,"sharedFolders":[]}}"#,
+            r#"{"settings":{"clipboard":false,"dragAndDrop":false}}"#,
+        ];
+        for info in cases {
+            let host = FakeHost::with_template("mac-base");
+            host.answer("info", ok(info));
+            host.answer("info", ok(info));
+            let error = run(&host, &order(json!({}))).unwrap_err();
+            assert_eq!(error.phase(), Some("network"), "{info}");
+            assert!(!host.words().contains(&"start".to_owned()), "{info}");
+            assert!(!host.has_vm("orbit-task-7"), "{info}");
+            assert!(host.has_vm("mac-base"), "{info}");
+        }
+    }
+
+    #[test]
     fn a_failed_clone_leaves_no_vm() {
         let host = FakeHost::with_template("mac-base");
         host.answer("clone", exit_error("copy failed"));
@@ -1931,12 +2109,15 @@ fi"#,
 
     #[test]
     fn a_failed_network_or_start_removes_the_partial_clone() {
-        for word in ["set", "start", "status"] {
+        for word in ["set", "info", "start", "status"] {
             let host = FakeHost::with_template("mac-base");
             host.answer(word, exit_error("boom"));
             let origin = FakeOrigin::default();
             let error = create(&host, &services(&origin), &task_order()).unwrap_err();
-            assert_eq!(origin.tokens.lock().unwrap().is_empty(), word == "set");
+            assert_eq!(
+                origin.tokens.lock().unwrap().is_empty(),
+                matches!(word, "set" | "info")
+            );
             assert_ne!(error.code(), INSTANCE_VM_LIMIT_REACHED, "{word}");
             assert!(!host.has_vm("orbit-task-7"), "{word}");
             assert!(host.has_vm("mac-base"));
@@ -2042,6 +2223,85 @@ fi"#,
         for kept in ["orbit-task-1", "mac-base", "mac-vm"] {
             assert!(host.has_vm(kept), "{kept}");
         }
+    }
+
+    #[test]
+    fn the_sweep_removes_only_converge_clones_and_stops_running_ones_first() {
+        let host = FakeHost::default();
+        let listed = [
+            ("nick-vm", "running"),
+            ("orbit-macos-abc", "stopped"),
+            ("orbit-task-3", "running"),
+            ("orbit-task-4", "stopped"),
+            ("orbit-converge-work-abc", "running"),
+            ("orbit-converge-verify-abc", "stopped"),
+        ];
+        let vms: Vec<Value> = listed
+            .iter()
+            .map(|(name, state)| json!({"name": name, "state": state}))
+            .collect();
+        host.answer("list", ok(&json!({ "vms": vms }).to_string()));
+        for (name, _) in listed {
+            host.vms.borrow_mut().insert(name.into());
+        }
+        let removed = sweep_converge_orphans(&host).unwrap();
+        assert_eq!(
+            removed,
+            ["orbit-converge-work-abc", "orbit-converge-verify-abc"]
+        );
+        let mutations: Vec<Vec<String>> = host
+            .runs
+            .borrow()
+            .iter()
+            .filter(|c| !matches!(c, VmpalCommand::List))
+            .map(VmpalCommand::args)
+            .collect();
+        assert_eq!(
+            mutations,
+            [
+                vec!["stop", "orbit-converge-work-abc", "--force"],
+                vec![
+                    "delete",
+                    "orbit-converge-work-abc",
+                    "--force",
+                    "--permanently"
+                ],
+                vec![
+                    "delete",
+                    "orbit-converge-verify-abc",
+                    "--force",
+                    "--permanently"
+                ],
+            ]
+        );
+        for kept in ["nick-vm", "orbit-macos-abc", "orbit-task-3", "orbit-task-4"] {
+            assert!(host.has_vm(kept), "{kept}");
+        }
+        // Nothing left to sweep, and an unreadable list is an error that removes nothing.
+        assert!(sweep_converge_orphans(&host).unwrap().is_empty());
+        host.answer("list", ok("garbage"));
+        assert!(sweep_converge_orphans(&host).is_err());
+    }
+
+    #[test]
+    fn vm_templates_are_the_stopped_vms_that_are_not_ephemeral_clones() {
+        let host = FakeHost::default();
+        host.answer(
+            "list",
+            ok(r#"{"vms":[
+                {"name":"orbit-macos-b","state":"stopped","id":"1","path":"/x","cpuCount":4,"memoryGB":8},
+                {"name":"nick-vm","state":"running"},
+                {"name":"orbit-macos-a","state":"stopped"},
+                {"name":"orbit-task-1","state":"stopped"},
+                {"name":"orbit-converge-work-1","state":"stopped"},
+                {"name":"orbit-converge-verify-1","state":"stopped"}]}"#),
+        );
+        assert_eq!(
+            vm_templates(&host).unwrap(),
+            ["orbit-macos-a", "orbit-macos-b"]
+        );
+        host.answer("list", exit_error("vmpal is not installed"));
+        assert!(vm_templates(&host).is_err());
     }
 
     #[test]

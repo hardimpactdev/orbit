@@ -140,6 +140,10 @@ pub struct NodeState {
     /// Power of the routed development Instances and any other Instances the node keeps asleep.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub instance_power: BTreeMap<u64, crate::PowerState>,
+    /// A macOS node's sealed VM templates: the names of the stopped VMPal VMs that are not Orbit's ephemeral clones,
+    /// sorted. Linux nodes and older macOS agents report none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vm_templates: Vec<String>,
 }
 
 impl Serialize for NodeState {
@@ -330,6 +334,7 @@ mod tests {
             bridge_address: None,
             firewall: None,
             instance_power: BTreeMap::new(),
+            vm_templates: Vec::new(),
         }
     }
 
@@ -400,6 +405,22 @@ mod tests {
         let state = state();
         let mut report = serde_json::to_value(&state).unwrap();
         report["metrics"] = serde_json::json!({"uptime_seconds": 3600, "cores": [0.25]});
+        assert_eq!(serde_json::from_value::<NodeState>(report).unwrap(), state);
+    }
+
+    #[test]
+    fn vm_templates_are_optional_in_node_state() {
+        let mut state = state();
+        let older = serde_json::to_value(&state).unwrap();
+        assert!(older.get("vm_templates").is_none());
+        assert_eq!(serde_json::from_value::<NodeState>(older).unwrap(), state);
+
+        state.vm_templates = vec!["mac-base".into(), "orbit-macos-abc123".into()];
+        let report = serde_json::to_value(&state).unwrap();
+        assert_eq!(
+            report["vm_templates"],
+            serde_json::json!(["mac-base", "orbit-macos-abc123"])
+        );
         assert_eq!(serde_json::from_value::<NodeState>(report).unwrap(), state);
     }
 

@@ -2178,6 +2178,7 @@ fn applied_report(
         broker: None,
         dns_resolution: None,
         instance_power: Default::default(),
+        vm_templates: Vec::new(),
         node: node.into(),
         observed_at: Utc::now(),
         tool_names: Default::default(),

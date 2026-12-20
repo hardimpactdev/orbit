@@ -21,18 +21,55 @@ const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 pub(crate) struct SystemHost {
     run_as: Option<u32>,
     cancel: Option<Arc<AtomicBool>>,
+    /// A cap on every run's time limit, below the command's own.
+    cap: Option<Duration>,
 }
 
 impl SystemHost {
     pub(crate) fn new(run_as: Option<u32>) -> Self {
-        Self {
-            run_as,
-            cancel: None,
-        }
+        Self::with_cancel(run_as, None)
     }
 
     pub(crate) fn with_cancel(run_as: Option<u32>, cancel: Option<Arc<AtomicBool>>) -> Self {
-        Self { run_as, cancel }
+        Self {
+            run_as,
+            cancel,
+            cap: None,
+        }
+    }
+
+    /// Caps every run at `cap`: a run still going then has its process group killed.
+    pub(crate) fn capped(mut self, cap: Duration) -> Self {
+        self.cap = Some(cap);
+        self
+    }
+
+    /// How long `command` may run on this host.
+    pub(super) fn limit(&self, command: &VmpalCommand) -> Duration {
+        let limit = limit(command);
+        self.cap.map_or(limit, |cap| cap.min(limit))
+    }
+
+    /// Runs `argv` within `limit`, killing its process group on timeout or cancellation.
+    fn run_argv(&self, argv: &[String], limit: Duration) -> Result<CmdOutput, String> {
+        let mut run =
+            orbit_command::BoundedCommand::from_argv(argv, limit).ok_or("empty vmpal command")?;
+        run.output_limit(OUTPUT_LIMIT)
+            .on_overflow(orbit_command::Overflow::Truncate);
+        if let Some(cancel) = &self.cancel {
+            run.cancel_on(Arc::clone(cancel));
+        }
+        match run.run() {
+            Ok(out) => Ok(CmdOutput {
+                success: out.success(),
+                code: out.code(),
+                stdout: out.stdout_lossy(),
+                stderr: out.stderr_lossy(),
+            }),
+            Err(orbit_command::Error::Cancelled(_)) => Err("cancelled".into()),
+            Err(orbit_command::Error::TimedOut(_)) => Err("timed out".into()),
+            Err(e) => Err(e.to_string()),
+        }
     }
 }
 
@@ -101,33 +138,73 @@ impl Host for SystemHost {
     }
 
     fn run(&self, command: &VmpalCommand) -> Result<CmdOutput, String> {
-        let argv = argv(self.run_as, command);
-        let mut run = orbit_command::BoundedCommand::from_argv(&argv, limit(command))
-            .ok_or("empty vmpal command")?;
-        run.output_limit(OUTPUT_LIMIT)
-            .on_overflow(orbit_command::Overflow::Truncate);
-        if let Some(cancel) = &self.cancel {
-            run.cancel_on(Arc::clone(cancel));
-        }
-        match run.run() {
-            Ok(out) => Ok(CmdOutput {
-                success: out.success(),
-                code: out.code(),
-                stdout: out.stdout_lossy(),
-                stderr: out.stderr_lossy(),
-            }),
-            Err(orbit_command::Error::Cancelled(_)) => Err("cancelled".into()),
-            Err(orbit_command::Error::TimedOut(_)) => Err("timed out".into()),
-            Err(e) => Err(e.to_string()),
-        }
+        self.run_argv(&argv(self.run_as, command), self.limit(command))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
 
     use super::*;
+
+    fn sleeper() -> Vec<String> {
+        vec!["/bin/sleep".into(), "30".into()]
+    }
+
+    #[test]
+    fn a_cap_lowers_every_limit_but_never_raises_one() {
+        let host = SystemHost::new(None);
+        assert_eq!(host.limit(&VmpalCommand::List), QUICK_LIMIT);
+        let capped = host.capped(Duration::from_secs(5));
+        assert_eq!(capped.limit(&VmpalCommand::List), Duration::from_secs(5));
+        let exec = VmpalCommand::Exec {
+            name: "x".into(),
+            cwd: None,
+            timeout: Duration::from_secs(1),
+            command: vec!["/bin/true".into()],
+        };
+        assert_eq!(
+            SystemHost::new(None)
+                .capped(Duration::from_secs(60))
+                .limit(&exec),
+            Duration::from_secs(1) + GRACE
+        );
+    }
+
+    #[test]
+    fn a_run_past_its_limit_is_killed_promptly() {
+        let started = Instant::now();
+        let error = SystemHost::new(None)
+            .run_argv(&sleeper(), Duration::from_millis(200))
+            .unwrap_err();
+        assert_eq!(error, "timed out");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn cancellation_kills_a_running_command_and_refuses_the_next() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let host = SystemHost::with_cancel(None, Some(Arc::clone(&cancel)));
+        let signal = std::thread::spawn({
+            let cancel = Arc::clone(&cancel);
+            move || {
+                std::thread::sleep(Duration::from_millis(200));
+                cancel.store(true, Ordering::Release);
+            }
+        });
+        let started = Instant::now();
+        assert_eq!(
+            host.run_argv(&sleeper(), QUICK_LIMIT).unwrap_err(),
+            "cancelled"
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+        signal.join().unwrap();
+        // Once cancelled, a VMPal run fails before anything spawns.
+        assert_eq!(host.run(&VmpalCommand::List).unwrap_err(), "cancelled");
+    }
 
     #[test]
     fn the_staged_file_is_private_and_gone_once_dropped() {

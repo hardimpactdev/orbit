@@ -1,9 +1,13 @@
-//! Names of VMPal templates and task clones, validated before any command or path is built from them.
+//! Names of VMPal templates, task clones and converge clones, validated before any command or path is built from them.
 
 use orbit_proto::ActionError;
 
 /// The prefix of every clone Orbit makes. Reconciliation touches only names of this shape.
 pub(crate) const CLONE_PREFIX: &str = "orbit-task-";
+/// The prefix of a converge run's work clone, where the base's steps run.
+pub(crate) const CONVERGE_WORK_PREFIX: &str = "orbit-converge-work-";
+/// The prefix of a converge run's verify clone, which boots the sealed result once before it serves tasks.
+pub(crate) const CONVERGE_VERIFY_PREFIX: &str = "orbit-converge-verify-";
 
 /// The longest template or clone name.
 const MAX_NAME_LEN: usize = 64;
@@ -48,6 +52,23 @@ pub(crate) fn orbit_clone_instance(name: &str) -> Option<u64> {
     let id: u64 = digits.parse().ok()?;
     // Only the canonical spelling is ours: `orbit-task-007` is not the name `clone_name(7)` makes.
     (clone_name(id) == name).then_some(id)
+}
+
+/// Whether `name` is a converge work or verify clone: one of the converge prefixes and a non-empty rest.
+///
+/// No converge outlives its agent process, so the startup sweep deletes every such clone.
+pub(crate) fn is_converge_clone(name: &str) -> bool {
+    [CONVERGE_WORK_PREFIX, CONVERGE_VERIFY_PREFIX]
+        .iter()
+        .any(|prefix| {
+            name.strip_prefix(prefix)
+                .is_some_and(|rest| !rest.is_empty())
+        })
+}
+
+/// Whether `name` is one of Orbit's ephemeral clones (a task clone or a converge clone), so never a template.
+pub(crate) fn is_ephemeral_clone(name: &str) -> bool {
+    name.starts_with(CLONE_PREFIX) || is_converge_clone(name)
 }
 
 #[cfg(test)]
@@ -103,6 +124,28 @@ mod tests {
             "orbit-task-99999999999999999999999",
         ] {
             assert_eq!(orbit_clone_instance(foreign), None, "{foreign}");
+        }
+    }
+
+    #[test]
+    fn converge_clones_and_task_clones_are_ephemeral_and_nothing_else_is() {
+        for converge in ["orbit-converge-work-1", "orbit-converge-verify-abc123"] {
+            assert!(is_converge_clone(converge), "{converge}");
+            assert!(is_ephemeral_clone(converge), "{converge}");
+        }
+        assert!(!is_converge_clone("orbit-task-7"));
+        assert!(is_ephemeral_clone("orbit-task-7"));
+        assert!(is_ephemeral_clone("orbit-task-007"));
+        for template in [
+            "orbit-converge-work-",
+            "orbit-converge-verify-",
+            "orbit-converge-1",
+            "my-orbit-converge-work-1",
+            "orbit-macos-abc123",
+            "nick-vm",
+            "mac-base",
+        ] {
+            assert!(!is_ephemeral_clone(template), "{template}");
         }
     }
 }

@@ -1319,6 +1319,7 @@ mod tests {
             broker: None,
             dns_resolution: None,
             instance_power: Default::default(),
+            vm_templates: Vec::new(),
             node: "n1".into(),
             observed_at: Utc::now(),
             tool_names: BTreeMap::new(),

@@ -148,6 +148,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
                 BTreeMap::new()
             }
         },
+        vm_templates: Vec::new(),
     }
 }
 

@@ -1,14 +1,15 @@
-//! Reads what `vmpal` prints: the VM list, one VM's status, and Apple's VM-limit refusal.
+//! Reads what `vmpal` prints: the VM list, one VM's status and settings, and Apple's VM-limit refusal.
 //!
-//! The shapes are those of the installed VMPal: `list --json` is `{"vms":[{"name","state",...}]}` and a running VM's
-//! `status --json` is `{"state":"running","vm":{"internetAddress",...},...}`. A VM that is not running has no status
-//! JSON: `status` exits 1 with a plain message.
+//! The shapes are those of the installed VMPal: `list --json` is `{"vms":[{"name","state",...}]}`, a running VM's
+//! `status --json` is `{"state":"running","vm":{"internetAddress",...},...}` and `info --json` holds
+//! `{"settings":{"clipboard","dragAndDrop","sharedFolders",...},...}`. A VM that is not running has no status JSON:
+//! `status` exits 1 with a plain message.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use serde::Deserialize;
 
-use super::names::orbit_clone_instance;
+use super::names::{is_ephemeral_clone, orbit_clone_instance};
 
 /// One VM of `vmpal list --json`. Fields this agent does not read are ignored.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -64,6 +65,59 @@ struct StatusVm {
     internet_address: Option<String>,
 }
 
+/// What `vmpal info <name> --json` says of the VM's sharing with the host.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct VmPosture {
+    pub(crate) clipboard: bool,
+    pub(crate) drag_and_drop: bool,
+    /// Each shared folder as `set --unshare` takes it: its path, else its name.
+    pub(crate) shared_folders: Vec<String>,
+}
+
+impl VmPosture {
+    /// No clipboard, no drag-and-drop and no shared folder.
+    pub(crate) fn is_isolated(&self) -> bool {
+        !self.clipboard && !self.drag_and_drop && self.shared_folders.is_empty()
+    }
+}
+
+#[derive(Deserialize)]
+struct InfoJson {
+    settings: InfoSettings,
+}
+
+/// The three settings are required: an `info` that does not state them cannot show the VM is isolated.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InfoSettings {
+    clipboard: bool,
+    drag_and_drop: bool,
+    shared_folders: Vec<SharedFolder>,
+}
+
+/// One entry of `settings.sharedFolders`: a plain path or name, or an object with `path` and `name`.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SharedFolder {
+    Plain(String),
+    Entry {
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+    },
+}
+
+impl SharedFolder {
+    fn target(self) -> Option<String> {
+        match self {
+            Self::Plain(target) => Some(target),
+            Self::Entry { path, name } => path.or(name),
+        }
+        .filter(|target| !target.is_empty())
+    }
+}
+
 /// The VMs of `vmpal list --json`.
 pub(crate) fn parse_list(stdout: &str) -> Result<Vec<VmEntry>, String> {
     serde_json::from_str::<VmList>(stdout)
@@ -81,6 +135,28 @@ pub(crate) fn parse_status(stdout: &str) -> Result<VmStatus, String> {
             .vm
             .internet_address
             .filter(|a| a.parse::<std::net::Ipv4Addr>().is_ok()),
+    })
+}
+
+/// The sharing settings of `vmpal info <name> --json`. A shared folder with neither a path nor a name is an error, since
+/// it cannot be removed.
+pub(crate) fn parse_info(stdout: &str) -> Result<VmPosture, String> {
+    let info: InfoJson = serde_json::from_str(stdout)
+        .map_err(|e| format!("vmpal info is not the expected JSON: {e}"))?;
+    let shared_folders = info
+        .settings
+        .shared_folders
+        .into_iter()
+        .map(|folder| {
+            folder
+                .target()
+                .ok_or_else(|| "vmpal info lists a shared folder without a path or name".to_owned())
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(VmPosture {
+        clipboard: info.settings.clipboard,
+        drag_and_drop: info.settings.drag_and_drop,
+        shared_folders,
     })
 }
 
@@ -103,6 +179,17 @@ pub(crate) fn orphans(listed: &[VmEntry], inventory: &HashSet<u64>) -> Vec<Strin
         .iter()
         .filter(|vm| orbit_clone_instance(&vm.name).is_some_and(|id| !inventory.contains(&id)))
         .map(|vm| vm.name.clone())
+        .collect()
+}
+
+/// The templates of `listed`: the names of stopped VMs that are not Orbit's ephemeral clones, sorted and deduplicated.
+pub(crate) fn templates(listed: &[VmEntry]) -> Vec<String> {
+    listed
+        .iter()
+        .filter(|vm| vm.is_stopped() && !is_ephemeral_clone(&vm.name))
+        .map(|vm| vm.name.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect()
 }
 
@@ -150,6 +237,69 @@ mod tests {
         assert!(!parse_status(r#"{"state":"stopped"}"#).unwrap().running);
         assert!(parse_status("[]").is_err());
         assert!(parse_status(r#"{"vm":{}}"#).is_err());
+    }
+
+    #[test]
+    fn info_reads_sharing_settings_with_string_or_object_shared_folders() {
+        let info = parse_info(
+            r#"{"id":"A","name":"orbit-task-7","settings":{"clipboard":true,"dragAndDrop":false,"cpuCount":4,
+                "sharedFolders":["/Users/nick/Code",{"path":"/Volumes/Data","name":"data"},{"name":"tmp"}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            info,
+            VmPosture {
+                clipboard: true,
+                drag_and_drop: false,
+                shared_folders: vec![
+                    "/Users/nick/Code".into(),
+                    "/Volumes/Data".into(),
+                    "tmp".into()
+                ],
+            }
+        );
+        assert!(!info.is_isolated());
+        let isolated = parse_info(
+            r#"{"settings":{"clipboard":false,"dragAndDrop":false,"sharedFolders":[]}}"#,
+        )
+        .unwrap();
+        assert!(isolated.is_isolated());
+        // Settings that cannot show isolation fail closed.
+        for bad in [
+            r#"{"settings":{"dragAndDrop":false,"sharedFolders":[]}}"#,
+            r#"{"settings":{"clipboard":false,"sharedFolders":[]}}"#,
+            r#"{"settings":{"clipboard":false,"dragAndDrop":false}}"#,
+            r#"{"settings":{"clipboard":false,"dragAndDrop":false,"sharedFolders":[{}]}}"#,
+            r#"{"settings":{"clipboard":false,"dragAndDrop":false,"sharedFolders":[""]}}"#,
+            r#"{"name":"x"}"#,
+            "not json",
+        ] {
+            assert!(parse_info(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn templates_are_stopped_vms_that_are_not_ephemeral_clones() {
+        let vm = |name: &str, state: &str| VmEntry {
+            name: name.into(),
+            state: Some(state.into()),
+        };
+        let listed = [
+            vm("orbit-macos-b", "stopped"),
+            vm("nick-vm", "running"),
+            vm("mac-base", "Stopped"),
+            vm("orbit-task-3", "stopped"),
+            vm("orbit-converge-work-1", "stopped"),
+            vm("orbit-converge-verify-1", "stopped"),
+            vm("orbit-macos-a", "stopping"),
+            vm("mac-base", "stopped"),
+            VmEntry {
+                name: "unknown".into(),
+                state: None,
+            },
+        ];
+        assert_eq!(templates(&listed), ["mac-base", "orbit-macos-b"]);
+        assert!(templates(&[]).is_empty());
     }
 
     #[test]

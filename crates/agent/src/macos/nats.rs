@@ -87,6 +87,11 @@ impl MacContext {
         }
         let tool_names = host::tool_names_for_node_state(&scan.items);
         let (tool_updates, tool_updates_checked_at) = self.sync.cached_updates();
+        let vm_templates = if self.awaiting_fixed_path {
+            Vec::new()
+        } else {
+            self.vm_templates()
+        };
         NodeState {
             apt_auto_upgrades_disabled: None,
             fleet_root_ca_sha256: None,
@@ -116,7 +121,24 @@ impl MacContext {
             broker: None,
             dns_resolution: None,
             instance_power: BTreeMap::new(),
+            vm_templates,
         }
+    }
+
+    /// The sealed VM templates VMPal holds; none when VMPal is missing, its list cannot be read within its short limit,
+    /// or the agent shuts down.
+    fn vm_templates(&self) -> Vec<String> {
+        if !vmpal::installed() {
+            tracing::debug!("VMPal is not installed; the node state lists no VM templates");
+            return Vec::new();
+        }
+        vmpal_run_as(self.primary_user.as_deref())
+            .map_err(|err| err.message().to_owned())
+            .and_then(|run_as| vmpal::vm_templates(run_as, host::shutdown_flag()))
+            .unwrap_or_else(|err| {
+                tracing::warn!(%err, "could not list the VMPal templates for node state");
+                Vec::new()
+            })
     }
 }
 
@@ -1017,6 +1039,34 @@ pub async fn restore_ai_clones(ctx: &Arc<MacContext>, shutdown: &CancellationTok
             tracing::warn!(%err, "could not list the VMPal clones for model forwarding")
         }
         Err(err) => tracing::warn!(%err, "listing the VMPal clones for model forwarding panicked"),
+    }
+}
+
+/// Deletes the converge clones an earlier agent process left behind. A failure, or a Mac without VMPal, only logs.
+/// Shutdown kills the running VMPal command and returns once it is gone.
+pub async fn sweep_converge_orphans(ctx: &Arc<MacContext>, shutdown: &CancellationToken) {
+    let user = ctx.primary_user.clone();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&cancel);
+    let mut sweep = tokio::task::spawn_blocking(move || {
+        vmpal_run_as(user.as_deref())
+            .map_err(|err| err.message().to_owned())
+            .and_then(|run_as| vmpal::sweep_converge_orphans(run_as, flag))
+    });
+    let outcome = tokio::select! {
+        result = &mut sweep => result,
+        () = shutdown.cancelled() => {
+            // Dropping the blocking task would leave the CLI running until its two-minute timeout.
+            cancel.store(true, Ordering::Release);
+            let _ = sweep.await;
+            return;
+        }
+    };
+    match outcome {
+        Ok(Ok(removed)) if removed.is_empty() => {}
+        Ok(Ok(removed)) => tracing::info!(?removed, "removed leftover converge clones"),
+        Ok(Err(err)) => tracing::warn!(%err, "could not sweep leftover converge clones"),
+        Err(err) => tracing::warn!(%err, "sweeping leftover converge clones panicked"),
     }
 }
 
