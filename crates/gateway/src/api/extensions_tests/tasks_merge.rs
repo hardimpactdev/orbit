@@ -88,6 +88,8 @@ struct GitHub {
     requests: Vec<String>,
     /// Tokens GitHub refuses with `401`.
     revoked: Vec<&'static str>,
+    /// GitHub answers each pull request read with `500` while set, as during an outage.
+    pull_fails: bool,
 }
 
 type MockGitHub = Arc<Mutex<GitHub>>;
@@ -271,10 +273,15 @@ async fn pull(
     State(github): State<MockGitHub>,
     Path(number): Path<u64>,
     headers: HeaderMap,
-) -> Json<Value> {
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
     token_auth(&headers);
+    if github.lock().unwrap().pull_fails {
+        let failed = Json(json!({"message": "Server Error"}));
+        return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, failed).into_response();
+    }
     if let Some(pull) = github.lock().unwrap().pulls.get(&number) {
-        return Json(pull.clone());
+        return Json(pull.clone()).into_response();
     }
     let mut pr = pull_json(number, BRANCH);
     match number {
@@ -288,7 +295,7 @@ async fn pull(
         50 => pr["user"]["id"] = json!(19),
         _ => panic!("unexpected pull request {number}"),
     }
-    Json(pr)
+    Json(pr).into_response()
 }
 
 /// Every open pull request the fixture serves from [`GitHub::pulls`].

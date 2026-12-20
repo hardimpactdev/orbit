@@ -187,40 +187,36 @@ async fn automatic_publication_requests_one_refresh_for_the_published_head(_app:
     assert_eq!(outcome(&fake, group.id).await, published_outcome(group.id));
 }
 
+/// `task:complete` never publishes: an approved task with no merged pull request is refused with `tasks.not_merged`
+/// before anything starts, also with `force`, and keeps its Instance and its approval unpublished.
 #[laravel::test(app = hooked)]
-async fn task_complete_requests_one_refresh_for_the_published_head(_app: Application) {
+async fn task_complete_without_a_merged_pull_request_publishes_nothing(_app: Application) {
     let group = task_with_instance().await;
     approve(&group, HEAD, "run-1").await;
     let fake = fake("awake").await;
 
-    lifecycle::end(
-        fake.host(),
-        group.id,
-        lifecycle::End::Complete,
-        crate::teardown::EndInput::default(),
-    )
-    .await
-    .unwrap();
-    woken(&fake).await;
+    for body in [&b""[..], br#"{"force": true}"#] {
+        let refused = lifecycle::end(
+            fake.host(),
+            group.id,
+            lifecycle::End::Complete,
+            crate::teardown::EndInput::parse(body).unwrap(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((refused.status, refused.code), (409, "tasks.not_merged"));
+    }
 
-    assert_eq!(*hints().await.sent.lock().unwrap(), [hint(group.id, HEAD)]);
+    assert!(hints().await.sent.lock().unwrap().is_empty());
     let task = tasks::find(group.id).await.unwrap();
-    assert_eq!(tasks::status_of(&task).unwrap(), TaskStatus::Completed);
-    assert!(
-        publish::already_published(group.id, &commit(HEAD))
-            .await
-            .unwrap()
-    );
     assert_eq!(
-        fake.calls(),
-        [
-            "export_task_branch",
-            "push_task_branch",
-            "ready_task_pull_request",
-            "task_work",
-            "instance_destroy"
-        ]
+        tasks::status_of(&task).unwrap(),
+        TaskStatus::WaitingForReview
     );
+    assert!(task.merged_at.is_none());
+    assert!(publish::pull_request(group.id).await.unwrap().is_none());
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    assert_eq!(fake.operation_inputs().len(), 0);
 }
 
 #[laravel::test(app = hooked)]

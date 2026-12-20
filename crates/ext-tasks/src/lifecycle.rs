@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     SLUG, brief_review, check,
     model::{AttentionReason, TaskStatus},
-    publish, queue, runner,
+    queue, runner,
     store::{self, Admission, Row},
     tasks, teardown, wake, workflow,
 };
@@ -1972,6 +1972,15 @@ impl End {
         }
     }
 
+    /// The Operation the end runs as: `tasks.cancel`, or `tasks.complete` ([`crate::merged::KIND`]) for every end of a
+    /// merged task, whether `task:complete`, its merged webhook or its safety wake started it.
+    pub(crate) fn kind(self) -> &'static str {
+        match self {
+            Self::Cancel => CANCEL,
+            Self::Complete => crate::merged::KIND,
+        }
+    }
+
     fn status(self) -> TaskStatus {
         match self {
             Self::Cancel => TaskStatus::Cancelled,
@@ -1979,11 +1988,18 @@ impl End {
         }
     }
 
+    /// Whether the task's state admits the end. `task:complete` also needs a confirmed merge
+    /// ([`crate::merged::confirm`]), which this passive check does not ask GitHub for.
     pub(crate) fn check(self, task: &Row) -> HostResult<()> {
         match (self, tasks::status_of(task)?) {
             (Self::Cancel, TaskStatus::Completed) => Err(Refusal::conflict(
                 "tasks.not_cancellable",
                 "A completed task cannot be cancelled.",
+            )),
+            // A confirmed merge is the task's result: it ends only with `task:complete`, also while its cleanup failed.
+            (Self::Cancel, _) if task.merged_at.is_some() => Err(Refusal::conflict(
+                "tasks.not_cancellable",
+                "The task's pull request merged. Use task:complete to end it and remove its Instance.",
             )),
             // A task whose pull request merged while it was still at work ends with `task:complete` too.
             (Self::Complete, status)
@@ -2000,9 +2016,11 @@ impl End {
     }
 }
 
-/// `task:cancel` and `task:complete`. `input.force` skips the unsaved-work check before the task Instance is removed
-/// ([`teardown`]); it is recorded in the Operation's input and its result warns of it. The caller's authorization and the
-/// task's own Instance are checked as without it.
+/// `task:cancel` and `task:complete`. `task:complete` is admitted only on a confirmed merge, recorded or read live from
+/// GitHub under the task lock ([`crate::merged::confirm`]); `task:cancel` is refused once the task merged. `input.force`
+/// skips only the unsaved-work check before the task Instance is removed ([`teardown`]); it is recorded in the
+/// Operation's input and its result warns of it. The caller's authorization, the merge and the task's own Instance are
+/// checked as without it.
 pub(crate) async fn end(
     host: Arc<dyn Host>,
     id: i64,
@@ -2010,11 +2028,15 @@ pub(crate) async fn end(
     input: teardown::EndInput,
 ) -> HostResult<axum::response::Response> {
     let lock = host.try_lock(SLUG, &id.to_string())?;
-    end.check(&group(id).await?)?;
+    let task = group(id).await?;
+    end.check(&task)?;
+    if matches!(end, End::Complete) {
+        crate::merged::confirm(&host, &task).await?;
+    }
     crate::retries::clear(id).await?;
     let worker = Arc::clone(&host);
     host.start_operation_with_input(
-        CLOSE,
+        end.kind(),
         input.operation_input(id),
         lock,
         Box::pin(async move {
@@ -2033,8 +2055,9 @@ pub(crate) async fn end(
     .await
 }
 
-/// The Operation of `task:cancel` and `task:complete`, and of an end its safety wake resumes.
-pub(crate) const CLOSE: &str = "tasks.cancel";
+/// The Operation of `task:cancel`, and of a cancel its safety wake resumes. Every end of a merged task runs as
+/// `tasks.complete` ([`End::kind`]).
+pub(crate) const CANCEL: &str = "tasks.cancel";
 
 /// Ends task `id` while the caller's Operation holds the task lock: `task:cancel`, `task:complete`, the end of a merged
 /// pull request (`crate::merged`) and an end its safety wake resumes share it. Unless `check` skips it, the task Instance is
@@ -2051,14 +2074,15 @@ pub(crate) async fn close(
     // No start attempt still running may bind, wait, retry or release the reservation once the task ends.
     tasks::transaction(async { Ok(store::invalidate_attempt(id).await?) }).await?;
     let merged = task.merged_at.is_some();
-    match end {
-        End::Cancel => check::cancel(&**worker, id).await?,
-        // A merged pull request is the task's result: nothing is published, whatever the approval or the record.
-        // Cancel any in-flight Project check before destroying the Instance (for example when `task:complete` runs on a
-        // held-merge task in `Step::Checking`).
-        End::Complete if merged => check::cancel(&**worker, id).await?,
-        End::Complete => publish::release(worker, id).await?,
+    // Completion follows a confirmed merge only; nothing is ever published on the way out. An end recorded before
+    // admission needed one (a pending teardown its safety wake resumes) is refused here too.
+    if matches!(end, End::Complete) && !merged && tasks::status_of(&task)? != TaskStatus::Completed
+    {
+        return Err(crate::merged::not_merged());
     }
+    // Cancel any in-flight Project check before destroying the Instance (for example when `task:complete` runs on a
+    // held-merge task in `Step::Checking`).
+    check::cancel(&**worker, id).await?;
     let binding = store::task_instance(id).await?;
     // A task ending while it holds a slot frees it once its VM is gone; one that only queued holds none.
     let slot_host = binding
@@ -2084,7 +2108,8 @@ pub(crate) async fn close(
             crate::reservation::release(id).await?;
             let removed = remove(&**worker, &task, instance, end).await;
             if let Err(error) = removed {
-                if matches!(end, End::Complete) && merged {
+                // A merge recorded while a cancel ran wins: its cleanup is retried as a completion.
+                if merged || merged_now(id).await? {
                     cleanup_failed(id, &error).await?;
                 }
                 return Err(error);
@@ -2092,7 +2117,16 @@ pub(crate) async fn close(
         }
     }
     tasks::transaction(async {
-        store::end(id, end.status(), Utc::now()).await?;
+        // A merge recorded while a cancel tore the task down wins: the task ends completed, with its merge evidence.
+        let status = if store::get(id)
+            .await?
+            .is_some_and(|row| row.merged_at.is_some())
+        {
+            TaskStatus::Completed
+        } else {
+            end.status()
+        };
+        store::end(id, status, Utc::now()).await?;
         workflow::stop(id).await?;
         workflow::changed(id).await
     })
@@ -2176,6 +2210,13 @@ async fn awake(host: &dyn Host, instance: i64) -> Option<u64> {
             None
         }
     }
+}
+
+/// Whether task `id` has recorded merge evidence now.
+async fn merged_now(id: i64) -> HostResult<bool> {
+    Ok(store::get(id)
+        .await?
+        .is_some_and(|row| row.merged_at.is_some()))
 }
 
 /// Flags a merged task whose Instance could not be removed; `task:complete`, the end of a park or wake that held the

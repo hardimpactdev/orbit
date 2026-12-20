@@ -2,7 +2,6 @@ sequenceDiagram
   %% command: task:cancel
   %% kind: tasks.cancel
   %% not built yet: closing the task's open pull request on GitHub, and withdrawing it from the merge queue, before the Instance is destroyed; today `task:cancel` leaves the pull request open, and the merge queue then treats it as outside any task
-  %% not built yet: the refusal of a task whose recorded merge (`merged_at`) awaits cleanup (`409 tasks.not_cancellable`); today such a task can be cancelled
   %% not built yet: the same teardown runs when the task's pull request closes without merging (see `task/publish-and-merge`)
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -24,7 +23,7 @@ sequenceDiagram
   %%> - WireGuard peer identity and Gateway access (`403`), the `tasks` switch (`409 extension.disabled`), a valid task ID (`422 validation_failed`)
   %%> - no other start, cancel, complete, publication, merge step or correction request holds the task (`409 extension.busy`); a running `tasks.provision` holds it while the copy is created, up to two hours, and cancel does not interrupt it: repeat `task:cancel` once the start ends
   %%> - the task exists (`404 not_found`) and is a top-level task (`409 tasks.subtask_lifecycle`): subtasks end with their task
-  %%> - the task is not `completed`, and its pull request has no recorded merge (`409 tasks.not_cancellable`): merged work finishes with `task:complete`; every other task cancels, so a task in `backlog`, `todo`, `running`, `reviewing` or `waiting_for_review` ends here, including one in a correction round from `task:request-changes`
+  %%> - the task is not `completed`, and its pull request has no recorded merge (`409 tasks.not_cancellable`): merged work finishes with `task:complete`, also while its cleanup failed (`cleanup_failed`) and with `force: true`; every other task cancels, so a task in `backlog`, `todo`, `running`, `reviewing` or `waiting_for_review` ends here, including one in a correction round from `task:request-changes`
   alt refused
     G--xC: Error reply<br/>403 · 404 · 409 · 422
   else admitted
@@ -88,6 +87,7 @@ sequenceDiagram
     else Instance gone, or none was left
       G->>D: Mark cancelled and release the task<br/>ended_at · attention cleared · reservation and slot
       %%> What it does:
+      %%> - a merge recorded while the cancel ran wins: the task ends `completed` with its `merged_at` and merge commit, and a destroy that failed flags `cleanup_failed` for `task:complete` to retry
       %%> - one transaction: the status becomes `cancelled`, every subtask still `todo`, `running` or `reviewing` becomes `cancelled`, and the reservation, any `start_waiting`, the macOS queue entry and the VM slot go, so a waiting or queued start never resumes
       %%> - `interactive.preview` becomes null, so the task no longer names a URL
       %%> - the workflow stops and its agents show `stopped`

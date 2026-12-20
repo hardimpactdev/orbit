@@ -290,7 +290,7 @@ fn silent(refusal: &Refusal) -> bool {
 
 // ---- GitHub ----
 
-async fn merge_queue() -> HostResult<Arc<dyn TaskMergeQueue>> {
+pub(crate) async fn merge_queue() -> HostResult<Arc<dyn TaskMergeQueue>> {
     Ok(laravel::resolve::<dyn TaskMergeQueue>()
         .await
         .map_err(|_| {

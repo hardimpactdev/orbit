@@ -8,13 +8,18 @@
 //! `publish_failed` flag does not stop it. A task still at work (`running` or `reviewing`) ends at once too when the
 //! pull request merged into the default branch at its recorded publication: that commit was reviewed and is now on the
 //! default branch, so the round's work has nothing left to land. Merged at another head, or with no head or base known,
-//! it is not stopped: its merge is held and flagged `pull_request_merged`, and `task:complete` or `task:cancel` ends it.
+//! it is not stopped: its merge is held and flagged `pull_request_merged`, and `task:complete` ends it. Once a merge is
+//! recorded `task:cancel` is refused: the merge is the task's result, also when it lands while a cancel runs.
 //!
 //! The end is looked at again whenever something that may have stopped it is over: at Gateway start for every open
 //! task with `merged_at`, and when a park or a wake that held the task instance ends. An end whose Instance could not
 //! be removed flags `cleanup_failed`; from then on only the automatic retry ([`crate::retries`]), with its backoff and
-//! budget, the end of a park or wake that held the Instance, `task:complete` and `task:cancel` run it again. A repeated
-//! merged delivery, the merge queue's tick or Gateway start leave it alone.
+//! budget, the end of a park or wake that held the Instance, and `task:complete` run it again, keeping `merged_at` and
+//! the merge commit. A repeated merged delivery, the merge queue's tick or Gateway start leave it alone.
+//!
+//! `task:complete` itself needs this evidence ([`confirm`]): a recorded merge, or a live GitHub read under the task lock
+//! that shows the task's pull request merged into the default branch, which it records here as the webhook would, before
+//! any teardown. Completion never archives the task.
 //!
 //! A merged head that is no commit Orbit published, an agent delivered or a conflict round published records
 //! `external_commit`: someone pushed to the task branch outside Orbit, so the task was neither touchless nor a first
@@ -37,7 +42,8 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
 use orbit_extension::{
-    Host, HostResult, OperationOutput, Refusal, task_pull_requests::TaskPullRequests,
+    Host, HostResult, OperationOutput, Refusal, task_merge::PullRequestState,
+    task_pull_requests::TaskPullRequests,
 };
 use orbit_proto::instance_check::Commit;
 
@@ -52,7 +58,7 @@ use crate::{
 pub(crate) const KIND: &str = "tasks.complete";
 
 /// The flag of a merge held while the task is still at work; its end follows once the task only waits.
-pub(crate) const HELD: &str = "The pull request merged while the task was still at work. Its agents were not stopped and nothing more is published; the task ends once they finish. Use task:complete to end it now and remove its Instance, or task:cancel.";
+pub(crate) const HELD: &str = "The pull request merged while the task was still at work. Its agents were not stopped and nothing more is published; the task ends once they finish. Use task:complete to end it now and remove its Instance.";
 
 pub(super) struct PullRequests;
 
@@ -149,38 +155,7 @@ async fn merged(
         .map_err(crate::database_error)?;
     let mut commit_recorded = false;
     for &(task, published) in &open {
-        commit_recorded |= tasks::transaction(async {
-            let recorded = store::sql(
-                "UPDATE tasks SET merged_at = COALESCE(merged_at, ?2),
-                     merge_commit_sha = COALESCE(merge_commit_sha, ?4), updated_at = ?3,
-                     external_commit = CASE
-                         WHEN ?5 IS NULL OR EXISTS (
-                             SELECT 1 FROM task_publications p
-                             WHERE p.task_id = ?1 AND lower(json_extract(p.pull_request, '$.commit')) = lower(?5)
-                             UNION ALL SELECT 1 FROM task_handoffs h
-                             WHERE h.task_id = ?1 AND lower(h.commit_sha) = lower(?5)
-                             UNION ALL SELECT 1 FROM task_conflict_rounds r
-                             WHERE r.task_id = ?1 AND lower(r.published) = lower(?5))
-                         THEN external_commit ELSE 1 END
-                 WHERE id = ?1 AND (merged_at IS NULL OR (merge_commit_sha IS NULL AND ?4 IS NOT NULL))",
-            )?
-            .bind(task)
-            .bind(store::ts(merged_at))
-            .bind(store::ts(Utc::now()))
-            .bind(merge_commit.as_deref())
-            .bind(head.as_ref().map(Commit::as_str))
-            .update()
-            .await
-            .map_err(crate::database_error)?;
-            if recorded > 0 {
-                workflow::changed(task).await?;
-            }
-            // The merge is the task's durable end: its Project reservation goes with this record, before the end and
-            // the removal of its Instance run, and only if this task owns it.
-            crate::reservation::release(task).await?;
-            Ok(recorded > 0 && merge_commit.is_some())
-        })
-        .await?;
+        commit_recorded |= record(task, head.as_ref(), merge_commit.as_deref(), merged_at).await?;
         spawn(
             task,
             if into_default && published {
@@ -191,19 +166,135 @@ async fn merged(
         );
     }
     if commit_recorded {
-        // A release that settled before this delivery arrived may already contain the merge.
-        let host = Arc::clone(&host);
-        laravel::task::spawn(async move {
-            if let Err(error) = deploy::after_merge(&*host, project).await {
-                tracing::warn!(
-                    project,
-                    code = error.code,
-                    "Could not check the merged commit against settled releases"
-                );
-            }
-        });
+        follow_deploy(&host, project);
     }
     Ok(open.len())
+}
+
+/// A release that settled before the merge was recorded may already contain it.
+fn follow_deploy(host: &Arc<dyn Host>, project: i64) {
+    let host = Arc::clone(host);
+    laravel::task::spawn(async move {
+        if let Err(error) = deploy::after_merge(&*host, project).await {
+            tracing::warn!(
+                project,
+                code = error.code,
+                "Could not check the merged commit against settled releases"
+            );
+        }
+    });
+}
+
+/// Records the merge evidence on open task `task`, in one transaction with the return of its Project reservation:
+/// `merged_at`, the `merge_commit_sha` of a merge known to be into the default branch, and `external_commit` when the
+/// merged `head` is no commit Orbit published, an agent delivered or a conflict round published. Evidence already
+/// recorded stays; a repeat only fills in a missing merge commit. Answers whether a merge commit was recorded now.
+async fn record(
+    task: i64,
+    head: Option<&Commit>,
+    merge_commit: Option<&str>,
+    merged_at: DateTime<Utc>,
+) -> HostResult<bool> {
+    tasks::transaction(async {
+        let recorded = store::sql(
+            "UPDATE tasks SET merged_at = COALESCE(merged_at, ?2),
+                 merge_commit_sha = COALESCE(merge_commit_sha, ?4), updated_at = ?3,
+                 external_commit = CASE
+                     WHEN ?5 IS NULL OR EXISTS (
+                         SELECT 1 FROM task_publications p
+                         WHERE p.task_id = ?1 AND lower(json_extract(p.pull_request, '$.commit')) = lower(?5)
+                         UNION ALL SELECT 1 FROM task_handoffs h
+                         WHERE h.task_id = ?1 AND lower(h.commit_sha) = lower(?5)
+                         UNION ALL SELECT 1 FROM task_conflict_rounds r
+                         WHERE r.task_id = ?1 AND lower(r.published) = lower(?5))
+                     THEN external_commit ELSE 1 END
+             WHERE id = ?1 AND (merged_at IS NULL OR (merge_commit_sha IS NULL AND ?4 IS NOT NULL))",
+        )?
+        .bind(task)
+        .bind(store::ts(merged_at))
+        .bind(store::ts(Utc::now()))
+        .bind(merge_commit)
+        .bind(head.map(Commit::as_str))
+        .update()
+        .await
+        .map_err(crate::database_error)?;
+        if recorded > 0 {
+            workflow::changed(task).await?;
+        }
+        // The merge is the task's durable end: its Project reservation goes with this record, before the end and
+        // the removal of its Instance run, and only if this task owns it.
+        crate::reservation::release(task).await?;
+        Ok(recorded > 0 && merge_commit.is_some())
+    })
+    .await
+}
+
+/// `task:complete` admission under the task lock (`task/complete`): task `task` has recorded merge evidence, or the pull
+/// request it published is merged into the Project's default branch on GitHub now. A confirmed live merge is recorded
+/// as its webhook would record it, before any teardown runs, but schedules no end of its own: the caller's
+/// `tasks.complete` Operation is the end. An open or closed-unmerged pull request, one merged into another branch, or a
+/// task with no publication is refused with `tasks.not_merged`. GitHub that cannot be read refuses too: a merge is never
+/// assumed.
+pub(crate) async fn confirm(host: &Arc<dyn Host>, row: &store::Row) -> HostResult<()> {
+    // A completed task only confirms its end again, also one completed before completion needed a merge.
+    if row.merged_at.is_some() || tasks::status_of(row)? == TaskStatus::Completed {
+        return Ok(());
+    }
+    let Some(number) = crate::publish::pull_request(row.id)
+        .await?
+        .map(|pull| pull.number)
+    else {
+        return Err(not_merged());
+    };
+    let live = match crate::conflict::merge_queue()
+        .await?
+        .pull_state(row.project_id, number)
+        .await
+    {
+        Ok(live) => live,
+        Err(error) if error.code == "extension.disabled" => return Err(error),
+        Err(error) if error.status >= 500 => return Err(crate::conflict::github_unavailable()),
+        // A pull request outside the Project's repository or not opened by the App is no merge Orbit can confirm.
+        Err(_) => return Err(not_merged()),
+    };
+    let PullRequestState::Merged(merged) = live else {
+        return Err(not_merged());
+    };
+    let default = host
+        .project_by_id(row.project_id)
+        .await?
+        .and_then(|project| project.default_branch);
+    // As with the webhook: a merge into another branch than the default does not put the work there.
+    if default
+        .as_ref()
+        .is_some_and(|default| *default != merged.base_branch)
+    {
+        return Err(not_merged());
+    }
+    let merge_commit = merged
+        .merge_commit_sha
+        .as_deref()
+        .and_then(full_commit)
+        .filter(|_| default.is_some());
+    if record(
+        row.id,
+        merged.head.as_ref(),
+        merge_commit.as_deref(),
+        merged.merged_at,
+    )
+    .await?
+    {
+        follow_deploy(host, row.project_id);
+    }
+    Ok(())
+}
+
+/// `task:complete` on a task whose pull request is not confirmed merged.
+pub(crate) fn not_merged() -> Refusal {
+    Refusal::conflict(
+        "tasks.not_merged",
+        "The task's pull request has not merged. Complete a task once GitHub shows its pull request merged into the default branch; cancel it to stop it without a merge.",
+    )
 }
 
 /// Records `external_touch` on each open task that published pull request `number`, once. It changes nothing a task
