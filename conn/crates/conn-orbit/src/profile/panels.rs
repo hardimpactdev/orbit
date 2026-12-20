@@ -342,7 +342,16 @@ fn edit_preview_url(
     }
     let next = requested.filter(|url| Some(*url) != default);
     replace_field(row, "previewUrl", next.map(Value::from))?;
+    supersede_route(row)?;
     Ok(PanelUpdate::Patch)
+}
+
+/// A manual route edit always wins over a task that claimed the route: clear `routeOwner` and
+/// move `routeGeneration` on, so the task's conditional restore no longer matches.
+fn supersede_route(row: &mut Box<RawValue>) -> ProfileResult<()> {
+    let next = route_generation(row).saturating_add(1);
+    replace_field(row, "routeOwner", None)?;
+    replace_field(row, "routeGeneration", Some(Value::from(next)))
 }
 
 fn orbit_descriptor(raw: &RawValue, item: &PanelItem) -> Option<OrbitPanelDescriptor> {
@@ -385,6 +394,339 @@ fn replace_field(row: &mut Box<RawValue>, key: &str, value: Option<Value>) -> Pr
     }
     *row = raw_value(&object)?;
     Ok(())
+}
+
+/// `routeOwner` of a panel row: the task that switched the row's `previewUrl` to its preview, and
+/// what a conditional restore must find before it puts `previousRoute` back. The row's `id` is
+/// the panel, so the owner does not repeat it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelRouteOwner {
+    pub task_id: i64,
+    /// The row's `routeGeneration` the claim wrote.
+    pub route_generation: u64,
+    /// The row's `previewUrl` before the claim; `None` when the row showed its default route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_route: Option<String>,
+    /// The `previewUrl` the claim wrote.
+    pub expected_route: String,
+    /// The origin of `expectedRoute`.
+    pub expected_origin: String,
+}
+
+impl PanelRouteOwner {
+    /// A well-formed owner: a task id, valid routes and the origin of `expectedRoute`.
+    fn checked(self) -> Option<Self> {
+        let previous = self
+            .previous_route
+            .as_deref()
+            .is_none_or(is_valid_panel_url);
+        let origin = panel_url_origin(&self.expected_route)
+            .is_some_and(|origin| origin == self.expected_origin);
+        (self.task_id >= 1 && previous && origin).then_some(self)
+    }
+}
+
+/// The row's `routeGeneration`: `0` when absent or not an unsigned integer.
+fn route_generation(row: &RawValue) -> u64 {
+    serde_json::from_str::<RawObject>(row.get())
+        .ok()
+        .and_then(|object| serde_json::from_str::<u64>(object.get("routeGeneration")?.get()).ok())
+        .unwrap_or(0)
+}
+
+/// The row's `routeOwner`. A missing, partial, wrong-type or inconsistent owner is no owner.
+fn route_owner(row: &RawValue) -> Option<PanelRouteOwner> {
+    let object = serde_json::from_str::<RawObject>(row.get()).ok()?;
+    serde_json::from_str::<PanelRouteOwner>(object.get("routeOwner")?.get())
+        .ok()?
+        .checked()
+}
+
+/// The row's numeric `orbitProjectId` (or legacy `orbit_project_id`), when it is at least 1.
+fn row_project_id(row: &RawValue) -> Option<i64> {
+    let object = serde_json::from_str::<Map<String, Value>>(row.get()).ok()?;
+    object
+        .get("orbitProjectId")
+        .or_else(|| object.get("orbit_project_id"))?
+        .as_i64()
+        .filter(|id| *id >= 1)
+}
+
+/// An enabled hosted (`PanelDriver::Orbit`) panel of one Orbit Project whose route a task may
+/// switch to its preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostedPanelRoute {
+    pub panel_id: String,
+    /// The row's `name`, or its id when it has none.
+    pub title: String,
+    pub project_id: i64,
+    /// The route shown after clearing a preview override.
+    pub default_url: String,
+    /// The row's current `previewUrl`, if any.
+    pub preview_url: Option<String>,
+    pub route_generation: u64,
+    pub route_owner: Option<PanelRouteOwner>,
+}
+
+impl HostedPanelRoute {
+    /// The route the panel shows now.
+    #[must_use]
+    pub fn current_url(&self) -> &str {
+        self.preview_url.as_deref().unwrap_or(&self.default_url)
+    }
+}
+
+/// A task's request to show its preview in a hosted panel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PanelRouteClaimRequest {
+    /// The exact canonical row id.
+    pub panel_id: String,
+    /// `TaskSummary.project.id`; it must equal the row's numeric `orbitProjectId`.
+    pub project_id: i64,
+    pub task_id: i64,
+    /// The authorized task preview URL.
+    pub preview_url: String,
+    /// The `routeGeneration` the caller saw when it offered the switch. A row whose generation
+    /// moved on since then has a newer claim or edit, and the claim is refused.
+    pub observed_generation: Option<u64>,
+}
+
+/// Why a claim wrote nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelRouteRefusal {
+    /// No single row has this id.
+    MissingPanel,
+    /// The row is disabled.
+    Disabled,
+    /// The row is not a hosted panel of this Project, or it has no registered route to restore.
+    NotEligible,
+    /// The row's `routeGeneration` moved on since the caller observed it.
+    Superseded,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PanelRouteClaim {
+    /// The row shows the preview; track `owner` to restore it later.
+    Claimed {
+        settings: OrbitProfileSettings,
+        owner: PanelRouteOwner,
+    },
+    /// Nothing was written.
+    Refused(PanelRouteRefusal),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PanelRouteRestore {
+    /// The row shows `previousRoute` again and has no owner.
+    Restored(OrbitProfileSettings),
+    /// The row is missing or disabled. Nothing was written; drop the tracked claim.
+    Dropped,
+    /// The row no longer carries this claim exactly: a manual edit, a newer claim or a writer that
+    /// does not know `routeOwner` changed it. Nothing was written; drop the tracked claim.
+    NotOwner,
+}
+
+impl ProfilePanelsSection {
+    /// The enabled hosted panel with exactly this id whose numeric `orbitProjectId` is
+    /// `project_id`. Duplicated ids, other Projects, disabled rows and rows with no registered
+    /// route resolve to `None`.
+    #[must_use]
+    pub fn hosted_panel(&self, panel_id: &str, project_id: i64) -> Option<HostedPanelRoute> {
+        let index = self.index(panel_id).ok()??;
+        hosted_route(&self.rows[index], project_id).ok()
+    }
+
+    /// Every hosted panel [`Self::hosted_panel`] would resolve for `project_id`, in row order.
+    #[must_use]
+    pub fn hosted_panels(&self, project_id: i64) -> Vec<HostedPanelRoute> {
+        self.rows
+            .iter()
+            .filter_map(|row| hosted_route(row, project_id).ok())
+            // A duplicated id names no single row, so none of its copies is offered.
+            .filter(|panel| self.index(&panel.panel_id).is_ok())
+            .collect()
+    }
+
+    /// Each row id with its well-formed `routeOwner`, for reconciling claims after a start or a
+    /// reconnect. Rows are listed whether or not they are enabled.
+    #[must_use]
+    pub fn route_owners(&self) -> Vec<(String, PanelRouteOwner)> {
+        self.rows
+            .iter()
+            .filter_map(|row| {
+                let ProfilePanelRow::Known(item) = decode_item(row) else {
+                    return None;
+                };
+                Some((item.id, route_owner(row)?))
+            })
+            .collect()
+    }
+
+    fn claim_route(
+        &mut self,
+        request: &PanelRouteClaimRequest,
+    ) -> ProfileResult<Mutation<ClaimStep>> {
+        let refuse = |reason| Ok(Mutation::Skip(ClaimStep::Refused(reason)));
+        let expected_origin =
+            panel_url_origin(&request.preview_url).ok_or_else(|| invalid("preview url"))?;
+        let expected_route = request.preview_url.trim().to_owned();
+        let Ok(Some(index)) = self.index(&request.panel_id) else {
+            return refuse(PanelRouteRefusal::MissingPanel);
+        };
+        let row = &mut self.rows[index];
+        let route = match hosted_route(row, request.project_id) {
+            Ok(route) => route,
+            Err(reason) => return refuse(reason),
+        };
+        if request
+            .observed_generation
+            .is_some_and(|seen| seen != route.route_generation)
+        {
+            return refuse(PanelRouteRefusal::Superseded);
+        }
+        // A claim over a claim that still holds keeps the first route to come back to.
+        let previous_route = match &route.route_owner {
+            Some(owner) if owner_holds(owner, &route) => owner.previous_route.clone(),
+            _ => route.preview_url.clone(),
+        };
+        let route_generation = route.route_generation.saturating_add(1);
+        let owner = PanelRouteOwner {
+            task_id: request.task_id,
+            route_generation,
+            previous_route,
+            expected_route: expected_route.clone(),
+            expected_origin,
+        };
+        replace_field(row, "previewUrl", Some(Value::from(expected_route)))?;
+        replace_field(row, "routeGeneration", Some(Value::from(route_generation)))?;
+        let wire = serde_json::to_value(&owner).map_err(|_| invalid("panels item routeOwner"))?;
+        replace_field(row, "routeOwner", Some(wire))?;
+        Ok(Mutation::Write(ClaimStep::Claimed(owner)))
+    }
+
+    fn restore_route(
+        &mut self,
+        panel_id: &str,
+        claim: &PanelRouteOwner,
+    ) -> ProfileResult<Mutation<RestoreStep>> {
+        let Ok(Some(index)) = self.index(panel_id) else {
+            return Ok(Mutation::Skip(RestoreStep::Dropped));
+        };
+        let row = &mut self.rows[index];
+        let ProfilePanelRow::Known(item) = decode_item(row) else {
+            return Ok(Mutation::Skip(RestoreStep::Dropped));
+        };
+        if !item.enabled {
+            return Ok(Mutation::Skip(RestoreStep::Dropped));
+        }
+        let generation = route_generation(row);
+        // Read the route to restore from the row only once it still carries exactly this claim.
+        let Some(owner) = route_owner(row).filter(|owner| {
+            owner == claim
+                && owner.route_generation == generation
+                && item.driver.preview_url() == Some(owner.expected_route.as_str())
+        }) else {
+            return Ok(Mutation::Skip(RestoreStep::NotOwner));
+        };
+        replace_field(row, "previewUrl", owner.previous_route.map(Value::from))?;
+        replace_field(row, "routeOwner", None)?;
+        replace_field(
+            row,
+            "routeGeneration",
+            Some(Value::from(generation.saturating_add(1))),
+        )?;
+        Ok(Mutation::Write(RestoreStep::Restored))
+    }
+}
+
+enum ClaimStep {
+    Claimed(PanelRouteOwner),
+    Refused(PanelRouteRefusal),
+}
+
+enum RestoreStep {
+    Restored,
+    Dropped,
+    NotOwner,
+}
+
+/// An owner holds the row while the row still shows its route at its generation.
+fn owner_holds(owner: &PanelRouteOwner, route: &HostedPanelRoute) -> bool {
+    owner.route_generation == route.route_generation
+        && route.preview_url.as_deref() == Some(owner.expected_route.as_str())
+}
+
+fn hosted_route(row: &RawValue, project_id: i64) -> Result<HostedPanelRoute, PanelRouteRefusal> {
+    let ProfilePanelRow::Known(item) = decode_item(row) else {
+        return Err(PanelRouteRefusal::NotEligible);
+    };
+    if !item.enabled {
+        return Err(PanelRouteRefusal::Disabled);
+    }
+    if project_id < 1 || row_project_id(row) != Some(project_id) {
+        return Err(PanelRouteRefusal::NotEligible);
+    }
+    let Some(default_url) = item.driver.default_url().map(str::to_owned) else {
+        return Err(PanelRouteRefusal::NotEligible);
+    };
+    let title = item
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&item.id)
+        .to_owned();
+    Ok(HostedPanelRoute {
+        title,
+        project_id,
+        default_url,
+        preview_url: item.driver.preview_url().map(str::to_owned),
+        route_generation: route_generation(row),
+        route_owner: route_owner(row),
+        panel_id: item.id,
+    })
+}
+
+impl OrbitProfileClient {
+    /// Switch a hosted panel to a task's preview and record the task as its route owner, in one
+    /// versioned write that keeps every other row and field. Eligibility is checked again on each
+    /// reread after a conflict. When conflicts exhaust the retries the result is
+    /// [`ProfileError::VersionConflict`] and the route is unchanged.
+    pub async fn claim_panel_route(
+        &self,
+        profile_id: i64,
+        request: &PanelRouteClaimRequest,
+    ) -> ProfileResult<PanelRouteClaim> {
+        let base = self.settings(profile_id).await?;
+        let (settings, step) = self
+            .mutate_panels(base, |section| section.claim_route(request))
+            .await?;
+        Ok(match step {
+            ClaimStep::Claimed(owner) => PanelRouteClaim::Claimed { settings, owner },
+            ClaimStep::Refused(reason) => PanelRouteClaim::Refused(reason),
+        })
+    }
+
+    /// Put back the route a claim replaced, only while the row still carries exactly that claim
+    /// at its current generation and shows the claimed route. When conflicts exhaust the retries
+    /// the result is [`ProfileError::VersionConflict`]: keep the claim and try again later.
+    pub async fn restore_panel_route(
+        &self,
+        profile_id: i64,
+        panel_id: &str,
+        claim: &PanelRouteOwner,
+    ) -> ProfileResult<PanelRouteRestore> {
+        let base = self.settings(profile_id).await?;
+        let (settings, step) = self
+            .mutate_panels(base, |section| section.restore_route(panel_id, claim))
+            .await?;
+        Ok(match step {
+            RestoreStep::Restored => PanelRouteRestore::Restored(settings),
+            RestoreStep::Dropped => PanelRouteRestore::Dropped,
+            RestoreStep::NotOwner => PanelRouteRestore::NotOwner,
+        })
+    }
 }
 
 impl OrbitProfileClient {
@@ -473,6 +815,9 @@ impl OrbitProfileClient {
                                 }
                             } else {
                                 replace_field(row, key, value)?;
+                                if key == "previewUrl" {
+                                    supersede_route(row)?;
+                                }
                             }
                             update = PanelUpdate::Patch;
                         }
@@ -508,9 +853,32 @@ impl OrbitProfileClient {
 
     async fn update_panels(
         &self,
-        mut latest: OrbitProfileSettings,
+        latest: OrbitProfileSettings,
         apply: impl Fn(&mut ProfilePanelsSection) -> ProfileResult<PanelUpdate>,
     ) -> ProfileResult<Option<OrbitProfileSettings>> {
+        let (settings, update) = self
+            .mutate_panels(latest, |section| {
+                Ok(match apply(section)? {
+                    PanelUpdate::Patch => Mutation::Write(PanelUpdate::Patch),
+                    other => Mutation::Skip(other),
+                })
+            })
+            .await?;
+        Ok(match update {
+            PanelUpdate::MissingItem => None,
+            PanelUpdate::Patch | PanelUpdate::Unchanged => Some(settings),
+        })
+    }
+
+    /// Apply `apply` to the latest section and write it with the section's version. On a version
+    /// conflict, reread and apply again from scratch, so every predicate `apply` checks is
+    /// re-evaluated on the newer section. After [`MAX_CONFLICT_ATTEMPTS`] conflicts, nothing was
+    /// written and the result is [`ProfileError::VersionConflict`].
+    async fn mutate_panels<T>(
+        &self,
+        mut latest: OrbitProfileSettings,
+        apply: impl Fn(&mut ProfilePanelsSection) -> ProfileResult<Mutation<T>>,
+    ) -> ProfileResult<(OrbitProfileSettings, T)> {
         let profile_id = latest.profile_id;
         for attempt in 1..=MAX_CONFLICT_ATTEMPTS {
             let mut section = match latest.profile_panels()? {
@@ -520,11 +888,10 @@ impl OrbitProfileClient {
                     rows: Vec::new(),
                 },
             };
-            match apply(&mut section)? {
-                PanelUpdate::Patch => {}
-                PanelUpdate::Unchanged => return Ok(Some(latest)),
-                PanelUpdate::MissingItem => return Ok(None),
-            }
+            let outcome = match apply(&mut section)? {
+                Mutation::Write(outcome) => outcome,
+                Mutation::Skip(outcome) => return Ok((latest, outcome)),
+            };
             let value = profile_panels_to_wire(&section)?;
             let meta = latest
                 .sections
@@ -542,7 +909,7 @@ impl OrbitProfileClient {
                 .send_section_patches(profile_id, BTreeMap::from([(PANELS_SECTION, patch)]))
                 .await
             {
-                Ok(saved) if saved.profile_id == profile_id => return Ok(Some(saved)),
+                Ok(saved) if saved.profile_id == profile_id => return Ok((saved, outcome)),
                 Ok(_) => return Err(invalid("panels profile id")),
                 Err(ProfileError::VersionConflict) if attempt < MAX_CONFLICT_ATTEMPTS => {
                     latest = self.settings(profile_id).await?;
@@ -555,6 +922,14 @@ impl OrbitProfileClient {
         }
         Err(ProfileError::VersionConflict)
     }
+}
+
+/// What one pass of [`OrbitProfileClient::mutate_panels`] decided.
+enum Mutation<T> {
+    /// Write the edited section.
+    Write(T),
+    /// Write nothing.
+    Skip(T),
 }
 
 #[cfg(test)]

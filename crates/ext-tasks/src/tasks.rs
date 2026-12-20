@@ -1173,6 +1173,24 @@ pub(crate) async fn update(id: i64, body: &Value) -> Result<Value, Refusal> {
     .await
 }
 
+/// Moves requested Backlog start `id` to `todo` once its current brief version is approved, in the caller's
+/// transaction, as `task:update` with `status: todo` does: the todo brief contract, then the queued start
+/// ([`lifecycle::enter_todo`]). Used by the automatic brief review ([`brief_review::auto`]).
+pub(crate) async fn promote_requested(id: i64) -> Result<(), Refusal> {
+    let task = find(id).await?;
+    let changes = Changes {
+        title: None,
+        brief: None,
+        status: Some(TaskStatus::Todo.as_str().to_owned()),
+        mode: None,
+        position: None,
+        runner: None,
+        deliverables: None,
+    };
+    update_task(task, changes).await?;
+    publish(UPDATED, id).await
+}
+
 /// Applies `c` to a task and answers its id.
 async fn update_task(mut task: Row, c: Changes) -> Result<i64, Refusal> {
     let current = status_of(&task)?;

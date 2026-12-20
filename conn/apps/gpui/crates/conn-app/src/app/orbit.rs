@@ -51,6 +51,9 @@ impl ConnApp {
                     conn_desktop::orbit::OrbitRealtimeEvent::PullRequestsInvalidated => {
                         // Bridged web panels receive `orbit.pull_requests.invalidation` directly over SSE.
                     }
+                    conn_desktop::orbit::OrbitRealtimeEvent::AnnotationsInvalidated => {
+                        // Commander annotation views subscribe in a later slice (8D-1b).
+                    }
                 });
                 if alive.is_err() {
                     break;
@@ -424,6 +427,9 @@ impl ConnApp {
                         self.connect_orbit_target(server_id, cx);
                     }
                 }
+                // A start, a realtime reconnect and a profile change all read the profile here:
+                // claims whose task finished meanwhile are restored.
+                self.reconcile_panel_routes(None, cx);
             }
             Err(err) => {
                 if crate::orbit_sync::authorization_withdrawn(&err) {
@@ -432,6 +438,8 @@ impl ConnApp {
                 self.orbit.status = crate::orbit_sync::OrbitSyncStatus::Offline(err.to_string());
             }
         }
+        // Another profile, Hub or account hides the brief submissions made under the old one.
+        self.push_brief_submissions(cx);
         self.refresh_settings_orbit_info(cx);
         cx.notify();
     }

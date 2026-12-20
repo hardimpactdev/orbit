@@ -532,7 +532,10 @@ impl ConnApp {
                 .w(px(self.right_panel_effective_width(viewport_w)))
                 .flex_shrink_0()
         };
-        column.child(header).child(card)
+        column
+            .child(header)
+            .children(self.render_task_preview_bar(cx))
+            .child(card)
     }
 }
 

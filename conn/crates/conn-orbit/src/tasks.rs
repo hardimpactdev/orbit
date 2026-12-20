@@ -547,11 +547,83 @@ pub struct TaskInteractive {
     /// access and the route is live on the task's own restricted Instance.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview: Option<TaskPreview>,
+    /// Hub's `interactive.phase`. Absent or non-string reads as `None`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<TaskInteractivePhase>,
 }
 
 impl TaskInteractive {
     pub fn is_empty(&self) -> bool {
-        self.preview.is_none()
+        self.preview.is_none() && self.phase.is_none()
+    }
+}
+
+/// `interactive.phase`, folded to what a preview route owner needs. Hub reports the live states
+/// in detail (`idle`, `working`, `awaiting_approval`, ...); they all read as [`Self::Active`]. A
+/// phase this client does not know reads as [`Self::Unknown`] with its text, so a newer Hub
+/// never fails the task read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskInteractivePhase {
+    /// The workflow has not started.
+    Pending,
+    /// The interactive session is live.
+    Active,
+    /// Finish was chosen: the task checks, reviews or delivers.
+    Finishing,
+    /// The task ended, including a cancelled task.
+    Ended,
+    Unknown(String),
+}
+
+impl TaskInteractivePhase {
+    const ACTIVE: [&'static str; 7] = [
+        "active",
+        "idle",
+        "working",
+        "awaiting_approval",
+        "waiting_for_input",
+        "dispatch_failed",
+        "turn_failed",
+    ];
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "pending" => Self::Pending,
+            "finishing" => Self::Finishing,
+            "ended" => Self::Ended,
+            live if Self::ACTIVE.contains(&live) => Self::Active,
+            other => Self::Unknown(other.to_owned()),
+        }
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Pending => "pending",
+            Self::Active => "active",
+            Self::Finishing => "finishing",
+            Self::Ended => "ended",
+            Self::Unknown(raw) => raw,
+        }
+    }
+
+    /// Finish or Cancel was chosen: a preview route the task claimed should be restored.
+    #[must_use]
+    pub fn is_finishing_or_ended(&self) -> bool {
+        matches!(self, Self::Finishing | Self::Ended)
+    }
+}
+
+impl Serialize for TaskInteractivePhase {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for TaskInteractivePhase {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(|raw| Self::parse(&raw))
     }
 }
 
@@ -593,7 +665,11 @@ impl<'de> Deserialize<'de> for TaskInteractive {
             .cloned()
             .and_then(|raw| serde_json::from_value::<TaskPreview>(raw).ok())
             .and_then(TaskPreview::checked);
-        Ok(Self { preview })
+        let phase = value
+            .get("phase")
+            .and_then(Value::as_str)
+            .map(TaskInteractivePhase::parse);
+        Ok(Self { preview, phase })
     }
 }
 
@@ -1752,6 +1828,38 @@ mod tests {
             data_mut(&mut json)["interactive"] = interactive.clone();
             let task = try_decode_task_detail(&json).expect("detail");
             assert_eq!(task.interactive.preview, None, "{interactive}");
+        }
+    }
+
+    #[test]
+    fn decodes_the_interactive_phase_and_keeps_unknown_phases() {
+        for (raw, phase) in [
+            ("pending", TaskInteractivePhase::Pending),
+            ("idle", TaskInteractivePhase::Active),
+            ("working", TaskInteractivePhase::Active),
+            ("awaiting_approval", TaskInteractivePhase::Active),
+            ("waiting_for_input", TaskInteractivePhase::Active),
+            ("finishing", TaskInteractivePhase::Finishing),
+            ("ended", TaskInteractivePhase::Ended),
+            ("paused", TaskInteractivePhase::Unknown("paused".into())),
+        ] {
+            let mut json = live();
+            data_mut(&mut json)["interactive"] = json!({ "phase": raw, "preview": null });
+            let task = try_decode_task_detail(&json).expect("detail");
+            assert_eq!(task.interactive.phase.as_ref(), Some(&phase), "{raw}");
+            assert_eq!(
+                phase.is_finishing_or_ended(),
+                matches!(raw, "finishing" | "ended")
+            );
+            let saved = serde_json::to_value(&task).expect("serialize");
+            let reread: TaskDetail = serde_json::from_value(saved).expect("reread");
+            assert_eq!(reread.interactive.phase, Some(phase));
+        }
+        for phase in [json!(7), json!(null), json!({ "x": 1 })] {
+            let mut json = live();
+            data_mut(&mut json)["interactive"] = json!({ "phase": phase });
+            let task = try_decode_task_detail(&json).expect("detail");
+            assert_eq!(task.interactive.phase, None, "{phase}");
         }
     }
 

@@ -136,4 +136,224 @@ final class BriefProposalTests: XCTestCase {
         XCTAssertEqual(BriefProposalText.project(Self.proposal()), "Orbit (orbit, #78)")
         XCTAssertEqual(BriefProposalText.scope(Self.proposal()), "3 deliverables")
     }
+
+    // MARK: Save draft and Save and start (CoreStore with a fake Hub)
+
+    private static let key = BriefSubmissionKey(identityEpoch: 0, environmentId: "env-1", threadId: "thread-1", proposalId: "p1")
+
+    private static func task(id: Int64 = 812, started: Bool = false, issues: [FfiTaskReadinessIssue] = []) -> FfiTaskSummary {
+        FfiTaskSummary(
+            id: id, title: "Restart reconstruction", status: .backlog, statusText: "Backlog", lane: .backlog, label: nil,
+            labelTone: nil, cardDetail: "", instanceId: nil, needsAttention: false, attention: nil,
+            todoReadiness: FfiTaskTodoReadiness(ready: issues.isEmpty, issues: issues),
+            startWaiting: started ? FfiTaskStartWaiting(code: "instance", message: "Waiting for an Instance", since: nil, position: 1) : nil,
+            startRequestedAt: started ? "2026-12-19T10:00:00Z" : nil, hub: nil,
+            project: FfiTaskProject(id: 78, slug: "orbit", name: "Orbit", code: nil), workspace: nil,
+            environment: .notStarted, pullRequest: nil,
+            subtaskCounts: FfiSubtaskCounts(total: 0, todo: 0, running: 0, completed: 0, failed: 0, cancelled: 0),
+            createdAt: "2026-12-19T10:00:00Z", updatedAt: "2026-12-19T10:00:00Z", lastActivityAt: nil)
+    }
+
+    /// Stands in for `OrbitCore.saveTaskDraft` / `saveAndStartTask`: records every request and
+    /// holds each until the test answers it.
+    @MainActor
+    private final class FakeHub {
+        var sent: [(action: BriefSubmitAction, draft: FfiTaskDraftSubmission)] = []
+        private var waiting: [CheckedContinuation<FfiTaskSummary, Error>] = []
+
+        func install(on store: CoreStore) {
+            store.sendTaskDraft = { [unowned self] action, draft in
+                self.sent.append((action, draft))
+                return try await withCheckedThrowingContinuation { self.waiting.append($0) }
+            }
+        }
+
+        func answer(_ result: Result<FfiTaskSummary, FfiTaskSubmitError>) {
+            let next = waiting.removeFirst()
+            switch result {
+            case let .success(task): next.resume(returning: task)
+            case let .failure(error): next.resume(throwing: error)
+            }
+        }
+    }
+
+    @MainActor
+    private func makeStore() -> (CoreStore, FakeHub) {
+        let store = CoreStore(scope: "test-" + UUID().uuidString, deferOrbit: true)
+        let hub = FakeHub()
+        hub.install(on: store)
+        return (store, hub)
+    }
+
+    @MainActor
+    private func answer(_ hub: FakeHub, _ store: CoreStore, _ result: Result<FfiTaskSummary, FfiTaskSubmitError>) async throws {
+        hub.answer(result)
+        try await waitUntil("the answer") { !store.briefSubmission(Self.key).isInFlight }
+    }
+
+    @MainActor
+    private func editor() -> BriefProposalEditor { BriefProposalEditor(original: Self.proposal(), access: .editable) }
+
+    @MainActor
+    func testSaveDraftSendsOnlyAcceptedFieldsWithoutASourceLink() async throws {
+        let (store, hub) = makeStore()
+        var editor = editor()
+        var fields = editor.fields
+        fields.title = "Rebuild proposals"
+        editor.update(fields)
+        store.submitBrief(.saveDraft, key: Self.key, fields: editor.submissionFields, editable: true)
+        try await waitUntil("the request") { hub.sent.count == 1 }
+        let draft = hub.sent[0].draft
+        XCTAssertEqual(hub.sent[0].action, .saveDraft)
+        XCTAssertEqual(draft.projectId, 78)
+        XCTAssertEqual(draft.title, "Rebuild proposals")
+        XCTAssertEqual(draft.brief, editor.preview.briefMarkdown)
+        XCTAssertEqual(draft.status, "backlog")
+        XCTAssertNil(draft.sourceLink)
+        XCTAssertEqual(draft.repo, "hardimpactdev/orbit")
+        XCTAssertEqual(draft.baseRef, "main")
+        XCTAssertEqual(draft.baseCommit, Self.base)
+        XCTAssertEqual(draft.excludedChanges, ["No Hub writes."])
+        XCTAssertNotNil(UUID(uuidString: try XCTUnwrap(draft.submissionId)))
+        try await answer(hub, store, .success(Self.task()))
+        let s = store.briefSubmission(Self.key)
+        XCTAssertEqual(s.task?.id, 812)
+        XCTAssertTrue(s.locksEditing, "a confirmed save locks the editor")
+        XCTAssertEqual(BriefSubmissionText.status(try XCTUnwrap(s.task)), "Backlog · Draft")
+    }
+
+    @MainActor
+    func testSaveThenSaveAndStartReplaysOneSubmissionOntoTheSameTask() async throws {
+        let (store, hub) = makeStore()
+        let fields = editor().submissionFields
+        store.submitBrief(.saveDraft, key: Self.key, fields: fields, editable: true)
+        try await waitUntil("save") { hub.sent.count == 1 }
+        try await answer(hub, store, .success(Self.task()))
+        store.submitBrief(.saveAndStart, key: Self.key, fields: nil, editable: true)
+        try await waitUntil("start") { hub.sent.count == 2 }
+        XCTAssertEqual(hub.sent[1].action, .saveAndStart)
+        XCTAssertEqual(hub.sent[1].draft, hub.sent[0].draft, "the exact snapshot, one submission id")
+        let issue = FfiTaskReadinessIssue(code: "proof.missing", message: "Add a proof")
+        try await answer(hub, store, .success(Self.task(started: true, issues: [issue])))
+        let s = store.briefSubmission(Self.key)
+        XCTAssertTrue(s.startRequested)
+        XCTAssertEqual(s.task?.todoReadiness?.issues, [issue])
+        XCTAssertEqual(BriefSubmissionText.hubReadiness(s.task?.todoReadiness), "Hub: 1 issue before todo")
+        store.submitBrief(.saveAndStart, key: Self.key, fields: fields, editable: true)
+        store.submitBrief(.saveDraft, key: Self.key, fields: fields, editable: true)
+        XCTAssertEqual(hub.sent.count, 2, "a recorded start completes both actions")
+    }
+
+    @MainActor
+    func testADoubleTapSendsOneRequest() async throws {
+        let (store, hub) = makeStore()
+        let fields = editor().submissionFields
+        store.submitBrief(.saveDraft, key: Self.key, fields: fields, editable: true)
+        store.submitBrief(.saveDraft, key: Self.key, fields: fields, editable: true)
+        store.submitBrief(.saveAndStart, key: Self.key, fields: fields, editable: true)
+        try await waitUntil("the request") { hub.sent.count == 1 }
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(hub.sent.count, 1)
+        XCTAssertTrue(store.briefSubmission(Self.key).isInFlight)
+        try await answer(hub, store, .success(Self.task()))
+    }
+
+    @MainActor
+    func testNoAnswerLocksUntilRetryAndOnlyDiscardMintsANewId() async throws {
+        let (store, hub) = makeStore()
+        let fields = editor().submissionFields
+        store.submitBrief(.saveDraft, key: Self.key, fields: fields, editable: true)
+        try await waitUntil("send") { hub.sent.count == 1 }
+        try await answer(hub, store, .failure(.Unreachable(message: "timed out")))
+        var s = store.briefSubmission(Self.key)
+        XCTAssertTrue(s.isAmbiguous)
+        XCTAssertTrue(s.locksEditing)
+        store.submitBrief(.saveDraft, key: Self.key, fields: fields, editable: true)
+        XCTAssertEqual(hub.sent.count, 1, "no new submission while Hub may hold one")
+        store.retryBrief(key: Self.key, editable: true)
+        try await waitUntil("retry") { hub.sent.count == 2 }
+        XCTAssertEqual(hub.sent[1].draft, hub.sent[0].draft, "Retry resends the exact snapshot")
+        try await answer(hub, store, .failure(.Unreachable(message: "again")))
+        let firstId = hub.sent[0].draft.submissionId
+        store.discardBrief(key: Self.key)
+        s = store.briefSubmission(Self.key)
+        XCTAssertFalse(s.locksEditing)
+        XCTAssertNotEqual(s.submissionId, firstId)
+        store.submitBrief(.saveDraft, key: Self.key, fields: fields, editable: true)
+        try await waitUntil("fresh") { hub.sent.count == 3 }
+        XCTAssertEqual(hub.sent[2].draft.submissionId, s.submissionId)
+        try await answer(hub, store, .success(Self.task()))
+    }
+
+    @MainActor
+    func testConflictNamesTheTaskAndNeverResends() async throws {
+        let (store, hub) = makeStore()
+        let fields = editor().submissionFields
+        store.submitBrief(.saveDraft, key: Self.key, fields: fields, editable: true)
+        try await waitUntil("send") { hub.sent.count == 1 }
+        try await answer(hub, store, .failure(.SubmissionConflict(taskId: 640, message: "conflict")))
+        let s = store.briefSubmission(Self.key)
+        XCTAssertEqual(s.taskId, 640)
+        XCTAssertEqual(s.submissionId, hub.sent[0].draft.submissionId)
+        store.submitBrief(.saveDraft, key: Self.key, fields: fields, editable: true)
+        store.retryBrief(key: Self.key, editable: true)
+        XCTAssertEqual(hub.sent.count, 1, "no duplicate task")
+    }
+
+    @MainActor
+    func testDefinitiveRefusalsKeepTheEditorOpen() async throws {
+        let refusals: [FfiTaskSubmitError] = [
+            .Validation(fields: ["title": "too long"], message: "Invalid"), .RepositoryMismatch(message: "wrong repo"),
+            .Forbidden(code: "node_access.required", message: "Needs Gateway access"),
+            .Rejected(status: 500, code: nil, message: "Server error"),
+        ]
+        for refusal in refusals {
+            let (store, hub) = makeStore()
+            store.submitBrief(.saveDraft, key: Self.key, fields: editor().submissionFields, editable: true)
+            try await waitUntil("send") { hub.sent.count == 1 }
+            try await answer(hub, store, .failure(refusal))
+            let s = store.briefSubmission(Self.key)
+            XCTAssertEqual(s.failure, BriefSubmissionFailure(refusal))
+            XCTAssertFalse(s.locksEditing, "\(refusal)")
+            XCTAssertTrue(s.canSubmit(.saveDraft, fields: editor().submissionFields, editable: true))
+        }
+    }
+
+    @MainActor
+    func testFieldErrorsAndReadOnlyViewsSendNothing() async throws {
+        let (store, hub) = makeStore()
+        var broken = editor()
+        var fields = broken.fields
+        fields.guardrails = "Never a task."
+        broken.update(fields)
+        XCTAssertNil(broken.submissionFields, "a refused edit is never sent as its last valid draft")
+        store.submitBrief(.saveDraft, key: Self.key, fields: broken.submissionFields, editable: true)
+        store.submitBrief(.saveAndStart, key: Self.key, fields: editor().submissionFields, editable: false)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(hub.sent.isEmpty)
+    }
+
+    @MainActor
+    func testSignOutDropsAnAnswerStillInFlight() async throws {
+        let (store, hub) = makeStore()
+        store.submitBrief(.saveDraft, key: Self.key, fields: editor().submissionFields, editable: true)
+        try await waitUntil("send") { hub.sent.count == 1 }
+        store.disconnect()
+        hub.answer(.success(Self.task()))
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertTrue(store.briefSubmissions.isEmpty, "the old session's answer is dropped")
+        XCTAssertNil(store.briefSubmission(Self.key).task)
+    }
+
+    @MainActor
+    func testNavigationRechecksTheSourceSession() {
+        let store = CoreStore(scope: "test-" + UUID().uuidString, deferOrbit: true)
+        let opened = BriefSourceContext(identityEpoch: store.identityEpoch, environmentId: "env-1", threadId: "thread-1", threadOpen: true)
+        // This store has no environment and no open thread: the sheet's session has ended.
+        XCTAssertEqual(BriefSourceCheck.recheck(opened: opened, current: store.briefSourceContext(threadId: "thread-1")), .staleSession)
+        XCTAssertNil(store.briefSubmissionKey(threadId: "thread-1", proposalId: "p1"), "no environment, no submission")
+        let closed = BriefSourceContext(identityEpoch: opened.identityEpoch, environmentId: "env-1", threadId: "thread-1", threadOpen: false)
+        XCTAssertEqual(BriefSourceCheck.recheck(opened: opened, current: closed), .accessRevoked)
+        XCTAssertEqual(BriefSourceCheck.recheck(opened: opened, current: opened), .allowed)
+    }
 }

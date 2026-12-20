@@ -473,13 +473,22 @@ pub async fn project_instance_count(project_id: i64) -> Result<i64> {
     super::instances::count_for_project(project_id).await
 }
 
-/// Deletes the Project and (by cascade) its project processes and setup steps.
+/// Deletes the Project and (by cascade) its project processes, setup steps and annotations; each annotation's owner
+/// sees it leave at the next refresh.
 pub async fn delete_project(id: i64) -> Result<()> {
-    sql("DELETE FROM projects WHERE id = ?1")?
-        .bind(id)
-        .update()
+    super::transaction(async |_| {
+        super::annotations::record_destination_change(
+            super::annotations::Destination::Project(id),
+            Utc::now(),
+        )
         .await?;
-    Ok(())
+        sql("DELETE FROM projects WHERE id = ?1")?
+            .bind(id)
+            .update()
+            .await?;
+        Ok(())
+    })
+    .await
 }
 
 // ---- project processes ----

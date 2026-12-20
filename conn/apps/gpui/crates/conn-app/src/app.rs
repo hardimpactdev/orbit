@@ -27,6 +27,7 @@ mod auth_rejection_tests;
 #[cfg(feature = "automation")]
 mod automation_hooks;
 mod branches;
+mod brief_submit;
 mod chat_file_links;
 mod child_approvals;
 mod connection;
@@ -48,6 +49,7 @@ mod messages;
 mod navigation;
 mod offline;
 mod orbit;
+pub(crate) mod panel_route;
 mod popovers;
 mod preview;
 mod project_icon;
@@ -429,6 +431,10 @@ pub(crate) struct ConnApp {
     orbit_tasks: std::sync::Arc<crate::orbit_tasks::OrbitTasksRuntime>,
     /// Orbit task previews being opened in a Browser tab.
     task_previews: preview::TaskPreviews,
+    /// Brief proposal submissions (Save draft, Save and start), in memory only.
+    brief_submissions: brief_submit::BriefSubmissions,
+    /// Task previews offered to hosted web panels, and the panel routes tasks claimed.
+    panel_routes: panel_route::HostedPanelRoutes,
     right_panel_add_menu_open: bool,
     right_panel_maximized: bool,
     /// The terminal drawer under the chat is open, and its height.
@@ -863,6 +869,17 @@ impl ConnApp {
                 crate::chat::ChatEvent::OpenTask { task_id } => {
                     app.open_task_in_panel(*task_id, cx);
                 }
+                crate::chat::ChatEvent::SubmitBrief {
+                    thread_id,
+                    item,
+                    start,
+                } => app.submit_brief(thread_id, item, *start, cx),
+                crate::chat::ChatEvent::DiscardBriefSubmission { thread_id, item } => {
+                    app.discard_brief_submission(thread_id, item, cx);
+                }
+                crate::chat::ChatEvent::OpenBriefSource { thread_id, item } => {
+                    app.open_brief_source(thread_id, item, cx);
+                }
                 crate::chat::ChatEvent::OpenThread {
                     thread_id,
                     environment_id,
@@ -1202,6 +1219,8 @@ impl ConnApp {
             offline_demo,
             orbit_tasks,
             task_previews: preview::TaskPreviews::default(),
+            brief_submissions: brief_submit::BriefSubmissions::default(),
+            panel_routes: panel_route::HostedPanelRoutes::default(),
             right_panel_add_menu_open: false,
             right_panel_maximized: false,
             terminal_drawer_open: false,
@@ -1289,6 +1308,9 @@ impl ConnApp {
             app.sync_orbit_profile(crate::orbit_sync::allow_startup_theme_adopt(), cx);
             if let Some(rx) = app.orbit_tasks.subscribe_orbit_events() {
                 Self::pump_orbit_realtime(rx, cx);
+            }
+            if let Some(rx) = app.orbit_tasks.subscribe_task_invalidations() {
+                Self::pump_panel_route_invalidations(rx, cx);
             }
             Self::start_orbit_profile_channel_renewal(cx);
             Self::start_project_sync_refresh(cx);

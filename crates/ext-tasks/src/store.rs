@@ -852,6 +852,23 @@ pub(crate) async fn requested_starts(project: Option<i64>) -> Result<Vec<i64>> {
     .collect()
 }
 
+/// The top-level `backlog` tasks with a requested start (Save and start) and no Instance, oldest request first: the
+/// starts the automatic brief review moves to `todo` ([`crate::brief_review::auto`]). No resume or queue of a start
+/// reads this.
+pub(crate) async fn requested_backlog() -> Result<Vec<i64>> {
+    sql(
+        "SELECT t.id FROM tasks t JOIN task_instances b ON b.task_id = t.id
+         WHERE t.parent_id IS NULL AND t.status = 'backlog'
+            AND b.start_requested_at IS NOT NULL AND b.instance_id IS NULL
+         ORDER BY b.start_requested_at, t.id",
+    )?
+    .select()
+    .await?
+    .iter()
+    .map(|r| r.try_get(0).map_err(Error::from))
+    .collect()
+}
+
 /// The top-level `todo` tasks whose start is not queued, oldest ready first (`ready_at`, then id): no requested start
 /// and no Instance. A flagged task waits for its operator's `task:start`.
 pub(crate) async fn unqueued_todo() -> Result<Vec<i64>> {

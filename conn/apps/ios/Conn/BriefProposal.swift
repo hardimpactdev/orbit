@@ -5,9 +5,9 @@ import Foundation
 // (`conn-ffi` `briefProposalFields` / `briefProposalRevalidate`, which run the contract's `parse`
 // and `render_brief`). Swift keeps no rule of its own.
 //
-// A proposal is never a task: nothing here saves a draft, writes to Hub, starts a task or runs a
-// proposed command. The editor starts from the validated proposal alone, never from chat text,
-// attachments, tool output or the workspace's files.
+// A proposal is never a task by itself: Save draft and Save and start live in
+// BriefSubmission.swift, and nothing here runs a proposed command. The editor starts from the
+// validated proposal alone, never from chat text, attachments, tool output or the workspace's files.
 
 /// Whether the shown thread allows editing a proposal preview. Only a live, connected thread at
 /// its tail, shown as the open thread itself, does; every other view is read-only.
@@ -138,6 +138,16 @@ struct BriefProposalEditor: Equatable {
         if let draft = result.draft { preview = draft }
         errors = result.errors
         edited = result.edited
+    }
+
+    /// What Save draft and Save and start may send: the accepted preview's title and the brief Rust
+    /// rendered, with the validated proposal's Project, repository, base and excluded changes.
+    /// `nil` while any field error stands, so a refused edit is never sent as its last valid draft.
+    var submissionFields: BriefSubmissionFields? {
+        guard errors.isEmpty else { return nil }
+        return BriefSubmissionFields(
+            projectId: original.projectId, title: preview.title, brief: preview.briefMarkdown, repo: original.repo,
+            baseRef: original.baseRef, baseCommit: original.baseCommit, excludedChanges: preview.excludedChanges)
     }
 
     /// The messages for one editable field (`title`, `problem`, `expected_outcome`, `guardrails`,

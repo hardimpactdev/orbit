@@ -218,6 +218,14 @@ impl ConnApp {
         match authorized {
             Ok(preview) => {
                 self.task_previews.record(Ok(&preview.url));
+                self.offer_task_preview(
+                    owner.clone(),
+                    super::panel_route::PreviewOffer {
+                        task_id: request.task_id,
+                        project_id: fresh.summary.project.id,
+                        preview: preview.clone(),
+                    },
+                );
                 self.open_browser_tab_for_owner(Some(&owner), preview.url, false, cx);
             }
             Err(refusal) => {

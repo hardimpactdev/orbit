@@ -25,8 +25,9 @@ use super::gateway::{
 };
 mod panels;
 pub use panels::{
-    PanelDriver, PanelItem, ProfilePanelEdit, ProfilePanelRow, ProfilePanelsSection,
-    parse_profile_panels, profile_panels_to_wire,
+    HostedPanelRoute, PanelDriver, PanelItem, PanelRouteClaim, PanelRouteClaimRequest,
+    PanelRouteOwner, PanelRouteRefusal, PanelRouteRestore, ProfilePanelEdit, ProfilePanelRow,
+    ProfilePanelsSection, parse_profile_panels, profile_panels_to_wire,
 };
 
 /// Current schema version for `appearance` and `devices.*` profile sections.

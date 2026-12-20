@@ -58,6 +58,7 @@ pub const EVENT_TYPES: &[&str] = &[
     "operation.updated",
     "activity.created",
     "pull_request.invalidated",
+    "annotation.invalidated",
 ];
 
 /// A committed change's event, before it is decoded for clients.
@@ -355,6 +356,24 @@ pub async fn pull_request_invalidated() -> db::Result<()> {
     .await
 }
 
+/// Opaque fleet invalidation queued after a Hub annotation change commits: an intake, claim, release, completion,
+/// screenshot, reassignment, removal, or a Project or Instance deletion that takes annotations with it.
+///
+/// Intentionally carries no Project ID, comment, capture or thread ID on the fleet subject. Its JetStream sequence is
+/// only the transport's replay position; authorized clients re-read `GET /api/v1/annotations` with their own
+/// annotation `cursor`, which scopes the changes to what they can still reach.
+pub async fn annotation_invalidated() -> db::Result<()> {
+    queue(
+        "annotation.invalidated",
+        EventData::Core {
+            record_id: "annotations".to_owned(),
+            snapshot: "{}".to_owned(),
+            notify_managed: false,
+        },
+    )
+    .await
+}
+
 /// `<record>.created`, with the snapshot read now. Call it after the insert, in the same transaction.
 pub async fn created(record: Record<'_>) -> db::Result<()> {
     changed(record, "created", true).await
@@ -644,9 +663,10 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
         return serde_json::from_str::<Value>(snapshot).ok();
     }
     match kind {
-        "cluster.created" | "cluster.updated" | "pull_request.invalidated" => {
-            serde_json::from_str(snapshot).ok()
-        }
+        "cluster.created"
+        | "cluster.updated"
+        | "pull_request.invalidated"
+        | "annotation.invalidated" => serde_json::from_str(snapshot).ok(),
         "node.created" | "node.updated" => {
             let n: StoredNode = serde_json::from_str(snapshot).ok()?;
             let now = Utc::now();

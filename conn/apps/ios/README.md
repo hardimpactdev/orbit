@@ -128,6 +128,29 @@ linked pull request still opens the native record (`PullRequestRecordView.swift`
 leaf certificate is valid for 820 days. Regenerate the fixtures with
 `apps/ios/scripts/make-panel-test-certs.sh`.
 
+### Brief proposal Save draft and Save and start
+
+The brief proposal sheet (`BriefProposalSheet.swift`) offers Save draft and Save and start on
+the live open thread only. `CoreStore.submitBrief` calls `OrbitCore.saveTaskDraft` or
+`saveAndStartTask` with a draft built from the fields the Rust editor accepted
+(`BriefProposalEditor.submissionFields`, `nil` while any field error stands): the Project, title,
+Rust's rendered brief, Backlog status, repository, paired base ref and commit, excluded changes,
+one stable `submissionId` and always `sourceLink: nil`. The submission state
+(`BriefSubmission.swift`) lives in memory on `CoreStore`, keyed by identity epoch, environment,
+thread and proposal. It survives closing and reopening the sheet but not a relaunch, and
+sign-out or an account or server switch drops it with any answer still in flight.
+
+A request in flight disables both actions. No answer (`Unreachable`) keeps the exact snapshot and
+locks the fields until Retry resends it with the same `submissionId`. Discard and start over is
+the only way to mint a new one, after a warning that the first request may have saved a task. A
+confirmed save locks the fields and shows `#<id>`, Hub's todo readiness and Start requested. A
+saved draft may still Save and start with the same snapshot, so Hub replays onto the same task. A
+`SubmissionConflict` names its task and is never resent. Validation, repository mismatch,
+forbidden and rejected answers leave the fields open. Open Tasks opens the hosted Tasks panel
+after it rechecks that the sheet's session and thread are still current. The decisions need only
+Foundation, so `scripts/test_brief_submission.py` builds and runs them with stand-ins for the
+UniFFI types and holds those stand-ins to the generated bindings.
+
 ### Thread inventory fixture
 
 `scripts/thread-inventory-fixture.mjs` runs the inventory UI tests (`testAtomicThreadInventory`,

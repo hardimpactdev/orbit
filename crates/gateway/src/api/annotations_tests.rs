@@ -633,3 +633,231 @@ async fn an_attempt_binding_holds_only_while_tasks_has_its_row(app: Application)
     let (status, _) = create(&app, None, unbound).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 }
+
+/// A list read with `cursor`, as its JSON.
+async fn refresh(app: &Application, owner: &str, cursor: &str) -> Value {
+    let (status, page) = list(app, MAC, &format!("{owner}&cursor={cursor}")).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    page
+}
+
+fn ids(page: &Value) -> Vec<i64> {
+    page["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["id"].as_i64().unwrap())
+        .collect()
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_cursor_refresh_answers_only_what_changed_in_the_callers_view(app: Application) {
+    fleet().await;
+    let t1 = "environment_id=env-inst&thread_id=t1";
+    let h1 = "environment_id=env-host&thread_id=h1";
+    let (_, first) = create(
+        &app,
+        None,
+        capture("t1", "cap-1", "One", "shop.example.com"),
+    )
+    .await;
+    let a = first["data"]["id"].clone();
+    let (status, full) = list(&app, MAC, t1).await;
+    assert_eq!(status, StatusCode::OK, "{full}");
+    assert_eq!(full["meta"]["mode"], "full");
+    assert_eq!(full["meta"]["full_refresh_required"], false);
+    let start = full["meta"]["cursor"].as_str().unwrap().to_owned();
+    let (_, other) = list(&app, MAC, h1).await;
+    let h1_start = other["meta"]["cursor"].as_str().unwrap().to_owned();
+
+    // Nothing changed: an empty page and the same cursor.
+    let idle = refresh(&app, t1, &start).await;
+    assert_eq!(
+        (
+            &idle["data"],
+            &idle["meta"]["removed"],
+            &idle["meta"]["mode"]
+        ),
+        (&json!([]), &json!([]), &json!("changes"))
+    );
+    assert_eq!(idle["meta"]["cursor"], start.as_str());
+
+    // A creation and a claim come back as the rows are now; a sibling thread's creation does not.
+    let (_, second) = create(
+        &app,
+        None,
+        capture("t1", "cap-2", "Two", "shop.example.com"),
+    )
+    .await;
+    let b = second["data"]["id"].clone();
+    create(
+        &app,
+        None,
+        capture("t2", "cap-3", "Three", "shop.example.com"),
+    )
+    .await;
+    let (status, _) = claim(
+        &app,
+        &a,
+        json!({"environment_id": "env-inst", "thread_id": "t1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let changed = refresh(&app, t1, &start).await;
+    assert_eq!(ids(&changed), [a.as_i64().unwrap(), b.as_i64().unwrap()]);
+    assert_eq!(changed["data"][0]["status"], "in_progress");
+    let after_claim = changed["meta"]["cursor"].as_str().unwrap().to_owned();
+    // A status filter's cursor is its own; the claimed row leaves a todo view.
+    let todo = format!("{t1}&status=todo");
+    let (_, todo_full) = list(&app, MAC, &todo).await;
+    let todo_cursor = todo_full["meta"]["cursor"].as_str().unwrap().to_owned();
+    assert_eq!(
+        refresh(&app, &todo, &after_claim).await["meta"]["full_refresh_required"],
+        true
+    );
+
+    // A reassignment leaves the old owner's view and enters the new one's.
+    let (status, moved) = reassign(
+        &app,
+        &a,
+        json!({"environment_id": "env-inst", "thread_id": "t1", "expected_revision": 2,
+               "to": {"environment_id": "env-host", "thread_id": "h1"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    let old = refresh(&app, t1, &after_claim).await;
+    assert_eq!((ids(&old), &old["meta"]["removed"]), (vec![], &json!([a])));
+    let new = refresh(&app, h1, &h1_start).await;
+    assert_eq!(ids(&new), [a.as_i64().unwrap()]);
+    assert_eq!(new["data"][0]["owner"]["thread_id"], "h1");
+    let todo_moved = refresh(&app, &todo, &todo_cursor).await;
+    assert_eq!(todo_moved["meta"]["removed"], json!([a]));
+
+    // A removal is a tombstone in the refresh.
+    let after_move = old["meta"]["cursor"].as_str().unwrap().to_owned();
+    remove(&app, &b, "t1").await;
+    let gone = refresh(&app, t1, &after_move).await;
+    assert_eq!(
+        (ids(&gone), &gone["meta"]["removed"]),
+        (vec![], &json!([b]))
+    );
+
+    // A malformed cursor, another owner's, one ahead of the log and one older than the retained window answer the
+    // whole list again.
+    let head = gone["meta"]["cursor"].as_str().unwrap().to_owned();
+    let (seq, fingerprint) = head.split_once('-').unwrap();
+    let ahead = format!("{}-{fingerprint}", seq.parse::<i64>().unwrap() + 5);
+    for cursor in ["nope", h1_start.as_str(), ahead.as_str()] {
+        let page = refresh(&app, t1, cursor).await;
+        assert_eq!(
+            (
+                &page["meta"]["mode"],
+                &page["meta"]["full_refresh_required"]
+            ),
+            (&json!("full"), &json!(true)),
+            "{cursor}"
+        );
+        assert_eq!(page["meta"]["cursor"], head.as_str());
+    }
+    db::sql("UPDATE annotation_change_cursor SET floor = head")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+    assert_eq!(
+        refresh(&app, t1, &after_move).await["meta"]["full_refresh_required"],
+        true
+    );
+    assert_eq!(refresh(&app, t1, &head).await["meta"]["mode"], "changes");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_cursor_read_before_lost_project_access_answers_the_whole_list(app: Application) {
+    fleet().await;
+    let t1 = "environment_id=env-inst&thread_id=t1";
+    let (_, shop) = create(
+        &app,
+        None,
+        capture("t1", "cap-1", "Shop", "shop.example.com"),
+    )
+    .await;
+    let (_, other) = create(
+        &app,
+        None,
+        capture("t1", "cap-2", "Secret", "shop.example.com"),
+    )
+    .await;
+    let (shop, other) = (
+        shop["data"]["id"].as_i64().unwrap(),
+        other["data"]["id"].as_i64().unwrap(),
+    );
+    // The second annotation sits in Project secret, on shark, which mac does not reach yet.
+    db::sql("UPDATE annotations SET project_id = ?1 WHERE id = ?2")
+        .unwrap()
+        .bind(project_id("secret").await)
+        .bind(other)
+        .statement()
+        .await
+        .unwrap();
+    let (_, before) = list(&app, MAC, t1).await;
+    assert_eq!(ids(&before), [shop]);
+    let cursor = before["meta"]["cursor"].as_str().unwrap().to_owned();
+    // A change in the unreached Project names nothing.
+    db::annotations::record_owner_change(other, Utc::now())
+        .await
+        .unwrap();
+    let quiet = refresh(&app, t1, &cursor).await;
+    assert_eq!(
+        (
+            &quiet["data"],
+            &quiet["meta"]["removed"],
+            &quiet["meta"]["mode"]
+        ),
+        (&json!([]), &json!([]), &json!("changes"))
+    );
+
+    // Reaching shark: the earlier cursor answers the whole list, with the row.
+    assert!(
+        db::access::add_grant("mac", "shark", Utc::now())
+            .await
+            .unwrap()
+    );
+    let reached = refresh(&app, t1, &cursor).await;
+    assert_eq!(reached["meta"]["full_refresh_required"], true);
+    assert_eq!(ids(&reached), [shop, other]);
+    // Losing it again does the same, without the row: a revoked Project is never answered from a cursor.
+    assert!(db::access::remove_grant("mac", "shark").await.unwrap());
+    let revoked = refresh(&app, t1, reached["meta"]["cursor"].as_str().unwrap()).await;
+    assert_eq!(revoked["meta"]["full_refresh_required"], true);
+    assert_eq!(ids(&revoked), [shop]);
+
+    // A row that left a Project the caller has since lost cannot be named in a change, so the cursor read while the
+    // caller held it answers the whole list.
+    assert!(
+        db::access::add_grant("mac", "shark", Utc::now())
+            .await
+            .unwrap()
+    );
+    let (_, held) = list(&app, MAC, t1).await;
+    assert_eq!(ids(&held), [shop, other]);
+    let owner = |thread: &str| db::annotations::Owner {
+        environment_id: "env-inst".into(),
+        thread_id: thread.into(),
+    };
+    let moved = db::annotations::reassign(
+        other,
+        &owner("t1"),
+        1,
+        &owner("t9"),
+        db::annotations::Binding::default(),
+        &db::annotations::NoTasks,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(moved, db::annotations::Reassign::Reassigned(_)));
+    assert!(db::access::remove_grant("mac", "shark").await.unwrap());
+    let ghost = refresh(&app, t1, held["meta"]["cursor"].as_str().unwrap()).await;
+    assert_eq!(ghost["meta"]["full_refresh_required"], true);
+    assert_eq!(ids(&ghost), [shop]);
+}

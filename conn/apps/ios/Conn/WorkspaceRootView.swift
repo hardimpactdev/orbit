@@ -356,6 +356,13 @@ struct WorkspaceRootView: View {
                 },
                 onOpenPullRequest: { pr in
                     openPullRequest(pr, projectTitle: projectTitle, scope: scope)
+                },
+                onOpenTasks: {
+                    // A task a brief proposal saved: iOS has no task screen, so the hosted Tasks
+                    // panel opens above the thread and Back returns to it.
+                    let destination = Self.historyDestination(push: true, tab: selectedTab, path: navigationPath)
+                    selectedTab = destination.tab
+                    navigationPath = destination.path
                 }
             )
         }

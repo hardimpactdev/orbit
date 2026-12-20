@@ -437,6 +437,8 @@ pub(crate) async fn start(task: i64) -> Result<bool, Refusal> {
         return Ok(false);
     }
     crate::lifecycle::record_start_request(task).await?;
+    // The automatic brief review takes the requested start on from here once this commits.
+    crate::brief_review::auto::trigger_after_commit(task).await?;
     Ok(true)
 }
 

@@ -503,3 +503,89 @@ fn thread_link_to_an_awake_instance_opens_as_before(cx: &mut TestAppContext) {
     assert_eq!(chat_error(cx, &app), None);
     cx.read(|cx| assert_eq!(app.read(cx).orbit.waking_instance_id, None));
 }
+
+// --- 5A-6: opening a saved brief's source thread checks access again ------------------------
+
+fn open_source(
+    cx: &mut TestAppContext,
+    app: &gpui_kit::Entity<super::ConnApp>,
+    source: &str,
+    scope: &super::brief_submit::SubmissionScope,
+) -> Result<(), String> {
+    cx.update(|cx| app.update(cx, |app, cx| app.open_source_thread(source, scope, cx)))
+}
+
+fn scope_now(
+    cx: &mut TestAppContext,
+    app: &gpui_kit::Entity<super::ConnApp>,
+) -> super::brief_submit::SubmissionScope {
+    cx.read(|cx| app.read(cx).submission_scope())
+}
+
+/// A source thread the account still reaches opens, on the primary or a linked environment.
+#[gpui_kit::test]
+fn thread_links_source_thread_opens_after_the_access_check(cx: &mut TestAppContext) {
+    let (_, app) = mount_with_linked_mini(cx);
+    let scope = scope_now(cx, &app);
+    assert_eq!(
+        open_source(cx, &app, "orbit://thread/env-main/thread-pinned", &scope),
+        Ok(())
+    );
+    assert_eq!(selected(cx, &app).as_deref(), Some("thread-pinned"));
+    assert_eq!(
+        open_source(cx, &app, "orbit://thread/desc-mini/thread-mini", &scope),
+        Ok(())
+    );
+    assert_eq!(selected(cx, &app).as_deref(), Some("thread-mini"));
+}
+
+/// A link saved under another Orbit account, profile or binding never opens, even when the
+/// thread is right here.
+#[gpui_kit::test]
+fn thread_links_source_thread_refuses_a_stale_account(cx: &mut TestAppContext) {
+    let (_, app) = mount_with_threads(cx);
+    let saved_under = scope_now(cx, &app);
+    cx.update(|cx| app.update(cx, |app, cx| app.switch_orbit_binding_for_test(cx)));
+    let refused = open_source(
+        cx,
+        &app,
+        "orbit://thread/env-main/thread-pinned",
+        &saved_under,
+    );
+    let message = refused.expect_err("a stale account");
+    assert!(message.contains("account changed"), "{message}");
+    assert_eq!(chat_error(cx, &app).as_deref(), Some(message.as_str()));
+    assert_eq!(selected(cx, &app).as_deref(), Some("thread-selected"));
+}
+
+/// An environment the account no longer reaches, a thread it no longer lists, an asleep
+/// Instance and a malformed link are refused cleanly, and nothing opens.
+#[gpui_kit::test]
+fn thread_links_source_thread_refuses_revoked_access(cx: &mut TestAppContext) {
+    use conn_desktop::orbit::tasks::PowerState;
+    let app = mount_with_saved_mini(
+        cx,
+        conn_desktop::orbit::OrbitFleet::from_targets(
+            vec![instance_target("mini", Some(PowerState::Stopped))],
+            None,
+        ),
+    );
+    let scope = scope_now(cx, &app);
+    for (source, why) in [
+        (
+            "orbit://thread/env-revoked/thread-pinned",
+            "no longer reaches",
+        ),
+        (
+            "orbit://thread/env-main/thread-revoked",
+            "no longer available",
+        ),
+        ("orbit://thread/mini/thread-mini", "asleep"),
+        ("https://example.test/thread", "not a thread link"),
+    ] {
+        let message = open_source(cx, &app, source, &scope).expect_err(source);
+        assert!(message.contains(why), "{source}: {message}");
+        assert_eq!(chat_error(cx, &app).as_deref(), Some(message.as_str()));
+        assert_not_reached(cx, &app);
+    }
+}
