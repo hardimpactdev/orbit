@@ -499,7 +499,8 @@ pub enum ApprovedBundle {
     Orbit,
 }
 
-/// Closed set of approved nested helper executables that may be signed inside an [`ApprovedBundle`].
+/// Closed set of approved nested helpers (flat executables or nested `.app` bundles) that may be
+/// signed inside an [`ApprovedBundle`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovedHelper {
@@ -513,10 +514,13 @@ pub enum ApprovedHelper {
     /// Standalone `conn-web` CEF renderer helper (`Contents/MacOS/conn-cef-renderer`, identical
     /// pre-sign bytes to [`Self::ConnCefHelper`], ONLY `com.apple.security.cs.allow-jit=true`).
     ConnCefRenderer,
+    /// Factory Portal screen helper nested `.app` bundle
+    /// (`Contents/Helpers/Factory Portal.app`, `com.nckrtl.conn-screen`, 0 entitlements).
+    FactoryPortal,
 }
 
 impl ApprovedHelper {
-    /// Bundle-relative path of the helper executable inside the `.app` directory.
+    /// Bundle-relative path of the helper executable inside the outer `.app` directory.
     #[must_use]
     pub const fn relative_path(self) -> &'static str {
         match self {
@@ -524,6 +528,82 @@ impl ApprovedHelper {
             Self::ConnDatabaseHelper => "Contents/MacOS/conn-database-helper",
             Self::ConnCefHelper => "Contents/MacOS/conn-cef-helper",
             Self::ConnCefRenderer => "Contents/MacOS/conn-cef-renderer",
+            Self::FactoryPortal => "Contents/Helpers/Factory Portal.app/Contents/MacOS/ConnScreen",
+        }
+    }
+
+    /// Bundle-relative path of the nested `.app` directory when this helper is a nested app bundle,
+    /// or `None` for flat helper executables under `Contents/MacOS/`.
+    #[must_use]
+    pub const fn nested_bundle_path(self) -> Option<&'static str> {
+        match self {
+            Self::ConnBrowserPanel
+            | Self::ConnDatabaseHelper
+            | Self::ConnCefHelper
+            | Self::ConnCefRenderer => None,
+            Self::FactoryPortal => Some("Contents/Helpers/Factory Portal.app"),
+        }
+    }
+
+    /// Bundle-relative target path passed to `/usr/bin/codesign` when signing and verifying this
+    /// helper (the nested `.app` root for bundle helpers, or the executable path for flat helpers).
+    #[must_use]
+    pub const fn signing_target_path(self) -> &'static str {
+        match self.nested_bundle_path() {
+            Some(bundle) => bundle,
+            None => self.relative_path(),
+        }
+    }
+
+    /// Bundle-relative `_CodeSignature` directory created when signing a nested `.app` helper.
+    #[must_use]
+    pub const fn code_signature_dir(self) -> Option<&'static str> {
+        match self {
+            Self::ConnBrowserPanel
+            | Self::ConnDatabaseHelper
+            | Self::ConnCefHelper
+            | Self::ConnCefRenderer => None,
+            Self::FactoryPortal => {
+                Some("Contents/Helpers/Factory Portal.app/Contents/_CodeSignature")
+            }
+        }
+    }
+
+    /// Bundle-relative `Info.plist` path for a nested `.app` helper.
+    #[must_use]
+    pub const fn nested_info_plist_path(self) -> Option<&'static str> {
+        match self {
+            Self::ConnBrowserPanel
+            | Self::ConnDatabaseHelper
+            | Self::ConnCefHelper
+            | Self::ConnCefRenderer => None,
+            Self::FactoryPortal => Some("Contents/Helpers/Factory Portal.app/Contents/Info.plist"),
+        }
+    }
+
+    /// Expected `CFBundleExecutable` value inside a nested `.app` helper's `Info.plist`.
+    #[must_use]
+    pub const fn nested_executable_name(self) -> Option<&'static str> {
+        match self {
+            Self::ConnBrowserPanel
+            | Self::ConnDatabaseHelper
+            | Self::ConnCefHelper
+            | Self::ConnCefRenderer => None,
+            Self::FactoryPortal => Some("ConnScreen"),
+        }
+    }
+
+    /// Required non-empty resource files inside a nested `.app` helper bundle.
+    #[must_use]
+    pub const fn nested_required_resources(self) -> &'static [&'static str] {
+        match self {
+            Self::ConnBrowserPanel
+            | Self::ConnDatabaseHelper
+            | Self::ConnCefHelper
+            | Self::ConnCefRenderer => &[],
+            Self::FactoryPortal => &[
+                "Contents/Helpers/Factory Portal.app/Contents/Resources/com.nckrtl.conn-screen.plist",
+            ],
         }
     }
 
@@ -535,6 +615,7 @@ impl ApprovedHelper {
             Self::ConnDatabaseHelper => "com.nckrtl.conn.database-helper",
             Self::ConnCefHelper => "com.nckrtl.conn.cef-helper",
             Self::ConnCefRenderer => "com.nckrtl.conn.cef-renderer",
+            Self::FactoryPortal => "com.nckrtl.conn-screen",
         }
     }
 
@@ -545,12 +626,15 @@ impl ApprovedHelper {
     #[must_use]
     pub const fn allowed_entitlements(self) -> &'static [&'static str] {
         match self {
-            Self::ConnBrowserPanel | Self::ConnDatabaseHelper | Self::ConnCefHelper => &[],
+            Self::ConnBrowserPanel
+            | Self::ConnDatabaseHelper
+            | Self::ConnCefHelper
+            | Self::FactoryPortal => &[],
             Self::ConnCefRenderer => &[ALLOW_JIT_ENTITLEMENT],
         }
     }
 
-    /// Strict Apple Developer ID designated requirement for this helper executable.
+    /// Strict Apple Developer ID designated requirement for this helper.
     #[must_use]
     pub fn designated_requirement(self) -> String {
         designated_requirement_for(self.identifier())
@@ -668,7 +752,8 @@ impl ApprovedBundle {
     #[must_use]
     pub const fn permitted_helpers(self) -> &'static [ApprovedHelper] {
         match self {
-            Self::Station | Self::OrbitAgent | Self::Orbit => &[],
+            Self::Station => &[ApprovedHelper::FactoryPortal],
+            Self::OrbitAgent | Self::Orbit => &[],
             Self::ConnGpui => &[
                 ApprovedHelper::ConnBrowserPanel,
                 ApprovedHelper::ConnDatabaseHelper,
@@ -1814,7 +1899,7 @@ mod tests {
     fn station_order() -> AppSignOrder {
         AppSignOrder {
             bundle: ApprovedBundle::Station,
-            helpers: Vec::new(),
+            helpers: vec![ApprovedHelper::FactoryPortal],
             expected_bundle_id: "com.nckrtl.conn-server".into(),
             release_version: "1.2.3".into(),
             source_commit: SAMPLE_COMMIT.into(),
@@ -2314,7 +2399,7 @@ mod tests {
             bundle: ApprovedBundle::Station,
             bundle_id: "com.nckrtl.conn-server".into(),
             team_id: TRUSTED_TEAM_ID.into(),
-            signed_helpers: Vec::new(),
+            signed_helpers: vec![ApprovedHelper::FactoryPortal],
             signed_cef_runtime: None,
             sha256: Sha256Hex::parse(SAMPLE_SHA).expect("sha"),
             bytes: 123_456,

@@ -338,7 +338,7 @@ const AGENT_STATION_POLICY: ApprovedPolicy = ApprovedPolicy {
     developer_id_ca_oid: APPROVED_DEVELOPER_ID_CA_OID,
     developer_id_application_oid: APPROVED_DEVELOPER_ID_APPLICATION_OID,
     bundle: ApprovedBundle::Station,
-    helpers: &[],
+    helpers: &[ApprovedHelper::FactoryPortal],
 };
 
 const COMMANDER_POLICY: ApprovedPolicy = ApprovedPolicy {
@@ -594,7 +594,8 @@ impl ApprovedPolicy {
                 ApprovedHelper::ConnCefRenderer => &[ALLOW_JIT_ENTITLEMENT],
                 ApprovedHelper::ConnBrowserPanel
                 | ApprovedHelper::ConnDatabaseHelper
-                | ApprovedHelper::ConnCefHelper => &[],
+                | ApprovedHelper::ConnCefHelper
+                | ApprovedHelper::FactoryPortal => &[],
             };
             if helper.allowed_entitlements() != expected_entitlements {
                 return Err(format!(

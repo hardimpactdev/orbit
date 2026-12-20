@@ -155,6 +155,13 @@ fn make_station_manifest(
                 "mode": 0o644,
                 "size": 64,
                 "sha256": sha256_hex(b"icns-station").as_str(),
+            },
+            {
+                "path": "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/MacOS/ConnScreen",
+                "type": "file",
+                "mode": 0o755,
+                "size": 128,
+                "sha256": sha256_hex(b"factory-portal").as_str(),
             }
         ],
     })

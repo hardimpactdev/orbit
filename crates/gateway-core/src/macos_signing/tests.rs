@@ -176,7 +176,7 @@ fn narrow_static_policies_keep_station_operable_and_refuse_commander_execution()
     assert_eq!(station.bundle_id(), "com.nckrtl.conn-server");
     assert_eq!(station.executable_name(), "conn-server");
     assert_eq!(station.source_commit_plist_key(), "ConnServerCommit");
-    assert!(station.helpers.is_empty());
+    assert_eq!(station.helpers, &[ApprovedHelper::FactoryPortal]);
     assert!(station.is_release_signing_enabled());
     assert!(!station.requires_signed_cef_runtime());
     assert!(ReleaseTarget::AgentStation.is_release_signing_enabled());
@@ -486,7 +486,10 @@ async fn station_signing_sends_release_metadata_cleans_objects_and_rejects_repea
     assert_eq!(signed.policy.bundle, ApprovedBundle::Station);
     assert_eq!(signed.receipt.bundle_id, "com.nckrtl.conn-server");
     assert_eq!(signed.receipt.team_id, TRUSTED_TEAM_ID);
-    assert!(signed.receipt.signed_helpers.is_empty());
+    assert_eq!(
+        signed.receipt.signed_helpers,
+        vec![ApprovedHelper::FactoryPortal]
+    );
     assert_eq!(signed.receipt.sha256, sha256_hex(SIGNED_ZIP));
     assert_eq!(signed.archive, SIGNED_ZIP);
     assert_eq!(agent.stored_object_count(), 0);

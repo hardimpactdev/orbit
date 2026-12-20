@@ -1075,10 +1075,15 @@ fn verify_bundle_against_order(
     // 5. Bundled helper signature verification.
     for helper in order.app.expected_helpers() {
         check_not_fenced(controls)?;
-        let helper_path = app_path.join(helper.relative_path());
-        verify_regular_executable(&helper_path, helper.relative_path())?;
-        verifier.codesign_verify(&helper_path, false, controls)?;
-        let helper_details = verifier.codesign_details(&helper_path, controls)?;
+        let helper_exec = app_path.join(helper.relative_path());
+        verify_regular_executable(&helper_exec, helper.relative_path())?;
+        let sign_target = app_path.join(helper.signing_target_path());
+        verifier.codesign_verify(
+            &sign_target,
+            helper.nested_bundle_path().is_some(),
+            controls,
+        )?;
+        let helper_details = verifier.codesign_details(&sign_target, controls)?;
         verify_signature_details(&helper_details, helper.identifier())
             .map_err(remap_verify_error)?;
     }
@@ -1090,13 +1095,19 @@ fn verify_macos_dir_entries(app_path: &Path, app: ApprovedMacApp) -> Result<(), 
     let macos_dir = app_path.join("Contents").join("MacOS");
     let mut expected: BTreeSet<&str> = BTreeSet::new();
     expected.insert(app.executable_name());
-    for helper_path in app.expected_helper_paths() {
-        let helper_name = helper_path.strip_prefix("Contents/MacOS/").ok_or_else(|| {
-            ActionError::coded(
-                error_code::POLICY_VIOLATION,
-                "approved helper path is outside Contents/MacOS",
-            )
-        })?;
+    for helper in app.expected_helpers() {
+        if helper.nested_bundle_path().is_some() {
+            continue;
+        }
+        let helper_name = helper
+            .relative_path()
+            .strip_prefix("Contents/MacOS/")
+            .ok_or_else(|| {
+                ActionError::coded(
+                    error_code::POLICY_VIOLATION,
+                    "approved helper path is outside Contents/MacOS",
+                )
+            })?;
         expected.insert(helper_name);
     }
 
@@ -2680,6 +2691,7 @@ mod tests {
                 }
                 "conn-cef-helper" => ApprovedHelper::ConnCefHelper.identifier().to_owned(),
                 "conn-cef-renderer" => ApprovedHelper::ConnCefRenderer.identifier().to_owned(),
+                "Factory Portal.app" => ApprovedHelper::FactoryPortal.identifier().to_owned(),
                 "Conn Server.app" => {
                     override_id.unwrap_or_else(|| ApprovedMacApp::Station.bundle_id().to_owned())
                 }
@@ -3807,6 +3819,58 @@ mod tests {
             )
             .unwrap();
             zip.write_all(b"export const ok = true;\n").unwrap();
+
+            zip.add_directory("Conn Server.app/Contents/Helpers/", dir_opts)
+                .unwrap();
+            zip.add_directory(
+                "Conn Server.app/Contents/Helpers/Factory Portal.app/",
+                dir_opts,
+            )
+            .unwrap();
+            zip.add_directory(
+                "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/",
+                dir_opts,
+            )
+            .unwrap();
+            zip.add_directory(
+                "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/MacOS/",
+                dir_opts,
+            )
+            .unwrap();
+            zip.add_directory(
+                "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/Resources/",
+                dir_opts,
+            )
+            .unwrap();
+            zip.start_file(
+                "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/Info.plist",
+                file_opts,
+            )
+            .unwrap();
+            zip.write_all(
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.nckrtl.conn-screen</string>
+  <key>CFBundleExecutable</key><string>ConnScreen</string>
+  <key>CFBundleShortVersionString</key><string>{version}</string>
+</dict></plist>"#
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            zip.start_file(
+                "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/MacOS/ConnScreen",
+                exec_opts,
+            )
+            .unwrap();
+            zip.write_all(b"#!/bin/sh\necho factory-portal\n").unwrap();
+            zip.start_file(
+                "Conn Server.app/Contents/Helpers/Factory Portal.app/Contents/Resources/com.nckrtl.conn-screen.plist",
+                file_opts,
+            )
+            .unwrap();
+            zip.write_all(b"<plist><dict/></plist>\n").unwrap();
 
             zip.finish().unwrap();
         }

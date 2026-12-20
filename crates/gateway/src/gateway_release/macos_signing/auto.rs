@@ -971,6 +971,22 @@ fn extract_station_outer_zip(
             "Station manifest is missing non-empty app icon entry {expected_station_icon:?}"
         )));
     }
+    for helper in station_policy.helpers {
+        let expected_helper = format!(
+            "{}/{}",
+            station_policy.bundle_name(),
+            helper.relative_path()
+        );
+        if !manifest
+            .entries
+            .iter()
+            .any(|entry| entry.path == expected_helper && entry.kind == "file" && entry.size > 0)
+        {
+            return Err(SignError::PolicyViolation(format!(
+                "Station manifest is missing non-empty helper entry {expected_helper:?}"
+            )));
+        }
+    }
 
     if !zip_bytes.starts_with(&ZIP_LOCAL_HEADER_MAGIC) {
         return Err(SignError::ArchiveInvalid(

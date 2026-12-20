@@ -14,6 +14,13 @@ export const BUNDLE_ID = "com.nckrtl.conn-server";
 export const EXECUTABLE = "conn-server";
 export const CODE_SIGNATURE_DIR = `${BUNDLE_NAME}/Contents/_CodeSignature`;
 export const APP_EXECUTABLE = `${BUNDLE_NAME}/Contents/MacOS/${EXECUTABLE}`;
+export const HELPER_NAME = "Factory Portal.app";
+export const HELPER_REL = `Contents/Helpers/${HELPER_NAME}`;
+export const HELPER_BUNDLE = `${BUNDLE_NAME}/${HELPER_REL}`;
+export const HELPER_BUNDLE_ID = "com.nckrtl.conn-screen";
+export const HELPER_EXECUTABLE_NAME = "ConnScreen";
+export const HELPER_EXECUTABLE = `${HELPER_BUNDLE}/Contents/MacOS/${HELPER_EXECUTABLE_NAME}`;
+export const HELPER_CODE_SIGNATURE_DIR = `${HELPER_BUNDLE}/Contents/_CodeSignature`;
 export const MANIFEST_SCHEMA = 1;
 export const REPOSITORY = "hardimpactdev/orbit";
 export const WORKFLOW = ".github/workflows/conn-server-release.yml";
@@ -273,9 +280,22 @@ export function layout(kind, version) {
     case "macos-signed":
       return {
         top: BUNDLE_NAME,
-        required: ["Contents/Info.plist", "Contents/MacOS/conn-server", "Contents/Resources/AppIcon.icns", "Contents/Resources/sdk-host/index.mjs", "Contents/Resources/sdk-host/package.json", ...(kind === "macos-signed" ? ["Contents/_CodeSignature/CodeResources"] : [])],
-        executables: ["Contents/MacOS/conn-server"],
-        forbidden: kind === "macos-unsigned" ? ["Contents/_CodeSignature"] : [],
+        required: [
+          "Contents/Info.plist",
+          "Contents/MacOS/conn-server",
+          "Contents/Resources/AppIcon.icns",
+          "Contents/Resources/sdk-host/index.mjs",
+          "Contents/Resources/sdk-host/package.json",
+          `${HELPER_REL}/Contents/Info.plist`,
+          `${HELPER_REL}/Contents/MacOS/${HELPER_EXECUTABLE_NAME}`,
+          `${HELPER_REL}/Contents/Resources/${HELPER_BUNDLE_ID}.plist`,
+          ...(kind === "macos-signed"
+            ? ["Contents/_CodeSignature/CodeResources", `${HELPER_REL}/Contents/_CodeSignature/CodeResources`]
+            : []),
+        ],
+        executables: ["Contents/MacOS/conn-server", `${HELPER_REL}/Contents/MacOS/${HELPER_EXECUTABLE_NAME}`],
+        forbidden: kind === "macos-unsigned" ? ["Contents/_CodeSignature", `${HELPER_REL}/Contents/_CodeSignature`] : [],
+        allowedNestedBundles: [HELPER_REL],
         macosBundle: true,
       };
     default:
@@ -285,7 +305,8 @@ export function layout(kind, version) {
 
 const DISALLOWED_NESTED_BUNDLE_SUFFIXES = [".app", ".xpc", ".framework", ".appex", ".plugin", ".kext", ".qlgenerator", ".mdimporter"];
 
-function isDisallowedNestedBundleDir(rel) {
+function isDisallowedNestedBundleDir(rel, allowedNestedBundles) {
+  if (allowedNestedBundles.has(rel)) return false;
   const last = rel.split("/").at(-1).toLowerCase();
   if (DISALLOWED_NESTED_BUNDLE_SUFFIXES.some((ext) => last.endsWith(ext))) return true;
   return last.endsWith(".bundle") && !rel.startsWith("Contents/Resources/");
@@ -308,11 +329,12 @@ export function isMachO(bytes) {
 }
 
 /** Problems of one archive's members against its layout; an empty list is a pass. */
-export function archiveProblems(members, { top, required, executables, forbidden, macosBundle = false }) {
+export function archiveProblems(members, { top, required, executables, forbidden, allowedNestedBundles = [], macosBundle = false }) {
   const problems = [];
   const seen = new Map();
   const seenLower = new Set();
   const allowedExecutables = new Set(executables.map((rel) => `${top}/${rel}`));
+  const allowedBundles = new Set(allowedNestedBundles);
   for (const m of members) {
     const path = m.path;
     const segments = path.split("/");
@@ -332,7 +354,7 @@ export function archiveProblems(members, { top, required, executables, forbidden
     if (m.mode & 0o022) problems.push(`${path}: group or world writable mode ${m.mode.toString(8)}`);
     if (m.type === "file" && (m.mode & 0o444) !== 0o444) problems.push(`${path}: not readable by all (mode ${m.mode.toString(8)})`);
     if (macosBundle) {
-      if (m.type === "dir" && path.startsWith(`${top}/`) && isDisallowedNestedBundleDir(path.slice(top.length + 1))) {
+      if (m.type === "dir" && path.startsWith(`${top}/`) && isDisallowedNestedBundleDir(path.slice(top.length + 1), allowedBundles)) {
         problems.push(`${path}: nested code bundle outside policy`);
       }
       if (m.type === "file" && !allowedExecutables.has(path)) {
@@ -512,6 +534,30 @@ export function bundleProblems(members, { version, commit }) {
   }
   if (!/^[0-9]+(\.[0-9]+){0,2}$/.test(values.CFBundleVersion ?? "")) problems.push(`Info.plist CFBundleVersion ${JSON.stringify(values.CFBundleVersion)} is not a build number`);
   if (!exe?.data || !isArm64MachO(exe.data)) problems.push(`${APP_EXECUTABLE}: not an arm64 Mach-O`);
+  const helperInfo = members.find((m) => m.path === `${HELPER_BUNDLE}/Contents/Info.plist`);
+  const helperExe = members.find((m) => m.path === HELPER_EXECUTABLE);
+  if (!helperInfo?.data) {
+    problems.push(`${HELPER_REL}/Contents/Info.plist: missing`);
+  } else {
+    try {
+      const helperValues = plist(helperInfo.data.toString("utf8"));
+      const helperExpect = {
+        CFBundleIdentifier: HELPER_BUNDLE_ID,
+        CFBundleExecutable: HELPER_EXECUTABLE_NAME,
+        CFBundleName: "Factory Portal",
+        CFBundlePackageType: "APPL",
+        CFBundleShortVersionString: version,
+        LSUIElement: true,
+      };
+      for (const [key, value] of Object.entries(helperExpect)) {
+        if (helperValues[key] !== value) problems.push(`${HELPER_REL}/Contents/Info.plist ${key} is ${JSON.stringify(helperValues[key])}, expected ${JSON.stringify(value)}`);
+      }
+      if (!/^[0-9]+(\.[0-9]+){0,2}$/.test(helperValues.CFBundleVersion ?? "")) problems.push(`${HELPER_REL}/Contents/Info.plist CFBundleVersion ${JSON.stringify(helperValues.CFBundleVersion)} is not a build number`);
+    } catch (error) {
+      problems.push(`${HELPER_REL}/Contents/Info.plist: ${error.message}`);
+    }
+  }
+  if (!helperExe?.data || !isArm64MachO(helperExe.data)) problems.push(`${HELPER_EXECUTABLE}: not an arm64 Mach-O`);
   return problems;
 }
 
@@ -648,20 +694,25 @@ function sameExecutable(unsigned, signed) {
 /**
  * Problems of a signed bundle against the unsigned one. Every unsigned member must be in the
  * signed bundle with the same type and mode, and every file with the same bytes, except the
- * main executable, compared after codesign removes each signature. The only new members
- * allowed are under Contents/_CodeSignature.
+ * main executable and the nested Factory Portal executable, compared after codesign removes each
+ * signature. The only new members allowed are under Contents/_CodeSignature and
+ * Contents/Helpers/Factory Portal.app/Contents/_CodeSignature.
  */
 export function signedProblems(unsignedEntries, signedEntries, executables) {
   const problems = [];
   const signed = new Map(signedEntries.map((e) => [e.path, e]));
+  const executablePairs = new Map([
+    [APP_EXECUTABLE, executables?.unsigned || executables?.signed ? { unsigned: executables.unsigned, signed: executables.signed } : executables?.[APP_EXECUTABLE]],
+    [HELPER_EXECUTABLE, executables?.helper ?? executables?.[HELPER_EXECUTABLE]],
+  ]);
   for (const u of unsignedEntries) {
     const s = signed.get(u.path);
     signed.delete(u.path);
     if (!s) { problems.push(`${u.path}: missing from the signed bundle`); continue; }
     if (s.type !== u.type) { problems.push(`${u.path}: ${u.type} became ${s.type}`); continue; }
     if (s.mode !== u.mode) problems.push(`${u.path}: mode ${u.mode.toString(8)} became ${s.mode.toString(8)}`);
-    if (u.path === APP_EXECUTABLE) {
-      const { unsigned, signed: candidate } = executables ?? {};
+    if (executablePairs.has(u.path)) {
+      const { unsigned, signed: candidate } = executablePairs.get(u.path) ?? {};
       if (!unsigned || !candidate) problems.push(`${u.path}: missing executable comparison`);
       else if (sha256(unsigned.original) !== u.sha256 || sha256(candidate.original) !== s.sha256) {
         problems.push(`${u.path}: extracted executable differs from archive`);
@@ -670,8 +721,11 @@ export function signedProblems(unsignedEntries, signedEntries, executables) {
       }
     } else if (s.sha256 !== u.sha256) problems.push(`${u.path}: contents changed`);
   }
+  const allowedSigDirs = [CODE_SIGNATURE_DIR, HELPER_CODE_SIGNATURE_DIR];
   for (const path of signed.keys()) {
-    if (path !== CODE_SIGNATURE_DIR && !path.startsWith(`${CODE_SIGNATURE_DIR}/`)) problems.push(`${path}: added by signing outside Contents/_CodeSignature`);
+    if (!allowedSigDirs.some((dir) => path === dir || path.startsWith(`${dir}/`))) {
+      problems.push(`${path}: added by signing outside Contents/_CodeSignature`);
+    }
   }
   return problems;
 }
@@ -707,8 +761,8 @@ export function signatureProblems(details, { team, identifier, adhoc = false }) 
  * (`codesign --requirements "=designated => …"`) and both verifiers test it
  * (`codesign --verify --test-requirement "=…"`), so only Apple-issued Developer ID trust passes.
  */
-export function designatedRequirement() {
-  return `anchor apple generic and identifier "${BUNDLE_ID}" and certificate 1[field.${DEVELOPER_ID_CA_OID}] exists and certificate leaf[field.${DEVELOPER_ID_APPLICATION_OID}] exists and certificate leaf[subject.OU] = "${SIGN_TEAM}"`;
+export function designatedRequirement(identifier = BUNDLE_ID) {
+  return `anchor apple generic and identifier "${identifier}" and certificate 1[field.${DEVELOPER_ID_CA_OID}] exists and certificate leaf[field.${DEVELOPER_ID_APPLICATION_OID}] exists and certificate leaf[subject.OU] = "${SIGN_TEAM}"`;
 }
 
 /** A requirement's text in one canonical form: codesign prints `exists` as a comment and may quote. */
@@ -721,11 +775,12 @@ function canonicalRequirement(text) {
 }
 
 /** Problems of `codesign -d -r-` output: the embedded designated requirement must be the release's. */
-export function requirementProblems(output) {
+export function requirementProblems(output, identifier = BUNDLE_ID) {
   const lines = [...output.matchAll(/^designated => (.*)$/gm)].map((m) => m[1]);
   if (lines.length !== 1) return [`expected one designated requirement, found ${lines.length}`];
-  if (canonicalRequirement(lines[0]) !== canonicalRequirement(designatedRequirement())) {
-    return [`designated requirement is "${lines[0]}", expected "${designatedRequirement()}"`];
+  const expected = designatedRequirement(identifier);
+  if (canonicalRequirement(lines[0]) !== canonicalRequirement(expected)) {
+    return [`designated requirement is "${lines[0]}", expected "${expected}"`];
   }
   return [];
 }
