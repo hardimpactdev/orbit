@@ -62,7 +62,7 @@ final class VoiceSettingsModel {
         let name = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
         let started = try await Self.send(
             OperatorVoice.authorizeRequest(
-                server: server, deviceName: name.isEmpty ? "Conn" : name, deviceKey: VoiceSettingsStore.deviceKey()
+                server: server, deviceName: name.isEmpty ? "Commander" : name, deviceKey: VoiceSettingsStore.deviceKey()
             ),
             host: server.host ?? ""
         )
@@ -155,7 +155,7 @@ final class VoiceRecorder {
 
     func start() async throws {
         guard await AVAudioApplication.requestRecordPermission() else {
-            throw VoiceError("Allow microphone access for Conn in Settings to dictate.")
+            throw VoiceError("Allow microphone access for Commander in Settings to dictate.")
         }
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(.record, mode: .default, options: [.allowBluetoothHFP])
@@ -170,7 +170,7 @@ final class VoiceRecorder {
                 AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
             ]
         )
-        guard recorder.record() else { throw VoiceError("Conn could not start recording.") }
+        guard recorder.record() else { throw VoiceError("Commander could not start recording.") }
         self.recorder = recorder
     }
 
@@ -234,7 +234,7 @@ enum OnDeviceTranscriber {
     static func transcribe(_ file: URL) async throws -> String {
         guard isAvailable else { throw unavailable }
         guard await speechAllowed() else {
-            throw VoiceError("Allow speech recognition for Conn in Settings to dictate on this device.")
+            throw VoiceError("Allow speech recognition for Commander in Settings to dictate on this device.")
         }
         let preferred = Locale.preferredLanguages.map(Locale.init(identifier:)) + [Locale.current]
         var locale: Locale?
@@ -306,7 +306,7 @@ final class DictationController {
 
     var isActive: Bool { phase != .idle }
 
-    private static let microphoneDenied = "Allow microphone access for Conn in Settings to dictate."
+    private static let microphoneDenied = "Allow microphone access for Commander in Settings to dictate."
 
     private let recorder = VoiceRecorder()
     private var capture: OperatorCapture?
@@ -444,7 +444,7 @@ final class DictationController {
             }
         } catch {
             phase = .idle
-            self.error = (error as? VoiceError)?.message ?? "Conn could not start recording."
+            self.error = (error as? VoiceError)?.message ?? "Commander could not start recording."
         }
     }
 
@@ -455,7 +455,7 @@ final class DictationController {
         capture?.cancel()
         capture = nil
         phase = .idle
-        error = (failure as? VoiceError)?.message ?? "Conn could not start recording."
+        error = (failure as? VoiceError)?.message ?? "Commander could not start recording."
     }
 
     private func finishOperator(_ capture: OperatorCapture, timeline: DictationTimeline, insert: @escaping @MainActor (String) -> Void) {
