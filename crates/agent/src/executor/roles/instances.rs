@@ -6409,13 +6409,13 @@ mod tests {
 
     #[test]
     fn converge_pins_a_running_unpinned_container_at_its_recorded_address() {
-        let items = [container("instance-3", "Running", None)];
+        let items = [container("instance-6413", "Running", None)];
         let mut pins = Vec::new();
         let out = pin_running_addresses(
             &mut Maintenance::development(),
             &items,
             "orbit",
-            &recorded(&[("instance-3", "10.253.0.30")]),
+            &recorded(&[("instance-6413", "10.253.0.30")]),
             |_| Ok(Some("10.253.0.30".into())),
             |name, ip| {
                 pins.push((name.to_owned(), ip.to_owned()));
@@ -6424,7 +6424,10 @@ mod tests {
         );
         assert!(out.pinned);
         assert!(out.problems.is_empty(), "{out:?}");
-        assert_eq!(pins, [("instance-3".to_owned(), "10.253.0.30".to_owned())]);
+        assert_eq!(
+            pins,
+            [("instance-6413".to_owned(), "10.253.0.30".to_owned())]
+        );
     }
 
     #[test]
@@ -6455,17 +6458,20 @@ mod tests {
     #[test]
     fn converge_reports_a_container_off_its_recorded_address_and_pins_nothing() {
         let items = [
-            container("instance-3", "Running", None),
-            container("instance-4", "Running", None),
+            container("instance-6453", "Running", None),
+            container("instance-6454", "Running", None),
         ];
         let mut pins = Vec::new();
         let out = pin_running_addresses(
             &mut Maintenance::development(),
             &items,
             "orbit",
-            &recorded(&[("instance-3", "10.253.0.30"), ("instance-4", "10.253.0.40")]),
+            &recorded(&[
+                ("instance-6453", "10.253.0.30"),
+                ("instance-6454", "10.253.0.40"),
+            ]),
             |name| {
-                Ok(Some(if name == "instance-3" {
+                Ok(Some(if name == "instance-6453" {
                     "10.253.0.99".into()
                 } else {
                     "10.253.0.40".into()
@@ -6478,10 +6484,13 @@ mod tests {
         );
         // The other container is still pinned; the drifted one is reported by name, not pinned.
         assert!(out.pinned);
-        assert_eq!(pins, [("instance-4".to_owned(), "10.253.0.40".to_owned())]);
+        assert_eq!(
+            pins,
+            [("instance-6454".to_owned(), "10.253.0.40".to_owned())]
+        );
         assert_eq!(out.problems.len(), 1, "{out:?}");
-        let problem = &out.problems["instance-3"];
-        assert!(problem.contains("orbit/instance-3"), "{problem}");
+        let problem = &out.problems["instance-6453"];
+        assert!(problem.contains("orbit/instance-6453"), "{problem}");
         assert!(problem.contains("instance.address_changed"), "{problem}");
         assert!(problem.contains("10.253.0.99") && problem.contains("10.253.0.30"));
     }
@@ -6491,24 +6500,30 @@ mod tests {
     #[test]
     fn converge_skips_a_container_that_holds_no_address_yet() {
         let items = [
-            container("instance-3", "Running", None),
-            container("instance-4", "Running", None),
+            container("instance-6493", "Running", None),
+            container("instance-6494", "Running", None),
         ];
         let mut pins = Vec::new();
         let out = pin_running_addresses(
             &mut Maintenance::development(),
             &items,
             "orbit",
-            &recorded(&[("instance-3", "10.253.0.30"), ("instance-4", "10.253.0.40")]),
-            |name| Ok((name == "instance-4").then(|| "10.253.0.40".into())),
+            &recorded(&[
+                ("instance-6493", "10.253.0.30"),
+                ("instance-6494", "10.253.0.40"),
+            ]),
+            |name| Ok((name == "instance-6494").then(|| "10.253.0.40".into())),
             |name, ip| {
                 pins.push((name.to_owned(), ip.to_owned()));
                 Ok(None)
             },
         );
         assert!(out.problems.is_empty(), "{out:?}");
-        assert_eq!(out.skipped, BTreeSet::from(["instance-3".to_owned()]));
-        assert_eq!(pins, [("instance-4".to_owned(), "10.253.0.40".to_owned())]);
+        assert_eq!(out.skipped, BTreeSet::from(["instance-6493".to_owned()]));
+        assert_eq!(
+            pins,
+            [("instance-6494".to_owned(), "10.253.0.40".to_owned())]
+        );
     }
 
     /// An unpinned container stays recorded until a converge pins it or it is gone; a skipped one keeps its record.

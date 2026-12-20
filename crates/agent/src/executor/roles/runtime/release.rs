@@ -155,19 +155,21 @@ fn prove_bun(staged: &Path, version: &str) -> Result<(), String> {
         .tempdir()
         .map_err(|e| format!("Bun {version}: scratch home: {e}"))?;
     let home = scratch.path();
-    let mut command = BoundedCommand::new(staged.join("bin/bun"), VERSION_CHECK_LIMIT);
-    command
-        .arg("--version")
-        .env_clear()
-        .env("PATH", CHECK_PATH)
-        .env("HOME", home)
-        .env("TMPDIR", home)
-        .env("BUN_INSTALL", home)
-        .env("DO_NOT_TRACK", "1")
-        .discard_stderr();
-    let output = command
-        .run()
-        .map_err(|_| format!("Bun {version} does not run"))?;
+    // Just unpacked: a process another thread forks while the file was still open for writing can refuse it briefly.
+    let output = super::tools::run_unpacked(|| {
+        let mut command = BoundedCommand::new(staged.join("bin/bun"), VERSION_CHECK_LIMIT);
+        command
+            .arg("--version")
+            .env_clear()
+            .env("PATH", CHECK_PATH)
+            .env("HOME", home)
+            .env("TMPDIR", home)
+            .env("BUN_INSTALL", home)
+            .env("DO_NOT_TRACK", "1")
+            .discard_stderr();
+        command
+    })
+    .map_err(|_| format!("Bun {version} does not run"))?;
     if !output.success() {
         return Err(format!("Bun {version} does not run"));
     }

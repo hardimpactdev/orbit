@@ -577,6 +577,17 @@ fn cleanup_fences_late_orders_without_interrupting_a_running_pull() {
     assert!(claim(&ctx, &plan(), false).is_ok());
 }
 
+/// Whether `ip:port` can be bound again within a second. A process another test forks holds a copy of a closed relay's
+/// listener until it runs its own program, so the port can stay bound for a few milliseconds after the relay stops.
+fn freed(ip: Ipv4Addr, port: u16) -> bool {
+    (0..100).any(|_| {
+        std::net::TcpListener::bind((ip, port)).is_ok() || {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            false
+        }
+    })
+}
+
 #[test]
 fn two_relays_are_independent_and_interruption_leaves_existing_listener_alone() {
     let roles = crate::executor::tests::ctx().roles;
@@ -609,10 +620,10 @@ fn two_relays_are_independent_and_interruption_leaves_existing_listener_alone() 
     assert!(std::net::TcpListener::bind((ip, one)).is_err());
     relay::close(&roles, a, None).unwrap();
     relay::close(&roles, a, None).unwrap();
-    assert!(std::net::TcpListener::bind((ip, one)).is_ok());
+    assert!(freed(ip, one), "port {one} stayed bound");
     assert!(std::net::TcpListener::bind((ip, two)).is_err());
     relay::close(&roles, b, None).unwrap();
-    assert!(std::net::TcpListener::bind((ip, two)).is_ok());
+    assert!(freed(ip, two), "port {two} stayed bound");
     assert!(std::net::TcpListener::bind((ip, first)).is_err());
 }
 
@@ -670,7 +681,7 @@ fn a_relay_thread_releases_protection_on_panic_and_never_removes_another_session
         0,
         "a stopped relay kept the swap protection"
     );
-    assert!(std::net::TcpListener::bind((ip, port)).is_ok());
+    assert!(freed(ip, port), "port {port} stayed bound");
 }
 
 #[test]
