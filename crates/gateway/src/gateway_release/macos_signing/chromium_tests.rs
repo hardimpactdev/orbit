@@ -1028,7 +1028,7 @@ async fn non_recoverable_chromium_failure_stays_terminal_without_blocking_statio
     let station_outcome = super::super::auto::reconcile(
         &gateway,
         &db_path,
-        Some(NEWER_COMMIT),
+        Some(PIN_COMMIT),
         &station_inspection,
         fast_timeouts(),
         || async { Ok(true) },
