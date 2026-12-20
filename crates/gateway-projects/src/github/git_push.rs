@@ -54,73 +54,76 @@ pub async fn push(
     remote: Remote<'_>,
     verify_checkout: impl AsyncFnOnce() -> HostResult<()>,
 ) -> HostResult<()> {
+    let expected = checkout.commit.as_str();
+    let reference = format!("refs/heads/{}", checkout.branch);
+    let url = remote.url()?;
+    let refspec = format!("{expected}:{reference}");
+    let push = async |folder: &Path, dry_run: Option<&str>| {
+        let mut args = vec!["push", "--no-follow-tags", "--recurse-submodules=no"];
+        args.extend(dry_run);
+        args.extend(["--", url, &refspec]);
+        git(folder, Some(remote), &args).await
+    };
+
+    // A merge bundle can require older parents, and a remote branch can predate
+    // the base. Let Git check the fast-forward without writing a ref. If either
+    // check or the shallow fetch fails, start clean with the original full fetch.
+    let prepare = async |depth| stage(bundle, base, expected, &reference, remote, depth).await;
+    let scratch = match prepare(Some("--depth=1")).await {
+        Ok(repo) if push(repo.path(), Some("--dry-run")).await.is_ok() => repo,
+        _ => prepare(None).await?,
+    };
+    verify_checkout().await?;
+    push(scratch.path(), None).await?;
+    Ok(())
+}
+
+async fn stage(
+    bundle: &[u8],
+    base: &Commit,
+    expected: &str,
+    reference: &str,
+    remote: Remote<'_>,
+    depth: Option<&str>,
+) -> HostResult<tempfile::TempDir> {
     let scratch =
         tempfile::tempdir().map_err(|_| failed("Could not stage the reviewed bundle."))?;
     let folder = scratch.path();
     tokio::fs::write(folder.join("reviewed.bundle"), bundle)
         .await
         .map_err(|_| failed("Could not stage the reviewed bundle."))?;
-    let expected = checkout.commit.as_str();
-    let reference = format!("refs/heads/{}", checkout.branch);
     let format = if expected.len() == 40 {
         "--object-format=sha1"
     } else {
         "--object-format=sha256"
     };
     git(folder, None, &["init", "--bare", "--template=", format]).await?;
-    git(folder, None, &["check-ref-format", &reference]).await?;
+    git(folder, None, &["check-ref-format", reference]).await?;
     let heads = git(folder, None, &["bundle", "list-heads", "./reviewed.bundle"]).await?;
     if heads != format!("{expected} {reference}\n").as_bytes() {
         return Err(failed("The bundle does not name only the reviewed branch."));
     }
-    let url = remote.url()?;
-    git(
-        folder,
-        Some(remote),
-        &[
+    // Detached maintenance can outlive this disposable repository and race cleanup.
+    let fetch = async |source, url: &str, target: &str, depth: Option<&str>| {
+        let mut args = vec![
             "fetch",
             "--no-tags",
             "--no-write-fetch-head",
-            "--",
-            url,
-            base.as_str(),
-        ],
-    )
-    .await?;
-    git(
-        folder,
-        None,
-        &[
-            "fetch",
-            "--no-tags",
-            "--no-write-fetch-head",
-            "--",
-            "./reviewed.bundle",
-            &reference,
-        ],
-    )
-    .await?;
+            "--no-auto-maintenance",
+        ];
+        args.extend(depth);
+        args.extend(["--", url, target]);
+        git(folder, source, &args).await
+    };
+    fetch(Some(remote), remote.url()?, base.as_str(), depth).await?;
+    fetch(None, "./reviewed.bundle", reference, None).await?;
     git(
         folder,
         None,
         &["cat-file", "-e", &format!("{expected}^{{commit}}")],
     )
     .await?;
-    verify_checkout().await?;
-    git(
-        folder,
-        Some(remote),
-        &[
-            "push",
-            "--no-follow-tags",
-            "--recurse-submodules=no",
-            "--",
-            url,
-            &format!("{expected}:{reference}"),
-        ],
-    )
-    .await?;
-    Ok(())
+    Ok(scratch)
 }
 
 async fn git(folder: &Path, remote: Option<Remote<'_>>, args: &[&str]) -> HostResult<Vec<u8>> {
@@ -200,7 +203,87 @@ mod tests {
         Commit::parse(&run(at, &["rev-parse", "HEAD"])).unwrap()
     }
 
-    /// The bundle of `branch` at `commit` in `work`, as the task instance exports it.
+    #[tokio::test]
+    async fn shallow_base_supports_revisions_and_deepens_for_an_older_merge_parent() {
+        let scratch = tempfile::tempdir().unwrap();
+        let work = scratch.path();
+        run(work, &["init", "-q"]);
+        let old = commit(work, "old");
+        let base = commit(work, "base");
+        commit(work, "advanced");
+        run(work, &["clone", "-q", "--bare", ".", "remote.git"]);
+        let remote = work.join("remote.git");
+        run(work, &["checkout", "-qb", "task-1", base.as_str()]);
+
+        // Export the same range as the agent, even after the default branch advances.
+        let publish = async || {
+            run(
+                work,
+                &[
+                    "bundle",
+                    "create",
+                    "reviewed.bundle",
+                    "refs/heads/task-1",
+                    &format!("^{}", base.as_str()),
+                ],
+            );
+            let checkout = TaskCheckout {
+                instance_id: 1,
+                branch: "task-1".into(),
+                commit: Commit::parse(&run(work, &["rev-parse", "HEAD"])).unwrap(),
+            };
+            push(
+                &std::fs::read(work.join("reviewed.bundle")).unwrap(),
+                &base,
+                &checkout,
+                Remote::Local(&remote),
+                async || Ok(()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                run(&remote, &["rev-parse", "task-1"]),
+                checkout.commit.as_str()
+            );
+        };
+
+        let first = commit(work, "first");
+        publish().await;
+        let staged = stage(
+            &std::fs::read(work.join("reviewed.bundle")).unwrap(),
+            &base,
+            first.as_str(),
+            "refs/heads/task-1",
+            Remote::Local(&remote),
+            Some("--depth=1"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            run(staged.path(), &["rev-list", base.as_str()]),
+            base.as_str()
+        );
+        assert_eq!(run(&remote, &["rev-parse", "task-1~2"]), old.as_str());
+
+        // A pre-existing branch older than the base needs the full chain to fast-forward.
+        run(&remote, &["update-ref", "refs/heads/task-1", old.as_str()]);
+        publish().await;
+
+        commit(work, "second");
+        publish().await;
+        assert_eq!(run(&remote, &["rev-parse", "task-1^"]), first.as_str());
+
+        // The merge bundle lists both the base and its parent as prerequisites.
+        run(work, &["checkout", "-qb", "side", old.as_str()]);
+        let side = commit(work, "side");
+        run(work, &["checkout", "-q", "task-1"]);
+        run(work, &["merge", "-q", "--no-edit", "side"]);
+        publish().await;
+        assert_eq!(run(&remote, &["rev-parse", "task-1^2"]), side.as_str());
+        run(&remote, &["fsck", "--strict"]);
+    }
+
+    /// A self-contained bundle, as exported when the guest lacks the base.
     fn bundle(work: &Path, branch: &str, commit: &Commit) -> Vec<u8> {
         run(work, &["branch", "-f", branch, commit.as_str()]);
         let path = work.join("reviewed.bundle");
@@ -225,6 +308,7 @@ mod tests {
         let remote = scratch.path().join("remote.git");
         std::fs::create_dir(&work).unwrap();
         run(&work, &["init", "-q"]);
+        commit(&work, "old");
         let base = commit(&work, "base");
         let published = commit(&work, "published");
         run(
