@@ -17,6 +17,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
+use sha2::{Digest as _, Sha256};
 use tokio::process::Command;
 use tokio::time::timeout;
 
@@ -46,8 +47,18 @@ pub(super) enum Outcome {
     Updated,
 }
 
+/// Output of invoking the new release binary's `nats-config` renderer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Rendered {
+    pub auth: Vec<u8>,
+    /// True when `ORBIT_NATS_WS_PEM` changed on disk during rendering (for example, a leaf renewal
+    /// when fewer than `RENEW_DAYS` remained). Even if `auth` text is unchanged (it names only the
+    /// PEM path), the broker must still validate and reload to serve the new leaf.
+    pub pem_changed: bool,
+}
+
 pub(super) trait BrokerHost {
-    async fn render(&mut self) -> Result<Vec<u8>>;
+    async fn render(&mut self) -> Result<Rendered>;
     async fn validate(&mut self, main_config: &Path) -> Result<()>;
     async fn reload(&mut self) -> Result<()>;
 }
@@ -88,12 +99,12 @@ pub(super) async fn apply(
     auth_include: &str,
     host: &mut impl BrokerHost,
 ) -> Result<Outcome> {
-    let candidate = host
+    let rendered = host
         .render()
         .await
         .context("render NATS broker config with the new Gateway binary")?;
     ensure!(
-        !candidate.is_empty(),
+        !rendered.auth.is_empty(),
         "new Gateway binary rendered an empty NATS broker config"
     );
 
@@ -104,23 +115,26 @@ pub(super) async fn apply(
             return Err(err).with_context(|| format!("read {}", auth_config.display()));
         }
     };
-    if live.as_deref() == Some(candidate.as_slice()) {
+    let auth_changed = live.as_deref() != Some(rendered.auth.as_slice());
+    if !auth_changed && !rendered.pem_changed {
         return Ok(Outcome::Unchanged);
     }
 
-    // Validate in a scratch directory before touching the live file.
+    // Validate in a scratch directory before touching the live auth file.
     let check_dir = tempfile::Builder::new()
         .prefix("orbit-nats-check-")
         .tempdir()
         .context("create temporary NATS validation directory")?;
     let staged_main =
-        stage_validation_config(main_config, auth_include, &candidate, check_dir.path())?;
+        stage_validation_config(main_config, auth_include, &rendered.auth, check_dir.path())?;
     host.validate(&staged_main)
         .await
         .context("validate candidate NATS broker config")?;
     drop(check_dir);
 
-    write_auth_config(auth_config, &candidate)?;
+    if auth_changed {
+        write_auth_config(auth_config, &rendered.auth)?;
+    }
     // A failed reload intentionally leaves the validated new file in place and fails the release
     // before the Gateway swap so the old Hub keeps running.
     host.reload()
@@ -363,8 +377,27 @@ struct SystemBroker {
     broker: LocalBroker,
 }
 
+fn file_sha256_if_present(path: &Path) -> Result<Option<[u8; 32]>> {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
+    };
+    let mut hasher = Sha256::new();
+    io::copy(&mut file, &mut hasher).with_context(|| format!("hash {}", path.display()))?;
+    Ok(Some(hasher.finalize().into()))
+}
+
+fn env_pem_path(env: &[(OsString, OsString)]) -> Option<PathBuf> {
+    env.iter()
+        .rev()
+        .find(|(key, _)| key == OsStr::new("ORBIT_NATS_WS_PEM"))
+        .filter(|(_, val)| !val.is_empty())
+        .map(|(_, val)| PathBuf::from(val))
+}
+
 impl BrokerHost for SystemBroker {
-    async fn render(&mut self) -> Result<Vec<u8>> {
+    async fn render(&mut self) -> Result<Rendered> {
         let bytes = fs::read(format!("/proc/{}/environ", self.gateway_pid)).with_context(|| {
             format!(
                 "read environment of running Gateway process {}",
@@ -372,6 +405,12 @@ impl BrokerHost for SystemBroker {
             )
         })?;
         let env = parse_proc_environ(&bytes);
+        let pem_path = env_pem_path(&env);
+        let pem_before = pem_path
+            .as_deref()
+            .map(file_sha256_if_present)
+            .transpose()?
+            .flatten();
         let mut command = Command::new(&self.new_binary);
         command
             .arg("nats-config")
@@ -389,7 +428,15 @@ impl BrokerHost for SystemBroker {
             output.status,
             orbit_redact::redact_credentials(String::from_utf8_lossy(&output.stderr).trim())
         );
-        Ok(output.stdout)
+        let pem_after = pem_path
+            .as_deref()
+            .map(file_sha256_if_present)
+            .transpose()?
+            .flatten();
+        Ok(Rendered {
+            auth: output.stdout,
+            pem_changed: pem_before != pem_after,
+        })
     }
 
     async fn validate(&mut self, main_config: &Path) -> Result<()> {
@@ -440,6 +487,7 @@ mod tests {
 
     struct FakeBroker {
         rendered: Vec<u8>,
+        pem_swap: Option<(PathBuf, Vec<u8>)>,
         validate_error: Option<String>,
         reload_error: Option<String>,
         events: Vec<String>,
@@ -451,6 +499,7 @@ mod tests {
         fn new(rendered: impl Into<Vec<u8>>) -> Self {
             Self {
                 rendered: rendered.into(),
+                pem_swap: None,
                 validate_error: None,
                 reload_error: None,
                 events: Vec::new(),
@@ -461,9 +510,20 @@ mod tests {
     }
 
     impl BrokerHost for FakeBroker {
-        async fn render(&mut self) -> Result<Vec<u8>> {
+        async fn render(&mut self) -> Result<Rendered> {
             self.events.push("render".into());
-            Ok(self.rendered.clone())
+            let pem_changed = if let Some((path, new_bytes)) = &self.pem_swap {
+                let before = file_sha256_if_present(path)?;
+                fs::write(path, new_bytes)?;
+                let after = file_sha256_if_present(path)?;
+                before != after
+            } else {
+                false
+            };
+            Ok(Rendered {
+                auth: self.rendered.clone(),
+                pem_changed,
+            })
         }
 
         async fn validate(&mut self, main_config: &Path) -> Result<()> {
@@ -579,6 +639,35 @@ mod tests {
         assert!(format!("{err:#}").contains("systemctl reload failed"));
         assert_eq!(host.events, ["render", "validate", "reload"]);
         assert_eq!(fs::read_to_string(&auth).unwrap(), new);
+    }
+
+    #[tokio::test]
+    async fn renewed_pem_with_identical_auth_validates_and_reloads_without_rewriting_auth() {
+        let dir = tempfile::tempdir().unwrap();
+        let pem = dir.path().join("realtime.pem");
+        fs::write(&pem, b"old-leaf-pem").unwrap();
+        let live = format!(
+            "system_account: SYS\nwebsocket {{ tls {{ cert_file: \"{}\", key_file: \"{}\" }} }}\n",
+            pem.display(),
+            pem.display()
+        );
+        let (main, auth) = setup_files(dir.path(), &live);
+        let before_ino = fs::metadata(&auth).unwrap().ino();
+        let mut host = FakeBroker::new(live.clone());
+        host.pem_swap = Some((pem.clone(), b"renewed-leaf-pem".to_vec()));
+
+        let outcome = apply(&main, &auth, "nats-auth.conf", &mut host)
+            .await
+            .unwrap();
+        assert_eq!(outcome, Outcome::Updated);
+        assert_eq!(host.events, ["render", "validate", "reload"]);
+        assert_eq!(
+            fs::metadata(&auth).unwrap().ino(),
+            before_ino,
+            "unchanged auth file must not be rewritten"
+        );
+        assert_eq!(fs::read_to_string(&auth).unwrap(), live);
+        assert_eq!(fs::read(&pem).unwrap(), b"renewed-leaf-pem");
     }
 
     #[test]
