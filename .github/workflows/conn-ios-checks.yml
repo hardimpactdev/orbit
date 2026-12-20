@@ -612,12 +612,18 @@ jobs:
           read -r device_type runtime_id < <(python3 -I - "$DEPLOYMENT_TARGET" <<'PY'
           import json, re, subprocess, sys
 
-          min_ver = tuple(int(p) for p in sys.argv[1].split(".") if p.isdigit()) or (0,)
+          def parse_ver(raw):
+              parts = [int(p) for p in str(raw).split(".") if p.isdigit()]
+              while len(parts) < 3:
+                  parts.append(0)
+              return tuple(parts)
+
+          min_ver = parse_ver(sys.argv[1])
           canonical_re = re.compile(r"^com\.apple\.CoreSimulator\.SimRuntime\.iOS-\d+(?:-\d+)+$")
 
           def pick():
-              rts = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "runtimes", "--json"])).get("runtimes", [])
-              dts = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devicetypes", "--json"])).get("devicetypes", [])
+              rts = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "runtimes", "-j"])).get("runtimes", [])
+              dts = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devicetypes", "-j"])).get("devicetypes", [])
               iphones = {}
               for item in dts:
                   if not isinstance(item, dict):
@@ -630,7 +636,7 @@ jobs:
                   prio = 2 if "Pro" in name and "Max" not in name else 1
                   iphones[ident] = (prio, ident)
               if not iphones:
-                  return None
+                  return None, rts
               ranked = []
               for item in rts:
                   if not isinstance(item, dict) or item.get("isAvailable") is not True:
@@ -640,11 +646,11 @@ jobs:
                   ver = str(item.get("version", ""))
                   if not isinstance(ident, str) or ("iOS" not in ident and platform != "iOS"):
                       continue
-                  vt = tuple(int(p) for p in ver.split(".") if p.isdigit()) or (0,)
+                  vt = parse_ver(ver)
                   if vt < min_ver:
                       continue
                   supported = item.get("supportedDeviceTypes")
-                  if isinstance(supported, list):
+                  if isinstance(supported, list) and supported:
                       compat = [iphones[d["identifier"]] for d in supported if isinstance(d, dict) and d.get("identifier") in iphones]
                   else:
                       compat = list(iphones.values())
@@ -652,17 +658,32 @@ jobs:
                       continue
                   ranked.append((vt, bool(canonical_re.match(ident)), len(compat), ident, compat))
               if not ranked:
-                  return None
+                  return None, rts
               ranked.sort(key=lambda e: (e[0], e[1], e[2], e[3]), reverse=True)
               _, _, _, chosen_rt, compat = ranked[0]
               compat.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
-              return compat[0][1], chosen_rt
+              return (compat[0][1], chosen_rt), rts
 
-          res = pick()
+          res, rts = pick()
           if res is None:
-              subprocess.run(["xcrun", "simctl", "runtime", "rescan"], check=True)
-              res = pick()
+              rescan = subprocess.run(["xcrun", "simctl", "runtime", "rescan"], check=False, capture_output=True, text=True)
+              if rescan.returncode != 0:
+                  print(
+                      f"::warning::xcrun simctl runtime rescan exited {rescan.returncode}; re-checking runtimes anyway",
+                      file=sys.stderr,
+                  )
+              res, rts = pick()
           if res is None:
+              summary = [
+                  {
+                      "identifier": r.get("identifier"),
+                      "version": r.get("version"),
+                      "isAvailable": r.get("isAvailable"),
+                      "availabilityError": r.get("availabilityError"),
+                  }
+                  for r in rts if isinstance(r, dict)
+              ]
+              print(f"simctl runtimes: {json.dumps(summary)}", file=sys.stderr)
               raise SystemExit(f"No available iOS simulator runtime >= {sys.argv[1]} with compatible iPhone device type")
           print(res[0], res[1])
           PY
