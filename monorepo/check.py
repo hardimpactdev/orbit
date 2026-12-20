@@ -331,17 +331,13 @@ def plan(paths: list[str], *, graphs=None, workspace=None) -> tuple[list[Step], 
             Step("conn-docs", "site adapter test", ".", ["node", "--test", "tools/sequence-diagram/test/conn-site.test.mjs"]),
         ]
     if sel.ios:
-        # The same steps as .github/workflows/conn-ios-checks.yml; the full app build and tests
-        # need DesignKit and stay on the maintainer's Mac (conn/apps/ios/README.md).
+        # The same steps as .github/workflows/conn-ios-checks.yml (self-contained, no DesignKit).
         mac = "" if IS_MAC and shutil.which("xcodebuild") else "macos and Xcode"
         steps += [
             Step("conn-ios", "iOS script tests", "conn", [sys.executable, "-I", "-m", "unittest", "discover", "-s", "apps/ios/scripts", "-p", "test_*.py"]),
             Step("conn-ios", "project references", "conn", [sys.executable, "-I", "apps/ios/scripts/check_project.py"]),
-            Step("conn-ios", "DesignKit-free Swift files", "conn", [sys.executable, "-I", "apps/ios/scripts/designkit_free.py"]),
             Step("conn-ios", "UniFFI bindings current", "conn", ["apps/ios/scripts/ios-bindings.sh", "--check"], {"CARGO_INCREMENTAL": "0"}),
             Step("conn-ios", "ConnCore.xcframework", "conn", ["apps/ios/scripts/build-core.sh"], needs=mac, kind="platform"),
-            Step("conn-ios", "full app build and tests with DesignKit", "conn/apps/ios", ["true"],
-                 needs="the maintainer's Mac with DesignKit (never claimed here)", kind="platform"),
         ]
     if sel.gateway_inventory:
         # CI's tooling step: the static inventory, the caller scan and the gate scripts' test names. No

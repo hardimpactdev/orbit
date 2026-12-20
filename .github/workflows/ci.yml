@@ -1843,7 +1843,8 @@ jobs:
       && (needs.plan.outputs.apple_sign_station == 'true'
       || (needs.plan.outputs.apple_sign_technician == 'true' && needs.plan.outputs.agent_changed == 'true' && needs.plan.outputs.publish == 'true')
       || needs.plan.outputs.apple_sign_commander == 'true'
-      || needs.plan.outputs.apple_sign_orbit == 'true')
+      || needs.plan.outputs.apple_sign_orbit == 'true'
+      || needs.plan.outputs.apple_deliver_polar == 'true')
       && ((needs.plan.outputs.apple_sign_technician == 'true' && needs.plan.outputs.agent_changed == 'true' && needs.plan.outputs.publish == 'true' && needs.release-agent-darwin.result == 'success')
       || ((needs.plan.outputs.apple_sign_technician != 'true' || needs.plan.outputs.agent_changed != 'true' || needs.plan.outputs.publish != 'true') && (needs.release-agent-darwin.result == 'success' || needs.release-agent-darwin.result == 'skipped')))
     permissions:
@@ -1857,6 +1858,7 @@ jobs:
       technician: ${{ needs.plan.outputs.apple_sign_technician == 'true' && needs.plan.outputs.agent_changed == 'true' && needs.plan.outputs.publish == 'true' && needs.release-agent-darwin.result == 'success' }}
       commander: ${{ needs.plan.outputs.apple_sign_commander == 'true' }}
       orbit: ${{ needs.plan.outputs.apple_sign_orbit == 'true' }}
+      ios: ${{ needs.plan.outputs.apple_deliver_polar == 'true' }}
       technician_build_attempt: ${{ needs.release-agent-darwin.outputs.run_attempt || '' }}
       technician_build_sha256: ${{ needs.release-agent-darwin.outputs.sha256 || '' }}
 
@@ -1926,18 +1928,8 @@ jobs:
           APPLE_SIGNING_TECHNICIAN_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.technician_attempt }}
           APPLE_SIGNING_COMMANDER_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.commander_attempt }}
           APPLE_SIGNING_ORBIT_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.orbit_attempt }}
+          APPLE_SIGNING_IOS_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.ios_attempt }}
         run: python3 tools/ci-plan/gate.py
-      - name: Authorize verified Polar build
-        if: >-
-          success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
-          && github.repository == 'hardimpactdev/orbit'
-          && needs.plan.result == 'success' && needs.verdict.result == 'success'
-          && needs.plan.outputs.run_attempt == format('{0}', github.run_attempt)
-          && needs.verdict.outputs.run_attempt == format('{0}', github.run_attempt)
-          && needs.plan.outputs.apple_deliver_polar == 'true'
-        run: |
-          set -euo pipefail
-          echo "Authorized verified Polar (commander-ios-arm64) build for $GITHUB_REPOSITORY@$GITHUB_SHA (run $GITHUB_RUN_ID attempt $GITHUB_RUN_ATTEMPT)"
       - name: Authorize pinned Chromium runtime
         if: >-
           success() && github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -1975,8 +1967,8 @@ jobs:
   # successful Hub promotion and collects a producer for every selectable artifact: this attempt's
   # Linux builds-main assets and checksums and its unsigned Apple signing inputs (never signed
   # distributables), and the Linux Station that station-linux.yml's own run for this push verified
-  # and published (bound to that run, attempt and digest). An artifact CI cannot build (the iPhone
-  # app, or an unpinned Commander bootstrap) is carried forward and stays pending under
+  # and published (bound to that run, attempt and digest). An artifact CI cannot build (such as an
+  # unpinned Commander bootstrap) is carried forward and stays pending under
   # release_manifest.py's PENDING_POLICY until a candidate builds it. It refuses an incomplete candidate: a selected artifact this attempt did not build, an
   # unselected one it did, another attempt's inputs, or an invalid predecessor. It needs Required
   # checks, and neither Required checks nor Main deploy ready needs it, so the Required checks graph
@@ -2011,13 +2003,14 @@ jobs:
           TECHNICIAN_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.technician_attempt }}
           COMMANDER_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.commander_attempt }}
           ORBIT_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.orbit_attempt }}
+          IOS_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.ios_attempt }}
         run: |
           set -euo pipefail
           problems=()
           [[ "$PLAN_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]] || problems+=("plan attempt '${PLAN_ATTEMPT:-missing}'")
           [[ "$BINARIES_RESULT" != success || "$BINARIES_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]] || problems+=("release-binaries attempt '${BINARIES_ATTEMPT:-missing}'")
           [[ "$DARWIN_RESULT" != success || "$DARWIN_ATTEMPT" == "$GITHUB_RUN_ATTEMPT" ]] || problems+=("release-agent-darwin attempt '${DARWIN_ATTEMPT:-missing}'")
-          for recorded in "$STATION_ATTEMPT" "$TECHNICIAN_ATTEMPT" "$COMMANDER_ATTEMPT" "$ORBIT_ATTEMPT"; do
+          for recorded in "$STATION_ATTEMPT" "$TECHNICIAN_ATTEMPT" "$COMMANDER_ATTEMPT" "$ORBIT_ATTEMPT" "$IOS_ATTEMPT"; do
             [[ -z "$recorded" || "$recorded" == "$GITHUB_RUN_ATTEMPT" ]] || problems+=("apple-signing-inputs attempt '$recorded'")
           done
           if (( ${#problems[@]} )); then
@@ -2075,13 +2068,17 @@ jobs:
           ORBIT_SHA256: ${{ needs.apple-signing-inputs.outputs.orbit_sha256 }}
           ORBIT_ARTIFACT_ID: ${{ needs.apple-signing-inputs.outputs.orbit_artifact_id }}
           ORBIT_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.orbit_attempt }}
+          IOS_SHA256: ${{ needs.apple-signing-inputs.outputs.ios_sha256 }}
+          IOS_ARTIFACT_ID: ${{ needs.apple-signing-inputs.outputs.ios_artifact_id }}
+          IOS_ATTEMPT: ${{ needs.apple-signing-inputs.outputs.ios_attempt }}
         run: |
           set -euo pipefail
           python3 -I - "$RUNNER_TEMP/signing-inputs.json" <<'PY'
           import json, os, sys
 
           targets = {"station-darwin-arm64": "STATION", "technician-darwin-arm64": "TECHNICIAN",
-                     "commander-darwin-arm64": "COMMANDER", "orbit-darwin-arm64": "ORBIT"}
+                     "commander-darwin-arm64": "COMMANDER", "orbit-darwin-arm64": "ORBIT",
+                     "commander-ios-arm64": "IOS"}
           inputs = {}
           for target, key in targets.items():
               artifact_id = os.environ.get(f"{key}_ARTIFACT_ID", "")

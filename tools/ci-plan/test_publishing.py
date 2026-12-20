@@ -50,6 +50,8 @@ def simulate_ci(outputs, *, event="push", ref="refs/heads/main", repo="hardimpac
         "apple_sign_station": False,
         "apple_sign_technician": False,
         "apple_sign_commander": False,
+        "apple_sign_orbit": False,
+        "apple_deliver_polar": False,
         **outputs,
     }
     context = {"github.event_name": event, "github.ref": ref, "github.repository": repo,
@@ -70,7 +72,9 @@ def required(needs, outputs, *, event="push", ref="refs/heads/main", repo="hardi
                         dns_changed=outputs.get("dns_changed", False), publish=outputs["publish"],
                         apple_sign_station=outputs.get("apple_sign_station", False),
                         apple_sign_technician=outputs.get("apple_sign_technician", False),
-                        apple_sign_commander=outputs.get("apple_sign_commander", False))
+                        apple_sign_commander=outputs.get("apple_sign_commander", False),
+                        apple_sign_orbit=outputs.get("apple_sign_orbit", False),
+                        apple_deliver_polar=outputs.get("apple_deliver_polar", False))
 
 
 class PublishingSwitchTests(unittest.TestCase):
@@ -242,6 +246,13 @@ class WorkflowPublicationTests(unittest.TestCase):
         needs = simulate_ci(cmd)
         self.assertEqual(needs["apple-signing-inputs"]["result"], "success")
         self.assertEqual(required(needs, cmd), [])
+
+        # iOS-only main push runs apple-signing-inputs (build-ios -> attest-ios -> verify-ios).
+        ios = base | {"apple_deliver_polar": True}
+        needs = simulate_ci(ios)
+        self.assertEqual(needs["apple-signing-inputs"]["result"], "success")
+        self.assertTrue(all(needs[j]["result"] == "skipped" for j in gate.RELEASE_JOBS))
+        self.assertEqual(required(needs, ios), [])
 
         # Non-main, PR, merge_group, dispatch, tag, or fork repo NEVER run apple-signing-inputs.
         all_targets = tech | {"apple_sign_station": True, "apple_sign_commander": True}

@@ -629,22 +629,26 @@ class PrepareInCI(unittest.TestCase):
                         assets, candidate=head, run=RUN, version=version, repository="example/orbit",
                         selected=selected))
 
-    def test_an_intervening_iphone_change_stays_pending_instead_of_stalling(self):
-        # The iPhone app has no CI producer. Its change neither stalls every later candidate nor is dropped:
-        # the promoted entry is carried and the artifact is pending since this candidate's commit.
+    def test_an_intervening_iphone_change_requires_its_ci_signing_input(self):
+        # The iPhone app now has a CI signing-input producer (apple-signing-inputs.yml).
+        # Without it the candidate refuses; with it, commander-ios-arm64 is rebuilt and nothing stays pending.
         select = off.stand_in([rs.COMMANDER_IOS, HUB])
         with synthetic(("A failed", {IOS_SOURCE: fx.appended("// a\n")}),
                        ("B", {HUB_SOURCE: fx.appended("// b\n")})) as env:
             head = env["ids"][-1]
             with tempfile.TemporaryDirectory() as folder:
                 assets = linux_assets(Path(folder), head)
+                with self.assertRaisesRegex(rm.ManifestError, "were not built by this run's attempt"):
+                    self.prepare(env, select, lambda version, selected: rm.collect_builds(
+                        assets, candidate=head, run=RUN, version=version, repository="example/orbit",
+                        selected=selected))
+                signing = {rs.COMMANDER_IOS: {"sha256": "e" * 64, "artifact_id": 88, "run_attempt": 1}}
                 prepared = self.prepare(env, select, lambda version, selected: rm.collect_builds(
                     assets, candidate=head, run=RUN, version=version, repository="example/orbit",
-                    selected=selected))
-            self.assertEqual(prepared["pending"],
-                             {rs.COMMANDER_IOS: {"reason": "private-apple-build", "since_commit": head}})
-            self.assertEqual(prepared["artifacts"][rs.COMMANDER_IOS],
-                             env["manifest"]["artifacts"][rs.COMMANDER_IOS])
+                    signing_inputs=signing, selected=selected))
+            self.assertEqual(prepared["pending"], {})
+            self.assertTrue(prepared["artifacts"][rs.COMMANDER_IOS]["ref"].startswith(rm.SIGNING_INPUT_REF))
+            self.assertEqual(prepared["artifacts"][rs.COMMANDER_IOS]["build"]["run_id"], RUN["run_id"])
             self.assertEqual(prepared["artifacts"][HUB]["build"]["run_id"], RUN["run_id"])
 
     def test_a_rerun_attempt_cannot_reuse_an_earlier_attempts_inputs(self):

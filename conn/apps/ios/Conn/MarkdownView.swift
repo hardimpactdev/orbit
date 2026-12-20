@@ -1,5 +1,4 @@
 import CoreText
-import DesignKit
 import SwiftUI
 
 struct MarkdownView: View, Equatable {

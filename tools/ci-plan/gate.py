@@ -42,7 +42,7 @@ def verdict(needs, selected, *, proved, event, gateway_changed=False, agent_chan
             apple_deliver_polar=False, apple_deliver_chromium=False,
             run_attempt=None, plan_attempt=None, verdict_attempt=None,
             station_attempt=None, technician_attempt=None, commander_attempt=None,
-            orbit_attempt=None,
+            orbit_attempt=None, ios_attempt=None,
             checks_only=False):
     """A list of problems; empty when the run passes."""
     problems = []
@@ -102,7 +102,7 @@ def verdict(needs, selected, *, proved, event, gateway_changed=False, agent_chan
     orbit_wanted = canonical_main_push and apple_sign_orbit
     polar_wanted = canonical_main_push and apple_deliver_polar
     chromium_wanted = canonical_main_push and apple_deliver_chromium
-    apple_signing_wanted = station_wanted or technician_wanted or commander_wanted or orbit_wanted
+    apple_signing_wanted = station_wanted or technician_wanted or commander_wanted or orbit_wanted or polar_wanted
     for job in APPLE_SIGNING_JOBS:
         state = result(job)
         if state is None:
@@ -137,6 +137,8 @@ def verdict(needs, selected, *, proved, event, gateway_changed=False, agent_chan
                 required_attempts.append(("apple-signing-inputs (commander)", commander_attempt))
             if orbit_wanted:
                 required_attempts.append(("apple-signing-inputs (orbit)", orbit_attempt))
+            if polar_wanted:
+                required_attempts.append(("apple-signing-inputs (ios)", ios_attempt))
             for label, recorded in required_attempts:
                 got = "" if recorded is None else str(recorded)
                 if got != current:
@@ -183,6 +185,7 @@ def main(argv=None):
         technician_attempt=os.environ.get("APPLE_SIGNING_TECHNICIAN_ATTEMPT", ""),
         commander_attempt=os.environ.get("APPLE_SIGNING_COMMANDER_ATTEMPT", ""),
         orbit_attempt=os.environ.get("APPLE_SIGNING_ORBIT_ATTEMPT", ""),
+        ios_attempt=os.environ.get("APPLE_SIGNING_IOS_ATTEMPT", ""),
         checks_only=checks_only,
     )
     for job in sorted(needs):

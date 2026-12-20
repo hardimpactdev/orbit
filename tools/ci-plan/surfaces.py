@@ -159,7 +159,6 @@ IOS_SWIFT_ONLY_PREFIXES = (
 )
 IOS_SCRIPT_ONLY_FILES = (
     "conn/apps/ios/scripts/check_project.py",
-    "conn/apps/ios/scripts/designkit_free.py",
     "conn/apps/ios/scripts/thread-inventory-gateway.test.mjs",
 )
 

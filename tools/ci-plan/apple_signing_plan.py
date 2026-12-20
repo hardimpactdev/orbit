@@ -24,8 +24,10 @@ Targets and signing posture:
   `Authorize pinned Commander signing input` and upload
   `apple-signing-verified-commander-darwin-arm64-<run_id>-<run_attempt>`;
   `unpinned-bootstrap` builds never authorize signing and never upload a verified artifact.
-- `commander-ios-arm64` (`apple_deliver_polar`): positive authorization marker in `Required checks`
-  only (iOS is signed privately on physical `nick` after guest tests; never signed on CI).
+- `commander-ios-arm64` (`apple_deliver_polar`): builds, attests, and verifies unsigned Conn iOS
+  (`Conn.app`) signing input in `apple-signing-inputs.yml` (`build-ios` -> `attest-ios` ->
+  `verify-ios`), producing `apple-signing-verified-commander-ios-arm64-<run_id>-<run_attempt>`
+  (signed privately on physical `nick`; never signed on CI).
 - Pinned Chromium runtime (`apple_deliver_chromium`): positive authorization marker in
   `Required checks` only when `conn/apps/gpui/scripts/chromium-pin.json` is added or its pinned
   CEF values change (independent GitHub release asset `cef-<ver>-g<rev>` / `conn-cef-macos-arm64.zip`,
@@ -50,8 +52,6 @@ CALLER_WORKFLOW = ".github/workflows/ci.yml"
 SIGNER_WORKFLOW = ".github/workflows/apple-signing-inputs.yml"
 CALLER_JOB_NAME = "Apple signing inputs"
 POLAR_OUTPUT_KEY = "apple_deliver_polar"
-POLAR_AUTHORIZE_JOB_NAME = "Required checks"
-POLAR_AUTHORIZE_STEP_NAME = "Authorize verified Polar build"
 
 CHROMIUM_PIN_PATH = "conn/apps/gpui/scripts/chromium-pin.json"
 CHROMIUM_PIN_KEYS = ("cef_version", "platform", "upstream_sha256", "upstream_bytes")
@@ -127,6 +127,20 @@ TARGETS = {
             "Verify Orbit provenance and bundle",
             "Upload verified Orbit signing input",
             "Confirm verified Orbit artifact record",
+        ),
+    },
+    rs.COMMANDER_IOS: {
+        "output_key": POLAR_OUTPUT_KEY,
+        "signing_enabled": True,
+        "stage_artifact_prefix": "apple-signing-stage-commander-ios-arm64",
+        "verified_artifact_prefix": "apple-signing-verified-commander-ios-arm64",
+        "build_job": f"{CALLER_JOB_NAME} / Build iOS unsigned (ios-arm64)",
+        "attest_job": f"{CALLER_JOB_NAME} / Attest iOS unsigned provenance",
+        "verify_job": f"{CALLER_JOB_NAME} / Verify iOS unsigned provenance",
+        "verify_steps": (
+            "Verify iOS provenance and bundle",
+            "Upload verified iOS signing input",
+            "Confirm verified iOS artifact record",
         ),
     },
 }

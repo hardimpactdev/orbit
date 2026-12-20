@@ -1,4 +1,3 @@
-import DesignKit
 import SwiftUI
 
 enum WorkspaceTab: String, Hashable {

@@ -111,7 +111,7 @@ CANDIDATE_KEYS = {"schema", "outcome", "version", "source_commit", "source_tree"
 #   candidate. A promoted manifest's `pending` must satisfy this same policy.
 EXTERNAL_PRODUCERS = {"station-linux-x86_64": ".github/workflows/station-linux.yml"}
 PENDING_POLICY = {
-    # iOS is built with DesignKit and signed privately on physical Nick after guest tests, never in CI.
+    # Legacy promoted manifests may carry a pre-CI-build pending iOS entry until a candidate builds it.
     "commander-ios-arm64": ("private-apple-build",),
     # A Commander Desktop build without the approved signed CEF release tuple is never a signing input.
     "commander-darwin-arm64": ("unpinned-cef-bootstrap",),
@@ -884,10 +884,9 @@ LINUX_ASSETS = {
 # Unsigned Apple signing inputs verified by apple-signing-inputs.yml, by artifact. They are never the
 # signed distributables: their references say so (SIGNING_INPUT_REF), and the Hub's signing replaces them.
 SIGNING_INPUT_TARGETS = ("station-darwin-arm64", "technician-darwin-arm64", "commander-darwin-arm64",
-                         "orbit-darwin-arm64")
+                         "orbit-darwin-arm64", "commander-ios-arm64")
 SIGNING_INPUT_REF = "apple-signing-input:"
 STATION_LINUX = "station-linux-x86_64"
-IOS = "commander-ios-arm64"
 
 
 def collect_builds(directory: Path, *, candidate: str, run: dict, version: str, repository: str,
@@ -963,9 +962,6 @@ def collect_builds(directory: Path, *, candidate: str, run: dict, version: str, 
                            "ref": f"https://github.com/{repository}/releases/download/builds-main/{asset}"
                                   f"@sha256:{station['sha256']}",
                            "run_id": station["run_id"], "run_attempt": station["run_attempt"]}
-    # No CI producer at all: the iPhone app is built and signed privately on Nick's Mac.
-    if IOS in selected:
-        deferred[IOS] = PENDING_POLICY[IOS][0]
     document = {"schema": BUILDS_SCHEMA, "source_commit": candidate, "run": run, "artifacts": artifacts}
     if external:
         document["external"] = external

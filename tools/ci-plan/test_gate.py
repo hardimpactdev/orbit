@@ -33,12 +33,13 @@ def needs(selected, *, releases=(), apple_signing=(), **overrides):
 
 def check(results, selected, *, proved=False, event="pull_request", gateway=False, agent=False, dns=False,
           publish=True, ref="refs/heads/main", repo="hardimpactdev/orbit",
-          station=False, technician=False, commander=False, orbit=False):
+          station=False, technician=False, commander=False, orbit=False, polar=False):
     """The release mechanics after a reviewed opt-in, unless `publish` says otherwise."""
     return verdict(results, selected, proved=proved, event=event, ref=ref, repo=repo,
                    gateway_changed=gateway, agent_changed=agent, dns_changed=dns, publish=publish,
                    apple_sign_station=station, apple_sign_technician=technician,
-                   apple_sign_commander=commander, apple_sign_orbit=orbit)
+                   apple_sign_commander=commander, apple_sign_orbit=orbit,
+                   apple_deliver_polar=polar)
 
 
 def checks_only(results, selected, *, proved=False, event="pull_request"):
@@ -269,6 +270,10 @@ class GateTests(unittest.TestCase):
         self.assertEqual(check(needs(["macos-ipc"], apple_signing=APPLE_SIGNING_JOBS), ["macos-ipc"],
                                event="push", orbit=True), [])
         self.assertTrue(check(needs(["macos-ipc"]), ["macos-ipc"], event="push", orbit=True))
+        # Conn iOS (Polar) affected on canonical main push -> apple-signing-inputs required.
+        self.assertEqual(check(needs(["conn-ios"], apple_signing=APPLE_SIGNING_JOBS), ["conn-ios"],
+                               event="push", polar=True), [])
+        self.assertTrue(check(needs(["conn-ios"]), ["conn-ios"], event="push", polar=True))
         # PR, merge_group, workflow_dispatch, non-main branch, tag, or fork repo -> must be skipped.
         for event, ref, repo in (
             ("pull_request", "refs/pull/1/merge", "hardimpactdev/orbit"),
@@ -345,32 +350,35 @@ class GateTests(unittest.TestCase):
         )
         self.assertTrue(any("orbit" in p and "Re-run all jobs" in p for p in orbit_problems), orbit_problems)
 
-        # Polar delivery unrelated partial rerun fails closed too.
-        ok_polar = needs(selected)
+        # Polar (iOS) signing input unrelated partial rerun fails closed; full rerun passes.
+        ok_polar = needs(selected, apple_signing=APPLE_SIGNING_JOBS)
         self.assertEqual(
             verdict(
                 ok_polar, selected, proved=False, event="push", publish=True,
                 apple_deliver_polar=True, run_attempt="2", plan_attempt="2", verdict_attempt="2",
+                ios_attempt="2",
             ),
             [],
         )
         polar_problems = verdict(
             ok_polar, selected, proved=False, event="push", publish=True,
             apple_deliver_polar=True, run_attempt="2", plan_attempt="1", verdict_attempt="1",
+            ios_attempt="1",
         )
-        self.assertEqual(len(polar_problems), 2, polar_problems)
+        self.assertEqual(len(polar_problems), 3, polar_problems)
         self.assertTrue(all("Re-run all jobs" in p for p in polar_problems))
 
         # Pinned Chromium runtime partial rerun fails closed; full rerun passes.
+        ok_chromium = needs(selected)
         self.assertEqual(
             verdict(
-                ok_polar, selected, proved=False, event="push", publish=True,
+                ok_chromium, selected, proved=False, event="push", publish=True,
                 apple_deliver_chromium=True, run_attempt="2", plan_attempt="2", verdict_attempt="2",
             ),
             [],
         )
         chromium_problems = verdict(
-            ok_polar, selected, proved=False, event="push", publish=True,
+            ok_chromium, selected, proved=False, event="push", publish=True,
             apple_deliver_chromium=True, run_attempt="2", plan_attempt="1", verdict_attempt="2",
         )
         self.assertEqual(len(chromium_problems), 1, chromium_problems)
