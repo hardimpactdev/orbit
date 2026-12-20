@@ -388,6 +388,12 @@ fn spawn(task: i64, merged: MergedHead) {
     });
 }
 
+/// Wait for a merge notification's admission decision without racing its background job.
+#[cfg(test)]
+pub(crate) async fn run_for_test(task: i64) -> HostResult<()> {
+    run(task, MergedHead::Published).await
+}
+
 async fn run(task: i64, merged: MergedHead) -> HostResult<()> {
     let host = host().await?;
     // Waits for any start, publication, round step or other end that holds the task; none waits on a node with it.
@@ -418,6 +424,11 @@ async fn run(task: i64, merged: MergedHead) -> HostResult<()> {
     if status == TaskStatus::WaitingForReview
         || (status.active() && (merged == MergedHead::Published || cleanup))
     {
+        // The safety wake owns the pending end, even while it waits for a node slot. Check under the
+        // task lock before recording another Operation that would only fail with tasks.instance_waking.
+        if store::teardown(task).await?.is_some() {
+            return Ok(());
+        }
         let worker = Arc::clone(&host);
         host.start_internal_operation_with_input(
             KIND,

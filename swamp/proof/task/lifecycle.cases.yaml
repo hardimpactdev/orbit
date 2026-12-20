@@ -31,7 +31,8 @@
 # `merged_at`; crates/ext-tasks proves the same against a fake Host and merge queue, with a merge recorded during a
 # cancel winning and the history captured before a live-confirmed completion (`workflow::wake_tests::complete_tests`,
 # `task_history_capture_runs_before_a_live_confirmed_completion_and_never_archives`). The unsaved-work gate itself, `force: true`,
-# the empty-body compatibility and the safety wake's timeout are proven in crates/ext-tasks against a fake Host
+# the empty-body compatibility, duplicate merge notifications during a safety wake, and recovery after a failed
+# or timed-out wake are proven in crates/ext-tasks against a fake Host
 # (`task_teardown_safety`). A Backlog draft's private source link refused for a caller without Gateway access, read
 # back as null by one, and the whole draft rolled back when its record fails are proven in crates/ext-tasks against a
 # fake Host (`brief::draft::tests`), since every proof caller holds Gateway access; a Save and start that fails to record
